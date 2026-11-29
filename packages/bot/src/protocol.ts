@@ -60,6 +60,16 @@ export const agentStormRunFlag = 'agent-storm-run';
 export const botCliCommand = 'npx --no -- agent-storm-bot';
 
 /**
+ * Environment variables, by name.
+ *
+ * @category Internal
+ */
+export const environmentShape = recordShape({
+    keys: '',
+    values: '',
+});
+
+/**
  * The JSON file Agent Storm writes for one run and passes through {@link agentStormRunFlag}. The CLI
  * deletes it once read, since it holds the run's token.
  *
@@ -73,6 +83,8 @@ export const botRunFileShape = defineShape({
     runId: '',
     /** The Bots tab's model setting, which wins over the bot's own. */
     ai: nullableShape(botAiShape),
+    /** The Bots tab's environment variables, set on the CLI's process before the bot loads. */
+    env: nullableShape(environmentShape),
 });
 
 /**
@@ -81,11 +93,6 @@ export const botRunFileShape = defineShape({
  * @category Internal
  */
 export type BotRunFile = typeof botRunFileShape.runtimeType;
-
-const environmentShape = recordShape({
-    keys: '',
-    values: '',
-});
 
 /**
  * One bot in {@link botListShape}.

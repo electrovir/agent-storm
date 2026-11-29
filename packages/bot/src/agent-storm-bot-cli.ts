@@ -120,6 +120,7 @@ async function runCli(importMeta: ImportMeta) {
     if (cliArgs.agentStormRun) {
         /** Taken before the bot loads, so a bot that fails to load still deletes it. */
         const runFile = await takeRunFile(cliArgs.agentStormRun);
+        Object.assign(process.env, runFile.env);
         const host = createConnectedHost({
             runFile,
         });

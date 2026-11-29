@@ -1,8 +1,9 @@
-import {defineAppElement, type AppContext} from '@agent-storm/core/frontend';
+import {environmentShape} from '@agent-storm/bot/src/protocol.js';
+import {defineAppElement, formatLocalTime, type AppContext} from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
 import {extractErrorMessage, omitObjectKeys} from '@augment-vir/common';
-import {createFullDateInUserTimezone, toSimpleString} from 'date-vir';
 import {css, html, listen, nothing} from 'element-vir';
+import {checkValidShape} from 'object-shape-tester';
 import {
     ViraButton,
     ViraCheckbox,
@@ -10,23 +11,22 @@ import {
     ViraEmphasis,
     ViraForm,
     ViraInput,
+    ViraJsonForm,
     ViraSize,
     viraThemeByKeys,
+    type ViraJsonSchema,
 } from 'vira';
 import {
-    BotRunStatus,
     BotState,
     type BotInfo,
     type BotQuestion,
     type BotRepo,
     type BotRun,
 } from '../../bots-api.js';
-import {addBotThreadTab} from '../../util/bot-tabs.js';
 import {botsClient} from '../../util/bots-client.js';
 import {createBusyAction} from '../../util/busy-action.js';
 import {
     BotSettingsField,
-    createApiKeyField,
     createBotSettingsFields,
     readBotSettingsFields,
     type BotSettingsFields,
@@ -35,14 +35,12 @@ import {botStateTags, renderTag, runStatusTags} from './bots-display.js';
 import {botViewStyles} from './bots-styles.js';
 import {VirBotsTimeUntil} from './vir-bots-time-until.element.js';
 
-/** A run with nothing to show beyond its status. Consecutive ones collapse into one row. */
+/**
+ * A run with nothing to show beyond its status. Consecutive ones with the same status collapse into
+ * one row.
+ */
 function isQuietRun(run: Readonly<BotRun>) {
-    return (
-        run.status === BotRunStatus.NothingToDo &&
-        !run.error &&
-        !run.reports.length &&
-        !run.startedThreadIds.length
-    );
+    return !run.error && !run.reports.length && !run.startedThreadIds.length;
 }
 
 /** One bot's Bot tab: its controls, settings, questions, and run history. */
@@ -58,6 +56,8 @@ export const VirBotsBotView = defineAppElement<{
         return {
             /** The form as the user changed it, until it's saved. */
             editedFields: undefined as BotSettingsFields | undefined,
+            /** The environment variables as the user changed them, until they're saved. */
+            editedEnv: undefined as Readonly<Record<string, string>> | undefined,
             runs: [] as ReadonlyArray<Readonly<BotRun>>,
             /** What the user typed as each question's answer, by question id. */
             answers: {} as Readonly<Record<string, string>>,
@@ -94,6 +94,12 @@ export const VirBotsBotView = defineAppElement<{
 
         .question {
             background-color: ${viraThemeByKeys.yellow['behind-fg']['small-body'].background.value};
+        }
+
+        .env {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
         }
 
         .runs {
@@ -153,18 +159,11 @@ export const VirBotsBotView = defineAppElement<{
             updateState,
         });
 
-        /** The saved settings, unless the user changed them, with the API key's current state. */
+        /** The saved settings, unless the user changed them. */
         function readFields() {
-            const fields =
-                host.instanceState.editedFields || createBotSettingsFields(host.instanceInputs.bot);
-            const typedKey = fields[BotSettingsField.ApiKey].value;
-            return {
-                ...fields,
-                [BotSettingsField.ApiKey]: createApiKeyField({
-                    hasApiKey: host.instanceInputs.bot.hasApiKey,
-                    typed: check.isString(typedKey) ? typedKey : '',
-                }),
-            };
+            return (
+                host.instanceState.editedFields || createBotSettingsFields(host.instanceInputs.bot)
+            );
         }
 
         async function answer(questionId: string, answerText: string | undefined) {
@@ -202,7 +201,7 @@ export const VirBotsBotView = defineAppElement<{
                                             ...host.instanceInputs.bot.settings,
                                             isEnabled: event.detail,
                                         },
-                                        apiKey: undefined,
+                                        env: undefined,
                                     });
                                 });
                             })}
@@ -257,28 +256,6 @@ export const VirBotsBotView = defineAppElement<{
                             });
                         })}
                     ></${ViraButton}>
-                    ${inputs.bot.aiThreadId
-                        ? html`
-                              <${ViraButton.assign({
-                                  text: 'AI chat',
-                                  buttonSize: ViraSize.Small,
-                                  buttonEmphasis: ViraEmphasis.Subtle,
-                              })}
-                                  ${listen('click', () => {
-                                      const threadId = host.instanceInputs.bot.aiThreadId;
-                                      if (threadId) {
-                                          addBotThreadTab({
-                                              uiLayout: host.instanceInputs.context.uiLayout,
-                                              repoPath: host.instanceInputs.repo.repoPath,
-                                              botId: host.instanceInputs.bot.botId,
-                                              threadId,
-                                              isShown: true,
-                                          });
-                                      }
-                                  })}
-                              ></${ViraButton}>
-                          `
-                        : nothing}
                 </div>
                 ${state.error
                     ? html`
@@ -371,6 +348,31 @@ export const VirBotsBotView = defineAppElement<{
                             });
                         })}
                     ></${ViraForm}>
+                    <div class="env">
+                        <span>Environment variables</span>
+                        <span class="faint">
+                            Set on the bot's command and its AI threads. A provider API key, such as
+                            ANTHROPIC_API_KEY or OPENAI_API_KEY, replaces the provider's own login.
+                        </span>
+                        <${ViraJsonForm.assign({
+                            value: state.editedEnv ?? inputs.bot.env,
+                            schema: {
+                                type: 'object',
+                                additionalProperties: {
+                                    type: 'string',
+                                },
+                            } satisfies ViraJsonSchema,
+                            isDisabled: state.isBusy,
+                        })}
+                            ${listen(ViraJsonForm.events.valueChange, (event) => {
+                                if (checkValidShape(event.detail, environmentShape)) {
+                                    updateState({
+                                        editedEnv: event.detail,
+                                    });
+                                }
+                            })}
+                        ></${ViraJsonForm}>
+                    </div>
                     <div class="actions">
                         <${ViraButton.assign({
                             text: 'Save settings',
@@ -379,40 +381,21 @@ export const VirBotsBotView = defineAppElement<{
                         })}
                             ${listen('click', async () => {
                                 await act(async () => {
-                                    const {settings, apiKey} = readBotSettingsFields({
-                                        fields: readFields(),
-                                        bot: host.instanceInputs.bot,
-                                    });
                                     await botsClient.call('updateBotSettings', {
                                         botId: host.instanceInputs.bot.botId,
-                                        settings,
-                                        apiKey,
+                                        settings: readBotSettingsFields({
+                                            fields: readFields(),
+                                            bot: host.instanceInputs.bot,
+                                        }),
+                                        env: host.instanceState.editedEnv,
                                     });
                                     updateState({
                                         editedFields: undefined,
+                                        editedEnv: undefined,
                                     });
                                 });
                             })}
                         ></${ViraButton}>
-                        ${inputs.bot.hasApiKey
-                            ? html`
-                                  <${ViraButton.assign({
-                                      text: 'Clear API key',
-                                      buttonSize: ViraSize.Small,
-                                      buttonEmphasis: ViraEmphasis.Subtle,
-                                      isDisabled: state.isBusy,
-                                  })}
-                                      ${listen('click', async () => {
-                                          await act(async () => {
-                                              await botsClient.call('setApiKey', {
-                                                  botId: inputs.bot.botId,
-                                                  apiKey: undefined,
-                                              });
-                                          });
-                                      })}
-                                  ></${ViraButton}>
-                              `
-                            : nothing}
                     </div>
                 </${ViraCollapsibleCard}>
                 <h3>Runs</h3>
@@ -423,6 +406,7 @@ export const VirBotsBotView = defineAppElement<{
                                   (groups: ReadonlyArray<ReadonlyArray<Readonly<BotRun>>>, run) => {
                                       const lastGroup = groups.at(-1);
                                       return lastGroup?.[0] &&
+                                          lastGroup[0].status === run.status &&
                                           isQuietRun(lastGroup[0]) &&
                                           isQuietRun(run)
                                           ? [
@@ -453,13 +437,13 @@ export const VirBotsBotView = defineAppElement<{
                                                     `
                                                   : nothing}
                                               <span class="faint">
-                                                  ${toSimpleString(
-                                                      createFullDateInUserTimezone(run.startedAt),
-                                                      {
-                                                          includeSeconds: false,
-                                                          includeTimezone: false,
-                                                      },
-                                                  )}
+                                                  ${formatLocalTime(run.startedAt, {
+                                                      month: 'short',
+                                                      day: 'numeric',
+                                                      hour: 'numeric',
+                                                      minute: '2-digit',
+                                                      hourCycle: inputs.context.hourCycle,
+                                                  })}
                                               </span>
                                           </div>
                                           ${run.error

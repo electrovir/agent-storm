@@ -1,6 +1,7 @@
-import {defineActivity} from '@agent-storm/core/frontend';
+import {defineActivity, PaneAttention} from '@agent-storm/core/frontend';
+import {getEnumValues} from '@augment-vir/common';
 import {html} from 'element-vir';
-import {botsPluginId} from '../../bots-api.js';
+import {botsPluginId, isBotsScope} from '../../bots-api.js';
 import {botsMemory} from '../../util/bots-memory.js';
 import {createBotsState, findSelectedBotsTarget, startBotsState} from '../../util/bots-state.js';
 import {VirBotsSidebar} from './vir-bots-sidebar.element.js';
@@ -34,6 +35,9 @@ export const botsActivity = defineActivity({
                 isShown,
             })}></${VirBotsStage}>
         `;
+    },
+    findShownPaneAttentions(scope) {
+        return isBotsScope(scope) ? getEnumValues(PaneAttention) : [];
     },
     /** The questions waiting on the user. */
     findCount({state}) {

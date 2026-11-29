@@ -250,7 +250,7 @@ async function wrapUp({
         ]
             .filter(Boolean)
             .join(' '),
-        `Reply with a very high level summary of this run's changes, which are all in ${patchPath}: a few short bullets grouped by goal (speed, token use, bugs, cleanup, GitHub rate limits), with no file-by-file detail. Then propose copying them into the live checkout at ${checkoutPath}, and tell the user to read the patch itself before approving, since the summary leaves out detail.`,
+        `Reply with a very high level summary of this run's changes, which are all in ${patchPath}: a few short bullets grouped by goal (speed, token use, bugs, cleanup, GitHub rate limits), with no file-by-file detail. Then ask the user, through your tool for asking questions, whether to copy them into the live checkout at ${checkoutPath}, and tell them to read the patch itself before approving, since the summary leaves out detail.`,
         `Do not touch the live checkout until the user approves here. Once they do, run \`git -C ${checkoutPath} apply ${patchPath}\` and report the result. If it fails, say why and change nothing. If they decline, do nothing.`,
         `If the user asks for changes first, make them in this scratch copy, then rewrite the patch with \`git add --all && git diff --cached --binary ${run.baselineCommit} --output=${patchPath}\` before applying it.`,
     ].join('\n\n');

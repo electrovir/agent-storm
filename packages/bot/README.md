@@ -70,7 +70,7 @@ Outside Agent Storm there's nobody to answer, so the config's `standalone` polic
 
 ### Running in Agent Storm
 
-Open the Bots tab. Nothing in a repo runs until you approve its config file, and editing that file or a bot file it names by path needs approving again. Each bot then gets an on/off switch, an interval, a model and API key override, a "Run now" button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history.
+Open the Bots tab. Nothing in a repo runs until you approve its config file, and editing that file or a bot file it names by path needs approving again. Each bot then gets an on/off switch, an interval, a model override, environment variables for its command and AI threads (such as API keys or `AWS_PROFILE`), a "Run now" button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history.
 
 ### Running on its own
 

@@ -1,5 +1,6 @@
 import {botAiShape} from '@agent-storm/bot/src/bot-ai.js';
 import {botLimitsShape} from '@agent-storm/bot/src/bot-limits.js';
+import {environmentShape} from '@agent-storm/bot/src/protocol.js';
 import {botsPluginId, definePluginApi} from '@agent-storm/common';
 import {RuntimeMode} from '@agent-storm/plugin-build/src/build-api.js';
 import {anyDurationShape} from 'date-vir';
@@ -120,7 +121,8 @@ export const botInfoShape = defineShape({
     /** Why the bot's definition failed to load. The bot can't run until it's fixed. */
     loadError: nullableShape(''),
     settings: botSettingsShape,
-    hasApiKey: false,
+    /** Set on the bot's command and its AI threads, over the folder's own variables. */
+    env: environmentShape,
     state: enumShape(BotState),
     /** Epoch milliseconds. Unset while the bot is off or can't run. */
     nextRunAt: nullableShape(0),
@@ -208,16 +210,8 @@ export const botsApi = definePluginApi({
             requestShape: defineShape({
                 botId: '',
                 settings: botSettingsShape,
-                /** Replaces the bot's API key when set. `setApiKey` clears it. */
-                apiKey: nullableShape(''),
-            }),
-            responseShape: defineShape({}),
-        },
-        /** Empty clears the key, so the provider's own login applies again. */
-        setApiKey: {
-            requestShape: defineShape({
-                botId: '',
-                apiKey: nullableShape(''),
+                /** Replaces the bot's environment variables when set. */
+                env: nullableShape(environmentShape),
             }),
             responseShape: defineShape({}),
         },

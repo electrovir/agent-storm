@@ -16,7 +16,6 @@ export enum BotSettingsField {
     RuntimeMode = 'runtimeMode',
     MaxSpendPerDayUsd = 'maxSpendPerDayUsd',
     MaxAiRunMinutes = 'maxAiRunMinutes',
-    ApiKey = 'apiKey',
 }
 
 export type BotSettingsFields = Readonly<Record<BotSettingsField, ViraFormField>>;
@@ -25,28 +24,6 @@ function toMinutes(duration: BotInfo['defaultInterval']) {
     return convertDuration(duration, {
         minutes: true,
     }).minutes;
-}
-
-/** Holds only a key the user typed, since a saved key is never sent back to the browser. */
-export function createApiKeyField({
-    hasApiKey,
-    typed,
-}: Readonly<{
-    hasApiKey: boolean;
-    typed: string;
-}>): ViraFormField {
-    return {
-        /**
-         * Not a password field: Safari and password managers take any form holding one for a login
-         * form, and offer saved logins on the number fields beside it.
-         */
-        type: ViraFormFieldType.Text,
-        label: 'API key',
-        value: typed,
-        placeholder: hasApiKey
-            ? 'Saved. Type a new one to replace it.'
-            : "Unset, so the provider's own login applies.",
-    };
 }
 
 /** The form for a bot's settings, filled in from what's saved. */
@@ -142,10 +119,6 @@ export function createBotSettingsFields(bot: Readonly<BotInfo>): BotSettingsFiel
                 : 'No limit',
             min: 1,
         },
-        [BotSettingsField.ApiKey]: createApiKeyField({
-            hasApiKey: bot.hasApiKey,
-            typed: '',
-        }),
     };
 }
 
@@ -154,8 +127,8 @@ function readText(field: Readonly<ViraFormField>) {
 }
 
 /**
- * The settings the form holds, and the API key typed into it, if any. Whether the bot is enabled
- * stays as saved. Throws when the model override is missing a model.
+ * The settings the form holds. Whether the bot is enabled stays as saved. Throws when the model
+ * override is missing a model.
  */
 export function readBotSettingsFields({
     fields,
@@ -191,7 +164,7 @@ export function readBotSettingsFields({
     if (ai && !ai.model) {
         throw new Error('Set a model to go with that provider.');
     }
-    const settings: BotSettings = {
+    return {
         isEnabled: bot.settings.isEnabled,
         interval:
             check.isNumber(minutes) && minutes > 0
@@ -215,9 +188,5 @@ export function readBotSettingsFields({
                               : undefined,
                   }
                 : undefined,
-    };
-    return {
-        settings,
-        apiKey: readText(fields[BotSettingsField.ApiKey]) || undefined,
-    };
+    } satisfies BotSettings;
 }

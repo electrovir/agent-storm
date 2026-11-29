@@ -1,3 +1,4 @@
+import {environmentShape} from '@agent-storm/bot/src/protocol.js';
 import {extractErrorMessage, extractExtension, log} from '@augment-vir/common';
 import {hasErrorCode, writeFileAtomically} from 'agent-storm-util';
 import {readdir, readFile, rm} from 'node:fs/promises';
@@ -34,16 +35,16 @@ const storedBotsShape = defineShape({
 export type StoredBots = typeof storedBotsShape.runtimeType;
 
 /** Kept apart from `bots.json` so only this file needs owner-only permissions. */
-const storedApiKeysShape = defineShape({
-    keys: [
+const storedBotEnvsShape = defineShape({
+    bots: [
         {
             botId: '',
-            apiKey: '',
+            env: environmentShape,
         },
     ],
 });
 
-export type StoredApiKeys = typeof storedApiKeysShape.runtimeType;
+export type StoredBotEnvs = typeof storedBotEnvsShape.runtimeType;
 
 /**
  * Every message bots sent their AI threads, for their limits and for each bot's latest thread. Kept
@@ -75,7 +76,7 @@ const storedRunsShape = defineShape({
 export function createBotsStorage(dataDir: string) {
     const paths = {
         bots: join(dataDir, 'bots.json'),
-        apiKeys: join(dataDir, 'api-keys.json'),
+        botEnvs: join(dataDir, 'bot-env.json'),
         runs: join(dataDir, 'runs'),
         aiThreads: join(dataDir, 'ai-threads.json'),
     };
@@ -151,19 +152,19 @@ export function createBotsStorage(dataDir: string) {
                 value,
             });
         },
-        async readApiKeys() {
+        async readBotEnvs() {
             return (
                 (await readStored({
-                    path: paths.apiKeys,
-                    shape: storedApiKeysShape,
+                    path: paths.botEnvs,
+                    shape: storedBotEnvsShape,
                 })) || {
-                    keys: [],
+                    bots: [],
                 }
             );
         },
-        async writeApiKeys(value: Readonly<StoredApiKeys>) {
+        async writeBotEnvs(value: Readonly<StoredBotEnvs>) {
             await writeStored({
-                path: paths.apiKeys,
+                path: paths.botEnvs,
                 value,
                 mode: 0o600,
             });

@@ -24,6 +24,7 @@ import {assertWrap, check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
     getObjectTypedEntries,
+    getObjectTypedKeys,
     log,
     omitObjectKeys,
     shellQuote,
@@ -57,7 +58,7 @@ import {
 import {
     createBotsStorage,
     type StoredAiThreads,
-    type StoredApiKeys,
+    type StoredBotEnvs,
     type StoredBots,
 } from './bots-storage.js';
 
@@ -166,19 +167,19 @@ export default definePluginServer({
         const storage = createBotsStorage(dataDir);
         const [
             storedBots,
-            storedApiKeys,
+            storedBotEnvs,
             storedRuns,
             storedAiThreads,
         ] = await Promise.all([
             storage.readBots(),
-            storage.readApiKeys(),
+            storage.readBotEnvs(),
             storage.readAllRuns(),
             storage.readAiThreads(),
         ]);
 
         const state: {
             stored: StoredBots;
-            apiKeys: StoredApiKeys;
+            botEnvs: StoredBotEnvs;
             /** Newest first, by bot id. */
             runs: Map<string, BotRun[]>;
             aiThreads: StoredAiThreads['threads'];
@@ -211,11 +212,11 @@ export default definePluginServer({
                 Promise<Readonly<{folder: string; scope: string; sessionId: string}>>
             >;
             isStopped: boolean;
-            /** Removes the API key reader from the Build that last got it. */
+            /** Removes the environment variable reader from the Build that last got it. */
             unregisterThreadOwner: (() => void) | undefined;
         } = {
             stored: storedBots,
-            apiKeys: storedApiKeys,
+            botEnvs: storedBotEnvs,
             runs: storedRuns,
             aiThreads: storedAiThreads.threads,
             stoppedAiThreads: new Map(),
@@ -343,8 +344,8 @@ export default definePluginServer({
             });
         }
 
-        function readApiKey(botId: string) {
-            return state.apiKeys.keys.find((key) => key.botId === botId)?.apiKey;
+        function readBotEnv(botId: string) {
+            return state.botEnvs.bots.find((stored) => stored.botId === botId)?.env || {};
         }
 
         function readApproval({repoPath, hash}: Readonly<{repoPath: string; hash: string}>) {
@@ -422,7 +423,7 @@ export default definePluginServer({
                 defaultLimits: bot.entry.limits || undefined,
                 loadError: bot.entry.error || undefined,
                 settings: readSettings(bot.botId),
-                hasApiKey: !!readApiKey(bot.botId),
+                env: readBotEnv(bot.botId),
                 state: findBotState(bot.botId),
                 nextRunAt: findNextRunAt({
                     repo,
@@ -579,8 +580,8 @@ export default definePluginServer({
             if (!goneBotIds.length) {
                 return;
             }
-            state.apiKeys = {
-                keys: state.apiKeys.keys.filter((key) => !goneBotIds.includes(key.botId)),
+            state.botEnvs = {
+                bots: state.botEnvs.bots.filter((stored) => !goneBotIds.includes(stored.botId)),
             };
             state.aiThreads = state.aiThreads.filter(
                 (thread) => !goneBotIds.includes(thread.botId),
@@ -591,7 +592,7 @@ export default definePluginServer({
                 state.runs.delete(botId);
             });
             await Promise.all([
-                storage.writeApiKeys(state.apiKeys),
+                storage.writeBotEnvs(state.botEnvs),
                 storage.writeAiThreads({
                     threads: state.aiThreads,
                 }),
@@ -858,6 +859,7 @@ export default definePluginServer({
                         token: activeRun.token,
                         runId,
                         ai: readSettings(botId).ai,
+                        env: readBotEnv(botId),
                     } satisfies BotRunFile),
                     mode: 0o600,
                 });
@@ -932,7 +934,7 @@ export default definePluginServer({
                 await waitForPlugin(buildExportsKey)
             )?.registerThreadOwner({
                 pluginId: botsPluginId,
-                readApiKey,
+                readEnv: readBotEnv,
             });
         }
 
@@ -1386,29 +1388,28 @@ export default definePluginServer({
             handlers: runHandlers,
         });
 
-        /** Clears the key when `apiKey` is undefined. */
-        async function saveApiKey({
+        async function saveBotEnv({
             botId,
-            apiKey,
+            env,
         }: Readonly<{
             botId: string;
-            apiKey: string | undefined;
+            env: Readonly<Record<string, string>>;
         }>) {
-            state.apiKeys = {
-                keys: [
-                    ...state.apiKeys.keys.filter((key) => key.botId !== botId),
-                    ...(apiKey
+            state.botEnvs = {
+                bots: [
+                    ...state.botEnvs.bots.filter((stored) => stored.botId !== botId),
+                    ...(getObjectTypedKeys(env).length
                         ? [
                               {
                                   botId,
-                                  apiKey,
+                                  env,
                               },
                           ]
                         : []),
                 ],
             };
             emitStateChanged();
-            await storage.writeApiKeys(state.apiKeys);
+            await storage.writeBotEnvs(state.botEnvs);
         }
 
         const calls: PluginCallHandlers<typeof botsApi> = {
@@ -1473,7 +1474,7 @@ export default definePluginServer({
                 await queueDiscovery(true);
                 return {};
             },
-            async updateBotSettings({botId, settings, apiKey}) {
+            async updateBotSettings({botId, settings, env}) {
                 requireBot(botId);
                 await saveStoredBots({
                     ...state.stored,
@@ -1485,20 +1486,12 @@ export default definePluginServer({
                         },
                     ],
                 });
-                if (apiKey) {
-                    await saveApiKey({
+                if (env) {
+                    await saveBotEnv({
                         botId,
-                        apiKey,
+                        env,
                     });
                 }
-                return {};
-            },
-            async setApiKey({botId, apiKey}) {
-                requireBot(botId);
-                await saveApiKey({
-                    botId,
-                    apiKey: apiKey || undefined,
-                });
                 return {};
             },
             async runNow({botId}) {
