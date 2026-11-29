@@ -1,0 +1,57 @@
+<!DOCTYPE html><html class="default" lang="en" data-base="./"><head><meta charset="utf-8"/><meta http-equiv="x-ua-compatible" content="IE=edge"/><title>@agent-storm/config - v0.11.0</title><meta name="description" content="Documentation for @agent-storm/config"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="assets/style.css?cache=1795961326452"/><link rel="stylesheet" href="assets/highlight.css?cache=1795961326452"/><script defer src="assets/main.js?cache=1795961326452"></script><script async src="assets/icons.js?cache=1795961326452" id="tsd-icons-script"></script><script async src="assets/search.js?cache=1795961326452" id="tsd-search-script"></script><script async src="assets/navigation.js?cache=1795961326452" id="tsd-nav-script"></script></head><body><script>document.documentElement.dataset.theme = localStorage.getItem("tsd-theme") || "os";document.body.style.display="none";setTimeout(() => window.app?app.showPage():document.body.style.removeProperty("display"),500)</script><header class="tsd-page-toolbar">
+<div class="tsd-toolbar-contents container"><a href="index.html" class="title">@agent-storm/config - v0.11.0</a>
+<div id="tsd-toolbar-links"><a href="/agent-storm/">Agent Storm</a><a href="/agent-storm/docs/">Docs</a></div><button id="tsd-search-trigger" class="tsd-widget" aria-label="Search"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><use href="assets/icons.svg#icon-search"></use></svg></button><dialog id="tsd-search" aria-label="Search"><input role="combobox" id="tsd-search-input" aria-controls="tsd-search-results" aria-autocomplete="list" aria-expanded="true" autocapitalize="off" autocomplete="off" placeholder="Search the docs" maxLength="100"/>
+<ul role="listbox" id="tsd-search-results"></ul>
+<div id="tsd-search-status" aria-live="polite" aria-atomic="true">
+<div>Preparing search index...</div></div></dialog><a href="#" class="tsd-widget menu" id="tsd-toolbar-menu-trigger" data-toggle="menu" aria-label="Menu"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><use href="assets/icons.svg#icon-menu"></use></svg></a></div></header>
+<div class="container container-main">
+<div class="col-content">
+<div class="tsd-page-title">
+<h1>@agent-storm/config - v0.11.0</h1></div>
+<div class="tsd-panel tsd-typography"><h1 id="agent-stormconfig" class="tsd-anchor-link">@agent-storm/config<a href="#agent-stormconfig" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h1>
+<p>The type, schema, and file path of a repo's <a href="https://github.com/electrovir/agent-storm">Agent Storm</a> config.</p>
+<h2 id="install" class="tsd-anchor-link">Install<a href="#install" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h2>
+<pre><code class="sh"><span class="hl-0">npm</span><span class="hl-1"> </span><span class="hl-2">i</span><span class="hl-1"> </span><span class="hl-3">-D</span><span class="hl-1"> </span><span class="hl-2">@agent-storm/config</span>
+</code><button type="button">Copy</button></pre>
+
+<h2 id="usage" class="tsd-anchor-link">Usage<a href="#usage" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h2>
+<p>A repo's config lives in <code>.agent-storm/agent-storm.config.ts</code> (or <code>.js</code>, <code>.json</code>, <code>.yaml</code>, <code>.toml</code>). It holds the repo's folder settings and, at the repo root, its bots (see <a href="https://www.npmjs.com/package/@agent-storm/bot"><code>@agent-storm/bot</code></a>).</p>
+<pre><code class="TypeScript"><span class="hl-4">import</span><span class="hl-1"> {</span><span class="hl-5">defineAgentStormConfig</span><span class="hl-1">} </span><span class="hl-4">from</span><span class="hl-1"> </span><span class="hl-2">&#39;@agent-storm/config&#39;</span><span class="hl-1">;</span><br/><br/><span class="hl-4">export</span><span class="hl-1"> </span><span class="hl-4">default</span><span class="hl-1"> </span><span class="hl-0">defineAgentStormConfig</span><span class="hl-1">({</span><br/><span class="hl-1">    </span><span class="hl-5">reviewSkill:</span><span class="hl-1"> </span><span class="hl-2">&#39;/review-branch local&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">    </span><span class="hl-5">postWorktreeCmd:</span><span class="hl-1"> </span><span class="hl-2">&#39;npm ci&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">});</span>
+</code><button type="button">Copy</button></pre>
+
+<p>Agent Storm doesn't read a TS or JS config until you approve it in Settings, since reading it runs its code. A JSON, YAML, or TOML config applies right away, except for the commands it sets (<code>postWorktreeCmd</code> and <code>review.initCmd</code>), which also wait for approval.</p>
+<h2 id="read-a-folders-settings" class="tsd-anchor-link">Read a folder's settings<a href="#read-a-folders-settings" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h2>
+<p><code>agent-storm-config</code> prints the folder settings that apply in the current folder as JSON, for tools that run without Agent Storm, such as Agent Storm's skills in plain Claude Code:</p>
+<pre><code class="sh"><span class="hl-0">npx</span><span class="hl-1"> </span><span class="hl-3">--yes</span><span class="hl-1"> </span><span class="hl-3">--package=@agent-storm/config@latest</span><span class="hl-1"> </span><span class="hl-2">agent-storm-config</span>
+</code><button type="button">Copy</button></pre>
+
+<pre><code class="json"><span class="hl-1">{</span><br/><span class="hl-1">    </span><span class="hl-10">&quot;configPaths&quot;</span><span class="hl-1">: [</span><span class="hl-2">&quot;/repo/.agent-storm/agent-storm.config.yaml&quot;</span><span class="hl-1">],</span><br/><span class="hl-1">    </span><span class="hl-10">&quot;postWorktreeCmd&quot;</span><span class="hl-1">: </span><span class="hl-2">&quot;npm ci&quot;</span><span class="hl-1">,</span><br/><span class="hl-1">    </span><span class="hl-10">&quot;reviewSkill&quot;</span><span class="hl-1">: </span><span class="hl-2">&quot;/review-branch local&quot;</span><span class="hl-1">,</span><br/><span class="hl-1">    </span><span class="hl-10">&quot;skippedConfigPaths&quot;</span><span class="hl-1">: []</span><br/><span class="hl-1">}</span>
+</code><button type="button">Copy</button></pre>
+
+<p>Each setting comes from the nearest config file that sets it, and is empty when none does. It never runs a TS or JS config, since it has no way to ask for approval the way Agent Storm does. It lists those files in <code>skippedConfigPaths</code> instead. The commands it prints come from the repo unapproved, so show them to the user before running them.</p>
+</div></div>
+<div class="col-sidebar">
+<div class="page-menu">
+<div class="tsd-navigation settings">
+<details class="tsd-accordion"><summary class="tsd-accordion-summary"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="assets/icons.svg#icon-chevronDown"></use></svg>
+<h3>Settings</h3></summary>
+<div class="tsd-accordion-details">
+<div class="tsd-filter-visibility"><span class="settings-label">Member Visibility</span>
+<ul id="tsd-filter-options">
+<li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-protected" name="protected"/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>Protected</span></label></li>
+<li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-inherited" name="inherited" checked/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>Inherited</span></label></li></ul></div>
+<div class="tsd-theme-toggle"><label class="settings-label" for="tsd-theme">Theme</label><select id="tsd-theme"><option value="os">OS</option><option value="light">Light</option><option value="dark">Dark</option></select></div></div></details></div>
+<details open class="tsd-accordion tsd-page-navigation"><summary class="tsd-accordion-summary"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="assets/icons.svg#icon-chevronDown"></use></svg>
+<h3>On This Page</h3></summary>
+<div class="tsd-accordion-details"><a href="#agent-stormconfig"><span>@agent-<wbr/>storm/config</span></a>
+<ul>
+<li><a href="#install"><span>Install</span></a></li>
+<li><a href="#usage"><span>Usage</span></a></li>
+<li><a href="#read-a-folders-settings"><span>Read a folder&#39;s settings</span></a></li></ul></div></details></div>
+<div class="site-menu">
+<nav id="tsd-sidebar-links" class="tsd-navigation"><a href="/agent-storm/" class="tsd-nav-link">Agent Storm</a><a href="/agent-storm/docs/" class="tsd-nav-link">Docs</a></nav>
+<nav class="tsd-navigation"><a href="modules.html">@agent-storm/config - v0.11.0</a>
+<ul class="tsd-small-nested-navigation" id="tsd-nav-container">
+<li>Loading...</li></ul></nav></div></div></div><footer>
+<p class="tsd-generator">Generated using <a href="https://typedoc.org/" target="_blank">TypeDoc</a></p></footer>
+<div class="overlay"></div></body></html>
