@@ -1,0 +1,43 @@
+{
+    "name": "@agent-storm/landing",
+    "version": "0.10.0",
+    "private": true,
+    "description": "The Agent Storm GitHub Pages site: the landing page and every published package's API docs.",
+    "homepage": "https://github.com/electrovir/agent-storm",
+    "bugs": {
+        "url": "https://github.com/electrovir/agent-storm/issues"
+    },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/electrovir/agent-storm.git"
+    },
+    "license": "(MIT OR CC0-1.0)",
+    "author": {
+        "name": "electrovir",
+        "url": "https://github.com/electrovir"
+    },
+    "sideEffects": false,
+    "type": "module",
+    "scripts": {
+        "build": "virmator frontend build",
+        "compile": "virmator compile",
+        "start": "virmator frontend",
+        "test": "exit 0;"
+    },
+    "dependencies": {
+        "@augment-vir/assert": "^32.7.1",
+        "@augment-vir/common": "^32.7.1",
+        "date-vir": "^9.4.1",
+        "element-vir": "^27.0.2",
+        "url-vir": "^2.2.2",
+        "vira": "^33.18.0"
+    },
+    "devDependencies": {
+        "@augment-vir/node": "^32.7.1",
+        "typescript": "^7.0.2",
+        "vite": "^8.3.8"
+    },
+    "engines": {
+        "node": ">=22"
+    }
+}

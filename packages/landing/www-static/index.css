@@ -1,0 +1,19 @@
+@font-face {
+    font-family: 'Instrument Sans';
+    src: url('fonts/instrument-sans.woff2') format('woff2');
+    font-weight: 400 700;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'Barlow Condensed';
+    src: url('fonts/barlow-condensed-bold.woff2') format('woff2');
+    font-weight: 700;
+    font-display: swap;
+}
+
+html,
+body {
+    margin: 0;
+    padding: 0;
+}

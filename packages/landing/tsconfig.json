@@ -1,0 +1,18 @@
+{
+    "compilerOptions": {
+        "outDir": "./dist/",
+        "rootDir": "./src/",
+        "types": [
+            "vite/client"
+        ]
+    },
+    "exclude": [
+        "./configs/",
+        "./coverage/",
+        "./dist-*/",
+        "./dist/",
+        "./node_modules/",
+        "eslint.config.ts"
+    ],
+    "extends": "../../configs/tsconfig.base.json"
+}
