@@ -223,24 +223,24 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
      * working again or its status flickering between GitHub lookups doesn't end that review.
      */
     const notifiedReviewUrls = new Map<string, string>();
+    /** Threads with unfinished follow-up work and their working snapshot before a held finish. */
+    const heldThreads = new Map<
+        string,
+        Readonly<{
+            releases: ReadonlyArray<() => void>;
+            workingThread: NotifierThread | undefined;
+        }>
+    >();
     /**
-     * Threads whose finish waits on `releaseFinish`, each with how it looked while still working
-     * once it has stopped.
-     */
-    const heldThreads = new Map<string, NotifierThread | undefined>();
-    /**
-     * Sidebar threads whose finish waits on other AI work their sidebar row still spins for, each
-     * with how it looked while still working.
+     * Sidebar threads whose finish waits on another thread's work, each with how it looked while
+     * still working.
      */
     const waitingFinishes = new Map<string, NotifierThread>();
     const notifierState = {
         isSeeded: false,
     };
 
-    /**
-     * Whether the sidebar row of `thread` still spins for a side chat of it, or for an AI Review,
-     * AI Watch, or pane AI Chat tab in its folder.
-     */
+    /** A companion can report idle while after-turn actions or session recovery still run. */
     function hasWorkingCompanion(thread: NotifierThread) {
         return (
             sidebarThreadOrigins.includes(thread.origin) &&
@@ -249,7 +249,7 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
             ].some((other) => {
                 return (
                     other.id !== thread.id &&
-                    isThreadWorking(other) &&
+                    (isThreadWorking(other) || heldThreads.has(other.id)) &&
                     (other.parentThreadId === thread.id ||
                         (other.cwd === thread.cwd &&
                             other.origin !== ThreadOrigin.SideChat &&
@@ -267,6 +267,7 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
             waitingFinishes.set(thread.id, workingThread);
             return;
         }
+        waitingFinishes.delete(thread.id);
         const notification = findThreadNotification({
             previous: workingThread,
             thread,
@@ -280,8 +281,7 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
     function sendWaitingFinishes() {
         waitingFinishes.forEach((workingThread, threadId) => {
             const thread = threads.get(threadId);
-            if (thread && !hasWorkingCompanion(thread)) {
-                waitingFinishes.delete(threadId);
+            if (thread && !heldThreads.has(threadId)) {
                 sendFinish({
                     workingThread,
                     thread,
@@ -348,7 +348,12 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
             folders: ReadonlyArray<NotifierFolder>;
         }>) {
             seedThreads.forEach((thread) => threads.set(thread.id, thread));
-            seedFolders.forEach((folder) => folders.set(folder.path, folder));
+            /** A folder's PR can change while the startup thread list is still loading. */
+            seedFolders.forEach((folder) => {
+                if (!folders.has(folder.path)) {
+                    folders.set(folder.path, folder);
+                }
+            });
             folders.forEach((folder) => checkFolder(folder.path));
             notifierState.isSeeded = true;
         },
@@ -363,18 +368,25 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
                 thread,
                 threads: threads.values(),
             });
-            const isHeld = heldThreads.has(thread.id);
-            if (isHeld && isThreadWorking(thread)) {
-                heldThreads.set(thread.id, undefined);
+            const hold = heldThreads.get(thread.id);
+            const isWorking = isThreadWorking(thread);
+            if (hold && isWorking) {
+                heldThreads.set(thread.id, {
+                    ...hold,
+                    workingThread: undefined,
+                });
             }
-            if (thread.status !== ThreadStatus.Idle || isThreadWorking(thread)) {
+            if (thread.status !== ThreadStatus.Idle || isWorking) {
                 waitingFinishes.delete(thread.id);
             }
             const isFinish =
                 !!notification &&
                 notification.type !== buildNotificationTypes[BuildNotificationName.NeedsAttention];
-            if (isHeld && isFinish) {
-                heldThreads.set(thread.id, previous);
+            if (hold && isFinish) {
+                heldThreads.set(thread.id, {
+                    ...hold,
+                    workingThread: previous,
+                });
             } else if (isFinish && previous) {
                 sendFinish({
                     workingThread: previous,
@@ -389,27 +401,45 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
                 checkFolder(previous.cwd);
             }
         },
-        /**
-         * Holds the finish notification of a thread whose turn ending may not end its work, such as
-         * one an after-turn action moves and sends a continuation, until `releaseFinish`.
-         */
+        /** The returned function releases just this hold and can safely be called again. */
         holdFinish(threadId: string) {
-            heldThreads.set(threadId, heldThreads.get(threadId));
-        },
-        /** Sends the finish `holdFinish` held, unless the thread has worked again since. */
-        releaseFinish(threadId: string) {
-            const workingThread = heldThreads.get(threadId);
-            const wasHeld = heldThreads.delete(threadId);
-            const thread = threads.get(threadId);
-            if (workingThread && thread?.status === ThreadStatus.Idle) {
-                sendFinish({
-                    workingThread,
-                    thread,
-                });
-            }
-            if (wasHeld && thread) {
+            function release() {
+                const hold = heldThreads.get(threadId);
+                if (!hold?.releases.includes(release)) {
+                    return;
+                }
+                const releases = hold.releases.filter((pending) => pending !== release);
+                if (releases.length) {
+                    heldThreads.set(threadId, {
+                        ...hold,
+                        releases,
+                    });
+                    return;
+                }
+                heldThreads.delete(threadId);
+                const thread = threads.get(threadId);
+                if (!thread) {
+                    return;
+                }
+                if (hold.workingThread && thread.status === ThreadStatus.Idle) {
+                    sendFinish({
+                        workingThread: hold.workingThread,
+                        thread,
+                    });
+                }
+                sendWaitingFinishes();
                 checkFolder(thread.cwd);
             }
+
+            const hold = heldThreads.get(threadId);
+            heldThreads.set(threadId, {
+                workingThread: hold?.workingThread,
+                releases: [
+                    ...(hold?.releases || []),
+                    release,
+                ],
+            });
+            return release;
         },
         forgetThread(threadId: string) {
             const previous = threads.get(threadId);
@@ -423,7 +453,9 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
         },
         observeFolder(folder: NotifierFolder) {
             folders.set(folder.path, folder);
-            checkFolder(folder.path);
+            if (notifierState.isSeeded) {
+                checkFolder(folder.path);
+            }
         },
     };
 }

@@ -8,23 +8,26 @@ disable-model-invocation: true
 
 # Open PR
 
+Only a person typing this skill's command, or a bot whose code sends it, may start this skill. Never start it on your own judgment, even when the work looks like a fit: do the work without it and leave worktrees, commits, and PRs to the user. A continuation prompt or thread message that a run of these skills wrote carries on that run, so following it is fine.
+
 The user invoking this skill is the explicit instruction for committing the branch's uncommitted work, pushing the branch, opening its PR, and editing that PR's body and assignee. It sanctions no other git write.
 
 Stop before Step 1 when the current branch is the repo's default branch (`git rev-parse --abbrev-ref origin/HEAD`) or already has an open PR (`gh pr view --json url,state`), and say which.
 
 ## Step 1: Review and fix
 
-Find the repo's review skill: the `reviewSkill` of this thread's folder in Agent Storm's `list_folders`, a slash command with any arguments. When it is set, invoke the skill it names with those arguments. It may apply fixes itself and report the rest. Then fix everything its report left open, including any validation failure. Drop a finding only after verifying it is wrong, and say why in one line. When no review skill is set, or Agent Storm's tools are unavailable, skip the review.
+Find the repo's review skill, a slash command with any arguments: the `reviewSkill` of this thread's folder in Agent Storm's `list_folders`, or without Agent Storm's tools, the `reviewSkill` in the JSON that `npx --yes --package=@agent-storm/config@latest agent-storm-config` prints when run in the repo. When it is set, invoke the skill it names with those arguments. It may apply fixes itself and report the rest. Then fix everything its report left open, including any validation failure. Drop a finding only after verifying it is wrong, and say why in one line. When no review skill is set, skip the review.
 
 Abort when any of these is true, leaving every edit in the working tree and committing nothing:
 
 -   A security hole, or suspected secrets or personal data (masked, never raw).
 -   A migration that destroys data.
--   A fix that needs a redesign, deletes or reverses the author's own change, or changes behavior the author must decide (concurrency, data flow, which id a call site passes).
 -   A requirement of the linked ticket reported as not addressed or partial.
 -   The type check or a test still failing after a fix you cannot make pass without guessing.
 
-On abort, list each major issue with `path:line` and the decision it needs, then stop.
+On abort, list each major issue with `path:line`, then stop.
+
+A fix that needs a redesign, deletes or reverses the author's own change, or changes behavior the author must decide (concurrency, data flow, which id a call site passes) is a question for the user, not an abort. Ask every such question with the question tool (such as `AskUserQuestion`) before committing, and apply the answers. Never open a PR with a decision still open, and never put questions, open decisions, or a `Needs author decision` list in the PR body: the PR is not where the user answers them.
 
 ## Step 2: Commit
 

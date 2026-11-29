@@ -141,6 +141,13 @@ function createTestContext(
             });
             return Promise.resolve(ApprovalDecision.Approve);
         },
+        askQuestions(request) {
+            requests.push({
+                call: 'askQuestions',
+                request,
+            });
+            return Promise.resolve(true);
+        },
         showImages(request) {
             requests.push({
                 call: 'showImages',
@@ -214,6 +221,7 @@ describe('create_thread', () => {
                     runtimeMode: baseThread.runtimeMode,
                     text: 'Fix the build.',
                     isInWorktree: false,
+                    isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
                     isSidebarThread: true,
@@ -248,6 +256,7 @@ describe('create_thread', () => {
                     runtimeMode: baseThread.runtimeMode,
                     text: 'Fix the build.',
                     isInWorktree: false,
+                    isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
                     isSidebarThread: true,
@@ -326,6 +335,84 @@ describe('send_to_thread', () => {
                 matchMessage: 'asks the user less',
             },
         );
+    });
+});
+
+describe('ask_user', () => {
+    const question = {
+        header: 'Apply',
+        question: 'Apply the patch?',
+        options: [
+            {
+                label: 'Apply',
+                description: 'Copy it into the live checkout.',
+            },
+            {
+                label: 'Skip',
+                description: 'Leave the live checkout alone.',
+            },
+        ],
+    };
+
+    it('shows the questions without waiting for answers', async () => {
+        const {context, requests} = createTestContext();
+        const result = await runTool({
+            name: 'ask_user',
+            input: {
+                questions: [
+                    question,
+                ],
+            },
+            context,
+        });
+        assert.deepEquals(
+            {
+                ok: assertWrap.hasKey(result, 'ok').ok,
+                requests,
+            },
+            {
+                ok: true,
+                requests: [
+                    {
+                        call: 'askQuestions',
+                        request: {
+                            threadId: baseThread.id,
+                            questions: [
+                                {
+                                    ...question,
+                                    isMultiSelect: false,
+                                    options: question.options.map((option) => {
+                                        return {
+                                            ...option,
+                                            preview: '',
+                                        };
+                                    }),
+                                },
+                            ],
+                        },
+                    },
+                ],
+            },
+        );
+    });
+
+    it('tells the agent to decide for itself when nobody watches the thread', async () => {
+        const {context} = createTestContext();
+        const result = await runTool({
+            name: 'ask_user',
+            input: {
+                questions: [
+                    question,
+                ],
+            },
+            context: {
+                ...context,
+                askQuestions() {
+                    return Promise.resolve(false);
+                },
+            },
+        });
+        assert.isFalse(assertWrap.hasKey(result, 'ok').ok);
     });
 });
 
@@ -608,7 +695,6 @@ describe('move_to_worktree', () => {
                                 text: 'Fix the login page.',
                                 isInWorktree: true,
                                 branchName: 'eng-12-fix-login',
-                                isOpenWorktreeSkillSkipped: true,
                                 isStartAwaited: true,
                                 isSidebarThread: true,
                             },

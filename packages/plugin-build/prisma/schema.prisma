@@ -119,11 +119,18 @@ model Thread {
   parentThreadId      String?
   /// JSON of how a plugin's `startPluginThread` started the thread: the plugin and its owner (such as a bot) that give the provider's API key, and the variables set on the provider.
   pluginLaunch        String?
+  /// The saved auth method the provider logs in with. Null to use the folder's default, then the global default.
+  authMethodId        String?
+  /// A hash of the credentials the thread's provider process started with. A running process keeps the login it started with, so a different hash means it must restart to log in with the thread's current auth method. Null until a process starts.
+  processAuthKey      String?
+  /// The Agent Storm account that started the thread, the only account besides an admin that sees it. Null for a thread an admin owns: one made before accounts existed, or by the server's own work such as watch mode.
+  ownerUserId         String?
 
   items    ThreadItem[]
   requests ApprovalRequest[]
 
   @@index([deactivatedAt, updatedAt])
+  @@index([ownerUserId])
 }
 
 model ThreadItem {

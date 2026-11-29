@@ -1,4 +1,4 @@
-import {randomString, type PartialWithUndefined} from '@augment-vir/common';
+import {getObjectTypedKeys, randomString, type PartialWithUndefined} from '@augment-vir/common';
 import {isTabName, ThreadItemKind, type Thread, type ThreadItem} from '../build-api.js';
 
 const maxTitleLength = 60;
@@ -22,6 +22,8 @@ const promptMessageTags: Partial<Record<ThreadItemKind, string>> = {
     [ThreadItemKind.UserMessage]: 'user',
     [ThreadItemKind.AssistantMessage]: 'assistant',
 };
+
+export const titleMessageKinds = getObjectTypedKeys(promptMessageTags);
 
 /**
  * Asks a model to title a thread from its conversation: the first message and the latest few. With

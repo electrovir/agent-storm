@@ -6,6 +6,7 @@ import {aiChatPane} from './ui/elements/ai-chat-pane.js';
 import {buildActivity} from './ui/elements/build-activity.js';
 import {
     aiChatSettingsSection,
+    authDefaultsSettingsSection,
     folderSettingsSection,
     reviewModelSettingsSection,
 } from './ui/elements/build-settings-sections.js';
@@ -29,6 +30,7 @@ export const buildPlugin = definePlugin({
     settingsSections: [
         aiChatSettingsSection,
         folderSettingsSection,
+        authDefaultsSettingsSection,
         reviewModelSettingsSection,
     ],
     shortcutActions: getObjectTypedValues(composerShortcutActions),

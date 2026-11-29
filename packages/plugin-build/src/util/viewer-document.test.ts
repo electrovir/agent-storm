@@ -7,6 +7,13 @@ describe(buildMarkdownDocument.name, () => {
         assert.strictEquals(buildMarkdownDocument('# Title').includes('<h1>Title</h1>'), true);
     });
 
+    it('renders GFM tables', () => {
+        assert.strictEquals(
+            buildMarkdownDocument('| a | b |\n| --- | --- |\n| 1 | 2 |').includes('<td>1</td>'),
+            true,
+        );
+    });
+
     it('escapes raw HTML and drops script URLs', () => {
         const document = buildMarkdownDocument(
             '<script>alert(1)</script>\n\n[click](javascript:alert(1))',

@@ -1,0 +1,4 @@
+interface:
+    display_name: 'Start Worktree'
+policy:
+    allow_implicit_invocation: false

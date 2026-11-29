@@ -5,12 +5,12 @@ import {extractEventTarget} from '@augment-vir/web';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
-    LucideChevronDownIcon,
     LucideSearchIcon,
     LucideZapIcon,
     PopoverAnchor,
     PopoverTrigger,
     tooltip,
+    viraFormCssVars,
     ViraIcon,
     ViraMenuItem,
     ViraPopoverTrigger,
@@ -53,7 +53,6 @@ type PickerRow = Readonly<{
     model: Readonly<ProviderModel>;
 }>;
 
-const chevronIcon = createSizedIcon(LucideChevronDownIcon, 14);
 const searchIcon = createSizedIcon(LucideSearchIcon, 16);
 const zapIcon = createSizedIcon(LucideZapIcon, 14);
 const providers = getEnumValues(AiProvider);
@@ -146,10 +145,6 @@ export const VirAiChatModelPicker = defineAppElement<{
                 & ${ViraIcon} {
                     flex-shrink: 0;
                 }
-
-                & .chevron {
-                    opacity: 0.6;
-                }
             }
 
             .zap {
@@ -225,6 +220,14 @@ export const VirAiChatModelPicker = defineAppElement<{
             .efforts-column {
                 width: 192px;
                 flex-shrink: 0;
+
+                /**
+                 * With macOS set to always show scroll bars, a scroll bar here takes width from
+                 * the rows' highlight. The list is short enough that it doesn't need one.
+                 */
+                & .list {
+                    scrollbar-width: none;
+                }
             }
 
             .column-header {
@@ -232,6 +235,8 @@ export const VirAiChatModelPicker = defineAppElement<{
                 align-items: center;
                 justify-content: space-between;
                 gap: 8px;
+                /** The search input and the plain label otherwise size the columns' rows unevenly. */
+                height: 20px;
                 margin: 10px 12px 0;
                 padding-bottom: 6px;
                 border-bottom: 1px solid ${borderColor};
@@ -282,21 +287,17 @@ export const VirAiChatModelPicker = defineAppElement<{
             .list {
                 display: flex;
                 flex-direction: column;
-                gap: 2px;
-                padding: 8px 4px;
+                padding: 4px 0;
                 overflow-y: auto;
                 overscroll-behavior: contain;
                 min-height: 0;
             }
 
             ${ViraMenuItem} {
-                min-height: 28px;
-                border-radius: 4px;
                 font-size: 14px;
 
-                &:hover,
                 &[data-highlighted] {
-                    background-color: ${selectedBackground};
+                    background-color: ${viraFormCssVars['vira-form-selection-hover-color'].value};
                 }
 
                 & .option-provider {
@@ -638,11 +639,6 @@ export const VirAiChatModelPicker = defineAppElement<{
                               ></${ViraIcon}>
                           `
                         : nothing}
-                    <${ViraIcon.assign({
-                        icon: chevronIcon,
-                    })}
-                        class="chevron"
-                    ></${ViraIcon}>
                 </span>
                 ${state.isOpen
                     ? html`

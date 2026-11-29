@@ -10,6 +10,7 @@ import {
     ViewerFileStatus,
     ViewerFileType,
 } from '@agent-storm/common';
+import {planLimitsShape, UsageProvider} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
 
 export {
@@ -39,6 +40,111 @@ export const providerLabels: Record<AiProvider, string> = {
     [AiProvider.Claude]: 'Claude',
     [AiProvider.Codex]: 'Codex',
 };
+
+export const usageProviders: Readonly<Record<AiProvider, UsageProvider>> = {
+    [AiProvider.Claude]: UsageProvider.Claude,
+    [AiProvider.Codex]: UsageProvider.Codex,
+};
+
+/** A kind of saved credential a provider logs in with. */
+export enum AuthMethodKind {
+    ClaudeApiKey = 'claude-api-key',
+    /** A long-lived token from `claude setup-token`, which bills a Claude plan. */
+    ClaudeOauthToken = 'claude-oauth-token',
+    CodexApiKey = 'codex-api-key',
+}
+
+/**
+ * Whether a provider bills a plan or an API key, as `AGENT_STORM_AUTH_KIND` tells the agent. Agents
+ * in other repos match on these exact values.
+ */
+export enum AuthBilling {
+    ClaudePlan = 'claude-plan',
+    ClaudeApiKey = 'claude-api-key',
+    CodexPlan = 'codex-plan',
+    CodexApiKey = 'codex-api-key',
+}
+
+export const authMethodKinds: Readonly<
+    Record<
+        AuthMethodKind,
+        {
+            provider: AiProvider;
+            label: string;
+            /** Where to get the secret, shown while adding one. */
+            secretHint: string;
+            /** The provider's environment variable the secret goes in. */
+            envName: string;
+            billing: AuthBilling;
+        }
+    >
+> = {
+    [AuthMethodKind.ClaudeApiKey]: {
+        provider: AiProvider.Claude,
+        label: 'API key',
+        secretHint: 'An API key from the Claude Console, billed per token.',
+        envName: 'ANTHROPIC_API_KEY',
+        billing: AuthBilling.ClaudeApiKey,
+    },
+    [AuthMethodKind.ClaudeOauthToken]: {
+        provider: AiProvider.Claude,
+        label: 'Plan token',
+        secretHint:
+            'Sign in to the plan to use, or run `claude setup-token` and paste the token it prints.',
+        envName: 'CLAUDE_CODE_OAUTH_TOKEN',
+        billing: AuthBilling.ClaudePlan,
+    },
+    [AuthMethodKind.CodexApiKey]: {
+        provider: AiProvider.Codex,
+        label: 'API key',
+        secretHint: 'An API key from the OpenAI platform, billed per token.',
+        /**
+         * Codex reads `CODEX_API_KEY` first, so a thread's owner plugin that sets either variable
+         * still outranks this.
+         */
+        envName: 'OPENAI_API_KEY',
+        billing: AuthBilling.CodexApiKey,
+    },
+};
+
+/** A color an auth method shows in, named as Vira's theme colors are. */
+export enum AuthMethodColor {
+    Red = 'red',
+    Yellow = 'yellow',
+    Green = 'green',
+    Teal = 'teal',
+    Blue = 'blue',
+    Purple = 'purple',
+    Pink = 'pink',
+    Tan = 'tan',
+}
+
+/** A saved credential, without its secret, which never leaves the server. */
+export const authMethodShape = defineShape({
+    id: '',
+    name: '',
+    kind: enumShape(AuthMethodKind),
+    /** Unset shows it in the usual text color. */
+    color: nullableShape(enumShape(AuthMethodColor)),
+    /**
+     * Another Claude plan token's id, which a thread logging in with this one switches to when this
+     * plan's limit is reached, until the limit resets.
+     */
+    fallbackAuthMethodId: nullableShape(''),
+    /**
+     * When this plan token's limit resets, in epoch milliseconds, while threads log in with its
+     * fallback instead. Unset while its plan isn't spent.
+     */
+    planLimitResetsAt: nullableShape(0),
+});
+
+export type AuthMethod = typeof authMethodShape.runtimeType;
+
+/**
+ * Stands for the login the provider's CLI already has, so a thread or folder can opt out of a
+ * default auth method.
+ */
+export const providerLoginAuthMethodId = 'provider-login';
 
 /** What one entry in a thread's timeline shows. */
 export enum ThreadItemKind {
@@ -114,6 +220,16 @@ export const threadShape = defineShape({
     prUrl: nullableShape(''),
     /** The thread whose tabs hold a `SideChat` thread. */
     parentThreadId: nullableShape(''),
+    /**
+     * The auth method's id, or `providerLoginAuthMethodId`. Unset for the folder's default, then
+     * the global default.
+     */
+    authMethodId: nullableShape(''),
+    /**
+     * The Agent Storm account that started the thread, the only account besides an admin that sees
+     * it. Unset for a thread an admin owns.
+     */
+    ownerUserId: nullableShape(''),
     /** Messages the user sent in the thread. */
     userMessageCount: 0,
     /**
@@ -318,6 +434,12 @@ const threadResponseShape = defineShape({
     thread: threadShape,
 });
 
+const authMethodsResponseShape = defineShape({
+    authMethods: [
+        authMethodShape,
+    ],
+});
+
 /** The Build plugin's calls into its server part, and the events it pushes back. */
 export const buildApi = definePluginApi({
     pluginId: buildPluginId,
@@ -480,8 +602,8 @@ export const buildApi = definePluginApi({
                  */
                 title: nullableShape(''),
                 /**
-                 * Moves the thread into a new worktree, as `moveToWorktree` does, then sends `text`
-                 * to Agent Storm's `open-worktree` skill, which does the work and opens a PR.
+                 * Moves the thread into a new worktree, as `moveToWorktree` does, before sending
+                 * `text`.
                  */
                 isInWorktree: false,
                 /**
@@ -490,10 +612,10 @@ export const buildApi = definePluginApi({
                  */
                 branchName: nullableShape(''),
                 /**
-                 * With `isInWorktree`, sends `text` as it is instead of to the `open-worktree`
-                 * skill.
+                 * With `isInWorktree`, sends `text` to Agent Storm's `open-worktree` skill, which
+                 * does the work and opens a PR, instead of as it is.
                  */
-                isOpenWorktreeSkillSkipped: nullableShape(false),
+                isOpenWorktreeSkillUsed: nullableShape(false),
                 /**
                  * Waits for the worktree and the provider's start before replying, so the returned
                  * thread shows whether starting failed. Otherwise replies as soon as the thread and
@@ -512,6 +634,8 @@ export const buildApi = definePluginApi({
                 isSidebarThread: nullableShape(false),
                 /** Starts the thread flagged as a priority, as `setThreadPriority` would. */
                 isPriority: nullableShape(false),
+                /** As `setThreadAuthMethod` sets it. */
+                authMethodId: nullableShape(''),
             }),
             responseShape: threadResponseShape,
         },
@@ -634,6 +758,114 @@ export const buildApi = definePluginApi({
                 speedTier: nullableShape(''),
             }),
             responseShape: threadResponseShape,
+        },
+        /**
+         * Switches the credential the thread's provider logs in with. The provider restarts with it
+         * and resumes the conversation at the next message, or at the next turn when the thread is
+         * mid-turn.
+         */
+        setThreadAuthMethod: {
+            requestShape: defineShape({
+                threadId: '',
+                /** Unset for the folder's default, then the global default. */
+                authMethodId: nullableShape(''),
+            }),
+            responseShape: threadResponseShape,
+        },
+        listAuthMethods: {
+            requestShape: defineShape({}),
+            responseShape: authMethodsResponseShape,
+        },
+        addAuthMethod: {
+            requestShape: defineShape({
+                name: '',
+                kind: enumShape(AuthMethodKind),
+                secret: '',
+                /** As on {@link authMethodShape}. */
+                color: nullableShape(enumShape(AuthMethodColor)),
+                /** As on {@link authMethodShape}. */
+                fallbackAuthMethodId: nullableShape(''),
+            }),
+            responseShape: defineShape({
+                authMethod: authMethodShape,
+            }),
+        },
+        /**
+         * Renames an auth method and sets its color and fallback, unset for none, and replaces its
+         * secret when `secret` is set.
+         */
+        updateAuthMethod: {
+            requestShape: defineShape({
+                id: '',
+                name: '',
+                secret: nullableShape(''),
+                /** As on {@link authMethodShape}. */
+                color: nullableShape(enumShape(AuthMethodColor)),
+                /** As on {@link authMethodShape}. */
+                fallbackAuthMethodId: nullableShape(''),
+            }),
+            responseShape: okResponseShape,
+        },
+        /**
+         * A Claude plan token's plan usage. Answers from the latest reading while it is a few
+         * minutes old, and otherwise reads it again, which spends one token of the plan.
+         */
+        readAuthPlanLimits: {
+            requestShape: defineShape({
+                authMethodId: '',
+            }),
+            responseShape: planLimitsShape,
+        },
+        /** Threads and defaults that used it fall back to the next default. */
+        deleteAuthMethod: {
+            requestShape: defineShape({
+                id: '',
+            }),
+            responseShape: okResponseShape,
+        },
+        /**
+         * Runs `claude setup-token` for a new Claude plan token. The user signs in at `signInUrl`,
+         * `claudeSetupTokenDone` says how sign-in ended, and `addClaudeSetupToken` saves the token.
+         * The token never leaves the server.
+         */
+        startClaudeSetupToken: {
+            requestShape: defineShape({}),
+            responseShape: defineShape({
+                sessionId: '',
+                signInUrl: '',
+            }),
+        },
+        /** Passes on the code the sign-in page shows when it can't finish sign-in on its own. */
+        sendClaudeSetupTokenCode: {
+            requestShape: defineShape({
+                sessionId: '',
+                code: '',
+            }),
+            responseShape: okResponseShape,
+        },
+        /** Saves a finished sign-in's token as a new auth method. */
+        addClaudeSetupToken: {
+            requestShape: defineShape({
+                sessionId: '',
+                name: '',
+                /** As on {@link authMethodShape}. */
+                color: nullableShape(enumShape(AuthMethodColor)),
+                /** As on {@link authMethodShape}. */
+                fallbackAuthMethodId: nullableShape(''),
+            }),
+            responseShape: defineShape({
+                authMethod: authMethodShape,
+            }),
+        },
+        /**
+         * Stops a sign-in, or drops a finished one's unsaved token, without a
+         * `claudeSetupTokenDone`.
+         */
+        cancelClaudeSetupToken: {
+            requestShape: defineShape({
+                sessionId: '',
+            }),
+            responseShape: okResponseShape,
         },
         /**
          * Claude uses the new mode right away, even mid-turn. Codex uses it from the thread's next
@@ -780,6 +1012,19 @@ export const buildApi = definePluginApi({
         voiceOpenThread: defineShape({
             callId: '',
             threadId: '',
+        }),
+        /** An auth method was added, changed, or deleted. */
+        authMethodsChanged: authMethodsResponseShape,
+        /** A Claude plan token's plan usage was read. */
+        authPlanLimitsChanged: defineShape({
+            authMethodId: '',
+            planLimits: planLimitsShape,
+        }),
+        /** A `startClaudeSetupToken` sign-in finished, ready for `addClaudeSetupToken`, or failed. */
+        claudeSetupTokenDone: defineShape({
+            sessionId: '',
+            /** Empty on success. */
+            errorMessage: '',
         }),
         /** A thread's agent asked to show a file in a Viewer tab beside its chat. */
         showViewerFile: defineShape({

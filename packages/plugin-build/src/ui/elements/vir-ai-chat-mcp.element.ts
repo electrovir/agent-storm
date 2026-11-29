@@ -117,9 +117,9 @@ export const VirAiChatMcp = defineAppElement<{
             .chip {
                 display: inline-flex;
                 align-items: center;
-                gap: 6px;
+                justify-content: center;
+                width: 28px;
                 height: 28px;
-                padding: 0 8px 0 6px;
                 border-radius: 8px;
                 font-weight: 500;
                 white-space: nowrap;
@@ -585,6 +585,10 @@ export const VirAiChatMcp = defineAppElement<{
         const connectedCount =
             state.servers?.filter((server) => server.state === McpServerState.Connected).length ??
             0;
+        const triggerLabel =
+            state.servers && connectedCount < state.servers.length
+                ? `MCP servers: ${connectedCount} of ${state.servers.length} connected`
+                : 'MCP servers';
 
         /** Opens or closes the popover when the chat changes `isOpen`, such as for `/mcp`. */
         const popoverManager = state.popoverManager;
@@ -625,17 +629,12 @@ export const VirAiChatMcp = defineAppElement<{
                 <span
                     class="chip ${inputs.isOpen ? 'open' : ''}"
                     slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
-                    aria-label="MCP servers"
-                    ${tooltip('MCP servers')}
+                    aria-label=${triggerLabel}
+                    ${tooltip(triggerLabel)}
                 >
                     <${ViraIcon.assign({
                         icon: plugIcon,
                     })}></${ViraIcon}>
-                    <span>
-                        ${state.servers && connectedCount < state.servers.length
-                            ? `MCP ${connectedCount}/${state.servers.length}`
-                            : 'MCP'}
-                    </span>
                 </span>
                 ${inputs.isOpen
                     ? html`

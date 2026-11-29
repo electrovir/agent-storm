@@ -116,6 +116,39 @@ describe(findThreadNotification.name, () => {
 });
 
 describe(createThreadNotifier.name, () => {
+    it('uses a folder PR change received during startup when the thread finishes', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier((params) => sent.push(params));
+        notifier.observeFolder(reviewFolder);
+        notifier.seed({
+            threads: [
+                runningThread,
+            ],
+            folders: [
+                {
+                    ...reviewFolder,
+                    prStatus: PrStatus.AwaitingReview,
+                },
+            ],
+        });
+        const whileSeeding = sent.length;
+
+        notifier.observeThread(userThread);
+        assert.deepEquals(
+            {
+                whileSeeding,
+                types: sent.map(({type}) => type.id),
+            },
+            {
+                whileSeeding: 0,
+                types: [
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
+                    buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview].id,
+                ],
+            },
+        );
+    });
+
     it('holds a finish until after-turn work ends, and drops it if the thread runs again', () => {
         const sent: NotifyParams[] = [];
         const notifier = createThreadNotifier((params) => sent.push(params));
@@ -125,15 +158,15 @@ describe(createThreadNotifier.name, () => {
             ],
             folders: [],
         });
-        notifier.holdFinish(userThread.id);
+        const releaseFirstFinish = notifier.holdFinish(userThread.id);
         notifier.observeThread(userThread);
         notifier.observeThread(runningThread);
-        notifier.releaseFinish(userThread.id);
+        releaseFirstFinish();
         const afterContinuation = sent.length;
-        notifier.holdFinish(userThread.id);
+        const releaseNextFinish = notifier.holdFinish(userThread.id);
         notifier.observeThread(userThread);
         const whileHeld = sent.length;
-        notifier.releaseFinish(userThread.id);
+        releaseNextFinish();
         assert.deepEquals(
             [
                 afterContinuation,
@@ -200,6 +233,45 @@ describe(createThreadNotifier.name, () => {
         );
     });
 
+    it('waits for a companion to release its finish after reporting idle', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier((params) => sent.push(params));
+        const watchThread: NotifierThread = {
+            ...runningThread,
+            id: 'thread-2',
+            origin: ThreadOrigin.Watch,
+        };
+        notifier.seed({
+            threads: [
+                runningThread,
+                watchThread,
+            ],
+            folders: [],
+        });
+        notifier.observeThread(userThread);
+        const releaseFinish = notifier.holdFinish(watchThread.id);
+        notifier.observeThread({
+            ...watchThread,
+            status: ThreadStatus.Idle,
+        });
+        const whileHeld = sent.length;
+
+        releaseFinish();
+        releaseFinish();
+        assert.deepEquals(
+            {
+                whileHeld,
+                types: sent.map((params) => params.type.id),
+            },
+            {
+                whileHeld: 0,
+                types: [
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
+                ],
+            },
+        );
+    });
+
     it('waits for after-turn work before notifying that a worktree is ready for review', () => {
         const sent: NotifyParams[] = [];
         const notifier = createThreadNotifier((params) => sent.push(params));
@@ -217,14 +289,14 @@ describe(createThreadNotifier.name, () => {
                 reviewFolder,
             ],
         });
-        notifier.holdFinish(watchThread.id);
+        const releaseFinish = notifier.holdFinish(watchThread.id);
         notifier.observeThread({
             ...watchThread,
             status: ThreadStatus.Idle,
         });
         const whileHeld = sent.length;
 
-        notifier.releaseFinish(watchThread.id);
+        releaseFinish();
         assert.deepEquals(
             {
                 whileHeld,
@@ -233,6 +305,40 @@ describe(createThreadNotifier.name, () => {
             {
                 whileHeld: 0,
                 types: [
+                    buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview].id,
+                ],
+            },
+        );
+    });
+
+    it('waits for every overlapping hold before notifying that a thread and its worktree are ready', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier((params) => sent.push(params));
+        notifier.seed({
+            threads: [
+                runningThread,
+            ],
+            folders: [
+                reviewFolder,
+            ],
+        });
+        const releaseAfterTurn = notifier.holdFinish(userThread.id);
+        const releaseRecovery = notifier.holdFinish(userThread.id);
+        notifier.observeThread(userThread);
+        releaseAfterTurn();
+        releaseAfterTurn();
+        const whileHeld = sent.length;
+
+        releaseRecovery();
+        assert.deepEquals(
+            {
+                whileHeld,
+                types: sent.map((params) => params.type.id),
+            },
+            {
+                whileHeld: 0,
+                types: [
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
                     buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview].id,
                 ],
             },

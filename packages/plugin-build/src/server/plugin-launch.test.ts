@@ -1,6 +1,5 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {AiProvider} from '../build-api.js';
 import {parsePluginLaunch, serializePluginLaunch} from './plugin-launch.js';
 
 describe(parsePluginLaunch.name, () => {
@@ -8,7 +7,6 @@ describe(parsePluginLaunch.name, () => {
         const launch = {
             pluginId: 'bots',
             ownerId: 'bot-1',
-            provider: AiProvider.Codex,
             isUnattended: true,
             env: {
                 BOT_RUN: '1',
@@ -22,7 +20,6 @@ describe(parsePluginLaunch.name, () => {
                 JSON.stringify({
                     pluginId: 'bots',
                     ownerId: 'bot-1',
-                    provider: AiProvider.Codex,
                     env: [],
                 }),
             ).isUnattended,
@@ -33,7 +30,6 @@ describe(parsePluginLaunch.name, () => {
             parsePluginLaunch(
                 JSON.stringify({
                     pluginId: 'bots',
-                    provider: AiProvider.Codex,
                     env: [],
                 }),
             );

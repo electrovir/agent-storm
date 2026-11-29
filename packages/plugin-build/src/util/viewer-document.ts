@@ -1,4 +1,5 @@
 import {micromark} from 'micromark';
+import {gfm, gfmHtml} from 'micromark-extension-gfm';
 
 /**
  * Decodes the base64 the server sends. `atob` yields one character per byte, so the bytes are
@@ -30,7 +31,16 @@ export function buildMarkdownDocument(markdown: string) {
         'code{background:rgba(128,128,128,0.15);padding:0 4px;border-radius:3px}',
         'pre code{background:none;padding:0}',
         'blockquote{margin-left:0;padding-left:12px;border-left:3px solid rgba(128,128,128,0.4)}',
+        'table{border-collapse:collapse;display:block;overflow:auto}',
+        'th,td{padding:4px 10px;border:1px solid rgba(128,128,128,0.4)}',
         '</style>',
-        micromark(markdown),
+        micromark(markdown, {
+            extensions: [
+                gfm(),
+            ],
+            htmlExtensions: [
+                gfmHtml(),
+            ],
+        }),
     ].join('');
 }

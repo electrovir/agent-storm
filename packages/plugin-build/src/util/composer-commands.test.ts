@@ -3,6 +3,7 @@ import {describe, it} from '@augment-vir/test';
 import {ComposerCommandKind, ComposerCommandSource} from '../build-api.js';
 import {
     detectComposerTrigger,
+    findComposerCompletionHint,
     insertComposerCommand,
     listComposerMenuCommands,
     splitComposerCommandMentions,
@@ -194,6 +195,88 @@ describe(insertComposerCommand.name, () => {
                 text: 'use $review now',
                 cursor: 12,
             },
+        );
+    });
+});
+
+describe(findComposerCompletionHint.name, () => {
+    const trigger = {
+        kind: ComposerCommandKind.Command,
+        query: 'Re',
+        rangeStart: 0,
+        rangeEnd: 3,
+    };
+
+    it('finishes only a name the typed word starts, ignoring case', () => {
+        assert.deepEquals(
+            [
+                findComposerCompletionHint({
+                    text: '/Re now',
+                    trigger,
+                    command: createCommand('review', ComposerCommandKind.Command),
+                }),
+                findComposerCompletionHint({
+                    text: '/Re',
+                    trigger,
+                    command: createCommand('vir-review', ComposerCommandKind.Command),
+                }),
+            ],
+            [
+                {
+                    kept: '/Re',
+                    completion: 'view',
+                    isTypedWordKept: true,
+                },
+                undefined,
+            ],
+        );
+    });
+
+    it('replaces the typed word with any name, keeping the sign, when asked to', () => {
+        assert.deepEquals(
+            [
+                findComposerCompletionHint({
+                    text: '/Re',
+                    trigger,
+                    command: createCommand('vir-review', ComposerCommandKind.Command),
+                    replacesTypedWord: true,
+                }),
+                findComposerCompletionHint({
+                    text: '/',
+                    trigger: {
+                        ...trigger,
+                        query: '',
+                        rangeEnd: 1,
+                    },
+                    command: createCommand('review', ComposerCommandKind.Skill),
+                    replacesTypedWord: true,
+                }),
+            ],
+            [
+                {
+                    kept: '/',
+                    completion: 'vir-review',
+                    isTypedWordKept: false,
+                },
+                {
+                    kept: '$',
+                    completion: 'review',
+                    isTypedWordKept: false,
+                },
+            ],
+        );
+    });
+
+    it('shows nothing once the typed word is the whole name', () => {
+        assert.isUndefined(
+            findComposerCompletionHint({
+                text: '/review',
+                trigger: {
+                    ...trigger,
+                    rangeEnd: 7,
+                },
+                command: createCommand('review', ComposerCommandKind.Command),
+            }),
         );
     });
 });

@@ -2,6 +2,7 @@ import {assertWrap, check} from '@augment-vir/assert';
 import {
     arrayToObject,
     filterMap,
+    getObjectTypedEntries,
     getObjectTypedValues,
     groupArrayBy,
     removeDuplicates,
@@ -220,12 +221,18 @@ export function findTurnTimings({
         ),
     );
     return arrayToObject(turns, (turnItems) => {
-        const startedAt = Math.min(...turnItems.map((item) => item.createdAt));
+        const startedAt = turnItems.reduce(
+            (earliest, {createdAt}) => Math.min(earliest, createdAt),
+            Number.POSITIVE_INFINITY,
+        );
         return {
             key: assertWrap.isDefined(turnItems.at(-1)).id,
             value: {
                 startedAt,
-                endedAt: Math.max(startedAt, ...turnItems.map((item) => item.updatedAt)),
+                endedAt: turnItems.reduce(
+                    (latest, {updatedAt}) => Math.max(latest, updatedAt),
+                    startedAt,
+                ),
             } satisfies TurnTiming,
         };
     });
@@ -269,15 +276,19 @@ const workSummaries: Record<ThreadItemKind, ((count: number) => string) | undefi
  * ```
  */
 export function summarizeWork(items: ReadonlyArray<Readonly<ThreadItem>>) {
-    const kinds = removeDuplicates(items.map((item) => item.kind));
-    const summaries = kinds.flatMap((kind) => {
-        const summarize = workSummaries[kind];
-        return summarize
-            ? [
-                  summarize(items.filter((item) => item.kind === kind).length),
-              ]
-            : [];
-    });
+    const summaries = getObjectTypedEntries(
+        groupArrayBy(items, ({kind}) => kind, {
+            useRequired: true,
+        }),
+    ).flatMap(
+        ([
+            kind,
+            group,
+        ]) => {
+            const summarize = workSummaries[kind];
+            return summarize ? [summarize(group.length)] : [];
+        },
+    );
     const shown = summaries.slice(0, 2).join(', ');
     return summaries.length > 2 ? `${shown} +${summaries.length - 2} more` : shown;
 }

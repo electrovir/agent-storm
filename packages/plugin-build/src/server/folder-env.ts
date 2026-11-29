@@ -1,4 +1,4 @@
-import {extractErrorMessage, log, wrapInTry} from '@augment-vir/common';
+import {extractErrorMessage, log, typedObjectFromEntries, wrapInTry} from '@augment-vir/common';
 import {tracePerfSpan} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {spawn} from 'node:child_process';
@@ -194,16 +194,21 @@ export function parseFolderEnv(stdout: string) {
     if (markerIndex < 0) {
         throw new Error('The shell printed no environment.');
     }
-    return stdout
-        .slice(markerIndex + envMarker.length)
-        .split('\0')
-        .reduce<Record<string, string>>((env, entry) => {
-            const separatorIndex = entry.indexOf('=');
-            return separatorIndex > 0
-                ? {
-                      ...env,
-                      [entry.slice(0, separatorIndex)]: entry.slice(separatorIndex + 1),
-                  }
-                : env;
-        }, {});
+    return typedObjectFromEntries(
+        stdout
+            .slice(markerIndex + envMarker.length)
+            .split('\0')
+            .flatMap((entry) => {
+                const separatorIndex = entry.indexOf('=');
+                if (separatorIndex <= 0) {
+                    return [];
+                }
+                return [
+                    [
+                        entry.slice(0, separatorIndex),
+                        entry.slice(separatorIndex + 1),
+                    ] as const,
+                ];
+            }),
+    );
 }

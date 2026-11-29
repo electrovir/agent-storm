@@ -3,7 +3,6 @@ import {
     findNewThreadOrigin,
     type PluginThreadsTarget,
     type PluginThreadTarget,
-    sidebarThreadOrigins,
     ViewerFileStatus,
 } from '@agent-storm/common';
 // cspell:words unarchive unarchived unarchives unarchiving unpushed
@@ -12,22 +11,37 @@ import {
     type HostedProcessAttachment,
     type PluginCallHandlers,
 } from '@agent-storm/core/server';
-import {UsageProvider, UsageSource} from '@agent-storm/plugin-usage/src/usage-api.js';
-import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
-import {assertWrap, waitUntil} from '@augment-vir/assert';
 import {
+    type PlanLimits,
+    UsageAuthMethod,
+    UsageProvider,
+    UsageSource,
+} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
+import {assertWrap, check, waitUntil} from '@augment-vir/assert';
+import {
+    awaitedFilter,
     awaitedForEach,
     createCuid2,
     extractErrorMessage,
     log,
+    omitObjectKeys,
     type PartialWithUndefined,
     removeDuplicates,
     wrapPromiseInTimeout,
 } from '@augment-vir/common';
 import {gitTimeout, hasErrorCode, normalizePath, runCommand, tracePerfSpan} from 'agent-storm-util';
-import {convertDuration, createUtcFullDate, toJsDate} from 'date-vir';
-import {randomUUID} from 'node:crypto';
+import {
+    type AnyDuration,
+    convertDuration,
+    createFullDateInUserTimezone,
+    createUtcFullDate,
+    toJsDate,
+    toLocaleString,
+} from 'date-vir';
+import {createHash, randomUUID} from 'node:crypto';
 import {stat} from 'node:fs/promises';
+import {homedir} from 'node:os';
 import {checkValidShape} from 'object-shape-tester';
 import {
     aiChatTabLabel,
@@ -35,11 +49,14 @@ import {
     ApprovalDecision,
     ApprovalKind,
     type ApprovalRequest,
+    AuthMethodKind,
+    authMethodKinds,
     buildApi,
     busyThreadStatuses,
     type ComposerCommand,
     isTabName,
     providerLabels,
+    providerLoginAuthMethodId,
     type ProviderModel,
     RuntimeMode,
     ThreadItemKind,
@@ -49,20 +66,31 @@ import {
     threadShape,
     ThreadStatus,
     toThreadScope,
+    usageProviders,
 } from '../build-api.js';
+import {
+    isPlanSpent,
+    listAuthMethodCandidates,
+    pickAuthMethodId,
+    readAuthDefaults,
+    skipSpentPlans,
+} from '../util/auth-default-settings.js';
 import {
     type ModelDefault,
     readModelDefaults,
     resolveThreadModelDefault,
 } from '../util/model-default-settings.js';
 import {claudePluginName} from './agent-storm-skills.js';
-import {startAgentToolServer} from './agent-tool-server.js';
+import {findToolCallerOwner, startAgentToolServer} from './agent-tool-server.js';
 import {agentToolInstructions, agentTools} from './agent-tools.js';
+import {openAuthMethodStore, providerAuthEnvNames} from './auth-method-store.js';
 import {openBuildDatabase} from './build-database.js';
 import {convertBuildV1Worktrees} from './build-v1-conversion.js';
 import {checkChatImage, readChatImage} from './chat-images.js';
 import {createClaudeSessionStore} from './claude-session-store.js';
-import {buildContextHandoff} from './context-handoff.js';
+import {runClaudeSetupToken} from './claude-setup-token.js';
+import {readClaudeTokenPlanLimits} from './claude-token-plan-limits.js';
+import {buildContextHandoff, handoffMessageKinds} from './context-handoff.js';
 import {readFolderEnv} from './folder-env.js';
 import {openListingCache} from './listing-cache.js';
 import {applyMcpChange} from './mcp-control.js';
@@ -87,15 +115,25 @@ import {
     isPlaceholderWorktreeName,
     parseGeneratedTabName,
     parseGeneratedTitle,
+    titleMessageKinds,
 } from './thread-names.js';
 import {createThreadNotifier} from './thread-notifications.js';
-import {createThreadStore, interruptedTurnNotice} from './thread-store.js';
+import {askUserRequestIdPrefix, createThreadStore, interruptedTurnNotice} from './thread-store.js';
 import {readViewerFile} from './viewer-file.js';
 import {createVoiceCalls} from './voice-call.js';
 
 const ok = {
     ok: true,
 } as const;
+
+/**
+ * Tells the agent whether its provider bills a plan or an API key, as one of `claude-plan`,
+ * `claude-api-key`, `codex-plan`, or `codex-api-key` (an `AuthBilling`), such as to keep sensitive
+ * data away from a plan that may not handle it. Unset when Agent Storm can't tell: for
+ * `ANTHROPIC_AUTH_TOKEN` or a cloud provider's credentials, or when the provider's CLI can't report
+ * how it logs in.
+ */
+const authKindEnvName = 'AGENT_STORM_AUTH_KIND';
 
 /** Prefixes a thread's id to name its provider process in the daemon. */
 const hostedProcessIdPrefix = 'build:';
@@ -119,11 +157,6 @@ function readPrefixedThreadIds({
 const openWorktreeCommands: Readonly<Record<AiProvider, string>> = {
     [AiProvider.Claude]: `/${claudePluginName}:open-worktree`,
     [AiProvider.Codex]: `$${claudePluginName}:open-worktree`,
-};
-
-const usageProviders: Readonly<Record<AiProvider, UsageProvider>> = {
-    [AiProvider.Claude]: UsageProvider.Claude,
-    [AiProvider.Codex]: UsageProvider.Codex,
 };
 
 const usageSources: Readonly<Record<ThreadOrigin, UsageSource>> = {
@@ -161,10 +194,20 @@ export default definePluginServer({
                 log.warning(`Sending a notification failed: ${extractErrorMessage(error)}`);
             });
         });
+        /** Each thread's owner, whose windows alone get the thread's events. */
+        const threadOwners = new Map<string, string | undefined>();
         const store = createThreadStore({
             prismaClient,
+            findRequestUser: host.findRequestUser,
             emit(event, data) {
-                emit(event, data);
+                if (event === 'threadChanged' && checkValidShape(data, threadShape)) {
+                    threadOwners.set(data.id, data.ownerUserId || undefined);
+                }
+                const threadId: unknown =
+                    check.isObject(data) && 'threadId' in data ? data.threadId : undefined;
+                emit(event, data, {
+                    ownerUserId: check.isString(threadId) ? threadOwners.get(threadId) : undefined,
+                });
                 if (event === 'threadChanged' && checkValidShape(data, threadShape)) {
                     voiceCalls.observeThread(data);
                     threadNotifier.observeThread(data);
@@ -175,6 +218,9 @@ export default definePluginServer({
                     threadNotifier.forgetThread(data.threadId);
                 }
             },
+        });
+        (await store.listThreadOwners()).forEach((ownerUserId, threadId) => {
+            threadOwners.set(threadId, ownerUserId);
         });
         const hostedProcessIds = await host.listHostedProcessIds().catch((error: unknown) => {
             log.warning(
@@ -198,6 +244,9 @@ export default definePluginServer({
         ];
         const busyThreads = await store.settleInterruptedWork({
             liveThreadIds,
+        });
+        const stopFolderPrListener = host.listenToFolderPrChanges((folder) => {
+            threadNotifier.observeFolder(folder);
         });
         try {
             const [
@@ -223,16 +272,16 @@ export default definePluginServer({
         } catch (error) {
             log.warning(`Reading threads for notifications failed: ${extractErrorMessage(error)}`);
         }
-        const stopFolderPrListener = host.listenToFolderPrChanges((folder) => {
-            threadNotifier.observeFolder(folder);
-        });
         /** Not awaited: reading the worktrees' transcripts can take a while. */
         convertBuildV1Worktrees({
             prismaClient,
             host,
             dataDir,
             async onThreadCreated(threadId) {
-                emit('threadChanged', await store.findThread(threadId));
+                /** A converted thread predates accounts, so it belongs to admins. */
+                emit('threadChanged', await store.findThread(threadId), {
+                    ownerUserId: undefined,
+                });
             },
         }).catch((error: unknown) => {
             log.warning(`Converting Build v1 worktrees failed: ${extractErrorMessage(error)}`);
@@ -243,6 +292,197 @@ export default definePluginServer({
             [AiProvider.Codex]: codexProvider,
         };
         const listingCache = await openListingCache(dataDir);
+        const authMethodStore = openAuthMethodStore(dataDir);
+
+        /** Gives the Usage plugin the saved auth methods' names, which it shows their usage under. */
+        async function syncUsageAuthMethods() {
+            try {
+                const usageExports = await waitForPlugin(usageExportsKey);
+                await usageExports?.syncSavedAuthMethods(
+                    (await authMethodStore.list()).map(({id, name, kind}) => {
+                        return {
+                            id,
+                            name,
+                            provider: usageProviders[authMethodKinds[kind].provider],
+                            authMethod:
+                                kind === AuthMethodKind.ClaudeOauthToken
+                                    ? UsageAuthMethod.Plan
+                                    : UsageAuthMethod.ApiKey,
+                        };
+                    }),
+                );
+            } catch (error) {
+                log.warning(
+                    `Telling the Usage plugin about the auth methods failed: ${extractErrorMessage(error)}`,
+                );
+            }
+        }
+
+        async function emitAuthMethods() {
+            emit('authMethodsChanged', {
+                authMethods: await authMethodStore.list(),
+            });
+            void syncUsageAuthMethods();
+        }
+
+        /** So pickers stop showing a fallback once its plan's limit resets. */
+        function emitAuthMethodsAt(epochMilliseconds: number) {
+            setTimeout(() => {
+                void emitAuthMethods();
+            }, epochMilliseconds - Date.now());
+        }
+
+        void authMethodStore.list().then(
+            (authMethods) => {
+                authMethods.forEach(({planLimitResetsAt}) => {
+                    if (planLimitResetsAt) {
+                        emitAuthMethodsAt(planLimitResetsAt);
+                    }
+                });
+            },
+            /** The calls that need the list report a file that doesn't parse. */
+            () => undefined,
+        );
+
+        void syncUsageAuthMethods();
+
+        /** Each Claude plan token's latest plan usage, by auth method id. Mutated in place. */
+        const tokenPlanLimits = new Map<string, PlanLimits>();
+        /** Each token's reading in progress, by auth method id. Mutated in place. */
+        const tokenPlanReads = new Map<string, Promise<PlanLimits>>();
+        /**
+         * Each token's reading waiting out the gap between readings, by auth method id. Mutated in
+         * place.
+         */
+        const tokenPlanReadTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+        async function readTokenPlanLimitsNow(authMethodId: string) {
+            const checkedAt = Date.now();
+            const authMethod = (await authMethodStore.listWithSecrets()).find(
+                ({id}) => id === authMethodId,
+            );
+            if (authMethod?.kind !== AuthMethodKind.ClaudeOauthToken) {
+                throw new Error('Only a saved Claude plan token has plan usage to read.');
+            }
+            const planLimits: PlanLimits = await readClaudeTokenPlanLimits(authMethod.secret).then(
+                (windows) => {
+                    return {
+                        provider: UsageProvider.Claude,
+                        authMethodKey: authMethodId,
+                        planName: undefined,
+                        windows,
+                        problem: undefined,
+                        checkedAt,
+                    };
+                },
+                (error: unknown) => {
+                    return {
+                        provider: UsageProvider.Claude,
+                        authMethodKey: authMethodId,
+                        planName: undefined,
+                        windows: tokenPlanLimits.get(authMethodId)?.windows || [],
+                        problem: extractErrorMessage(error),
+                        checkedAt,
+                    };
+                },
+            );
+            /** The token was replaced or deleted while its usage was being read. */
+            const isTokenUnchanged = (await authMethodStore.listWithSecrets()).some(
+                ({id, secret}) => {
+                    return id === authMethodId && secret === authMethod.secret;
+                },
+            );
+            if (!isTokenUnchanged) {
+                return planLimits;
+            }
+            tokenPlanLimits.set(authMethodId, planLimits);
+            emit('authPlanLimitsChanged', {
+                authMethodId,
+                planLimits,
+            });
+            waitForPlugin(usageExportsKey)
+                .then(async (usageExports) => {
+                    await usageExports?.recordSavedPlanLimits({
+                        savedAuthMethodId: authMethodId,
+                        planLimits,
+                    });
+                })
+                .catch((error: unknown) => {
+                    log.warning(
+                        `Giving the Usage plugin a plan token's limits failed: ${extractErrorMessage(error)}`,
+                    );
+                });
+            return planLimits;
+        }
+
+        /**
+         * Answers from the token's latest reading while it is younger than `maxAge`, and joins a
+         * reading in progress instead of starting another.
+         */
+        async function readTokenPlanLimits(authMethodId: string, maxAge: Readonly<AnyDuration>) {
+            const latest = tokenPlanLimits.get(authMethodId);
+            if (
+                latest &&
+                Date.now() - latest.checkedAt <
+                    convertDuration(maxAge, {
+                        milliseconds: true,
+                    }).milliseconds
+            ) {
+                return latest;
+            }
+            const reading =
+                tokenPlanReads.get(authMethodId) || readTokenPlanLimitsNow(authMethodId);
+            tokenPlanReads.set(authMethodId, reading);
+            try {
+                return await reading;
+            } finally {
+                tokenPlanReads.delete(authMethodId);
+            }
+        }
+
+        const minTokenPlanReadGap = {
+            milliseconds: 60_000,
+        } as const satisfies AnyDuration;
+
+        /** Reads the token's plan usage again soon. Calls close together share one reading. */
+        function scheduleTokenPlanRead(authMethodId: string) {
+            if (tokenPlanReadTimers.has(authMethodId)) {
+                return;
+            }
+            tokenPlanReadTimers.set(
+                authMethodId,
+                setTimeout(
+                    async () => {
+                        tokenPlanReadTimers.delete(authMethodId);
+                        try {
+                            await readTokenPlanLimits(authMethodId, minTokenPlanReadGap);
+                        } catch (error) {
+                            log.warning(
+                                `Reading a Claude plan token's usage failed: ${extractErrorMessage(error)}`,
+                            );
+                        }
+                    },
+                    Math.max(
+                        0,
+                        (tokenPlanLimits.get(authMethodId)?.checkedAt || 0) +
+                            minTokenPlanReadGap.milliseconds -
+                            Date.now(),
+                    ),
+                ),
+            );
+        }
+
+        function forgetTokenPlanLimits(authMethodId: string) {
+            tokenPlanLimits.delete(authMethodId);
+            clearTimeout(tokenPlanReadTimers.get(authMethodId));
+            tokenPlanReadTimers.delete(authMethodId);
+        }
+
+        /**
+         * Each `claude setup-token` that is running or holds a token not yet added, by sign-in
+         * session id. Mutated in place.
+         */
+        const setupTokenRuns = new Map<string, ReturnType<typeof runClaudeSetupToken>>();
         /**
          * Each provider's models, listed once per process. Calls answer from the listing cache
          * meanwhile. A failed listing is dropped so the next call retries.
@@ -263,15 +503,21 @@ export default definePluginServer({
                 listing: Promise<ComposerCommand[]>;
                 /** Epoch milliseconds. */
                 listedAt: number;
-                commands: ComposerCommand[] | undefined;
+                requestId: number;
             }>
         >();
+        const savedCommandListIds = new Map<string, number>();
+        const commandListRequests = {
+            lastId: 0,
+        };
         /** Each thread's running provider, by thread id. */
         const sessions = new Map<string, Promise<ProviderSession>>();
-        /** Each plugin's reader of the API keys for the threads it started, by plugin id. */
-        const apiKeyReaders = new Map<
+        /** Epoch milliseconds of each session's latest activity, by thread id. */
+        const sessionActivity = new Map<string, number>();
+        /** Each plugin's reader of the variables for the threads it started, by plugin id. */
+        const envReaders = new Map<
             string,
-            Parameters<BuildServerExports['registerThreadOwner']>[0]['readApiKey']
+            Parameters<BuildServerExports['registerThreadOwner']>[0]['readEnv']
         >();
         /**
          * The short-lived MCP sessions of threads without a running one, kept open while the user
@@ -297,6 +543,11 @@ export default definePluginServer({
                 threadId: string;
                 /** Approving the request takes an answer to each. */
                 questions: ApprovalRequest['questions'];
+                /**
+                 * An `ask_user` question, whose answers go to the thread as a new message and which
+                 * outlasts the thread's sessions.
+                 */
+                isAskUser: boolean;
                 resolve(
                     resolution: Readonly<{
                         decision: ApprovalDecision;
@@ -329,10 +580,12 @@ export default definePluginServer({
             requestId,
             threadId,
             questions,
+            isAskUser,
         }: Readonly<{
             requestId: string;
             threadId: string;
             questions: ApprovalRequest['questions'];
+            isAskUser: boolean;
         }>) {
             return new Promise<
                 Readonly<{
@@ -343,6 +596,7 @@ export default definePluginServer({
                 pendingApprovals.set(requestId, {
                     threadId,
                     questions,
+                    isAskUser,
                     resolve,
                 });
             });
@@ -351,7 +605,10 @@ export default definePluginServer({
         /** What Agent Storm's tools left for each thread to do once its current turn ends. */
         const afterTurnActions = new Map<string, ReadonlyArray<() => Promise<void>>>();
 
-        async function runAfterTurnActions(threadId: string) {
+        async function runAfterTurnActions(
+            threadId: string,
+            releaseFinish: (() => void) | undefined,
+        ) {
             const actions = afterTurnActions.get(threadId) || [];
             afterTurnActions.delete(threadId);
             try {
@@ -366,7 +623,7 @@ export default definePluginServer({
                     }
                 });
             } finally {
-                threadNotifier.releaseFinish(threadId);
+                releaseFinish?.();
             }
         }
 
@@ -406,21 +663,29 @@ export default definePluginServer({
                 decision,
             });
             if (decision !== ApprovalDecision.Decline && pending.questions.length) {
-                await store.putItem({
-                    threadId: pending.threadId,
-                    turnId: readTurnId(pending.threadId),
-                    kind: ThreadItemKind.QuestionAnswer,
-                    status: ThreadItemStatus.Completed,
-                    title: '',
-                    text: pending.questions
-                        .map((question, index) => {
-                            return [
-                                `**${question.question}**`,
-                                answers[index],
-                            ].join('\n');
-                        })
-                        .join('\n\n'),
-                });
+                const answerText = pending.questions
+                    .map((question, index) => {
+                        return [
+                            `**${question.question}**`,
+                            answers[index],
+                        ].join('\n');
+                    })
+                    .join('\n\n');
+                if (pending.isAskUser) {
+                    await sendMessage({
+                        threadId: pending.threadId,
+                        text: answerText,
+                    });
+                } else {
+                    await store.putItem({
+                        threadId: pending.threadId,
+                        turnId: readTurnId(pending.threadId),
+                        kind: ThreadItemKind.QuestionAnswer,
+                        status: ThreadItemStatus.Completed,
+                        title: '',
+                        text: answerText,
+                    });
+                }
             }
             pending.resolve({
                 decision,
@@ -436,14 +701,21 @@ export default definePluginServer({
             }
         }
 
-        async function declineThreadApprovals(threadId: string) {
+        /** Declines the thread's pending `ask_user` questions, or every other pending request. */
+        async function declineThreadRequests({
+            threadId,
+            isAskUser,
+        }: Readonly<{
+            threadId: string;
+            isAskUser: boolean;
+        }>) {
             await Promise.all(
                 [...pendingApprovals.entries()]
                     .filter(
                         ([
                             ,
                             pending,
-                        ]) => pending.threadId === threadId,
+                        ]) => pending.threadId === threadId && pending.isAskUser === isAskUser,
                     )
                     .map(async ([requestId]) => {
                         await settleApproval(requestId, ApprovalDecision.Decline);
@@ -514,6 +786,7 @@ export default definePluginServer({
                     requestId,
                     threadId,
                     questions: request.questions,
+                    isAskUser: false,
                 });
             signal?.addEventListener('abort', async () => {
                 if (pendingApprovals.has(requestId)) {
@@ -565,6 +838,7 @@ export default definePluginServer({
             return {
                 async putItem(item) {
                     if (isCurrent()) {
+                        sessionActivity.set(threadId, Date.now());
                         await store.putItem({
                             ...item,
                             threadId,
@@ -580,6 +854,7 @@ export default definePluginServer({
                 },
                 appendDelta(params) {
                     if (isCurrent()) {
+                        sessionActivity.set(threadId, Date.now());
                         store.appendDelta({
                             ...params,
                             threadId,
@@ -596,33 +871,41 @@ export default definePluginServer({
                     if (!isCurrent()) {
                         return;
                     }
-                    if (!busyThreadStatuses[status]) {
+                    sessionActivity.set(threadId, Date.now());
+                    const isTurnEnding = !busyThreadStatuses[status];
+                    if (isTurnEnding) {
                         /** A provider that reconnected mid-turn can miss an item's end. */
                         await store.failUnfinishedItems(threadId);
                         await declineRestoredRequests(threadId);
-                        if (afterTurnActions.has(threadId)) {
-                            threadNotifier.holdFinish(threadId);
-                        }
                     }
-                    await store.updateThread(threadId, {
-                        status,
-                        /**
-                         * A provider that died mid-task never reports its tasks ending. An idle
-                         * thread keeps its count: Claude reports a turn's result while background
-                         * commands still run.
-                         */
-                        ...(status === ThreadStatus.Failed
-                            ? {
-                                  backgroundTaskCount: 0,
-                              }
-                            : {}),
-                    });
-                    if (!busyThreadStatuses[status]) {
+                    const releaseFinish =
+                        isTurnEnding && afterTurnActions.has(threadId)
+                            ? threadNotifier.holdFinish(threadId)
+                            : undefined;
+                    try {
+                        await store.updateThread(threadId, {
+                            status,
+                            /**
+                             * A provider that died mid-task never reports its tasks ending. An idle
+                             * thread keeps its count: Claude reports a turn's result while
+                             * background commands still run.
+                             */
+                            ...(status === ThreadStatus.Failed
+                                ? {
+                                      backgroundTaskCount: 0,
+                                  }
+                                : {}),
+                        });
+                    } catch (error) {
+                        releaseFinish?.();
+                        throw error;
+                    }
+                    if (isTurnEnding) {
                         void generateThreadTitle({
                             threadId,
                         });
                         /** Not awaited: these actions stop the session that is reporting this. */
-                        runAfterTurnActions(threadId).catch((error: unknown) => {
+                        runAfterTurnActions(threadId, releaseFinish).catch((error: unknown) => {
                             log.warning(
                                 `Finishing thread ${threadId}'s turn failed: ${extractErrorMessage(error)}`,
                             );
@@ -636,6 +919,7 @@ export default definePluginServer({
                 },
                 async setBackgroundTaskCount(backgroundTaskCount) {
                     if (isCurrent()) {
+                        sessionActivity.set(threadId, Date.now());
                         await store.updateThread(threadId, {
                             backgroundTaskCount,
                         });
@@ -679,8 +963,12 @@ export default definePluginServer({
                             return;
                         }
                         const thread = await store.findThread(threadId);
+                        const authMethod = await resolveAuthMethod(
+                            await store.findSessionDetails(threadId),
+                        );
                         await usageExports.recordUsage({
                             ...usage,
+                            savedAuthMethodId: authMethod?.id,
                             source: usageSources[thread.origin],
                             provider: usageProviders[provider],
                             repoPath: thread.repoPath,
@@ -696,6 +984,19 @@ export default definePluginServer({
                     }
                 },
                 reportRateLimitsChanged() {
+                    store
+                        .findSessionDetails(threadId)
+                        .then(resolveAuthMethod)
+                        .then((authMethod) => {
+                            if (authMethod?.kind === AuthMethodKind.ClaudeOauthToken) {
+                                scheduleTokenPlanRead(authMethod.id);
+                            }
+                        })
+                        .catch((error: unknown) => {
+                            log.warning(
+                                `Finding thread ${threadId}'s auth method for its new rate limits failed: ${extractErrorMessage(error)}`,
+                            );
+                        });
                     waitForPlugin(usageExportsKey)
                         .then((usageExports) => {
                             usageExports?.notifyRateLimitsChanged(usageProviders[provider]);
@@ -705,6 +1006,19 @@ export default definePluginServer({
                                 `Telling the Usage plugin about new rate limits failed: ${extractErrorMessage(error)}`,
                             );
                         });
+                },
+                reportPlanLimitReached(params) {
+                    if (isCurrent()) {
+                        /** Not awaited: this can stop the session that is reporting it. */
+                        fallBackFromSpentPlan({
+                            ...params,
+                            threadId,
+                        }).catch((error: unknown) => {
+                            log.warning(
+                                `Switching thread ${threadId} to its fallback plan failed: ${extractErrorMessage(error)}`,
+                            );
+                        });
+                    }
                 },
                 async addNotice(text) {
                     if (isCurrent()) {
@@ -741,7 +1055,14 @@ export default definePluginServer({
             ].join('');
         }
 
-        function createProcessHost(threadId: string): ProviderProcessHost {
+        function createProcessHost({
+            threadId,
+            processAuthKey,
+        }: Readonly<{
+            threadId: string;
+            /** From {@link toProcessAuthKey}, for the credentials the process is given. */
+            processAuthKey: string;
+        }>): ProviderProcessHost {
             return {
                 async attach(params) {
                     const attachment = await host.attachHostedProcess({
@@ -749,6 +1070,19 @@ export default definePluginServer({
                         processId: toHostedProcessId(threadId),
                     });
                     hostedAttachments.set(threadId, attachment);
+                    /** An existing process ignores the new spawn's variables and keeps its own. */
+                    if (attachment.isNew) {
+                        await store
+                            .setProcessAuthKey({
+                                threadId,
+                                processAuthKey,
+                            })
+                            .catch((error: unknown) => {
+                                log.warning(
+                                    `Saving thread ${threadId}'s process auth failed: ${extractErrorMessage(error)}`,
+                                );
+                            });
+                    }
                     attachListeners.get(threadId)?.(attachment.isNew);
                     attachListeners.delete(threadId);
                     return attachment;
@@ -760,37 +1094,130 @@ export default definePluginServer({
         async function releaseSession(threadId: string) {
             const session = sessions.get(threadId);
             sessions.delete(threadId);
+            sessionActivity.delete(threadId);
             hostedAttachments.delete(threadId);
             (await session?.catch(() => undefined))?.stop();
-            await host.killHostedProcess(toHostedProcessId(threadId)).catch((error: unknown) => {
+            const processId = toHostedProcessId(threadId);
+            try {
+                await host.killHostedProcess(processId);
+                /**
+                 * The daemon keeps a killed process under its id until it exits, and starting the
+                 * thread again before then attaches to the dying process instead of a new one.
+                 */
+                await waitUntil.isFalse(
+                    async () => (await host.listHostedProcessIds()).includes(processId),
+                    {
+                        timeout: {
+                            seconds: 10,
+                        },
+                    },
+                );
+            } catch (error) {
                 log.warning(
                     `Stopping thread ${threadId}'s AI process failed: ${extractErrorMessage(error)}`,
                 );
-            });
+            }
             legacyProcessThreadIds.delete(threadId);
         }
 
         /** Waits for the plugin while it starts or restarts, as during this server's own start. */
-        async function readLaunchApiKey({
-            launch,
-            provider,
-        }: Readonly<{launch: PluginLaunch | undefined; provider: AiProvider}>) {
-            if (!launch || launch.provider !== provider) {
-                return undefined;
+        async function readLaunchEnv(launch: PluginLaunch | undefined) {
+            if (!launch) {
+                return {};
             }
-            const readApiKey = await waitUntil.isDefined(
-                () => apiKeyReaders.get(launch.pluginId),
+            const readEnv = await waitUntil.isDefined(
+                () => envReaders.get(launch.pluginId),
                 {
                     timeout: {
                         seconds: 30,
                     },
                 },
-                `Turn on the '${launch.pluginId}' plugin, which gives this thread's API key.`,
+                `Turn on the '${launch.pluginId}' plugin, which gives this thread's environment variables.`,
             );
-            return await readApiKey(launch.ownerId);
+            return await readEnv(launch.ownerId);
+        }
+
+        /**
+         * The saved auth method the thread logs in with, or the fallback it switched to while its
+         * plan is spent. Undefined for the provider's own login.
+         */
+        async function resolveAuthMethod({
+            provider,
+            repoPath,
+            authMethodId,
+        }: Readonly<
+            Pick<
+                Awaited<ReturnType<typeof store.findSessionDetails>>,
+                'provider' | 'repoPath' | 'authMethodId'
+            >
+        >) {
+            const authMethods = (await authMethodStore.listWithSecrets()).filter(
+                ({kind}) => authMethodKinds[kind].provider === provider,
+            );
+            const resolvedId = pickAuthMethodId({
+                candidateIds: listAuthMethodCandidates({
+                    defaults: readAuthDefaults(await host.loadSettings()),
+                    folder: repoPath,
+                    provider,
+                    threadAuthMethodId: authMethodId || undefined,
+                }),
+                availableIds: [
+                    providerLoginAuthMethodId,
+                    ...authMethods.map(({id}) => id),
+                ],
+            });
+            const authMethod = authMethods.find(({id}) => id === resolvedId);
+            return authMethod
+                ? skipSpentPlans({
+                      authMethod,
+                      authMethods,
+                  }) || authMethod
+                : undefined;
+        }
+
+        /**
+         * The variables that log a provider in with the auth method. Undefined for the provider's
+         * own login.
+         */
+        function toAuthEnv(authMethod: Awaited<ReturnType<typeof resolveAuthMethod>>) {
+            return authMethod
+                ? {
+                      [authMethodKinds[authMethod.kind].envName]: authMethod.secret,
+                  }
+                : undefined;
+        }
+
+        /** Identifies credentials without keeping the secrets themselves in the database. */
+        function toProcessAuthKey(authEnv: Readonly<Record<string, string>> | undefined) {
+            return createHash('sha256')
+                .update(JSON.stringify(authEnv || {}))
+                .digest('hex');
+        }
+
+        /**
+         * Restarts the thread's provider when its process logs in differently than the thread's
+         * auth method now resolves to, as after a default changed or a secret was replaced.
+         */
+        async function releaseOutdatedAuth(threadId: string) {
+            const details = await store.findSessionDetails(threadId);
+            if (
+                details.processAuthKey ===
+                toProcessAuthKey(toAuthEnv(await resolveAuthMethod(details)))
+            ) {
+                return;
+            }
+            const hasSession = sessions.has(threadId);
+            await releaseSession(threadId);
+            if (hasSession) {
+                await addNotice({
+                    threadId,
+                    text: `Restarted ${providerLabels[details.provider]} to log in with this thread's current auth method.`,
+                });
+            }
         }
 
         async function ensureSession(threadId: string) {
+            sessionActivity.set(threadId, Date.now());
             const existing = sessions.get(threadId);
             if (existing) {
                 return await existing;
@@ -800,22 +1227,57 @@ export default definePluginServer({
             /** AI Session panes get per-folder variables (such as direnv's) from their shell. */
             session.current = Promise.all([
                 readFolderEnv(details.cwd),
-                readLaunchApiKey({
-                    launch: details.pluginLaunch,
-                    provider: details.provider,
-                }),
+                readLaunchEnv(details.pluginLaunch),
+                resolveAuthMethod(details),
             ]).then(
                 async ([
                     env,
-                    apiKey,
+                    ownerEnv,
+                    authMethod,
                 ]) => {
+                    const authEnv = toAuthEnv(authMethod);
+                    const launchEnv = {
+                        ...details.pluginLaunch?.env,
+                        ...ownerEnv,
+                    };
+                    /** A folder's own value would claim an auth kind that isn't true. */
+                    const providerEnv = omitObjectKeys<Record<string, string>, string>(
+                        {
+                            ...(authEnv && env
+                                ? omitObjectKeys(env, providerAuthEnvNames[details.provider])
+                                : env),
+                            ...authEnv,
+                            ...launchEnv,
+                        },
+                        [
+                            authKindEnvName,
+                        ],
+                    );
+                    /** The owner's own credentials outrank the thread's auth method. */
+                    const providerOwnerEnv = {
+                        ...authEnv,
+                        ...ownerEnv,
+                    };
+                    const authBilling =
+                        authMethod &&
+                        !providerAuthEnvNames[details.provider].some((name) => name in launchEnv)
+                            ? authMethodKinds[authMethod.kind].billing
+                            : await providers[details.provider].readAuthBilling({
+                                  cwd: details.cwd,
+                                  env: providerEnv,
+                                  ownerEnv: providerOwnerEnv,
+                              });
                     return await tracePerfSpan('start provider session', () => {
                         return providers[details.provider].start({
                             env: {
-                                ...env,
-                                ...details.pluginLaunch?.env,
+                                ...providerEnv,
+                                ...(authBilling
+                                    ? {
+                                          [authKindEnvName]: authBilling,
+                                      }
+                                    : {}),
                             },
-                            apiKey,
+                            ownerEnv: providerOwnerEnv,
                             cwd: details.cwd,
                             model: details.model,
                             effort: details.effort,
@@ -824,7 +1286,10 @@ export default definePluginServer({
                             providerSessionId: details.providerSessionId,
                             sink: createSink(threadId, session, details.provider),
                             agentTools: agentToolServer.connect(threadId),
-                            processHost: createProcessHost(threadId),
+                            processHost: createProcessHost({
+                                threadId,
+                                processAuthKey: toProcessAuthKey(authEnv),
+                            }),
                         });
                     });
                 },
@@ -943,7 +1408,10 @@ export default definePluginServer({
         async function stopSession(threadId: string) {
             const {updatedAt} = await store.findThread(threadId);
             afterTurnActions.delete(threadId);
-            await declineThreadApprovals(threadId);
+            await declineThreadRequests({
+                threadId,
+                isAskUser: false,
+            });
             await releaseSession(threadId);
             await store.failUnfinishedItems(threadId);
             /**
@@ -959,7 +1427,7 @@ export default definePluginServer({
         }
 
         async function recoverStalledThread(threadId: string) {
-            threadNotifier.holdFinish(threadId);
+            const releaseFinish = threadNotifier.holdFinish(threadId);
             try {
                 await stopSession(threadId);
                 await addNotice({
@@ -975,8 +1443,91 @@ export default definePluginServer({
                     `Restarting stalled thread ${threadId} failed: ${extractErrorMessage(error)}`,
                 );
             } finally {
-                threadNotifier.releaseFinish(threadId);
+                releaseFinish();
             }
+        }
+
+        /**
+         * Marks the plan token the thread's process logs in with spent until `resetsAt`. When the
+         * thread's fallback chain has a plan that isn't spent, a reply that failed at the limit
+         * restarts on that plan and continues, and one that finished on extra usage switches at the
+         * thread's next message.
+         */
+        async function fallBackFromSpentPlan({
+            threadId,
+            resetsAt,
+            isOnExtraUsage,
+        }: Readonly<
+            {
+                threadId: string;
+            } & Parameters<ProviderSink['reportPlanLimitReached']>[0]
+        >) {
+            const details = await store.findSessionDetails(threadId);
+            /**
+             * Found from the process's own login, since once a plan is marked spent, resolving the
+             * thread's auth method already gives its fallback.
+             */
+            const spent = (await authMethodStore.listWithSecrets()).find((authMethod) => {
+                return (
+                    authMethodKinds[authMethod.kind].provider === details.provider &&
+                    toProcessAuthKey(toAuthEnv(authMethod)) === details.processAuthKey
+                );
+            });
+            if (!spent) {
+                return;
+            }
+            const wasSpent = isPlanSpent(spent);
+            const spentUntil =
+                resetsAt ??
+                Date.now() +
+                    convertDuration(
+                        {
+                            hours: 1,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds;
+            await authMethodStore.markPlanSpent({
+                id: spent.id,
+                resetsAt: spentUntil,
+            });
+            await emitAuthMethods();
+            emitAuthMethodsAt(spentUntil);
+            const fallback = await resolveAuthMethod(details);
+            /** Claude's own error message already says the limit was reached. */
+            if (!fallback || isPlanSpent(fallback)) {
+                return;
+            }
+            const limitText = [
+                `${spent.name} hit its plan limit`,
+                resetsAt
+                    ? ` until ${toLocaleString(createFullDateInUserTimezone(resetsAt), {
+                          weekday: 'short',
+                          hour: 'numeric',
+                          minute: '2-digit',
+                      })}`
+                    : '',
+            ].join('');
+            if (isOnExtraUsage) {
+                /** Each reply on extra usage reports it again until the next message switches. */
+                if (!wasSpent) {
+                    await addNotice({
+                        threadId,
+                        text: `${limitText} and is billing extra usage, so this thread's next message switches to ${fallback.name}.`,
+                    });
+                }
+                return;
+            }
+            await releaseSession(threadId);
+            await addNotice({
+                threadId,
+                text: `${limitText}, so this thread switched to ${fallback.name}.`,
+            });
+            await sendMessage({
+                threadId,
+                text: 'Your plan hit its usage limit, so Agent Storm restarted you on another plan. Pick up where you left off.',
+            });
         }
 
         async function moveThreadToNewWorktree({
@@ -1101,7 +1652,13 @@ export default definePluginServer({
                     model: details.model,
                     prompt: createThreadTitlePrompt({
                         ...(firstMessage == undefined
-                            ? await store.readThread(threadId)
+                            ? {
+                                  thread,
+                                  items: await store.readConversationMessages({
+                                      threadId,
+                                      kinds: titleMessageKinds,
+                                  }),
+                              }
                             : {
                                   items: [
                                       {
@@ -1113,20 +1670,21 @@ export default definePluginServer({
                         isSideChat,
                     }),
                 });
-                const title = isSideChat
+                const generatedTitle = isSideChat
                     ? parseGeneratedTabName(reply)
                     : parseGeneratedTitle(reply);
-                if (title) {
-                    await store.setGeneratedTitle({
-                        threadId,
-                        title,
-                        isFinal: !isSideChat,
-                    });
-                    await renamePlaceholderBranch({
-                        threadId,
-                        branch: createWorktreeName(title),
-                    });
+                if (!generatedTitle) {
+                    return undefined;
                 }
+                const title = await store.setGeneratedTitle({
+                    threadId,
+                    title: generatedTitle,
+                    isFinal: !isSideChat,
+                });
+                await renamePlaceholderBranch({
+                    threadId,
+                    branch: createWorktreeName(title),
+                });
                 return title;
             } catch (error) {
                 log.warning(`Generating a thread title failed: ${extractErrorMessage(error)}`);
@@ -1214,8 +1772,10 @@ export default definePluginServer({
         /** Shows the user's message in the thread right away and marks the thread running. */
         async function recordMessage({threadId, text}: Readonly<{threadId: string; text: string}>) {
             const {status} = await store.findThread(threadId);
+            const isNewTurn =
+                status !== ThreadStatus.Running && status !== ThreadStatus.NeedsApproval;
             /** A message sent mid-turn joins that turn, so a restart can tell what it may have lost. */
-            if (status !== ThreadStatus.Running && status !== ThreadStatus.NeedsApproval) {
+            if (isNewTurn) {
                 turnIds.set(threadId, randomUUID());
             }
             const item = await store.putItem({
@@ -1229,7 +1789,10 @@ export default definePluginServer({
             await store.updateThread(threadId, {
                 status: ThreadStatus.Running,
             });
-            return item;
+            return {
+                order: item.order,
+                isNewTurn,
+            };
         }
 
         /** Sends a message {@link recordMessage} already recorded to the thread's provider. */
@@ -1237,14 +1800,26 @@ export default definePluginServer({
             threadId,
             text,
             order,
-        }: Readonly<{threadId: string; text: string; order: number}>) {
+            isNewTurn,
+        }: Readonly<{
+            threadId: string;
+            text: string;
+            order: number;
+            /** Only between turns may the provider restart, since a restart ends the turn. */
+            isNewTurn: boolean;
+        }>) {
+            if (isNewTurn) {
+                await releaseOutdatedAuth(threadId);
+            }
             /** A provider starting without a conversation to resume hasn't seen the thread so far. */
             const earlierItems =
                 sessions.has(threadId) ||
                 (await store.findSessionDetails(threadId)).providerSessionId
                     ? []
-                    : (await store.readThread(threadId)).items.filter((item) => {
-                          return item.order < order;
+                    : await store.readConversationMessages({
+                          threadId,
+                          kinds: handoffMessageKinds,
+                          beforeOrder: order,
                       });
             /** Ends with `text` itself, after any earlier messages. */
             const handoff = buildContextHandoff({
@@ -1275,7 +1850,7 @@ export default definePluginServer({
          * caller.
          */
         async function sendMessage({threadId, text}: Readonly<{threadId: string; text: string}>) {
-            const {order} = await recordMessage({
+            const {order, isNewTurn} = await recordMessage({
                 threadId,
                 text,
             });
@@ -1285,6 +1860,7 @@ export default definePluginServer({
                     threadId,
                     text,
                     order,
+                    isNewTurn,
                 });
                 return;
             }
@@ -1296,6 +1872,7 @@ export default definePluginServer({
                             threadId,
                             text,
                             order,
+                            isNewTurn,
                         });
                     })
                     .catch((error: unknown) => {
@@ -1318,12 +1895,13 @@ export default definePluginServer({
             title,
             isInWorktree,
             branchName,
-            isOpenWorktreeSkillSkipped,
+            isOpenWorktreeSkillUsed,
             isStartAwaited,
             origin,
             prUrl,
             parentThreadId,
             isPriority,
+            authMethodId,
             cwd,
             pluginLaunch,
         }: Readonly<
@@ -1362,13 +1940,15 @@ export default definePluginServer({
                 prUrl,
                 parentThreadId,
                 isPriority: !!isPriority,
+                authMethodId,
                 pluginLaunch,
+                ownerUserId: host.findRequestUser()?.id || findToolCallerOwner(),
             });
             const firstMessage =
-                isInWorktree && !isOpenWorktreeSkillSkipped
+                isInWorktree && isOpenWorktreeSkillUsed
                     ? `${openWorktreeCommands[provider]} ${text}`
                     : text;
-            const {order} = await recordMessage({
+            const {order, isNewTurn} = await recordMessage({
                 threadId: id,
                 text: firstMessage,
             });
@@ -1422,6 +2002,7 @@ export default definePluginServer({
                         threadId: id,
                         text: firstMessage,
                         order,
+                        isNewTurn,
                     });
                 });
             }
@@ -1596,7 +2177,6 @@ export default definePluginServer({
                         pluginLaunch: {
                             pluginId,
                             ownerId,
-                            provider,
                             env,
                             isUnattended: !!isUnattended,
                         },
@@ -1648,11 +2228,11 @@ export default definePluginServer({
                     threadId,
                 });
             },
-            registerThreadOwner({pluginId, readApiKey}) {
-                apiKeyReaders.set(pluginId, readApiKey);
+            registerThreadOwner({pluginId, readEnv}) {
+                envReaders.set(pluginId, readEnv);
                 return () => {
-                    if (apiKeyReaders.get(pluginId) === readApiKey) {
-                        apiKeyReaders.delete(pluginId);
+                    if (envReaders.get(pluginId) === readEnv) {
+                        envReaders.delete(pluginId);
                     }
                 };
             },
@@ -1734,35 +2314,44 @@ export default definePluginServer({
                                   });
                               }),
                               listedAt: Date.now(),
-                              commands: cached?.commands || listingCache.readCommands(key),
+                              requestId: ++commandListRequests.lastId,
                           };
                 if (entry !== cached) {
                     commandLists.set(key, entry);
                     void entry.listing.then(
                         (commands) => {
-                            listingCache.saveCommands(key, commands);
-                            if (commandLists.get(key) === entry) {
-                                commandLists.set(key, {
-                                    ...entry,
-                                    commands,
-                                });
+                            if (entry.requestId > (savedCommandListIds.get(key) ?? 0)) {
+                                listingCache.saveCommands(key, commands);
+                                savedCommandListIds.set(key, entry.requestId);
                             }
                         },
                         () => {
-                            if (commandLists.get(key) !== entry) {
-                                return;
-                            }
-                            if (cached) {
-                                commandLists.set(key, cached);
-                            } else {
+                            if (commandLists.get(key) === entry) {
                                 commandLists.delete(key);
                             }
                         },
                     );
                 }
-                return {
-                    commands: entry.commands ?? (await entry.listing),
-                };
+                const savedCommands = listingCache.readCommands(key);
+                if (savedCommands) {
+                    return {
+                        commands: savedCommands,
+                    };
+                }
+                try {
+                    const commands = await entry.listing;
+                    return {
+                        commands: listingCache.readCommands(key) ?? commands,
+                    };
+                } catch (error) {
+                    const fallback = listingCache.readCommands(key);
+                    if (!fallback) {
+                        throw error;
+                    }
+                    return {
+                        commands: fallback,
+                    };
+                }
             },
             async listMcpServers({threadId, isNewServerLoadEnabled}) {
                 return await changeThreadMcpServers({
@@ -1865,11 +2454,19 @@ export default definePluginServer({
                 return await readChatImage(path);
             },
             async sendMessage(request) {
+                /** Replying instead of answering leaves the thread's `ask_user` questions behind. */
+                await declineThreadRequests({
+                    threadId: request.threadId,
+                    isAskUser: true,
+                });
                 await sendMessage(request);
                 return ok;
             },
             async interrupt({threadId}) {
-                await declineThreadApprovals(threadId);
+                await declineThreadRequests({
+                    threadId,
+                    isAskUser: false,
+                });
                 const session = sessions.get(threadId);
                 if (session) {
                     await (await session).interrupt();
@@ -1985,6 +2582,164 @@ export default definePluginServer({
                 }
                 return {
                     thread,
+                };
+            },
+            async setThreadAuthMethod({threadId, authMethodId}) {
+                const thread = await store.updateThread(threadId, {
+                    authMethodId: authMethodId || null,
+                });
+                const isRunning = busyThreadStatuses[thread.status];
+                /**
+                 * Releasing the session would end the turn, so a running thread keeps its login
+                 * until `releaseOutdatedAuth` restarts it at the next turn.
+                 */
+                if (!isRunning) {
+                    await releaseSession(threadId);
+                }
+                const resolvedAuthMethod = await resolveAuthMethod(
+                    await store.findSessionDetails(threadId),
+                );
+                await addNotice({
+                    threadId,
+                    text: `Switched to ${resolvedAuthMethod?.name || providerLabels[thread.provider] + ' login'}. The next ${isRunning ? 'turn' : 'message'} logs in with it.`,
+                });
+                return {
+                    thread,
+                };
+            },
+            async listAuthMethods() {
+                return {
+                    authMethods: await authMethodStore.list(),
+                };
+            },
+            async addAuthMethod({name, kind, secret, color, fallbackAuthMethodId}) {
+                if (!name.trim() || !secret.trim()) {
+                    throw new Error('An auth method needs a name and a secret.');
+                }
+                const authMethod = await authMethodStore.add({
+                    name: name.trim(),
+                    kind,
+                    secret: secret.trim(),
+                    color: color || undefined,
+                    fallbackAuthMethodId: fallbackAuthMethodId || undefined,
+                });
+                await emitAuthMethods();
+                return {
+                    authMethod,
+                };
+            },
+            async updateAuthMethod({id, name, secret, color, fallbackAuthMethodId}) {
+                if (!name.trim()) {
+                    throw new Error('An auth method needs a name.');
+                }
+                await authMethodStore.update({
+                    id,
+                    name: name.trim(),
+                    secret: secret?.trim() || undefined,
+                    color: color || undefined,
+                    fallbackAuthMethodId: fallbackAuthMethodId || undefined,
+                });
+                if (secret?.trim()) {
+                    forgetTokenPlanLimits(id);
+                }
+                await emitAuthMethods();
+                return {
+                    ok: true,
+                };
+            },
+            async deleteAuthMethod({id}) {
+                await authMethodStore.remove(id);
+                forgetTokenPlanLimits(id);
+                await emitAuthMethods();
+                return {
+                    ok: true,
+                };
+            },
+            async readAuthPlanLimits({authMethodId}) {
+                return await readTokenPlanLimits(authMethodId, {
+                    minutes: 4,
+                });
+            },
+            async startClaudeSetupToken() {
+                const sessionId = randomUUID();
+                const run = runClaudeSetupToken((await readFolderEnv(homedir())) || process.env);
+                setupTokenRuns.set(sessionId, run);
+                run.token.then(
+                    () => {
+                        emit('claudeSetupTokenDone', {
+                            sessionId,
+                            errorMessage: '',
+                        });
+                        /**
+                         * Drops the token if the user closes the page without adding or canceling
+                         * it.
+                         */
+                        setTimeout(
+                            () => {
+                                setupTokenRuns.delete(sessionId);
+                            },
+                            convertDuration(
+                                {
+                                    hours: 1,
+                                },
+                                {
+                                    milliseconds: true,
+                                },
+                            ).milliseconds,
+                        ).unref();
+                    },
+                    (error: unknown) => {
+                        /** A canceled run is already gone, and nobody waits on it. */
+                        if (setupTokenRuns.has(sessionId)) {
+                            setupTokenRuns.delete(sessionId);
+                            emit('claudeSetupTokenDone', {
+                                sessionId,
+                                errorMessage: extractErrorMessage(error),
+                            });
+                        }
+                    },
+                );
+                return {
+                    sessionId,
+                    signInUrl: await run.signInUrl,
+                };
+            },
+            sendClaudeSetupTokenCode({sessionId, code}) {
+                const run = setupTokenRuns.get(sessionId);
+                if (!run) {
+                    throw new Error('This sign-in already ended. Start it again.');
+                }
+                run.sendCode(code);
+                return {
+                    ok: true,
+                };
+            },
+            async addClaudeSetupToken({sessionId, name, color, fallbackAuthMethodId}) {
+                const run = setupTokenRuns.get(sessionId);
+                if (!run) {
+                    throw new Error('This sign-in already ended. Start it again.');
+                } else if (!name.trim()) {
+                    throw new Error('An auth method needs a name.');
+                }
+                const authMethod = await authMethodStore.add({
+                    name: name.trim(),
+                    kind: AuthMethodKind.ClaudeOauthToken,
+                    secret: await run.token,
+                    color: color || undefined,
+                    fallbackAuthMethodId: fallbackAuthMethodId || undefined,
+                });
+                setupTokenRuns.delete(sessionId);
+                await emitAuthMethods();
+                return {
+                    authMethod,
+                };
+            },
+            cancelClaudeSetupToken({sessionId}) {
+                const run = setupTokenRuns.get(sessionId);
+                setupTokenRuns.delete(sessionId);
+                run?.stop();
+                return {
+                    ok: true,
                 };
             },
             async setThreadRuntimeMode({threadId, runtimeMode}) {
@@ -2165,6 +2920,32 @@ export default definePluginServer({
                     });
                     return decision;
                 },
+                async askQuestions({threadId, questions}) {
+                    if (await store.isThreadUnattended(threadId)) {
+                        return false;
+                    }
+                    const {id} = await store.addRequest({
+                        threadId,
+                        kind: ApprovalKind.Question,
+                        title: 'Question',
+                        detail: '',
+                        reason: '',
+                        questions: [
+                            ...questions,
+                        ],
+                        providerRequestId: `${askUserRequestIdPrefix}${randomUUID()}`,
+                    });
+                    /** Nothing awaits the answers: settling the request sends them as a message. */
+                    void trackPendingRequest({
+                        requestId: id,
+                        threadId,
+                        questions: [
+                            ...questions,
+                        ],
+                        isAskUser: true,
+                    });
+                    return true;
+                },
                 async showImages({threadId, imagePaths, caption}) {
                     await Promise.all(imagePaths.map(checkChatImage));
                     await store.putItem({
@@ -2187,10 +2968,16 @@ export default definePluginServer({
                     if (file.status !== ViewerFileStatus.Loaded) {
                         throw new Error(`Can't show ${file.resolvedPath}: ${file.status}.`);
                     }
-                    emit('showViewerFile', {
-                        threadId,
-                        path: file.resolvedPath,
-                    });
+                    emit(
+                        'showViewerFile',
+                        {
+                            threadId,
+                            path: file.resolvedPath,
+                        },
+                        {
+                            ownerUserId: thread.ownerUserId || undefined,
+                        },
+                    );
                     return file.resolvedPath;
                 },
                 async countCommitsPastDefaultBranch(folder) {
@@ -2237,22 +3024,16 @@ export default definePluginServer({
          */
         async function archiveThreadsWithDeletedFolders() {
             try {
-                const groups = await store.listActiveThreadGroups();
-                const orphanedThreadIds = (
-                    await Promise.all(
-                        [
-                            ...groups.threads,
-                            ...groups.sideChats,
-                            ...groups.paneThreads,
-                        ].map(async (thread) => {
-                            return (thread.worktreeBranch ||
-                                !sidebarThreadOrigins.includes(thread.origin)) &&
-                                (await isFolderMissing(thread.cwd))
-                                ? thread.id
-                                : undefined;
-                        }),
-                    )
-                ).filter((threadId) => threadId != undefined);
+                const threadsToCheck = await store.listThreadsForDeletedFolderCheck();
+                const missingFolders = new Set(
+                    await awaitedFilter(
+                        removeDuplicates(threadsToCheck.map(({cwd}) => cwd)),
+                        isFolderMissing,
+                    ),
+                );
+                const orphanedThreadIds = threadsToCheck
+                    .filter(({cwd}) => missingFolders.has(cwd))
+                    .map(({id}) => id);
                 await awaitedForEach(orphanedThreadIds, async (threadId) => {
                     await calls.archiveThread({
                         threadId,
@@ -2267,7 +3048,72 @@ export default definePluginServer({
             }
         }
 
+        /**
+         * Stops the processes of threads that have sat idle a while, each of which holds hundreds
+         * of megabytes. The thread's next message resumes its conversation in a new process.
+         */
+        async function releaseIdleSessions() {
+            const activeSince =
+                Date.now() -
+                convertDuration(
+                    {
+                        minutes: 30,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds;
+            function isIdle(threadId: string) {
+                return (sessionActivity.get(threadId) ?? 0) < activeSince;
+            }
+            await Promise.all(
+                [
+                    ...sessions,
+                ].map(
+                    async ([
+                        threadId,
+                        session,
+                    ]) => {
+                        if (!isIdle(threadId)) {
+                            return;
+                        }
+                        const started = await session.catch(() => undefined);
+                        if (!started || started.hasScheduledWork()) {
+                            return;
+                        }
+                        /** A background command, such as a dev server, dies with the process. */
+                        const thread = await store.findThread(threadId);
+                        if (
+                            busyThreadStatuses[thread.status] ||
+                            thread.backgroundTaskCount ||
+                            sessions.get(threadId) !== session ||
+                            !isIdle(threadId)
+                        ) {
+                            return;
+                        }
+                        await releaseSession(threadId);
+                    },
+                ),
+            ).catch((error: unknown) => {
+                log.warning(`Stopping idle AI processes failed: ${extractErrorMessage(error)}`);
+            });
+        }
+
         const archivedOnStartThreadIds = await archiveThreadsWithDeletedFolders();
+
+        const idleSessionSweep = setInterval(
+            () => {
+                void releaseIdleSessions();
+            },
+            convertDuration(
+                {
+                    minutes: 1,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds,
+        );
 
         const deletedWorktreeSweep = setInterval(
             () => {
@@ -2335,15 +3181,21 @@ export default definePluginServer({
         }
 
         (await store.listProviderRequests()).forEach((request) => {
-            restoredRequests.set(request.providerRequestId, {
+            const isAskUser = request.providerRequestId.startsWith(askUserRequestIdPrefix);
+            const resolution = trackPendingRequest({
                 requestId: request.id,
                 threadId: request.threadId,
-                resolution: trackPendingRequest({
+                questions: request.questions,
+                isAskUser,
+            });
+            /** No provider repeats an `ask_user` question: answering it only sends a message. */
+            if (!isAskUser) {
+                restoredRequests.set(request.providerRequestId, {
                     requestId: request.id,
                     threadId: request.threadId,
-                    questions: request.questions,
-                }),
-            });
+                    resolution,
+                });
+            }
         });
 
         /**
@@ -2404,6 +3256,7 @@ export default definePluginServer({
             exports: pluginExports,
             async stop() {
                 clearInterval(deletedWorktreeSweep);
+                clearInterval(idleSessionSweep);
                 stopFolderPrListener();
                 /**
                  * Providers keep running in the daemon, so nothing stopping below may reach them: a
@@ -2429,6 +3282,13 @@ export default definePluginServer({
                     held.control.close();
                 });
                 mcpSignInSessions.clear();
+                const runningSetupTokens = [
+                    ...setupTokenRuns.values(),
+                ];
+                setupTokenRuns.clear();
+                runningSetupTokens.forEach((run) => run.stop());
+                tokenPlanReadTimers.forEach((timer) => clearTimeout(timer));
+                tokenPlanReadTimers.clear();
                 voiceCalls.stop();
                 await agentToolServer.stop();
                 await prismaClient.$disconnect();

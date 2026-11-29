@@ -1,4 +1,7 @@
 // cspell:word cwds
+import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {awaitedForEach, wrapInTry} from '@augment-vir/common';
+import {runCommand} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {sep} from 'node:path';
 import {
@@ -12,6 +15,7 @@ import {
 import {
     ApprovalDecision,
     ApprovalKind,
+    AuthBilling,
     ComposerCommandKind,
     ComposerCommandSource,
     RuntimeMode,
@@ -73,6 +77,28 @@ const turnNotificationShape = defineShape({
                 alsoUndefined: true,
             },
         ),
+    },
+});
+
+const accountResponseShape = defineShape({
+    account: nullableShape(
+        defineShape({
+            /** `chatgpt` for a ChatGPT plan login, `apiKey` for an API key. */
+            type: '',
+        }),
+    ),
+});
+
+const rateLimitWindowShape = nullableShape(
+    defineShape({
+        usedPercent: 0,
+    }),
+);
+
+const rateLimitsNotificationShape = defineShape({
+    rateLimits: {
+        primary: rateLimitWindowShape,
+        secondary: rateLimitWindowShape,
     },
 });
 
@@ -259,6 +285,23 @@ const codexRuntimeModes: Readonly<
     },
 };
 
+/** The API key Codex logs in with instead of its own login, when the owner set one. */
+function findOwnerApiKey(ownerEnv: Readonly<Record<string, string>>) {
+    return ownerEnv.CODEX_API_KEY || ownerEnv.OPENAI_API_KEY;
+}
+
+/** How `codex login status` starts for each login that bills a plan or an API key. */
+const codexLoginStatusBillings = [
+    {
+        prefix: 'Logged in using ChatGPT',
+        billing: AuthBilling.CodexPlan,
+    },
+    {
+        prefix: 'API key configured',
+        billing: AuthBilling.CodexApiKey,
+    },
+] as const;
+
 /**
  * Runs Codex through `codex app-server`. The thread's runtime mode sets Codex's sandbox and when it
  * asks, from the next turn on.
@@ -410,6 +453,36 @@ export const codexProvider: ProviderAdapter = {
             rpc.stop();
         }
     },
+    async readAuthBilling({cwd, env, ownerEnv}) {
+        if (findOwnerApiKey(ownerEnv)) {
+            return AuthBilling.CodexApiKey;
+        }
+        return await wrapInTry(
+            async () => {
+                /** Codex prints its login status to stderr, and ignores API key variables. */
+                const {stderr} = await runCommand(
+                    'codex',
+                    [
+                        'login',
+                        'status',
+                    ],
+                    {
+                        cwd,
+                        env,
+                        timeout: {
+                            seconds: 10,
+                        },
+                    },
+                );
+                return codexLoginStatusBillings.find(({prefix}) => stderr.startsWith(prefix))
+                    ?.billing;
+            },
+            {
+                /** Codex isn't installed, or isn't logged in, which exits nonzero. */
+                fallbackValue: undefined,
+            },
+        );
+    },
     async start({
         cwd,
         model,
@@ -420,7 +493,7 @@ export const codexProvider: ProviderAdapter = {
         sink,
         agentTools,
         env,
-        apiKey,
+        ownerEnv,
         processHost,
     }) {
         const state: {
@@ -432,12 +505,22 @@ export const codexProvider: ProviderAdapter = {
             /** Codex takes these per turn, so a change mid-turn applies from the next message. */
             modelSettings: SessionModelSettings;
             /**
-             * The model Codex said the thread runs when it started it, for usage while no model is
-             * picked. Empty for a process taken over from before a restart, which said it then.
+             * The model Codex said the thread runs when it started it, for usage before the first
+             * turn this server starts. A process taken over from before a restart said it then, so
+             * it gets the model a turn would run now instead.
              */
             startedModel: string;
             /** The model the latest turn ran, once a turn has started. */
             turnModel: string;
+            /** Codex is signed in with a ChatGPT plan, which pays for its tokens. */
+            isPlanLogin: boolean;
+            /** One of the plan's windows is used up, so what Codex still spends isn't covered. */
+            isPlanLimitReached: boolean;
+            /**
+             * Token usage Codex sent while the session was still reading its model and login,
+             * recorded once it has them.
+             */
+            earlyUsageParams: ReadonlyArray<unknown> | undefined;
         } = {
             runtimeMode,
             modelSettings: {
@@ -450,6 +533,9 @@ export const codexProvider: ProviderAdapter = {
             items: new Map(),
             startedModel: '',
             turnModel: '',
+            isPlanLogin: false,
+            isPlanLimitReached: false,
+            earlyUsageParams: [],
         };
         const notificationHandlers: Readonly<
             Record<string, (params: unknown) => Promise<void> | void>
@@ -486,16 +572,27 @@ export const codexProvider: ProviderAdapter = {
                 }
             },
             async 'thread/tokenUsage/updated'(params) {
-                const usage = readCodexTokenUsage({
-                    params,
-                    model: state.turnModel || state.startedModel || 'codex',
-                    speedTier: state.modelSettings.speedTier,
-                });
-                if (usage) {
-                    await sink.recordUsage(usage);
+                /**
+                 * Codex taken over from before a restart sends its backlog while the session is
+                 * still reading the model and login. Waiting for them here would deadlock: their
+                 * responses queue behind this notification.
+                 */
+                if (state.earlyUsageParams) {
+                    state.earlyUsageParams = [
+                        ...state.earlyUsageParams,
+                        params,
+                    ];
+                    return;
                 }
+                await recordTokenUsage(params);
             },
-            'account/rateLimits/updated'() {
+            'account/rateLimits/updated'(params) {
+                if (checkValidShape(params, rateLimitsNotificationShape, extraKeys)) {
+                    state.isPlanLimitReached = [
+                        params.rateLimits.primary,
+                        params.rateLimits.secondary,
+                    ].some((window) => (window?.usedPercent ?? 0) >= 100);
+                }
                 sink.reportRateLimitsChanged();
             },
             'item/agentMessage/delta': appendDelta,
@@ -585,6 +682,7 @@ export const codexProvider: ProviderAdapter = {
             },
         };
 
+        const apiKey = findOwnerApiKey(ownerEnv);
         const rpc = await startCodexRpc({
             cwd,
             env,
@@ -620,6 +718,16 @@ export const codexProvider: ProviderAdapter = {
         try {
             if (!rpc.isNew && providerSessionId) {
                 /** Already initialized, with the thread loaded, by the server before a restart. */
+                state.isPlanLogin = await readIsPlanLogin();
+                state.startedModel = await wrapInTry(
+                    async () => {
+                        return (await resolveTurnModel()).model;
+                    },
+                    {
+                        fallbackValue: '',
+                    },
+                );
+                await recordEarlyUsage();
                 return createSession(providerSessionId);
             }
             await initializeCodexRpc(rpc);
@@ -630,6 +738,7 @@ export const codexProvider: ProviderAdapter = {
                     apiKey,
                 });
             }
+            state.isPlanLogin = await readIsPlanLogin();
             const threadOptions = {
                 cwd,
                 model: model || null,
@@ -661,12 +770,51 @@ export const codexProvider: ProviderAdapter = {
             );
             assertValidShape(threadResponse, threadResponseShape, extraKeys);
             state.startedModel = threadResponse.model || '';
+            await recordEarlyUsage();
             await sink.setProviderSessionId(threadResponse.thread.id);
             return createSession(threadResponse.thread.id);
         } catch (error) {
             state.isStopped = true;
             rpc.stop();
             throw error;
+        }
+
+        async function recordTokenUsage(params: unknown) {
+            const usage = readCodexTokenUsage({
+                params,
+                model: state.turnModel || state.startedModel,
+                speedTier: state.modelSettings.speedTier,
+            });
+            if (usage) {
+                await sink.recordUsage({
+                    ...usage,
+                    isPlanCovered: state.isPlanLogin && !state.isPlanLimitReached,
+                    authMethod: state.isPlanLogin ? UsageAuthMethod.Plan : UsageAuthMethod.ApiKey,
+                });
+            }
+        }
+
+        async function recordEarlyUsage() {
+            const earlyUsageParams = state.earlyUsageParams || [];
+            state.earlyUsageParams = undefined;
+            await awaitedForEach(earlyUsageParams, recordTokenUsage);
+        }
+
+        async function readIsPlanLogin() {
+            return await wrapInTry(
+                async () => {
+                    const response = await rpc.request('account/read', {
+                        refreshToken: false,
+                    });
+                    return (
+                        checkValidShape(response, accountResponseShape, extraKeys) &&
+                        response.account?.type === 'chatgpt'
+                    );
+                },
+                {
+                    fallbackValue: false,
+                },
+            );
         }
 
         /**
@@ -740,6 +888,9 @@ export const codexProvider: ProviderAdapter = {
                             turnId: state.turnId,
                         });
                     }
+                },
+                hasScheduledWork() {
+                    return false;
                 },
                 stop() {
                     state.isStopped = true;

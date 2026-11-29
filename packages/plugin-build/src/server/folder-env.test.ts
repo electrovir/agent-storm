@@ -24,6 +24,16 @@ describe(parseFolderEnv.name, () => {
         );
     });
 
+    it('keeps empty values and uses the last value for duplicate names', () => {
+        assert.deepEquals(
+            parseFolderEnv(`${marker}EMPTY=\0KEY=old\0invalid\0=no-name\0KEY=new\0`),
+            {
+                EMPTY: '',
+                KEY: 'new',
+            },
+        );
+    });
+
     it('throws when the marker is missing', () => {
         assert.throws(() => parseFolderEnv('A=b\0'), {
             matchMessage: 'no environment',

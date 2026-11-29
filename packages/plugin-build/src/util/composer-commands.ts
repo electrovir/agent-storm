@@ -1,4 +1,4 @@
-import {escapeStringForRegExp} from '@augment-vir/common';
+import {escapeStringForRegExp, getObjectTypedValues} from '@augment-vir/common';
 import {ComposerCommandKind, ComposerCommandSource, type ComposerCommand} from '../build-api.js';
 
 /** The word at the caret, when it asks for the command menu. */
@@ -130,6 +130,8 @@ export const composerCommandSigns: Readonly<Record<ComposerCommandKind, string>>
     [ComposerCommandKind.Skill]: '$',
 };
 
+const mentionSigns = getObjectTypedValues(composerCommandSigns);
+
 function scoreCommand(command: Readonly<ComposerCommand>, query: string) {
     const scores = [
         scoreMatch({
@@ -234,16 +236,25 @@ export function splitComposerCommandMentions({
     text: string;
     commands: ReadonlyArray<Readonly<ComposerCommand>>;
 }>) {
+    if (!commands.length || !mentionSigns.some((sign) => text.includes(sign))) {
+        return [
+            {
+                text,
+                command: undefined,
+            },
+        ];
+    }
     const parts = text.split(/(\s+)/).map((part, index) => {
+        const command = mentionSigns.some((sign) => part.startsWith(sign))
+            ? commands.find(({kind, name}) => {
+                  return kind === ComposerCommandKind.Skill
+                      ? mentionSigns.some((sign) => part === `${sign}${name}`)
+                      : !index && part === `${composerCommandSigns[kind]}${name}`;
+              })
+            : undefined;
         return {
             text: part,
-            command: commands.find((command) => {
-                return command.kind === ComposerCommandKind.Skill
-                    ? Object.values(composerCommandSigns).some((sign) => {
-                          return part === `${sign}${command.name}`;
-                      })
-                    : !index && part === `${composerCommandSigns[command.kind]}${command.name}`;
-            }),
+            command,
         };
     });
 
@@ -298,4 +309,46 @@ export function insertComposerCommand({
         ].join(''),
         cursor: trigger.rangeStart + replacement.length,
     };
+}
+
+/**
+ * How the message box previews picking `command` while it's the menu's highlighted row: the typed
+ * word shows as `kept` followed by a faint `completion`. With `replacesTypedWord`, `kept` is the
+ * command's sign and `completion` its name. Without it, `kept` is the typed word and `completion`
+ * finishes it, and there's no hint when the typed word doesn't start that word. Unset too when the
+ * typed word already is that word.
+ */
+export function findComposerCompletionHint({
+    text,
+    trigger,
+    command,
+    replacesTypedWord,
+}: Readonly<{
+    text: string;
+    trigger: ComposerTrigger;
+    command: Readonly<ComposerCommand>;
+    replacesTypedWord?: boolean | undefined;
+}>) {
+    const typed = text.slice(trigger.rangeStart, trigger.rangeEnd);
+    const sign = composerCommandSigns[command.kind];
+    const replacement = `${sign}${command.name}`;
+    if (replacesTypedWord) {
+        return typed === replacement
+            ? undefined
+            : {
+                  kept: sign,
+                  completion: command.name,
+                  isTypedWordKept: typed === sign,
+              };
+    }
+    const completion = replacement.toLowerCase().startsWith(typed.toLowerCase())
+        ? replacement.slice(typed.length)
+        : '';
+    return completion
+        ? {
+              kept: typed,
+              completion,
+              isTypedWordKept: true,
+          }
+        : undefined;
 }

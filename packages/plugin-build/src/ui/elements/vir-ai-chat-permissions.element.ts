@@ -3,13 +3,13 @@ import {defineAppElement} from '@agent-storm/core/frontend';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
-    LucideChevronDownIcon,
     LucideLockIcon,
     LucidePenLineIcon,
     LucideShieldCheckIcon,
     LucideShieldOffIcon,
     PopoverAnchor,
     PopoverTrigger,
+    tooltip,
     ViraIcon,
     ViraPopoverTrigger,
     viraShadows,
@@ -51,8 +51,6 @@ const runtimeModeDisplays: Readonly<
         icon: createSizedIcon(LucideShieldOffIcon, 14),
     },
 };
-
-const chevronIcon = createSizedIcon(LucideChevronDownIcon, 14);
 
 /**
  * The composer chip that shows and picks a thread's runtime mode. Its menu is one row of mode
@@ -100,9 +98,9 @@ export const VirAiChatPermissions = defineAppElement<{
             .chip {
                 display: inline-flex;
                 align-items: center;
-                gap: 6px;
+                justify-content: center;
+                width: 28px;
                 height: 28px;
-                padding: 0 8px 0 6px;
                 border-radius: 8px;
                 font-weight: 500;
                 white-space: nowrap;
@@ -116,10 +114,6 @@ export const VirAiChatPermissions = defineAppElement<{
 
                 & ${ViraIcon} {
                     flex-shrink: 0;
-                }
-
-                & .chevron {
-                    opacity: 0.6;
                 }
             }
 
@@ -257,16 +251,11 @@ export const VirAiChatPermissions = defineAppElement<{
                     class="chip ${state.isOpen ? 'open' : ''}"
                     slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
                     aria-label=${`Permissions: ${shown.label}`}
+                    ${tooltip(`Permissions: ${shown.label}`)}
                 >
                     <${ViraIcon.assign({
                         icon: shown.icon,
                     })}></${ViraIcon}>
-                    <span part="label">${shown.label}</span>
-                    <${ViraIcon.assign({
-                        icon: chevronIcon,
-                    })}
-                        class="chevron"
-                    ></${ViraIcon}>
                 </span>
                 ${state.isOpen
                     ? html`

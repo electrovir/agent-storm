@@ -12,6 +12,7 @@ import {
     RuntimeMode,
     type Thread,
     ThreadItemKind,
+    type UserQuestion,
 } from '../build-api.js';
 import {type ThreadStore} from './thread-store.js';
 
@@ -29,6 +30,16 @@ export type AgentToolContext = Readonly<{
             }
         >,
     ): Promise<ApprovalDecision>;
+    /**
+     * Shows `questions` in the thread without waiting for their answers, which reach the thread as
+     * the user's next message. Resolves to false, showing nothing, when nobody watches the thread.
+     */
+    askQuestions(
+        params: Readonly<{
+            threadId: string;
+            questions: ReadonlyArray<Readonly<UserQuestion>>;
+        }>,
+    ): Promise<boolean>;
     /**
      * Adds a message to the thread that shows the image files at `imagePaths` under `caption`.
      * Rejects a path that isn't an absolute path to a readable image file.
@@ -121,6 +132,8 @@ export type AgentTool = Readonly<{
      * prompt.
      */
     asksForApproval?: boolean | undefined;
+    /** Lists the tool only to threads of these providers. Omitted, every provider gets it. */
+    providers?: ReadonlyArray<AiProvider> | undefined;
     run(
         params: Readonly<{
             /** The id of the thread whose agent called the tool. */
@@ -139,7 +152,7 @@ function defineAgentTool<const Schema extends AgentTool['inputSchema']>({
     run,
     ...tool
 }: Readonly<
-    Pick<AgentTool, 'name' | 'description' | 'isReadOnly' | 'asksForApproval'> & {
+    Pick<AgentTool, 'name' | 'description' | 'isReadOnly' | 'asksForApproval' | 'providers'> & {
         inputSchema: Schema;
         run(
             params: Readonly<{
@@ -282,12 +295,12 @@ const speedTierSchema = {
 /** What both providers show their agent about Agent Storm's tools as a whole. */
 export const agentToolInstructions = [
     'Agent Storm is the app running this chat. These tools act on its chat threads, this one included, and on the folders in its sidebar.',
-    "Before changing files, find this thread's folder with list_folders. In a plain checkout (isWorktreeRoot false), change files right there, and use move_to_worktree only when the user asks for a worktree. In a worktree root (isWorktreeRoot true), call move_to_worktree first. To start work in a new worktree from any folder, call move_to_worktree once and follow what it returns: it moves this thread out of a checkout, keeps this thread in a worktree that has no work yet, and otherwise starts a new thread in a new worktree. A thread in a worktree never leaves it: work for an existing worktree goes to a new thread from create_thread with repoPath set to that worktree's folder, and separate work that should end in its own PR goes to create_thread with isInWorktree. Make worktrees only with move_to_worktree or create_thread, never with `git worktree add`, and change files only inside this thread's folder: the user finds a thread's changes through its folder.",
+    "Before changing files, find this thread's folder with list_folders. In a plain checkout (isWorktreeRoot false), change files right there, and use move_to_worktree only when the user asks for a worktree. In a worktree root (isWorktreeRoot true), call move_to_worktree first. To start work in a new worktree from any folder, call move_to_worktree once and follow what it returns: it moves this thread out of a checkout, keeps this thread in a worktree that has no work yet, and otherwise starts a new thread in a new worktree. A thread in a worktree never leaves it: work for an existing worktree goes to a new thread from create_thread with repoPath set to that worktree's folder, and separate work goes to create_thread with isInWorktree. Make worktrees only with move_to_worktree or create_thread, never with `git worktree add`, and change files only inside this thread's folder: the user finds a thread's changes through its folder.",
     "When this thread's first message refers to work described elsewhere instead of stating it, such as in a linked Slack thread, ticket, or document, call rename_thread with a 1 to 4 word title for the whole task as soon as you have read that description.",
     "Tools that restart or stop this thread's session (move_to_worktree when it moves this thread, move_to_folder, archive_thread on this thread, and configure_thread changing this thread's model) take effect when your turn ends, so call them last and then end your turn.",
     'The chat shows images inline: to show the user an image file, call show_image, or put a Markdown image with its absolute path in your reply, such as ![Chart](/tmp/chart.png).',
     'To show the user a rendered HTML page, Markdown file, or image in a tab beside the chat, call show_file.',
-    'When you need the user to approve or decide something and you have a tool for asking questions, such as AskUserQuestion, ask through it rather than ending your reply with a question: the sidebar shows a thread as waiting on the user only while such a request is open. If the user replies with a question or objection instead of a choice, answer it in chat and end your turn without asking again.',
+    'When you need the user to approve or decide something, ask through a tool for asking questions, such as AskUserQuestion or ask_user, rather than ending your reply with a question: the sidebar shows a thread as waiting on the user only while such a request is open. If the user replies with a question or objection instead of a choice, answer it in chat and end your turn without asking again.',
 ].join(' ');
 
 export const agentTools: ReadonlyArray<AgentTool> = [
@@ -355,6 +368,98 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     path: input.path,
                 }),
             };
+        },
+    }),
+    defineAgentTool({
+        name: 'ask_user',
+        description:
+            "Shows the user questions in this thread's chat, each with options to pick from or a typed answer, and returns without their answers. End your turn right after calling it, without repeating the questions in your reply: the answers arrive as the user's next message. Until then, the sidebar shows this thread as waiting on the user.",
+        isReadOnly: true,
+        /** Claude has AskUserQuestion, which waits for the answers within the turn. */
+        providers: [
+            AiProvider.Codex,
+        ],
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                questions: {
+                    type: 'array',
+                    minItems: 1,
+                    items: {
+                        type: 'object',
+                        additionalProperties: false,
+                        properties: {
+                            header: {
+                                type: 'string',
+                                description: 'A few words naming the question.',
+                            },
+                            question: {
+                                type: 'string',
+                            },
+                            isMultiSelect: {
+                                type: 'boolean',
+                                description:
+                                    'Lets the user pick any number of options instead of exactly one.',
+                            },
+                            options: {
+                                type: 'array',
+                                minItems: 2,
+                                items: {
+                                    type: 'object',
+                                    additionalProperties: false,
+                                    properties: {
+                                        label: {
+                                            type: 'string',
+                                        },
+                                        description: {
+                                            type: 'string',
+                                        },
+                                    },
+                                    required: [
+                                        'label',
+                                        'description',
+                                    ],
+                                },
+                            },
+                        },
+                        required: [
+                            'header',
+                            'question',
+                            'options',
+                        ],
+                    },
+                },
+            },
+            required: [
+                'questions',
+            ],
+        },
+        async run({callerId, input, context}) {
+            const isShown = await context.askQuestions({
+                threadId: callerId,
+                questions: input.questions.map((question) => {
+                    return {
+                        ...question,
+                        isMultiSelect: !!question.isMultiSelect,
+                        options: question.options.map((option) => {
+                            return {
+                                ...option,
+                                preview: '',
+                            };
+                        }),
+                    };
+                }),
+            });
+            return isShown
+                ? {
+                      ok: true,
+                      next: "End your turn now. The user's answers arrive as your next message.",
+                  }
+                : {
+                      ok: false,
+                      next: 'Nobody is watching this thread, so the questions were not shown. Decide for yourself and carry on.',
+                  };
         },
     }),
     defineAgentTool({
@@ -628,7 +733,6 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                         text: input.continuationPrompt || '',
                         isInWorktree: true,
                         branchName: input.branchName,
-                        isOpenWorktreeSkillSkipped: true,
                         isStartAwaited: true,
                         isSidebarThread: true,
                     });
@@ -747,7 +851,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 isInWorktree: {
                     type: 'boolean',
                     description:
-                        "Makes a new worktree beside the thread's folder, then runs Agent Storm's open-worktree skill on the message, which does the work, reviews it, and opens a PR.",
+                        "Makes a new worktree beside the thread's folder and sends the message there as it is.",
                 },
                 branchName: {
                     type: 'string',
@@ -791,6 +895,11 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 runtimeMode,
                 text: input.text,
                 isInWorktree: !!input.isInWorktree,
+                /**
+                 * Only a person or a bot's code may start the worktree skills, never a model's
+                 * choice.
+                 */
+                isOpenWorktreeSkillUsed: false,
                 branchName: input.branchName,
                 isStartAwaited: true,
                 isSidebarThread: true,

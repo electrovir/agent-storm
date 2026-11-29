@@ -4,8 +4,10 @@ import {
     SettingsSection,
 } from '@agent-storm/core/frontend';
 import {getObjectTypedKeys} from '@augment-vir/common';
-import {html, listen} from 'element-vir';
+import {html, listen, nothing} from 'element-vir';
 import {buildPluginId} from '../../build-api.js';
+import {VirAiChatAuthDefaults} from './vir-ai-chat-auth-defaults.element.js';
+import {VirAiChatAuthMethods} from './vir-ai-chat-auth-methods.element.js';
 import {
     pluginThreadModelLabels,
     VirAiChatModelDefaults,
@@ -17,12 +19,25 @@ const searchTerms = [
     'default',
 ];
 
-/** The model and effort every new AI chat starts with, unless its folder has its own. */
+const authSearchTerms = [
+    'auth',
+    'login',
+    'api key',
+    'token',
+];
+
+/**
+ * The model and effort every new AI chat starts with, unless its folder has its own, and the saved
+ * auth methods.
+ */
 export const aiChatSettingsSection = defineSettingsSection({
     pluginId: buildPluginId,
     name: 'ai-chat',
     label: 'AI Chat',
-    searchTerms,
+    searchTerms: [
+        ...searchTerms,
+        ...authSearchTerms,
+    ],
     schemaCardTitle: undefined,
     schemaKeys: [],
     render({context, settings, changeSettings}) {
@@ -37,11 +52,12 @@ export const aiChatSettingsSection = defineSettingsSection({
                     changeSettings(event.detail);
                 })}
             ></${VirAiChatModelDefaults}>
+            <${VirAiChatAuthMethods}></${VirAiChatAuthMethods}>
         `;
     },
 });
 
-/** Each folder's own model and effort for new AI chats. */
+/** Each folder's own model, effort, and auth for new AI chats. */
 export const folderSettingsSection = defineSettingsSection<
     Readonly<{
         folder: string;
@@ -52,6 +68,7 @@ export const folderSettingsSection = defineSettingsSection<
     label: 'Folders',
     searchTerms: [
         ...searchTerms,
+        ...authSearchTerms,
         'folder',
     ],
     schemaCardTitle: undefined,
@@ -80,6 +97,44 @@ export const folderSettingsSection = defineSettingsSection<
                     );
                 })}
             ></${VirAiChatModelDefaults}>
+            ${details?.folder
+                ? html`
+                      <${VirAiChatAuthDefaults.assign({
+                          settings,
+                          folder: details.folder,
+                      })}
+                          ${listen(VirAiChatAuthDefaults.events.settingsChange, (event) => {
+                              changeSettings(event.detail);
+                          })}
+                      ></${VirAiChatAuthDefaults}>
+                  `
+                : nothing}
+        `;
+    },
+});
+
+/** What each provider logs in with by default, beside the other folder defaults. */
+export const authDefaultsSettingsSection = defineSettingsSection({
+    pluginId: buildPluginId,
+    name: 'auth-defaults',
+    label: 'Default auth',
+    coreSection: SettingsSection.Folders,
+    searchTerms: [
+        ...authSearchTerms,
+        'default',
+    ],
+    schemaCardTitle: undefined,
+    schemaKeys: [],
+    render({settings, changeSettings}) {
+        return html`
+            <${VirAiChatAuthDefaults.assign({
+                settings,
+                folder: undefined,
+            })}
+                ${listen(VirAiChatAuthDefaults.events.settingsChange, (event) => {
+                    changeSettings(event.detail);
+                })}
+            ></${VirAiChatAuthDefaults}>
         `;
     },
 });

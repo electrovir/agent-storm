@@ -5,6 +5,7 @@ import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {CallToolRequestSchema, ListToolsRequestSchema} from '@modelcontextprotocol/sdk/types.js';
 import {type AnyDuration} from 'date-vir';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHmac, randomBytes, timingSafeEqual} from 'node:crypto';
 import {readFile, writeFile} from 'node:fs/promises';
 import {createServer, type Server} from 'node:http';
@@ -19,6 +20,17 @@ export const agentToolServerName = 'agent-storm';
 export const agentToolTimeout = {
     minutes: 10,
 } as const satisfies AnyDuration;
+
+/** The owner of the thread whose agent called the tool that is running. */
+const callerOwnerStorage = new AsyncLocalStorage<string | undefined>();
+
+/**
+ * The account that owns the thread whose agent called the running tool, so a thread the tool starts
+ * goes to that account. Undefined outside a tool call, or for a thread an admin owns.
+ */
+export function findToolCallerOwner() {
+    return callerOwnerStorage.getStore();
+}
 
 /** How one thread's provider session reaches the tool server as that thread. */
 export type AgentToolConnection = Readonly<{
@@ -108,19 +120,22 @@ export async function startAgentToolServer({
             },
         );
         /** The low-level handlers take JSON Schema, where `registerTool` takes zod schemas. */
-        mcpServer.server.setRequestHandler(ListToolsRequestSchema, () => {
+        mcpServer.server.setRequestHandler(ListToolsRequestSchema, async () => {
+            const {provider} = await context.findThread(callerId);
             return {
-                tools: tools.map((tool) => {
-                    return {
-                        name: tool.name,
-                        description: tool.description,
-                        inputSchema: tool.inputSchema,
-                        /** Codex asks the user before any tool without this hint. */
-                        annotations: {
-                            readOnlyHint: tool.isReadOnly || !!tool.asksForApproval,
-                        },
-                    };
-                }),
+                tools: tools
+                    .filter((tool) => !tool.providers || tool.providers.includes(provider))
+                    .map((tool) => {
+                        return {
+                            name: tool.name,
+                            description: tool.description,
+                            inputSchema: tool.inputSchema,
+                            /** Codex asks the user before any tool without this hint. */
+                            annotations: {
+                                readOnlyHint: tool.isReadOnly || !!tool.asksForApproval,
+                            },
+                        };
+                    }),
             };
         });
         mcpServer.server.setRequestHandler(CallToolRequestSchema, async (request, {signal}) => {
@@ -129,11 +144,14 @@ export async function startAgentToolServer({
                 if (!tool) {
                     throw new Error(`Agent Storm has no tool named ${request.params.name}.`);
                 }
-                const result = await tool.run({
-                    callerId,
-                    input: request.params.arguments || {},
-                    context,
-                    signal,
+                const {ownerUserId} = await context.findThread(callerId);
+                const result = await callerOwnerStorage.run(ownerUserId || undefined, () => {
+                    return tool.run({
+                        callerId,
+                        input: request.params.arguments || {},
+                        context,
+                        signal,
+                    });
                 });
                 return {
                     content: [

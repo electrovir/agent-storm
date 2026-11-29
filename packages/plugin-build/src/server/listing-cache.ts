@@ -68,49 +68,54 @@ export async function openListingCache(dataDir: string) {
         }),
     );
     const writes = {
-        latest: Promise.resolve(),
+        latest: Promise.resolve(JSON.stringify(stored)),
     };
     /** Writes are chained so an older write can't land after a newer one. */
     function save() {
-        writes.latest = writes.latest
-            .then(async () => {
-                await writeFileAtomically({
-                    path: filePath,
-                    contents: JSON.stringify({
-                        models: [
-                            ...models,
-                        ].map(
-                            ([
+        writes.latest = writes.latest.then(async (previousContents) => {
+            try {
+                const contents = JSON.stringify({
+                    models: [
+                        ...models,
+                    ].map(
+                        ([
+                            provider,
+                            providerModels,
+                        ]) => {
+                            return {
                                 provider,
-                                providerModels,
-                            ]) => {
-                                return {
-                                    provider,
-                                    models: providerModels,
-                                };
-                            },
-                        ),
-                        commands: [
-                            ...commands,
-                        ].map(
-                            ([
+                                models: providerModels,
+                            };
+                        },
+                    ),
+                    commands: [
+                        ...commands,
+                    ].map(
+                        ([
+                            key,
+                            keyCommands,
+                        ]) => {
+                            return {
                                 key,
-                                keyCommands,
-                            ]) => {
-                                return {
-                                    key,
-                                    commands: keyCommands,
-                                };
-                            },
-                        ),
-                    } satisfies typeof storedListingsShape.runtimeType),
-                });
-            })
-            .catch((error: unknown) => {
+                                commands: keyCommands,
+                            };
+                        },
+                    ),
+                } satisfies typeof storedListingsShape.runtimeType);
+                if (contents !== previousContents) {
+                    await writeFileAtomically({
+                        path: filePath,
+                        contents,
+                    });
+                }
+                return contents;
+            } catch (error) {
                 log.warning(
                     `Saving the model and command lists failed: ${extractErrorMessage(error)}`,
                 );
-            });
+                return previousContents;
+            }
+        });
     }
     return {
         readModels(provider: AiProvider) {

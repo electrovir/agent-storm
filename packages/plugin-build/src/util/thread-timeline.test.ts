@@ -1,5 +1,6 @@
 // cspell:words seconddone
 import {assert} from '@augment-vir/assert';
+import {createArray} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     AiProvider,
@@ -379,6 +380,37 @@ describe(findTurnTimings.name, () => {
                 'second-reply': {
                     startedAt: 20_000,
                     endedAt: 25_000,
+                },
+            },
+        );
+    });
+
+    it('times a large finished turn', () => {
+        const middleItem = createItem({
+            createdAt: 2000,
+            updatedAt: 9000,
+        });
+        assert.deepEquals(
+            findTurnTimings({
+                items: [
+                    createItem({
+                        id: 'first',
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    }),
+                    ...createArray(200_000, () => middleItem),
+                    createItem({
+                        id: 'last',
+                        createdAt: 3000,
+                        updatedAt: 4000,
+                    }),
+                ],
+                isLatestTurnOpen: false,
+            }),
+            {
+                last: {
+                    startedAt: 1000,
+                    endedAt: 9000,
                 },
             },
         );

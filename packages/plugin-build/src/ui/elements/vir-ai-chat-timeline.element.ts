@@ -1,11 +1,11 @@
-import {defineAppElement, spinAnimationCss, spinKeyframesCss} from '@agent-storm/core/frontend';
 import {
-    convertDuration,
-    createFullDateInUserTimezone,
-    formatDuration,
-    toLocaleString,
-    type AnyDuration,
-} from 'date-vir';
+    defineAppElement,
+    formatLocalTime,
+    spinAnimationCss,
+    spinKeyframesCss,
+    type HourCycle,
+} from '@agent-storm/core/frontend';
+import {convertDuration, formatDuration, type AnyDuration} from 'date-vir';
 import {
     classMap,
     css,
@@ -122,7 +122,10 @@ function renderChevron({
     `;
 }
 
-function renderTurnTiming(timing: Readonly<TurnTiming> | undefined) {
+function renderTurnTiming(
+    timing: Readonly<TurnTiming> | undefined,
+    hourCycle: HourCycle | undefined,
+) {
     if (!timing) {
         return nothing;
     }
@@ -142,15 +145,27 @@ function renderTurnTiming(timing: Readonly<TurnTiming> | undefined) {
             abbreviate: true,
         },
     );
-    const endedAt = toLocaleString(createFullDateInUserTimezone(timing.endedAt), {
+
+    return html`
+        <div class="turn-timing">
+            ${formatChatTime(timing.endedAt, hourCycle)} · ${duration || '0 sec'}
+        </div>
+    `;
+}
+
+function formatChatTime(epochMilliseconds: number, hourCycle: HourCycle | undefined) {
+    return formatLocalTime(epochMilliseconds, {
         month: 'short',
         day: 'numeric',
         hour: 'numeric',
         minute: '2-digit',
+        hourCycle,
     });
+}
 
+function renderSentTime(item: Readonly<ThreadItem>, hourCycle: HourCycle | undefined) {
     return html`
-        <div class="turn-timing">${endedAt} · ${duration || '0 sec'}</div>
+        <div class="sent-time">${formatChatTime(item.createdAt, hourCycle)}</div>
     `;
 }
 
@@ -287,6 +302,7 @@ export const VirAiChatTimeline = defineAppElement<{
     backgroundTaskCount: number;
     /** The commands and skills highlighted where a user message mentions them. */
     commands: ReadonlyArray<Readonly<ComposerCommand>> | undefined;
+    hourCycle: HourCycle | undefined;
 }>()({
     tagName: 'vir-ai-chat-timeline',
     events: {
@@ -720,7 +736,12 @@ export const VirAiChatTimeline = defineAppElement<{
         }
 
         .turn-timing {
-            padding: 0 4px 16px;
+            padding-bottom: 16px;
+        }
+
+        .turn-timing,
+        .sent-time {
+            padding-inline: 4px;
             font-size: 12px;
             font-variant-numeric: tabular-nums;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
@@ -731,8 +752,6 @@ export const VirAiChatTimeline = defineAppElement<{
 
             & .working-inner {
                 padding: 4px 0 8px;
-                border-bottom: 1px solid
-                    ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
             }
 
             & .working-text {
@@ -998,6 +1017,30 @@ export const VirAiChatTimeline = defineAppElement<{
             `;
         }
 
+        function renderSentAttachments(attachments: ReadonlyArray<Readonly<MessageAttachment>>) {
+            return attachments.length
+                ? html`
+                      <div class="sent-attachments">
+                          ${attachments.map((attachment) => {
+                              return html`
+                                  <${VirAiChatSentAttachment.assign({
+                                      attachment,
+                                  })}
+                                      ${listen(VirAiChatSentAttachment.events.opened, () => {
+                                          dispatch(
+                                              new events.attachmentOpened({
+                                                  detail: attachment,
+                                              }),
+                                          );
+                                      })}
+                                  ></${VirAiChatSentAttachment}>
+                              `;
+                          })}
+                      </div>
+                  `
+                : nothing;
+        }
+
         const entryRenderers: Record<
             TimelineEntryKind,
             (entry: Readonly<TimelineEntry>) => HtmlInterpolation
@@ -1008,30 +1051,7 @@ export const VirAiChatTimeline = defineAppElement<{
                     return html`
                         <div class="user-entry" data-turn-id=${item.id}>
                             <h3 hidden>You</h3>
-                            ${message.attachments.length
-                                ? html`
-                                      <div class="sent-attachments">
-                                          ${message.attachments.map((attachment) => {
-                                              return html`
-                                                  <${VirAiChatSentAttachment.assign({
-                                                      attachment,
-                                                  })}
-                                                      ${listen(
-                                                          VirAiChatSentAttachment.events.opened,
-                                                          () => {
-                                                              dispatch(
-                                                                  new events.attachmentOpened({
-                                                                      detail: attachment,
-                                                                  }),
-                                                              );
-                                                          },
-                                                      )}
-                                                  ></${VirAiChatSentAttachment}>
-                                              `;
-                                          })}
-                                      </div>
-                                  `
-                                : nothing}
+                            ${renderSentAttachments(message.attachments)}
                             ${message.text
                                 ? html`
                                       <div class="user-bubble">
@@ -1057,6 +1077,7 @@ export const VirAiChatTimeline = defineAppElement<{
                                       </div>
                                   `
                                 : nothing}
+                            ${renderSentTime(item, inputs.hourCycle)}
                         </div>
                     `;
                 });
@@ -1077,15 +1098,18 @@ export const VirAiChatTimeline = defineAppElement<{
             },
             [TimelineEntryKind.QuestionAnswer](entry) {
                 return entry.items.map((item) => {
+                    const answer = splitMessageAttachments(item.text);
                     return html`
                         <div class="user-entry">
                             <h3 hidden>You</h3>
+                            ${renderSentAttachments(answer.attachments)}
                             <div class="user-bubble">
                                 ${renderChatMarkdown({
-                                    text: item.text,
+                                    text: answer.text,
                                     hasLineBreaks: true,
                                 })}
                             </div>
+                            ${renderSentTime(item, inputs.hourCycle)}
                         </div>
                     `;
                 });
@@ -1149,7 +1173,9 @@ export const VirAiChatTimeline = defineAppElement<{
                 ${timeline.map((entry) => {
                     return html`
                         ${entryRenderers[entry.kind](entry)}
-                        ${entry.items.map((item) => renderTurnTiming(turnTimings[item.id]))}
+                        ${entry.items.map((item) => {
+                            return renderTurnTiming(turnTimings[item.id], inputs.hourCycle);
+                        })}
                     `;
                 })}
                 ${(inputs.isRunning && !isLastEntryLive && !liveWorkKey) ||

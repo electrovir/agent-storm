@@ -1,4 +1,4 @@
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {buildResumeMessage} from './resume-message.js';
 
@@ -26,5 +26,21 @@ describe(buildResumeMessage.name, () => {
 
     it('drops an earlier resume message that quoted nothing', () => {
         assert.strictEquals(buildResumeMessage([buildResumeMessage([])]), buildResumeMessage([]));
+    });
+
+    it('keeps user text that starts with the restart notice', () => {
+        const message = `${buildResumeMessage([])} Continue with the second draft.`;
+
+        assert.strictEquals(buildResumeMessage([message]).split('\n').at(-1), `> ${message}`);
+    });
+
+    it('keeps all quoted text when a user message repeats the quote heading', () => {
+        const quoteHeading = assertWrap.isDefined(buildResumeMessage(['Example']).split('\n\n')[1]);
+        const resumed = buildResumeMessage([
+            `Keep this wording.\n${quoteHeading}\nThen finish the second draft.`,
+            'Summarize the result.',
+        ]);
+
+        assert.strictEquals(buildResumeMessage([resumed]), resumed);
     });
 });

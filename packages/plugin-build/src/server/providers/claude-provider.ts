@@ -1,4 +1,5 @@
 // cspell:words claudeai
+import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {
     query,
     type CanUseTool,
@@ -15,12 +16,21 @@ import {
     type SessionStore,
 } from '@anthropic-ai/claude-agent-sdk';
 import {check} from '@augment-vir/assert';
-import {arrayToObject, extractErrorMessage, wait} from '@augment-vir/common';
+import {arrayToObject, extractErrorMessage, wait, wrapInTry} from '@augment-vir/common';
+import {runCommand} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {homedir} from 'node:os';
-import {assertValidShape, checkValidShape, defineShape, optionalShape} from 'object-shape-tester';
+import {
+    assertValidShape,
+    assertWrapValidShape,
+    checkValidShape,
+    defineShape,
+    enumShape,
+    optionalShape,
+} from 'object-shape-tester';
 import {
     ApprovalDecision,
+    AuthBilling,
     McpServerState,
     ReasoningEffort,
     RuntimeMode,
@@ -247,15 +257,14 @@ const olderClaudeModels: ReadonlyArray<ProviderModel> = [
 function splitClaudeModelVersion({
     displayName,
     description,
-    isDefault,
-}: Readonly<{displayName: string; description: string; isDefault: boolean}>) {
+}: Readonly<{displayName: string; description: string}>) {
     const [
         version,
         ...rest
     ] = description.split(' · ');
     return version && rest.length
         ? {
-              name: isDefault ? `Default (${version})` : version,
+              name: version,
               description: rest.join(' · '),
           }
         : {
@@ -462,6 +471,31 @@ function createClaudeEnv(env: Readonly<Record<string, string>> | undefined) {
     };
 }
 
+/** How `claude auth status --json` says the CLI logs in. */
+enum ClaudeStatusAuthMethod {
+    ClaudeAi = 'claude.ai',
+    OauthToken = 'oauth_token',
+    ApiKey = 'api_key',
+    ApiKeyHelper = 'api_key_helper',
+    ThirdParty = 'third_party',
+    None = 'none',
+}
+
+const claudeStatusAuthBillings: Readonly<Record<ClaudeStatusAuthMethod, AuthBilling | undefined>> =
+    {
+        [ClaudeStatusAuthMethod.ClaudeAi]: AuthBilling.ClaudePlan,
+        [ClaudeStatusAuthMethod.OauthToken]: AuthBilling.ClaudePlan,
+        [ClaudeStatusAuthMethod.ApiKey]: AuthBilling.ClaudeApiKey,
+        [ClaudeStatusAuthMethod.ApiKeyHelper]: AuthBilling.ClaudeApiKey,
+        /** A cloud provider's credentials, such as Bedrock's. */
+        [ClaudeStatusAuthMethod.ThirdParty]: undefined,
+        [ClaudeStatusAuthMethod.None]: undefined,
+    };
+
+const claudeAuthStatusShape = defineShape({
+    authMethod: enumShape(ClaudeStatusAuthMethod),
+});
+
 /**
  * The MCP servers a Claude Code process started in `cwd` now would load, which a running session
  * only reads when it starts. Leaves out the kinds `setMcpServers` can't take.
@@ -537,25 +571,36 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             try {
                 const reportedModels = await claudeQuery.supportedModels();
                 const reportedIds = reportedModels.map((model) => model.resolvedModel);
+                /**
+                 * Claude Code lists its default model twice: under the value `default`, and under
+                 * the model's own alias. The `default` row only stays when no other row covers it.
+                 */
+                const defaultAliasModel = reportedModels.find((model) => {
+                    return model.value === 'default';
+                });
+                const coveringModel = reportedModels.find((model) => {
+                    return (
+                        model !== defaultAliasModel &&
+                        !!defaultAliasModel?.resolvedModel &&
+                        model.resolvedModel === defaultAliasModel.resolvedModel
+                    );
+                });
+                const defaultModel = coveringModel || defaultAliasModel;
                 return [
-                    ...reportedModels.map((model): ProviderModel => {
-                        /** Claude Code lists its default model under the value `default`. */
-                        const isDefault = model.value === 'default';
-                        return {
-                            id: model.value,
-                            ...splitClaudeModelVersion({
-                                displayName: model.displayName,
-                                description: model.description,
-                                isDefault,
-                            }),
-                            isDefault,
-                            isLegacy: false,
-                            supportedEfforts: model.supportsEffort
-                                ? parseReasoningEfforts(model.supportedEffortLevels)
-                                : [],
-                            speedTiers: model.supportsFastMode ? claudeFastSpeedTiers : [],
-                        };
-                    }),
+                    ...reportedModels
+                        .filter((model) => !coveringModel || model !== defaultAliasModel)
+                        .map((model): ProviderModel => {
+                            return {
+                                id: model.value,
+                                ...splitClaudeModelVersion(model),
+                                isDefault: model === defaultModel,
+                                isLegacy: false,
+                                supportedEfforts: model.supportsEffort
+                                    ? parseReasoningEfforts(model.supportedEffortLevels)
+                                    : [],
+                                speedTiers: model.supportsFastMode ? claudeFastSpeedTiers : [],
+                            };
+                        }),
                     ...olderClaudeModels.filter((model) => !reportedIds.includes(model.id)),
                 ];
             } finally {
@@ -576,9 +621,11 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             try {
                 const [
                     commands,
+                    {skills},
                     origins,
                 ] = await Promise.all([
                     claudeQuery.supportedCommands(),
+                    claudeQuery.reloadSkills(),
                     readClaudeCommandOrigins({
                         cwd,
                         configDir: findClaudeConfigDir(),
@@ -588,6 +635,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 ]);
                 return classifyClaudeCommands({
                     commands,
+                    skillNames: skills.map((skill) => skill.name),
                     origins,
                 });
             } finally {
@@ -639,6 +687,43 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             }
             return '';
         },
+        async readAuthBilling({cwd, env}) {
+            /**
+             * `claude auth status` reports this gateway token as `oauth_token`, as it does a
+             * plan's.
+             */
+            if ((env || process.env).ANTHROPIC_AUTH_TOKEN) {
+                return undefined;
+            }
+            return await wrapInTry(
+                async () => {
+                    const {stdout} = await runCommand(
+                        'claude',
+                        [
+                            'auth',
+                            'status',
+                            '--json',
+                        ],
+                        {
+                            cwd,
+                            env: createClaudeEnv(env),
+                            timeout: {
+                                seconds: 10,
+                            },
+                        },
+                    );
+                    return claudeStatusAuthBillings[
+                        assertWrapValidShape(JSON.parse(stdout), claudeAuthStatusShape, {
+                            allowExtraKeys: true,
+                        }).authMethod
+                    ];
+                },
+                {
+                    /** The CLI isn't installed, or isn't logged in, which exits nonzero. */
+                    fallbackValue: undefined,
+                },
+            );
+        },
         async start({
             cwd,
             model,
@@ -649,7 +734,6 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             sink,
             agentTools,
             env,
-            apiKey,
             processHost,
         }) {
             if (providerSessionId) {
@@ -672,6 +756,17 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 wasInterrupted: false,
                 isStopped: false,
                 hasAuthFailed: false,
+                /**
+                 * Claude Code is signed in with a claude.ai plan, which pays for its tokens. Unset
+                 * until Claude says how it signed in.
+                 */
+                isPlanLogin: undefined as boolean | undefined,
+                /** The plan's limits are used up and Claude bills extra usage instead. */
+                isUsingOverage: false,
+                /** When the plan's limit resets, in epoch seconds, once Claude says it was reached. */
+                planLimitResetsAt: undefined as number | undefined,
+                /** The plan's limit stopped the current reply. */
+                isPlanLimitReached: false,
                 /** Live background tasks, which can outlive the reply that started them. */
                 backgroundTaskIds: [] as string[],
                 /** Background tasks `interrupt` stopped, whose ends start no reply. */
@@ -687,6 +782,8 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 lastActivityAt: Date.now(),
                 /** Approvals and questions waiting on the user, which no stall timeout applies to. */
                 userRequestCount: 0,
+                /** Cron and `/loop` tasks scheduled as of the latest reply's end. */
+                sessionCronCount: 0,
                 /** Settles once every earlier `send` has queued its message. */
                 previousSend: Promise.resolve() as Promise<unknown>,
                 /**
@@ -699,6 +796,13 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 >,
             };
             const messages = createMessageQueue();
+
+            const trackSessionCrons: HookCallback = (input) => {
+                if (input.hook_event_name === 'Stop') {
+                    state.sessionCronCount = input.session_crons?.length ?? 0;
+                }
+                return Promise.resolve({});
+            };
 
             /**
              * The user's settings can allow tools outright, which would skip `canUseTool`. Asking
@@ -887,15 +991,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 prompt: messages,
                 options: {
                     cwd,
-                    /** Claude Code prefers this variable over the user's own login. */
-                    env: createClaudeEnv(
-                        apiKey
-                            ? {
-                                  ...(env || filterStringEnv(process.env)),
-                                  ANTHROPIC_API_KEY: apiKey,
-                              }
-                            : env,
-                    ),
+                    env: createClaudeEnv(env),
                     ...(model
                         ? {
                               model,
@@ -958,6 +1054,13 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                                 ],
                             },
                         ],
+                        Stop: [
+                            {
+                                hooks: [
+                                    trackSessionCrons,
+                                ],
+                            },
+                        ],
                     },
                 },
             });
@@ -967,9 +1070,25 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 if (message.type === 'assistant') {
                     const usage = readClaudeMessageUsage(message.message);
                     if (usage) {
-                        await sink.recordUsage(usage);
+                        await sink.recordUsage({
+                            ...usage,
+                            isPlanCovered: !!state.isPlanLogin && !state.isUsingOverage,
+                            authMethod: state.isPlanLogin
+                                ? UsageAuthMethod.Plan
+                                : UsageAuthMethod.ApiKey,
+                        });
                     }
+                } else if (message.type === 'system' && message.subtype === 'init') {
+                    /** A claude.ai login signs in without an API key. */
+                    state.isPlanLogin =
+                        message.apiKeySource === 'none' || message.apiKeySource === 'oauth';
                 } else if (message.type === 'rate_limit_event') {
+                    state.isUsingOverage = !!message.rate_limit_info.isUsingOverage;
+                    state.planLimitResetsAt =
+                        message.rate_limit_info.status === 'rejected' ||
+                        message.rate_limit_info.isUsingOverage
+                            ? message.rate_limit_info.resetsAt
+                            : undefined;
                     sink.reportRateLimitsChanged();
                 }
                 if ('parent_tool_use_id' in message && message.parent_tool_use_id) {
@@ -1025,6 +1144,8 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 } else if (message.type === 'assistant') {
                     if (message.error === 'authentication_failed') {
                         state.hasAuthFailed = true;
+                    } else if (message.error === 'rate_limit' && state.isPlanLogin) {
+                        state.isPlanLimitReached = true;
                     }
                     await handleAssistantMessage(message.message);
                 } else if (message.type === 'user') {
@@ -1058,6 +1179,16 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         await sink.setStatus(ThreadStatus.Failed);
                     }
                     state.wasInterrupted = false;
+                    if (state.isPlanLimitReached || (state.isPlanLogin && state.isUsingOverage)) {
+                        sink.reportPlanLimitReached({
+                            resetsAt:
+                                state.planLimitResetsAt == undefined
+                                    ? undefined
+                                    : state.planLimitResetsAt * 1000,
+                            isOnExtraUsage: !state.isPlanLimitReached,
+                        });
+                        state.isPlanLimitReached = false;
+                    }
                     if (state.hasAuthFailed) {
                         /**
                          * Claude Code keeps the credentials it started with, so a revoked token
@@ -1232,6 +1363,28 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             );
             stallCheck.unref();
 
+            /**
+             * Covers a resumed process whose init message already went by. A claude.ai login has a
+             * subscription type, but a plan token from `claude setup-token` reports none, only its
+             * token source.
+             */
+            async function readPlanLogin() {
+                const isPlanLogin = await wrapInTry(
+                    async () => {
+                        const accountInfo = await claudeQuery.accountInfo();
+                        return (
+                            !!accountInfo.subscriptionType ||
+                            accountInfo.tokenSource === 'CLAUDE_CODE_OAUTH_TOKEN'
+                        );
+                    },
+                    {
+                        fallbackValue: false,
+                    },
+                );
+                state.isPlanLogin ??= isPlanLogin;
+            }
+
+            void readPlanLogin();
             void readMessages(sink);
 
             return Promise.resolve({
@@ -1319,6 +1472,9 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         /** `null` returns the session to the model's default effort. */
                         effortLevel: (settings.effort && claudeEfforts[settings.effort]) || null,
                     });
+                },
+                hasScheduledWork() {
+                    return state.sessionCronCount > 0;
                 },
                 stop() {
                     state.isStopped = true;

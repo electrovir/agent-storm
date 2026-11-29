@@ -1,4 +1,5 @@
 import {
+    PaneAttention,
     PaneMounting,
     updateTabState,
     type PaneDefinition,
@@ -37,6 +38,7 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
         });
     }
 
+    const isSidebarThread = params.scope === newThreadScope;
     return keyed(
         params.tabState.threadId || `draft:${params.tabId}`,
         html`
@@ -44,9 +46,10 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
                 context: params.context,
                 threadId: params.tabState.threadId || undefined,
                 repoPath: params.folder,
+                draftTabId: isSidebarThread ? undefined : params.tabId,
                 isShown: params.isDisplayed && params.isActive,
                 parentThreadId: params.tabState.parentThreadId || undefined,
-                isSidebarThread: params.scope === newThreadScope,
+                isSidebarThread,
             })}
                 ${listen(VirAiChat.events.threadCreated, async (event) => {
                     const state = findBuildState(params.context);
@@ -116,6 +119,21 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
                       icon: aiChatIcon,
                   })}></${ViraIcon}>
               `;
+    },
+    findAttention({tabState, context}) {
+        const state = findBuildState(context);
+        const thread = state
+            ? [
+                  ...(state.threads.value || []),
+                  ...state.sideChats.value,
+                  ...state.paneThreads.value,
+              ].find((entry) => entry.id === tabState.threadId)
+            : undefined;
+        return thread?.isAskingQuestion
+            ? PaneAttention.Question
+            : thread?.hasUnreadReply
+              ? PaneAttention.NewReply
+              : undefined;
     },
     /** Stays mounted once shown so a running thread keeps streaming into its timeline. */
     mounting: PaneMounting.OnceDisplayed,

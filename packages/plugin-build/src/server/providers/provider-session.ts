@@ -10,6 +10,7 @@ import {
 import {
     type ApprovalDecision,
     type ApprovalRequest,
+    type AuthBilling,
     type ComposerCommand,
     type McpServer,
     type ProviderModel,
@@ -59,6 +60,7 @@ export type ProviderUsage = Readonly<
         | 'cacheReadTokens'
         | 'cacheWriteTokens'
         | 'reasoningTokens'
+        | 'isPlanCovered'
     >
 >;
 
@@ -123,9 +125,18 @@ export type ProviderSink = Readonly<{
     ): Promise<string[] | undefined>;
     addNotice(text: string): MaybePromise<void>;
     /** Logs a model response's tokens in the Usage plugin, when it runs. Never throws. */
-    recordUsage(usage: ProviderUsage): MaybePromise<void>;
+    recordUsage(usage: ProviderUsage & Pick<UsageRecordInput, 'authMethod'>): MaybePromise<void>;
     /** The provider says its plan's rate limits changed, so Usage reads them again. */
     reportRateLimitsChanged(): void;
+    /** The reply that just ended reached the login's plan limit. */
+    reportPlanLimitReached(
+        params: Readonly<{
+            /** When the limit resets, in epoch milliseconds. Unset when the provider didn't say. */
+            resetsAt: number | undefined;
+            /** The reply finished on the plan's extra usage, rather than failing at the limit. */
+            isOnExtraUsage: boolean;
+        }>,
+    ): void;
     /** The provider's process ended, so the next message must start a new session. */
     endSession(): void;
     /**
@@ -200,6 +211,11 @@ export type ProviderSession = Readonly<{
      */
     setModel(settings: SessionModelSettings): MaybePromise<void>;
     /**
+     * Whether the process will wake itself later, as Claude's `/loop` and cron tasks do. Those live
+     * only in the process, so stopping it while idle would drop them.
+     */
+    hasScheduledWork(): boolean;
+    /**
      * Lets go of the provider's process without stopping it, which only the process host's kill
      * does.
      */
@@ -244,6 +260,17 @@ export type ProviderAdapter = Readonly<{
             prompt: string;
         }>,
     ): Promise<string>;
+    /**
+     * Asks the provider's CLI in `cwd` whether a session started with `env` and `ownerEnv`, as
+     * `start` takes them, would bill a plan or an API key. Unset when it can't tell.
+     */
+    readAuthBilling(
+        params: Readonly<{
+            cwd: string;
+            env: Record<string, string> | undefined;
+            ownerEnv: Readonly<Record<string, string>>;
+        }>,
+    ): Promise<AuthBilling | undefined>;
     start(
         params: Readonly<{
             cwd: string;
@@ -261,8 +288,11 @@ export type ProviderAdapter = Readonly<{
             agentTools: AgentToolConnection;
             /** Replaces the environment the provider runs with. Unset inherits the server's. */
             env: Record<string, string> | undefined;
-            /** Signs the provider in with this key instead of the user's own login. */
-            apiKey: string | undefined;
+            /**
+             * The part of `env` the thread's owner plugin set. A provider that ignores its API key
+             * variables logs in with the key from here, never from the folder's own variables.
+             */
+            ownerEnv: Readonly<Record<string, string>>;
             processHost: ProviderProcessHost;
         }>,
     ): Promise<ProviderSession>;

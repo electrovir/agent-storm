@@ -37,6 +37,7 @@ import {
     type ThreadItem,
 } from '../../build-api.js';
 import {createThreadTitle} from '../../server/thread-names.js';
+import {listAuthMethodCandidates, readAuthDefaults} from '../../util/auth-default-settings.js';
 import {buildClient} from '../../util/build-client.js';
 import {buildMemory, toComposerDraftKey} from '../../util/build-memory.js';
 import {confirmThreadArchive, findBuildState, storeThread} from '../../util/build-state.js';
@@ -131,6 +132,7 @@ export const VirAiChat = defineAppElement<{
     threadId: string | undefined;
     /** The checkout a new thread starts in. */
     repoPath: string;
+    draftTabId?: string | undefined;
     /** Focuses the composer each time this turns on. */
     isShown: boolean;
     /** Makes a new thread a `ThreadOrigin.SideChat` one in this thread's tabs. */
@@ -156,6 +158,7 @@ export const VirAiChat = defineAppElement<{
             thread: undefined as Readonly<Thread> | undefined,
             items: [] as ReadonlyArray<Readonly<ThreadItem>>,
             requests: [] as ReadonlyArray<Readonly<ApprovalRequest>>,
+            threadRead: undefined as Promise<unknown> | undefined,
             isLoading: false,
             error: undefined as string | undefined,
             isErrorExpanded: false,
@@ -168,6 +171,11 @@ export const VirAiChat = defineAppElement<{
             runtimeMode: RuntimeMode.FullAccess,
             /** Whether a new thread starts as a priority. */
             isPriority: false,
+            /**
+             * The auth method a new thread starts with, or `providerLoginAuthMethodId`. Unset to
+             * use the folder's or global default.
+             */
+            authMethodId: undefined as string | undefined,
             providerModels: {} as Readonly<Partial<Record<AiProvider, ProviderModelList>>>,
             /** The composer's `/` and `$` menu, for the provider and folder `listKey` names. */
             composerCommands: undefined as
@@ -213,6 +221,7 @@ export const VirAiChat = defineAppElement<{
                     : undefined,
                 runtimeMode: savedSettings.runtimeMode,
                 isPriority: savedSettings.isPriority,
+                authMethodId: savedSettings.authMethodId || undefined,
             });
         }
         updateState({
@@ -295,42 +304,69 @@ export const VirAiChat = defineAppElement<{
                 }),
             ],
         });
-        function readThread(threadId: string) {
-            (pendingThreadCreations.get(threadId) || Promise.resolve())
-                .then(() => {
-                    return buildClient.call('readThread', {
-                        threadId,
-                    });
-                })
-                .then((loaded) => {
-                    updateState({
-                        thread: loaded.thread,
-                        /** Items an event delivered while the read was in flight are newer. */
-                        items: upsertItems({
-                            items: loaded.items,
-                            changedItems: host.instanceState.items,
+        async function readThread(threadId: string) {
+            const reading = (pendingThreadCreations.get(threadId) || Promise.resolve()).then(
+                async () => {
+                    return {
+                        threadBeforeRead: host.instanceState.thread,
+                        requestsBeforeRead: host.instanceState.requests,
+                        itemsBeforeRead: host.instanceState.items,
+                        loaded: await buildClient.call('readThread', {
+                            threadId,
                         }),
-                        requests: loaded.requests,
-                        isLoading: false,
-                    });
-                    markReadIfSeen(threadId);
-                    /** The timeline highlights the commands its messages mention. */
-                    return loadComposerCommands({
-                        provider: loaded.thread.provider,
-                        cwd: loaded.thread.cwd || inputs.repoPath,
-                    });
-                })
-                .then((composerCommands) => {
+                    };
+                },
+            );
+            updateState({
+                threadRead: reading,
+            });
+            try {
+                const {threadBeforeRead, requestsBeforeRead, itemsBeforeRead, loaded} =
+                    await reading;
+                if (host.instanceState.threadRead !== reading) {
+                    return;
+                }
+                const thread =
+                    host.instanceState.thread && host.instanceState.thread !== threadBeforeRead
+                        ? host.instanceState.thread
+                        : loaded.thread;
+                const previousItems = new Set(itemsBeforeRead);
+                updateState({
+                    thread,
+                    /** Items an event delivered while the read was in flight are newer. */
+                    items: upsertItems({
+                        items: loaded.items,
+                        changedItems: host.instanceState.items.filter(
+                            (item) => !previousItems.has(item),
+                        ),
+                    }),
+                    requests:
+                        host.instanceState.requests === requestsBeforeRead
+                            ? loaded.requests
+                            : host.instanceState.requests,
+                    isLoading: false,
+                });
+                markReadIfSeen(threadId);
+                /** The timeline highlights the commands its messages mention. */
+                const composerCommands = await loadComposerCommands({
+                    provider: thread.provider,
+                    cwd: thread.cwd || inputs.repoPath,
+                });
+                if (host.instanceState.threadRead === reading) {
                     updateState({
                         composerCommands,
+                        threadRead: undefined,
                     });
-                })
-                .catch((error: unknown) => {
+                }
+            } catch (error) {
+                if (host.instanceState.threadRead === reading) {
                     updateState({
                         error: extractErrorMessage(error),
                         isLoading: false,
+                        threadRead: undefined,
                     });
-                });
+                }
+            }
         }
         /**
          * Chat tabs stay mounted while another tab covers them, which leaves them out of every slot
@@ -360,7 +396,7 @@ export const VirAiChat = defineAppElement<{
                 buildState.markedUnreadThreadId.setValue(undefined);
             }
         }
-        readThread(threadId);
+        void readThread(threadId);
         const visibilityObserver = new IntersectionObserver((entries) => {
             if (!entries.at(-1)?.isIntersecting) {
                 releaseMarkedUnread(threadId);
@@ -371,8 +407,8 @@ export const VirAiChat = defineAppElement<{
         const handleVisibilityChange = markReadIfSeen.bind(undefined, threadId);
         document.addEventListener('visibilitychange', handleVisibilityChange);
         updateState({
-            removeReconnectListener: buildClient.listenToReconnect(() => {
-                readThread(threadId);
+            removeReconnectListener: buildClient.listenToReconnect(async () => {
+                await readThread(threadId);
             }),
             removeSeenWatchers() {
                 visibilityObserver.disconnect();
@@ -734,6 +770,17 @@ export const VirAiChat = defineAppElement<{
             effort: modelDefault?.effort || undefined,
             speedTier: undefined,
         };
+        const authCandidateIds = listAuthMethodCandidates({
+            defaults: readAuthDefaults(
+                (inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot)
+                    ?.settings,
+            ),
+            folder: modelDefaultsFolder,
+            provider: state.thread?.provider || draftSelection.provider,
+            threadAuthMethodId: state.thread
+                ? state.thread.authMethodId || undefined
+                : state.authMethodId,
+        });
 
         async function runAction(action: () => Promise<void>) {
             try {
@@ -786,7 +833,11 @@ export const VirAiChat = defineAppElement<{
                 Partial<
                     Pick<
                         typeof state,
-                        'threadTitle' | 'modelSelection' | 'runtimeMode' | 'isPriority'
+                        | 'threadTitle'
+                        | 'modelSelection'
+                        | 'runtimeMode'
+                        | 'isPriority'
+                        | 'authMethodId'
                     >
                 >
             >,
@@ -799,7 +850,8 @@ export const VirAiChat = defineAppElement<{
                 !host.instanceState.threadTitle &&
                 !host.instanceState.modelSelection &&
                 host.instanceState.runtimeMode === RuntimeMode.FullAccess &&
-                !host.instanceState.isPriority;
+                !host.instanceState.isPriority &&
+                !host.instanceState.authMethodId;
             buildMemory.newThreadSettings.writeFolder({
                 folder: toComposerDraftKey(inputs),
                 value: isDefault
@@ -809,6 +861,7 @@ export const VirAiChat = defineAppElement<{
                           modelSelection: host.instanceState.modelSelection,
                           runtimeMode: host.instanceState.runtimeMode,
                           isPriority: host.instanceState.isPriority,
+                          authMethodId: host.instanceState.authMethodId,
                       },
             });
         }
@@ -834,6 +887,13 @@ export const VirAiChat = defineAppElement<{
             });
         }
 
+        function isSendBusy() {
+            return (
+                host.instanceState.isSending ||
+                host.instanceState.attachments.some((attachment) => !attachment.path)
+            );
+        }
+
         async function send({
             text,
             isInWorktree,
@@ -841,6 +901,9 @@ export const VirAiChat = defineAppElement<{
             text: string;
             isInWorktree: boolean;
         }>) {
+            if (isSendBusy()) {
+                return;
+            }
             updateState({
                 isSending: true,
             });
@@ -945,6 +1008,7 @@ export const VirAiChat = defineAppElement<{
                             parentThreadId: inputs.parentThreadId,
                             isSidebarThread: inputs.isSidebarThread,
                             isPriority,
+                            authMethodId: state.authMethodId,
                         });
                         pendingThreadCreations.set(id, creation);
                         /** Shown before the server replies, which then replaces it in the list. */
@@ -969,6 +1033,7 @@ export const VirAiChat = defineAppElement<{
                                         origin: findNewThreadOrigin(inputs),
                                         prUrl: undefined,
                                         parentThreadId: inputs.parentThreadId,
+                                        authMethodId: state.authMethodId,
                                         userMessageCount: 1,
                                         lastUserMessageAt: now,
                                         createdAt: now,
@@ -1004,6 +1069,20 @@ export const VirAiChat = defineAppElement<{
             textPreview: string | undefined;
         }>) {
             const id = createCuid2();
+            /** No await between reading and writing the list, so concurrent drops all land. */
+            updateState({
+                attachments: [
+                    ...host.instanceState.attachments,
+                    {
+                        id,
+                        name: file.name,
+                        tag: toAttachmentTag(file.name),
+                        path: undefined,
+                        imageUrl: undefined,
+                        textPreview,
+                    },
+                ],
+            });
             try {
                 const dataBase64 = await fileToBase64(file);
                 const imageUrl = file.type.startsWith('image/')
@@ -1014,20 +1093,20 @@ export const VirAiChat = defineAppElement<{
                           return `data:${file.type};base64,${dataBase64}`;
                       })
                     : undefined;
-                /** No await between reading and writing the list, so concurrent drops all land. */
-                updateState({
-                    attachments: [
-                        ...host.instanceState.attachments,
-                        {
-                            id,
-                            name: file.name,
-                            tag: toAttachmentTag(file.name),
-                            path: undefined,
-                            imageUrl,
-                            textPreview,
-                        },
-                    ],
-                });
+                if (!host.instanceState.attachments.some((attachment) => attachment.id === id)) {
+                    return;
+                } else if (imageUrl) {
+                    updateState({
+                        attachments: host.instanceState.attachments.map((attachment) => {
+                            return attachment.id === id
+                                ? {
+                                      ...attachment,
+                                      imageUrl,
+                                  }
+                                : attachment;
+                        }),
+                    });
+                }
                 const {path} = await buildClient.call('uploadFile', {
                     filename: file.name,
                     dataBase64,
@@ -1089,6 +1168,10 @@ export const VirAiChat = defineAppElement<{
             decision: ApprovalDecision,
             answers: ReadonlyArray<string> = [],
         ) {
+            const answeredDraft =
+                questionDraft?.requestId === requestId
+                    ? host.instanceState.questionDraft
+                    : undefined;
             updateState({
                 busyRequestId: requestId,
             });
@@ -1105,7 +1188,9 @@ export const VirAiChat = defineAppElement<{
                         (existing) => existing.id !== requestId,
                     ),
                 });
-                setQuestionDraft(undefined);
+                if (answeredDraft && host.instanceState.questionDraft === answeredDraft) {
+                    setQuestionDraft(undefined);
+                }
             });
             updateState({
                 busyRequestId: undefined,
@@ -1121,7 +1206,11 @@ export const VirAiChat = defineAppElement<{
             };
         }
 
-        /** Moves to the next question, or submits every answer from the last one. */
+        /**
+         * Moves to the next question, or submits every answer from the last one. The composer's
+         * attachments go after the last answer's text, one path per line, as a message carries
+         * them.
+         */
         async function advanceQuestion(draft: QuestionDraft) {
             if (!questionRequest || !resolveQuestionAnswer(draft.answers[draft.questionIndex])) {
                 return;
@@ -1131,12 +1220,31 @@ export const VirAiChat = defineAppElement<{
                     ...draft,
                     questionIndex: draft.questionIndex + 1,
                 });
-            } else {
+            } else if (!isSendBusy()) {
+                const requestId = questionRequest.id;
+                const sentAttachments = host.instanceState.attachments;
                 await decide(
-                    questionRequest.id,
+                    requestId,
                     ApprovalDecision.Approve,
-                    draft.answers.map(resolveQuestionAnswer),
+                    draft.answers.map((answer, index) => {
+                        const text = resolveQuestionAnswer(answer);
+                        return index === draft.answers.length - 1
+                            ? [
+                                  text,
+                                  ...sentAttachments.map((attachment) => attachment.path),
+                              ]
+                                  .filter((part) => !!part)
+                                  .join('\n')
+                            : text;
+                    }),
                 );
+                if (!host.instanceState.requests.some((existing) => existing.id === requestId)) {
+                    setAttachments(
+                        host.instanceState.attachments.filter(
+                            (attachment) => !sentAttachments.includes(attachment),
+                        ),
+                    );
+                }
             }
         }
 
@@ -1214,6 +1322,7 @@ export const VirAiChat = defineAppElement<{
 
         const composer = html`
             <${VirAiChatComposer.assign({
+                hourCycle: inputs.context.hourCycle,
                 text: activeAnswer ? activeAnswer.customAnswer : state.composerText,
                 history: state.items
                     .filter((item) => item.kind === ThreadItemKind.UserMessage)
@@ -1231,12 +1340,12 @@ export const VirAiChat = defineAppElement<{
                       ? 'Ask anything…'
                       : 'Ask for follow-up changes…',
                 isRunning,
-                isBusy: state.isSending || state.attachments.some((attachment) => !attachment.path),
+                isBusy: isSendBusy(),
                 canArchive:
                     !!inputs.threadId &&
                     state.items.some((item) => item.kind === ThreadItemKind.AssistantMessage),
                 canSendInWorktree: isDraft,
-                attachments: activeAnswer ? [] : state.attachments,
+                attachments: state.attachments,
                 providerModels: state.providerModels,
                 provider: state.thread?.provider || draftSelection.provider,
                 model: state.thread ? state.thread.model : draftSelection.model,
@@ -1245,6 +1354,7 @@ export const VirAiChat = defineAppElement<{
                     ? state.thread.speedTier || undefined
                     : draftSelection.speedTier,
                 runtimeMode: state.thread?.runtimeMode || state.runtimeMode,
+                authCandidateIds,
                 isPriority: isDraft ? state.isPriority : undefined,
                 mcpThreadId:
                     state.thread && mcpControlProviders[state.thread.provider]
@@ -1321,6 +1431,24 @@ export const VirAiChat = defineAppElement<{
                         const {thread} = await buildClient.call('setThreadRuntimeMode', {
                             threadId,
                             runtimeMode: event.detail,
+                        });
+                        updateState({
+                            thread,
+                        });
+                    });
+                })}
+                ${listen(VirAiChatComposer.events.authMethodChange, async (event) => {
+                    const threadId = inputs.threadId;
+                    if (!threadId) {
+                        setNewThreadSettings({
+                            authMethodId: event.detail,
+                        });
+                        return;
+                    }
+                    await runAction(async () => {
+                        const {thread} = await buildClient.call('setThreadAuthMethod', {
+                            threadId,
+                            authMethodId: event.detail,
                         });
                         updateState({
                             thread,
@@ -1572,6 +1700,7 @@ export const VirAiChat = defineAppElement<{
                                           backgroundTaskCount:
                                               state.thread?.backgroundTaskCount ?? 0,
                                           commands,
+                                          hourCycle: inputs.context.hourCycle,
                                       })}
                                           ${listen(
                                               VirAiChatTimeline.events.attachmentOpened,

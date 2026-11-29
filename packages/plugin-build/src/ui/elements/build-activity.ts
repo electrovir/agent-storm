@@ -1,13 +1,24 @@
-import {diffPaneId, reviewPaneId, SplitEdge, toPaneGroupKey} from '@agent-storm/common';
+import {
+    diffPaneId,
+    PaneKind,
+    parsePaneGroupKey,
+    reviewPaneId,
+    sessionScopeMoveEndpoint,
+    SplitEdge,
+    toPaneGroupKey,
+} from '@agent-storm/common';
 import {
     addTab,
     closeTab,
     createTabId,
+    createTabLayout,
     defineActivity,
+    fetchApi,
     findShownTabIdOfKind,
     findTabGroupId,
     listGroupIds,
     moveTab,
+    PaneAttention,
     selectTab,
     splitTab,
     updateTabState,
@@ -15,7 +26,8 @@ import {
     type TabLayout,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {getObjectTypedEntries} from '@augment-vir/common';
+import {getEnumValues, getObjectTypedEntries, getObjectTypedValues} from '@augment-vir/common';
+import {HttpMethod} from '@rest-vir/api';
 import {css, html, keyed, listen, nothing} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {ThreadStatus, toThreadScope} from '../../build-api.js';
@@ -223,6 +235,24 @@ export const buildActivity = defineActivity({
             scope,
         });
         /**
+         * A pane group is keyed by folder, so a thread that moves into a worktree would start over
+         * with default tabs. It keeps the tabs it had in its previous folder instead.
+         */
+        const previousFolderLayoutKey =
+            thread && context.uiLayout.value.layout && !context.uiLayout.getTabLayout(layoutKey)
+                ? Object.keys(context.uiLayout.value.layout.tabLayouts).find((key) => {
+                      return key !== layoutKey && parsePaneGroupKey(key).scope === scope;
+                  })
+                : undefined;
+        if (previousFolderLayoutKey) {
+            context.uiLayout.updateTabLayout({
+                folder: layoutKey,
+                update() {
+                    return context.uiLayout.getTabLayout(previousFolderLayoutKey);
+                },
+            });
+        }
+        /**
          * An extra AI Chat tab in a thread's tabs is a side chat, so its thread stays out of the
          * sidebar and never retitles itself. A tab holding another sidebar thread closes, since
          * that thread would otherwise show under both entries. A tab holding a thread another
@@ -303,6 +333,26 @@ export const buildActivity = defineActivity({
                 threadId: threadId || '',
             },
         };
+        /** A PR waiting on the viewer opens on its diff, with the Review tab beside it. */
+        const defaultTabs = isReviewWanted
+            ? [
+                  [
+                      {
+                          kind: diffPaneId,
+                      },
+                      chatTab,
+                  ],
+                  [
+                      {
+                          kind: reviewPaneId,
+                      },
+                  ],
+              ]
+            : [
+                  [
+                      chatTab,
+                  ],
+              ];
 
         return keyed(
             `${scope}:${folder}`,
@@ -312,26 +362,7 @@ export const buildActivity = defineActivity({
                     active: true,
                     context,
                     scope,
-                    /** A PR waiting on the viewer opens on its diff, with the Review tab beside it. */
-                    defaultTabs: isReviewWanted
-                        ? [
-                              [
-                                  {
-                                      kind: diffPaneId,
-                                  },
-                                  chatTab,
-                              ],
-                              [
-                                  {
-                                      kind: reviewPaneId,
-                                  },
-                              ],
-                          ]
-                        : [
-                              [
-                                  chatTab,
-                              ],
-                          ],
+                    defaultTabs,
                 })}
                     ${listen(VirAiChat.events.threadCreated, async (event) => {
                         const newThreadId = event.detail.thread.id;
@@ -339,6 +370,29 @@ export const buildActivity = defineActivity({
                             return;
                         }
                         const draftLayout = context.uiLayout.getTabLayout(layoutKey);
+                        /**
+                         * A pane group only lists the terminals in its own scope, so the thread's
+                         * copy of the draft's terminal tabs would close unless their sessions move
+                         * to the thread before it opens.
+                         */
+                        if (
+                            draftLayout &&
+                            getObjectTypedValues(draftLayout.tabs).some((tab) => {
+                                return check.isEnumValue(tab.kind, PaneKind);
+                            })
+                        ) {
+                            try {
+                                await fetchApi(sessionScopeMoveEndpoint, HttpMethod.Post, {
+                                    requestData: {
+                                        folder,
+                                        fromScope: scope,
+                                        toScope: toThreadScope(newThreadId),
+                                    },
+                                });
+                            } catch {
+                                /** The thread still opens, and its terminals stay in the draft. */
+                            }
+                        }
                         /**
                          * The thread keeps the draft's tabs and splits. Its AI Chat tab already
                          * points at the new thread, so this copy happens before that's cleared.
@@ -353,37 +407,21 @@ export const buildActivity = defineActivity({
                             },
                         });
                         /**
-                         * The AI Chat tab has already stored the new thread in its own state, so
-                         * the draft's next thread would open on this one without clearing it.
+                         * The draft starts over, so the next new thread neither opens on this one
+                         * (its AI Chat tab already stores the new thread) nor inherits its tabs.
                          */
                         context.uiLayout.updateTabLayout({
                             folder: layoutKey,
-                            update(current) {
-                                return (
-                                    current &&
-                                    getObjectTypedEntries(current.tabs)
-                                        .filter(
-                                            ([
-                                                ,
-                                                tab,
-                                            ]) => tab.state?.threadId === newThreadId,
-                                        )
-                                        .reduce(
-                                            (
-                                                layout,
-                                                [
-                                                    tabId,
-                                                ],
-                                            ) => {
-                                                return updateTabState(layout, {
-                                                    tabId,
-                                                    state: {
-                                                        threadId: '',
-                                                    },
-                                                });
-                                            },
-                                            current,
-                                        )
+                            update() {
+                                return createTabLayout(
+                                    defaultTabs.map((groupTabs) => {
+                                        return groupTabs.map((tab) => {
+                                            return {
+                                                ...tab,
+                                                id: createTabId(tab.kind),
+                                            };
+                                        });
+                                    }),
                                 );
                             },
                         });
@@ -414,6 +452,9 @@ export const buildActivity = defineActivity({
     findTitle({state, subPaths}) {
         const [threadId] = subPaths;
         return threadId ? findStateThread(state, threadId)?.title : undefined;
+    },
+    findShownPaneAttentions(scope) {
+        return scope?.startsWith(toThreadScope('')) ? getEnumValues(PaneAttention) : [];
     },
     findCount({state}) {
         return (

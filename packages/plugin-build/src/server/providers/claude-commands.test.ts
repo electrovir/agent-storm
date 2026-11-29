@@ -119,12 +119,18 @@ describe(classifyClaudeCommands.name, () => {
         ],
     };
 
-    it("prefers personal over repo and finds hidden synced skills and Agent Storm's own", () => {
+    it("prefers personal over repo and finds built-in, hidden synced, and Agent Storm's own skills", () => {
         assert.deepEquals(
             classifyClaudeCommands({
                 commands: [
                     {
                         name: 'compact',
+                        description: '',
+                        argumentHint: '',
+                        builtin: true,
+                    },
+                    {
+                        name: 'code-review',
                         description: '',
                         argumentHint: '',
                         builtin: true,
@@ -151,6 +157,10 @@ describe(classifyClaudeCommands.name, () => {
                         builtin: true,
                     },
                 ],
+                skillNames: [
+                    'code-review',
+                    'shared',
+                ],
                 origins,
             }).map((command) => {
                 return [
@@ -163,6 +173,11 @@ describe(classifyClaudeCommands.name, () => {
                 [
                     'compact',
                     ComposerCommandKind.Command,
+                    ComposerCommandSource.BuiltIn,
+                ],
+                [
+                    'code-review',
+                    ComposerCommandKind.Skill,
                     ComposerCommandSource.BuiltIn,
                 ],
                 [

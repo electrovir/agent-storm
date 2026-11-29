@@ -192,9 +192,15 @@ export function findClaudeConfigDir() {
  */
 export function classifyClaudeCommands({
     commands,
+    skillNames,
     origins,
 }: Readonly<{
     commands: ReadonlyArray<Readonly<SlashCommand>>;
+    /**
+     * Every skill the session can run, as Claude Code's `reloadSkills` lists them. Its own commands
+     * are marked the same whether they're commands or skills, so this tells them apart.
+     */
+    skillNames: ReadonlyArray<string>;
     origins: ClaudeCommandOrigins;
 }>) {
     return commands
@@ -203,7 +209,9 @@ export function classifyClaudeCommands({
             const unqualifiedName = command.name.split(':').at(-1) || command.name;
             const origin = command.builtin
                 ? {
-                      kind: ComposerCommandKind.Command,
+                      kind: skillNames.includes(command.name)
+                          ? ComposerCommandKind.Skill
+                          : ComposerCommandKind.Command,
                       source: ComposerCommandSource.BuiltIn,
                   }
                 : claudeCommandOriginOrder.find((entry) => {

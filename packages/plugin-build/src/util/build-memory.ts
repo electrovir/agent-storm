@@ -82,6 +82,8 @@ export const buildMemory = {
             ),
             runtimeMode: enumShape(RuntimeMode),
             isPriority: false,
+            /** An auth method's id, or `providerLoginAuthMethodId`. */
+            authMethodId: nullableShape(''),
         }),
     }),
     /**
@@ -124,13 +126,18 @@ export const buildMemory = {
     }),
 };
 
-/** A new chat's draft is kept per project, since it has no thread id yet. */
+/**
+ * The sidebar's new-thread composer keeps one draft per project. Other blank tabs use their tab
+ * IDs.
+ */
 export function toComposerDraftKey({
     threadId,
     repoPath,
+    draftTabId,
 }: Readonly<{
     threadId: string | undefined;
     repoPath: string;
+    draftTabId?: string | undefined;
 }>) {
-    return threadId || `new:${repoPath}`;
+    return threadId || (draftTabId ? `tab:${draftTabId}` : `new:${repoPath}`);
 }

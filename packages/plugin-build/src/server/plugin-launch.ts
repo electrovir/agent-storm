@@ -1,15 +1,12 @@
 import {check} from '@augment-vir/assert';
 import {getObjectTypedEntries, typedObjectFromEntries} from '@augment-vir/common';
-import {assertWrapValidShape, defineShape, enumShape} from 'object-shape-tester';
-import {AiProvider} from '../build-api.js';
+import {assertWrapValidShape, defineShape} from 'object-shape-tester';
 
 const pluginLaunchShape = defineShape({
-    /** The plugin that started the thread, which gives its provider's API key. */
+    /** The plugin that started the thread, which gives more variables for its provider. */
     pluginId: '',
     /** What in that plugin the thread belongs to, such as a bot's id. */
     ownerId: '',
-    /** The provider the thread started on, which the owner's API key is for. */
-    provider: enumShape(AiProvider),
     /** Declines every request the thread makes, since nobody is there to answer it. */
     isUnattended: false,
     env: [
@@ -45,7 +42,7 @@ export function serializePluginLaunch(launch: PluginLaunch) {
     } satisfies typeof pluginLaunchShape.runtimeType);
 }
 
-/** Throws on a value that isn't a launch, so a thread never starts without its owner's key. */
+/** Throws on a value that isn't a launch, so a thread never starts without its owner's variables. */
 export function parsePluginLaunch(json: string) {
     const parsed: unknown = JSON.parse(json);
     const launch = assertWrapValidShape(

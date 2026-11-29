@@ -4,6 +4,7 @@ import {
     spinAnimationCss,
     spinKeyframesCss,
     withShortcutHint,
+    type HourCycle,
     type KeyboardShortcut,
 } from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
@@ -46,6 +47,7 @@ import {
 } from '../../build-api.js';
 import {
     detectComposerTrigger,
+    findComposerCompletionHint,
     insertComposerCommand,
     listComposerMenuCommands,
     splitComposerCommandMentions,
@@ -54,6 +56,7 @@ import {type composerShortcutActions} from '../../util/composer-shortcuts.js';
 import {collectDroppedFiles} from '../../util/file-drop.js';
 import {toMessageAttachment, type MessageAttachment} from '../../util/message-attachments.js';
 import {attachmentCardStyles, renderAttachmentCardContent} from './attachment-card.js';
+import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
 import {findCommandMentionColor, VirAiChatCommandMenu} from './vir-ai-chat-command-menu.element.js';
 import {VirAiChatMcp} from './vir-ai-chat-mcp.element.js';
 import {
@@ -74,13 +77,13 @@ const uploadingIcon = createSizedIcon(LucideLoaderCircleIcon, 20);
 
 /** Footer classes that hide a chip's label, applied in order until the footer controls fit. */
 const footerLabelHidingClasses = [
-    'hide-permissions-label',
+    'hide-auth-label',
     'hide-model-label',
 ];
 
 /**
- * Hides the permissions label, then the model label, only as far as needed for the footer controls
- * to fit beside the actions. Icons and buttons always stay.
+ * Hides the auth label, then the model label, only as far as needed for the footer controls to fit
+ * beside the actions. Icons and buttons always stay.
  */
 function fitFooterLabels(footer: Element) {
     const controls = assertWrap.isDefined(footer.querySelector('.controls'));
@@ -153,6 +156,8 @@ export const VirAiChatComposer = defineAppElement<{
     /** Unset for standard speed. */
     speedTier: string | undefined;
     runtimeMode: RuntimeMode;
+    /** As the auth picker's `candidateIds`. */
+    authCandidateIds: ReadonlyArray<string | undefined>;
     /** Whether the thread this message creates starts as a priority. Unset hides the flag button. */
     isPriority: boolean | undefined;
     /**
@@ -174,6 +179,8 @@ export const VirAiChatComposer = defineAppElement<{
               isEnabled: boolean;
           }>
         | undefined;
+    /** For the plan usage's reset times. */
+    hourCycle: HourCycle | undefined;
 }>()({
     tagName: 'vir-ai-chat-composer',
     events: {
@@ -184,6 +191,8 @@ export const VirAiChatComposer = defineAppElement<{
         archiveRequested: defineElementEvent<void>(),
         modelChange: defineElementEvent<ModelSelection>(),
         runtimeModeChange: defineElementEvent<RuntimeMode>(),
+        /** An auth method's id, or `providerLoginAuthMethodId`. */
+        authMethodChange: defineElementEvent<string>(),
         priorityChange: defineElementEvent<boolean>(),
         filesPicked: defineElementEvent<ReadonlyArray<File>>(),
         textPasted: defineElementEvent<string>(),
@@ -310,6 +319,23 @@ export const VirAiChatComposer = defineAppElement<{
 
         .editor {
             position: relative;
+
+            &.previewing {
+                & .highlights,
+                & mark {
+                    color: inherit;
+                }
+
+                & textarea {
+                    color: transparent;
+                    caret-color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+                }
+            }
+
+            /** The caret would sit inside the hint that replaces the typed word. */
+            &.replacing textarea {
+                caret-color: transparent;
+            }
         }
 
         textarea,
@@ -333,6 +359,10 @@ export const VirAiChatComposer = defineAppElement<{
             & mark {
                 color: transparent;
                 border-radius: 4px;
+            }
+
+            & .completion-hint {
+                color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
             }
         }
 
@@ -364,7 +394,7 @@ export const VirAiChatComposer = defineAppElement<{
                 flex-shrink: 0;
             }
 
-            &.hide-permissions-label ${VirAiChatPermissions}::part(label),
+            &.hide-auth-label ${VirAiChatAuthPicker}::part(label),
             &.hide-model-label ${VirAiChatModelPicker}::part(label) {
                 display: none;
             }
@@ -376,7 +406,7 @@ export const VirAiChatComposer = defineAppElement<{
             gap: 2px;
             min-width: 0;
 
-            & ${VirAiChatModelPicker} {
+            & ${VirAiChatModelPicker}, & ${VirAiChatAuthPicker} {
                 flex-shrink: 1;
             }
         }
@@ -580,6 +610,17 @@ export const VirAiChatComposer = defineAppElement<{
             state.activeMenuRow.menuKey === menuKey
                 ? Math.min(state.activeMenuRow.index, (menuCommands?.length || 1) - 1)
                 : 0;
+        const activeMenuCommand = menuCommands?.[activeMenuIndex];
+        const completionHint =
+            trigger && activeMenuCommand
+                ? findComposerCompletionHint({
+                      text: inputs.text,
+                      trigger,
+                      command: activeMenuCommand,
+                      /** Typing finishes the top row's name. Moving to a row previews it whole. */
+                      replacesTypedWord: state.activeMenuRow.menuKey === menuKey,
+                  })
+                : undefined;
 
         /** Follows the caret, and asks for the commands again each time the menu opens. */
         function trackCaret(textarea: Readonly<HTMLTextAreaElement>, isFocused: boolean) {
@@ -612,9 +653,10 @@ export const VirAiChatComposer = defineAppElement<{
             }
         }
 
+        /** Returns the box's new text, unset when there's no trigger to replace. */
         function pickCommand(command: Readonly<ComposerCommand>) {
             if (!trigger) {
-                return;
+                return undefined;
             }
             const inserted = insertComposerCommand({
                 text: inputs.text,
@@ -639,6 +681,7 @@ export const VirAiChatComposer = defineAppElement<{
                     detail: inserted.text,
                 }),
             );
+            return inserted.text;
         }
 
         function moveMenuRow(offset: number) {
@@ -651,10 +694,13 @@ export const VirAiChatComposer = defineAppElement<{
             });
         }
 
-        function pickActiveCommand() {
-            const command = menuCommands?.[activeMenuIndex];
-            if (command) {
-                pickCommand(command);
+        function pickActiveCommand({shouldSend}: Readonly<{shouldSend: boolean}>) {
+            const text = activeMenuCommand ? pickCommand(activeMenuCommand) : undefined;
+            if (shouldSend && text != undefined) {
+                submit({
+                    isInWorktree: false,
+                    text,
+                });
             }
         }
 
@@ -668,8 +714,16 @@ export const VirAiChatComposer = defineAppElement<{
                       ArrowUp() {
                           moveMenuRow(-1);
                       },
-                      Enter: pickActiveCommand,
-                      Tab: pickActiveCommand,
+                      Enter() {
+                          pickActiveCommand({
+                              shouldSend: true,
+                          });
+                      },
+                      Tab() {
+                          pickActiveCommand({
+                              shouldSend: false,
+                          });
+                      },
                   }
                 : {}),
             Escape() {
@@ -679,14 +733,24 @@ export const VirAiChatComposer = defineAppElement<{
             },
         };
 
-        function submit({isInWorktree}: Readonly<{isInWorktree: boolean}>) {
+        /**
+         * `text` defaults to `inputs.text`, which still lacks a command picked by this same
+         * keypress.
+         */
+        function submit({
+            isInWorktree,
+            text = inputs.text,
+        }: Readonly<{
+            isInWorktree: boolean;
+            text?: string | undefined;
+        }>) {
             if (!canSend) {
                 return;
             }
             updateState({
                 historyIndex: undefined,
             });
-            const detail = inputs.text.trim();
+            const detail = text.trim();
             /** Claude Code answers `/mcp` with only a count of its servers. */
             if (
                 inputs.mcpThreadId &&
@@ -782,9 +846,9 @@ export const VirAiChatComposer = defineAppElement<{
          * it. The highlights keep whitespace like the box does, so the `<mark>` template must not
          * be reformatted onto its own lines.
          */
-        const highlights = [
-            ...splitComposerCommandMentions({
-                text: inputs.text,
+        function renderHighlights(text: string) {
+            return splitComposerCommandMentions({
+                text,
                 commands: inputs.commands || [],
             }).map((part) => {
                 if (!part.command) {
@@ -797,7 +861,23 @@ export const VirAiChatComposer = defineAppElement<{
                 `;
                 // prettier-ignore
                 return html`<mark style=${style}>${part.text}</mark>`;
-            }),
+            });
+        }
+
+        /**
+         * A message box can't color part of its text, so while the hint shows, the box's text turns
+         * transparent and the highlights draw it instead, with the hint replacing the typed word.
+         */
+        const highlights = [
+            ...(completionHint && trigger
+                ? [
+                      ...renderHighlights(inputs.text.slice(0, trigger.rangeStart)),
+                      completionHint.kept,
+                      // prettier-ignore
+                      html`<span class="completion-hint">${completionHint.completion}</span>`,
+                      ...renderHighlights(inputs.text.slice(trigger.rangeEnd)),
+                  ]
+                : renderHighlights(inputs.text)),
             /** Gives a trailing newline its own line, as the message box does. */
             ' ',
         ];
@@ -859,7 +939,13 @@ export const VirAiChatComposer = defineAppElement<{
                           <div class="attachments">${attachmentCards}</div>
                       `
                     : nothing}
-                <div class="editor">
+                <div
+                    class=${classMap({
+                        editor: true,
+                        previewing: !!completionHint,
+                        replacing: completionHint?.isTypedWordKept === false,
+                    })}
+                >
                     <div class="highlights" aria-hidden="true">${highlights}</div>
                     <textarea
                         rows="2"
@@ -901,7 +987,7 @@ export const VirAiChatComposer = defineAppElement<{
                             trackCaret(extractEventTarget(event, HTMLTextAreaElement), false);
                         })}
                         ${listen('paste', (event) => {
-                            if (inputs.questionAction || !event.clipboardData) {
+                            if (!event.clipboardData) {
                                 return;
                             }
                             const files = collectDroppedFiles(event.clipboardData);
@@ -1019,24 +1105,20 @@ export const VirAiChatComposer = defineAppElement<{
                     ${onDomRendered(fitFooterLabels)}
                 >
                     <div class="controls">
-                        ${inputs.questionAction
-                            ? nothing
-                            : html`
-                                  <${ViraButton.assign({
-                                      icon: attachIcon,
-                                      color: ViraColorVariant.Neutral,
-                                      buttonEmphasis: ViraEmphasis.Subtle,
-                                  })}
-                                      class="action"
-                                      ${tooltip('Attach files')}
-                                      aria-label="Attach files"
-                                      ${listen('click', () => {
-                                          host.shadowRoot
-                                              .querySelector<HTMLInputElement>('input[type="file"]')
-                                              ?.click();
-                                      })}
-                                  ></${ViraButton}>
-                              `}
+                        <${ViraButton.assign({
+                            icon: attachIcon,
+                            color: ViraColorVariant.Neutral,
+                            buttonEmphasis: ViraEmphasis.Subtle,
+                        })}
+                            class="action"
+                            ${tooltip('Attach files')}
+                            aria-label="Attach files"
+                            ${listen('click', () => {
+                                host.shadowRoot
+                                    .querySelector<HTMLInputElement>('input[type="file"]')
+                                    ?.click();
+                            })}
+                        ></${ViraButton}>
                         <${VirAiChatPermissions.assign({
                             runtimeMode: inputs.runtimeMode,
                         })}
@@ -1048,6 +1130,20 @@ export const VirAiChatComposer = defineAppElement<{
                                 );
                             })}
                         ></${VirAiChatPermissions}>
+                        ${inputs.mcpThreadId
+                            ? html`
+                                  <${VirAiChatMcp.assign({
+                                      threadId: inputs.mcpThreadId,
+                                      isOpen: state.isMcpOpen,
+                                  })}
+                                      ${listen(VirAiChatMcp.events.openChange, (event) => {
+                                          updateState({
+                                              isMcpOpen: event.detail,
+                                          });
+                                      })}
+                                  ></${VirAiChatMcp}>
+                              `
+                            : nothing}
                         <${VirAiChatModelPicker.assign({
                             providerModels: inputs.providerModels,
                             provider: inputs.provider,
@@ -1064,6 +1160,21 @@ export const VirAiChatComposer = defineAppElement<{
                                 );
                             })}
                         ></${VirAiChatModelPicker}>
+                        <${VirAiChatAuthPicker.assign({
+                            provider: inputs.provider,
+                            candidateIds: inputs.authCandidateIds,
+                            isDisabled: inputs.isBusy,
+                            showsPlanUsage: true,
+                            hourCycle: inputs.hourCycle,
+                        })}
+                            ${listen(VirAiChatAuthPicker.events.authMethodChange, (event) => {
+                                dispatch(
+                                    new events.authMethodChange({
+                                        detail: event.detail,
+                                    }),
+                                );
+                            })}
+                        ></${VirAiChatAuthPicker}>
                         ${inputs.isPriority == undefined
                             ? nothing
                             : html`
@@ -1093,20 +1204,6 @@ export const VirAiChatComposer = defineAppElement<{
                                       })}
                                   ></${ViraButton}>
                               `}
-                        ${inputs.mcpThreadId
-                            ? html`
-                                  <${VirAiChatMcp.assign({
-                                      threadId: inputs.mcpThreadId,
-                                      isOpen: state.isMcpOpen,
-                                  })}
-                                      ${listen(VirAiChatMcp.events.openChange, (event) => {
-                                          updateState({
-                                              isMcpOpen: event.detail,
-                                          });
-                                      })}
-                                  ></${VirAiChatMcp}>
-                              `
-                            : nothing}
                     </div>
                     <div class="actions">
                         ${inputs.canSendInWorktree && !inputs.questionAction && !showsStop

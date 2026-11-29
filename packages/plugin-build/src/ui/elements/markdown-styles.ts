@@ -1,4 +1,4 @@
-import {classMap, css, html, nothing, unsafeHTML} from 'element-vir';
+import {classMap, css, guard, html, nothing, unsafeHTML} from 'element-vir';
 import {micromark} from 'micromark';
 import {gfm, gfmHtml} from 'micromark-extension-gfm';
 import {viraThemeByKeys} from 'vira';
@@ -282,6 +282,13 @@ export const chatMarkdownStyles = css`
             & td {
                 padding: 4px 10px;
                 text-align: start;
+                /**
+                 * The inherited anywhere / break-word values let the table shrink a column to one
+                 * character wide, since they count breaks inside words toward min-content width.
+                 * overflow-wrap: break-word only breaks a word that still overflows.
+                 */
+                overflow-wrap: break-word;
+                word-break: normal;
                 border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
 
                 &[align='center'] {
@@ -356,18 +363,29 @@ export function renderChatMarkdown({
     hasLineBreaks?: boolean;
     marks?: ReadonlyArray<Readonly<ChatMarkdownMark>> | undefined;
 }>) {
-    const markupHtml = replaceLocalImages(
-        wrapCodeBlocks(
-            micromark(hasLineBreaks ? preserveLineBreaks(splitTrailingFences(text)) : text, {
-                extensions: [
-                    gfm(),
-                ],
-                htmlExtensions: [
-                    gfmHtml(),
-                ],
-            }),
-        ),
-    );
+    function renderMarkdownContent() {
+        const markupHtml = replaceLocalImages(
+            wrapCodeBlocks(
+                micromark(hasLineBreaks ? preserveLineBreaks(splitTrailingFences(text)) : text, {
+                    extensions: [
+                        gfm(),
+                    ],
+                    htmlExtensions: [
+                        gfmHtml(),
+                    ],
+                }),
+            ),
+        );
+        return unsafeHTML(
+            marks?.length
+                ? markWords({
+                      markupHtml,
+                      marks,
+                  })
+                : markupHtml,
+        );
+    }
+
     return html`
         <div
             class=${classMap({
@@ -380,13 +398,18 @@ export function renderChatMarkdown({
                     : {}),
             })}
         >
-            ${unsafeHTML(
-                marks?.length
-                    ? markWords({
-                          markupHtml,
-                          marks,
-                      })
-                    : markupHtml,
+            ${guard(
+                [
+                    text,
+                    hasLineBreaks,
+                    ...(marks?.flatMap(({text: markText, color}) => {
+                        return [
+                            markText,
+                            color,
+                        ];
+                    }) || []),
+                ],
+                renderMarkdownContent,
             )}
         </div>
     `;

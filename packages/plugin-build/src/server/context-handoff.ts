@@ -1,3 +1,4 @@
+import {getObjectTypedKeys} from '@augment-vir/common';
 import {ThreadItemKind, type ThreadItem} from '../build-api.js';
 
 /** The most characters of earlier messages a handoff carries. Older messages past it are left out. */
@@ -16,6 +17,10 @@ const handoffLabels: Readonly<Record<ThreadItemKind, string | undefined>> = {
     [ThreadItemKind.Notice]: undefined,
     [ThreadItemKind.QuestionAnswer]: 'User',
 };
+
+export const handoffMessageKinds = getObjectTypedKeys(handoffLabels).filter(
+    (kind) => handoffLabels[kind],
+);
 
 /**
  * Prefixes `text` with a thread's earlier user and assistant messages, so a provider that didn't
