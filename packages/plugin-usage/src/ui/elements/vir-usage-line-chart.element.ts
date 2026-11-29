@@ -1,8 +1,8 @@
+import {destroyChart, drawChart, readChartTheme} from '@agent-storm/core/charts';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
 import {css, html, nothing, onDomRendered} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
-import {destroyChart, drawChart, readChartTheme} from './draw-chart.js';
 
 /** One reading on a line chart. */
 export type LineChartPoint = Readonly<{

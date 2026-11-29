@@ -1,8 +1,9 @@
-import {defineAppElement} from '@agent-storm/core/frontend';
-import {createFullDateInUserTimezone, toLocaleString} from 'date-vir';
+import {defineAppElement, formatLocalTime, type HourCycle} from '@agent-storm/core/frontend';
+import {createFullDateInUserTimezone} from 'date-vir';
 import {css, html, nothing, unsafeCSS} from 'element-vir';
 import {ViraRelativeTime, viraThemeByKeys} from 'vira';
 import {
+    type AuthMethodInfo,
     type PlanLimitPoint,
     type PlanLimits,
     usageProviderLabels,
@@ -11,22 +12,16 @@ import {
 import {providerColors} from '../../util/usage-chart.js';
 import {VirUsageLineChart} from './vir-usage-line-chart.element.js';
 
-function formatTime(at: number) {
-    return toLocaleString(createFullDateInUserTimezone(at), {
-        month: 'short',
-        day: 'numeric',
-        hour: 'numeric',
-        minute: '2-digit',
-    });
-}
-
-/** Each provider's plan-limit windows: how much is used, when it resets, and its history. */
+/** Each plan's limit windows: how much is used, when it resets, and its history. */
 export const VirUsagePlanLimits = defineAppElement<{
     planLimits: ReadonlyArray<Readonly<PlanLimits>>;
+    /** Names the plans. */
+    authMethods: ReadonlyArray<Readonly<AuthMethodInfo>>;
     history: ReadonlyArray<Readonly<PlanLimitPoint>>;
     /** Epoch milliseconds the history charts start at. */
     historyStartAt: number;
     isDark: boolean;
+    hourCycle: HourCycle | undefined;
 }>()({
     tagName: 'vir-usage-plan-limits',
     styles: css`
@@ -108,7 +103,11 @@ export const VirUsagePlanLimits = defineAppElement<{
             return html`
                 <section class="provider">
                     <div class="provider-header">
-                        <h3>${usageProviderLabels[limits.provider]}</h3>
+                        <h3>
+                            ${inputs.authMethods.find((authMethod) => {
+                                return authMethod.key === limits.authMethodKey;
+                            })?.label || usageProviderLabels[limits.provider]}
+                        </h3>
                         ${limits.planName
                             ? html`
                                   <span class="muted">${limits.planName} plan</span>
@@ -172,7 +171,7 @@ export const VirUsagePlanLimits = defineAppElement<{
                                     points: inputs.history
                                         .filter((point) => {
                                             return (
-                                                point.provider === limits.provider &&
+                                                point.authMethodKey === limits.authMethodKey &&
                                                 point.windowId === window.windowId
                                             );
                                         })
@@ -185,7 +184,15 @@ export const VirUsagePlanLimits = defineAppElement<{
                                     startAt: inputs.historyStartAt,
                                     endAt: now,
                                     color,
-                                    formatTime,
+                                    formatTime(at) {
+                                        return formatLocalTime(at, {
+                                            month: 'short',
+                                            day: 'numeric',
+                                            hour: 'numeric',
+                                            minute: '2-digit',
+                                            hourCycle: inputs.hourCycle,
+                                        });
+                                    },
                                 })}></${VirUsageLineChart}>
                             </div>
                         `;

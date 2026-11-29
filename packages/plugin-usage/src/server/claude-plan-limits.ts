@@ -3,7 +3,7 @@ import {getObjectTypedEntries} from '@augment-vir/common';
 import {type PlanLimitWindow} from '../usage-api.js';
 
 /** The windows of `rate_limits` worth showing, by their key there. */
-const claudeWindowLabels = {
+export const claudeWindowLabels = {
     five_hour: '5-hour',
     seven_day: 'Weekly',
     seven_day_opus: 'Weekly Opus',
@@ -87,9 +87,16 @@ export async function readClaudePlanLimits(cwd: string) {
                 'Claude has no plan limits to show: it is signed in with an API key or the limits are unavailable.',
             );
         }
+        const extraUsage = usage.rate_limits.extra_usage;
         return {
             planName: usage.subscription_type || undefined,
             windows: parseClaudePlanWindows(usage.rate_limits),
+            /** Claude counts extra usage in the currency's minor units, cents for USD. */
+            overageSpentUsd:
+                extraUsage?.used_credits == undefined ||
+                (extraUsage.currency && extraUsage.currency !== 'USD')
+                    ? undefined
+                    : extraUsage.used_credits / 100,
         };
     } finally {
         abortController.abort();

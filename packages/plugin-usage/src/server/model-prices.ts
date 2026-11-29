@@ -1,7 +1,12 @@
 // cspell:word ultrafast
 
-import {check} from '@augment-vir/assert';
-import {getObjectTypedEntries, mapObjectValues, typedObjectFromEntries} from '@augment-vir/common';
+import {assertWrap, check} from '@augment-vir/assert';
+import {
+    getObjectTypedEntries,
+    mapObjectValues,
+    removeDuplicates,
+    typedObjectFromEntries,
+} from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {readFile} from 'node:fs/promises';
@@ -16,7 +21,23 @@ export type ModelPrice = Readonly<{
     cacheWrite: number;
 }>;
 
+/** Each model's current price, as the price list has it. */
 export type ModelPrices = Readonly<Record<string, ModelPrice>>;
+
+/** A model's price from `effectiveAt` (epoch milliseconds) until its next change. */
+export type ModelPriceChange = Readonly<{
+    model: string;
+    effectiveAt: number;
+    price: ModelPrice;
+}>;
+
+/**
+ * Each model's price changes, oldest first. A model's first price also covers its usage from before
+ * it took effect.
+ */
+export type ModelPriceHistory = Readonly<
+    Record<string, ReadonlyArray<Omit<ModelPriceChange, 'model'>>>
+>;
 
 /** The community-kept LiteLLM list of model prices, the same list T3 Code prices usage with. */
 const pricesUrl =
@@ -61,10 +82,10 @@ export function parseModelPrices(list: unknown): ModelPrices {
 }
 
 /**
- * Finds `model`'s prices under the names providers report it by, which can carry a context-window
- * suffix such as `[1m]` or a release date the list leaves off.
+ * Finds `model`'s price changes under the names providers report it by, which can carry a
+ * context-window suffix such as `[1m]` or a release date the list leaves off.
  */
-export function findModelPrice(prices: ModelPrices, model: string): ModelPrice | undefined {
+function findModelPriceChanges(history: ModelPriceHistory, model: string) {
     const withoutSuffix =
         model.endsWith(']') && model.includes('[') ? model.slice(0, model.lastIndexOf('[')) : model;
     const withoutDate = withoutSuffix.replace(/-\d{8}$/, '');
@@ -73,8 +94,56 @@ export function findModelPrice(prices: ModelPrices, model: string): ModelPrice |
         withoutSuffix,
         withoutDate,
     ]
-        .map((name) => prices[name])
+        .map((name) => history[name])
         .find(check.isDefined);
+}
+
+/** The price change in effect for `model` at `occurredAt` (epoch milliseconds). */
+export function findModelPriceChange({
+    history,
+    model,
+    occurredAt,
+}: Readonly<{
+    history: ModelPriceHistory;
+    model: string;
+    occurredAt: number;
+}>) {
+    const changes = findModelPriceChanges(history, model);
+    return changes?.findLast((change) => change.effectiveAt <= occurredAt) ?? changes?.[0];
+}
+
+/**
+ * The prices in `prices` that differ from each model's latest price in `history`, taking effect at
+ * `checkedAt`. A model seen for the first time takes effect from the start instead, so its earlier
+ * usage gets priced too.
+ */
+export function findPriceChanges({
+    history,
+    prices,
+    checkedAt,
+}: Readonly<{
+    history: ModelPriceHistory;
+    prices: ModelPrices;
+    /** Epoch milliseconds. */
+    checkedAt: number;
+}>): ModelPriceChange[] {
+    return getObjectTypedEntries(prices).flatMap(
+        ([
+            model,
+            price,
+        ]) => {
+            const latestChange = history[model]?.at(-1);
+            return latestChange && check.deepEquals(latestChange.price, price)
+                ? []
+                : [
+                      {
+                          model,
+                          effectiveAt: latestChange ? checkedAt : 0,
+                          price,
+                      },
+                  ];
+        },
+    );
 }
 
 /**
@@ -114,6 +183,51 @@ export function findSpeedPriceMultiplier({
 
 /** When the Ultrafast launch price ends, so records on either side of it price differently. */
 export const speedPriceChangesAt = ultrafastLaunchPrice.endsAt;
+
+/**
+ * Splits all time into spans in which `model`'s price and `speed`'s multiplier stay the same. Empty
+ * while `model` has no known price.
+ */
+export function listPricePeriods({
+    history,
+    model,
+    speed,
+}: Readonly<{
+    history: ModelPriceHistory;
+    model: string;
+    speed: UsageSpeed;
+}>) {
+    const changes = findModelPriceChanges(history, model);
+    if (!changes) {
+        return [];
+    }
+    const boundaries = removeDuplicates([
+        0,
+        ...changes.map((change) => change.effectiveAt),
+        speedPriceChangesAt,
+        Number.MAX_VALUE,
+    ]).toSorted((first, second) => first - second);
+    return boundaries.slice(0, -1).map((startsAt, index) => {
+        return {
+            /** Epoch milliseconds, inclusive. */
+            startsAt,
+            /** Epoch milliseconds, exclusive. */
+            endsAt: assertWrap.isDefined(boundaries[index + 1]),
+            price: assertWrap.isDefined(
+                findModelPriceChange({
+                    history,
+                    model,
+                    occurredAt: startsAt,
+                })?.price,
+            ),
+            speedMultiplier: findSpeedPriceMultiplier({
+                model,
+                speed,
+                occurredAt: startsAt,
+            }),
+        };
+    });
+}
 
 export function estimateCost({
     price,

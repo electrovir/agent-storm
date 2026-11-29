@@ -1,9 +1,12 @@
 import {mapObjectValues, type SetRequiredAndNotNull} from '@augment-vir/common';
 import {
+    ArcElement,
     BarController,
     BarElement,
     CategoryScale,
     Chart,
+    DoughnutController,
+    Filler,
     Legend,
     LinearScale,
     LineController,
@@ -16,9 +19,12 @@ import {
 import {viraThemeByKeys} from 'vira';
 
 Chart.register(
+    ArcElement,
     BarController,
     BarElement,
     CategoryScale,
+    DoughnutController,
+    Filler,
     Legend,
     LinearScale,
     LineController,
@@ -36,8 +42,8 @@ const themeColors = {
 };
 
 /**
- * The current Vira theme as the colors and options the usage charts share. A canvas can't draw with
- * a CSS variable, so each color is read off a throwaway element's computed `color`.
+ * The current Vira theme as the colors and options the charts share. A canvas can't draw with a CSS
+ * variable, so each color is read off a throwaway element's computed `color`.
  */
 export function readChartTheme(canvas: Readonly<HTMLCanvasElement>) {
     const colors = mapObjectValues(themeColors, (key, cssVar) => {

@@ -34,20 +34,24 @@ function findGroupLocation(group: Readonly<UsageGroup>) {
 }
 
 /** A cost, marked when part of it is estimated or when some tokens couldn't be priced. */
-export function renderCost(totals: Readonly<UsageTotals>) {
+export function renderCost(
+    totals: Readonly<UsageTotals>,
+    measure: UsageMeasure.Cost | UsageMeasure.RealCost = UsageMeasure.Cost,
+) {
     const notes = [
         totals.hasEstimatedCost ? 'Includes cost estimated from public list prices.' : '',
         totals.hasUnpricedTokens ? 'Some tokens used a model without a known price.' : '',
     ].filter(Boolean);
+    const cost = formatUsd(usageMeasureReaders[measure](totals));
     return notes.length
         ? html`
-              <span ${tooltip(notes.join(' '))}>${formatUsd(totals.costUsd)}*</span>
+              <span ${tooltip(notes.join(' '))}>${cost}*</span>
           `
-        : formatUsd(totals.costUsd);
+        : cost;
 }
 
 /**
- * Usage for each folder, thread and PR that ran AI, most expensive first. Only the top rows show
+ * Usage for each folder, thread and PR that ran AI, highest real cost first. Only the top rows show
  * until the user asks for all of them.
  */
 export const VirUsageBreakdown = defineAppElement<{
@@ -119,7 +123,8 @@ export const VirUsageBreakdown = defineAppElement<{
                         <th>Where</th>
                         <th>Provider</th>
                         <th class="number">Tokens</th>
-                        <th class="number">Cost</th>
+                        <th class="number">Token cost</th>
+                        <th class="number">Real cost</th>
                         <th class="number">Fast cost</th>
                     </tr>
                 </thead>
@@ -140,6 +145,9 @@ export const VirUsageBreakdown = defineAppElement<{
                                         )}
                                     </td>
                                     <td class="number">${renderCost(group.totals)}</td>
+                                    <td class="number">
+                                        ${renderCost(group.totals, UsageMeasure.RealCost)}
+                                    </td>
                                     <td class="number">
                                         ${group.fastTotals ? renderCost(group.fastTotals) : '–'}
                                     </td>

@@ -1,24 +1,36 @@
 import {assertWrap} from '@augment-vir/assert';
-import {awaitedForEach, omitObjectKeys} from '@augment-vir/common';
+import {
+    awaitedForEach,
+    getEnumValues,
+    getObjectTypedValues,
+    groupArrayBy,
+    mapObjectValues,
+    omitObjectKeys,
+} from '@augment-vir/common';
 import {convertDuration, createFullDateInUserTimezone, toSimpleDatePartString} from 'date-vir';
 import {
+    type AuthMethodInfo,
     type DailyUsage,
+    type ModelUsage,
     type PlanLimitPoint,
     type PlanLimitWindow,
+    UsageAuthMethod,
     type UsageGroup,
     UsageProvider,
+    usageProviderLabels,
     UsageSource,
     UsageSpeed,
     type UsageTotals,
 } from '../usage-api.js';
-import {type UsageRecordInput} from '../usage-exports.js';
+import {type UsageRecordInput, type UsageServerExports} from '../usage-exports.js';
 import {type PrismaClient} from './generated/client.js';
 import {
     estimateCost,
-    findModelPrice,
-    findSpeedPriceMultiplier,
+    findModelPriceChange,
+    findPriceChanges,
+    listPricePeriods,
+    type ModelPriceHistory,
     type ModelPrices,
-    speedPriceChangesAt,
 } from './model-prices.js';
 
 /** How long plan-limit readings are kept. */
@@ -28,6 +40,7 @@ const planLimitHistoryAge = {
 
 type SummedRow = Readonly<{
     isCostEstimated: boolean;
+    isPlanCovered: boolean;
     _sum: Readonly<{
         inputTokens: number | null;
         outputTokens: number | null;
@@ -62,6 +75,7 @@ function addRowToTotals(totals: Readonly<UsageTotals> | undefined, row: SummedRo
         cacheReadTokens: (totals?.cacheReadTokens || 0) + (row._sum.cacheReadTokens || 0),
         cacheWriteTokens: (totals?.cacheWriteTokens || 0) + (row._sum.cacheWriteTokens || 0),
         costUsd: (totals?.costUsd || 0) + (row._sum.costUsd || 0),
+        realCostUsd: (totals?.realCostUsd || 0) + (row.isPlanCovered ? 0 : row._sum.costUsd || 0),
         hasEstimatedCost:
             !!totals?.hasEstimatedCost || (row.isCostEstimated && row._count.costUsd > 0),
         hasUnpricedTokens: !!totals?.hasUnpricedTokens || row._count._all > row._count.costUsd,
@@ -69,8 +83,8 @@ function addRowToTotals(totals: Readonly<UsageTotals> | undefined, row: SummedRo
 }
 
 /**
- * Merges rows that differ only in whether their cost was estimated, which the queries group by to
- * tell the two apart.
+ * Merges rows that differ only in whether their cost was estimated or covered by a plan, which the
+ * queries group by to tell those apart.
  */
 export function mergeSummedRows<const Row extends SummedRow, const Key>(
     rows: ReadonlyArray<Row>,
@@ -91,21 +105,260 @@ export function mergeSummedRows<const Row extends SummedRow, const Key>(
     ];
 }
 
+/** Highest real cost first, then highest cost. */
+function sortByCost<Entry extends Readonly<{totals: UsageTotals}>>(entries: ReadonlyArray<Entry>) {
+    return entries.toSorted((first, second) => {
+        return (
+            second.totals.realCostUsd - first.totals.realCostUsd ||
+            second.totals.costUsd - first.totals.costUsd
+        );
+    });
+}
+
+const loginKeyPrefix = 'login:';
+
+/** The `AuthMethodInfo` key standing for a provider's own login. */
+export function toLoginAuthMethodKey({
+    provider,
+    authMethod,
+}: Readonly<{provider: UsageProvider; authMethod: UsageAuthMethod}>) {
+    return `${loginKeyPrefix}${provider}:${authMethod}`;
+}
+
+const loginAuthMethodSuffixes: Readonly<Record<UsageAuthMethod, string>> = {
+    [UsageAuthMethod.Plan]: '(plan)',
+    [UsageAuthMethod.ApiKey]: '(API key)',
+};
+
+type KnownAuthMethodEntry = Readonly<
+    Pick<AuthMethodInfo, 'key' | 'provider' | 'authMethod'> & {
+        /** Unset for a provider's own login. */
+        name: string | undefined;
+    }
+>;
+
 export function toLocalDay(epochMilliseconds: number) {
     return toSimpleDatePartString(createFullDateInUserTimezone(epochMilliseconds));
 }
 
 /** Reads and writes the usage database. */
 export function createUsageStore(prismaClient: PrismaClient) {
+    async function readModelPriceHistory(): Promise<ModelPriceHistory> {
+        const changes = await prismaClient.modelPriceChange.findMany({
+            orderBy: {
+                effectiveAt: 'asc',
+            },
+            select: {
+                model: true,
+                effectiveAt: true,
+                input: true,
+                output: true,
+                cacheRead: true,
+                cacheWrite: true,
+            },
+        });
+        return mapObjectValues(
+            groupArrayBy(changes, (change) => change.model),
+            (model, modelChanges) => {
+                return (modelChanges || []).map(
+                    ({effectiveAt, input, output, cacheRead, cacheWrite}) => {
+                        return {
+                            effectiveAt,
+                            price: {
+                                input,
+                                output,
+                                cacheRead,
+                                cacheWrite,
+                            },
+                        };
+                    },
+                );
+            },
+        );
+    }
+
+    /** The keys known to have a `KnownAuthMethod` row. Mutated in place. */
+    const knownAuthMethodKeys = new Set<string>();
+
+    /** Adds a row for each entry without one. Returns whether any was added. */
+    async function ensureKnownAuthMethods(entries: ReadonlyArray<KnownAuthMethodEntry>) {
+        const newEntries = getObjectTypedValues(
+            groupArrayBy(
+                entries.filter((entry) => !knownAuthMethodKeys.has(entry.key)),
+                (entry) => entry.key,
+            ),
+        ).flatMap((sameKey) => sameKey.slice(0, 1));
+        await prismaClient.$transaction(
+            newEntries.map((entry) => {
+                return prismaClient.knownAuthMethod.upsert({
+                    where: {
+                        key: entry.key,
+                    },
+                    create: {
+                        key: entry.key,
+                        name: entry.name ?? null,
+                        provider: entry.provider,
+                        authMethod: entry.authMethod,
+                    },
+                    update: {},
+                    select: {
+                        id: true,
+                    },
+                });
+            }),
+        );
+        newEntries.forEach((entry) => knownAuthMethodKeys.add(entry.key));
+        return newEntries.length > 0;
+    }
+
+    async function readAuthMethods() {
+        const rows = await prismaClient.knownAuthMethod.findMany({
+            orderBy: {
+                createdAt: 'asc',
+            },
+            select: {
+                key: true,
+                name: true,
+                provider: true,
+                authMethod: true,
+                isHidden: true,
+            },
+        });
+        return rows.map((row): AuthMethodInfo => {
+            const provider = assertWrap.isEnumValue(row.provider, UsageProvider);
+            const authMethod = assertWrap.isEnumValue(row.authMethod, UsageAuthMethod);
+            return {
+                key: row.key,
+                label:
+                    row.name ||
+                    `${usageProviderLabels[provider]} login ${loginAuthMethodSuffixes[authMethod]}`,
+                provider,
+                authMethod,
+                isHidden: row.isHidden,
+            };
+        });
+    }
+
     return {
-        async recordUsages(
-            records: ReadonlyArray<UsageRecordInput>,
-            prices: Readonly<ModelPrices>,
+        /**
+         * Adds a row for each auth method that spent tokens, and for each provider login's plan,
+         * which always has plan limits to show.
+         */
+        async ensureStartingAuthMethods() {
+            const recorded = await prismaClient.usageRecord.groupBy({
+                by: [
+                    'authMethodKey',
+                    'provider',
+                    'authMethod',
+                ],
+            });
+            await ensureKnownAuthMethods([
+                ...recorded.map((row) => {
+                    return {
+                        key: row.authMethodKey,
+                        name: row.authMethodKey.startsWith(loginKeyPrefix) ? undefined : '',
+                        provider: assertWrap.isEnumValue(row.provider, UsageProvider),
+                        authMethod: assertWrap.isEnumValue(row.authMethod, UsageAuthMethod),
+                    };
+                }),
+                ...getEnumValues(UsageProvider).map((provider) => {
+                    return {
+                        key: toLoginAuthMethodKey({
+                            provider,
+                            authMethod: UsageAuthMethod.Plan,
+                        }),
+                        name: undefined,
+                        provider,
+                        authMethod: UsageAuthMethod.Plan,
+                    };
+                }),
+            ]);
+        },
+        readAuthMethods,
+        async syncSavedAuthMethods(
+            authMethods: Parameters<UsageServerExports['syncSavedAuthMethods']>[0],
         ) {
             await prismaClient.$transaction(
-                records.map((record) => {
-                    const price = findModelPrice(prices, record.model);
+                authMethods.map(({id, name, provider, authMethod}) => {
+                    return prismaClient.knownAuthMethod.upsert({
+                        where: {
+                            key: id,
+                        },
+                        create: {
+                            key: id,
+                            name,
+                            provider,
+                            authMethod,
+                        },
+                        update: {
+                            name,
+                        },
+                        select: {
+                            id: true,
+                        },
+                    });
+                }),
+            );
+            authMethods.forEach(({id}) => knownAuthMethodKeys.add(id));
+        },
+        async setHiddenAuthMethods(authMethodKeys: ReadonlyArray<string>) {
+            await prismaClient.$transaction([
+                prismaClient.knownAuthMethod.updateMany({
+                    where: {
+                        key: {
+                            in: [
+                                ...authMethodKeys,
+                            ],
+                        },
+                    },
+                    data: {
+                        isHidden: true,
+                    },
+                }),
+                prismaClient.knownAuthMethod.updateMany({
+                    where: {
+                        key: {
+                            notIn: [
+                                ...authMethodKeys,
+                            ],
+                        },
+                    },
+                    data: {
+                        isHidden: false,
+                    },
+                }),
+            ]);
+        },
+        /** Returns whether a record spent tokens through an auth method not seen before. */
+        async recordUsages(
+            records: ReadonlyArray<UsageRecordInput>,
+            history: Readonly<ModelPriceHistory>,
+        ) {
+            const keyedRecords = records.map((record) => {
+                return {
+                    record,
+                    authMethodKey: record.savedAuthMethodId || toLoginAuthMethodKey(record),
+                };
+            });
+            const hasNewAuthMethod = await ensureKnownAuthMethods(
+                keyedRecords.map(({record, authMethodKey}) => {
+                    return {
+                        key: authMethodKey,
+                        /** Named once Agent Storm syncs its auth methods. */
+                        name: record.savedAuthMethodId ? '' : undefined,
+                        provider: record.provider,
+                        authMethod: record.authMethod,
+                    };
+                }),
+            );
+            await prismaClient.$transaction(
+                keyedRecords.map(({record, authMethodKey}) => {
                     const occurredAt = record.occurredAt ?? Date.now();
+                    const price = findModelPriceChange({
+                        history,
+                        model: record.model,
+                        occurredAt,
+                    })?.price;
                     const estimatedCost =
                         record.costUsd == undefined && price
                             ? estimateCost({
@@ -128,6 +381,8 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         reasoningTokens: record.reasoningTokens ?? 0,
                         costUsd: record.costUsd ?? estimatedCost ?? null,
                         isCostEstimated: estimatedCost != undefined,
+                        authMethod: record.authMethod,
+                        authMethodKey,
                         repoPath: record.repoPath,
                         folder: record.folder,
                         threadId: record.threadId || null,
@@ -141,6 +396,8 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         create: {
                             ...data,
                             dedupeKey: record.dedupeKey,
+                            /** Not in `update`, so a re-recorded record keeps an overage conversion. */
+                            isPlanCovered: !!record.isPlanCovered,
                         },
                         update: data,
                         select: {
@@ -149,6 +406,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     });
                 }),
             );
+            return hasNewAuthMethod;
         },
         async readThreadsCost({
             threadIds,
@@ -178,8 +436,136 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 hasUnpricedTokens: totals._count._all > totals._count.costUsd,
             };
         },
+        /**
+         * Saves each price in `prices` that changed since the last check and returns every model's
+         * price history.
+         */
+        async recordModelPrices({
+            prices,
+            checkedAt,
+        }: Readonly<{
+            prices: ModelPrices;
+            /** Epoch milliseconds. */
+            checkedAt: number;
+        }>) {
+            const changes = findPriceChanges({
+                history: await readModelPriceHistory(),
+                prices,
+                checkedAt,
+            });
+            await prismaClient.modelPriceChange.createMany({
+                data: changes.map((change) => {
+                    return {
+                        model: change.model,
+                        effectiveAt: change.effectiveAt,
+                        ...change.price,
+                    };
+                }),
+            });
+            return await readModelPriceHistory();
+        },
+        /**
+         * Saves a reading of what `provider`'s own login's plan billed beyond its limits this
+         * billing period. The usage since the last reading that the plan was thought to cover
+         * becomes real cost, newest first, until it adds up to what the plan billed in between.
+         * Returns whether any did.
+         */
+        async recordOverageSpend({
+            provider,
+            spentUsd,
+            recordedAt,
+        }: Readonly<{
+            provider: UsageProvider;
+            spentUsd: number;
+            /** Epoch milliseconds. */
+            recordedAt: number;
+        }>) {
+            const lastReading = await prismaClient.planOverageSpend.findUnique({
+                where: {
+                    provider,
+                },
+                select: {
+                    spentUsd: true,
+                    recordedAt: true,
+                },
+            });
+            await prismaClient.planOverageSpend.upsert({
+                where: {
+                    provider,
+                },
+                create: {
+                    provider,
+                    spentUsd,
+                    recordedAt,
+                },
+                update: {
+                    spentUsd,
+                    recordedAt,
+                },
+                select: {
+                    id: true,
+                },
+            });
+            if (!lastReading) {
+                return false;
+            }
+            /** Spending falls back when a new billing period starts it again from zero. */
+            const newSpentUsd =
+                spentUsd >= lastReading.spentUsd ? spentUsd - lastReading.spentUsd : spentUsd;
+            if (newSpentUsd <= 0) {
+                return false;
+            }
+            const coveredRecords = await prismaClient.usageRecord.findMany({
+                where: {
+                    authMethodKey: toLoginAuthMethodKey({
+                        provider,
+                        authMethod: UsageAuthMethod.Plan,
+                    }),
+                    isPlanCovered: true,
+                    occurredAt: {
+                        gt: lastReading.recordedAt,
+                        lte: recordedAt,
+                    },
+                },
+                orderBy: {
+                    occurredAt: 'desc',
+                },
+                select: {
+                    id: true,
+                    costUsd: true,
+                },
+            });
+            const overage = coveredRecords.reduce(
+                (picked, record) => {
+                    return picked.costUsd >= newSpentUsd
+                        ? picked
+                        : {
+                              costUsd: picked.costUsd + (record.costUsd ?? 0),
+                              ids: [
+                                  ...picked.ids,
+                                  record.id,
+                              ],
+                          };
+                },
+                {
+                    costUsd: 0,
+                    ids: [] as string[],
+                },
+            );
+            await prismaClient.usageRecord.updateMany({
+                where: {
+                    id: {
+                        in: overage.ids,
+                    },
+                },
+                data: {
+                    isPlanCovered: false,
+                },
+            });
+            return overage.ids.length > 0;
+        },
         /** Prices the records saved before a price for their model was known. */
-        async estimateMissingCosts(prices: Readonly<ModelPrices>) {
+        async estimateMissingCosts(history: Readonly<ModelPriceHistory>) {
             const models = await prismaClient.usageRecord.groupBy({
                 by: [
                     'model',
@@ -190,44 +576,38 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 },
             });
             await awaitedForEach(models, async ({model, speed}) => {
-                const price = findModelPrice(prices, model);
-                if (!price) {
-                    return;
-                }
-                const usageSpeed = assertWrap.isEnumValue(speed, UsageSpeed);
-                await prismaClient.$executeRaw`
-                    UPDATE "UsageRecord"
-                    SET
-                        "costUsd" = (
-                            CASE WHEN "occurredAt" < ${speedPriceChangesAt}
-                            THEN ${findSpeedPriceMultiplier({
-                                model,
-                                speed: usageSpeed,
-                                occurredAt: speedPriceChangesAt - 1,
-                            })}
-                            ELSE ${findSpeedPriceMultiplier({
-                                model,
-                                speed: usageSpeed,
-                                occurredAt: speedPriceChangesAt,
-                            })}
-                            END
-                        ) * (
-                            "inputTokens" * ${price.input}
-                            + "outputTokens" * ${price.output}
-                            + "cacheReadTokens" * ${price.cacheRead}
-                            + "cacheWriteTokens" * ${price.cacheWrite}
-                        ),
-                        "isCostEstimated" = true
-                    WHERE "costUsd" IS NULL AND "model" = ${model} AND "speed" = ${speed}
-                `;
+                await awaitedForEach(
+                    listPricePeriods({
+                        history,
+                        model,
+                        speed: assertWrap.isEnumValue(speed, UsageSpeed),
+                    }),
+                    async ({startsAt, endsAt, price, speedMultiplier}) => {
+                        await prismaClient.$executeRaw`
+                            UPDATE "UsageRecord"
+                            SET
+                                "costUsd" = ${speedMultiplier} * (
+                                    "inputTokens" * ${price.input}
+                                    + "outputTokens" * ${price.output}
+                                    + "cacheReadTokens" * ${price.cacheRead}
+                                    + "cacheWriteTokens" * ${price.cacheWrite}
+                                ),
+                                "isCostEstimated" = true
+                            WHERE "costUsd" IS NULL AND "model" = ${model} AND "speed" = ${speed}
+                                AND "occurredAt" >= ${startsAt} AND "occurredAt" < ${endsAt}
+                        `;
+                    },
+                );
             });
         },
         async recordPlanLimits({
             provider,
+            authMethodKey,
             windows,
             recordedAt,
         }: Readonly<{
             provider: UsageProvider;
+            authMethodKey: string;
             windows: ReadonlyArray<Readonly<PlanLimitWindow>>;
             /** Epoch milliseconds. */
             recordedAt: number;
@@ -237,6 +617,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     return {
                         recordedAt,
                         provider,
+                        authMethodKey,
                         windowId: window.windowId,
                         label: window.label,
                         usedPercent: window.usedPercent,
@@ -270,6 +651,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 },
                 select: {
                     provider: true,
+                    authMethodKey: true,
                     windowId: true,
                     label: true,
                     usedPercent: true,
@@ -285,22 +667,79 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 };
             });
         },
-        async readUsage(sinceDay: string) {
+        /** Each auth method's latest plan-limit reading, by auth method key. */
+        async readLatestPlanLimits() {
+            const latest = await prismaClient.planLimitSnapshot.groupBy({
+                by: [
+                    'authMethodKey',
+                ],
+                _max: {
+                    recordedAt: true,
+                },
+            });
+            const rows = await prismaClient.planLimitSnapshot.findMany({
+                where: {
+                    OR: latest.map((row) => {
+                        return {
+                            authMethodKey: row.authMethodKey,
+                            recordedAt: row._max.recordedAt ?? 0,
+                        };
+                    }),
+                },
+                select: {
+                    provider: true,
+                    authMethodKey: true,
+                    windowId: true,
+                    label: true,
+                    usedPercent: true,
+                    resetsAt: true,
+                    recordedAt: true,
+                },
+            });
+            return mapObjectValues(
+                groupArrayBy(rows, (row) => row.authMethodKey),
+                (authMethodKey, keyRows) => {
+                    const firstRow = assertWrap.isDefined(keyRows?.[0]);
+                    return {
+                        provider: assertWrap.isEnumValue(firstRow.provider, UsageProvider),
+                        recordedAt: firstRow.recordedAt,
+                        windows: (keyRows || []).map((row): PlanLimitWindow => {
+                            return {
+                                windowId: row.windowId,
+                                label: row.label,
+                                usedPercent: row.usedPercent,
+                                resetsAt: row.resetsAt ?? undefined,
+                            };
+                        }),
+                    };
+                },
+            );
+        },
+        async readUsage(sinceDay: string, history: Readonly<ModelPriceHistory>) {
+            const authMethods = await readAuthMethods();
             const where = {
                 day: {
                     gte: sinceDay,
+                },
+                authMethodKey: {
+                    notIn: authMethods
+                        .filter((authMethod) => authMethod.isHidden)
+                        .map((authMethod) => authMethod.key),
                 },
             };
             const [
                 dailyRows,
                 groupRows,
+                modelRows,
             ] = await Promise.all([
                 prismaClient.usageRecord.groupBy({
                     by: [
                         'day',
                         'provider',
                         'speed',
+                        'authMethodKey',
                         'isCostEstimated',
+                        'isPlanCovered',
                     ],
                     where,
                     ...summedFields,
@@ -315,11 +754,22 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         'prUrl',
                         'speed',
                         'isCostEstimated',
+                        'isPlanCovered',
                     ],
                     where,
                     _max: {
                         label: true,
                     },
+                    ...summedFields,
+                }),
+                prismaClient.usageRecord.groupBy({
+                    by: [
+                        'provider',
+                        'model',
+                        'isCostEstimated',
+                        'isPlanCovered',
+                    ],
+                    where,
                     ...summedFields,
                 }),
             ]);
@@ -345,11 +795,13 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 }),
             );
             return {
+                authMethods,
                 daily: mergeSummedRows(dailyRows, (row) => {
                     return {
                         day: row.day,
                         provider: row.provider,
                         speed: row.speed,
+                        authMethodKey: row.authMethodKey,
                     };
                 })
                     .map(({key, totals}): DailyUsage => {
@@ -357,25 +809,55 @@ export function createUsageStore(prismaClient: PrismaClient) {
                             day: key.day,
                             provider: assertWrap.isEnumValue(key.provider, UsageProvider),
                             speed: assertWrap.isEnumValue(key.speed, UsageSpeed),
+                            authMethodKey: key.authMethodKey,
                             totals,
                         };
                     })
                     .sort((first, second) => first.day.localeCompare(second.day)),
-                groups: mergeSummedRows(groupRows, toGroupKey)
-                    .map(({key, firstRow, totals}): UsageGroup => {
+                groups: sortByCost(
+                    mergeSummedRows(groupRows, toGroupKey).map(
+                        ({key, firstRow, totals}): UsageGroup => {
+                            return {
+                                ...omitObjectKeys(key, [
+                                    'source',
+                                    'provider',
+                                ]),
+                                source: assertWrap.isEnumValue(key.source, UsageSource),
+                                provider: assertWrap.isEnumValue(key.provider, UsageProvider),
+                                label: firstRow._max.label,
+                                totals,
+                                fastTotals: fastGroupTotals.get(JSON.stringify(key)),
+                            };
+                        },
+                    ),
+                ),
+                models: sortByCost(
+                    mergeSummedRows(modelRows, (row) => {
                         return {
-                            ...omitObjectKeys(key, [
-                                'source',
-                                'provider',
-                            ]),
-                            source: assertWrap.isEnumValue(key.source, UsageSource),
-                            provider: assertWrap.isEnumValue(key.provider, UsageProvider),
-                            label: firstRow._max.label,
-                            totals,
-                            fastTotals: fastGroupTotals.get(JSON.stringify(key)),
+                            provider: row.provider,
+                            model: row.model,
                         };
-                    })
-                    .sort((first, second) => second.totals.costUsd - first.totals.costUsd),
+                    }).map(({key, totals}): ModelUsage => {
+                        const priceChange = findModelPriceChange({
+                            history,
+                            model: key.model,
+                            occurredAt: Date.now(),
+                        });
+                        return {
+                            provider: assertWrap.isEnumValue(key.provider, UsageProvider),
+                            model: key.model,
+                            totals,
+                            price: priceChange
+                                ? {
+                                      ...priceChange.price,
+                                      sinceDay: priceChange.effectiveAt
+                                          ? toLocalDay(priceChange.effectiveAt)
+                                          : undefined,
+                                  }
+                                : undefined,
+                        };
+                    }),
+                ),
             };
         },
     };

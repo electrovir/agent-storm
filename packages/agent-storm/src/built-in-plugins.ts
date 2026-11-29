@@ -40,6 +40,10 @@ export const builtInPlugins: ReadonlyArray<
         isEnabledByDefault: true,
     },
     {
+        id: 'metrics',
+        isEnabledByDefault: true,
+    },
+    {
         id: 'bots',
         isEnabledByDefault: true,
     },

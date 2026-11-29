@@ -1,0 +1,16 @@
+{
+    "activities": [
+        {
+            "id": "metrics",
+            "isEnabledByDefault": true,
+            "label": "Metrics"
+        }
+    ],
+    "browserEntry": "browser.js",
+    "coreVersionRange": "*",
+    "description": "Dashboards of AWS CloudWatch metrics and of the tokens and cost each Claude and OpenAI API key spends.",
+    "id": "metrics",
+    "name": "Metrics",
+    "panes": [],
+    "serverEntry": "server.js"
+}

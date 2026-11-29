@@ -11,7 +11,11 @@ import {UsageProvider, UsageSpeed, type DailyUsage, type UsageTotals} from '../u
 
 /** What a daily chart measures. */
 export enum UsageMeasure {
+    /** What the tokens cost at their price, whether or not a plan paid for them. */
     Cost = 'cost',
+    /** The part of the cost no subscription plan covered. */
+    RealCost = 'real-cost',
+    PlanCoveredCost = 'plan-covered-cost',
     Tokens = 'tokens',
 }
 
@@ -20,6 +24,12 @@ export const usageMeasureReaders: Readonly<
 > = {
     [UsageMeasure.Cost](totals) {
         return totals.costUsd;
+    },
+    [UsageMeasure.RealCost](totals) {
+        return totals.realCostUsd;
+    },
+    [UsageMeasure.PlanCoveredCost](totals) {
+        return totals.costUsd - totals.realCostUsd;
     },
     [UsageMeasure.Tokens](totals) {
         return (
@@ -80,6 +90,38 @@ export const providerColors: Readonly<
     },
 };
 
+/**
+ * Auth method series colors, taken in turn and repeating when they run out. Their hues stay apart
+ * from the providers' so the two kinds of chart don't read alike.
+ */
+export const authMethodColors: ReadonlyArray<
+    Readonly<{
+        light: string;
+        dark: string;
+    }>
+> = [
+    {
+        light: '#7a52cc',
+        dark: '#9d7cf0',
+    },
+    {
+        light: '#1b8f6e',
+        dark: '#2fb38c',
+    },
+    {
+        light: '#b8407f',
+        dark: '#e070a8',
+    },
+    {
+        light: '#a87600',
+        dark: '#d9a21b',
+    },
+    {
+        light: '#8a5a3c',
+        dark: '#c08a66',
+    },
+];
+
 /** The `dayCount` local days ending with `today`, oldest first, as YYYY-MM-DD. */
 export function listRecentDays(
     dayCount: number,
@@ -128,18 +170,55 @@ export function toSpeedDailyValues({
             return {
                 provider,
                 speed,
-                values: days.map((day) => {
-                    const usage = daily.find((entry) => {
-                        return (
-                            entry.day === day &&
-                            entry.provider === provider &&
-                            entry.speed === speed
-                        );
-                    });
-                    return usage ? usageMeasureReaders[measure](usage.totals) : 0;
+                values: sumDailyValues({
+                    daily: daily.filter((entry) => {
+                        return entry.provider === provider && entry.speed === speed;
+                    }),
+                    days,
+                    measure,
                 }),
             };
         });
+    });
+}
+
+/** Each of `authMethodKeys`' value on each of `days`, zero on days it wasn't used. */
+export function toAuthMethodDailyValues({
+    daily,
+    days,
+    measure,
+    authMethodKeys,
+}: Readonly<{
+    daily: ReadonlyArray<Readonly<DailyUsage>>;
+    days: ReadonlyArray<string>;
+    measure: UsageMeasure;
+    authMethodKeys: ReadonlyArray<string>;
+}>) {
+    return authMethodKeys.map((authMethodKey) => {
+        return {
+            authMethodKey,
+            values: sumDailyValues({
+                daily: daily.filter((entry) => entry.authMethodKey === authMethodKey),
+                days,
+                measure,
+            }),
+        };
+    });
+}
+
+function sumDailyValues({
+    daily,
+    days,
+    measure,
+}: Readonly<{
+    daily: ReadonlyArray<Readonly<DailyUsage>>;
+    days: ReadonlyArray<string>;
+    measure: UsageMeasure;
+}>) {
+    return days.map((day) => {
+        return daily
+            .filter((entry) => entry.day === day)
+            .reduce((sum, entry) => sum + usageMeasureReaders[measure](entry.totals), 0);
     });
 }
 
@@ -150,6 +229,16 @@ export function formatUsd(value: number) {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
     }).format(value);
+}
+
+/** A price per token as USD per million tokens, the unit providers list prices in. */
+export function formatPricePerMillionTokens(pricePerToken: number) {
+    return new Intl.NumberFormat(undefined, {
+        style: 'currency',
+        currency: 'USD',
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 3,
+    }).format(pricePerToken * 1_000_000);
 }
 
 /** A token count shortened the way the user's locale shortens big numbers, such as `1.2M`. */

@@ -4,7 +4,13 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {createFullDateInUserTimezone} from 'date-vir';
 import {UsageProvider, UsageSpeed} from '../usage-api.js';
-import {listRecentDays, shortenPrUrl, toSpeedDailyValues, UsageMeasure} from './usage-chart.js';
+import {
+    listRecentDays,
+    shortenPrUrl,
+    toAuthMethodDailyValues,
+    toSpeedDailyValues,
+    UsageMeasure,
+} from './usage-chart.js';
 
 const totals = {
     inputTokens: 10,
@@ -12,9 +18,31 @@ const totals = {
     cacheReadTokens: 30,
     cacheWriteTokens: 40,
     costUsd: 1.5,
+    realCostUsd: 1.5,
     hasEstimatedCost: false,
     hasUnpricedTokens: false,
 };
+
+const dailyEntry = {
+    day: '2026-11-19',
+    provider: UsageProvider.Codex,
+    speed: UsageSpeed.Ultrafast,
+    authMethodKey: 'api-key',
+    totals,
+};
+
+const daily = [
+    dailyEntry,
+    {
+        ...dailyEntry,
+        authMethodKey: 'plan',
+    },
+];
+
+const days = [
+    '2026-11-18',
+    '2026-11-19',
+];
 
 describe(listRecentDays.name, () => {
     it('ends with today and crosses month ends', () => {
@@ -42,21 +70,11 @@ describe(listRecentDays.name, () => {
 });
 
 describe(toSpeedDailyValues.name, () => {
-    it('lists every speed each provider offers and fills days without usage with zero', () => {
+    it('lists every speed each provider offers, summing auth methods, with zero on days without usage', () => {
         assert.deepEquals(
             toSpeedDailyValues({
-                daily: [
-                    {
-                        day: '2026-11-19',
-                        provider: UsageProvider.Codex,
-                        speed: UsageSpeed.Ultrafast,
-                        totals,
-                    },
-                ],
-                days: [
-                    '2026-11-18',
-                    '2026-11-19',
-                ],
+                daily,
+                days,
                 measure: UsageMeasure.Tokens,
             }),
             [
@@ -97,7 +115,46 @@ describe(toSpeedDailyValues.name, () => {
                     speed: UsageSpeed.Ultrafast,
                     values: [
                         0,
-                        100,
+                        200,
+                    ],
+                },
+            ],
+        );
+    });
+});
+
+describe(toAuthMethodDailyValues.name, () => {
+    it('sums each listed auth method across providers and speeds', () => {
+        assert.deepEquals(
+            toAuthMethodDailyValues({
+                daily: [
+                    ...daily,
+                    {
+                        ...dailyEntry,
+                        provider: UsageProvider.Claude,
+                        speed: UsageSpeed.Standard,
+                    },
+                ],
+                days,
+                measure: UsageMeasure.Cost,
+                authMethodKeys: [
+                    'api-key',
+                    'unused',
+                ],
+            }),
+            [
+                {
+                    authMethodKey: 'api-key',
+                    values: [
+                        0,
+                        3,
+                    ],
+                },
+                {
+                    authMethodKey: 'unused',
+                    values: [
+                        0,
+                        0,
                     ],
                 },
             ],

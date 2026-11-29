@@ -1,14 +1,53 @@
+import {destroyChart, drawChart, readChartTheme} from '@agent-storm/core/charts';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
+import {Chart} from 'chart.js';
 import {css, html, onDomRendered} from 'element-vir';
-import {destroyChart, drawChart, readChartTheme} from './draw-chart.js';
 
 /** One stacked layer of a bar chart: a value for each column. */
 export type BarChartSeries = Readonly<{
     label: string;
     color: string;
     values: ReadonlyArray<number>;
+    /**
+     * A second layer stacked right on top of `values`, filled with diagonal dashes of `color`. It
+     * shares the series' legend entry instead of getting its own.
+     */
+    stripedPart?:
+        | Readonly<{
+              label: string;
+              values: ReadonlyArray<number>;
+          }>
+        | undefined;
 }>;
+
+/** A fill of diagonal dashed stripes in `color`, drawn at the screen's resolution. */
+function createStripePattern({
+    canvas,
+    color,
+}: Readonly<{
+    canvas: HTMLCanvasElement;
+    color: string;
+}>) {
+    const tileSize = 8;
+    const pixelRatio = globalThis.devicePixelRatio || 1;
+    const tile = globalThis.document.createElement('canvas');
+    tile.width = tileSize * pixelRatio;
+    tile.height = tileSize * pixelRatio;
+    const tileContext = assertWrap.isDefined(tile.getContext('2d'));
+    tileContext.scale(pixelRatio, pixelRatio);
+    tileContext.strokeStyle = color;
+    tileContext.lineWidth = 1.5;
+    tileContext.lineCap = 'round';
+    tileContext.beginPath();
+    /** Centered in the tile, so neighboring tiles' dashes line up into stripes with even gaps. */
+    tileContext.moveTo(tileSize / 4, (tileSize * 3) / 4);
+    tileContext.lineTo((tileSize * 3) / 4, tileSize / 4);
+    tileContext.stroke();
+    const pattern = assertWrap.isDefined(canvas.getContext('2d')?.createPattern(tile, 'repeat'));
+    pattern.setTransform(new DOMMatrix().scale(1 / pixelRatio));
+    return pattern;
+}
 
 /**
  * Stacked bars, one column per label, with a tooltip listing each series' value in the hovered
@@ -18,6 +57,8 @@ export const VirUsageBarChart = defineAppElement<{
     columnLabels: ReadonlyArray<string>;
     series: ReadonlyArray<BarChartSeries>;
     formatValue: (value: number) => string;
+    /** A legend entry, with a striped swatch, standing for every series' `stripedPart`. */
+    stripedLabel?: string | undefined;
 }>()({
     tagName: 'vir-usage-bar-chart',
     styles: css`
@@ -39,16 +80,40 @@ export const VirUsageBarChart = defineAppElement<{
                         return;
                     }
                     const theme = readChartTheme(canvas);
+                    const layers = inputs.series.flatMap((series, seriesIndex) => {
+                        return [
+                            {
+                                seriesIndex,
+                                series,
+                                striped: undefined,
+                            },
+                            ...(series.stripedPart
+                                ? [
+                                      {
+                                          seriesIndex,
+                                          series,
+                                          striped: series.stripedPart,
+                                      },
+                                  ]
+                                : []),
+                        ];
+                    });
                     drawChart(canvas, {
                         type: 'bar',
                         data: {
                             labels: [...inputs.columnLabels],
-                            datasets: inputs.series.map((series) => {
+                            datasets: layers.map(({series, striped}) => {
                                 return {
-                                    label: series.label,
-                                    data: [...series.values],
-                                    backgroundColor: series.color,
+                                    label: striped?.label || series.label,
+                                    data: [...(striped?.values ?? series.values)],
+                                    backgroundColor: striped
+                                        ? createStripePattern({
+                                              canvas,
+                                              color: series.color,
+                                          })
+                                        : series.color,
                                     borderColor: series.color,
+                                    borderWidth: striped ? 1 : 0,
                                     borderRadius: 4,
                                     maxBarThickness: 24,
                                 };
@@ -91,7 +156,7 @@ export const VirUsageBarChart = defineAppElement<{
                             },
                             plugins: {
                                 legend: {
-                                    display: inputs.series.length > 1,
+                                    display: inputs.series.length > 1 || !!inputs.stripedLabel,
                                     position: 'bottom',
                                     align: 'start',
                                     labels: {
@@ -99,10 +164,79 @@ export const VirUsageBarChart = defineAppElement<{
                                         font: theme.scale.ticks.font,
                                         boxWidth: 10,
                                         boxHeight: 10,
+                                        generateLabels(chart) {
+                                            return [
+                                                ...Chart.defaults.plugins.legend.labels
+                                                    .generateLabels(chart)
+                                                    .filter((item) => {
+                                                        return (
+                                                            item.datasetIndex == undefined ||
+                                                            !layers[item.datasetIndex]?.striped
+                                                        );
+                                                    }),
+                                                ...(inputs.stripedLabel
+                                                    ? [
+                                                          {
+                                                              text: inputs.stripedLabel,
+                                                              fillStyle: createStripePattern({
+                                                                  canvas,
+                                                                  color: theme.colors.legend,
+                                                              }),
+                                                              strokeStyle: theme.colors.legend,
+                                                              fontColor: theme.colors.legend,
+                                                              lineWidth: 1,
+                                                              hidden: !layers.some(
+                                                                  (layer, layerIndex) => {
+                                                                      return (
+                                                                          !!layer.striped &&
+                                                                          chart.isDatasetVisible(
+                                                                              layerIndex,
+                                                                          )
+                                                                      );
+                                                                  },
+                                                              ),
+                                                          },
+                                                      ]
+                                                    : []),
+                                            ];
+                                        },
+                                    },
+                                    /**
+                                     * Shows only the clicked entry's layers, or every layer again
+                                     * when they were already the only ones shown.
+                                     */
+                                    onClick(event, item, legend) {
+                                        /** The striped entry picks every series' striped layer. */
+                                        function isPicked(layer: (typeof layers)[number]) {
+                                            return item.datasetIndex == undefined
+                                                ? !!layer.striped
+                                                : layer.seriesIndex ===
+                                                      layers[item.datasetIndex]?.seriesIndex;
+                                        }
+                                        const isFocused = layers.every((layer, layerIndex) => {
+                                            return (
+                                                legend.chart.isDatasetVisible(layerIndex) ===
+                                                isPicked(layer)
+                                            );
+                                        });
+                                        layers.forEach((layer, layerIndex) => {
+                                            legend.chart.setDatasetVisibility(
+                                                layerIndex,
+                                                isFocused || isPicked(layer),
+                                            );
+                                        });
+                                        legend.chart.update();
                                     },
                                 },
                                 tooltip: {
                                     ...theme.tooltip,
+                                    /** Also hides values too small to show as anything but zero. */
+                                    filter(item) {
+                                        return (
+                                            inputs.formatValue(item.parsed.y ?? 0) !==
+                                            inputs.formatValue(0)
+                                        );
+                                    },
                                     callbacks: {
                                         label(item) {
                                             return `${item.dataset.label || ''}: ${inputs.formatValue(item.parsed.y ?? 0)}`;

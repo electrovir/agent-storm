@@ -1,0 +1,81 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/server/generated"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+/// What one API key spent in one of its service's usage buckets.
+model KeyUsageBucket {
+  id               String   @id @default(cuid(2))
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @default(now()) @updatedAt
+  sourceId         String
+  /// The service's id for the key.
+  apiKeyId         String
+  /// Epoch milliseconds.
+  startAt          Float
+  /// Epoch milliseconds.
+  endAt            Float
+  /// Excludes cache reads and writes.
+  inputTokens      Int
+  outputTokens     Int
+  cacheReadTokens  Int
+  cacheWriteTokens Int
+  requests         Int
+
+  @@unique([sourceId, apiKeyId, startAt])
+  @@index([sourceId, startAt])
+}
+
+/// What one API key cost in one of its service's cost buckets, which can be wider than its usage buckets.
+model KeyCostBucket {
+  id        String   @id @default(cuid(2))
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+  sourceId  String
+  apiKeyId  String
+  /// Epoch milliseconds.
+  startAt   Float
+  /// Epoch milliseconds.
+  endAt     Float
+  costUsd   Float
+
+  @@unique([sourceId, apiKeyId, startAt])
+  @@index([sourceId, startAt])
+}
+
+/// An API key a key-usage source's service lists.
+model ApiKey {
+  id        String   @id @default(cuid(2))
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+  sourceId  String
+  apiKeyId  String
+  name      String
+  hint      String?
+  /// Keys the service stops listing stay, inactive, so their usage keeps its name.
+  isActive  Boolean  @default(false)
+
+  @@unique([sourceId, apiKeyId])
+}
+
+/// How far a key-usage source's sync has gotten.
+model SourceSyncState {
+  id                String   @id @default(cuid(2))
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @default(now()) @updatedAt
+  sourceId          String   @unique
+  /// Epoch milliseconds of the latest successful sync of recent usage.
+  syncedAt          Float?
+  /// Epoch milliseconds the current pass over all kept history started.
+  fullSyncStartedAt Float?
+  /// Epoch milliseconds the current pass over all kept history has synced back to.
+  fullSyncedFrom    Float?
+  /// Epoch milliseconds the service last brought its usage data up to date, when it says.
+  dataRefreshedAt   Float?
+  /// Why the latest sync failed.
+  problem           String?
+}

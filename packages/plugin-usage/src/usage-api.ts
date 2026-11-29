@@ -26,6 +26,26 @@ export const usageProviderLabels: Readonly<Record<UsageProvider, string>> = {
     [UsageProvider.Codex]: 'Codex',
 };
 
+/** How the provider was signed in when it spent the tokens. */
+export enum UsageAuthMethod {
+    /** A subscription plan's login, such as claude.ai or ChatGPT. */
+    Plan = 'plan',
+    ApiKey = 'apiKey',
+}
+
+/** A login that spent tokens or has plan limits. */
+export const authMethodInfoShape = defineShape({
+    /** An Agent Storm auth method's id, or a key standing for a provider's own login. */
+    key: '',
+    label: '',
+    provider: enumShape(UsageProvider),
+    authMethod: enumShape(UsageAuthMethod),
+    /** The user left it out of the Usage page. */
+    isHidden: false,
+});
+
+export type AuthMethodInfo = typeof authMethodInfoShape.runtimeType;
+
 /** The service tier a model response ran on, slowest first. */
 export enum UsageSpeed {
     Standard = 'standard',
@@ -54,6 +74,8 @@ export type PlanLimitWindow = typeof planLimitWindowShape.runtimeType;
 
 export const planLimitsShape = defineShape({
     provider: enumShape(UsageProvider),
+    /** The `AuthMethodInfo` whose plan this is. */
+    authMethodKey: '',
     /** The subscription, such as `max` or `plus`, when the provider names it. */
     planName: nullableShape(''),
     windows: [
@@ -79,6 +101,8 @@ export const usageTotalsShape = defineShape({
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
     costUsd: 0,
+    /** The part of `costUsd` no subscription plan covered, so it was really spent. */
+    realCostUsd: 0,
     /** Part of `costUsd` comes from public list prices rather than from the provider. */
     hasEstimatedCost: false,
     /** Some tokens used a model without a known price, so `costUsd` leaves them out. */
@@ -92,6 +116,7 @@ export const dailyUsageShape = defineShape({
     day: '',
     provider: enumShape(UsageProvider),
     speed: enumShape(UsageSpeed),
+    authMethodKey: '',
     totals: usageTotalsShape,
 });
 
@@ -113,8 +138,30 @@ export const usageGroupShape = defineShape({
 
 export type UsageGroup = typeof usageGroupShape.runtimeType;
 
+/** Usage of one model, with the price it costs now. */
+export const modelUsageShape = defineShape({
+    provider: enumShape(UsageProvider),
+    model: '',
+    totals: usageTotalsShape,
+    /** USD per token at standard speed. Unset while the model has no known price. */
+    price: nullableShape({
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        /**
+         * The server's local day the price took effect, as YYYY-MM-DD. Unset for the first price
+         * known for the model.
+         */
+        sinceDay: nullableShape(''),
+    }),
+});
+
+export type ModelUsage = typeof modelUsageShape.runtimeType;
+
 export const planLimitPointShape = defineShape({
     provider: enumShape(UsageProvider),
+    authMethodKey: '',
     windowId: '',
     label: '',
     usedPercent: 0,
@@ -148,24 +195,44 @@ export const usageApi = definePluginApi({
                 ],
             }),
         },
+        /** Leaves out the usage of the hidden auth methods. */
         readUsage: {
             requestShape: defineShape({
                 /** The first local day to include, as YYYY-MM-DD. */
                 sinceDay: '',
             }),
             responseShape: defineShape({
+                /** Every auth method, hidden or not. */
+                authMethods: [
+                    authMethodInfoShape,
+                ],
                 daily: [
                     dailyUsageShape,
                 ],
-                /** Ordered by cost, highest first. */
+                /** Ordered by real cost, then by cost, highest first. */
                 groups: [
                     usageGroupShape,
                 ],
+                /** Ordered by real cost, then by cost, highest first. */
+                models: [
+                    modelUsageShape,
+                ],
             }),
+        },
+        /** Hides these auth methods from the Usage page and shows every other one. */
+        setHiddenAuthMethods: {
+            requestShape: defineShape({
+                authMethodKeys: [
+                    '',
+                ],
+            }),
+            responseShape: defineShape({}),
         },
     },
     events: {
         planLimitsChanged: planLimitsListShape,
+        /** An auth method was hidden, shown, renamed, or added. */
+        authMethodsChanged: defineShape({}),
         /** New usage was recorded. Sent at most every few seconds. */
         usageRecorded: defineShape({}),
     },

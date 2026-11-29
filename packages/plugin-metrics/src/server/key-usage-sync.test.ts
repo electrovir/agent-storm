@@ -1,0 +1,178 @@
+import {assert, assertWrap} from '@augment-vir/assert';
+import {omitObjectKeys} from '@augment-vir/common';
+import {describe, it} from '@augment-vir/test';
+import {convertDuration} from 'date-vir';
+import {alignDown} from '../util/metrics-time.js';
+import {type KeyUsageProvider} from './key-usage-provider.js';
+import {withKeyUsageStore} from './key-usage-store.mock.js';
+import {createKeyUsageSync} from './key-usage-sync.js';
+
+const sourceId = 'source-1';
+
+/** A provider that reports one bucket at the start of every range it's asked for. */
+function createFakeProvider({
+    failure,
+}: Readonly<{
+    failure: string | undefined;
+}>) {
+    const calls: {
+        apiKeyReads: number;
+        usageRanges: {
+            startAt: number;
+            endAt: number;
+        }[];
+    } = {
+        apiKeyReads: 0,
+        usageRanges: [],
+    };
+    const provider: KeyUsageProvider = {
+        earliestStartAt: 0,
+        maxWindow: {
+            days: 31,
+        },
+        readApiKeys() {
+            calls.apiKeyReads++;
+            return Promise.resolve([
+                {
+                    apiKeyId: 'key-1',
+                    name: 'Build bot',
+                    hint: null,
+                    isActive: true,
+                },
+            ]);
+        },
+        readUsage({startAt, endAt}) {
+            calls.usageRanges.push({
+                startAt,
+                endAt,
+            });
+            if (failure) {
+                return Promise.reject(new Error(failure));
+            }
+            return Promise.resolve({
+                usage: [
+                    {
+                        apiKeyId: 'key-1',
+                        startAt,
+                        endAt: startAt + 1000,
+                        inputTokens: 1,
+                        outputTokens: 1,
+                        cacheReadTokens: 0,
+                        cacheWriteTokens: 0,
+                        requests: 1,
+                    },
+                ],
+                costs: [],
+                dataRefreshedAt: undefined,
+            });
+        },
+    };
+    return {
+        provider,
+        calls,
+    };
+}
+
+describe(createKeyUsageSync.name, () => {
+    it('backfills kept history once, then only syncs recent usage', async () => {
+        await withKeyUsageStore(async (store) => {
+            const {provider, calls} = createFakeProvider({
+                failure: undefined,
+            });
+            const changes: boolean[] = [];
+            const sync = createKeyUsageSync({
+                store,
+                findSyncTarget() {
+                    return Promise.resolve({
+                        provider,
+                        secret: 'test-secret',
+                    });
+                },
+                onChange({hasNewUsage}) {
+                    changes.push(hasNewUsage);
+                },
+            });
+            await sync.startSync(sourceId).whole;
+            await sync.startSync(sourceId).whole;
+
+            const dayMs = convertDuration(
+                {
+                    days: 1,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds;
+            const keptFrom = alignDown({
+                at: Date.now() - 90 * dayMs,
+                periodMs: dayMs,
+            });
+            /** The recent sync, three windows back to the 90-day mark, then the next recent sync. */
+            assert.deepEquals(
+                {
+                    apiKeyReads: calls.apiKeyReads,
+                    usageReadCount: calls.usageRanges.length,
+                    oldestRead: Math.min(...calls.usageRanges.map((range) => range.startAt)),
+                    changes,
+                },
+                {
+                    apiKeyReads: 1,
+                    usageReadCount: 5,
+                    oldestRead: keptFrom,
+                    changes: [
+                        true,
+                        true,
+                        true,
+                        true,
+                        true,
+                    ],
+                },
+            );
+            assert.deepEquals(
+                omitObjectKeys(assertWrap.isDefined(await store.readSyncState(sourceId)), [
+                    'syncedAt',
+                    'fullSyncStartedAt',
+                ]),
+                {
+                    sourceId,
+                    fullSyncedFrom: keptFrom,
+                    dataRefreshedAt: null,
+                    problem: null,
+                },
+            );
+        });
+    });
+    it('records a failed sync as the source problem', async () => {
+        await withKeyUsageStore(async (store) => {
+            const {provider} = createFakeProvider({
+                failure: 'Invalid admin key.',
+            });
+            const changes: boolean[] = [];
+            const sync = createKeyUsageSync({
+                store,
+                findSyncTarget() {
+                    return Promise.resolve({
+                        provider,
+                        secret: 'test-secret',
+                    });
+                },
+                onChange({hasNewUsage}) {
+                    changes.push(hasNewUsage);
+                },
+            });
+            await sync.startSync(sourceId).whole;
+            assert.deepEquals(
+                {
+                    problem: (await store.readSyncState(sourceId))?.problem,
+                    changes,
+                },
+                {
+                    problem: 'Invalid admin key.',
+                    changes: [
+                        false,
+                    ],
+                },
+            );
+        });
+    });
+});

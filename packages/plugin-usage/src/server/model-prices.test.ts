@@ -1,9 +1,16 @@
 // cspell:word ultrafast
 
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
+import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {UsageSpeed} from '../usage-api.js';
-import {estimateCost, findModelPrice, parseModelPrices} from './model-prices.js';
+import {
+    estimateCost,
+    findModelPriceChange,
+    findPriceChanges,
+    type ModelPriceHistory,
+    parseModelPrices,
+} from './model-prices.js';
 
 const prices = parseModelPrices({
     'claude-opus-5': {
@@ -34,18 +41,102 @@ describe(parseModelPrices.name, () => {
     });
 });
 
-describe(findModelPrice.name, () => {
+const raisedPrice = {
+    input: 2,
+    output: 20,
+    cacheRead: 200,
+    cacheWrite: 2000,
+};
+
+const history: ModelPriceHistory = {
+    'claude-opus-5': [
+        {
+            effectiveAt: 1000,
+            price: assertWrap.isDefined(prices['claude-opus-5']),
+        },
+        {
+            effectiveAt: 2000,
+            price: raisedPrice,
+        },
+    ],
+};
+
+describe(findModelPriceChange.name, () => {
     it('finds a model named with a context suffix or a release date', () => {
         assert.deepEquals(
             [
-                findModelPrice(prices, 'claude-opus-5[1m]'),
-                findModelPrice(prices, 'claude-opus-5-20261101'),
-                findModelPrice(prices, 'unknown-model'),
-            ],
+                'claude-opus-5[1m]',
+                'claude-opus-5-20261101',
+                'unknown-model',
+            ].map((model) => {
+                return findModelPriceChange({
+                    history,
+                    model,
+                    occurredAt: 1500,
+                })?.price;
+            }),
             [
                 prices['claude-opus-5'],
                 prices['claude-opus-5'],
                 undefined,
+            ],
+        );
+    });
+    it('finds the price in effect when the usage happened', () => {
+        assert.deepEquals(
+            [
+                500,
+                1999,
+                2000,
+            ].map((occurredAt) => {
+                return findModelPriceChange({
+                    history,
+                    model: 'claude-opus-5',
+                    occurredAt,
+                })?.price;
+            }),
+            [
+                prices['claude-opus-5'],
+                prices['claude-opus-5'],
+                raisedPrice,
+            ],
+        );
+    });
+});
+
+describe(findPriceChanges.name, () => {
+    it('starts new models from the beginning and changed prices from the check', () => {
+        assert.deepEquals(
+            findPriceChanges({
+                history,
+                prices: {
+                    ...prices,
+                    'claude-opus-5': raisedPrice,
+                },
+                checkedAt: 3000,
+            }),
+            [
+                {
+                    model: 'gpt-5.5',
+                    effectiveAt: 0,
+                    price: assertWrap.isDefined(prices['gpt-5.5']),
+                },
+            ],
+        );
+        assert.deepEquals(
+            findPriceChanges({
+                history,
+                prices: selectFrom(prices, {
+                    'claude-opus-5': true,
+                }),
+                checkedAt: 3000,
+            }),
+            [
+                {
+                    model: 'claude-opus-5',
+                    effectiveAt: 3000,
+                    price: assertWrap.isDefined(prices['claude-opus-5']),
+                },
             ],
         );
     });

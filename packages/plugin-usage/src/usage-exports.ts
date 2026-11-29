@@ -1,6 +1,13 @@
 import {definePluginServerExportsKey} from '@agent-storm/common';
 import {type PartialWithUndefined} from '@augment-vir/common';
-import {type UsageProvider, type UsageSource, type UsageSpeed, usagePluginId} from './usage-api.js';
+import {
+    type PlanLimits,
+    type UsageAuthMethod,
+    type UsageProvider,
+    type UsageSource,
+    type UsageSpeed,
+    usagePluginId,
+} from './usage-api.js';
 
 /** Tokens one model spent on one AI run. */
 export type UsageRecordInput = Readonly<
@@ -11,6 +18,7 @@ export type UsageRecordInput = Readonly<
         provider: UsageProvider;
         model: string;
         speed: UsageSpeed;
+        authMethod: UsageAuthMethod;
         /** Input tokens that weren't read from or written to the prompt cache. */
         inputTokens: number;
         /** Includes `reasoningTokens`. */
@@ -23,8 +31,15 @@ export type UsageRecordInput = Readonly<
         reasoningTokens: number;
         /** What the provider says the run cost. Estimated from list prices when unset. */
         costUsd: number;
+        /**
+         * A subscription plan paid for the tokens. Unset counts them as really spent, as is usage a
+         * plan login bills once the plan's limits are used up.
+         */
+        isPlanCovered: boolean;
         /** Epoch milliseconds. Now when unset. */
         occurredAt: number;
+        /** The Agent Storm auth method that spent the tokens. Unset for the provider's own login. */
+        savedAuthMethodId: string;
         threadId: string;
         prUrl: string;
         /** A name for the thread or PR, shown in the breakdowns. */
@@ -40,6 +55,27 @@ export type UsageServerExports = Readonly<{
      * changed. Calls close together share one reading.
      */
     notifyRateLimitsChanged(provider: UsageProvider): void;
+    /**
+     * Names Agent Storm's auth methods. A method missing from `authMethods` keeps its name for the
+     * usage it already spent, and its plan limits stop showing.
+     */
+    syncSavedAuthMethods(
+        authMethods: ReadonlyArray<
+            Readonly<{
+                id: string;
+                name: string;
+                provider: UsageProvider;
+                authMethod: UsageAuthMethod;
+            }>
+        >,
+    ): Promise<void>;
+    /** Records a reading of an Agent Storm plan token's plan limits. */
+    recordSavedPlanLimits(
+        params: Readonly<{
+            savedAuthMethodId: string;
+            planLimits: Readonly<Omit<PlanLimits, 'authMethodKey'>>;
+        }>,
+    ): Promise<void>;
     /**
      * What the threads' AI runs since `since` (epoch milliseconds) cost together. With
      * `hasUnpricedTokens`, some ran on a model with no known price, so the real cost is higher.

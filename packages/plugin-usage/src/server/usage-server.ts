@@ -1,20 +1,28 @@
 import {definePluginServer, type PluginCallHandlers} from '@agent-storm/core/server';
 import {
+    arrayToObject,
     extractErrorMessage,
     getEnumValues,
+    getObjectTypedValues,
     log,
-    mapEnumToObject,
+    mapObjectValues,
     type PartialWithUndefined,
     wrapPromiseInTimeout,
 } from '@augment-vir/common';
 import {type AnyDuration, convertDuration} from 'date-vir';
-import {type PlanLimits, type PlanLimitWindow, usageApi, UsageProvider} from '../usage-api.js';
+import {
+    type PlanLimits,
+    type PlanLimitWindow,
+    usageApi,
+    UsageAuthMethod,
+    UsageProvider,
+} from '../usage-api.js';
 import {type UsageRecordInput, type UsageServerExports} from '../usage-exports.js';
 import {readClaudePlanLimits} from './claude-plan-limits.js';
 import {readCodexPlanLimits} from './codex-plan-limits.js';
-import {loadModelPrices, type ModelPrices} from './model-prices.js';
+import {loadModelPrices, type ModelPriceHistory} from './model-prices.js';
 import {openUsageDatabase} from './usage-database.js';
-import {createUsageStore} from './usage-store.js';
+import {createUsageStore, toLoginAuthMethodKey} from './usage-store.js';
 
 function toMilliseconds(duration: Readonly<AnyDuration>) {
     return convertDuration(duration, {
@@ -29,6 +37,8 @@ const planLimitReaders: Readonly<
             Readonly<{
                 planName: string | undefined;
                 windows: PlanLimitWindow[];
+                /** What the plan billed beyond its limits this billing period, when it says. */
+                overageSpentUsd?: number | undefined;
             }>
         >
     >
@@ -37,19 +47,34 @@ const planLimitReaders: Readonly<
     [UsageProvider.Codex]: readCodexPlanLimits,
 };
 
+/** The auth method key of `provider`'s own login's plan. */
+function toLoginPlanKey(provider: UsageProvider) {
+    return toLoginAuthMethodKey({
+        provider,
+        authMethod: UsageAuthMethod.Plan,
+    });
+}
+
 export default definePluginServer({
     api: usageApi,
     async start({emit, dataDir}) {
         const prismaClient = await openUsageDatabase(dataDir);
         const store = createUsageStore(prismaClient);
         await store.deleteOldPlanLimits();
+        await store.ensureStartingAuthMethods();
+        const latestPlanLimits = await store.readLatestPlanLimits();
 
         const state: {
-            prices: ModelPrices;
-            planLimits: Record<UsageProvider, PlanLimits>;
-            /** Each provider's reading in progress. */
+            prices: ModelPriceHistory;
+            /**
+             * Each plan's latest plan limits, by auth method key: each provider login's, which this
+             * plugin reads, and each Agent Storm plan token's, which the Build plugin reads. Starts
+             * with the readings saved before a restart.
+             */
+            planLimits: Record<string, PlanLimits>;
+            /** Each provider login's reading in progress. */
             planReads: PartialWithUndefined<Record<UsageProvider, Promise<void>>>;
-            /** Each provider's reading waiting out the gap between readings. */
+            /** Each provider login's reading waiting out the gap between readings. */
             planReadTimers: PartialWithUndefined<
                 Record<UsageProvider, ReturnType<typeof setTimeout>>
             >;
@@ -57,26 +82,52 @@ export default definePluginServer({
             isStopped: boolean;
         } = {
             prices: {},
-            planLimits: mapEnumToObject(UsageProvider, (provider) => {
-                return {
-                    provider,
-                    planName: undefined,
-                    windows: [],
-                    problem: undefined,
-                    checkedAt: 0,
-                };
-            }),
+            planLimits: {
+                ...arrayToObject(
+                    getEnumValues(UsageProvider),
+                    (provider) => {
+                        return {
+                            key: toLoginPlanKey(provider),
+                            value: {
+                                provider,
+                                authMethodKey: toLoginPlanKey(provider),
+                                planName: undefined,
+                                windows: [],
+                                problem: undefined,
+                                checkedAt: 0,
+                            },
+                        };
+                    },
+                    {
+                        useRequired: true,
+                    },
+                ),
+                ...mapObjectValues(latestPlanLimits, (authMethodKey, latest) => {
+                    return {
+                        provider: latest.provider,
+                        authMethodKey,
+                        planName: undefined,
+                        windows: latest.windows,
+                        problem: undefined,
+                        checkedAt: latest.recordedAt,
+                    };
+                }),
+            },
             planReads: {},
             planReadTimers: {},
             usageEventTimer: undefined,
             isStopped: false,
         };
 
+        function emitPlanLimits() {
+            if (!state.isStopped) {
+                emit('planLimitsChanged', listPlanLimits());
+            }
+        }
+
         function listPlanLimits() {
             return {
-                planLimits: getEnumValues(UsageProvider).map(
-                    (provider) => state.planLimits[provider],
-                ),
+                planLimits: getObjectTypedValues(state.planLimits),
             };
         }
 
@@ -96,18 +147,27 @@ export default definePluginServer({
             );
         }
 
+        function announceAuthMethods() {
+            if (!state.isStopped) {
+                emit('authMethodsChanged', {});
+            }
+        }
+
         async function recordUsages(records: ReadonlyArray<UsageRecordInput>) {
             if (!records.length) {
                 return;
             }
-            await store.recordUsages(records, state.prices);
+            if (await store.recordUsages(records, state.prices)) {
+                announceAuthMethods();
+            }
             announceUsage();
         }
 
         async function readPlanLimitsNow(provider: UsageProvider) {
             const checkedAt = Date.now();
+            const authMethodKey = toLoginPlanKey(provider);
             try {
-                const {planName, windows} = await wrapPromiseInTimeout(
+                const {planName, windows, overageSpentUsd} = await wrapPromiseInTimeout(
                     {
                         seconds: 60,
                     },
@@ -115,29 +175,43 @@ export default definePluginServer({
                 );
                 await store.recordPlanLimits({
                     provider,
+                    authMethodKey,
                     windows,
                     recordedAt: checkedAt,
                 });
-                state.planLimits[provider] = {
+                if (
+                    overageSpentUsd != undefined &&
+                    (await store.recordOverageSpend({
+                        provider,
+                        spentUsd: overageSpentUsd,
+                        recordedAt: checkedAt,
+                    }))
+                ) {
+                    announceUsage();
+                }
+                state.planLimits[authMethodKey] = {
                     provider,
+                    authMethodKey,
                     planName,
                     windows,
                     problem: undefined,
                     checkedAt,
                 };
             } catch (error) {
-                state.planLimits[provider] = {
-                    ...state.planLimits[provider],
+                state.planLimits[authMethodKey] = {
+                    provider,
+                    authMethodKey,
+                    planName: undefined,
+                    windows: [],
+                    ...state.planLimits[authMethodKey],
                     problem: extractErrorMessage(error),
                     checkedAt,
                 };
             }
-            if (!state.isStopped) {
-                emit('planLimitsChanged', listPlanLimits());
-            }
+            emitPlanLimits();
         }
 
-        /** Joins the provider's reading in progress, if any, instead of starting another. */
+        /** Joins the provider login's reading in progress, if any, instead of starting another. */
         async function readPlanLimits(provider: UsageProvider) {
             const reading = state.planReads[provider] || readPlanLimitsNow(provider);
             state.planReads[provider] = reading;
@@ -161,7 +235,12 @@ export default definePluginServer({
                     state.planReadTimers[provider] = undefined;
                     await readPlanLimits(provider);
                 },
-                Math.max(0, state.planLimits[provider].checkedAt + minPlanReadGap - Date.now()),
+                Math.max(
+                    0,
+                    (state.planLimits[toLoginPlanKey(provider)]?.checkedAt || 0) +
+                        minPlanReadGap -
+                        Date.now(),
+                ),
             );
         }
 
@@ -171,7 +250,10 @@ export default definePluginServer({
 
         async function refreshPrices() {
             try {
-                state.prices = await loadModelPrices(dataDir);
+                state.prices = await store.recordModelPrices({
+                    prices: await loadModelPrices(dataDir),
+                    checkedAt: Date.now(),
+                });
                 await store.estimateMissingCosts(state.prices);
                 announceUsage();
             } catch (error) {
@@ -211,7 +293,12 @@ export default definePluginServer({
                 };
             },
             async readUsage({sinceDay}) {
-                return await store.readUsage(sinceDay);
+                return await store.readUsage(sinceDay, state.prices);
+            },
+            async setHiddenAuthMethods({authMethodKeys}) {
+                await store.setHiddenAuthMethods(authMethodKeys);
+                announceAuthMethods();
+                return {};
             },
         };
 
@@ -224,6 +311,44 @@ export default definePluginServer({
                     ]);
                 },
                 notifyRateLimitsChanged,
+                async syncSavedAuthMethods(authMethods) {
+                    await store.syncSavedAuthMethods(authMethods);
+                    const loginKeys = getEnumValues(UsageProvider).map(toLoginPlanKey);
+                    state.planLimits = arrayToObject(
+                        getObjectTypedValues(state.planLimits).filter(({authMethodKey}) => {
+                            return (
+                                loginKeys.includes(authMethodKey) ||
+                                authMethods.some(({id}) => id === authMethodKey)
+                            );
+                        }),
+                        (planLimits) => {
+                            return {
+                                key: planLimits.authMethodKey,
+                                value: planLimits,
+                            };
+                        },
+                        {
+                            useRequired: true,
+                        },
+                    );
+                    announceAuthMethods();
+                    emitPlanLimits();
+                },
+                async recordSavedPlanLimits({savedAuthMethodId, planLimits}) {
+                    if (!planLimits.problem) {
+                        await store.recordPlanLimits({
+                            provider: planLimits.provider,
+                            authMethodKey: savedAuthMethodId,
+                            windows: planLimits.windows,
+                            recordedAt: planLimits.checkedAt,
+                        });
+                    }
+                    state.planLimits[savedAuthMethodId] = {
+                        ...planLimits,
+                        authMethodKey: savedAuthMethodId,
+                    };
+                    emitPlanLimits();
+                },
                 async readThreadsCost(params) {
                     return await store.readThreadsCost(params);
                 },

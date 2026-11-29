@@ -1,15 +1,30 @@
 // cspell:word ultrafast
 
-import {defineAppElement, isDarkMode, listenToDarkMode} from '@agent-storm/core/frontend';
+import {
+    defineAppElement,
+    type HourCycle,
+    isDarkMode,
+    listenToDarkMode,
+} from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
 import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {css, html, listen, nothing} from 'element-vir';
-import {LucideRefreshCwIcon, ViraButton, ViraEmphasis, ViraSize, viraThemeByKeys} from 'vira';
 import {
+    LucideRefreshCwIcon,
+    ViraButton,
+    ViraDropdown,
+    ViraEmphasis,
+    ViraSize,
+    viraThemeByKeys,
+} from 'vira';
+import {
+    type AuthMethodInfo,
     type DailyUsage,
+    type ModelUsage,
     type PlanLimitPoint,
     type PlanLimits,
+    UsageAuthMethod,
     type UsageGroup,
     UsageProvider,
     usageProviderLabels,
@@ -17,11 +32,14 @@ import {
     usageSpeedSuffixes,
 } from '../../usage-api.js';
 import {
+    authMethodColors,
     formatDay,
+    formatPricePerMillionTokens,
     formatTokenCount,
     formatUsd,
     listRecentDays,
     providerColors,
+    toAuthMethodDailyValues,
     toSpeedDailyValues,
     UsageMeasure,
     usageMeasureReaders,
@@ -39,6 +57,8 @@ const dayCountOptions = [
 
 const measureFormatters: Readonly<Record<UsageMeasure, (value: number) => string>> = {
     [UsageMeasure.Cost]: formatUsd,
+    [UsageMeasure.RealCost]: formatUsd,
+    [UsageMeasure.PlanCoveredCost]: formatUsd,
     [UsageMeasure.Tokens]: formatTokenCount,
 };
 
@@ -51,6 +71,7 @@ function sumTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
                 cacheReadTokens: sum.cacheReadTokens + entry.totals.cacheReadTokens,
                 cacheWriteTokens: sum.cacheWriteTokens + entry.totals.cacheWriteTokens,
                 costUsd: sum.costUsd + entry.totals.costUsd,
+                realCostUsd: sum.realCostUsd + entry.totals.realCostUsd,
                 hasEstimatedCost: sum.hasEstimatedCost || entry.totals.hasEstimatedCost,
                 hasUnpricedTokens: sum.hasUnpricedTokens || entry.totals.hasUnpricedTokens,
             };
@@ -61,6 +82,7 @@ function sumTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
             cacheReadTokens: 0,
             cacheWriteTokens: 0,
             costUsd: 0,
+            realCostUsd: 0,
             hasEstimatedCost: false,
             hasUnpricedTokens: false,
         },
@@ -83,8 +105,10 @@ function createUsageViewState() {
         dayCount: 30,
         usage: undefined as
             | Readonly<{
+                  authMethods: ReadonlyArray<Readonly<AuthMethodInfo>>;
                   daily: ReadonlyArray<Readonly<DailyUsage>>;
                   groups: ReadonlyArray<Readonly<UsageGroup>>;
+                  models: ReadonlyArray<Readonly<ModelUsage>>;
               }>
             | undefined,
         planLimits: [] as ReadonlyArray<Readonly<PlanLimits>>,
@@ -150,7 +174,9 @@ async function loadUsage({
 }
 
 /** Plan limits, daily cost and tokens, and where the tokens went. */
-export const VirUsageView = defineAppElement()({
+export const VirUsageView = defineAppElement<{
+    hourCycle: HourCycle | undefined;
+}>()({
     tagName: 'vir-usage-view',
     styles: css`
         :host {
@@ -221,6 +247,13 @@ export const VirUsageView = defineAppElement()({
             gap: 24px;
         }
 
+        .tables {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            gap: 32px;
+        }
+
         details {
             font-size: 13px;
 
@@ -273,6 +306,12 @@ export const VirUsageView = defineAppElement()({
         });
         void loadPlanLimits();
         const removers = [
+            usageClient.listen('authMethodsChanged', async () => {
+                await loadUsage({
+                    state,
+                    updateState,
+                });
+            }),
             usageClient.listen('usageRecorded', async () => {
                 await loadUsage({
                     state,
@@ -315,26 +354,66 @@ export const VirUsageView = defineAppElement()({
     cleanup({state}) {
         state.stopListening?.();
     },
-    render({state, updateState}) {
+    render({inputs, state, updateState}) {
         const days = listRecentDays(state.dayCount);
         const daily = state.usage?.daily || [];
         const totals = sumTotals(daily);
+        const authMethods = state.usage?.authMethods || [];
+        const readPlanLimits = state.planLimits.filter((limits) => limits.windows.length);
+        const chartedAuthMethods = authMethods.filter((authMethod) => {
+            return (
+                !authMethod.isHidden &&
+                daily.some((entry) => entry.authMethodKey === authMethod.key)
+            );
+        });
+        const chartedAuthMethodKeys = chartedAuthMethods.map((authMethod) => authMethod.key);
+        const authMethodCosts = toAuthMethodDailyValues({
+            daily,
+            days,
+            measure: UsageMeasure.RealCost,
+            authMethodKeys: chartedAuthMethodKeys,
+        });
+        const planCoveredByAuthMethod = toAuthMethodDailyValues({
+            daily,
+            days,
+            measure: UsageMeasure.PlanCoveredCost,
+            authMethodKeys: chartedAuthMethodKeys,
+        });
 
-        function createSeries(measure: UsageMeasure) {
+        function createSeries(
+            measure: UsageMeasure,
+            /** Stacked on each series' `measure` bars as striped bars of the same color. */
+            stripedMeasure?: UsageMeasure | undefined,
+        ) {
+            const stripedSeries = stripedMeasure
+                ? toSpeedDailyValues({
+                      daily,
+                      days,
+                      measure: stripedMeasure,
+                  })
+                : [];
             return toSpeedDailyValues({
                 daily,
                 days,
                 measure,
-            }).map(({provider, speed, values}) => {
+            }).map(({provider, speed, values}, index) => {
+                const label = [
+                    usageProviderLabels[provider],
+                    usageSpeedSuffixes[speed],
+                ]
+                    .filter(check.isTruthy)
+                    .join(' ');
+                const striped = stripedSeries[index];
                 return {
-                    label: [
-                        usageProviderLabels[provider],
-                        usageSpeedSuffixes[speed],
-                    ]
-                        .filter(check.isTruthy)
-                        .join(' '),
+                    label,
                     color: providerColors[provider][speed][state.isDark ? 'dark' : 'light'],
                     values,
+                    stripedPart: striped
+                        ? {
+                              label: `${label}, covered by plan`,
+                              values: striped.values,
+                          }
+                        : undefined,
                 };
             });
         }
@@ -405,18 +484,80 @@ export const VirUsageView = defineAppElement()({
                     : nothing}
                 <section>
                     <h2>Plan limits</h2>
+                    ${readPlanLimits.length
+                        ? nothing
+                        : html`
+                              <span class="muted">No plan's limits have been read yet.</span>
+                          `}
                     <${VirUsagePlanLimits.assign({
-                        planLimits: state.planLimits,
+                        planLimits: readPlanLimits,
+                        authMethods,
                         history: state.history,
                         historyStartAt: findRangeStart(state.dayCount),
                         isDark: state.isDark,
+                        hourCycle: inputs.hourCycle,
                     })}></${VirUsagePlanLimits}>
                 </section>
+                <div class="filters">
+                    <${ViraDropdown.assign({
+                        options: authMethods.map((authMethod) => {
+                            return {
+                                value: authMethod.key,
+                                label: authMethod.label,
+                            };
+                        }),
+                        selected: authMethods
+                            .filter((authMethod) => !authMethod.isHidden)
+                            .map((authMethod) => authMethod.key),
+                        isMultiSelect: true,
+                        placeholder: 'No auth methods',
+                        selectionPrefix: 'Auth:',
+                    })}
+                        ${listen(ViraDropdown.events.selectedValuesChange, async (event) => {
+                            if (!state.usage) {
+                                return;
+                            }
+                            const hiddenKeys = authMethods
+                                .filter((authMethod) => !event.detail.includes(authMethod.key))
+                                .map((authMethod) => authMethod.key);
+                            updateState({
+                                usage: {
+                                    ...state.usage,
+                                    authMethods: authMethods.map((authMethod) => {
+                                        return {
+                                            ...authMethod,
+                                            isHidden: hiddenKeys.includes(authMethod.key),
+                                        };
+                                    }),
+                                },
+                            });
+                            try {
+                                await usageClient.call('setHiddenAuthMethods', {
+                                    authMethodKeys: hiddenKeys,
+                                });
+                            } catch (error) {
+                                updateState({
+                                    loadError: extractErrorMessage(error),
+                                });
+                            }
+                            await loadUsage({
+                                state,
+                                updateState,
+                            });
+                        })}
+                    ></${ViraDropdown}>
+                </div>
                 <section>
                     <h2>Spending in the last ${state.dayCount} days</h2>
                     <div class="tiles">
                         <div class="tile">
-                            <span class="muted">Cost</span>
+                            <span class="muted">Real cost</span>
+                            <span class="tile-value">
+                                ${renderCost(totals, UsageMeasure.RealCost)}
+                            </span>
+                        </div>
+                        <div class="tile">
+                            <span class="muted">Token cost</span>
                             <span class="tile-value">${renderCost(totals)}</span>
                         </div>
                         <div class="tile">
@@ -433,8 +574,49 @@ export const VirUsageView = defineAppElement()({
                             <h2>Daily cost</h2>
                             <${VirUsageBarChart.assign({
                                 columnLabels: days.map(formatDay),
-                                series: createSeries(UsageMeasure.Cost),
+                                series: createSeries(
+                                    UsageMeasure.RealCost,
+                                    UsageMeasure.PlanCoveredCost,
+                                ),
                                 formatValue: measureFormatters[UsageMeasure.Cost],
+                                stripedLabel: 'Covered by a plan',
+                            })}></${VirUsageBarChart}>
+                        </section>
+                        <section>
+                            <h2>Daily cost by auth method</h2>
+                            <${VirUsageBarChart.assign({
+                                columnLabels: days.map(formatDay),
+                                series: chartedAuthMethods.map((authMethod, index) => {
+                                    const isPlan = authMethod.authMethod === UsageAuthMethod.Plan;
+                                    /**
+                                     * Indexed among every auth method so hiding one recolors no
+                                     * other.
+                                     */
+                                    const color = assertWrap.isDefined(
+                                        authMethodColors[
+                                            authMethods.indexOf(authMethod) %
+                                                authMethodColors.length
+                                        ],
+                                    );
+                                    return {
+                                        /** A plan only bills what it spends past its limits. */
+                                        label: isPlan
+                                            ? `${authMethod.label}, past its limits`
+                                            : authMethod.label,
+                                        color: color[state.isDark ? 'dark' : 'light'],
+                                        values: assertWrap.isDefined(authMethodCosts[index]).values,
+                                        stripedPart: isPlan
+                                            ? {
+                                                  label: `${authMethod.label}, covered by plan`,
+                                                  values: assertWrap.isDefined(
+                                                      planCoveredByAuthMethod[index],
+                                                  ).values,
+                                              }
+                                            : undefined,
+                                    };
+                                }),
+                                formatValue: measureFormatters[UsageMeasure.Cost],
+                                stripedLabel: 'Covered by a plan',
                             })}></${VirUsageBarChart}>
                         </section>
                         <section>
@@ -446,77 +628,163 @@ export const VirUsageView = defineAppElement()({
                             })}></${VirUsageBarChart}>
                         </section>
                     </div>
-                    <details>
-                        <summary>Daily numbers</summary>
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Day</th>
-                                    ${getEnumValues(UsageProvider).flatMap((provider) => {
-                                        return [
-                                            html`
-                                                <th>${usageProviderLabels[provider]} cost</th>
-                                            `,
-                                            html`
-                                                <th>${usageProviderLabels[provider]} tokens</th>
-                                            `,
-                                        ];
+                    <div class="tables">
+                        <details>
+                            <summary>Daily numbers</summary>
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Day</th>
+                                        <th>Real cost</th>
+                                        ${getEnumValues(UsageProvider).flatMap((provider) => {
+                                            return [
+                                                html`
+                                                    <th>
+                                                        ${usageProviderLabels[provider]} token cost
+                                                    </th>
+                                                `,
+                                                html`
+                                                    <th>${usageProviderLabels[provider]} tokens</th>
+                                                `,
+                                            ];
+                                        })}
+                                        <th>Fast cost</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${days.toReversed().map((day) => {
+                                        const dayEntries = daily.filter((usage) => {
+                                            return usage.day === day;
+                                        });
+                                        return html`
+                                            <tr>
+                                                <td>${formatDay(day)}</td>
+                                                <td>
+                                                    ${dayEntries.length
+                                                        ? renderCost(
+                                                              sumTotals(dayEntries),
+                                                              UsageMeasure.RealCost,
+                                                          )
+                                                        : '–'}
+                                                </td>
+                                                ${getEnumValues(UsageProvider).flatMap(
+                                                    (provider) => {
+                                                        const entries = dayEntries.filter(
+                                                            (usage) => {
+                                                                return usage.provider === provider;
+                                                            },
+                                                        );
+                                                        if (!entries.length) {
+                                                            return [
+                                                                html`
+                                                                    <td>–</td>
+                                                                `,
+                                                                html`
+                                                                    <td>–</td>
+                                                                `,
+                                                            ];
+                                                        }
+                                                        const providerTotals = sumTotals(entries);
+                                                        return [
+                                                            html`
+                                                                <td>
+                                                                    ${renderCost(providerTotals)}
+                                                                </td>
+                                                            `,
+                                                            html`
+                                                                <td>
+                                                                    ${formatTokenCount(
+                                                                        usageMeasureReaders[
+                                                                            UsageMeasure.Tokens
+                                                                        ](providerTotals),
+                                                                    )}
+                                                                </td>
+                                                            `,
+                                                        ];
+                                                    },
+                                                )}
+                                                ${renderFastCost(
+                                                    dayEntries.filter((usage) => {
+                                                        return usage.speed !== UsageSpeed.Standard;
+                                                    }),
+                                                )}
+                                            </tr>
+                                        `;
                                     })}
-                                    <th>Fast cost</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${days.toReversed().map((day) => {
-                                    return html`
-                                        <tr>
-                                            <td>${formatDay(day)}</td>
-                                            ${getEnumValues(UsageProvider).flatMap((provider) => {
-                                                const entries = daily.filter((usage) => {
-                                                    return (
-                                                        usage.day === day &&
-                                                        usage.provider === provider
-                                                    );
-                                                });
-                                                if (!entries.length) {
-                                                    return [
-                                                        html`
-                                                            <td>–</td>
-                                                        `,
-                                                        html`
-                                                            <td>–</td>
-                                                        `,
-                                                    ];
-                                                }
-                                                const providerTotals = sumTotals(entries);
-                                                return [
-                                                    html`
-                                                        <td>${renderCost(providerTotals)}</td>
-                                                    `,
-                                                    html`
+                                </tbody>
+                            </table>
+                        </details>
+                        <details>
+                            <summary>Models and prices</summary>
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Model</th>
+                                        <th>Real cost</th>
+                                        <th>Token cost</th>
+                                        <th>Tokens</th>
+                                        <th>Input</th>
+                                        <th>Output</th>
+                                        <th>Cache read</th>
+                                        <th>Cache write</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${(state.usage?.models || []).map((modelUsage) => {
+                                        const price = modelUsage.price;
+                                        return html`
+                                            <tr>
+                                                <td>
+                                                    ${modelUsage.model}
+                                                    ${price?.sinceDay
+                                                        ? html`
+                                                              <span class="muted">
+                                                                  price since
+                                                                  ${formatDay(price.sinceDay)}
+                                                              </span>
+                                                          `
+                                                        : nothing}
+                                                </td>
+                                                <td>
+                                                    ${renderCost(
+                                                        modelUsage.totals,
+                                                        UsageMeasure.RealCost,
+                                                    )}
+                                                </td>
+                                                <td>${renderCost(modelUsage.totals)}</td>
+                                                <td>
+                                                    ${formatTokenCount(
+                                                        usageMeasureReaders[UsageMeasure.Tokens](
+                                                            modelUsage.totals,
+                                                        ),
+                                                    )}
+                                                </td>
+                                                ${[
+                                                    price?.input,
+                                                    price?.output,
+                                                    price?.cacheRead,
+                                                    price?.cacheWrite,
+                                                ].map((pricePerToken) => {
+                                                    return html`
                                                         <td>
-                                                            ${formatTokenCount(
-                                                                usageMeasureReaders[
-                                                                    UsageMeasure.Tokens
-                                                                ](providerTotals),
-                                                            )}
+                                                            ${pricePerToken == undefined
+                                                                ? '–'
+                                                                : formatPricePerMillionTokens(
+                                                                      pricePerToken,
+                                                                  )}
                                                         </td>
-                                                    `,
-                                                ];
-                                            })}
-                                            ${renderFastCost(
-                                                daily.filter((usage) => {
-                                                    return (
-                                                        usage.day === day &&
-                                                        usage.speed !== UsageSpeed.Standard
-                                                    );
-                                                }),
-                                            )}
-                                        </tr>
-                                    `;
-                                })}
-                            </tbody>
-                        </table>
-                    </details>
+                                                    `;
+                                                })}
+                                            </tr>
+                                        `;
+                                    })}
+                                </tbody>
+                            </table>
+                            <span class="muted">
+                                List prices now, in USD per million tokens at standard speed.
+                            </span>
+                        </details>
+                    </div>
                 </section>
                 <section>
                     <h2>Where it went</h2>

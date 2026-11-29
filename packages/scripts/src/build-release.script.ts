@@ -13,7 +13,7 @@ import {build} from 'esbuild';
 import {cp, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {assertValidShape, defineShape} from 'object-shape-tester';
-import {buildBuiltInPlugins} from './built-in-plugin-build.js';
+import {buildBuiltInPlugins, sqliteWorkerSourcePath} from './built-in-plugin-build.js';
 
 /**
  * Builds a release into `dist-release/`: the frontend, the server and the scripts it spawns bundled
@@ -114,6 +114,7 @@ await build({
     target: 'node22',
     external: [
         'node-pty',
+        'better-sqlite3',
         /**
          * `@rest-vir/host`'s index re-exports its test helpers, which reach Playwright through
          * `@augment-vir/test`. The server never calls them, so they're dropped from the bundle, but
@@ -130,6 +131,8 @@ await build({
         resolve(serverSourceDir, 'index.ts'),
         resolve(serverSourceDir, 'launcher', 'launcher.ts'),
         daemonScriptPath,
+        /** The users database runs its queries in this worker. */
+        sqliteWorkerSourcePath,
     ],
     entryNames: '[name]',
     outdir: serverOutDir,
@@ -162,6 +165,13 @@ await Promise.all([
     ...markdownFileNames.map(async (fileName) => {
         await cp(resolve(serverSourceDir, fileName), resolve(serverOutDir, fileName));
     }),
+    cp(
+        resolve(monorepoRoot, 'packages', 'common', 'prisma', 'migrations'),
+        resolve(serverOutDir, 'migrations'),
+        {
+            recursive: true,
+        },
+    ),
     writeFile(
         resolve(releaseDir, 'package.json'),
         `${JSON.stringify(

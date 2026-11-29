@@ -1,0 +1,323 @@
+import {definePluginServer, type PluginCallHandlers} from '@agent-storm/core/server';
+import {assertWrap} from '@augment-vir/assert';
+import {createCuid2} from '@augment-vir/common';
+import {convertDuration} from 'date-vir';
+import {
+    ChartAxis,
+    type DataPanel,
+    metricsApi,
+    MetricsPanelKind,
+    MetricsSourceKind,
+    metricsSourceKinds,
+    type PanelData,
+} from '../metrics-api.js';
+import {anthropicAdminProvider} from './anthropic-admin.js';
+import {parseCloudWatchDashboard} from './cloudwatch-dashboard.js';
+import {
+    readCloudWatchPanelData,
+    testCloudWatchConnection,
+    toCloudWatchAccess,
+} from './cloudwatch.js';
+import {type KeyUsageProvider} from './key-usage-provider.js';
+import {createKeyUsageStore} from './key-usage-store.js';
+import {createKeyUsageSync} from './key-usage-sync.js';
+import {openMetricsDatabase} from './metrics-database.js';
+import {createMetricsStorage, type StoredSource} from './metrics-storage.js';
+import {openAiAdminProvider} from './openai-admin.js';
+
+const sourceKindHandlers: Readonly<
+    Record<
+        MetricsSourceKind,
+        Readonly<{
+            /** Throws when the source's credentials don't work. */
+            testConnection: (source: Readonly<StoredSource>) => Promise<void>;
+            keyUsageProvider: KeyUsageProvider | undefined;
+        }>
+    >
+> = {
+    [MetricsSourceKind.AnthropicAdmin]: {
+        async testConnection(source) {
+            await anthropicAdminProvider.readApiKeys({
+                secret: source.secret,
+                signal: undefined,
+            });
+        },
+        keyUsageProvider: anthropicAdminProvider,
+    },
+    [MetricsSourceKind.OpenAiAdmin]: {
+        async testConnection(source) {
+            await openAiAdminProvider.readApiKeys({
+                secret: source.secret,
+                signal: undefined,
+            });
+        },
+        keyUsageProvider: openAiAdminProvider,
+    },
+    [MetricsSourceKind.CloudWatch]: {
+        async testConnection(source) {
+            await testCloudWatchConnection(
+                toCloudWatchAccess({
+                    source,
+                    region: undefined,
+                }),
+            );
+        },
+        keyUsageProvider: undefined,
+    },
+};
+
+/** Everything about a source the browser may see, which leaves out its secret. */
+function toPublicSource(
+    source: Readonly<StoredSource>,
+    syncState:
+        | Readonly<{
+              syncedAt: number | null;
+              dataRefreshedAt: number | null;
+              problem: string | null;
+          }>
+        | undefined,
+) {
+    return {
+        id: source.id,
+        kind: source.kind,
+        label: source.label,
+        secretHint: source.secret.slice(-4),
+        accessKeyId: source.accessKeyId,
+        region: source.region,
+        syncedAt: syncState?.syncedAt,
+        dataRefreshedAt: syncState?.dataRefreshedAt,
+        problem: syncState?.problem,
+    };
+}
+
+type PanelReader<Panel extends DataPanel> = (
+    params: Readonly<{
+        panel: Readonly<Panel>;
+        startAt: number;
+        endAt: number;
+    }>,
+) => Promise<PanelData>;
+
+export default definePluginServer({
+    api: metricsApi,
+    async start({emit, dataDir}) {
+        const prismaClient = await openMetricsDatabase(dataDir);
+        const store = createKeyUsageStore(prismaClient);
+        const storage = createMetricsStorage(dataDir);
+
+        async function readSource(sourceId: string) {
+            return assertWrap.isDefined(
+                (await storage.readSources()).find((source) => source.id === sourceId),
+                `No metrics source has id '${sourceId}'.`,
+            );
+        }
+
+        async function listSources() {
+            const sources = await storage.readSources();
+            const syncStates = await store.readSyncStates(sources.map((source) => source.id));
+            return sources.map((source) => {
+                return toPublicSource(
+                    source,
+                    syncStates.find((syncState) => syncState.sourceId === source.id),
+                );
+            });
+        }
+
+        const sync = createKeyUsageSync({
+            store,
+            async findSyncTarget(sourceId) {
+                const source = (await storage.readSources()).find((entry) => entry.id === sourceId);
+                const provider = source && sourceKindHandlers[source.kind].keyUsageProvider;
+                return source && provider
+                    ? {
+                          provider,
+                          secret: source.secret,
+                      }
+                    : undefined;
+            },
+            onChange({hasNewUsage}) {
+                emit('sourcesChanged', {});
+                if (hasNewUsage) {
+                    emit('keyUsageSynced', {});
+                }
+            },
+        });
+
+        async function syncAllSources() {
+            (await storage.readSources())
+                .filter((source) => sourceKindHandlers[source.kind].keyUsageProvider)
+                .forEach((source) => sync.startSync(source.id));
+        }
+
+        const panelReaders: Readonly<{
+            [Kind in DataPanel['kind']]: PanelReader<
+                Extract<
+                    DataPanel,
+                    {
+                        kind: Kind;
+                    }
+                >
+            >;
+        }> = {
+            async [MetricsPanelKind.KeyUsage]({panel, startAt, endAt}) {
+                const data = await store.readKeyUsageSeries({
+                    keys: panel.keys,
+                    measure: panel.measure,
+                    startAt,
+                    endAt,
+                });
+                return {
+                    ...data,
+                    series: data.series.map((series) => {
+                        return {
+                            ...series,
+                            axis: ChartAxis.Left,
+                        };
+                    }),
+                };
+            },
+            async [MetricsPanelKind.CloudWatch]({panel, startAt, endAt}) {
+                return await readCloudWatchPanelData({
+                    access: toCloudWatchAccess({
+                        source: await readSource(panel.sourceId),
+                        region: panel.region,
+                    }),
+                    queries: panel.queries,
+                    isPeriodWholeRange: panel.isPeriodWholeRange,
+                    startAt,
+                    endAt,
+                });
+            },
+        };
+
+        const syncInterval = setInterval(
+            syncAllSources,
+            convertDuration(
+                {
+                    minutes: 15,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds,
+        );
+        void syncAllSources();
+
+        const calls: PluginCallHandlers<typeof metricsApi> = {
+            async readSources() {
+                return {
+                    sources: await listSources(),
+                };
+            },
+            async saveSource({id, kind, label, secret, accessKeyId, region}) {
+                const existing = id ? await readSource(id) : undefined;
+                if (existing && existing.kind !== kind) {
+                    throw new Error(`Source '${existing.label}' can't change what kind it is.`);
+                }
+                const source: StoredSource = {
+                    id: existing?.id || createCuid2(),
+                    kind,
+                    label: label.trim() || metricsSourceKinds[kind].label,
+                    secret: assertWrap.isTruthy(
+                        secret?.trim() || existing?.secret,
+                        `A new source needs its ${metricsSourceKinds[kind].secretLabel}.`,
+                    ),
+                    accessKeyId: accessKeyId?.trim() || undefined,
+                    region: region?.trim() || undefined,
+                };
+                await sourceKindHandlers[kind].testConnection(source);
+                await storage.updateSources((sources) => {
+                    return existing
+                        ? sources.map((entry) => (entry.id === source.id ? source : entry))
+                        : [
+                              ...sources,
+                              source,
+                          ];
+                });
+                emit('sourcesChanged', {});
+                if (sourceKindHandlers[kind].keyUsageProvider) {
+                    /** A sync in progress would keep using the old secret. */
+                    await sync.cancelSync(source.id);
+                    sync.startSync(source.id);
+                }
+                return {
+                    source: toPublicSource(source, await store.readSyncState(source.id)),
+                };
+            },
+            async removeSource({sourceId}) {
+                await storage.updateSources((sources) => {
+                    return sources.filter((source) => source.id !== sourceId);
+                });
+                await sync.cancelSync(sourceId);
+                await store.deleteSource(sourceId);
+                emit('sourcesChanged', {});
+                emit('keyUsageSynced', {});
+                return {};
+            },
+            async syncSource({sourceId}) {
+                const source = await readSource(sourceId);
+                if (!sourceKindHandlers[source.kind].keyUsageProvider) {
+                    throw new Error(`Source '${source.label}' has nothing to sync.`);
+                }
+                await sync.startSync(sourceId).recent;
+                return {
+                    source: toPublicSource(source, await store.readSyncState(sourceId)),
+                };
+            },
+            async readApiKeys() {
+                return {
+                    apiKeys: await store.readApiKeys(),
+                };
+            },
+            async readDashboards() {
+                return {
+                    dashboards: await storage.readDashboards(),
+                };
+            },
+            async saveDashboards({dashboards}) {
+                const saved = await storage.updateDashboards(() => dashboards);
+                emit('dashboardsChanged', {});
+                return {
+                    dashboards: saved,
+                };
+            },
+            async readPanelData({panel, startAt, endAt}) {
+                return await (
+                    panelReaders[panel.kind] satisfies PanelReader<any> as PanelReader<DataPanel>
+                )({
+                    panel,
+                    startAt,
+                    endAt,
+                });
+            },
+            async importCloudWatchDashboard({sourceId, name, json}) {
+                const imported = parseCloudWatchDashboard({
+                    json,
+                    name: name || undefined,
+                    sourceId,
+                    sourceRegion: toCloudWatchAccess({
+                        source: await readSource(sourceId),
+                        region: undefined,
+                    }).region,
+                });
+                await storage.updateDashboards((dashboards) => {
+                    return [
+                        ...dashboards,
+                        imported.dashboard,
+                    ];
+                });
+                emit('dashboardsChanged', {});
+                return imported;
+            },
+        };
+
+        return {
+            calls,
+            async stop() {
+                clearInterval(syncInterval);
+                await sync.stop();
+                await prismaClient.$disconnect();
+            },
+        };
+    },
+});

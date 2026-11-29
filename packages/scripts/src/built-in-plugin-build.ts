@@ -27,11 +27,20 @@ function findPluginPackageDir(pluginId: string) {
     return resolve(monorepoRoot, 'packages', `plugin-${pluginId}`);
 }
 
+/** The source of the worker every SQLite database runs its queries in. */
+export const sqliteWorkerSourcePath = resolve(
+    monorepoRoot,
+    'packages',
+    'agent-storm-util',
+    'src',
+    'sqlite-worker.ts',
+);
+
 /**
- * Generates the Prisma client of a plugin package with a `prisma/schema.prisma`, which its server
- * part imports. The generated client isn't committed.
+ * Generates the Prisma client of a package with a `prisma/schema.prisma`, which its server code
+ * imports. The generated client isn't committed.
  */
-async function generatePrismaClient(packageDir: string) {
+export async function generatePrismaClient(packageDir: string) {
     if (await stat(resolve(packageDir, 'prisma', 'schema.prisma')).catch(() => undefined)) {
         await runShellCommand('npx prisma generate --config configs/prisma.config.ts', {
             cwd: packageDir,
@@ -47,6 +56,27 @@ export async function generateBuiltInPluginPrismaClients() {
             await generatePrismaClient(findPluginPackageDir(plugin.id));
         }),
     );
+}
+
+/** Bundles the worker the server's users database runs its queries in to `outfile`. */
+export async function buildServerSqliteWorker(outfile: string) {
+    await buildWithEsbuild({
+        bundle: true,
+        format: 'esm',
+        platform: 'node',
+        target: 'node22',
+        logLevel: 'warning',
+        external: [
+            'better-sqlite3',
+        ],
+        banner: {
+            js: "import {createRequire} from 'node:module'; const require = createRequire(import.meta.url);",
+        },
+        entryPoints: [
+            sqliteWorkerSourcePath,
+        ],
+        outfile,
+    });
 }
 
 /**
@@ -328,13 +358,7 @@ async function createBuiltInPluginBuilds({
                                 options: {
                                     ...serverOptions,
                                     entryPoints: [
-                                        resolve(
-                                            monorepoRoot,
-                                            'packages',
-                                            'agent-storm-util',
-                                            'src',
-                                            'sqlite-worker.ts',
-                                        ),
+                                        sqliteWorkerSourcePath,
                                     ],
                                     outfile: resolve(outDir, sqliteWorkerFileName),
                                 },
