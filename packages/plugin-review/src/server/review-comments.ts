@@ -1,5 +1,6 @@
 import {type ReviewComment} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
+import {getObjectTypedValues} from '@augment-vir/common';
 import {
     listManualReviewEntries,
     manualReviewStatePath,
@@ -47,24 +48,28 @@ async function resolveEntryKey(folder: string, state: Readonly<ManualReviewFile>
     if (!headBranch || !isSafeBranchName(headBranch)) {
         return undefined;
     }
-    const topLevel = (
-        await tryGit(folder, [
-            'rev-parse',
-            '--show-toplevel',
-        ])
-    )?.trim();
-    const recorded = listManualReviewEntries({
+    const recordedReviews = listManualReviewEntries({
         file: state,
         entryShape: manualReviewEntryShape,
-    }).find((listed) => {
-        /** Git prints `/` separators even on Windows, where Node's paths use `\\`. */
-        return (
-            listed.branchName === headBranch &&
-            !!topLevel &&
-            !!listed.entry.folder &&
-            normalizePath(listed.entry.folder) === normalizePath(topLevel)
-        );
+        branchName: headBranch,
+    }).filter(({entry}) => {
+        return !!entry.folder;
     });
+    const topLevel = recordedReviews.length
+        ? (
+              await tryGit(folder, [
+                  'rev-parse',
+                  '--show-toplevel',
+              ])
+          )?.trim()
+        : undefined;
+    /** Git prints `/` separators even on Windows, where Node's paths use `\\`. */
+    const checkoutRoot = topLevel && normalizePath(topLevel);
+    const recorded =
+        checkoutRoot &&
+        recordedReviews.find(({entry}) => {
+            return !!entry.folder && normalizePath(entry.folder) === checkoutRoot;
+        });
     if (recorded) {
         return {
             repo: `${recorded.owner}/${recorded.repoName}`,
@@ -138,6 +143,16 @@ export async function readReviewComments({
     statePath?: string | undefined;
 }>) {
     const state = await readManualReviewFile(statePath || manualReviewStatePath);
+    const hasSavedComments = getObjectTypedValues(state).some((branches) => {
+        return getObjectTypedValues(branches).some((entry) => {
+            return (
+                check.isObject(entry) && check.isArray(entry.comments) && !!entry.comments.length
+            );
+        });
+    });
+    if (!hasSavedComments) {
+        return [];
+    }
     const key = await resolveEntryKey(folder, state);
     return key
         ? getEntryComments(

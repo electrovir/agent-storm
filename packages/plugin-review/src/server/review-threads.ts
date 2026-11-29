@@ -27,8 +27,9 @@ export async function readReviewThreadStatus({
 }
 
 /**
- * Same as {@link readReviewThreadStatus} for every one of `folders` with one database query.
- * Resolves to a lookup by folder, which answers `PaneStatus.None` for a folder not in `folders`.
+ * Same as {@link readReviewThreadStatus} for every one of `folders`, with one database query for a
+ * nonempty list. Resolves to a lookup by folder, which answers `PaneStatus.None` for a folder not
+ * in `folders`.
  */
 export async function readReviewThreadStatusLookup({
     folders,
@@ -37,6 +38,9 @@ export async function readReviewThreadStatusLookup({
     folders: ReadonlyArray<string>;
     origin: ThreadOrigin;
 }>) {
+    if (!folders.length) {
+        return () => PaneStatus.None;
+    }
     const threads = await (
         await readReviewBuild()
     ).findPluginThreads({

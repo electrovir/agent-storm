@@ -1,19 +1,23 @@
 // cspell:words unstages, endobj
 
-import {GitDiffSide, GitFileChange, maxDiffFileBytes} from '@agent-storm/common';
+import {GitDiffSide, GitFileChange, maxDiffFileBytes, maxDiffFileLines} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
+import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {startPerfTrace} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, readdir, readFile, rename, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {basename, join} from 'node:path';
 import {promisify} from 'node:util';
 import {
+    discardFileChanges,
     discardHunkChanges,
     discardUnstagedChanges,
     getDiffFileContents,
     getDiffStatus,
     getPullRequestStatus,
+    setFileStaged,
     setSideStaged,
 } from './git-diff.js';
 
@@ -38,9 +42,9 @@ async function createEmptyRepo() {
 }
 
 /** A repo whose only file is {@link committedLines}, committed, plus that file's absolute path. */
-async function createRepo() {
+async function createRepo(path = 'file.txt') {
     const folder = await createEmptyRepo();
-    const filePath = join(folder, 'file.txt');
+    const filePath = join(folder, path);
     await exec('git', [
         '-C',
         folder,
@@ -83,6 +87,28 @@ async function createRepo() {
     };
 }
 
+async function stageRename({
+    folder,
+    originalPath,
+    renamedPath,
+}: Readonly<{folder: string; originalPath: string; renamedPath: string}>) {
+    await exec('git', [
+        '-C',
+        folder,
+        'config',
+        'status.renames',
+        'true',
+    ]);
+    await exec('git', [
+        '-C',
+        folder,
+        'mv',
+        '--',
+        originalPath,
+        renamedPath,
+    ]);
+}
+
 /** Both edited lines, so a discard that took the wrong range out is visible in the result. */
 async function writeTwoEdits(filePath: string): Promise<void> {
     await writeFile(
@@ -112,6 +138,43 @@ async function writeEditAndUntracked({
 }
 
 describe(getDiffStatus.name, () => {
+    it('lists untracked files with just a status read', async () => {
+        const folder = await createEmptyRepo();
+        try {
+            const path = 'untracked.txt';
+            await writeFile(join(folder, path), 'new\n');
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(
+                    {
+                        ...(await getDiffStatus(folder)),
+                        commands: spans.map(({name}) => name),
+                    },
+                    {
+                        staged: [],
+                        unstaged: [
+                            {
+                                path,
+                                change: GitFileChange.Untracked,
+                                oldPath: undefined,
+                                insertions: 0,
+                                deletions: 0,
+                            },
+                        ],
+                        pullRequest: [],
+                        commands: [
+                            'git status',
+                        ],
+                    },
+                );
+            });
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('counts staged lines before the first commit', async () => {
         const folder = await createEmptyRepo();
         try {
@@ -135,6 +198,100 @@ describe(getDiffStatus.name, () => {
                     deletions: 0,
                 },
             ]);
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('keeps both real paths and the staged edit when Git reports a working-tree rename', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            const originalPath = basename(filePath);
+            const renamedPath = 'renamed [draft].txt';
+            await writeTwoEdits(filePath);
+            await exec(
+                'git',
+                [
+                    'add',
+                    '--',
+                    originalPath,
+                ],
+                {
+                    cwd: folder,
+                },
+            );
+            await exec(
+                'git',
+                [
+                    'config',
+                    'status.renames',
+                    'true',
+                ],
+                {
+                    cwd: folder,
+                },
+            );
+            await rename(filePath, join(folder, renamedPath));
+            await exec(
+                'git',
+                [
+                    'add',
+                    '--intent-to-add',
+                    '--',
+                    renamedPath,
+                ],
+                {
+                    cwd: folder,
+                },
+            );
+            await writeFile(join(folder, 'untracked.txt'), 'Untracked file.\n');
+
+            const status = await getDiffStatus(folder);
+            assert.deepEquals(
+                {
+                    staged: status.staged,
+                    unstaged: status.unstaged.toSorted((first, second) => {
+                        return first.path.localeCompare(second.path);
+                    }),
+                },
+                {
+                    staged: [
+                        {
+                            path: originalPath,
+                            change: GitFileChange.Modified,
+                            oldPath: undefined,
+                            insertions: 2,
+                            deletions: 2,
+                        },
+                    ],
+                    unstaged: [
+                        {
+                            path: originalPath,
+                            change: GitFileChange.Deleted,
+                            oldPath: undefined,
+                            insertions: 0,
+                            deletions: committedLines.length,
+                        },
+                        {
+                            path: renamedPath,
+                            change: GitFileChange.Added,
+                            oldPath: undefined,
+                            insertions: committedLines.length,
+                            deletions: 0,
+                        },
+                        {
+                            path: 'untracked.txt',
+                            change: GitFileChange.Untracked,
+                            oldPath: undefined,
+                            insertions: 0,
+                            deletions: 0,
+                        },
+                    ],
+                },
+            );
         } finally {
             await rm(folder, {
                 force: true,
@@ -205,6 +362,152 @@ describe(setSideStaged.name, () => {
                         'file.txt',
                         'new.txt',
                     ],
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('unstages both paths of a rename through either action', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            const path = 'renamed [draft].txt';
+            await stageRename({
+                folder,
+                originalPath: basename(filePath),
+                renamedPath: path,
+            });
+            const contents = [
+                ...committedLines,
+                'six',
+                '',
+            ].join('\n');
+            await writeFile(join(folder, path), contents);
+
+            await setFileStaged({
+                folder,
+                path,
+                side: GitDiffSide.Staged,
+            });
+            assert.isLengthExactly((await getDiffStatus(folder)).staged, 0);
+
+            await setSideStaged({
+                folder,
+                side: GitDiffSide.Unstaged,
+            });
+            await setSideStaged({
+                folder,
+                side: GitDiffSide.Staged,
+            });
+            assert.deepEquals(
+                {
+                    staged: (await getDiffStatus(folder)).staged,
+                    contents: await readFile(join(folder, path), 'utf8'),
+                },
+                {
+                    staged: [],
+                    contents,
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+});
+
+describe(discardFileChanges.name, () => {
+    it('restores a staged rename once its original location is clear', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            const path = 'renamed [draft].txt';
+            const request = {
+                folder,
+                path,
+            };
+            const committedContents = await readFile(filePath, 'utf8');
+            await stageRename({
+                folder,
+                originalPath: basename(filePath),
+                renamedPath: path,
+            });
+            const originalContents = 'New work at the original location.\n';
+            const renamedContents = `${committedContents}Additional edit.\n`;
+            await writeFile(filePath, originalContents);
+            await writeFile(join(folder, path), renamedContents);
+            const before = await getDiffStatus(folder);
+
+            await assert.throws(discardFileChanges(request), {
+                matchMessage: /original path .* already exists/,
+            });
+            assert.deepEquals(
+                {
+                    status: await getDiffStatus(folder),
+                    original: await readFile(filePath, 'utf8'),
+                    renamed: await readFile(join(folder, path), 'utf8'),
+                },
+                {
+                    status: before,
+                    original: originalContents,
+                    renamed: renamedContents,
+                },
+            );
+
+            await rm(filePath);
+            await discardFileChanges(request);
+            assert.deepEquals(
+                {
+                    status: await getDiffStatus(folder),
+                    contents: await readFile(filePath, 'utf8'),
+                },
+                {
+                    status: {
+                        staged: [],
+                        unstaged: [],
+                        pullRequest: [],
+                    },
+                    contents: committedContents,
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('restores the original spelling after a case-only rename', async () => {
+        const originalPath = 'File.txt';
+        const {folder, filePath} = await createRepo(originalPath);
+        try {
+            const path = 'file.txt';
+            const committedContents = await readFile(filePath, 'utf8');
+            await stageRename({
+                folder,
+                originalPath,
+                renamedPath: path,
+            });
+            await discardFileChanges({
+                folder,
+                path,
+            });
+            assert.deepEquals(
+                {
+                    paths: (await readdir(folder)).filter((name) => name !== '.git'),
+                    contents: await readFile(filePath, 'utf8'),
+                    staged: (await getDiffStatus(folder)).staged,
+                },
+                {
+                    paths: [originalPath],
+                    contents: committedContents,
+                    staged: [],
                 },
             );
         } finally {
@@ -372,6 +675,55 @@ const redPngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
 
 describe(getDiffFileContents.name, () => {
+    it('counts the empty line after a final newline toward the line limit', async () => {
+        const folder = await createEmptyRepo();
+        try {
+            const request = {
+                folder,
+                path: 'many-lines.txt',
+                side: GitDiffSide.Unstaged,
+                allowLarge: false,
+            };
+            const content = 'Line.\n'.repeat(maxDiffFileLines - 1);
+            const path = join(folder, request.path);
+            await writeFile(path, content);
+            const withinLimit = await getDiffFileContents(request);
+            await writeFile(path, `${content}\n`);
+            const aboveLimit = await getDiffFileContents(request);
+            const renderFlags = {
+                tooLargeOrBinary: true,
+                canShowAnyway: true,
+            } as const;
+            assert.deepEquals(
+                selectFrom(
+                    {
+                        withinLimit,
+                        aboveLimit,
+                    },
+                    {
+                        withinLimit: renderFlags,
+                        aboveLimit: renderFlags,
+                    },
+                ),
+                {
+                    withinLimit: {
+                        tooLargeOrBinary: false,
+                        canShowAnyway: false,
+                    },
+                    aboveLimit: {
+                        tooLargeOrBinary: true,
+                        canShowAnyway: true,
+                    },
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('reports an error when a staged file exceeds the Git read limit', async () => {
         const folder = await createEmptyRepo();
         const path = 'oversized.txt';
@@ -520,7 +872,7 @@ describe(getDiffFileContents.name, () => {
 });
 
 describe(getPullRequestStatus.name, () => {
-    it('lists what the branch committed since leaving its base, with a readable diff', async () => {
+    it('reads the listed PR diff even after the head changes', async () => {
         const {folder, filePath} = await createRepo();
         try {
             await exec('git', [
@@ -555,12 +907,22 @@ describe(getPullRequestStatus.name, () => {
                     deletions: 0,
                 },
             ]);
+            await writeFile(filePath, 'A later revision.\n');
+            await exec('git', [
+                '-C',
+                folder,
+                'commit',
+                '--all',
+                '-m',
+                'change the file again',
+            ]);
             const contents = await getDiffFileContents({
                 folder,
                 path: 'file.txt',
                 oldPath: undefined,
                 side: GitDiffSide.PullRequest,
                 baseCommit: status.pullRequestBase,
+                headCommit: status.pullRequestHead,
                 allowLarge: false,
             });
             assert.deepEquals(
@@ -616,9 +978,16 @@ describe(getPullRequestStatus.name, () => {
                 'Rename and edit the file',
             ]);
 
-            const status = await getPullRequestStatus({
-                folder,
-                baseBranch: 'main',
+            const status = await startPerfTrace(async (trace) => {
+                const status = await getPullRequestStatus({
+                    folder,
+                    baseBranch: 'main',
+                });
+                assert.isLengthExactly(
+                    trace.spans.filter(({name}) => name.startsWith('git diff')),
+                    1,
+                );
+                return status;
             });
             assert.deepEquals(status.pullRequest, [
                 {
@@ -637,7 +1006,7 @@ describe(getPullRequestStatus.name, () => {
         }
     });
 
-    it('reads again once the branch moves', async () => {
+    it('reads again once the head or remote base moves', async () => {
         const {folder} = await createRepo();
         try {
             await exec('git', [
@@ -669,10 +1038,22 @@ describe(getPullRequestStatus.name, () => {
                 folder,
                 baseBranch: 'main',
             });
+            await exec('git', [
+                '-C',
+                folder,
+                'update-ref',
+                'refs/remotes/origin/main',
+                'HEAD',
+            ]);
+            const afterBaseMoves = await getPullRequestStatus({
+                folder,
+                baseBranch: 'main',
+            });
             assert.deepEquals(
                 [
                     before.pullRequest,
                     after.pullRequest,
+                    afterBaseMoves.pullRequest,
                 ],
                 [
                     [],
@@ -685,6 +1066,7 @@ describe(getPullRequestStatus.name, () => {
                             deletions: 0,
                         },
                     ],
+                    [],
                 ],
             );
         } finally {
@@ -695,13 +1077,19 @@ describe(getPullRequestStatus.name, () => {
         }
     });
 
-    it('rejects a base branch the repo lacks', async () => {
+    it('rejects a missing or invalid base branch', async () => {
         const {folder} = await createRepo();
         try {
             await assert.throws(
                 getPullRequestStatus({
                     folder,
                     baseBranch: 'missing',
+                }),
+            );
+            await assert.throws(
+                getPullRequestStatus({
+                    folder,
+                    baseBranch: 'missing\nHEAD',
                 }),
             );
         } finally {

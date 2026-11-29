@@ -142,6 +142,7 @@ export const rawPrViewShape = defineShape(rawPrViewFields);
 export type RawPrView = typeof rawPrViewShape.runtimeType;
 
 const rawThreadCommentShape = defineShape({
+    id: '',
     /** Null once the author deletes their account. */
     author: nullableShape({
         __typename: enumShape(RawActorType),
@@ -515,13 +516,17 @@ function isRunning(statusCheck: Readonly<RawStatusCheck>) {
 
 /** A rerun leaves the superseded run in the rollup, so only the latest run of each check counts. */
 function latestChecks(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) {
-    const latestByName = new Map<string, Readonly<RawStatusCheck>>();
+    const latestByCheck = new Map<string, Readonly<RawStatusCheck>>();
     rollup.forEach((statusCheck) => {
         const name = checkName(statusCheck);
         if (!name) {
             return;
         }
-        const latest = latestByName.get(name);
+        const checkKey = JSON.stringify([
+            statusCheck.workflowName || '',
+            name,
+        ]);
+        const latest = latestByCheck.get(checkKey);
         if (
             !latest ||
             isNewerCheck({
@@ -529,13 +534,39 @@ function latestChecks(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) {
                 than: latest,
             })
         ) {
-            latestByName.set(name, statusCheck);
+            latestByCheck.set(checkKey, statusCheck);
         }
     });
-    return [...latestByName.values()];
+    return [...latestByCheck.values()];
 }
 
 export type PrCheck = ReturnType<typeof classifyPrCheck>;
+
+export const watchPrWorkShape = defineShape({
+    actionableThreadIds: [''],
+    failingChecks: [''],
+    /** A saved pass can have thread IDs without a snapshot of their replies. */
+    actionableHumanReplyIds: nullableShape(['']),
+});
+
+export function hasNewPrWork({
+    previous: {actionableThreadIds, failingChecks, actionableHumanReplyIds},
+    current,
+}: Readonly<{
+    previous: Readonly<typeof watchPrWorkShape.runtimeType>;
+    current: Readonly<PrCheck>;
+}>) {
+    if (
+        current.actionableThreadIds.some((id) => !actionableThreadIds.includes(id)) ||
+        current.failingChecks.some((name) => !failingChecks.includes(name))
+    ) {
+        return true;
+    } else if (actionableHumanReplyIds == undefined) {
+        return false;
+    }
+    const previousReplyIds = new Set(actionableHumanReplyIds);
+    return current.actionableHumanReplyIds.some((id) => !previousReplyIds.has(id));
+}
 
 /** Pure half of {@link fetchPrCheck}: everything `check-pr.sh` derives from GitHub's answers. */
 export function classifyPrCheck({
@@ -572,11 +603,15 @@ export function classifyPrCheck({
                 participants: removeDuplicates(
                     thread.comments.nodes.map((comment) => toLogin(comment.author)),
                 ).filter(check.isTruthy),
+                humanReplyIds: thread.comments.nodes
+                    .filter((comment, index) => index > 0 && isHumanComment(comment))
+                    .map((comment) => comment.id),
             };
         });
-    const actionableThreadIds = unresolvedThreads
-        .filter((thread) => threadStatusRoles[thread.status].isWork)
-        .map((thread) => thread.id);
+    const actionableThreads = unresolvedThreads.filter(
+        (thread) => threadStatusRoles[thread.status].isWork,
+    );
+    const actionableThreadIds = actionableThreads.map((thread) => thread.id);
     const thumbsUpWaitCount = unresolvedThreads.filter((thread) => {
         return threadStatusRoles[thread.status].awaitsViewerThumbsUp;
     }).length;
@@ -732,6 +767,7 @@ export function classifyPrCheck({
         requestedReviewers,
         unresolvedThreads,
         actionableThreadIds,
+        actionableHumanReplyIds: actionableThreads.flatMap((thread) => thread.humanReplyIds),
         pendingCount,
         gatingPendingCount,
         failingChecks,
@@ -852,7 +888,7 @@ const watchedPrQuery = [
     '  reviewThreads(first: 100) {',
     '    nodes {',
     '      id isResolved',
-    '      comments(first: 100) { nodes { author { __typename login } authorAssociation body createdAt reactionGroups { content viewerHasReacted } } }',
+    '      comments(first: 100) { nodes { id author { __typename login } authorAssociation body createdAt reactionGroups { content viewerHasReacted } } }',
     '    }',
     '  }',
     '}',
@@ -1161,11 +1197,16 @@ export async function readBranchChangeKey({
 }
 
 /** Runs `gh` in `folder`, so commands that default to the current branch's PR find it. */
-export async function runGhIn(folder: string, args: ReadonlyArray<string>) {
+export async function runGhIn(
+    folder: string,
+    args: ReadonlyArray<string>,
+    shouldStart?: (() => boolean) | undefined,
+) {
     return (
         await runGhCommand({
             args,
             cwd: folder,
+            shouldStart,
         })
     ).stdout;
 }

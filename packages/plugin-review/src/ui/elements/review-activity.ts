@@ -1,4 +1,4 @@
-import {defineActivity, type AppContext} from '@agent-storm/core/frontend';
+import {defineActivity, PaneAttention, type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {getObjectTypedValues} from '@augment-vir/common';
 import {html} from 'element-vir';
@@ -70,6 +70,14 @@ export const reviewActivity = defineActivity({
                 retry: state.retry,
             })}></${VirReviewStage}>
         `;
+    },
+    /** Each pull request's review folder has its own unscoped pane group. */
+    findShownPaneAttentions(scope) {
+        return scope
+            ? []
+            : [
+                  PaneAttention.Question,
+              ];
     },
     findCount({context, state}) {
         return findShownPrQueues({

@@ -86,6 +86,8 @@ type PaneReviewState = {
     buildPrLookup:
         | {
               prUrl: string | undefined;
+              /** Keeps lookups of the same URL distinct under the observable's deep equality check. */
+              requestNumber: number;
           }
         | undefined;
     /** Whether the Review pane was showing in the active folder as of the last sync. */
@@ -106,8 +108,8 @@ type PaneReviewState = {
      */
     verdictSentAt: number | undefined;
     /**
-     * The `/manual-review here` copy of a Build folder's branch, once the skill has made one. Only
-     * looked up once the Diff tab first opens.
+     * The `/manual-review here` copy of a Build folder's branch. Polled while Diff is displayed in
+     * the active folder.
      */
     reviewCopyFolder: string | undefined;
     reviewCopyPollHandle: ReturnType<typeof setInterval> | undefined;
@@ -185,6 +187,9 @@ export function createPaneReview({
         },
     });
     const destroyObservable = observable.destroy.bind(observable);
+    const reviewPollOrder = createPollResponseOrder();
+    const reviewCopyPollOrder = createPollResponseOrder();
+    const threadPollOrder = createPollResponseOrder();
 
     function update(partial: Partial<PaneReviewState>) {
         observable.setValue({
@@ -200,6 +205,14 @@ export function createPaneReview({
         prUrl: string | undefined;
         forceRefresh: boolean;
     }>) {
+        const lookup = {
+            prUrl,
+            requestNumber: (observable.value.buildPrLookup?.requestNumber ?? 0) + 1,
+        };
+        update({
+            buildPrLookup: lookup,
+            isBuildPrMissing: false,
+        });
         try {
             const pr = (
                 await reviewClient.call('readFolderPr', {
@@ -207,7 +220,9 @@ export function createPaneReview({
                     forceRefresh,
                 })
             ).pr;
-            if (!forceRefresh && prUrl && pr?.url !== prUrl) {
+            if (observable.value.buildPrLookup !== lookup) {
+                return;
+            } else if (!forceRefresh && prUrl && pr?.url !== prUrl) {
                 /** The folder list has already found a different PR, so the cached answer is stale. */
                 await loadBuildPr({
                     prUrl,
@@ -226,7 +241,9 @@ export function createPaneReview({
                 buildPrError: undefined,
             });
         } catch (error) {
-            const failedLookup = observable.value.buildPrLookup;
+            if (observable.value.buildPrLookup !== lookup) {
+                return;
+            }
             update({
                 buildPrError: extractErrorMessage(error),
             });
@@ -237,7 +254,7 @@ export function createPaneReview({
             await wait({
                 seconds: 10,
             });
-            if (observable.value.buildPrLookup === failedLookup) {
+            if (observable.value.buildPrLookup === lookup) {
                 update({
                     buildPrLookup: undefined,
                 });
@@ -245,29 +262,52 @@ export function createPaneReview({
         }
     }
 
-    async function loadReview(pullRequest: Readonly<ReviewPanePr>) {
+    async function loadReview() {
+        const {pullRequest, reviewPollHandle} = observable.value;
+        if (!pullRequest || !reviewPollHandle) {
+            return;
+        }
+        const requestNumber = reviewPollOrder.startRequest();
         try {
             const {review} = await reviewClient.call('readManualReviewState', {
                 owner: pullRequest.owner,
                 repoName: pullRequest.repoName,
                 branchName: pullRequest.branchName,
+                number: pullRequest.number,
+                url: pullRequest.url,
             });
-            update({
-                review: review ?? undefined,
-            });
+            if (
+                observable.value.reviewPollHandle === reviewPollHandle &&
+                reviewPollOrder.acceptResponse(requestNumber)
+            ) {
+                update({
+                    review: review ?? undefined,
+                });
+            }
         } catch {
             /** The next poll tries again. */
         }
     }
 
     async function loadReviewCopy() {
+        const {pullRequest, reviewCopyPollHandle} = observable.value;
+        if (!pullRequest || !reviewCopyPollHandle) {
+            return;
+        }
+        const requestNumber = reviewCopyPollOrder.startRequest();
         try {
             const response = await reviewClient.call('findManualReviewCopy', {
                 folder,
+                number: pullRequest.number,
             });
-            update({
-                reviewCopyFolder: response.folder ?? undefined,
-            });
+            if (
+                observable.value.reviewCopyPollHandle === reviewCopyPollHandle &&
+                reviewCopyPollOrder.acceptResponse(requestNumber)
+            ) {
+                update({
+                    reviewCopyFolder: response.folder ?? undefined,
+                });
+            }
         } catch {
             /** The next poll tries again. */
         }
@@ -326,10 +366,14 @@ export function createPaneReview({
     }
 
     async function loadReviewThreads() {
+        const requestNumber = threadPollOrder.startRequest();
         try {
             const {threads} = await reviewClient.call('readReviewThreads', {
                 folder,
             });
+            if (!threadPollOrder.acceptResponse(requestNumber)) {
+                return;
+            }
             threads
                 .filter((thread) => {
                     return !observable.value.addedThreadTabIds.includes(
@@ -391,7 +435,7 @@ export function createPaneReview({
             prUrl,
             isPrNeeded,
             isReviewPaneOpen,
-            isDiffMounted,
+            isDiffDisplayed,
             reviewPullRequest,
         }: Readonly<{
             active: boolean;
@@ -400,7 +444,7 @@ export function createPaneReview({
             isPrNeeded: boolean;
             /** Whether the Review pane is showing in the active folder. */
             isReviewPaneOpen: boolean;
-            isDiffMounted: boolean;
+            isDiffDisplayed: boolean;
             reviewPullRequest: Readonly<ReviewQueuePr> | undefined;
         }>) {
             /**
@@ -411,17 +455,11 @@ export function createPaneReview({
             const isBuildPrOutdated = observable.value.buildPrLookup
                 ? observable.value.buildPrLookup.prUrl !== prUrl &&
                   observable.value.buildPr?.url !== prUrl
-                : !observable.value.buildPr;
+                : !observable.value.buildPr || (!!prUrl && observable.value.buildPr.url !== prUrl);
             if (!reviewPullRequest && isPrNeeded && active && isBuildPrOutdated) {
-                const isRepeatLookup = !!observable.value.buildPrLookup;
-                update({
-                    buildPrLookup: {
-                        prUrl,
-                    },
-                });
                 void loadBuildPr({
                     prUrl,
-                    forceRefresh: isRepeatLookup,
+                    forceRefresh: !!observable.value.buildPrLookup,
                 });
             }
             if (isReviewPaneOpen !== observable.value.wasReviewPaneOpen) {
@@ -429,9 +467,6 @@ export function createPaneReview({
                     wasReviewPaneOpen: isReviewPaneOpen,
                 });
                 if (isReviewPaneOpen && !reviewPullRequest && observable.value.isBuildPrMissing) {
-                    update({
-                        isBuildPrMissing: false,
-                    });
                     void loadBuildPr({
                         prUrl,
                         forceRefresh: true,
@@ -447,9 +482,20 @@ export function createPaneReview({
             }
 
             const polledPullRequest = reviewPullRequest || observable.value.buildPr;
+            const hasReviewPrChanged = polledPullRequest?.url !== observable.value.pullRequest?.url;
             if (polledPullRequest !== observable.value.pullRequest) {
                 update({
                     pullRequest: polledPullRequest,
+                    ...(hasReviewPrChanged && observable.value.pullRequest
+                        ? {
+                              review: undefined,
+                              reviewCopyFolder: undefined,
+                              verdictSentAt: undefined,
+                              diffJumpAfter: undefined,
+                              initCmdAfter: undefined,
+                              isManualReviewStarting: false,
+                          }
+                        : {}),
                 });
             }
             if (hasReviewUpdatedSince(observable.value.verdictSentAt)) {
@@ -500,18 +546,17 @@ export function createPaneReview({
                         .catch(folderSessions.reportError);
                 }
             }
-            if (!active && observable.value.reviewPollHandle) {
+            if ((!active || hasReviewPrChanged) && observable.value.reviewPollHandle) {
                 clearInterval(observable.value.reviewPollHandle);
                 update({
                     reviewPollHandle: undefined,
                 });
             }
             if (polledPullRequest && active && !observable.value.reviewPollHandle) {
-                void loadReview(polledPullRequest);
                 update({
                     reviewPollHandle: setInterval(
                         () => {
-                            void loadReview(polledPullRequest);
+                            void loadReview();
                         },
                         convertDuration(
                             {
@@ -523,10 +568,12 @@ export function createPaneReview({
                         ).milliseconds,
                     ),
                 });
+                void loadReview();
             }
 
             if (!active && observable.value.threadPollHandle) {
                 clearInterval(observable.value.threadPollHandle);
+                threadPollOrder.discardPendingResponses();
                 update({
                     threadPollHandle: undefined,
                 });
@@ -550,15 +597,18 @@ export function createPaneReview({
                 });
             }
 
-            const shouldPollReviewCopy = isDiffMounted && !reviewPullRequest && active;
-            if (!shouldPollReviewCopy && observable.value.reviewCopyPollHandle) {
+            const shouldPollReviewCopy =
+                isDiffDisplayed && !reviewPullRequest && active && !!polledPullRequest;
+            if (
+                (!shouldPollReviewCopy || hasReviewPrChanged) &&
+                observable.value.reviewCopyPollHandle
+            ) {
                 clearInterval(observable.value.reviewCopyPollHandle);
                 update({
                     reviewCopyPollHandle: undefined,
                 });
             }
             if (shouldPollReviewCopy && !observable.value.reviewCopyPollHandle) {
-                void loadReviewCopy();
                 update({
                     reviewCopyPollHandle: setInterval(
                         () => {
@@ -574,6 +624,7 @@ export function createPaneReview({
                         ).milliseconds,
                     ),
                 });
+                void loadReviewCopy();
             }
         },
         /** What both the Diff tab's and the Review pane's Approve and Request Changes run. */
@@ -649,9 +700,30 @@ export function createPaneReview({
             clearInterval(observable.value.reviewPollHandle);
             clearInterval(observable.value.reviewCopyPollHandle);
             clearInterval(observable.value.threadPollHandle);
+            threadPollOrder.discardPendingResponses();
             destroyObservable();
         },
     });
+}
+
+function createPollResponseOrder() {
+    let startedRequestCount = 0;
+    let lastHandledRequest = 0;
+    return {
+        startRequest() {
+            return ++startedRequestCount;
+        },
+        acceptResponse(requestNumber: number) {
+            if (requestNumber <= lastHandledRequest) {
+                return false;
+            }
+            lastHandledRequest = requestNumber;
+            return true;
+        },
+        discardPendingResponses() {
+            lastHandledRequest = startedRequestCount;
+        },
+    };
 }
 
 async function refreshStaleReviewPr({

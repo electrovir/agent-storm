@@ -311,9 +311,12 @@ async function logGhCall({
 export async function runGhCommand({
     args,
     cwd,
+    shouldStart,
 }: Readonly<{
     args: ReadonlyArray<string>;
     cwd?: string | undefined;
+    /** When false after the logging check, rejects before starting the command. */
+    shouldStart?: (() => boolean) | undefined;
 }>) {
     const commandOptions = {
         cwd,
@@ -324,7 +327,9 @@ export async function runGhCommand({
     };
     const logger = getGhCallLogging().logger;
     const isLogging = logger ? await Promise.resolve(logger.isEnabled()).catch(() => false) : false;
-    if (!logger || !isLogging) {
+    if (shouldStart && !shouldStart()) {
+        throw new Error('GitHub command was cancelled before it started.');
+    } else if (!logger || !isLogging) {
         return await runCommand('gh', [...args], commandOptions);
     }
     const startedAt = Date.now();

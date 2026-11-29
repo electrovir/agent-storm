@@ -288,6 +288,12 @@ export function createDiffPaneController({
             folder,
         });
 
+        function isSelectionCurrent() {
+            return !state.reviewSide && state.selectedValue === selectedValue;
+        }
+        if (!isSelectionCurrent()) {
+            return;
+        }
         const nextSelected = findSelected(shownStatus, selectedValue);
         if (!nextSelected) {
             updateState({
@@ -299,9 +305,10 @@ export function createDiffPaneController({
             folder,
             selected: nextSelected,
             baseCommit: shownStatus.pullRequestBase ?? undefined,
+            headCommit: shownStatus.pullRequestHead ?? undefined,
             allowLarge: state.allowLargeValues.includes(selectedValue ?? ''),
         });
-        if (isOutdated() || state.selectedValue !== selectedValue) {
+        if (isOutdated() || !isSelectionCurrent()) {
             return;
         }
         updateState(
@@ -419,17 +426,18 @@ export function createDiffPaneController({
         await refresh();
     }
 
-    async function selectFile(value: string) {
+    async function selectFile(value: DiffPaneState['selectedValue']) {
         /**
          * Re-clicking the open file would otherwise clear its content and re-read it, which
          * remounts the editor and throws away the scroll position the user was reading at.
          */
-        if (value === state.selectedValue) {
-            /** Leaving the review is still the point of the click when it's already open. */
-            setReviewSide(undefined);
+        if (value === state.selectedValue && !state.reviewSide) {
             return;
         }
-        updateState(toSelectionState(value));
+        updateState({
+            ...(value === state.selectedValue ? {} : toSelectionState(value)),
+            firstCurrentRead: state.readsStarted + 1,
+        });
         setReviewSide(undefined);
         await refresh();
     }
@@ -714,8 +722,12 @@ export function createDiffPaneController({
         });
     }
 
-    function toggleReview(side: GitDiffSide) {
-        setReviewSide(state.reviewSide === side ? undefined : side);
+    async function toggleReview(side: GitDiffSide) {
+        if (state.reviewSide === side) {
+            await selectFile(state.selectedValue);
+        } else {
+            setReviewSide(side);
+        }
     }
 
     return {

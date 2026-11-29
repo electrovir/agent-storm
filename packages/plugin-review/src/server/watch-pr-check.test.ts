@@ -16,6 +16,7 @@ import {describe, it} from '@augment-vir/test';
 import {
     classifyPrCheck,
     classifyThread,
+    hasNewPrWork,
     PrNeed,
     reviewRequestNoteMarker,
     ThreadStatus,
@@ -73,6 +74,7 @@ function createThread(comments: ReadonlyArray<TestComment>): RawReviewThread {
         comments: {
             nodes: comments.map((comment, index) => {
                 return {
+                    id: `comment-${index + 1}`,
                     author: {
                         __typename: comment.actorType || RawActorType.User,
                         login: comment.login,
@@ -231,6 +233,59 @@ describe(classifyPrCheck.name, () => {
                 failingChecks: [
                     'QA Pull Request',
                 ],
+                needs: [
+                    PrNeed.Tests,
+                ],
+            },
+        );
+    });
+
+    it('counts same-named jobs from different workflows independently', () => {
+        assert.deepEquals(
+            selectFrom(
+                classifyPrCheck({
+                    trustedBotLogins: [],
+                    pr: {
+                        ...baseRawPr,
+                        statusCheckRollup: [
+                            {
+                                name: 'lint',
+                                workflowName: 'CI',
+                                conclusion: RawCheckResult.Failure,
+                                detailsUrl:
+                                    'https://github.com/owner/name/actions/runs/100/job/1000',
+                            },
+                            {
+                                name: 'lint',
+                                workflowName: 'Integration',
+                                status: RawCheckStatus.InProgress,
+                                detailsUrl:
+                                    'https://github.com/owner/name/actions/runs/200/job/2000',
+                            },
+                            {
+                                name: 'lint',
+                                workflowName: 'Documentation',
+                                conclusion: RawCheckResult.Success,
+                                detailsUrl:
+                                    'https://github.com/owner/name/actions/runs/300/job/3000',
+                            },
+                        ],
+                    },
+                    threads: [],
+                    viewerLogin: 'viewer',
+                    checkedAt: '2026-10-31T00:00:00Z',
+                }),
+                {
+                    failingChecks: true,
+                    pendingCount: true,
+                    needs: true,
+                },
+            ),
+            {
+                failingChecks: [
+                    'lint',
+                ],
+                pendingCount: 1,
                 needs: [
                     PrNeed.Tests,
                 ],
@@ -440,6 +495,7 @@ describe(classifyPrCheck.name, () => {
                             comments: {
                                 nodes: [
                                     {
+                                        id: 'comment-1',
                                         author: {
                                             __typename: RawActorType.User,
                                             login: 'line-commenter',
@@ -744,6 +800,63 @@ describe(classifyPrCheck.name, () => {
                 viewerVerdictAt: '2026-10-02T00:00:00Z',
                 viewerVerdictSha: 'abc1234',
             },
+        );
+    });
+});
+
+describe(hasNewPrWork.name, () => {
+    it('counts a collaborator reply in an already actionable thread as new work', () => {
+        function checkPr(replies: ReadonlyArray<TestComment>) {
+            return classifyPrCheck({
+                pr: baseRawPr,
+                threads: [
+                    createThread([
+                        copilotComment,
+                        {
+                            login: 'assignee',
+                            body: 'Update the tests as well.',
+                        },
+                        ...replies,
+                    ]),
+                ],
+                viewerLogin: 'viewer',
+                checkedAt: '2026-10-31T00:00:00Z',
+                trustedBotLogins: [],
+            });
+        }
+        const beforeReply = checkPr([]);
+        assert.deepEquals(
+            [
+                checkPr([
+                    {
+                        login: 'assignee',
+                        body: 'The name in the tests needs to change too.',
+                    },
+                ]),
+                checkPr([
+                    {
+                        login: 'viewer',
+                        body: 'AI: The name in the tests needs to change too.',
+                    },
+                ]),
+                checkPr([
+                    {
+                        login: 'outside-contributor',
+                        body: 'The name in the tests needs to change too.',
+                        association: RawAuthorAssociation.Contributor,
+                    },
+                ]),
+            ].map((current) => {
+                return hasNewPrWork({
+                    current,
+                    previous: beforeReply,
+                });
+            }),
+            [
+                true,
+                false,
+                false,
+            ],
         );
     });
 });

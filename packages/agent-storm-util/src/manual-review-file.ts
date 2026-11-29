@@ -70,16 +70,18 @@ export async function readManualReviewFile(statePath: string) {
 
 /**
  * Every entry in the file that matches `entryShape`, along with the repo and branch it's recorded
- * under. Entries that don't match are skipped rather than failing the whole list.
+ * under. Set `branchName` to look up that branch across repos. Invalid entries are skipped.
  *
  * @category Util
  */
 export function listManualReviewEntries<const EntryShape extends Shape>({
     file,
     entryShape,
+    branchName,
 }: Readonly<{
     file: Readonly<ManualReviewFile>;
     entryShape: EntryShape;
+    branchName?: string | undefined;
 }>) {
     return getObjectTypedEntries(file).flatMap(
         ([
@@ -90,9 +92,20 @@ export function listManualReviewEntries<const EntryShape extends Shape>({
             if (!check.isLengthExactly(repoParts, 2)) {
                 return [];
             }
-            return getObjectTypedEntries(branches).flatMap(
+            const branchEntries =
+                branchName == undefined
+                    ? getObjectTypedEntries(branches)
+                    : Object.hasOwn(branches, branchName)
+                      ? [
+                            [
+                                branchName,
+                                branches[branchName],
+                            ] as const,
+                        ]
+                      : [];
+            return branchEntries.flatMap(
                 ([
-                    branchName,
+                    savedBranchName,
                     entry,
                 ]) => {
                     return checkValidShape(entry, entryShape)
@@ -100,7 +113,7 @@ export function listManualReviewEntries<const EntryShape extends Shape>({
                               {
                                   owner: repoParts[0],
                                   repoName: repoParts[1],
-                                  branchName,
+                                  branchName: savedBranchName,
                                   entry,
                               },
                           ]

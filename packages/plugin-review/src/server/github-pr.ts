@@ -17,7 +17,7 @@ import {
 } from '@agent-storm/common';
 import {type RepoSlug} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
-import {chunkArray, getObjectTypedEntries, wrapInTry} from '@augment-vir/common';
+import {chunkArray, DeferredPromise, getObjectTypedEntries, wrapInTry} from '@augment-vir/common';
 import {normalizePath, runGh} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {
@@ -794,6 +794,8 @@ const prCacheTtl: AnyDuration = {
     minutes: 5,
 };
 
+type FolderPrResult = Awaited<ReturnType<typeof queryFolderPr>>;
+
 /**
  * Last PR fetched per folder. Lives here rather than in the browser so every client — and a reload
  * — shares one GitHub rate-limit budget, and so a reopened tab paints without a round trip to
@@ -802,7 +804,7 @@ const prCacheTtl: AnyDuration = {
 const prCacheByFolder = new Map<
     string,
     {
-        fetching: ReturnType<typeof queryFolderPr>;
+        fetching: DeferredPromise<FolderPrResult>;
         startedAt: number;
         hasFailed: boolean;
     }
@@ -826,17 +828,15 @@ export function isAfterLastGitHubWrite(startedAt: number) {
     return startedAt > gitHubWriteState.lastWriteAt;
 }
 
-/**
- * Whether a fetch started at `startedAt` can answer a forced refresh: it started after the last
- * write to GitHub and recently enough that asking again would most likely get the same answer.
- */
-export function canReuseForForcedRefresh(startedAt: number) {
+/** A forced refresh can share a pending or recent fetch started after the last GitHub write. */
+export function canReuseForForcedRefresh(startedAt: number, isInFlight = false) {
     return (
         isAfterLastGitHubWrite(startedAt) &&
-        Date.now() - startedAt <
-            convertDuration(forcedRefreshReuseWindow, {
-                milliseconds: true,
-            }).milliseconds
+        (isInFlight ||
+            Date.now() - startedAt <
+                convertDuration(forcedRefreshReuseWindow, {
+                    milliseconds: true,
+                }).milliseconds)
     );
 }
 
@@ -866,13 +866,13 @@ export async function fetchFolderPr({
     if (
         cached &&
         (forceRefresh
-            ? canReuseForForcedRefresh(cached.startedAt)
+            ? canReuseForForcedRefresh(cached.startedAt, !cached.fetching.isSettled)
             : Date.now() - cached.startedAt <
               convertDuration(prCacheTtl, {
                   milliseconds: true,
               }).milliseconds)
     ) {
-        const pr = await cached.fetching;
+        const pr = await cached.fetching.promise;
         const current = prCacheByFolder.get(cacheKey);
         /** The client only forces past an empty answer once the folder list has found a PR. */
         if (current === cached && (pr || !forceRefresh)) {
@@ -880,7 +880,8 @@ export async function fetchFolderPr({
         } else if (
             current &&
             current !== cached &&
-            (!forceRefresh || canReuseForForcedRefresh(current.startedAt))
+            (!forceRefresh ||
+                canReuseForForcedRefresh(current.startedAt, !current.fetching.isSettled))
         ) {
             return await fetchFolderPr({
                 folder,
@@ -889,12 +890,12 @@ export async function fetchFolderPr({
     }
     const previous = prCacheByFolder.get(cacheKey);
     const entry = {
-        fetching: queryFolderPr(folder),
+        fetching: new DeferredPromise<FolderPrResult>(),
         startedAt: Date.now(),
         hasFailed: false,
     };
     prCacheByFolder.set(cacheKey, entry);
-    const pr = await entry.fetching.catch((error: unknown) => {
+    queryFolderPr(folder).then(entry.fetching.resolve, (error: unknown) => {
         entry.hasFailed = true;
         if (prCacheByFolder.get(cacheKey) === entry) {
             if (previous && !previous.hasFailed) {
@@ -903,8 +904,9 @@ export async function fetchFolderPr({
                 prCacheByFolder.delete(cacheKey);
             }
         }
-        throw error;
+        entry.fetching.reject(error);
     });
+    const pr = await entry.fetching.promise;
     return prCacheByFolder.get(cacheKey) === entry
         ? pr
         : await fetchFolderPr({

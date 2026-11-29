@@ -36,6 +36,7 @@ import {
     intersectShape,
     partialShape,
 } from 'object-shape-tester';
+import {type ManualReviewTarget} from '../review-api.js';
 
 /**
  * The folder a PR is reviewed in, whether Agent Storm's Review tab or the skill's `/manual-review
@@ -82,16 +83,23 @@ export type ListedManualReviewEntry = ReturnType<
     typeof listManualReviewEntries<typeof manualReviewEntryShape>
 >[number];
 
-async function readManualReviewEntryLookup() {
-    const file = await readManualReviewFile(manualReviewStatePath).catch(() => undefined);
-    return ({owner, repoName, branchName}: Readonly<PullRequestBranch>) => {
+async function readManualReviewEntryLookup(statePath = manualReviewStatePath) {
+    const file = await readManualReviewFile(statePath).catch(() => undefined);
+    return ({owner, repoName, branchName, number, url}: Readonly<ManualReviewTarget>) => {
         const entry = file?.[`${owner}/${repoName}`]?.[branchName];
-        return checkValidShape(entry, manualReviewEntryShape) ? entry : undefined;
+        if (!checkValidShape(entry, manualReviewEntryShape)) {
+            return undefined;
+        }
+        const isDifferentPr =
+            number && entry.prNumber
+                ? number !== entry.prNumber
+                : url && entry.prUrl && url !== entry.prUrl;
+        return isDifferentPr ? undefined : entry;
     };
 }
 
-/** Undefined when the skill never recorded the branch or its state file can't be read. */
-export async function readManualReviewEntry(branch: Readonly<PullRequestBranch>) {
+/** Undefined when there's no saved review for the target or the state file can't be read. */
+export async function readManualReviewEntry(branch: Readonly<ManualReviewTarget>) {
     return (await readManualReviewEntryLookup())(branch);
 }
 
@@ -106,14 +114,14 @@ function toManualReviewState(entry: Readonly<ManualReviewEntry> | undefined) {
         : undefined;
 }
 
-/** Undefined until the skill records a status for the branch. */
-export async function readManualReviewState(branch: Readonly<PullRequestBranch>) {
+/** Falls back to the recorded branch status when the PR's identity is unavailable. */
+export async function readManualReviewState(branch: Readonly<ManualReviewTarget>) {
     return toManualReviewState(await readManualReviewEntry(branch));
 }
 
-export async function readManualReviewStateLookup() {
-    const findEntry = await readManualReviewEntryLookup();
-    return (branch: Readonly<PullRequestBranch>) => toManualReviewState(findEntry(branch));
+export async function readManualReviewStateLookup(statePath?: string) {
+    const findEntry = await readManualReviewEntryLookup(statePath);
+    return (branch: Readonly<ManualReviewTarget>) => toManualReviewState(findEntry(branch));
 }
 
 /** Called with every entry whose status changed since the previous read of the state file. */

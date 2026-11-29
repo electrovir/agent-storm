@@ -6,12 +6,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {readReviewExplanations} from './review-explanations.js';
-import {setReviewHost} from './review-host.js';
-import {testReviewHost} from './review-host.mock.js';
 
 const exec = promisify(execFile);
-
-setReviewHost(testReviewHost);
 
 async function withRepo(branch: string, callback: (folder: string) => Promise<void>) {
     const folder = await realpath(await mkdtemp(join(tmpdir(), 'review-explanations-')));
@@ -21,6 +17,19 @@ async function withRepo(branch: string, callback: (folder: string) => Promise<vo
             '--quiet',
             `--initial-branch=${branch}`,
             folder,
+        ]);
+        await exec('git', [
+            '-C',
+            folder,
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.com',
+            'commit',
+            '--quiet',
+            '--allow-empty',
+            '-m',
+            'Initial',
         ]);
         await callback(folder);
     } finally {

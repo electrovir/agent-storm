@@ -47,8 +47,6 @@ export function createDiffPaneComments({inputs, state, updateState}: DiffPaneCon
      * Show the comment list a write returned, unless the pane moved to another folder while it ran.
      * A poll that read the list before the write would otherwise land after it and put the old list
      * back, so every read already started is marked outdated.
-     *
-     * @returns Whether the list was shown.
      */
     function showWrittenComments({
         folder,
@@ -57,14 +55,13 @@ export function createDiffPaneComments({inputs, state, updateState}: DiffPaneCon
         folder: string;
         reviewComments: ReadonlyArray<ReviewComment>;
     }>) {
-        if (state.armedFolder !== folder) {
-            return false;
+        if (state.armedFolder !== folder || inputs.folder !== folder) {
+            return;
         }
         updateState({
             reviewComments,
             firstCurrentRead: state.readsStarted + 1,
         });
-        return true;
     }
 
     function closeCommentDraft() {
@@ -79,29 +76,33 @@ export function createDiffPaneComments({inputs, state, updateState}: DiffPaneCon
         if (!draft || draft.isSaving || !draft.body.trim()) {
             return;
         }
+        const savingDraft = {
+            ...draft,
+            isSaving: true,
+            error: undefined,
+        };
         updateState({
-            commentDraft: {
-                ...draft,
-                isSaving: true,
-                error: undefined,
-            },
+            commentDraft: savingDraft,
         });
+        function isCurrentDraft() {
+            return inputs.folder === folder && state.commentDraft === savingDraft;
+        }
         try {
-            const isShown = showWrittenComments({
+            showWrittenComments({
                 folder,
                 reviewComments: await saveReviewComment({
                     folder,
                     draft,
                 }),
             });
-            if (isShown) {
+            if (isCurrentDraft()) {
                 closeCommentDraft();
             }
         } catch (error) {
-            if (state.armedFolder === folder) {
+            if (isCurrentDraft()) {
                 updateState({
                     commentDraft: {
-                        ...draft,
+                        ...savingDraft,
                         isSaving: false,
                         error: extractErrorMessage(error),
                     },
@@ -129,7 +130,7 @@ export function createDiffPaneComments({inputs, state, updateState}: DiffPaneCon
     }
 
     function setCommentBody(body: string) {
-        if (state.commentDraft) {
+        if (state.commentDraft && !state.commentDraft.isSaving) {
             updateState({
                 commentDraft: {
                     ...state.commentDraft,

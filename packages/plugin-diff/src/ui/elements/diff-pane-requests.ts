@@ -84,12 +84,14 @@ export async function readDiffFile({
     folder,
     selected,
     baseCommit,
+    headCommit,
     allowLarge,
 }: Readonly<{
     folder: string;
     selected: Readonly<SelectedFile>;
     /** The status's `pullRequestBase`. */
     baseCommit: string | undefined;
+    headCommit: string | undefined;
     allowLarge: boolean;
 }>) {
     try {
@@ -100,6 +102,7 @@ export async function readDiffFile({
                 oldPath: selected.file.oldPath ?? undefined,
                 side: selected.side,
                 baseCommit,
+                headCommit,
                 allowLarge,
             }),
         };

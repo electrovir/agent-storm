@@ -167,9 +167,12 @@ export default definePluginServer({
                 async readReviewPr(request) {
                     return await readReviewPr(request);
                 },
-                async findManualReviewCopy({folder}) {
+                async findManualReviewCopy(request) {
                     return {
-                        folder: await findManualReviewCopy(normalizePath(folder)),
+                        folder: await findManualReviewCopy({
+                            ...request,
+                            folder: normalizePath(request.folder),
+                        }),
                     };
                 },
                 async sendToReviewThread(request) {

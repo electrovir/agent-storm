@@ -1,5 +1,6 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
+import {startPerfTrace} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
 import {mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -116,15 +117,21 @@ describe(addReviewComment.name, () => {
                     },
                 },
             });
-            assert.deepEquals(
-                await readReviewComments({
-                    folder,
-                    statePath,
-                }),
-                [
-                    kept,
-                ],
-            );
+            await startPerfTrace(async (trace) => {
+                assert.deepEquals(
+                    await readReviewComments({
+                        folder,
+                        statePath,
+                    }),
+                    [
+                        kept,
+                    ],
+                );
+                assert.isLengthExactly(
+                    trace.spans.filter(({name}) => name === 'git rev-parse'),
+                    0,
+                );
+            });
         });
     });
 

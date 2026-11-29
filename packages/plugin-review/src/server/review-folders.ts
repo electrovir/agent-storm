@@ -1,3 +1,4 @@
+import {type PluginCallRequest} from '@agent-storm/common';
 import {extractErrorMessage, log} from '@augment-vir/common';
 import {
     deleteFolderInChildProcess,
@@ -9,6 +10,7 @@ import {
 } from 'agent-storm-util';
 import {lstat, readdir} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
+import {type reviewApi} from '../review-api.js';
 import {readManualReviewEntry, toReviewFolder} from './manual-review-state.js';
 import {readReviewHost} from './review-host.js';
 
@@ -16,11 +18,13 @@ import {readReviewHost} from './review-host.js';
 const deletingReviewFoldersDir = resolve(userDataDir, 'deleting');
 
 /**
- * The checkout the PR of the folder's branch is being reviewed in, made by `/manual-review here` or
- * by the Review tab. Undefined when the folder isn't on a branch, the skill has no PR recorded for
- * that branch, or the review folder isn't a checkout yet.
+ * The checkout `/manual-review here` or the Review tab made for the folder's branch. When given a
+ * PR number, returns only the checkout for that PR.
  */
-export async function findManualReviewCopy(folder: string) {
+export async function findManualReviewCopy({
+    folder,
+    number,
+}: Readonly<PluginCallRequest<typeof reviewApi, 'findManualReviewCopy'>>) {
     const [
         branch,
         slug,
@@ -36,6 +40,7 @@ export async function findManualReviewCopy(folder: string) {
             owner: slug.owner,
             repoName: slug.name,
             branchName: branch,
+            number,
         })
     )?.prNumber;
     if (!prNumber) {

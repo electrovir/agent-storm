@@ -8,8 +8,13 @@ import {
     type PullRequestRef,
     type ReviewQueuePr,
 } from '@agent-storm/common';
-import {waitUntil} from '@augment-vir/assert';
-import {awaitedForEach, extractErrorMessage, log, removeDuplicates} from '@augment-vir/common';
+import {
+    awaitedForEach,
+    extractErrorMessage,
+    log,
+    removeDuplicates,
+    wait,
+} from '@augment-vir/common';
 import {tryGit} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {readdir} from 'node:fs/promises';
@@ -55,8 +60,13 @@ const autoStartState: {
      * once.
      */
     restartedHeads: ReadonlyArray<string>;
-    /** When each PR's review was last launched from the Reviewer or Assignee list, by URL. */
-    launchedAt: Readonly<Record<string, number>>;
+    /** Each PR's latest launch from the Reviewer or Assignee list, by URL. */
+    launches: Map<string, Readonly<{startedAt: number; isLaunching: boolean}>>;
+    /** The latest setup target and deadline for each PR still waiting to run its init command. */
+    reviewInitWaits: Map<
+        string,
+        Readonly<{pullRequest: Readonly<ReviewQueuePr>; deadline: number}>
+    >;
     /** Each PR's resent failed verdicts since the server started, by URL. */
     failedPostRetries: Readonly<Record<string, {count: number; sentAt: number}>>;
     /** How many times each PR's failed review start has been launched again, by URL. */
@@ -64,7 +74,8 @@ const autoStartState: {
 } = {
     triedUrls: [],
     restartedHeads: [],
-    launchedAt: {},
+    launches: new Map(),
+    reviewInitWaits: new Map(),
     failedPostRetries: {},
     failedStartRetries: {},
 };
@@ -75,18 +86,20 @@ const autoStartState: {
  */
 const maxFailedRetries = 3;
 
-/**
- * How long a launched review gets to record itself before a launch that left no review is tried
- * again, so a failure that persists, such as GitHub's rate limit, isn't retried on every update.
- */
+/** How long a launch gets to record a new review before the queue tries the same start again. */
 const retryGap = {
     milliseconds: 600_000,
 } as const satisfies AnyDuration;
 
-/** True for a PR that hasn't been launched, or was launched longer ago than the retry gap. */
-function hasLaunchCooledDown(url: string) {
-    const launchedAt = autoStartState.launchedAt[url];
-    return launchedAt == undefined || Date.now() - launchedAt > retryGap.milliseconds;
+/** A verdict posted since the last launch can start another review before the retry gap. */
+function canLaunchReview(url: string, verdictAt?: number) {
+    const launch = autoStartState.launches.get(url);
+    return (
+        !launch ||
+        (!launch.isLaunching &&
+            ((verdictAt != undefined && verdictAt > launch.startedAt) ||
+                Date.now() - launch.startedAt > retryGap.milliseconds))
+    );
 }
 
 /**
@@ -169,8 +182,8 @@ function createQueueListener(deps: Readonly<ReviewAutoStartDeps>) {
                     isReRequested ||
                     pullRequest.isAwaitingViewerReview ||
                     !autoStartState.triedUrls.includes(pullRequest.url) ||
-                    (pullRequest.url in autoStartState.launchedAt &&
-                        hasLaunchCooledDown(pullRequest.url))
+                    (autoStartState.launches.has(pullRequest.url) &&
+                        canLaunchReview(pullRequest.url))
                 );
             });
         autoStartState.triedUrls = removeDuplicates([
@@ -362,6 +375,10 @@ const finishedReviewStatuses: Readonly<Record<ManualReviewStatus, boolean>> = {
     [ManualReviewStatus.Started]: false,
 };
 
+const reviewInitTimeout = {
+    milliseconds: 3_600_000,
+} as const satisfies AnyDuration;
+
 /** Runs the repo's init command once the skill has set the review folder up. */
 async function initStartedReview({
     pullRequest,
@@ -370,28 +387,42 @@ async function initStartedReview({
     pullRequest: Readonly<ReviewQueuePr>;
     deps: Readonly<ReviewAutoStartDeps>;
 }>) {
+    const previousWait = autoStartState.reviewInitWaits.get(pullRequest.url);
+    autoStartState.reviewInitWaits.set(pullRequest.url, {
+        pullRequest,
+        deadline: Math.max(
+            previousWait?.deadline ?? 0,
+            Date.now() + reviewInitTimeout.milliseconds,
+        ),
+    });
+    if (previousWait) {
+        return;
+    }
     try {
-        await waitUntil.isTrue(
-            async () => {
-                const startedReview = await readManualReviewState(pullRequest);
-                return (
-                    startedReview?.status === ManualReviewStatus.Started && !startedReview.isPending
-                );
-            },
-            {
-                interval: {
-                    seconds: 5,
-                },
-                timeout: {
-                    hours: 1,
-                },
-            },
-        );
-        await deps.runReviewInitCmd(pullRequest);
+        for (;;) {
+            const currentWait = autoStartState.reviewInitWaits.get(pullRequest.url);
+            if (!currentWait || Date.now() >= currentWait.deadline) {
+                throw new Error('Timed out waiting for review setup.');
+            }
+            const startedReview = await readManualReviewState(currentWait.pullRequest);
+            if (
+                autoStartState.reviewInitWaits.get(pullRequest.url) === currentWait &&
+                startedReview?.status === ManualReviewStatus.Started &&
+                !startedReview.isPending
+            ) {
+                await deps.runReviewInitCmd(currentWait.pullRequest);
+                return;
+            }
+            await wait({
+                seconds: 5,
+            });
+        }
     } catch (error) {
         log.warning(
             `Failed to run the review init command for ${pullRequest.url}: ${extractErrorMessage(error)}`,
         );
+    } finally {
+        autoStartState.reviewInitWaits.delete(pullRequest.url);
     }
 }
 
@@ -432,52 +463,65 @@ async function autoStartReview({
                         convertDuration(postedVerdictListingLag, {
                             milliseconds: true,
                         }).milliseconds));
-        /**
-         * The skill only records a review once its runner gets going, so a folder with anything in
-         * it means a start is underway, or one that failed before recording, such as on GitHub's
-         * rate limit, once its review thread has gone quiet.
-         */
-        const isFolderEmpty = !(await readdir(folder).catch(() => [])).length;
-        const isFailedStart =
-            !review &&
-            !isFolderEmpty &&
-            (autoStartState.failedStartRetries[pullRequest.url] || 0) < maxFailedRetries &&
-            hasLaunchCooledDown(pullRequest.url) &&
-            !busyPaneStatuses[
-                await readReviewThreadStatus({
-                    folder,
-                    origin: ThreadOrigin.Review,
-                })
-            ];
-        if (!isRestart && !isFailedStart && (review || !isFolderEmpty)) {
+        const verdictAt = isRestart ? review.lastUpdatedAt : undefined;
+        if ((!isRestart && review) || !canLaunchReview(pullRequest.url, verdictAt)) {
             return;
         }
-        await resolveReviewFolder({
-            owner: pullRequest.owner,
-            repoName: pullRequest.repoName,
-            number: pullRequest.number,
-            createFolder: true,
+        const previousLaunch = autoStartState.launches.get(pullRequest.url);
+        /** A provider can fail before the skill has written anything to the review folder. */
+        const isRetry =
+            !isRestart && (!!previousLaunch || !!(await readdir(folder).catch(() => [])).length);
+        const isRestartRetry =
+            verdictAt != undefined && !!previousLaunch && previousLaunch.startedAt >= verdictAt;
+        /** Either queue can claim this PR while the other is reading its folder or thread. */
+        if (
+            (isRetry &&
+                (autoStartState.failedStartRetries[pullRequest.url] || 0) >= maxFailedRetries) ||
+            ((isRetry || isRestartRetry) &&
+                busyPaneStatuses[
+                    await readReviewThreadStatus({
+                        folder,
+                        origin: ThreadOrigin.Review,
+                    })
+                ]) ||
+            !canLaunchReview(pullRequest.url, verdictAt)
+        ) {
+            return;
+        }
+        const startedAt = Date.now();
+        autoStartState.launches.set(pullRequest.url, {
+            startedAt,
+            isLaunching: true,
         });
-        autoStartState.launchedAt = {
-            ...autoStartState.launchedAt,
-            [pullRequest.url]: Date.now(),
-        };
-        if (isFailedStart && !isRestart) {
+        if (isRetry) {
             autoStartState.failedStartRetries = {
                 ...autoStartState.failedStartRetries,
                 [pullRequest.url]: (autoStartState.failedStartRetries[pullRequest.url] || 0) + 1,
             };
         }
-        await deps.sendToReviewThread({
-            folder,
-            prUrl: pullRequest.url,
-            prompt: createManualReviewPrompt({
-                pullRequest,
+        try {
+            await resolveReviewFolder({
+                owner: pullRequest.owner,
+                repoName: pullRequest.repoName,
+                number: pullRequest.number,
+                createFolder: true,
+            });
+            await deps.sendToReviewThread({
                 folder,
-            }),
-        });
+                prUrl: pullRequest.url,
+                prompt: createManualReviewPrompt({
+                    pullRequest,
+                    folder,
+                }),
+            });
+        } finally {
+            autoStartState.launches.set(pullRequest.url, {
+                startedAt,
+                isLaunching: false,
+            });
+        }
         log.info(
-            `${isRestart ? 'Restarted' : isFailedStart ? 'Retried' : 'Started'} a manual review of ${pullRequest.url}.`,
+            `${isRestart ? 'Restarted' : isRetry ? 'Retried' : 'Started'} a manual review of ${pullRequest.url}.`,
         );
         /** The skill can take a long while to set up, and the next PR's start shouldn't wait on it. */
         void initStartedReview({
@@ -512,6 +556,7 @@ async function autoStartBuildReview({
                 owner: slug.owner,
                 repoName: slug.name,
                 branchName,
+                url: prUrl,
             }))
         ) {
             return;

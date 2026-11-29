@@ -33,7 +33,9 @@ import {assertWrap} from '@augment-vir/assert';
 import {
     arrayToObject,
     awaitedBlockingMap,
+    DeferredPromise,
     extractErrorMessage,
+    groupArrayBy,
     log,
     removeDuplicates,
     wait,
@@ -60,6 +62,7 @@ import {
     recordShape,
     unknownShape,
 } from 'object-shape-tester';
+import {type ManualReviewTarget} from '../review-api.js';
 import {isSafeBranchName} from './branch-name.js';
 import {closeEditorWindow} from './editor-window.js';
 import {
@@ -591,17 +594,17 @@ function createPrQueue({
             cache.updatedAt = Date.now();
             cache.fetchStartedAt = startedAt;
             cache.error = '';
+            return pullRequests;
         } catch (error) {
             cache.error = extractErrorMessage(error);
-            return false;
+            return undefined;
         }
-        return true;
     }
 
-    async function runAfterUpdate() {
+    async function runAfterUpdate(pullRequests: ReadonlyArray<Readonly<ReviewQueuePr>>) {
         const startedAt = Date.now();
         try {
-            await afterUpdate?.(cache.pullRequests);
+            await afterUpdate?.(pullRequests);
         } catch (error) {
             log.warning(`PR list follow-up failed: ${extractErrorMessage(error)}`);
         }
@@ -632,8 +635,9 @@ function createPrQueue({
                     cache.inFlightUpdate = undefined;
                 });
             cache.afterUpdates = cache.afterUpdates.then(async () => {
-                if (await fetching) {
-                    await runAfterUpdate();
+                const pullRequests = await fetching;
+                if (pullRequests) {
+                    await runAfterUpdate(pullRequests);
                 }
             });
         }
@@ -1183,7 +1187,7 @@ export async function applyManualReviewStatus({
     isWatchModeBusy,
     ...branch
 }: Readonly<
-    PullRequestBranch & {
+    ManualReviewTarget & {
         prStatus: PrStatus;
         /** From watch mode's `isWatchModeBusy` for the branch's checkout. */
         isWatchModeBusy: boolean;
@@ -1729,23 +1733,24 @@ async function refreshReviewPr({
           });
 }
 
-/**
- * Each branch's latest PR fetch, by `owner/repo>branch`, shared by the Build and Review tabs.
- * In-flight fetches are shared.
- */
-const reviewPrCache = new Map<
-    string,
-    {
-        number: number;
-        fetching: ReturnType<typeof refreshReviewPr>;
-        startedAt: number;
-    }
->();
+type ReviewPrFetch = Awaited<ReturnType<typeof refreshReviewPr>>;
+
+type ReviewPrCacheEntry = {
+    number: number;
+    fetching: DeferredPromise<ReviewPrFetch>;
+    startedAt: number;
+};
+
+/** Each branch's latest PR fetch, by `owner/repo>branch`, shared by the Build and Review tabs. */
+const reviewPrCache = new Map<string, ReviewPrCacheEntry>();
+
+/** A failed fetch's predecessor, even if another fetch has already replaced it in the cache. */
+const failedReviewPrFallbacks = new WeakMap<ReviewPrCacheEntry, ReviewPrCacheEntry | undefined>();
 
 /**
- * Answers from the server's cache, fetching from GitHub only for a PR it hasn't seen or when
- * `forceRefresh` is set and the cached fetch is too old to reuse ({@link canReuseForForcedRefresh}).
- * A failed refresh keeps the previous copy cached.
+ * `forceRefresh` shares a pending fetch as long as it started after the last GitHub write.
+ * Completed fetches use {@link canReuseForForcedRefresh}. A failed refresh falls back to an earlier
+ * fetch that hasn't failed.
  */
 export async function readReviewPr({
     owner,
@@ -1763,33 +1768,37 @@ export async function readReviewPr({
     const cached = reviewPrCache.get(cacheKey);
     if (
         cached?.number === number &&
-        (!forceRefresh || canReuseForForcedRefresh(cached.startedAt))
+        (!forceRefresh || canReuseForForcedRefresh(cached.startedAt, !cached.fetching.isSettled))
     ) {
-        return (await cached.fetching).reviewPr;
+        return (await cached.fetching.promise).reviewPr;
     }
     const entry = {
         number,
-        fetching: refreshReviewPr({
-            owner,
-            repoName,
-            number,
-            previous: cached?.number === number ? cached.fetching : undefined,
-        }),
+        fetching: new DeferredPromise<ReviewPrFetch>(),
         startedAt: Date.now(),
     };
     reviewPrCache.set(cacheKey, entry);
-    try {
-        return (await entry.fetching).reviewPr;
-    } catch (error) {
+    refreshReviewPr({
+        owner,
+        repoName,
+        number,
+        previous: cached?.number === number ? cached.fetching.promise : undefined,
+    }).then(entry.fetching.resolve, (error: unknown) => {
+        failedReviewPrFallbacks.set(entry, cached);
         if (reviewPrCache.get(cacheKey) === entry) {
-            if (cached) {
-                reviewPrCache.set(cacheKey, cached);
+            let fallback = cached;
+            while (fallback && failedReviewPrFallbacks.has(fallback)) {
+                fallback = failedReviewPrFallbacks.get(fallback);
+            }
+            if (fallback) {
+                reviewPrCache.set(cacheKey, fallback);
             } else {
                 reviewPrCache.delete(cacheKey);
             }
         }
-        throw error;
-    }
+        entry.fetching.reject(error);
+    });
+    return (await entry.fetching.promise).reviewPr;
 }
 
 /** Recursive, so the return type can't be inferred. */
@@ -1902,12 +1911,12 @@ function organizePrs({
         }
         return false;
     });
-    const owners = removeDuplicates(safePrs.map((pr) => pr.baseRepository.owner.login)).toSorted();
+    const prsByOwner = Map.groupBy(safePrs, (pr) => pr.baseRepository.owner.login);
 
-    return owners.flatMap((owner) => {
+    return [...prsByOwner.keys()].toSorted().flatMap((owner) => {
         return flattenDepthFirst(
             chainPrs({
-                prs: safePrs.filter((pr) => pr.baseRepository.owner.login === owner),
+                prs: assertWrap.isDefined(prsByOwner.get(owner)),
                 sortNumber,
             }),
         ).map(({pr, chainDepth}): ReviewQueuePr => {
@@ -2045,7 +2054,8 @@ function chainPrs({
     prs: ReadonlyArray<Readonly<RawReviewPr>>;
     sortNumber: (pr: Readonly<RawReviewPr>) => number;
 }>) {
-    const headKeys = prs.map(headKey);
+    const headKeys = new Set(prs.map(headKey));
+    const prsByBase = groupArrayBy(prs, baseKey);
 
     /**
      * Two PRs from the same head branch can each be the other's parent through a third PR, so a PR
@@ -2063,18 +2073,14 @@ function chainPrs({
             children:
                 pr.headRef?.name === pr.baseRef?.name
                     ? []
-                    : prs
-                          .filter((child) => {
-                              return (
-                                  baseKey(child) === headKey(pr) && !chainUrls.includes(child.url)
-                              );
-                          })
+                    : (prsByBase[headKey(pr)] || [])
+                          .filter((child) => !chainUrls.includes(child.url))
                           .map((child) => toChained(child, chainUrls)),
         };
     }
 
     return prs
-        .filter((pr) => !headKeys.includes(baseKey(pr)))
+        .filter((pr) => !headKeys.has(baseKey(pr)))
         .map((pr) => toChained(pr, []))
         .sort((a, b) => {
             const reviewOrder = compareLatestReviews({

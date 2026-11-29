@@ -36,6 +36,8 @@ const gitDiffStatusResponseShape = defineShape({
     pullRequest: [gitDiffFileShape],
     /** The merge-base commit `pullRequest` is compared against. */
     pullRequestBase: nullableShape(''),
+    /** The head commit `pullRequest` lists changes from. */
+    pullRequestHead: nullableShape(''),
 });
 
 const gitPullRequestStatusRequestShape = defineShape({
@@ -56,6 +58,8 @@ const gitDiffFileRequestShape = defineShape({
     side: enumShape(GitDiffSide),
     /** The status's `pullRequestBase`. Required for the `PullRequest` side and ignored otherwise. */
     baseCommit: nullableShape(''),
+    /** The status's `pullRequestHead`. A PR file read without it uses the checkout's current HEAD. */
+    headCommit: nullableShape(''),
     /**
      * Set by the placeholder's "Show diff anyway" button to send the content of a file past
      * `maxDiffFileBytes` or `maxDiffFileLines`. Binary files ignore it — there is nothing useful to
@@ -68,7 +72,7 @@ const gitDiffFileRequestShape = defineShape({
 const gitDiffFileResponseShape = defineShape({
     /** Contents at `HEAD` (staged side), in the index (unstaged side), or at the merge base. */
     oldContent: '',
-    /** Contents in the index (staged side), the working tree (unstaged side), or at `HEAD`. */
+    /** Contents in the index (staged), the working tree (unstaged), or the PR's head commit. */
     newContent: '',
     /**
      * True for a file in one of the raster image formats the pane renders as a picture instead of

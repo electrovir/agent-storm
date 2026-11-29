@@ -1,7 +1,15 @@
 import {DiffView, type DiffSelection, type DiffTabState} from '@agent-storm/common';
 import {ScreenSize, defineAppElement} from '@agent-storm/core/frontend';
 import {ReviewVerdict, canPostVerdict, type PaneReviewObservable} from '@agent-storm/plugin-review';
-import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
+import {
+    css,
+    defineElementEvent,
+    html,
+    keyed,
+    listen,
+    nothing,
+    type HtmlInterpolation,
+} from 'element-vir';
 import {ViraButton, ViraColorVariant, ViraSize} from 'vira';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {VirDiffPane} from './vir-diff-pane.element.js';
@@ -130,30 +138,36 @@ export const VirPaneDiff = defineAppElement<{
                 ></${VirDiffPane}>
             </div>
             ${inputs.pullRequestBaseBranch
-                ? html`
-                      <div class="diff-pane" ?data-hidden=${!isPullRequestShown}>
-                          <${VirDiffPane.assign({
-                              folder: inputs.folder,
-                              active: isPullRequestShown,
-                              screenSize: inputs.screenSize,
-                              renderCodeView: inputs.renderCodeView,
-                              toolbarTrailing: inputs.sourcePicker,
-                              savedSelection: inputs.diffSelections[DiffView.PullRequest],
-                              pullRequestBaseBranch: inputs.pullRequestBaseBranch,
-                          })}
-                              ${listen(VirDiffPane.events.selectionChange, (event) => {
-                                  dispatch(
-                                      new events.diffSelectionChange({
-                                          detail: {
-                                              diffView: DiffView.PullRequest,
-                                              selection: event.detail,
-                                          },
-                                      }),
-                                  );
+                ? keyed(
+                      JSON.stringify([
+                          inputs.folder,
+                          inputs.pullRequestBaseBranch,
+                      ]),
+                      html`
+                          <div class="diff-pane" ?data-hidden=${!isPullRequestShown}>
+                              <${VirDiffPane.assign({
+                                  folder: inputs.folder,
+                                  active: isPullRequestShown,
+                                  screenSize: inputs.screenSize,
+                                  renderCodeView: inputs.renderCodeView,
+                                  toolbarTrailing: inputs.sourcePicker,
+                                  savedSelection: inputs.diffSelections[DiffView.PullRequest],
+                                  pullRequestBaseBranch: inputs.pullRequestBaseBranch,
                               })}
-                          ></${VirDiffPane}>
-                      </div>
-                  `
+                                  ${listen(VirDiffPane.events.selectionChange, (event) => {
+                                      dispatch(
+                                          new events.diffSelectionChange({
+                                              detail: {
+                                                  diffView: DiffView.PullRequest,
+                                                  selection: event.detail,
+                                              },
+                                          }),
+                                      );
+                                  })}
+                              ></${VirDiffPane}>
+                          </div>
+                      `,
+                  )
                 : nothing}
             ${reviewCopyFolder
                 ? html`

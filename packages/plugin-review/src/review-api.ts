@@ -14,7 +14,15 @@ import {
     reviewQueueResponseShape,
     ThreadOrigin,
 } from '@agent-storm/common';
-import {defineShape, enumShape, nullableShape, recordShape} from 'object-shape-tester';
+import {
+    defineShape,
+    enumShape,
+    intersectShape,
+    nullableShape,
+    optionalShape,
+    pickShape,
+    recordShape,
+} from 'object-shape-tester';
 
 export {reviewActivityId} from '@agent-storm/common';
 
@@ -40,8 +48,20 @@ const reviewCommentsResponseShape = defineShape({
     ],
 });
 
+const manualReviewTargetShape = defineShape({
+    ...pullRequestBranchShape.default,
+    number: optionalShape(pullRequestRefShape.default.number, {
+        alsoUndefined: true,
+    }),
+    url: optionalShape(reviewQueuePrShape.default.url, {
+        alsoUndefined: true,
+    }),
+});
+
+export type ManualReviewTarget = typeof manualReviewTargetShape.runtimeType;
+
 const manualReviewStateResponseShape = defineShape({
-    /** Null when the skill has never recorded a review of the branch. */
+    /** Null when the skill has no review for the requested PR. */
     review: nullableShape(manualReviewStateShape),
 });
 
@@ -211,9 +231,14 @@ export const reviewApi = definePluginApi({
          * here` or the Review tab made it.
          */
         findManualReviewCopy: {
-            requestShape: folderRequestShape,
+            requestShape: intersectShape(
+                folderRequestShape,
+                pickShape(manualReviewTargetShape, {
+                    number: true,
+                }),
+            ),
             responseShape: defineShape({
-                /** Null until a review folder exists for the folder's branch. */
+                /** Null until the matching review checkout exists. */
                 folder: nullableShape(''),
             }),
         },
@@ -247,7 +272,7 @@ export const reviewApi = definePluginApi({
         },
         /** Where the manual-review skill says the review of one PR branch stands. */
         readManualReviewState: {
-            requestShape: pullRequestBranchShape,
+            requestShape: manualReviewTargetShape,
             responseShape: manualReviewStateResponseShape,
         },
         /** Posts a reply into a review thread, or a new top-level comment on the PR. */

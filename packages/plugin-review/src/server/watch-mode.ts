@@ -16,14 +16,17 @@ import {
 } from '@agent-storm/common';
 import {assertWrap, check, waitUntil} from '@augment-vir/assert';
 import {
+    awaitedBlockingMap,
     awaitedFilter,
     ensureError,
     extractErrorMessage,
     getEnumValues,
     getObjectTypedEntries,
+    getObjectTypedKeys,
     groupArrayBy,
     log,
     omitObjectKeys,
+    pickObjectKeys,
     PromiseQueue,
     removeDuplicates,
     typedObjectFromEntries,
@@ -39,14 +42,17 @@ import {
     normalizePath,
     reviewBranchPrefix,
     runCommand,
+    runGhCommand,
     tryGit,
     userDataDir,
     writeFileAtomically,
 } from 'agent-storm-util';
 import {convertDuration, createFullDateInUserTimezone, toLocaleString} from 'date-vir';
 import {createHash} from 'node:crypto';
-import {mkdir, readFile, rm, stat, writeFile} from 'node:fs/promises';
+import {constants} from 'node:fs';
+import {lstat, mkdir, open, readFile, readlink, rm, stat, writeFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
+import {pipeline} from 'node:stream/promises';
 import {
     checkValidShape,
     defineShape,
@@ -69,11 +75,13 @@ import {readReviewThreadStatus} from './review-threads.js';
 import {
     fetchPrCheck,
     formatPrCheck,
+    hasNewPrWork,
     PrNeed,
     readBranchChangeKey,
     reviewRequestNoteMarker,
     runGhIn,
     ThreadStatus,
+    watchPrWorkShape,
     type PrCheck,
 } from './watch-pr-check.js';
 
@@ -178,10 +186,7 @@ const watchEntryShape = defineShape({
         sentAt: 0,
         headSha: '',
         tasks: [enumShape(WatchTask)],
-        work: nullableShape({
-            actionableThreadIds: [''],
-            failingChecks: [''],
-        }),
+        work: nullableShape(watchPrWorkShape),
     }),
 });
 
@@ -194,12 +199,14 @@ export type WatchModeDeps = {
 
 const watchState: {
     entries: Readonly<Record<string, WatchEntry>>;
+    lastSavedContents: string | undefined;
     /** Folders with a run in progress, so a slow run is never overlapped by the next one. */
-    runningFolders: ReadonlyArray<string>;
+    runningFolders: Map<string, AbortController>;
     deps: WatchModeDeps | undefined;
 } = {
     entries: {},
-    runningFolders: [],
+    lastSavedContents: undefined,
+    runningFolders: new Map(),
     deps: undefined,
 };
 
@@ -266,10 +273,14 @@ async function saveEntries() {
     const contents = JSON.stringify(watchState.entries, undefined, 4);
     try {
         await saveQueue.add(async () => {
+            if (contents === watchState.lastSavedContents) {
+                return;
+            }
             await writeFileAtomically({
                 path: watchModeStatePath,
                 contents,
             });
+            watchState.lastSavedContents = contents;
         });
     } catch (error) {
         log.warning(`Failed to save watch mode state: ${extractErrorMessage(error)}`);
@@ -313,6 +324,9 @@ async function stopWatching({
     message,
     closedPrNumber,
 }: Readonly<{folder: string; message: string; closedPrNumber?: number | undefined}>) {
+    if (closedPrNumber && !watchState.entries[folder]?.isEnabled) {
+        return;
+    }
     await updateEntry(folder, {
         isEnabled: false,
         status: WatchModeStatus.Off,
@@ -373,6 +387,7 @@ export async function setWatchMode({
     isEnabled: boolean;
 }>) {
     const folder = normalizePath(folderPath);
+    watchState.runningFolders.get(folder)?.abort();
     if (isEnabled) {
         await updateEntry(folder, {
             ...defaultEntry,
@@ -564,7 +579,7 @@ async function applyPostedVerdicts({
  * another.
  */
 async function checkFolderNow(folder: string) {
-    if (!watchState.entries[folder]?.isEnabled || watchState.runningFolders.includes(folder)) {
+    if (!watchState.entries[folder]?.isEnabled || watchState.runningFolders.has(folder)) {
         return;
     }
     await updateEntry(folder, {
@@ -647,34 +662,41 @@ async function readLocalState({
     folder,
     branch,
     headSha,
+    signal,
 }: Readonly<{
     folder: string;
     branch: string;
     headSha: string;
+    signal: AbortSignal;
 }>) {
-    const status = assertWrap.isDefined(
-        await runGit(folder, [
-            'status',
-            '--porcelain',
-        ]),
-        `git status failed in ${folder}.`,
-    );
-    if (!headSha) {
+    signal.throwIfAborted();
+    const {headSha: checkoutHead, status} = await readCheckoutState({
+        folder,
+    });
+    const isDirty = assertWrap
+        .isDefined(status, `git status failed in ${folder}.`)
+        .split('\n')
+        .some((line) => !!line && !line.startsWith('# '));
+    const localHeadSha = headSha
+        ? assertWrap.isDefined(checkoutHead, `Couldn't read HEAD in ${folder}.`)
+        : checkoutHead || '';
+    if (!headSha || localHeadSha === headSha) {
         return {
-            isDirty: !!status,
+            isDirty,
             aheadCount: 0,
             behindCount: 0,
-            localHeadSha: '',
+            localHeadSha,
         };
     }
     const compareArgs = [
         'rev-list',
         '--left-right',
         '--count',
-        `HEAD...${headSha}`,
+        `${localHeadSha}...${headSha}`,
     ];
     const localCounts = await runGit(folder, compareArgs);
     if (localCounts == undefined) {
+        signal.throwIfAborted();
         /** The PR's head commit may have been pushed from elsewhere, so it isn't always local yet. */
         await runGit(folder, [
             'fetch',
@@ -691,41 +713,141 @@ async function readLocalState({
         .split(/\s+/)
         .map(Number);
     return {
-        isDirty: !!status,
+        isDirty,
         aheadCount: counts[0] || 0,
         behindCount: counts[1] || 0,
-        localHeadSha: assertWrap.isDefined(
-            await runGit(folder, [
-                'rev-parse',
-                'HEAD',
-            ]),
-            `git rev-parse HEAD failed in ${folder}.`,
-        ),
+        localHeadSha,
     };
 }
 
-/** Changes whenever the checkout's commits or uncommitted work do. */
-async function createLocalStateKey(folder: string) {
-    const headSha = await runGit(folder, [
-        'rev-parse',
-        'HEAD',
-    ]);
-    const status = await runGit(folder, [
+async function readCheckoutState({
+    folder,
+    listAllUntrackedFiles,
+}: Readonly<{folder: string; listAllUntrackedFiles?: boolean | undefined}>) {
+    const statusArgs = [
         'status',
-        '--porcelain',
-        '--untracked-files=all',
+        '--porcelain=v2',
+        ...(listAllUntrackedFiles ? ['--untracked-files=all'] : []),
+    ];
+    const statusWithBranch = await runGit(folder, [
+        ...statusArgs,
+        '--branch',
+        '--no-ahead-behind',
     ]);
+    /**
+     * Stored fingerprints omit branch headers, so a change to the upstream doesn't count as an
+     * edit.
+     */
+    const [
+        headSha,
+        status,
+    ] =
+        statusWithBranch == undefined
+            ? await Promise.all([
+                  runGit(folder, [
+                      'rev-parse',
+                      'HEAD',
+                  ]),
+                  runGit(
+                      folder,
+                      listAllUntrackedFiles
+                          ? statusArgs
+                          : [
+                                'status',
+                                '--porcelain',
+                            ],
+                  ),
+              ])
+            : [
+                  /^# branch\.oid ([0-9a-f]+)$/m.exec(statusWithBranch)?.[1],
+                  statusWithBranch.replace(/^# branch\.[^\n]*(?:\n|$)/gm, ''),
+              ];
+    return {
+        headSha,
+        status,
+    };
+}
+
+async function readUntrackedFileFingerprint(path: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    try {
+        const info = await lstat(path);
+        if (info.isSymbolicLink()) {
+            return `link:${await readlink(path)}`;
+        } else if (!info.isFile()) {
+            return undefined;
+        }
+        const file = await open(
+            path,
+            constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        const digest = createHash('sha256').setEncoding('hex');
+        await pipeline(
+            file.createReadStream({
+                signal,
+            }),
+            digest,
+        );
+        const value: unknown = digest.read();
+        return check.isString(value) ? value : undefined;
+    } catch {
+        signal?.throwIfAborted();
+        return undefined;
+    }
+}
+
+async function readUntrackedState(folder: string, signal?: AbortSignal) {
+    /** `git status` quotes unusual paths, while `ls-files -z` preserves them verbatim. */
+    const paths = await tryGit(folder, [
+        'ls-files',
+        '--others',
+        '--exclude-standard',
+        '-z',
+    ]);
+    if (!paths) {
+        return undefined;
+    }
+    return JSON.stringify(
+        await awaitedBlockingMap(paths.split('\0').filter(check.isTruthy), async (path) => {
+            return [
+                path,
+                await readUntrackedFileFingerprint(join(folder, path), signal),
+            ];
+        }),
+    );
+}
+
+/** Fingerprints staged and working changes, including the contents of untracked files. */
+export async function createLocalStateKey(folder: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const {headSha, status} = await readCheckoutState({
+        folder,
+        listAllUntrackedFiles: true,
+    });
+    signal?.throwIfAborted();
+    const statusLines = status?.split('\n');
+    const [
+        trackedDiff,
+        untrackedState,
+    ] = await Promise.all([
+        statusLines?.every((line) => !line || line.startsWith('? '))
+            ? ''
+            : runGit(folder, [
+                  'diff',
+                  'HEAD',
+              ]),
+        statusLines?.some((line) => line.startsWith('? '))
+            ? readUntrackedState(folder, signal)
+            : undefined,
+    ]);
+    signal?.throwIfAborted();
     return createHash('sha256')
         .update(
             [
                 headSha,
                 status,
-                status === ''
-                    ? ''
-                    : await runGit(folder, [
-                          'diff',
-                          'HEAD',
-                      ]),
+                trackedDiff,
+                ...(untrackedState ? [untrackedState] : []),
             ].join('\n'),
         )
         .digest('hex');
@@ -838,37 +960,53 @@ async function requestReviewersUntilHeld({
     reviewersPath,
     logins,
     checksLeft,
+    shouldStart,
 }: Readonly<{
     folder: string;
     reviewersPath: string;
     logins: ReadonlyArray<string>;
     checksLeft: number;
+    shouldStart: () => boolean;
 }>): Promise<void> {
-    await runGhIn(folder, [
-        'api',
-        '-X',
-        'POST',
-        reviewersPath,
-        ...logins.flatMap((login) => {
-            return [
-                '-f',
-                `reviewers[]=${login}`,
-            ];
-        }),
-    ]);
-    if (!checksLeft) {
+    if (!shouldStart()) {
+        return;
+    }
+    await runGhIn(
+        folder,
+        [
+            'api',
+            '-X',
+            'POST',
+            reviewersPath,
+            ...logins.flatMap((login) => {
+                return [
+                    '-f',
+                    `reviewers[]=${login}`,
+                ];
+            }),
+        ],
+        shouldStart,
+    );
+    if (!checksLeft || !shouldStart()) {
         return;
     }
     await wait({
         seconds: 10,
     });
+    if (!shouldStart()) {
+        return;
+    }
     const requestedLogins = (
-        await runGhIn(folder, [
-            'api',
-            reviewersPath,
-            '--jq',
-            '.users[].login',
-        ])
+        await runGhIn(
+            folder,
+            [
+                'api',
+                reviewersPath,
+                '--jq',
+                '.users[].login',
+            ],
+            shouldStart,
+        )
     ).split('\n');
     const droppedLogins = logins.filter((login) => !requestedLogins.includes(login));
     if (droppedLogins.length) {
@@ -877,6 +1015,7 @@ async function requestReviewersUntilHeld({
             reviewersPath,
             logins: droppedLogins,
             checksLeft: checksLeft - 1,
+            shouldStart,
         });
     }
 }
@@ -892,6 +1031,7 @@ async function requestReviews({
     logins,
     reason,
     isRepeat,
+    shouldStart,
 }: Readonly<{
     folder: string;
     prCheck: Readonly<PrCheck>;
@@ -899,92 +1039,132 @@ async function requestReviews({
     reason: string;
     /** Skips the note, which an earlier request for the same reason already left. */
     isRepeat?: boolean | undefined;
+    shouldStart: () => boolean;
 }>) {
+    if (!shouldStart()) {
+        return;
+    }
     const slug = await readReviewHost().getRepoSlug(folder);
     /** GitHub rejects a review request for the PR's author. */
     const newReviewers = logins.filter((login) => {
         return login !== prCheck.authorLogin && !prCheck.requestedReviewers.includes(login);
     });
-    if (!slug || !newReviewers.length || !watchState.entries[folder]?.isEnabled) {
+    if (!slug || !newReviewers.length || !shouldStart()) {
         return;
     }
     try {
         const firstFile = isRepeat
             ? ''
             : (
-                  await runGhIn(folder, [
-                      'api',
-                      `repos/${slug.owner}/${slug.name}/pulls/${prCheck.number}/files?per_page=1`,
-                      '--jq',
-                      '.[0].filename',
-                  ])
+                  await runGhIn(
+                      folder,
+                      [
+                          'api',
+                          `repos/${slug.owner}/${slug.name}/pulls/${prCheck.number}/files?per_page=1`,
+                          '--jq',
+                          '.[0].filename',
+                      ],
+                      shouldStart,
+                  )
               ).trim();
-        if (firstFile) {
-            await runGhIn(folder, [
-                'api',
-                '-X',
-                'POST',
-                `repos/${slug.owner}/${slug.name}/pulls/${prCheck.number}/comments`,
-                '-f',
-                `body=${[
-                    [
-                        'AI: Re-requested review from ',
-                        newReviewers.map((login) => '@' + login).join(', '),
-                        ': ',
-                        reason,
-                    ].join(''),
-                    reviewRequestNoteMarker,
-                ].join('\n\n')}`,
-                '-f',
-                `commit_id=${prCheck.headSha}`,
-                '-f',
-                `path=${firstFile}`,
-                '-f',
-                'subject_type=file',
-            ]);
+        if (firstFile && shouldStart()) {
+            await runGhIn(
+                folder,
+                [
+                    'api',
+                    '-X',
+                    'POST',
+                    `repos/${slug.owner}/${slug.name}/pulls/${prCheck.number}/comments`,
+                    '-f',
+                    `body=${[
+                        [
+                            'AI: Re-requested review from ',
+                            newReviewers.map((login) => '@' + login).join(', '),
+                            ': ',
+                            reason,
+                        ].join(''),
+                        reviewRequestNoteMarker,
+                    ].join('\n\n')}`,
+                    '-f',
+                    `commit_id=${prCheck.headSha}`,
+                    '-f',
+                    `path=${firstFile}`,
+                    '-f',
+                    'subject_type=file',
+                ],
+                shouldStart,
+            );
         }
     } catch (error) {
-        log.warning(
-            `Failed to explain the review request on ${prCheck.url}: ${extractErrorMessage(error)}`,
-        );
+        if (shouldStart()) {
+            log.warning(
+                `Failed to explain the review request on ${prCheck.url}: ${extractErrorMessage(error)}`,
+            );
+        }
     }
-    await requestReviewersUntilHeld({
+    const outcome = await requestReviewersUntilHeld({
         folder,
         reviewersPath: `repos/${slug.owner}/${slug.name}/pulls/${prCheck.number}/requested_reviewers`,
         logins: newReviewers,
         checksLeft: isRepeat ? 0 : 3,
-    });
+        shouldStart,
+    }).catch(ensureError);
+    if (outcome instanceof Error && shouldStart()) {
+        throw outcome;
+    }
 }
 
 /** Squash when the repo allows it, else a merge commit, else rebase. */
-async function mergePr({folder, prCheck}: Readonly<{folder: string; prCheck: Readonly<PrCheck>}>) {
-    const allowed = parseJsonWithShape(
-        await runGhIn(folder, [
+async function mergePr({
+    folder,
+    prCheck,
+    entry,
+}: Readonly<{folder: string; prCheck: Readonly<PrCheck>; entry: Readonly<WatchEntry>}>) {
+    try {
+        const settings = await runGhIn(folder, [
             'repo',
             'view',
             '--json',
             'squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed',
-        ]),
-        defineShape({
-            squashMergeAllowed: false,
-            mergeCommitAllowed: false,
-            rebaseMergeAllowed: false,
-        }),
-    );
-    const method = allowed.squashMergeAllowed
-        ? '--squash'
-        : allowed.mergeCommitAllowed
-          ? '--merge'
-          : '--rebase';
-    /** Pinned to the head commit that was checked, so a push that lands meanwhile isn't merged. */
-    await runGhIn(folder, [
-        'pr',
-        'merge',
-        String(prCheck.number),
-        method,
-        '--match-head-commit',
-        prCheck.headSha,
-    ]);
+        ]);
+        if (watchState.entries[folder] !== entry) {
+            return false;
+        }
+        const allowed = parseJsonWithShape(
+            settings,
+            defineShape({
+                squashMergeAllowed: false,
+                mergeCommitAllowed: false,
+                rebaseMergeAllowed: false,
+            }),
+        );
+        const method = allowed.squashMergeAllowed
+            ? '--squash'
+            : allowed.mergeCommitAllowed
+              ? '--merge'
+              : '--rebase';
+        /** Pinned to the head commit that was checked, so a push that lands meanwhile isn't merged. */
+        await runGhCommand({
+            cwd: folder,
+            args: [
+                'pr',
+                'merge',
+                String(prCheck.number),
+                method,
+                '--match-head-commit',
+                prCheck.headSha,
+            ],
+            shouldStart() {
+                return watchState.entries[folder] === entry;
+            },
+        });
+        return true;
+    } catch (error) {
+        if (watchState.entries[folder] === entry) {
+            throw error;
+        }
+        return false;
+    }
 }
 
 /** Linear identifiers in the PR's title, branch, or body, for the AI to confirm. */
@@ -1002,35 +1182,14 @@ function findTicketCandidates(prCheck: Readonly<PrCheck> | undefined, branch: st
     );
 }
 
-async function startPass({
-    folder,
-    tasks,
-    prCheck,
-    branch,
-}: Readonly<{
+type WatchPassRequest = Readonly<{
     folder: string;
     tasks: ReadonlyArray<WatchTask>;
     prCheck: Readonly<PrCheck> | undefined;
     branch: string;
-}>) {
-    const threadStatus = await readReviewThreadStatus({
-        folder,
-        origin: ThreadOrigin.Watch,
-    });
-    if (threadStatus === PaneStatus.Stalled) {
-        await updateEntry(folder, {
-            status: WatchModeStatus.Paused,
-            message: "Waiting for you to answer the Watch thread's request.",
-        });
-        return;
-    } else if (busyPaneStatuses[threadStatus]) {
-        await updateEntry(folder, {
-            status: WatchModeStatus.Working,
-            message: 'Waiting for the Watch thread to finish what it is doing.',
-        });
-        return;
-    }
-    const orderedTasks = watchTaskOrder.filter((task) => tasks.includes(task));
+}>;
+
+async function writePassFile({folder, tasks, prCheck, branch}: WatchPassRequest) {
     const ticketCandidates = findTicketCandidates(prCheck, branch);
     /**
      * A new path every pass. With the same path each time, a long-running Watch thread answered
@@ -1055,7 +1214,7 @@ async function startPass({
             '',
             '## Tasks',
             '',
-            ...orderedTasks.map((task) => {
+            ...tasks.map((task) => {
                 const ticketNote = ticketCandidates.length
                     ? [
                           'candidates to confirm',
@@ -1071,33 +1230,76 @@ async function startPass({
             '',
         ].join('\n'),
     );
-    /** Watch mode may have been turned off while the pass file was being written. */
-    if (!watchState.entries[folder]?.isEnabled) {
+    return passFilePath;
+}
+
+async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
+    const entry = watchState.entries[folder];
+    if (!entry?.isEnabled) {
         return;
     }
-    await (
-        await readReviewBuild()
-    ).sendToPluginThread({
-        cwd: folder,
-        origin: ThreadOrigin.Watch,
-        prUrl: prCheck?.url || '',
-        text: `Agent Storm watch mode pass for: ${orderedTasks.join(', ')}. Read this pass's new file ${passFilePath} and follow ${watchModeInstructionsPath} for its tasks and PR check. Re-read that file every pass, since it changes.`,
-    });
-    await updateEntry(folder, {
-        status: WatchModeStatus.Working,
-        message: `Working on: ${orderedTasks.join(', ')}.`,
-        pass: {
-            sentAt: Date.now(),
-            headSha: prCheck?.headSha || '',
+    function isCurrent() {
+        return watchState.entries[folder] === entry;
+    }
+    try {
+        const threadStatus = await readReviewThreadStatus({
+            folder,
+            origin: ThreadOrigin.Watch,
+        });
+        if (!isCurrent()) {
+            return;
+        } else if (threadStatus === PaneStatus.Stalled) {
+            await updateEntry(folder, {
+                status: WatchModeStatus.Paused,
+                message: "Waiting for you to answer the Watch thread's request.",
+            });
+            return;
+        } else if (busyPaneStatuses[threadStatus]) {
+            await updateEntry(folder, {
+                status: WatchModeStatus.Working,
+                message: 'Waiting for the Watch thread to finish what it is doing.',
+            });
+            return;
+        }
+        const orderedTasks = watchTaskOrder.filter((task) => tasks.includes(task));
+        const passFilePath = await writePassFile({
+            folder,
             tasks: orderedTasks,
-            ...(prCheck && {
-                work: {
-                    actionableThreadIds: prCheck.actionableThreadIds,
-                    failingChecks: prCheck.failingChecks,
+            prCheck,
+            branch,
+        });
+        if (!isCurrent()) {
+            return;
+        }
+        const build = await readReviewBuild();
+        if (!isCurrent()) {
+            return;
+        }
+        await build.sendToPluginThread({
+            cwd: folder,
+            origin: ThreadOrigin.Watch,
+            prUrl: prCheck?.url || '',
+            text: `Agent Storm watch mode pass for: ${orderedTasks.join(', ')}. Read this pass's new file ${passFilePath} and follow ${watchModeInstructionsPath} for its tasks and PR check. Re-read that file every pass, since it changes.`,
+        });
+        if (isCurrent()) {
+            await updateEntry(folder, {
+                status: WatchModeStatus.Working,
+                message: `Working on: ${orderedTasks.join(', ')}.`,
+                pass: {
+                    sentAt: Date.now(),
+                    headSha: prCheck?.headSha || '',
+                    tasks: orderedTasks,
+                    ...(prCheck && {
+                        work: pickObjectKeys(prCheck, getObjectTypedKeys(watchPrWorkShape.default)),
+                    }),
                 },
-            }),
-        },
-    });
+            });
+        }
+    } catch (error) {
+        if (isCurrent()) {
+            throw error;
+        }
+    }
 }
 
 /** Folder paths turned into one safe file name. */
@@ -1274,18 +1476,22 @@ async function checkFolder({
     entry,
     finishedPass,
     isPassExited,
+    signal,
 }: Readonly<{
     folder: string;
     entry: Readonly<WatchEntry>;
     finishedPass: WatchEntry['pass'];
     /** The pass's thread failed, so it may not have finished its tasks and they get sent again. */
     isPassExited: boolean;
+    signal: AbortSignal;
 }>) {
     const branch = await readReviewHost().getCurrentBranch(folder);
     const slug = await readReviewHost().getRepoSlug(folder);
     if ((!branch || !slug) && !(await canStartGit())) {
         throw new Error(gitCannotStartMessage);
-    } else if (!branch) {
+    }
+    signal.throwIfAborted();
+    if (!branch) {
         await stopWatching({
             folder,
             message: 'HEAD is detached, so there is no PR to watch.',
@@ -1318,10 +1524,11 @@ async function checkFolder({
     });
     const prChangeKey = openPrChangeKey
         ? [
-              await createLocalStateKey(folder),
+              await createLocalStateKey(folder, signal),
               openPrChangeKey,
           ].join(' ')
         : '';
+    signal.throwIfAborted();
     /**
      * The batched change check reads less than a full check does, such as no thread reactions, so a
      * full check still runs now and then. A skipped check still counts toward the stuck-checks
@@ -1357,19 +1564,8 @@ async function checkFolder({
         }
         return;
     }
-    const manualReview = await readManualReviewState({
-        owner: slug.owner,
-        repoName: slug.name,
-        branchName: branch,
-    });
-    /**
-     * The review runs in its own checkout, so passes can keep pushing fixes under it. Only the
-     * merge waits for the verdict, and only while the PR still needs it: once GitHub counts the PR
-     * approved and no longer requests the viewer's review, an unfinished review holds nothing.
-     */
-    const isManualReviewOpen =
-        !!manualReview && (manualReview.isPending || inProgressReviewStatuses[manualReview.status]);
     const viewerLogin = await readViewerLogin();
+    signal.throwIfAborted();
     const prCheck = await fetchPrCheck({
         folder,
         owner: slug.owner,
@@ -1381,7 +1577,9 @@ async function checkFolder({
         folder,
         branch,
         headSha: prCheck?.headSha || '',
+        signal,
     });
+    signal.throwIfAborted();
     /** A checkout with nothing of its own to lose catches up to a PR pushed from somewhere else. */
     const local =
         unsyncedLocal.behindCount &&
@@ -1397,6 +1595,7 @@ async function checkFolder({
                   folder,
                   branch,
                   headSha: prCheck?.headSha || '',
+                  signal,
               })
             : unsyncedLocal;
     const isFirstCheck = !entry.hasChecked;
@@ -1405,9 +1604,11 @@ async function checkFolder({
             ? [WatchTask.LinearTicket]
             : [];
     const localTasks = local.isDirty || local.aheadCount > 0 ? [WatchTask.LocalChanges] : [];
-    const localStateKey = localTasks.length ? await createLocalStateKey(folder) : '';
+    const localStateKey = localTasks.length ? await createLocalStateKey(folder, signal) : '';
+    signal.throwIfAborted();
+    const isNewPush = !!finishedPass && !!prCheck && prCheck.headSha !== finishedPass.headSha;
     const localChangesIdleKey =
-        finishedPass?.tasks.includes(WatchTask.LocalChanges) && !isPassExited
+        finishedPass?.tasks.includes(WatchTask.LocalChanges) && !isPassExited && !isNewPush
             ? localStateKey
             : entry.localChangesIdleKey;
     await updateEntry(folder, {
@@ -1419,9 +1620,12 @@ async function checkFolder({
         fullCheckAt: Date.now(),
         resumeMessage: '',
     });
+    signal.throwIfAborted();
 
     if (!prCheck) {
-        if (branch === (await readDefaultBranch(folder))) {
+        const defaultBranch = await readDefaultBranch(folder);
+        signal.throwIfAborted();
+        if (branch === defaultBranch) {
             await stopWatching({
                 folder,
                 message: defaultBranchStopMessage,
@@ -1430,10 +1634,7 @@ async function checkFolder({
         }
         const noPrIdleStateKey = JSON.stringify([
             WatchTask.OpenPr,
-            await runGit(folder, [
-                'rev-parse',
-                'HEAD',
-            ]),
+            local.localHeadSha || undefined,
             localStateKey || false,
         ]);
         /** A pass that chose not to open the PR would otherwise be started again on every check. */
@@ -1471,7 +1672,6 @@ async function checkFolder({
     }
 
     const hasNewHumanActivity = prCheck.humanActivityAt > entry.lastHumanActivityAt;
-    const isNewPush = !!finishedPass && prCheck.headSha !== finishedPass.headSha;
     /**
      * Passes don't wait for CI, so a push that only fixes the checks broken by watch mode's own
      * previous push finishes that push rather than starting a new one.
@@ -1497,10 +1697,10 @@ async function checkFolder({
         !!finishedPass &&
         (needTaskList.some((task) => !finishedPass.tasks.includes(task)) ||
             (!!passWork &&
-                (prCheck.actionableThreadIds.some(
-                    (id) => !passWork.actionableThreadIds.includes(id),
-                ) ||
-                    prCheck.failingChecks.some((name) => !passWork.failingChecks.includes(name)))));
+                hasNewPrWork({
+                    current: prCheck,
+                    previous: passWork,
+                })));
     const isPassIdle = !!finishedPass && !isNewPush && !isPassExited && !hasNewPassWork;
     const idleStateKey = isPassIdle
         ? createIdleStateKey(prCheck)
@@ -1519,6 +1719,7 @@ async function checkFolder({
             ? prCheck.humanActivityAt
             : entry.lastHumanActivityAt,
     });
+    signal.throwIfAborted();
     /** Someone who hasn't reviewed the PR yet will read all of it anyway, pushes included. */
     const hasViewerReviewed = prCheck.reviews.some((review) => review.login === viewerLogin);
     /**
@@ -1561,6 +1762,7 @@ async function checkFolder({
               newHeadSha: prCheck.headSha,
           })
         : '';
+    signal.throwIfAborted();
     /** The viewer can approve a pass's push before the pass ends and this check sees it. */
     const isHeadJudgedByViewer = prCheck.viewerVerdictSha === prCheck.headSha;
     const isPushToReview = isCodePush && hasViewerReviewed && !isHeadJudgedByViewer;
@@ -1594,11 +1796,14 @@ async function checkFolder({
                     reason: viewerThreadAnswerReason,
                 }
               : undefined;
-    await updateEntry(folder, {
+    const reviewRequestEntry = await updateEntry(folder, {
         viewerReviewOwedAt: viewerReviewOwed?.at || '',
         viewerReviewOwedReason: viewerReviewOwed?.reason || '',
         viewerReviewNotedAt: viewerReviewOwed?.at || '',
     });
+    function isReviewRequestCurrent() {
+        return reviewRequestEntry.isEnabled && watchState.entries[folder] === reviewRequestEntry;
+    }
     if (viewerReviewOwed) {
         await requestReviews({
             folder,
@@ -1606,6 +1811,7 @@ async function checkFolder({
             logins: [viewerLogin],
             reason: viewerReviewOwed.reason,
             isRepeat: entry.viewerReviewNotedAt === viewerReviewOwed.at,
+            shouldStart: isReviewRequestCurrent,
         });
     }
     /** `viewerReviewOwed` handles the viewer whenever it is set. */
@@ -1628,6 +1834,7 @@ async function checkFolder({
             ]
                 .filter(check.isTruthy)
                 .join('\n\n'),
+            shouldStart: isReviewRequestCurrent,
         });
     }
     const threadedReReviewLogins = prCheck.reReviewLogins.filter((login) => {
@@ -1639,6 +1846,7 @@ async function checkFolder({
             prCheck,
             logins: threadedReReviewLogins,
             reason: 'none of the threads from your changes-requested review is still unresolved, so it is ready for another look.',
+            shouldStart: isReviewRequestCurrent,
         });
     }
     if (prCheck.summaryOnlyReReviewLogins.length) {
@@ -1651,11 +1859,17 @@ async function checkFolder({
                 'A summary comment cannot be resolved, so watch mode cannot tell when your feedback is addressed and treats the review as ready for another look.',
                 'Please leave each piece of feedback as a file or line comment instead, so each one stays open until it is resolved.',
             ].join(' '),
+            shouldStart: isReviewRequestCurrent,
         });
     }
 
-    /** CI fix-ups don't count toward `maxPushCount`, so this catches a run of them that never ends. */
-    if (pushCount >= maxPushCount || pushLog.length >= maxPushCount * 2) {
+    if (!isReviewRequestCurrent()) {
+        return;
+    } else if (pushCount >= maxPushCount || pushLog.length >= maxPushCount * 2) {
+        /**
+         * CI fix-ups don't count toward `maxPushCount`, so this catches a run of them that never
+         * ends.
+         */
         await stopWatching({
             folder,
             message: [
@@ -1755,38 +1969,64 @@ async function checkFolder({
                 branch,
             });
             return;
+        }
+        const mergeEntry = watchState.entries[folder];
+        if (!mergeEntry?.isEnabled) {
+            return;
+        }
+        /**
+         * The review runs in its own checkout, so passes can keep pushing fixes under it. Only the
+         * merge waits for the verdict, and only while the PR still needs it: once GitHub counts the
+         * PR approved and no longer requests the viewer's review, an unfinished review holds
+         * nothing.
+         */
+        const manualReview =
+            prCheck.reviewDecision !== RawReviewDecision.Approved ||
+            prCheck.requestedReviewers.includes(viewerLogin)
+                ? await readManualReviewState({
+                      owner: slug.owner,
+                      repoName: slug.name,
+                      branchName: branch,
+                      number: prCheck.number,
+                      url: prCheck.url,
+                  })
+                : undefined;
+        if (watchState.entries[folder] !== mergeEntry) {
+            return;
         } else if (
-            isManualReviewOpen &&
-            (prCheck.reviewDecision !== RawReviewDecision.Approved ||
-                prCheck.requestedReviewers.includes(viewerLogin))
+            manualReview &&
+            (manualReview.isPending || inProgressReviewStatuses[manualReview.status])
         ) {
             await updateEntry(folder, {
                 status: WatchModeStatus.Watching,
                 message: 'Ready to merge once your manual review of this branch is finished.',
             });
             return;
-        } else if (watchState.entries[folder]?.isEnabled) {
-            await mergePr({
-                folder,
-                prCheck,
-            });
+        }
+        const isMerged = await mergePr({
+            folder,
+            prCheck,
+            entry: mergeEntry,
+        });
+        if (!isMerged) {
+            return;
+        } else if (watchState.entries[folder] === mergeEntry) {
             await stopWatching({
                 folder,
                 message: `Merged PR #${prCheck.number}.`,
+                closedPrNumber: prCheck.number,
             });
-            await readReviewHost().recordFolderPrStatus({
-                folder,
-                slug,
-                branchName: branch,
-                prInfo: {
-                    url: prCheck.url,
-                    status: PrStatus.Merged,
-                },
-            });
-            return;
-        } else {
-            return;
         }
+        await readReviewHost().recordFolderPrStatus({
+            folder,
+            slug,
+            branchName: branch,
+            prInfo: {
+                url: prCheck.url,
+                status: PrStatus.Merged,
+            },
+        });
+        return;
     } else if (isFirstCheck && (localTasks.length || ticketTasks.length)) {
         await startPass({
             folder,
@@ -1830,13 +2070,11 @@ async function checkFolder({
 }
 
 async function runFolder(folder: string) {
-    if (!watchState.deps || watchState.runningFolders.includes(folder)) {
+    if (!watchState.deps || watchState.runningFolders.has(folder)) {
         return;
     }
-    watchState.runningFolders = [
-        ...watchState.runningFolders,
-        folder,
-    ];
+    const cancellation = new AbortController();
+    watchState.runningFolders.set(folder, cancellation);
     try {
         const entry = watchState.entries[folder];
         if (!entry?.isEnabled) {
@@ -1929,8 +2167,12 @@ async function runFolder(folder: string) {
             /** A restart can make a pass look exited after it already pushed. */
             finishedPass: entry.pass,
             isPassExited: !!passResult?.isExited,
+            signal: cancellation.signal,
         });
     } catch (error) {
+        if (cancellation.signal.aborted) {
+            return;
+        }
         const failureCount = (watchState.entries[folder]?.failureCount || 0) + 1;
         const message = extractErrorMessage(error);
         if (
@@ -1963,9 +2205,7 @@ async function runFolder(folder: string) {
             });
         }
     } finally {
-        watchState.runningFolders = watchState.runningFolders.filter(
-            (runningFolder) => runningFolder !== folder,
-        );
+        watchState.runningFolders.delete(folder);
     }
 }
 
@@ -2058,6 +2298,7 @@ async function resumeIdleStoppedFolders() {
 export async function startWatchMode(deps: Readonly<WatchModeDeps>) {
     watchState.deps = deps;
     watchState.entries = await loadEntries();
+    watchState.lastSavedContents = undefined;
     await resumeIdleStoppedFolders();
     /**
      * A named instance is a debug copy using the user's own GitHub login. Watching PRs it wasn't

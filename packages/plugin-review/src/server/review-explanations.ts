@@ -3,7 +3,6 @@ import {readdir, readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {checkValidShape, defineShape, recordShape} from 'object-shape-tester';
 import {isSafeBranchName} from './branch-name.js';
-import {readReviewHost} from './review-host.js';
 
 const fileExplanationsShape = defineShape(
     recordShape({
@@ -21,17 +20,23 @@ const fileExplanationsShape = defineShape(
 export async function readReviewExplanations(
     folder: string,
 ): Promise<Readonly<Record<string, string>>> {
-    const branch = await readReviewHost().getCurrentBranch(folder);
+    const [
+        ,
+        branch,
+        gitDir,
+    ] =
+        /^([^\r\n]+)\r?\n(.+)$/s.exec(
+            (
+                await tryGit(folder, [
+                    'rev-parse',
+                    '--abbrev-ref',
+                    'HEAD',
+                    '--absolute-git-dir',
+                ])
+            )?.trim() || '',
+        ) || [];
     const headBranch = branch?.startsWith(reviewBranchPrefix)
         ? branch.slice(reviewBranchPrefix.length)
-        : undefined;
-    const gitDir = headBranch
-        ? (
-              await tryGit(folder, [
-                  'rev-parse',
-                  '--absolute-git-dir',
-              ])
-          )?.trim()
         : undefined;
     if (!headBranch || !isSafeBranchName(headBranch) || !gitDir) {
         return {};

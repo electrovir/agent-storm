@@ -1,4 +1,4 @@
-// cspell:words numstat unstaging nowarn unidiff apng docx dylib flac heic heif mkv odp ods odt pptx pyc sqlite tgz tiff ttf woff xlsx
+// cspell:words numstat objectname unstaging pathspecs nowarn unidiff apng docx dylib flac heic heif mkv odp ods odt pptx pyc sqlite tgz tiff ttf woff xlsx
 
 import {
     GitDiffSide,
@@ -27,8 +27,8 @@ import {
 } from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {execFile} from 'node:child_process';
-import {readFile, rm} from 'node:fs/promises';
-import {isAbsolute, resolve} from 'node:path';
+import {lstat, readFile, rm} from 'node:fs/promises';
+import {dirname, isAbsolute, relative, resolve} from 'node:path';
 import {promisify} from 'node:util';
 import {type diffApi, type GitDiffStatus} from '../diff-api.js';
 
@@ -39,6 +39,7 @@ import {type diffApi, type GitDiffStatus} from '../diff-api.js';
  * silently blank the pane, so both get a generous cap.
  */
 const gitMaxBuffer = maxDiffFileBytes * 4;
+const gitCommitPattern = /^[0-9a-f]+$/;
 
 /**
  * How many leading bytes get scanned for a NUL when deciding whether a file is binary. Same
@@ -57,8 +58,10 @@ const defaultFileMode = '100644';
 async function runGitText(
     folder: string,
     args: ReadonlyArray<string>,
-): Promise<string | undefined> {
+    options?: Readonly<{stdin: string}>,
+) {
     const result = await runCommand('git', [...args], {
+        ...options,
         cwd: folder,
         maxBuffer: gitMaxBuffer,
         env: readOnlyGitEnv,
@@ -106,7 +109,7 @@ async function runGitOrThrow(
         },
     ).catch((error: unknown) => extractErrorMessage(error));
     if (failure) {
-        throw new Error(`git ${args[0]} failed: ${failure}`);
+        throw new Error(`git ${args.find((arg) => !arg.startsWith('-'))} failed: ${failure}`);
     }
 }
 
@@ -141,21 +144,30 @@ const statusChangeKeys = {
 } as const satisfies Record<IndexSide, keyof StatusEntry>;
 
 /**
- * Parse `git status --porcelain=v1 -z`. Records are NUL-terminated `XY <path>`; a rename or copy
- * record is followed by one extra NUL-terminated field holding the original path.
+ * Parse `git status --porcelain=v1 -z`. Renames and copies in either column add a NUL-terminated
+ * original path after the status record. Working-tree renames expand into an addition and a
+ * deletion for the per-path actions.
  */
 function parseStatus(raw: string): StatusEntry[] {
     const records = raw
         .split('\0')
         .filter((record) => record)
         .values();
+    const renameOrCopyLetters = [
+        'R',
+        'C',
+    ];
     return Array.from(records, (record) => {
         const indexLetter = record.slice(0, 1);
         const worktreeLetter = record.slice(1, 2);
-        const isRenameOrCopy = indexLetter === 'R' || indexLetter === 'C';
-        return {
+        const hasStagedOriginal = renameOrCopyLetters.includes(indexLetter);
+        const originalPath =
+            hasStagedOriginal || renameOrCopyLetters.includes(worktreeLetter)
+                ? records.next().value
+                : undefined;
+        const entry: StatusEntry = {
             path: record.slice(3),
-            oldPath: isRenameOrCopy ? records.next().value : undefined,
+            oldPath: hasStagedOriginal ? originalPath : undefined,
             /**
              * `?` in the index column means untracked, which is an unstaged-only state — there is
              * nothing in the index to compare against yet.
@@ -165,33 +177,66 @@ function parseStatus(raw: string): StatusEntry[] {
                     ? undefined
                     : changeFromStatusLetter(indexLetter),
             unstagedChange:
-                worktreeLetter === ' ' ? undefined : changeFromStatusLetter(worktreeLetter),
+                worktreeLetter === ' '
+                    ? undefined
+                    : changeFromStatusLetter(worktreeLetter === 'R' ? 'A' : worktreeLetter),
         };
-    });
+        return worktreeLetter === 'R' && originalPath
+            ? [
+                  entry,
+                  {
+                      path: originalPath,
+                      oldPath: undefined,
+                      stagedChange: undefined,
+                      unstagedChange: GitFileChange.Deleted,
+                  },
+              ]
+            : entry;
+    }).flat();
 }
 
-async function readStatusEntries(folder: string) {
+async function readStatusEntries(folder: string, side?: IndexSide) {
     const status = await runGitText(folder, [
         'status',
         '--porcelain=v1',
         '-z',
-        '--untracked-files=all',
+        side === GitDiffSide.Staged ? '--untracked-files=no' : '--untracked-files=all',
     ]);
-    return parseStatus(status || '');
+    return status == undefined ? undefined : parseStatus(status);
 }
 
-async function readChangedPaths({folder, side}: Readonly<{folder: string; side: IndexSide}>) {
-    return filterMap(
-        await readStatusEntries(folder),
-        (entry) => entry[statusChangeKeys[side]] && entry.path,
-        check.isTruthy,
+async function readChangedEntries({folder, side}: Readonly<{folder: string; side: IndexSide}>) {
+    return (
+        (await readStatusEntries(folder, side))?.filter(
+            (entry) => entry[statusChangeKeys[side]] && entry.path,
+        ) || []
     );
 }
 
-/**
- * Parse `git diff --numstat -z`. Renames leave the path empty and put the old and new paths in the
- * next two NUL-separated fields. Binary files report `-` for both counts, which becomes `0`.
- */
+/** Renames put the old and new paths after an empty path in the numstat record. */
+function parseNumstatRecord(record: string, records: ArrayIterator<string>) {
+    const insertionsEnd = record.indexOf('\t');
+    const deletionsEnd = record.indexOf('\t', insertionsEnd + 1);
+    if (deletionsEnd < 0) {
+        return undefined;
+    }
+    const pathInRecord = record.slice(deletionsEnd + 1);
+    if (!pathInRecord) {
+        records.next();
+    }
+    const path = pathInRecord || records.next().value;
+    return path
+        ? ([
+              path,
+              {
+                  /** A binary file's numstat counts are both `-`. */
+                  insertions: Number(record.slice(0, insertionsEnd)) || 0,
+                  deletions: Number(record.slice(insertionsEnd + 1, deletionsEnd)) || 0,
+              },
+          ] as const)
+        : undefined;
+}
+
 function parseNumstat(
     raw: string,
 ): Partial<Record<string, {insertions: number; deletions: number}>> {
@@ -200,55 +245,12 @@ function parseNumstat(
         .filter((record) => record)
         .values();
     return typedObjectFromEntries(
-        Array.from(records, (record) => {
-            const [
-                insertionsRaw,
-                deletionsRaw,
-                ...pathParts
-            ] = record.split('\t');
-            const pathInRecord = pathParts.join('\t');
-            if (!pathInRecord) {
-                records.next();
-            }
-            const path = pathInRecord || records.next().value;
-            return path
-                ? ([
-                      path,
-                      {
-                          insertions: Number(insertionsRaw) || 0,
-                          deletions: Number(deletionsRaw) || 0,
-                      },
-                  ] as const)
-                : undefined;
-        }).filter(check.isTruthy),
+        Array.from(records, (record) => parseNumstatRecord(record, records)).filter(check.isTruthy),
     );
 }
 
 export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
-    const [
-        entries,
-        stagedNumstatRaw,
-        unstagedNumstatRaw,
-    ] = await Promise.all([
-        readStatusEntries(folder),
-        /** Git compares against an empty tree before the first commit when no commit is supplied. */
-        runGitText(folder, [
-            'diff',
-            '--numstat',
-            '-z',
-            '--no-renames',
-            '--cached',
-            '--',
-        ]),
-        runGitText(folder, [
-            'diff',
-            '--numstat',
-            '-z',
-            '--no-renames',
-            '--',
-        ]),
-    ]);
-
+    const entries = (await readStatusEntries(folder)) || [];
     if (!entries.length) {
         return {
             staged: [],
@@ -256,6 +258,39 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
             pullRequest: [],
         };
     }
+
+    function needsNumstat(side: IndexSide) {
+        return entries.some((entry) => {
+            const change = entry[statusChangeKeys[side]];
+            return !!change && change !== GitFileChange.Untracked;
+        });
+    }
+
+    const [
+        stagedNumstatRaw,
+        unstagedNumstatRaw,
+    ] = await Promise.all([
+        /** Git compares against an empty tree before the first commit when no commit is supplied. */
+        needsNumstat(GitDiffSide.Staged)
+            ? runGitText(folder, [
+                  'diff',
+                  '--numstat',
+                  '-z',
+                  '--no-renames',
+                  '--cached',
+                  '--',
+              ])
+            : undefined,
+        needsNumstat(GitDiffSide.Unstaged)
+            ? runGitText(folder, [
+                  'diff',
+                  '--numstat',
+                  '-z',
+                  '--no-renames',
+                  '--',
+              ])
+            : undefined,
+    ]);
 
     function filesForSide(side: IndexSide, counts: ReturnType<typeof parseNumstat>) {
         return filterMap(
@@ -284,25 +319,43 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
     };
 }
 
-/**
- * Parse `git diff --name-status -z`. Records are a status letter (with a similarity score after a
- * rename's `R`) then the path, and a rename's record carries its old path before its new one.
- */
-function parseNameStatus(raw: string) {
-    const fields = raw
+function parsePullRequestDiff(raw: string) {
+    const records = raw
         .split('\0')
-        .filter((field) => field)
+        .filter((record) => record)
         .values();
-    return Array.from(fields, (field) => {
-        const letter = field.slice(0, 1);
+    const entries = Array.from(records, (record) => {
+        if (/^[0-9-]/.test(record)) {
+            return {
+                count: parseNumstatRecord(record, records),
+            };
+        }
+        /** A raw header ends with the same letter and score that `--name-status` emits. */
+        const letter = record[record.lastIndexOf(' ') + 1] || '';
         const isRenameOrCopy = letter === 'R' || letter === 'C';
-        const oldPath = isRenameOrCopy ? fields.next().value : undefined;
+        const oldPath = isRenameOrCopy ? records.next().value : undefined;
         return {
-            path: fields.next().value || '',
-            oldPath,
-            change: changeFromStatusLetter(letter),
+            file: {
+                path: records.next().value || '',
+                oldPath,
+                change: changeFromStatusLetter(letter),
+            },
         };
     });
+    const counts = typedObjectFromEntries(filterMap(entries, ({count}) => count, check.isTruthy));
+    return filterMap(
+        entries,
+        ({file}) => {
+            return (
+                file && {
+                    ...file,
+                    insertions: counts[file.path]?.insertions ?? 0,
+                    deletions: counts[file.path]?.deletions ?? 0,
+                }
+            );
+        },
+        check.isTruthy,
+    );
 }
 
 /**
@@ -327,27 +380,34 @@ export async function getPullRequestStatus({
     folder,
     baseBranch,
 }: Readonly<{folder: string; baseBranch: string}>): Promise<GitDiffStatus> {
-    /** Each starts with `refs/`, so a branch name can't be read as an option. */
+    const refOutput =
+        /[\r\n]/.test(baseBranch) || baseBranch.includes('\0')
+            ? ''
+            : (await runGitText(
+                  folder,
+                  [
+                      'cat-file',
+                      '--batch-check=%(objectname)',
+                  ],
+                  {
+                      stdin: [
+                          'HEAD',
+                          `refs/remotes/origin/${baseBranch}`,
+                          `refs/heads/${baseBranch}`,
+                      ]
+                          .map((ref) => `${ref}^{commit}\n`)
+                          .join(''),
+                  },
+              )) || '';
+    /** A missing ref gets its own line ending in ` missing`, keeping the next result in place. */
     const [
         headCommit,
-        ...baseCommits
-    ] = await Promise.all(
-        [
-            'HEAD',
-            `refs/remotes/origin/${baseBranch}`,
-            `refs/heads/${baseBranch}`,
-        ].map(async (ref) => {
-            return (
-                await runGitText(folder, [
-                    'rev-parse',
-                    '--verify',
-                    '--quiet',
-                    `${ref}^{commit}`,
-                ])
-            )?.trim();
-        }),
-    );
-    const baseCommit = baseCommits.find(check.isTruthy);
+        remoteBaseCommit,
+        localBaseCommit,
+    ] = refOutput.split(/\r?\n/).map((line) => {
+        return gitCommitPattern.test(line) ? line : undefined;
+    });
+    const baseCommit = remoteBaseCommit || localBaseCommit;
     if (!baseCommit) {
         throw new Error(
             `Branch '${baseBranch}' isn't in this repo. Fetch it to see the PR's diff.`,
@@ -399,45 +459,53 @@ async function diffCommits({
     if (!mergeBase) {
         throw new Error(`This branch shares no history with '${baseBranch}'.`);
     }
+    const rawDiff = await readCommitDiffOutput(folder, [
+        '-z',
+        '--find-renames',
+        mergeBase,
+        headCommit,
+        '--',
+    ]);
+    if (rawDiff == undefined) {
+        throw new Error(`Failed to diff this branch against '${baseBranch}'.`);
+    }
+    return {
+        staged: [],
+        unstaged: [],
+        pullRequest: parsePullRequestDiff(rawDiff),
+        pullRequestBase: mergeBase,
+        pullRequestHead: headCommit,
+    } satisfies GitDiffStatus;
+}
+
+async function readCommitDiffOutput(folder: string, args: ReadonlyArray<string>) {
+    const combined = await runGitText(folder, [
+        'diff',
+        '--raw',
+        '--numstat',
+        ...args,
+    ]);
+    if (combined != undefined) {
+        return combined;
+    }
+
+    /** A missing blob can break numstat even though Git can still list the changed paths. */
     const [
-        nameStatusRaw,
-        numstatRaw,
+        nameStatus,
+        numstat,
     ] = await Promise.all([
         runGitText(folder, [
             'diff',
             '--name-status',
-            '-z',
-            '--find-renames',
-            mergeBase,
-            headCommit,
-            '--',
+            ...args,
         ]),
         runGitText(folder, [
             'diff',
             '--numstat',
-            '-z',
-            '--find-renames',
-            mergeBase,
-            headCommit,
-            '--',
+            ...args,
         ]),
     ]);
-    if (nameStatusRaw == undefined) {
-        throw new Error(`Failed to diff this branch against '${baseBranch}'.`);
-    }
-    const counts = parseNumstat(numstatRaw || '');
-    return {
-        staged: [],
-        unstaged: [],
-        pullRequest: parseNameStatus(nameStatusRaw).map((file) => {
-            return {
-                ...file,
-                insertions: counts[file.path]?.insertions ?? 0,
-                deletions: counts[file.path]?.deletions ?? 0,
-            };
-        }),
-        pullRequestBase: mergeBase,
-    } satisfies GitDiffStatus;
+    return nameStatus == undefined ? undefined : nameStatus + (numstat || '');
 }
 
 /**
@@ -520,20 +588,22 @@ type SidePaths = {
 
 /**
  * The two things a diff of `side` compares. Staged is `HEAD` → index, unstaged is index → working
- * tree, and pull request is `baseCommit` → `HEAD`. A rename only needs its pre-rename path on the
- * sides that start from a commit, because the index already holds the file under its new name by
- * the time the worktree diff is taken.
+ * tree, and pull request is `baseCommit` → `headCommit`. A rename only needs its pre-rename path on
+ * the sides that start from a commit, because the index already holds the file under its new name
+ * by the time the worktree diff is taken.
  */
 function specsForSide({
     path,
     oldPath,
     side,
     baseCommit,
+    headCommit,
 }: Readonly<{
     path: string;
     oldPath: string | undefined;
     side: GitDiffSide;
     baseCommit: string | undefined;
+    headCommit?: string | undefined;
 }>): SidePaths {
     const bySide: Readonly<Record<GitDiffSide, () => SidePaths>> = {
         [GitDiffSide.Staged]() {
@@ -550,13 +620,16 @@ function specsForSide({
         },
         [GitDiffSide.PullRequest]() {
             /** Checked because it lands in front of a `git show` argument. */
-            if (!baseCommit || !/^[0-9a-f]+$/.test(baseCommit)) {
+            if (!baseCommit || !gitCommitPattern.test(baseCommit)) {
                 throw new Error('A pull request diff needs the commit it compares against.');
+            } else if (headCommit && !gitCommitPattern.test(headCommit)) {
+                throw new Error('A pull request diff needs a valid head commit.');
+            } else {
+                return {
+                    oldSpec: `${baseCommit}:${oldPath || path}`,
+                    newSpec: `${headCommit || 'HEAD'}:${path}`,
+                };
             }
-            return {
-                oldSpec: `${baseCommit}:${oldPath || path}`,
-                newSpec: `HEAD:${path}`,
-            };
         },
     };
     return bySide[side]();
@@ -577,12 +650,14 @@ async function readSideBuffers({
     oldPath,
     side,
     baseCommit,
+    headCommit,
 }: Readonly<{
     folder: string;
     path: string;
     oldPath: string | undefined;
     side: GitDiffSide;
     baseCommit: string | undefined;
+    headCommit?: string | undefined;
 }>): Promise<{oldBuffer: Buffer; newBuffer: Buffer}> {
     const workingPath = resolveRepoPath({
         folder,
@@ -603,6 +678,7 @@ async function readSideBuffers({
         oldPath,
         side,
         baseCommit,
+        headCommit,
     });
     const [
         oldBuffer,
@@ -626,9 +702,20 @@ async function readSideBuffers({
     };
 }
 
-/** Counted on the buffer rather than a decoded string so a multi-megabyte blob isn't decoded twice. */
-function countLines(buffer: Readonly<Buffer>): number {
-    return buffer.reduce((count, byte) => (byte === newlineByte ? count + 1 : count), 1);
+/** A final newline leaves an empty line that counts toward the limit. */
+function exceedsLineLimit(buffer: Readonly<Buffer>) {
+    if (buffer.byteLength < maxDiffFileLines) {
+        return false;
+    }
+    let offset = 0;
+    for (let newlineCount = 0; newlineCount < maxDiffFileLines; newlineCount++) {
+        const newline = buffer.indexOf(newlineByte, offset);
+        if (newline < 0) {
+            return false;
+        }
+        offset = newline + 1;
+    }
+    return true;
 }
 
 /**
@@ -725,6 +812,7 @@ export async function getDiffFileContents(
         ...params,
         oldPath: params.oldPath || undefined,
         baseCommit: params.baseCommit || undefined,
+        headCommit: params.headCommit || undefined,
     });
 
     const extension = extractExtension(params.path).extension.toLowerCase();
@@ -754,12 +842,13 @@ export async function getDiffFileContents(
 
     const binary =
         binaryExtensions.includes(extension) || looksBinary(oldBuffer) || looksBinary(newBuffer);
-    const tooLarge =
-        oldBuffer.byteLength > maxDiffFileBytes ||
-        newBuffer.byteLength > maxDiffFileBytes ||
-        countLines(oldBuffer) > maxDiffFileLines ||
-        countLines(newBuffer) > maxDiffFileLines;
-    const withheld = binary || (tooLarge && !params.allowLarge);
+    const withheld =
+        binary ||
+        (!params.allowLarge &&
+            (oldBuffer.byteLength > maxDiffFileBytes ||
+                newBuffer.byteLength > maxDiffFileBytes ||
+                exceedsLineLimit(oldBuffer) ||
+                exceedsLineLimit(newBuffer)));
 
     return {
         oldContent: withheld ? '' : oldBuffer.toString('utf8'),
@@ -770,65 +859,178 @@ export async function getDiffFileContents(
     };
 }
 
-/** Moves one file across the index, away from the side it's on. */
-const moveFileFromSide: Readonly<
-    Record<IndexSide, (params: Readonly<{folder: string; path: string}>) => Promise<void>>
+/** Moves a change across the index, including both paths of a rename. */
+const movePathsFromSide: Readonly<
+    Record<
+        IndexSide,
+        (params: Readonly<{folder: string; paths: ReadonlyArray<string>}>) => Promise<void>
+    >
 > = {
-    async [GitDiffSide.Unstaged]({folder, path}) {
+    async [GitDiffSide.Unstaged]({folder, paths}) {
         /** `-A` is what makes this also stage a deletion rather than only content changes. */
         await runGitOrThrow(folder, [
+            '--literal-pathspecs',
             'add',
             '-A',
             '--',
-            path,
+            ...paths,
         ]);
     },
-    async [GitDiffSide.Staged]({folder, path}) {
+    async [GitDiffSide.Staged]({folder, paths}) {
+        const restore = runGitOrThrow(folder, [
+            '--literal-pathspecs',
+            'restore',
+            '--staged',
+            '--',
+            ...paths,
+        ]);
+        /** A rename has a HEAD entry for its original path. */
+        if (paths.length > 1) {
+            await restore;
+            return;
+        }
         /**
          * `restore --staged` needs a HEAD to restore the index entry from. In a repo with no
          * commits yet there is none, and dropping the index entry entirely is the equivalent
          * operation.
          */
-        await runGitOrThrow(folder, [
-            'restore',
-            '--staged',
-            '--',
-            path,
-        ]).catch(async () => {
+        await restore.catch(async () => {
             await runGitOrThrow(folder, [
+                '--literal-pathspecs',
                 'rm',
                 '--cached',
                 '--force',
                 '--',
-                path,
+                ...paths,
             ]);
         });
     },
 };
 
-export async function setFileStaged({
+function pathsForChange(entry: Readonly<StatusEntry>, side: IndexSide) {
+    return entry[statusChangeKeys[side]] === GitFileChange.Renamed && entry.oldPath
+        ? [
+              entry.path,
+              entry.oldPath,
+          ]
+        : [
+              entry.path,
+          ];
+}
+
+async function readFileRestorePaths({folder, path}: Readonly<{folder: string; path: string}>) {
+    const entries = await readStatusEntries(folder, GitDiffSide.Staged);
+    if (!entries) {
+        throw new Error('Could not read Git status before restoring file changes.');
+    }
+    const entry = entries.find(({path: changedPath, stagedChange}) => {
+        return stagedChange && resolve(folder, changedPath) === resolve(folder, path);
+    });
+    return entry ? pathsForChange(entry, GitDiffSide.Staged) : [path];
+}
+
+async function moveIndexPaths({
     folder,
-    path,
+    paths,
     side,
-}: Readonly<{folder: string; path: string; side: GitDiffSide}>): Promise<void> {
+}: Readonly<{folder: string; paths: ReadonlyArray<string>; side: IndexSide}>) {
     if (
-        !resolveRepoPath({
-            folder,
-            repoRelativePath: path,
+        paths.some((path) => {
+            return !resolveRepoPath({
+                folder,
+                repoRelativePath: path,
+            });
         })
     ) {
         throw new Error('Refusing to stage a path outside the repo.');
     }
-    assertIndexSide(side);
-    await moveFileFromSide[side]({
+    await movePathsFromSide[side]({
         folder,
-        path,
+        paths,
     });
 }
 
+export async function setFileStaged({
+    folder,
+    path,
+    side,
+}: Readonly<PluginCallRequest<typeof diffApi, 'stageFile'>>) {
+    assertIndexSide(side);
+    await moveIndexPaths({
+        folder,
+        paths:
+            side === GitDiffSide.Staged
+                ? await readFileRestorePaths({
+                      folder,
+                      path,
+                  })
+                : [path],
+        side,
+    });
+}
+
+async function readPathStats(path: string) {
+    try {
+        return await lstat(path);
+    } catch (error) {
+        if (!hasErrorCode(error, 'ENOENT') && !hasErrorCode(error, 'ENOTDIR')) {
+            throw error;
+        }
+        return undefined;
+    }
+}
+
+async function checkRenameSource({
+    folder,
+    originalPath,
+    renamedPath,
+}: Readonly<{folder: string; originalPath: string; renamedPath: string}>) {
+    const originalAbsolutePath = resolveRepoPath({
+        folder,
+        repoRelativePath: originalPath,
+    });
+    if (!originalAbsolutePath) {
+        throw new Error('Refusing to restore a path outside the repo.');
+    }
+    const root = resolve(folder);
+    for (let parent = dirname(originalAbsolutePath); parent !== root; parent = dirname(parent)) {
+        const info = await readPathStats(parent);
+        if (info && !info.isDirectory()) {
+            throw new Error(
+                `Cannot restore ${originalPath} because ${relative(root, parent)} occupies a parent directory.`,
+            );
+        }
+    }
+
+    const info = await readPathStats(originalAbsolutePath);
+    if (!info) {
+        return false;
+    } else if (
+        /** On a case-insensitive filesystem, the old spelling can resolve to the renamed file. */
+        !info.isDirectory() &&
+        originalAbsolutePath.toLowerCase() === resolve(folder, renamedPath).toLowerCase() &&
+        (await runGitText(folder, [
+            '--literal-pathspecs',
+            '-c',
+            'core.ignoreCase=false',
+            'ls-files',
+            '--others',
+            '-z',
+            '--',
+            originalPath,
+        ])) === ''
+    ) {
+        return true;
+    } else {
+        throw new Error(
+            `Cannot discard the rename because its original path ${originalPath} already exists.`,
+        );
+    }
+}
+
 /**
- * Throw away one file's changes on both sides of the index at once. Three cases, decided by where
- * the file exists:
+ * Throw away one file's changes on both sides of the index at once. Restores both paths of a staged
+ * rename if its original location is clear.
  *
  * - In `HEAD`: one `restore` puts both the index entry and the working tree copy back.
  * - Only in the index (a staged new file): drop the index entry, then delete the file — there is no
@@ -838,27 +1040,54 @@ export async function setFileStaged({
 export async function discardFileChanges({
     folder,
     path,
-}: Readonly<{folder: string; path: string}>): Promise<void> {
+}: Readonly<PluginCallRequest<typeof diffApi, 'discardFile'>>) {
     const absolutePath = resolveRepoPath({
         folder,
         repoRelativePath: path,
     });
     if (!absolutePath) {
         throw new Error('Refusing to discard a path outside the repo.');
-    } else if (
-        await blobExists({
+    }
+    const paths = await readFileRestorePaths({
+        folder,
+        path,
+    });
+    const originalPath = paths[1];
+    const aliasedOriginalPath =
+        originalPath &&
+        (await checkRenameSource({
+            folder,
+            originalPath,
+            renamedPath: path,
+        }))
+            ? originalPath
+            : undefined;
+    if (
+        originalPath ||
+        (await blobExists({
             folder,
             spec: `HEAD:${path}`,
-        })
+        }))
     ) {
         await runGitOrThrow(folder, [
+            '--literal-pathspecs',
             'restore',
             '--staged',
-            '--worktree',
+            ...(aliasedOriginalPath ? [] : ['--worktree']),
             '--source=HEAD',
             '--',
-            path,
+            ...paths,
         ]);
+        /** Git can delete the restored file when both worktree paths resolve to the same file. */
+        if (aliasedOriginalPath) {
+            await runGitOrThrow(folder, [
+                '--literal-pathspecs',
+                'restore',
+                '--worktree',
+                '--',
+                aliasedOriginalPath,
+            ]);
+        }
         return;
     }
     if (
@@ -868,6 +1097,7 @@ export async function discardFileChanges({
         })
     ) {
         await runGitOrThrow(folder, [
+            '--literal-pathspecs',
             'rm',
             '--cached',
             '--force',
@@ -890,14 +1120,14 @@ export async function setSideStaged({
     side,
 }: Readonly<{folder: string; side: GitDiffSide}>): Promise<void> {
     assertIndexSide(side);
-    const paths = await readChangedPaths({
+    const entries = await readChangedEntries({
         folder,
         side,
     });
-    await awaitedForEach(paths, async (path) => {
-        await setFileStaged({
+    await awaitedForEach(entries, async (entry) => {
+        await moveIndexPaths({
             folder,
-            path,
+            paths: pathsForChange(entry, side),
             side,
         });
     });
@@ -943,11 +1173,11 @@ async function discardUnstagedFileChanges({
  * the same `index.lock` reason {@link setSideStaged} is.
  */
 export async function discardUnstagedChanges(folder: string): Promise<void> {
-    const paths = await readChangedPaths({
+    const entries = await readChangedEntries({
         folder,
         side: GitDiffSide.Unstaged,
     });
-    await awaitedForEach(paths, async (path) => {
+    await awaitedForEach(entries, async ({path}) => {
         await discardUnstagedFileChanges({
             folder,
             path,

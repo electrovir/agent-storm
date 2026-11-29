@@ -177,11 +177,15 @@ export const VirDiffPane = defineAppElement<{
             }),
         });
     },
-    cleanup({state}) {
+    cleanup({state, updateState}) {
         state.stopThemeListener?.();
         if (state.refreshTimer) {
             clearInterval(state.refreshTimer);
         }
+        updateState({
+            armedFolder: undefined,
+            refreshTimer: undefined,
+        });
     },
     render({inputs, state, updateState, dispatch, events}) {
         const isMobile = inputs.screenSize === ScreenSize.Mobile;
@@ -288,8 +292,8 @@ export const VirDiffPane = defineAppElement<{
                 ${listen(VirDiffFileMenu.events.fileSelect, async (event) => {
                     await controller.selectFile(event.detail);
                 })}
-                ${listen(VirDiffFileMenu.events.reviewToggle, (event) => {
-                    controller.toggleReview(event.detail);
+                ${listen(VirDiffFileMenu.events.reviewToggle, async (event) => {
+                    await controller.toggleReview(event.detail);
                 })}
             ></${VirDiffToolbar}>
         `;
@@ -301,6 +305,7 @@ export const VirDiffPane = defineAppElement<{
                       folder: inputs.folder,
                       side: state.reviewSide,
                       baseCommit: state.status?.pullRequestBase ?? undefined,
+                      headCommit: state.status?.pullRequestHead ?? undefined,
                       files: state.status?.[statusFilesKeys[state.reviewSide]] ?? [],
                       hideWhitespace: diffSettings.hideWhitespace,
                       unified,
@@ -596,8 +601,8 @@ export const VirDiffPane = defineAppElement<{
                           ${listen(VirDiffFileSection.events.unstagedDiscard, async () => {
                               await controller.onDiscardUnstaged();
                           })}
-                          ${listen(VirDiffFileSection.events.reviewToggle, (event) => {
-                              controller.toggleReview(event.detail);
+                          ${listen(VirDiffFileSection.events.reviewToggle, async (event) => {
+                              await controller.toggleReview(event.detail);
                           })}
                           ${listen(VirDiffFileSection.events.collapseChange, (event) => {
                               const changedSides = {

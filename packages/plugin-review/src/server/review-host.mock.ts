@@ -13,6 +13,7 @@ export const testReviewHost: PluginServerHost = {
     loadSettings: throwUnmocked,
     loadFolderSettings: throwUnmocked,
     listFolders: throwUnmocked,
+    findRequestUser: throwUnmocked,
     isFolderBusyInPlugins: throwUnmocked,
     listenToNewFolderPrs: throwUnmocked,
     listenToFolderPrChanges: throwUnmocked,

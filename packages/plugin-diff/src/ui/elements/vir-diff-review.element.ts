@@ -19,6 +19,7 @@ export const VirDiffReview = defineAppElement<{
     side: GitDiffSide;
     /** The status's `pullRequestBase`, which a pull request side's files are read against. */
     baseCommit: string | undefined;
+    headCommit: string | undefined;
     files: ReadonlyArray<GitDiffFile>;
     hideWhitespace: boolean;
     unified: boolean;
@@ -137,11 +138,20 @@ export const VirDiffReview = defineAppElement<{
         const commentsByPath = groupArrayBy(inputs.reviewComments, ({path}) => {
             return JSON.stringify(path);
         });
-        /** Keyed by path so a file leaving the list can't hand its mounted editor to the next one. */
+        /** A partially staged file can have a different diff for the same path on each side. */
         return html`
             ${repeat(
                 inputs.files,
-                (file) => file.path,
+                (file) => {
+                    return JSON.stringify([
+                        inputs.folder,
+                        inputs.side,
+                        inputs.baseCommit,
+                        inputs.headCommit,
+                        file.path,
+                        file.oldPath,
+                    ]);
+                },
                 (file, index) => {
                     const nextPath = inputs.files.at(index + 1)?.path;
                     return html`
@@ -149,6 +159,7 @@ export const VirDiffReview = defineAppElement<{
                             folder: inputs.folder,
                             side: inputs.side,
                             baseCommit: inputs.baseCommit,
+                            headCommit: inputs.headCommit,
                             file,
                             scrollRoot: host,
                             scrollRootHeight: state.height,

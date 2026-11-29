@@ -46,6 +46,7 @@ export const VirDiffReviewFile = defineAppElement<{
     side: GitDiffSide;
     /** The status's `pullRequestBase`, which a pull request side's files are read against. */
     baseCommit: string | undefined;
+    headCommit: string | undefined;
     file: GitDiffFile;
     /** The scrolling ancestor, which is what "near the screen" is measured against. */
     scrollRoot: Element;
@@ -223,6 +224,7 @@ export const VirDiffReviewFile = defineAppElement<{
                     oldPath: file.oldPath ?? undefined,
                     side: inputs.side,
                     baseCommit: inputs.baseCommit,
+                    headCommit: inputs.headCommit,
                     allowLarge: false,
                 })
                 .then(
