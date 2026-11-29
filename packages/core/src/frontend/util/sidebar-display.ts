@@ -97,6 +97,10 @@ export function getPrRingDisplay(folder: Readonly<FolderInfo>) {
         !!folder.prUrl &&
         !finishedPrStatuses[folder.prStatus] &&
         (folder.git.dirty || folder.git.notPushed);
+    const statusTooltip =
+        folder.prStatus === PrStatus.AwaitingOtherReviews && folder.prAwaitedReviewerCount
+            ? `PR is waiting on ${folder.prAwaitedReviewerCount} other ${folder.prAwaitedReviewerCount === 1 ? 'reviewer' : 'reviewers'}.`
+            : prStatusTooltips[folder.prStatus];
 
     return {
         showsLocalChanges,
@@ -104,11 +108,11 @@ export function getPrRingDisplay(folder: Readonly<FolderInfo>) {
         tooltip: showsLocalChanges
             ? [
                   localChangesTooltip,
-                  prStatusTooltips[folder.prStatus],
+                  statusTooltip,
               ]
                   .filter(Boolean)
                   .join(' ')
-            : prStatusTooltips[folder.prStatus],
+            : statusTooltip,
     };
 }
 

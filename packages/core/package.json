@@ -21,6 +21,7 @@
     "type": "module",
     "exports": {
         "./build": "./src/build/index.ts",
+        "./charts": "./src/charts/index.ts",
         "./frontend": "./src/frontend/index.ts",
         "./server": "./src/server/index.ts"
     },
@@ -38,6 +39,8 @@
         "@augment-vir/common": "^32.7.1",
         "@augment-vir/web": "^32.7.1",
         "@rest-vir/api": "^2.5.0",
+        "auth-vir": "^6.2.0",
+        "chart.js": "^4.6.1",
         "date-vir": "^9.4.1",
         "element-book": "^27.0.4",
         "object-shape-tester": "^6.15.3",

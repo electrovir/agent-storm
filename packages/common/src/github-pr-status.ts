@@ -50,6 +50,9 @@ export const openPrNodeShape = defineShape({
     viewerLatestReviewRequest: nullableShape({
         id: '',
     }),
+    reviewRequests: {
+        totalCount: 0,
+    },
     viewerDidAuthor: false,
     reviewThreads: {
         nodes: [
@@ -87,6 +90,54 @@ export function parseInsertedCodeOwners(body: string) {
         .join('\n');
     return removeDuplicates(
         Array.from(ownerLines.matchAll(/@[\w-]+/g)).map((tag) => tag[0].slice(1)),
+    );
+}
+
+type ReviewedPr = Readonly<
+    Overwrite<
+        Pick<OpenPrNode, 'body' | 'author'>,
+        {
+            latestOpinionatedReviews: Readonly<{
+                nodes: ReadonlyArray<OpenPrNode['latestOpinionatedReviews']['nodes'][number]>;
+            }>;
+        }
+    >
+>;
+
+/** Pull-request-vir skips the author's own rules and counts only approvals. */
+function listUnapprovedCodeOwners({body, author, latestOpinionatedReviews}: ReviewedPr) {
+    return (parseInsertedCodeOwners(body) || []).filter((owner) => {
+        return (
+            owner.toLowerCase() !== author?.login.toLowerCase() &&
+            !latestOpinionatedReviews.nodes.some((review) => {
+                return (
+                    review.state === RawReviewState.Approved &&
+                    review.author?.login.toLowerCase() === owner.toLowerCase()
+                );
+            })
+        );
+    });
+}
+
+/**
+ * How many reviewers the PR still waits on: the larger of its open review requests, the viewer's
+ * own included, and its code owners who haven't approved. Code owners usually have a review request
+ * too, so the two mostly overlap, but only the request count is fetched, so code owners can't be
+ * matched against the requests.
+ */
+export function countAwaitedReviewers({
+    body,
+    author,
+    latestOpinionatedReviews,
+    reviewRequests,
+}: Readonly<ReviewedPr & Pick<OpenPrNode, 'reviewRequests'>>) {
+    return Math.max(
+        reviewRequests.totalCount,
+        listUnapprovedCodeOwners({
+            body,
+            author,
+            latestOpinionatedReviews,
+        }).length,
     );
 }
 
@@ -140,18 +191,11 @@ export function toOpenPrStatus({
     const hasUnresolvedThread = reviewThreads.nodes.some((thread) => !thread.isResolved);
     const isViewerSignedOff = viewerDidAuthor || viewerVerdict === PrStatus.Approved;
     const isViewerDone = isViewerSignedOff && !hasUnresolvedThread;
-    /** Pull-request-vir skips the author's own rules and counts only approvals. */
-    const hasUnapprovedCodeOwner = (parseInsertedCodeOwners(body) || []).some((owner) => {
-        return (
-            owner.toLowerCase() !== author?.login.toLowerCase() &&
-            !reviews.some((review) => {
-                return (
-                    review.state === RawReviewState.Approved &&
-                    review.author?.login.toLowerCase() === owner.toLowerCase()
-                );
-            })
-        );
-    });
+    const hasUnapprovedCodeOwner = !!listUnapprovedCodeOwners({
+        body,
+        author,
+        latestOpinionatedReviews,
+    }).length;
     /**
      * `CLEAN` only means GitHub would allow the merge, which it does with the viewer's review
      * request still open when the repo doesn't require reviews.

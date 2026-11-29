@@ -15,7 +15,7 @@ import {type ViraIconSvg, type ViraMenuItemEntry, type ViraThemeClient} from 'vi
 import {type FolderDataObservable} from './folder-data.js';
 import {type FolderSessionsObservable} from './folder-sessions.js';
 import {type KeyboardShortcut, type ShortcutAction} from './keyboard-shortcuts.js';
-import {type Setting} from './local-storage-client.js';
+import {type HourCycle, type Setting} from './local-storage-client.js';
 import {type PaneRestartsObservable} from './pane-restarts.js';
 import {type PluginRegistryObservable} from './plugin-registry.js';
 import {
@@ -43,6 +43,8 @@ export enum SettingsSection {
     Notifications = 'notifications',
     Forges = 'forges',
     Maintenance = 'maintenance',
+    Account = 'account',
+    Users = 'users',
 }
 
 /**
@@ -141,6 +143,8 @@ export function createSettingsTarget<Details>({
  */
 export type AppContext = Readonly<{
     screenSize: ScreenSize;
+    /** This browser's Clock setting, for `formatLocalTime`. */
+    hourCycle: HourCycle | undefined;
     folderData: FolderDataObservable;
     themeClient: Readonly<ViraThemeClient>;
     /**
@@ -274,6 +278,11 @@ export type ActivityDefinition<State = undefined> = Readonly<{
         createState(): State;
         /** Shown after the label once known, like the number of PRs waiting on review. */
         findCount(params: ActivityParams<State>): number | undefined;
+        /**
+         * Which of the {@link PaneAttention} values of tabs in the pane groups of `scope`, as passed
+         * to `VirPaneGroup`, mark the activity's tab. Omitted, none do.
+         */
+        findShownPaneAttentions(scope: string | undefined): ReadonlyArray<PaneAttention>;
         /** Where the activity goes when opened with nothing selected: what it last had selected. */
         findRestoredSubPaths(params: ActivityParams<State>): ReadonlyArray<string> | undefined;
         /** Where to go instead when `subPaths` can't be valid. Pushed, so Back returns to it. */
@@ -450,6 +459,12 @@ export type NewTabEntry<TabStateShape extends Shape = typeof noTabStateShape> = 
 /** The `tabStateShape` of a pane whose tabs keep no state of their own. */
 export const noTabStateShape = defineShape({});
 
+/** What a pane's tab waits on the user for, from most to least urgent. */
+export enum PaneAttention {
+    Question = 'question',
+    NewReply = 'newReply',
+}
+
 /** Which end of its group a pane's default tab goes at. */
 export enum DefaultTabPosition {
     Start = 'start',
@@ -514,6 +529,16 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
                 context: AppContext;
             }>,
         ): HtmlInterpolation;
+        /**
+         * Marks the tab's activity in the strip left of the sidebar, whether or not the tab is
+         * open.
+         */
+        findAttention(
+            params: Readonly<{
+                tabState: Readonly<TabStateShape['runtimeType']>;
+                context: AppContext;
+            }>,
+        ): PaneAttention | undefined;
         /** Extra entries in the tab's right-click menu, between Rename and Close. */
         menuEntries(
             params: Readonly<{

@@ -41,6 +41,7 @@ export async function applyPluginPrStatusOverrides({
     owner: string;
     repoName: string;
     branchName: string;
+    url?: string | undefined;
 }>) {
     return await getObjectTypedValues(pluginFolderHooks.byPluginId).reduce(
         async (previous, hooks) => {

@@ -197,8 +197,8 @@ async function printPendingAuthSecret() {
     }
     log.info(
         [
-            `auth secret: ${secret}`,
-            'Save this. Agent Storm only keeps its hash, so it is not shown again.',
+            `setup code: ${secret}`,
+            'Enter it in the app to create the first admin account. It is not shown again.',
         ].join('\n'),
     );
     await rm(pendingAuthSecretPath, {

@@ -49,14 +49,14 @@ function sendReport({
     silentMilliseconds: number;
     isOngoing: boolean;
 }>) {
-    if (!ping.secret) {
+    if (!ping.csrfToken) {
         return;
     }
     void fetch(`${ping.backendUrl}/client-freeze`, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${ping.secret}`,
+            [ping.csrfHeaderName]: ping.csrfToken,
         },
         body: JSON.stringify({
             ...ping.activity,

@@ -1,0 +1,46 @@
+generator client {
+    provider = "prisma-client"
+    output   = "../src/generated"
+    previewFeatures = ["strictUndefinedChecks"]
+}
+
+generator shapes {
+    provider = "prisma-shapes"
+    output   = "../src/generated"
+}
+
+generator brandedFields {
+    provider = "prisma-branded-fields"
+    output   = "../src/generated"
+}
+
+generator blockOrThrow {
+    provider = "prisma-block-or-throw"
+    output   = "../src/generated"
+}
+
+datasource db {
+    provider = "sqlite"
+}
+
+enum UserRole {
+    Admin
+    Restricted
+}
+
+model User {
+    id                 String    @id @default(cuid(2))
+    createdAt          DateTime  @default(now())
+    updatedAt          DateTime  @default(now()) @updatedAt
+    deactivatedAt      DateTime?
+    username           String
+    /// Lowercased `username`, which login and the active-username check match against.
+    normalizedUsername String
+    /// The auth-vir password hash.
+    password           String
+    role               UserRole
+    /// Logins that started before this are logged out. Set whenever the password changes.
+    sessionsResetAt    DateTime?
+
+    @@index([normalizedUsername])
+}

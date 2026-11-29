@@ -26,7 +26,7 @@
         "build": "virmator frontend build",
         "compile": "virmator compile",
         "docs": "virmator docs",
-        "start": "virmator frontend",
+        "start": "virmator frontend build --watch",
         "test": "virmator test web",
         "test:docs": "virmator docs check",
         "test:update": "npm test update"

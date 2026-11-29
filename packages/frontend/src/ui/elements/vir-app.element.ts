@@ -3,10 +3,12 @@ import {
     applyThemeMode,
     applyTypography,
     createFolderData,
+    createHourCycleObservable,
     createPaneRestarts,
     createPluginRegistry,
     createUiLayout,
     defineAppElement,
+    installChunkErrorReload,
     installClientErrorLog,
     installClientPerfLog,
     isSettingsShortcut,
@@ -39,6 +41,7 @@ import {VirMobileSidebar} from './vir-mobile-sidebar.element.js';
 import {VirNotificationToasts} from './vir-notification-toasts.element.js';
 
 installClientErrorLog();
+installChunkErrorReload();
 installClientPerfLog();
 startUserInputReports();
 
@@ -92,6 +95,7 @@ export const VirApp = defineAppElement()({
              */
             screenSize: ScreenSize.Desktop as ScreenSize,
             themeClient,
+            hourCycle: createHourCycleObservable(),
             settingsTarget: new Observable<SettingsTarget>({
                 defaultValue: {
                     section: SettingsSection.General,
@@ -242,6 +246,7 @@ export const VirApp = defineAppElement()({
         state.folderData.destroy();
         state.uiLayout.destroy();
         state.plugins.destroy();
+        state.hourCycle.destroy();
     },
     render({state}) {
         if (state.route.paths[0] === bookRouteBase) {
@@ -263,6 +268,7 @@ export const VirApp = defineAppElement()({
 
         const context: AppContext = {
             screenSize: state.screenSize,
+            hourCycle: state.hourCycle.value,
             folderData: state.folderData,
             themeClient: state.themeClient,
             navigate(paths) {

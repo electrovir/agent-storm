@@ -2,32 +2,27 @@
 
 /**
  * Sweeps up orphan processes from any prior `npm start` of the same instance (see
- * {@link killPriorInstances}), then spawns runstorm with the backend (rest-vir + Fastify) and
- * frontend (vite dev server) ports injected as env vars. Both processes see the same ports so they
- * can talk to each other.
+ * {@link killPriorInstances}), then spawns runstorm with the backend (rest-vir + Fastify) and a
+ * frontend watch build, which writes a production build to the folder the backend serves on every
+ * change.
  *
- * Honored env (overrides the fixed default ports): BACKEND_PORT port the backend listens on
- * FRONTEND_PORT port vite serves the frontend on. AGENT_STORM_INSTANCE and AGENT_STORM_DATA_DIR
- * (see `InstanceEnvVar`) run a separate instance with its own pty daemon and files; a named
- * instance must also set both ports.
- *
- * Always exported into the child env (consumed by the workspaces): BACKEND_PORT read by
- * packages/server/src/index.ts and packages/frontend/configs/vite.config.ts (inlined into the
- * `VITE_INJECTED_DATA` global so packages/core/src/frontend/util/global-data.ts can read it at
- * boot) FRONTEND_PORT read by packages/server/src/index.ts (CORS origin guard) and
- * packages/frontend/configs/vite.config.ts (vite's listen port)
+ * Honored env: BACKEND_PORT, the port the backend listens on. AGENT_STORM_INSTANCE and
+ * AGENT_STORM_DATA_DIR (see `InstanceEnvVar`) run a separate instance with its own pty daemon and
+ * files; a named instance must also set the port.
  */
 import {
     findBuiltInPluginDir,
+    frontendDir,
     monorepoRoot,
     runstormCliPath,
+    sqliteWorkerPath,
 } from '@agent-storm/server/src/file-paths.js';
 import {filterMap, log} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {defaultPorts, PortEnvVar, readEnvPort} from 'agent-storm';
 import {defaultUserDataDir, InstanceEnvVar, instanceName, userDataDir} from 'agent-storm-util';
 import {spawn, spawnSync} from 'node:child_process';
-import {buildBuiltInPlugins} from './built-in-plugin-build.js';
+import {buildBuiltInPlugins, buildServerSqliteWorker} from './built-in-plugin-build.js';
 
 type Signals = NodeJS.Signals;
 
@@ -193,16 +188,13 @@ function killPriorInstances(): void {
 }
 
 const backendPort = readEnvPort(PortEnvVar.Backend) ?? defaultPorts[PortEnvVar.Backend];
-const frontendPort = readEnvPort(PortEnvVar.Frontend) ?? defaultPorts[PortEnvVar.Frontend];
 
 if (
     instanceName &&
-    (backendPort === defaultPorts[PortEnvVar.Backend] ||
-        frontendPort === defaultPorts[PortEnvVar.Frontend] ||
-        userDataDir === defaultUserDataDir)
+    (backendPort === defaultPorts[PortEnvVar.Backend] || userDataDir === defaultUserDataDir)
 ) {
     throw new Error(
-        `Instance "${instanceName}" would share ports or ${defaultUserDataDir} with the default instance. Set ${PortEnvVar.Backend}, ${PortEnvVar.Frontend}, and ${InstanceEnvVar.DataDir} to values of its own.`,
+        `Instance "${instanceName}" would share a port or ${defaultUserDataDir} with the default instance. Set ${PortEnvVar.Backend} and ${InstanceEnvVar.DataDir} to values of its own.`,
     );
 }
 
@@ -218,16 +210,17 @@ if (
 const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
     [PortEnvVar.Backend]: String(backendPort),
-    [PortEnvVar.Frontend]: String(frontendPort),
     [InstanceEnvVar.Name]: instanceName,
     [InstanceEnvVar.DataDir]: userDataDir,
+    /** Read by `packages/frontend/configs/vite.config.ts`. */
+    AGENT_STORM_FRONTEND_DIR: frontendDir,
 };
 
 const instanceLabel = instanceName ? ` instance "${instanceName}"` : '';
 
 log.faint(
-    `agent-storm${instanceLabel}: backend=${backendPort} frontend=${frontendPort} data=${userDataDir}` +
-        ' (override with BACKEND_PORT / FRONTEND_PORT / AGENT_STORM_INSTANCE / AGENT_STORM_DATA_DIR env vars)',
+    `agent-storm${instanceLabel}: port=${backendPort} data=${userDataDir}` +
+        ' (override with BACKEND_PORT / AGENT_STORM_INSTANCE / AGENT_STORM_DATA_DIR env vars)',
 );
 
 /**
@@ -263,10 +256,13 @@ const supervisor = (
     } satisfies Record<OperatingSystem, {shell: string; supervise: (command: string) => string}>
 )[currentOperatingSystem];
 
-await buildBuiltInPlugins({
-    findOutDir: findBuiltInPluginDir,
-    isWatching: true,
-});
+await Promise.all([
+    buildBuiltInPlugins({
+        findOutDir: findBuiltInPluginDir,
+        isWatching: true,
+    }),
+    buildServerSqliteWorker(sqliteWorkerPath),
+]);
 
 const child = spawn(
     process.execPath,

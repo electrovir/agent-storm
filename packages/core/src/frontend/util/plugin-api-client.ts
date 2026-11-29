@@ -12,7 +12,7 @@ import {HttpMethod, type ClientWebSocket} from '@rest-vir/api';
 import {type AnyDuration} from 'date-vir';
 import {assertValidShape} from 'object-shape-tester';
 import {client, fetchApi} from './api-client.js';
-import {ensureSecret} from './auth.js';
+import {ensureLoggedIn} from './auth.js';
 import {reportClientError} from './client-error-log.js';
 import {logRequestTiming} from './debug-log.js';
 
@@ -62,7 +62,7 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
     try {
         const socket = await client.connectWebSocket(pluginEventsWebSocket, {
             protocols: [
-                await ensureSecret(),
+                await ensureLoggedIn(),
             ],
             listeners: {
                 message({message}) {
@@ -134,7 +134,11 @@ function startSilenceCheck() {
 
 async function replaceSilentSocket() {
     const silentSocket = pluginEvents.socket;
-    if (!silentSocket || Date.now() - pluginEvents.lastMessageAt < silentSocketLimit.milliseconds) {
+    if (
+        !pluginEvents.listeners.length ||
+        !silentSocket ||
+        Date.now() - pluginEvents.lastMessageAt < silentSocketLimit.milliseconds
+    ) {
         return;
     }
     log.warning('The plugin events socket went silent. Reconnecting.');
@@ -153,8 +157,12 @@ async function addPluginEventListener(listener: PluginEventListener) {
 
 async function removePluginEventListener(listener: PluginEventListener) {
     pluginEvents.listeners = pluginEvents.listeners.filter((entry) => entry !== listener);
-    if (!pluginEvents.listeners.length) {
-        const socket = await pluginEvents.socket;
+    const socketPromise = pluginEvents.socket;
+    if (pluginEvents.listeners.length || !socketPromise) {
+        return;
+    }
+    const socket = await socketPromise;
+    if (!pluginEvents.listeners.length && pluginEvents.socket === socketPromise) {
         pluginEvents.socket = undefined;
         await socket?.close();
     }

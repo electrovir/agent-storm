@@ -8,12 +8,23 @@ import {
 import {type MaybePromise} from '@augment-vir/common';
 import {type PluginFolderHooks, type PluginServerHost} from './plugin-server-host.js';
 
+/** The account a plugin event's data belongs to, as passed to {@link PluginServerContext.emit}. */
+export type PluginEventAudience = Readonly<{
+    ownerUserId: string | undefined;
+}>;
+
 /** What the app hands a plugin's server part when it starts it. */
 export type PluginServerContext<Api extends AnyPluginApiDefinition> = Readonly<{
-    /** Sends `data` to every open window. The app checks it against the event's shape first. */
+    /**
+     * Sends `data` to every open window. The app checks it against the event's shape first.
+     *
+     * Pass `audience` for data that belongs to one account, such as a Build thread: only that
+     * account's windows get it, or only admins' windows when `ownerUserId` is undefined.
+     */
     emit<const Event extends keyof Api['events'] & string>(
         event: Event,
         data: PluginEventData<Api, Event>,
+        audience?: PluginEventAudience | undefined,
     ): void;
     /** A folder only this plugin writes in, kept across restarts. Exists before `start` runs. */
     dataDir: string;

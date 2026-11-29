@@ -1,3 +1,4 @@
+import {parsePaneGroupKey} from '@agent-storm/common';
 import {
     AgentStormMarkIcon,
     countElementsBefore,
@@ -5,14 +6,20 @@ import {
     findElementIndexAt,
     isActivityEnabled,
     listInlineTabElements,
+    PaneAttention,
+    resolveTabState,
     sidebarContextMenuOffset,
     trackPointerDrag,
     type AppContext,
 } from '@agent-storm/core/frontend';
+import {getEnumValues, getObjectTypedEntries, getObjectTypedValues} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {type FullSpaRoute} from 'spa-router-vir';
 import {
+    createColoredIcon,
     createSizedIcon,
+    LucideCircleIcon,
+    LucideMessageCircleQuestionMarkIcon,
     LucideTriangleAlertIcon,
     PopoverAnchor,
     PopoverTrigger,
@@ -23,6 +30,7 @@ import {
     ViraTabsBarDirection,
     viraThemeByKeys,
     ViraThemeColorName,
+    type ViraIconSvg,
     type ViraMenuItemEntry,
     type ViraTab,
 } from 'vira';
@@ -32,6 +40,43 @@ import {router} from '../../util/router.js';
 
 const dropLineThicknessPx = 2;
 const brandMarkIcon = createSizedIcon(AgentStormMarkIcon, 16);
+const attentionIcons: Record<PaneAttention, ViraIconSvg> = {
+    [PaneAttention.Question]: createColoredIcon(
+        createSizedIcon(LucideMessageCircleQuestionMarkIcon, 14),
+        {
+            'vira-icon-stroke-color': viraThemeByKeys.yellow.foreground.header.foreground.value,
+        },
+    ),
+    [PaneAttention.NewReply]: createColoredIcon(createSizedIcon(LucideCircleIcon, 10), {
+        'vira-icon-stroke-color': viraThemeByKeys.blue.foreground.body.foreground.value,
+        'vira-icon-fill-color': viraThemeByKeys.blue.foreground.body.foreground.value,
+    }),
+};
+
+/** What each saved pane group tab waits on the user for, with its group's scope. */
+function listPaneAttentions(context: AppContext) {
+    return getObjectTypedEntries(context.uiLayout.value.layout?.tabLayouts || {}).flatMap(
+        ([
+            key,
+            layout,
+        ]) => {
+            const {scope} = parsePaneGroupKey(key);
+            return getObjectTypedValues(layout.tabs).map((paneTab) => {
+                const pane = context.panes.find((entry) => entry.id === paneTab.kind);
+                return {
+                    scope,
+                    attention: pane?.findAttention?.({
+                        tabState: resolveTabState({
+                            tabStateShape: pane.tabStateShape,
+                            tabState: paneTab.state,
+                        }),
+                        context,
+                    }),
+                };
+            });
+        },
+    );
+}
 
 /**
  * The app's outermost navigation: a vertical strip pinned to the left of the sidebar, or with
@@ -112,6 +157,7 @@ export const VirMainTabs = defineAppElement<{
             context.activities,
         );
         const shownTabs = order.filter((tab) => isActivityEnabled(context, tab));
+        const paneAttentions = listPaneAttentions(context);
         const visibilityMenuEntries = listActivityToggles({
             context,
             activities: order,
@@ -286,6 +332,17 @@ export const VirMainTabs = defineAppElement<{
                             );
                             const label =
                                 count == undefined ? tab.label : `${tab.label} (${count})`;
+                            const tabAttentions = paneAttentions
+                                .filter(({scope, attention}) => {
+                                    return (
+                                        !!attention &&
+                                        !!tab.findShownPaneAttentions?.(scope).includes(attention)
+                                    );
+                                })
+                                .map(({attention}) => attention);
+                            const attention = getEnumValues(PaneAttention).find((entry) => {
+                                return tabAttentions.includes(entry);
+                            });
                             return {
                                 label: isPending
                                     ? html`
@@ -300,7 +357,7 @@ export const VirMainTabs = defineAppElement<{
                                     : label,
                                 icon: isPending
                                     ? createSizedIcon(LucideTriangleAlertIcon, 14)
-                                    : undefined,
+                                    : attention && attentionIcons[attention],
                                 paths: {
                                     path: tab.id,
                                     fullPaths: [

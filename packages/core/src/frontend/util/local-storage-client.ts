@@ -4,6 +4,7 @@ import {
     settingsShape,
     tabSelectionShape,
 } from '@agent-storm/common';
+import {checkWrap} from '@augment-vir/assert';
 import {clamp, omitObjectKeys, type PartialWithUndefined} from '@augment-vir/common';
 import {checkValidShape, defineShape, recordShape, type ShapeInitType} from 'object-shape-tester';
 
@@ -131,6 +132,12 @@ export const scrollbackLimit = {
     default: 20_000,
 } as const;
 
+/** How a clock counts hours, as `Intl.DateTimeFormat`'s `hourCycle` option takes it. */
+export enum HourCycle {
+    H12 = 'h12',
+    H23 = 'h23',
+}
+
 export type NumberBounds = Readonly<{
     min: number;
     max: number;
@@ -222,16 +229,6 @@ export function defineFolderSetting<const ValueShape>({
 }
 
 export const localStorageClient = {
-    authSecret: defineSetting<string | undefined>({
-        key: 'agent-storm-auth-secret',
-        defaultValue: undefined,
-        parse(raw) {
-            return raw || undefined;
-        },
-        serialize(value) {
-            return value || undefined;
-        },
-    }),
     sidebarWidth: defineNumberSetting({
         key: 'agent-storm:sidebar-width',
         bounds: sidebarWidth,
@@ -263,5 +260,16 @@ export const localStorageClient = {
         key: 'agent-storm:scrollback-limit',
         bounds: scrollbackLimit,
         isInteger: true,
+    }),
+    /** Undefined uses the browser language's own hour cycle. */
+    hourCycle: defineSetting<HourCycle | undefined>({
+        key: 'agent-storm:hour-cycle',
+        defaultValue: undefined,
+        parse(raw) {
+            return checkWrap.isEnumValue(raw, HourCycle);
+        },
+        serialize(value) {
+            return value;
+        },
     }),
 };

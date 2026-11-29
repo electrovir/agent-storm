@@ -1,4 +1,5 @@
 import {
+    countAwaitedReviewers,
     GitHubPollingDisableReason,
     openPrNodeShape,
     PrStatus,
@@ -117,8 +118,11 @@ export function listenToGitInfoChanges(listener: (change: Readonly<GitInfoChange
 
 /** Drops a folder that's no longer shown from the git state and slug stores. */
 export function forgetGitInfo(folder: string) {
-    gitInfoStore.delete(normalizePath(folder));
-    repoSlugStore.delete(normalizePath(folder));
+    const key = normalizePath(folder);
+    gitInfoStore.delete(key);
+    pendingGitInfoReads.delete(key);
+    repoSlugStore.delete(key);
+    pendingRepoSlugReads.delete(key);
 }
 
 /**
@@ -146,15 +150,27 @@ export async function getGitInfo(
     ) {
         return stored.info;
     }
-    const pending =
-        pendingGitInfoReads.get(key) ||
-        readGitInfo(key).finally(() => pendingGitInfoReads.delete(key));
-    pendingGitInfoReads.set(key, pending);
-    return await pending;
+    const pending = pendingGitInfoReads.get(key);
+    if (pending) {
+        return await pending;
+    }
+    const reading = readGitInfoFromGit(key).then((info) => {
+        if (pendingGitInfoReads.get(key) === reading) {
+            cacheGitInfo(key, info);
+        }
+        return info;
+    });
+    pendingGitInfoReads.set(key, reading);
+    try {
+        return await reading;
+    } finally {
+        if (pendingGitInfoReads.get(key) === reading) {
+            pendingGitInfoReads.delete(key);
+        }
+    }
 }
 
-async function readGitInfo(folder: string) {
-    const info = await readGitInfoFromGit(folder);
+function cacheGitInfo(folder: string, info: Readonly<GitInfo>) {
     const previous = gitInfoStore.get(folder)?.info;
     gitInfoStore.set(folder, {
         info,
@@ -169,7 +185,6 @@ async function readGitInfo(folder: string) {
             });
         });
     }
-    return info;
 }
 
 async function readGitInfoFromGit(folder: string): Promise<GitInfo> {
@@ -186,9 +201,16 @@ async function readGitInfoFromGit(folder: string): Promise<GitInfo> {
     }
 
     const branch = readBranchHeader('head');
-    /** `(initial)` is a branch with no commits yet, which `rev-parse HEAD` can't resolve either. */
-    if (!branch || branch === '(detached)' || readBranchHeader('oid') === '(initial)') {
+    if (!branch) {
         return cleanGitInfo;
+    }
+    const dirty = lines.some((line) => !line.startsWith('#'));
+    /** `(initial)` is a branch with no commits yet, which `rev-parse HEAD` can't resolve either. */
+    if (branch === '(detached)' || readBranchHeader('oid') === '(initial)') {
+        return {
+            ...cleanGitInfo,
+            dirty,
+        };
     }
     /**
      * Missing when there's no upstream, and also when the upstream is configured but its remote
@@ -207,25 +229,30 @@ async function readGitInfoFromGit(folder: string): Promise<GitInfo> {
 
     return {
         branch,
-        dirty: lines.some((line) => !line.startsWith('#')),
+        dirty,
         notPushed,
     };
 }
 
 /** The folder's visible subfolders that hold a `.git`, file or folder alike. */
 async function findChildCheckouts(folder: string) {
-    const entries = await readdir(folder).catch(() => []);
+    const entries = await readdir(folder, {
+        withFileTypes: true,
+    }).catch(() => undefined);
+    /** Node can fail the typed listing if an entry disappears before it can read its type. */
+    const names = entries
+        ? entries
+              .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+              .map(({name}) => name)
+        : await readdir(folder).catch(() => []);
     const checkouts = await Promise.all(
-        entries.map(async (name) => {
+        names.map(async (name) => {
             if (name.startsWith('.')) {
                 return undefined;
             }
             const path = join(folder, name);
-            const childStat = await stat(path).catch(() => undefined);
             const dotGitPath = join(path, '.git');
-            const dotGitStat = childStat?.isDirectory()
-                ? await lstat(dotGitPath).catch(() => undefined)
-                : undefined;
+            const dotGitStat = await lstat(dotGitPath).catch(() => undefined);
             return dotGitStat
                 ? {
                       path,
@@ -238,9 +265,10 @@ async function findChildCheckouts(folder: string) {
     return checkouts.filter(check.isTruthy);
 }
 
-export async function isWorktreeRoot(folder: string): Promise<boolean> {
+async function findWorktreeRootCheckouts(folder: string) {
+    const checkouts = await findChildCheckouts(folder);
     const checks = await Promise.all(
-        (await findChildCheckouts(folder)).map(async ({dotGitPath, dotGitStat}) => {
+        checkouts.map(async ({dotGitPath, dotGitStat}) => {
             if (dotGitStat.isFile()) {
                 return true;
             } else if (dotGitStat.isDirectory()) {
@@ -253,12 +281,28 @@ export async function isWorktreeRoot(folder: string): Promise<boolean> {
             }
         }),
     );
-    return checks.includes(true);
+    return checks.includes(true) ? checkouts : undefined;
 }
 
-export async function listWorktreeChildren(folder: string): Promise<string[]> {
+export async function isWorktreeRoot(folder: string) {
+    return !!(await findWorktreeRootCheckouts(folder));
+}
+
+/** Lists non-bare child checkouts when the folder groups worktrees. */
+export async function listWorktreeRootChildren(folder: string) {
+    const checkouts = await findWorktreeRootCheckouts(folder);
+    return checkouts ? await listNonBareCheckouts(checkouts) : undefined;
+}
+
+export async function listWorktreeChildren(folder: string) {
+    return await listNonBareCheckouts(await findChildCheckouts(folder));
+}
+
+async function listNonBareCheckouts(
+    checkouts: Readonly<Awaited<ReturnType<typeof findChildCheckouts>>>,
+) {
     const results = await Promise.all(
-        (await findChildCheckouts(folder)).map(async ({path}) => {
+        checkouts.map(async ({path}) => {
             return (await isBareGitRepo(path)) ? undefined : path;
         }),
     );
@@ -490,6 +534,8 @@ export const prInfoShape = defineShape({
      * {@link terminalPrDisplayWindow}; older ones are dropped from the response entirely.
      */
     status: enumShape(PrStatus),
+    /** Missing from PRs cached before it was fetched, until the next refresh. */
+    awaitedReviewerCount: nullableShape(0),
 });
 
 export type PrInfo = typeof prInfoShape.runtimeType;
@@ -659,6 +705,7 @@ const repoSlugStore = new Map<
         readAtMs: number;
     }
 >();
+const pendingRepoSlugReads = new Map<string, Promise<RepoSlug | null | undefined>>();
 const missingSlugRecheck: AnyDuration = {
     minutes: 2,
 };
@@ -676,7 +723,11 @@ export async function getRepoSlug(folder: string): Promise<RepoSlug | null> {
     ) {
         return stored.slug;
     }
-    const output = await runCommand(
+    const pending = pendingRepoSlugReads.get(key);
+    if (pending) {
+        return (await pending) ?? null;
+    }
+    const reading = runCommand(
         'git',
         [
             'remote',
@@ -689,7 +740,7 @@ export async function getRepoSlug(folder: string): Promise<RepoSlug | null> {
             timeout: gitTimeout,
         },
     ).then(
-        (result) => result.stdout,
+        ({stdout}) => parseGithubRemote(stdout),
         (error: unknown) => {
             /**
              * Git exits with a code when there's no `origin`. Git that never finished, such as at
@@ -698,19 +749,25 @@ export async function getRepoSlug(folder: string): Promise<RepoSlug | null> {
             return check.isObject(error) &&
                 check.hasKey(error, 'code') &&
                 check.isNumber(error.code)
-                ? ''
+                ? null
                 : undefined;
         },
     );
-    if (output == undefined) {
-        return null;
+    pendingRepoSlugReads.set(key, reading);
+    try {
+        const slug = await reading;
+        if (slug !== undefined && pendingRepoSlugReads.get(key) === reading) {
+            repoSlugStore.set(key, {
+                slug,
+                readAtMs: Date.now(),
+            });
+        }
+        return slug ?? null;
+    } finally {
+        if (pendingRepoSlugReads.get(key) === reading) {
+            pendingRepoSlugReads.delete(key);
+        }
     }
-    const slug = parseGithubRemote(output);
-    repoSlugStore.set(key, {
-        slug,
-        readAtMs: Date.now(),
-    });
-    return slug;
 }
 
 /**
@@ -764,6 +821,8 @@ const openPrNodeFields = [
     '        headRef { target { ... on Commit { statusCheckRollup { state } } } }',
     '        latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login } } }',
     '        viewerLatestReviewRequest { id }',
+    /** Only the count: listing the requested reviewers takes the query from 1 point to 2. */
+    '        reviewRequests { totalCount }',
     '        viewerDidAuthor',
     '        reviewThreads(first: 100) { nodes { isResolved } }',
     '      }',
@@ -1021,6 +1080,7 @@ export function buildPrsByBranch({
             url: node.url,
             baseBranch: node.baseRefName,
             status: terminalPrStatuses[node.state] || toOpenPrStatus(node),
+            awaitedReviewerCount: countAwaitedReviewers(node),
         });
     });
     terminalNodes.forEach((node) => {

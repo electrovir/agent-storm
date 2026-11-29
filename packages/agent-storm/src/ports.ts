@@ -5,7 +5,6 @@
  */
 export enum PortEnvVar {
     Backend = 'BACKEND_PORT',
-    Frontend = 'FRONTEND_PORT',
 }
 
 /**
@@ -20,7 +19,6 @@ export enum PortEnvVar {
  */
 export const defaultPorts: Readonly<Record<PortEnvVar, number>> = {
     [PortEnvVar.Backend]: 41_880,
-    [PortEnvVar.Frontend]: 41_881,
 };
 
 /**

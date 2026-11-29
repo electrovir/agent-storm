@@ -1,3 +1,4 @@
+import {UserRole} from '@agent-storm/common';
 import {SettingsSection, defineSettingsSection} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
@@ -22,10 +23,13 @@ const hostedSection = defineSettingsSection({
     coreSection: SettingsSection.Ai,
 });
 
-const sections = listSettingsSections([
-    pluginSection,
-    hostedSection,
-]);
+const sections = listSettingsSections(
+    [
+        pluginSection,
+        hostedSection,
+    ],
+    UserRole.Admin,
+);
 
 describe(listSettingsSections.name, () => {
     it('lists plugin sections right after the Plugins section or the core page they show in', () => {
@@ -45,6 +49,27 @@ describe(listSettingsSections.name, () => {
                 SettingsSection.Notifications,
                 SettingsSection.Forges,
                 SettingsSection.Maintenance,
+                SettingsSection.Account,
+                SettingsSection.Users,
+            ],
+        );
+    });
+    it('leaves out the Users section for a member', () => {
+        assert.deepEquals(
+            listSettingsSections([], UserRole.Restricted).map((section) => section.id),
+            [
+                SettingsSection.General,
+                SettingsSection.Typography,
+                SettingsSection.Terminal,
+                SettingsSection.KeyboardShortcuts,
+                SettingsSection.Activities,
+                SettingsSection.Plugins,
+                SettingsSection.Ai,
+                SettingsSection.Folders,
+                SettingsSection.Notifications,
+                SettingsSection.Forges,
+                SettingsSection.Maintenance,
+                SettingsSection.Account,
             ],
         );
     });

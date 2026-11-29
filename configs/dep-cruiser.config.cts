@@ -28,6 +28,8 @@ const baseConfig = defineConfig({
              */
             from: [
                 '^packages/agent-storm-util/src/perf-trace\\.ts$',
+                '^packages/server/src/request-user\\.ts$',
+                '^packages/plugin-build/src/server/agent-tool-server\\.ts$',
             ],
         },
     },

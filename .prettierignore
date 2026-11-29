@@ -10,5 +10,6 @@
 **/package-lock.json
 **/prisma/migrations/migration_lock.toml
 packages/*/src/server/generated/
+packages/common/src/generated/
 **/tsconfig.tsbuildinfo
 /Icon?

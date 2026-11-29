@@ -110,10 +110,10 @@ export const VirTerminal = defineAppElement<{
             toggleCtrl: undefined as (() => void) | undefined,
             /**
              * Flipped by `cleanup` so the async setup below can tell it was unmounted mid-flight.
-             * Setup awaits font loading, config, the auth secret, and the WebSocket handshake
-             * before it has anything to store in `disconnect` — without this flag, an element torn
-             * down during that window leaves a socket open with nothing holding a reference to
-             * close it. Switching session tabs makes that window routine rather than rare.
+             * Setup awaits font loading, config, the login, and the WebSocket handshake before it
+             * has anything to store in `disconnect` — without this flag, an element torn down
+             * during that window leaves a socket open with nothing holding a reference to close it.
+             * Switching session tabs makes that window routine rather than rare.
              */
             unmounted: false,
             /** Mirrors {@link isDarkMode} so the host background can follow xterm's palette. */

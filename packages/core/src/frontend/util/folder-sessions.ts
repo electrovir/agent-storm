@@ -49,10 +49,12 @@ export function createFolderSessions({
     /** Every pane group's sessions, so another group's live ones don't read as missing here. */
     const folderWide: {
         sessions: FolderSessions | undefined;
+        mutationCount: number;
         /** Watch mode's tab, which every pane group of the folder lists whatever its scope. */
         watchSessionId: string;
     } = {
         sessions: undefined,
+        mutationCount: 0,
         watchSessionId: '',
     };
 
@@ -80,18 +82,28 @@ export function createFolderSessions({
         });
     }
 
-    async function applySessions(request: Promise<FolderSessions>) {
+    async function applySessions(request: Promise<FolderSessions>, mutationCountAtReload?: number) {
         try {
             const allSessions = await request;
-            folderWide.sessions = allSessions;
             const sessions = filterToScope(allSessions);
+            if (mutationCountAtReload == undefined) {
+                folderWide.mutationCount++;
+            } else if (mutationCountAtReload !== folderWide.mutationCount) {
+                return sessions;
+            }
+            folderWide.sessions = allSessions;
             update({
                 sessions,
                 error: undefined,
             });
             return sessions;
         } catch (error) {
-            reportError(error);
+            if (
+                mutationCountAtReload == undefined ||
+                mutationCountAtReload === folderWide.mutationCount
+            ) {
+                reportError(error);
+            }
             return undefined;
         }
     }
@@ -103,6 +115,7 @@ export function createFolderSessions({
                     folder,
                 },
             }),
+            folderWide.mutationCount,
         );
     }
 
@@ -134,22 +147,24 @@ export function createFolderSessions({
              * A tab the server opened on its own, like watch mode's, appears as a live session
              * first.
              */
-            const unlistedSessionId = sessions
-                ? sessionStatuses.find((sessionStatus) => {
-                      return (
-                          !sessions[sessionStatus.kind].some(
-                              (session) => session.id === sessionStatus.sessionId,
-                          ) && !reloadedSessionIds.includes(sessionStatus.sessionId)
-                      );
-                  })?.sessionId
-                : undefined;
-            if (!unlistedSessionId) {
+            const unlistedSessionIds = sessions
+                ? sessionStatuses
+                      .filter(({kind, sessionId}) => {
+                          return (
+                              !!sessionId &&
+                              !reloadedSessionIds.includes(sessionId) &&
+                              !sessions[kind].some((session) => session.id === sessionId)
+                          );
+                      })
+                      .map(({sessionId}) => sessionId)
+                : [];
+            if (!unlistedSessionIds.length) {
                 return;
             }
             update({
                 reloadedSessionIds: [
                     ...reloadedSessionIds,
-                    unlistedSessionId,
+                    ...unlistedSessionIds,
                 ],
             });
             void reload();

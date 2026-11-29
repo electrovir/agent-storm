@@ -3,7 +3,7 @@
 import {ptyWebSocket, settingsEndpoint, terminalPluginId, type PaneKind} from '@agent-storm/common';
 import {
     client,
-    ensureSecret,
+    ensureLoggedIn,
     fetchApi,
     getResolvedFonts,
     isDarkMode,
@@ -236,7 +236,7 @@ export async function connectTerminalSession({
         inputs,
     });
 
-    const secret = await ensureSecret();
+    const csrfToken = await ensureLoggedIn();
     /**
      * Bail before opening the socket if this element was torn down while the awaits above were in
      * flight (a fast session-tab or folder switch). Opening it now would attach a PTY subscriber
@@ -288,7 +288,7 @@ export async function connectTerminalSession({
             scrollbackLimit: String(scrollbackLimit),
             ...terminalColors(isDarkMode()),
         },
-        protocols: [secret],
+        protocols: [csrfToken],
         listeners: {
             message({message}) {
                 writeToTerminal(message);

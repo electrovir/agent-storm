@@ -4,7 +4,7 @@ import {PortEnvVar, readEnvPort} from './ports.js';
 
 describe(readEnvPort.name, () => {
     it('reads a valid port and rejects everything else', () => {
-        const original = process.env[PortEnvVar.Frontend];
+        const original = process.env[PortEnvVar.Backend];
         try {
             const results = [
                 '41999',
@@ -14,8 +14,8 @@ describe(readEnvPort.name, () => {
                 '70000',
                 '41.5',
             ].map((value) => {
-                process.env[PortEnvVar.Frontend] = value;
-                return readEnvPort(PortEnvVar.Frontend);
+                process.env[PortEnvVar.Backend] = value;
+                return readEnvPort(PortEnvVar.Backend);
             });
             assert.deepEquals(results, [
                 41_999,
@@ -27,9 +27,9 @@ describe(readEnvPort.name, () => {
             ]);
         } finally {
             if (original == undefined) {
-                delete process.env[PortEnvVar.Frontend];
+                delete process.env[PortEnvVar.Backend];
             } else {
-                process.env[PortEnvVar.Frontend] = original;
+                process.env[PortEnvVar.Backend] = original;
             }
         }
     });

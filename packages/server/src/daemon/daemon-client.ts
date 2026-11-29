@@ -5,6 +5,7 @@ import {tracePerfSpan} from 'agent-storm-util';
 import {type AnyDuration} from 'date-vir';
 import {createConnection, type Socket} from 'node:net';
 import {daemonSocket} from '../file-paths.js';
+import {assertSessionVisible} from '../sessions.js';
 import {
     DaemonAction,
     defaultSessionId,
@@ -178,6 +179,11 @@ export async function restartPane({
     kind: PaneKind;
     sessionId?: string | undefined;
 }>): Promise<void> {
+    await assertSessionVisible({
+        folder,
+        kind,
+        sessionId,
+    });
     await singleShot<SimpleResponse>({
         action: DaemonAction.Restart,
         folder,
@@ -360,6 +366,11 @@ export async function attachPane({
     onData: (data: string) => void;
     onExit: (exitCode: number | undefined) => void;
 }>) {
+    await assertSessionVisible({
+        folder,
+        kind,
+        sessionId,
+    });
     const socket = await connect();
     const decoder = new FrameDecoder();
 

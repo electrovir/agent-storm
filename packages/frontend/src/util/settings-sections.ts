@@ -1,5 +1,6 @@
 // cspell:words forgejo, gitea
 
+import {UserRole} from '@agent-storm/common';
 import {
     SettingsSection,
     type AnySettingsSectionContribution,
@@ -170,6 +171,31 @@ const coreSettingsSections: Readonly<
         schemaCardTitle: undefined,
         schemaKeys: [],
     },
+    [SettingsSection.Account]: {
+        label: 'Your account',
+        group: 'Accounts',
+        searchTerms: [
+            'password',
+            'log out',
+            'logout',
+            'sign out',
+        ],
+        schemaCardTitle: undefined,
+        schemaKeys: [],
+    },
+    [SettingsSection.Users]: {
+        label: 'Users',
+        group: 'Accounts',
+        searchTerms: [
+            'account',
+            'login',
+            'member',
+            'admin',
+            'password',
+        ],
+        schemaCardTitle: undefined,
+        schemaKeys: [],
+    },
 };
 
 /** Core's own pages, in the order of their nav tabs. */
@@ -186,12 +212,17 @@ export const coreSettingsSectionPages: ReadonlyArray<CoreSettingsSectionPage> = 
 /**
  * Every section in the order search lists them: core's in their own order, each followed by the
  * plugin sections it shows, with every other plugin section after the Plugins section, in the order
- * the plugins were registered.
+ * the plugins were registered. Only an admin gets the Users section, since only an admin can manage
+ * accounts.
  */
 export function listSettingsSections(
     pluginSections: ReadonlyArray<AnySettingsSectionContribution>,
+    role: UserRole | undefined,
 ): ReadonlyArray<SettingsSectionPage> {
     return coreSettingsSectionPages.flatMap((page) => {
+        if (page.id === SettingsSection.Users && role !== UserRole.Admin) {
+            return [];
+        }
         return [
             page,
             ...pluginSections.filter((section) => {

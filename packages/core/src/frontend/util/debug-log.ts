@@ -294,10 +294,7 @@ function startFreezeTrail() {
     reportStaleFreezeTrails();
 }
 
-/**
- * The browser keeps only 250 resource timings by default, and the dev server loads each source file
- * separately, so a page load overflows it.
- */
+/** The browser keeps only 250 resource timings by default, which the app's polling overflows. */
 globalThis.performance.setResourceTimingBufferSize(5000);
 
 const pageLoadReport = {

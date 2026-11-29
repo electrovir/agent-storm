@@ -1,4 +1,4 @@
-import {ForgeType, type Settings} from '@agent-storm/common';
+import {ForgeType} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
     getObjectTypedKeys,
@@ -11,7 +11,7 @@ import {readFileIfExists} from '@augment-vir/node';
 import {mkdir, rename} from 'node:fs/promises';
 import {join} from 'node:path';
 import {assertValidShape, defineShape, nullableShape, optionalShape} from 'object-shape-tester';
-import {githubPollingAutoDisableShape, writeAppState, type AppState} from './app-state.js';
+import {githubPollingAutoDisableShape, writeAppState} from './app-state.js';
 import {
     configBackupDir,
     legacyConfigPath,
@@ -76,7 +76,8 @@ const legacyConfigStateShape = defineShape({
 
 /**
  * Splits the old `config.json` (and `review-config.json`) into the user's settings and the app's
- * own state. Pure, so it can be checked without touching the user's files.
+ * own state. Pure, so it can be checked without touching the user's files. Each repo keeps its
+ * `lastInteractedAtMs` for `loadFolderActivity` to migrate.
  */
 export function splitLegacyConfig({
     legacyConfig,
@@ -84,7 +85,7 @@ export function splitLegacyConfig({
 }: Readonly<{
     legacyConfig: Readonly<UnknownObject>;
     legacyReviewConfig: Readonly<UnknownObject> | undefined;
-}>): {settings: Settings; appState: AppState} {
+}>) {
     const migrated = migrateLegacyGitHubKeys(legacyConfig) || legacyConfig;
     const forges = check.isObject(migrated.forges) ? migrated.forges : {};
     const github = check.isObject(forges[ForgeType.Github]) ? forges[ForgeType.Github] : {};

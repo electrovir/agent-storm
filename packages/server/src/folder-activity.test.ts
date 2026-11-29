@@ -1,38 +1,172 @@
+import {type PublicUser, UserRole} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {
-    forgetFolderActivity,
-    getFolderActivityAtMs,
+    ActivityKind,
+    forgetActivity,
     parseActivityStore,
-    recordFolderActivity,
+    readActivityAtMs,
+    recordActivity,
 } from './folder-activity.js';
 
-describe(recordFolderActivity.name, () => {
+const admin: PublicUser = {
+    id: 'activity-test-admin' satisfies string as PublicUser['id'],
+    username: 'activity-test-admin',
+    role: UserRole.Admin,
+};
+const member: PublicUser = {
+    id: 'activity-test-member' satisfies string as PublicUser['id'],
+    username: 'activity-test-member',
+    role: UserRole.Restricted,
+};
+
+function readEach(path: string) {
+    return {
+        admin: readActivityAtMs({
+            kind: ActivityKind.Folder,
+            path,
+            user: admin,
+        }),
+        member: readActivityAtMs({
+            kind: ActivityKind.Folder,
+            path,
+            user: member,
+        }),
+        server: readActivityAtMs({
+            kind: ActivityKind.Folder,
+            path,
+            user: undefined,
+        }),
+    };
+}
+
+describe(recordActivity.name, () => {
     it('stamps a folder and reads it back through any spelling of its path', () => {
         const folder = join(homedir(), 'agent-storm-activity-test');
         const before = Date.now();
 
-        recordFolderActivity(`${folder}/./`);
+        recordActivity({
+            kind: ActivityKind.Folder,
+            path: `${folder}/./`,
+            user: member,
+        });
 
-        assert.isAtLeast(getFolderActivityAtMs(folder), before);
-        forgetFolderActivity(folder);
+        assert.isAtLeast(readEach(folder).member, before);
+        forgetActivity({
+            kind: ActivityKind.Folder,
+            path: folder,
+            user: undefined,
+        });
+    });
+
+    it('keeps each account to its own activity, with unowned activity going to admins', () => {
+        const memberFolder = join(homedir(), 'agent-storm-activity-member-test');
+        const serverFolder = join(homedir(), 'agent-storm-activity-server-test');
+        recordActivity({
+            kind: ActivityKind.Folder,
+            path: memberFolder,
+            user: member,
+        });
+        recordActivity({
+            kind: ActivityKind.Folder,
+            path: serverFolder,
+            user: undefined,
+        });
+
+        const seen = {
+            memberFolder: readEach(memberFolder),
+            serverFolder: readEach(serverFolder),
+        };
+
+        assert.deepEquals(
+            {
+                memberFolder: {
+                    admin: seen.memberFolder.admin,
+                    member: !!seen.memberFolder.member,
+                    server: !!seen.memberFolder.server,
+                },
+                serverFolder: {
+                    admin: !!seen.serverFolder.admin,
+                    member: seen.serverFolder.member,
+                    server: !!seen.serverFolder.server,
+                },
+            },
+            {
+                memberFolder: {
+                    admin: 0,
+                    member: true,
+                    server: true,
+                },
+                serverFolder: {
+                    admin: true,
+                    member: 0,
+                    server: true,
+                },
+            },
+        );
+        [
+            memberFolder,
+            serverFolder,
+        ].forEach((path) => {
+            forgetActivity({
+                kind: ActivityKind.Folder,
+                path,
+                user: undefined,
+            });
+        });
     });
 
     it('reports 0 for a folder nobody has typed in', () => {
-        assert.strictEquals(getFolderActivityAtMs(resolve('/tmp/agent-storm-never-typed-in')), 0);
+        assert.strictEquals(readEach(resolve('/tmp/agent-storm-never-typed-in')).server, 0);
     });
 });
 
-describe(forgetFolderActivity.name, () => {
-    it('drops the stamp so a rebuilt worktree of the same name starts fresh', () => {
+describe(forgetActivity.name, () => {
+    it("drops only the stamps the account sees, or everyone's for the server", () => {
         const folder = join(homedir(), 'agent-storm-activity-forget-test');
-        recordFolderActivity(folder);
+        [
+            admin,
+            member,
+        ].forEach((user) => {
+            recordActivity({
+                kind: ActivityKind.Repo,
+                path: folder,
+                user,
+            });
+        });
 
-        forgetFolderActivity(folder);
+        forgetActivity({
+            kind: ActivityKind.Repo,
+            path: folder,
+            user: admin,
+        });
+        const afterAdminForgets = !!readActivityAtMs({
+            kind: ActivityKind.Repo,
+            path: folder,
+            user: member,
+        });
+        forgetActivity({
+            kind: ActivityKind.Repo,
+            path: folder,
+            user: undefined,
+        });
 
-        assert.strictEquals(getFolderActivityAtMs(folder), 0);
+        assert.deepEquals(
+            {
+                afterAdminForgets,
+                afterServerForgets: readActivityAtMs({
+                    kind: ActivityKind.Repo,
+                    path: folder,
+                    user: undefined,
+                }),
+            },
+            {
+                afterAdminForgets: true,
+                afterServerForgets: 0,
+            },
+        );
     });
 });
 
@@ -40,19 +174,54 @@ describe(parseActivityStore.name, () => {
     it('keeps valid stamps and drops malformed ones', () => {
         const parsed = parseActivityStore(
             JSON.stringify({
-                [resolve('/tmp/good')]: 1_700_000_000_000,
-                [resolve('/tmp/string')]: 'nope',
-                [resolve('/tmp/zero')]: 0,
-                [resolve('/tmp/negative')]: -5,
+                unowned: {
+                    [ActivityKind.Folder]: {
+                        [resolve('/tmp/good')]: 1_700_000_000_000,
+                        [resolve('/tmp/string')]: 'nope',
+                        [resolve('/tmp/zero')]: 0,
+                        [resolve('/tmp/negative')]: -5,
+                    },
+                },
+                byUser: {
+                    [member.id]: {
+                        [ActivityKind.Repo]: {
+                            [resolve('/tmp/repo')]: 1_700_000_000_000,
+                        },
+                    },
+                    [admin.id]: 'nope',
+                },
             }),
         );
 
         assert.deepEquals(parsed, {
-            [resolve('/tmp/good')]: 1_700_000_000_000,
+            unowned: {
+                [ActivityKind.Folder]: {
+                    [resolve('/tmp/good')]: 1_700_000_000_000,
+                },
+                [ActivityKind.Repo]: {},
+            },
+            byUser: {
+                [member.id]: {
+                    [ActivityKind.Folder]: {},
+                    [ActivityKind.Repo]: {
+                        [resolve('/tmp/repo')]: 1_700_000_000_000,
+                    },
+                },
+                [admin.id]: {
+                    [ActivityKind.Folder]: {},
+                    [ActivityKind.Repo]: {},
+                },
+            },
         });
     });
 
     it('falls back to an empty store for contents that are not JSON', () => {
-        assert.deepEquals(parseActivityStore('{not json'), {});
+        assert.deepEquals(parseActivityStore('{not json'), {
+            unowned: {
+                [ActivityKind.Folder]: {},
+                [ActivityKind.Repo]: {},
+            },
+            byUser: {},
+        });
     });
 });

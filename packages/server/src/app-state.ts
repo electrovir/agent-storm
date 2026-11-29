@@ -14,6 +14,7 @@ import {
     nullableShape,
     optionalShape,
     parseJsonWithShape,
+    pickShape,
 } from 'object-shape-tester';
 import {appStatePath} from './file-paths.js';
 import {createQueuedFile} from './queued-file.js';
@@ -29,7 +30,12 @@ export const githubPollingAutoDisableShape = nullableShape({
 
 /** What the app records on its own, kept out of the user's settings file. */
 const appStateShape = defineShape({
-    repos: [savedRepoShape],
+    /** Each account's activity in a repo is kept in the folder activity store instead. */
+    repos: [
+        pickShape(savedRepoShape, {
+            path: true,
+        }),
+    ],
     githubPollingAutoDisable: githubPollingAutoDisableShape,
     /** Set once first-run setup is finished or skipped. */
     isOnboardingDone: optionalShape(false, {

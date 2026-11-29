@@ -3,12 +3,8 @@ import {readFile} from 'node:fs/promises';
 import {loadSettings} from './settings.js';
 
 /**
- * This server has to match whatever scheme the frontend is served over, because the browser builds
- * its URL from `location.protocol` (see `getBackendBaseUrl` in
- * `packages/core/src/frontend/util/service-origin.ts`). An http backend behind an https page fails
- * every request at the TLS handshake. `tlsCertPath` is the single switch for both, and the key is
- * the file of the same name beside the certificate — same convention as
- * `packages/frontend/configs/vite.config.ts`.
+ * TLS material for the server, from the `tlsCertPath` setting, or undefined to stay on http. The
+ * key is the file of the same name beside the certificate.
  */
 export async function readTlsOptions() {
     const certPath = await loadSettings()

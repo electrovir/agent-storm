@@ -4,17 +4,26 @@ import {
     activityBarSaveEndpoint,
     addRepoEndpoint,
     agentStormService,
+    authCsrfOption,
+    authLoginEndpoint,
+    authLogoutEndpoint,
+    authSetupEndpoint,
+    authStatusEndpoint,
+    changePasswordEndpoint,
     checkPathEndpoint,
     clientDebugLogEndpoint,
     clientErrorEndpoint,
     clientFreezeEndpoint,
     clientPerfEndpoint,
     createPathEndpoint,
+    createUserEndpoint,
+    deleteUserEndpoint,
     foldersEndpoint,
     folderSettingsApprovalEndpoint,
     folderSettingsEndpoint,
     hideRepoEndpoint,
     installUpdateEndpoint,
+    isOwnedByUser,
     notificationsWebSocket,
     onboardingEndpoint,
     paneInputEndpoint,
@@ -33,12 +42,14 @@ import {
     pushUnsubscribeEndpoint,
     rememberedSelectionSaveEndpoint,
     removeRepoEndpoint,
+    resetUserPasswordEndpoint,
     restartDaemonEndpoint,
     restartPaneEndpoint,
     sessionCloseEndpoint,
     sessionCreateEndpoint,
     sessionListEndpoint,
     sessionRenameEndpoint,
+    sessionScopeMoveEndpoint,
     settingsEndpoint,
     startAtLoginEndpoint,
     switchUpdateEndpoint,
@@ -46,10 +57,12 @@ import {
     touchRepoEndpoint,
     uiLayoutEndpoint,
     updateCheckEndpoint,
+    updateUserEndpoint,
     userInputEndpoint,
-    type SavedRepo,
+    usersEndpoint,
+    type PublicUser,
 } from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     convertByteSize,
     extractErrorMessage,
@@ -57,20 +70,21 @@ import {
     HttpStatus,
     log,
     mapEnumToObject,
-    omitObjectKeys,
 } from '@augment-vir/common';
 import fastifyStatic from '@fastify/static';
-import {type OriginRequirement, type WebSocketHostMessageType} from '@rest-vir/api';
+import {type WebSocketHostMessageType} from '@rest-vir/api';
 import {attachApi, createApiImplementor, implementApi, silentServerLogger} from '@rest-vir/host';
 import {defaultPorts, PortEnvVar, readEnvPort} from 'agent-storm';
 import {manualReviewSkillDir, normalizePath} from 'agent-storm-util';
+import {resolveCsrfHeaderName} from 'auth-vir';
 import {getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import fastify, {type FastifyInstance} from 'fastify';
 import {appendFileSync, renameSync, statSync} from 'node:fs';
 import {appendFile, mkdir, stat} from 'node:fs/promises';
-import {parseUrl} from 'url-vir';
+import {join, sep} from 'node:path';
+import {EndpointAccess, findRouteAccess, isRouteAllowed} from './access.js';
 import {loadAppState, updateAppState} from './app-state.js';
-import {extractBearerToken, initAuth, verifyAuthToken} from './auth.js';
+import {initAuth, removeSetupCode, verifySetupCode} from './auth.js';
 import {startConfigBackupLoop} from './config-backup.js';
 import {
     attachPane,
@@ -92,21 +106,30 @@ import {
     clientErrorLogPath,
     failedPaneInputsPath,
     folderActivityPath,
+    frontendDir,
     legacyFolderActivityPath,
     legacyReviewsDir,
     legacySessionStorePath,
-    releaseFrontendDir,
     serverLogPath,
     sessionStorePath,
 } from './file-paths.js';
-import {loadFolderActivity, recordFolderActivity} from './folder-activity.js';
+import {
+    ActivityKind,
+    addRepoActivity,
+    forgetActivity,
+    loadFolderActivity,
+    readFolderLastActivityAtMs,
+    recordActivity,
+} from './folder-activity.js';
 import {getCachedFolders, refreshFolderInfoNow, startFolderInfoRefreshLoop} from './folder-info.js';
 import {
     loadFolderSettingsApprovals,
     readFolderSettingsFiles,
     saveFolderSettingsApproval,
 } from './folder-settings.js';
+import {readFrontendBuildId} from './frontend-build-id.js';
 import {startLivePaneTracking} from './live-panes.js';
+import {createLoginThrottle} from './login-throttle.js';
 import {migrateBuildPluginId} from './migrate-build-plugin-id.js';
 import {migrateReviewFolders} from './migrate-review-folders.js';
 import {
@@ -131,10 +154,14 @@ import {
     savePluginDecision,
 } from './plugins.js';
 import {getLivePaneSessionIds, invalidatePaneStatuses} from './pty.js';
-import {launcherOriginEnvVar, releaseBuild} from './release-build.js';
+import {launcherOriginEnvVar} from './release-build.js';
+import {runAsUser} from './request-user.js';
 import {
     createFolderSession,
     findOrCreateFirstSession,
+    getFolderSessions,
+    hasFolderSession,
+    moveFolderSessionScope,
     reconcileFolderSessions,
     removeFolderSession,
     renameFolderSession,
@@ -153,6 +180,8 @@ import {
 } from './ui-layout.js';
 import {getUpdateStatus, startUpdateInstall, switchToPreparedUpdate} from './update-check.js';
 import {recordUserInput} from './user-input.js';
+import {createLoginCookies, createLogoutCookies, readRequestUser} from './user-sessions.js';
+import {getUserStore, normalizeUsername, UserInputError} from './users-database.js';
 
 /** Past this size the server log is moved to a `.old` copy, so a long session can't fill the disk. */
 const maxServerLogBytes = 20_000_000;
@@ -201,41 +230,14 @@ function mirrorWriteTo<Stream extends NodeJS.WriteStream>(
 process.stdout.write = mirrorWriteTo(process.stdout.write.bind(process.stdout), process.stdout);
 process.stderr.write = mirrorWriteTo(process.stderr.write.bind(process.stderr), process.stderr);
 
-/**
- * Both ports come from `packages/scripts/src/start.script.ts` via env. The frontend port is used
- * below to install a CORS origin guard so only the matching vite dev server (on any LAN hostname,
- * on this port) is accepted — the auth secret in `createHostContext` is the actual security
- * boundary, but a port-scoped origin check is cheap defense-in-depth.
- */
+/** Comes from `packages/scripts/src/start.script.ts` via env. */
 const port = readEnvPort(PortEnvVar.Backend) ?? defaultPorts[PortEnvVar.Backend];
-const frontendPort = readEnvPort(PortEnvVar.Frontend);
-
-/**
- * Restrict browser callers to whatever origin is running on the live frontend port. This is wider
- * than a single string allowlist (works for `localhost`, `127.0.0.1`, and arbitrary LAN IPs without
- * re-listing them) but tighter than allowing any origin (a random page on the user's LAN can't
- * impersonate the frontend just because it runs on port 80). Passed to `implementApi` as the
- * api-level `clientOriginRequirement`; when no frontend port was injected we leave it undefined,
- * which accepts any origin (the auth secret is still the real boundary).
- */
-const clientOriginRequirement: OriginRequirement | undefined =
-    frontendPort == undefined
-        ? undefined
-        : (origin) => {
-              if (!origin) {
-                  return false;
-              }
-              try {
-                  return parseUrl(origin).port === String(frontendPort);
-              } catch {
-                  return false;
-              }
-          };
 
 type SocketAttachment = {
     attachment: PaneAttachment;
     folder: string;
     kind: PaneKind;
+    user: PublicUser | undefined;
 };
 
 const attachmentsByWebSocket = new WeakMap<object, SocketAttachment>();
@@ -260,6 +262,8 @@ await migrateReviewFolders({
         },
     ],
 });
+/** Before anything saves the app state, which drops the repo activity this migrates. */
+await loadFolderActivity();
 await migrateBuildPluginId();
 void pruneFolderStates();
 
@@ -270,20 +274,28 @@ await killLegacyPanes().catch((error: unknown) => {
     );
 });
 
-await loadFolderActivity();
-
 await startFolderInfoRefreshLoop();
 
 startConfigBackupLoop();
 
 await initAuth();
 
-await startPluginServers((message) => {
-    pluginEventSockets.forEach((socket) => socket.send(message));
+await startPluginServers(({message, audience}) => {
+    pluginEventSockets.forEach((user, socket) => {
+        if (
+            !audience ||
+            isOwnedByUser({
+                ownerUserId: audience.ownerUserId,
+                user,
+            })
+        ) {
+            socket.send(message);
+        }
+    });
 });
 
 setInterval(() => {
-    pluginEventSockets.forEach((socket) => {
+    pluginEventSockets.forEach((user, socket) => {
         socket.send({
             pluginId: '',
             event: pluginEventsHeartbeatEvent,
@@ -292,7 +304,246 @@ setInterval(() => {
     });
 }, pluginEventsHeartbeatInterval.milliseconds);
 
-const implementor = createApiImplementor<undefined>()(agentStormService);
+type HostContext = {
+    /** Undefined only on public routes, for a request with no login. */
+    user: PublicUser | undefined;
+};
+
+const implementor = createApiImplementor<HostContext>()(agentStormService);
+
+/** Blocks guessing a username's password past a few tries at a time. */
+const loginThrottle = createLoginThrottle({
+    maxAttempts: 10,
+    window: {
+        minutes: 15,
+    },
+});
+
+/** Blocks guessing the setup code past a few tries at a time. */
+const setupThrottle = createLoginThrottle({
+    maxAttempts: 10,
+    window: {
+        minutes: 15,
+    },
+});
+
+/** {@link setupThrottle}'s only key, since there is one setup code. */
+const setupThrottleKey = 'setup';
+
+function createErrorMessageResponse(errorMessage: string) {
+    return {
+        [HttpStatus.Ok]: {
+            responseData: {
+                errorMessage,
+            },
+        },
+    } as const;
+}
+
+/** Answers a {@link UserInputError} with its message, which the form shows. */
+async function answerUserInputErrors<Result>(callback: () => Promise<Result>) {
+    try {
+        return await callback();
+    } catch (error) {
+        if (error instanceof UserInputError) {
+            return createErrorMessageResponse(error.message);
+        }
+        throw error;
+    }
+}
+
+const authStatusImplementation = implementor.implementEndpoint(authStatusEndpoint, {
+    async [HttpMethod.Get]({context}) {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: {
+                    hasUsers: await (await getUserStore()).hasActiveUsers(),
+                    user: context.user,
+                },
+            },
+        };
+    },
+});
+
+const authSetupImplementation = implementor.implementEndpoint(authSetupEndpoint, {
+    async [HttpMethod.Post]({requestData, requestHeaders}) {
+        if (!setupThrottle.reserveAttempt(setupThrottleKey)) {
+            return createErrorMessageResponse('Too many wrong setup codes. Try again later.');
+        } else if (!(await verifySetupCode(requestData.setupCode))) {
+            return createErrorMessageResponse('That setup code is wrong.');
+        }
+        setupThrottle.clearAttempts(setupThrottleKey);
+        return await answerUserInputErrors(async () => {
+            const user = await (await getUserStore()).createFirstAdmin(requestData);
+            await removeSetupCode();
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        user,
+                    },
+                    headers: {
+                        'set-cookie': await createLoginCookies({
+                            userId: user.id,
+                            requestHeaders,
+                        }),
+                    },
+                },
+            };
+        });
+    },
+});
+
+const authLoginImplementation = implementor.implementEndpoint(authLoginEndpoint, {
+    async [HttpMethod.Post]({requestData, requestHeaders}) {
+        const throttleKey = normalizeUsername(requestData.username);
+        if (!loginThrottle.reserveAttempt(throttleKey)) {
+            return createErrorMessageResponse(
+                'Too many failed logins for that account. Try again later.',
+            );
+        }
+        const user = await (await getUserStore()).verifyLogin(requestData);
+        if (!user) {
+            return createErrorMessageResponse('Wrong username or password.');
+        }
+        loginThrottle.clearAttempts(throttleKey);
+        return {
+            [HttpStatus.Ok]: {
+                responseData: {
+                    user,
+                },
+                headers: {
+                    'set-cookie': await createLoginCookies({
+                        userId: user.id,
+                        requestHeaders,
+                    }),
+                },
+            },
+        };
+    },
+});
+
+const authLogoutImplementation = implementor.implementEndpoint(authLogoutEndpoint, {
+    async [HttpMethod.Post]({requestHeaders}) {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: {
+                    ok: true,
+                },
+                headers: {
+                    'set-cookie': await createLogoutCookies(requestHeaders),
+                },
+            },
+        };
+    },
+});
+
+const changePasswordImplementation = implementor.implementEndpoint(changePasswordEndpoint, {
+    async [HttpMethod.Post]({requestData, requestHeaders, context}) {
+        return await answerUserInputErrors(async () => {
+            const userId = assertWrap.isDefined(context.user).id;
+            await (
+                await getUserStore()
+            ).changeOwnPassword({
+                ...requestData,
+                userId,
+            });
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        ok: true,
+                    },
+                    /** The change logs out every login, so this one gets a new one. */
+                    headers: {
+                        'set-cookie': await createLoginCookies({
+                            userId,
+                            requestHeaders,
+                        }),
+                    },
+                },
+            };
+        });
+    },
+});
+
+const usersImplementation = implementor.implementEndpoint(usersEndpoint, {
+    async [HttpMethod.Get]() {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: {
+                    users: await (await getUserStore()).listActiveUsers(),
+                },
+            },
+        };
+    },
+});
+
+const createUserImplementation = implementor.implementEndpoint(createUserEndpoint, {
+    async [HttpMethod.Post]({requestData}) {
+        return await answerUserInputErrors(async () => {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        user: await (await getUserStore()).createUser(requestData),
+                    },
+                },
+            };
+        });
+    },
+});
+
+const updateUserImplementation = implementor.implementEndpoint(updateUserEndpoint, {
+    async [HttpMethod.Post]({requestData}) {
+        return await answerUserInputErrors(async () => {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        user: await (await getUserStore()).updateUser(requestData),
+                    },
+                },
+            };
+        });
+    },
+});
+
+const resetUserPasswordImplementation = implementor.implementEndpoint(resetUserPasswordEndpoint, {
+    async [HttpMethod.Post]({requestData, requestHeaders, context}) {
+        return await answerUserInputErrors(async () => {
+            await (await getUserStore()).setPassword(requestData);
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        ok: true,
+                    },
+                    /** Resetting your own password would otherwise log you out too. */
+                    headers:
+                        requestData.userId === context.user?.id
+                            ? {
+                                  'set-cookie': await createLoginCookies({
+                                      userId: requestData.userId,
+                                      requestHeaders,
+                                  }),
+                              }
+                            : undefined,
+                },
+            };
+        });
+    },
+});
+
+const deleteUserImplementation = implementor.implementEndpoint(deleteUserEndpoint, {
+    async [HttpMethod.Post]({requestData}) {
+        return await answerUserInputErrors(async () => {
+            await (await getUserStore()).deactivateUser(requestData.userId);
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        ok: true,
+                    },
+                },
+            };
+        });
+    },
+});
 
 const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
     async [HttpMethod.Get]() {
@@ -388,13 +639,16 @@ const pluginCodeImplementation = implementor.implementEndpoint(pluginCodeEndpoin
 });
 
 const pluginCallImplementation = implementor.implementEndpoint(pluginCallEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
+    async [HttpMethod.Post]({requestData, context}) {
         const startedAt = Date.now();
         try {
             return {
                 [HttpStatus.Ok]: {
                     responseData: {
-                        response: await callPluginServer(requestData),
+                        response: await callPluginServer({
+                            ...requestData,
+                            user: context.user,
+                        }),
                     },
                 },
             };
@@ -416,14 +670,19 @@ const pluginCallImplementation = implementor.implementEndpoint(pluginCallEndpoin
     },
 });
 
-/** Every open plugin events socket, which each plugin event goes to. */
-const pluginEventSockets = new Set<{
-    send(message: WebSocketHostMessageType<typeof pluginEventsWebSocket>): void;
-}>();
+type PluginEventMessage = WebSocketHostMessageType<typeof pluginEventsWebSocket>;
+
+/** Every open plugin events socket, which each plugin event goes to, with its user. */
+const pluginEventSockets = new Map<
+    {
+        send(message: PluginEventMessage): void;
+    },
+    Readonly<PublicUser>
+>();
 
 const pluginEventsImplementation = implementor.implementWebSocket(pluginEventsWebSocket, {
-    open({webSocket}) {
-        pluginEventSockets.add(webSocket);
+    open({webSocket, context}) {
+        pluginEventSockets.set(webSocket, assertWrap.isDefined(context.user));
     },
     close({webSocket}) {
         pluginEventSockets.delete(webSocket);
@@ -506,10 +765,9 @@ const pushTestImplementation = implementor.implementEndpoint(pushTestEndpoint, {
 });
 
 const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
+    async [HttpMethod.Post]({requestData, context}) {
         const path = normalizePath(requestData.path);
         const isNew = !(await loadAppState()).repos.some((repo) => repo.path === path);
-        /** Re-adding a saved repo stamps it as used, so the hide-inactive filter shows it again. */
         await updateAppState((state) => {
             return {
                 ...state,
@@ -517,10 +775,15 @@ const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
                     ...state.repos.filter((repo) => repo.path !== path),
                     {
                         path,
-                        lastInteractedAtMs: Date.now(),
                     },
                 ],
             };
+        });
+        /** Re-adding a saved repo stamps it as used, so the hide-inactive filter shows it again. */
+        recordActivity({
+            kind: ActivityKind.Repo,
+            path,
+            user: context.user,
         });
         /**
          * Re-enumerate folder targets now so the new repo shows up in `/folders` immediately
@@ -531,7 +794,10 @@ const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
         return {
             [HttpStatus.Ok]: {
                 responseData: {
-                    repos: (await loadAppState()).repos,
+                    repos: addRepoActivity({
+                        repos: (await loadAppState()).repos,
+                        user: context.user,
+                    }),
                     isNew,
                 },
             },
@@ -583,7 +849,7 @@ const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
 );
 
 const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
-    async [HttpMethod.Get]() {
+    async [HttpMethod.Get]({context}) {
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -594,12 +860,20 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                                 folder: folder.path,
                                 fallback: folder.watchMode,
                             }),
+                            lastActivityAtMs: readFolderLastActivityAtMs({
+                                folder: folder.path,
+                                user: context.user,
+                            }),
                         };
                     }),
                     settingsRevision: await readSettingsRevision(),
-                    repos: (await loadAppState()).repos,
+                    repos: addRepoActivity({
+                        repos: (await loadAppState()).repos,
+                        user: context.user,
+                    }),
                     uiLayoutRevision: readUiLayoutRevision(),
                     pluginsRevision: await readPluginsRevision(),
+                    frontendBuildId: await readFrontendBuildId(),
                 },
             },
         };
@@ -677,15 +951,17 @@ const startAtLoginImplementation = implementor.implementEndpoint(startAtLoginEnd
  * folders that predate multi-session.
  */
 const sessionListImplementation = implementor.implementEndpoint(sessionListEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
+    async [HttpMethod.Post]({requestData, context}) {
         const folder = normalizePath(requestData.folder);
         return {
             [HttpStatus.Ok]: {
-                responseData: await reconcileFolderSessions({
-                    folder,
-                    liveSessionIds: await mapEnumToObject(PaneKind, (kind) => {
-                        return getLivePaneSessionIds(folder, kind);
-                    }),
+                responseData: await runAsUser(context.user, async () => {
+                    return await reconcileFolderSessions({
+                        folder,
+                        liveSessionIds: await mapEnumToObject(PaneKind, (kind) => {
+                            return getLivePaneSessionIds(folder, kind);
+                        }),
+                    });
                 }),
             },
         };
@@ -693,13 +969,15 @@ const sessionListImplementation = implementor.implementEndpoint(sessionListEndpo
 });
 
 const sessionCreateImplementation = implementor.implementEndpoint(sessionCreateEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
+    async [HttpMethod.Post]({requestData, context}) {
         return {
             [HttpStatus.Ok]: {
-                responseData: await createFolderSession({
-                    folder: normalizePath(requestData.folder),
-                    kind: requestData.kind,
-                    scope: requestData.scope,
+                responseData: await runAsUser(context.user, async () => {
+                    return await createFolderSession({
+                        folder: normalizePath(requestData.folder),
+                        kind: requestData.kind,
+                        scope: requestData.scope,
+                    });
                 }),
             },
         };
@@ -707,14 +985,16 @@ const sessionCreateImplementation = implementor.implementEndpoint(sessionCreateE
 });
 
 const sessionRenameImplementation = implementor.implementEndpoint(sessionRenameEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
+    async [HttpMethod.Post]({requestData, context}) {
         return {
             [HttpStatus.Ok]: {
-                responseData: await renameFolderSession({
-                    folder: normalizePath(requestData.folder),
-                    kind: requestData.kind,
-                    sessionId: requestData.sessionId,
-                    name: requestData.name,
+                responseData: await runAsUser(context.user, async () => {
+                    return await renameFolderSession({
+                        folder: normalizePath(requestData.folder),
+                        kind: requestData.kind,
+                        sessionId: requestData.sessionId,
+                        name: requestData.name,
+                    });
                 }),
             },
         };
@@ -722,47 +1002,86 @@ const sessionRenameImplementation = implementor.implementEndpoint(sessionRenameE
 });
 
 const sessionCloseImplementation = implementor.implementEndpoint(sessionCloseEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
-        const folder = normalizePath(requestData.folder);
-        /**
-         * Kill the PTY and drop the cached daemon snapshot before removing the tab. The other order
-         * leaves a window where the tab is gone but a snapshot still lists its PTY as live, and any
-         * session-list request in that window has `reconcileFolderSessions` re-add it as an unnamed
-         * tab.
-         */
-        await killPaneSession({
-            folder,
-            kind: requestData.kind,
-            sessionId: requestData.sessionId,
-        }).catch(() => {
-            /* no live PTY for this session (never attached, or daemon restarted) */
-        });
-        invalidatePaneStatuses();
-        const {sessions} = await removeFolderSession({
-            folder,
-            kind: requestData.kind,
-            sessionId: requestData.sessionId,
-        });
+    async [HttpMethod.Post]({requestData, context}) {
         return {
             [HttpStatus.Ok]: {
-                responseData: sessions,
+                responseData: await runAsUser(context.user, async () => {
+                    return await closeFolderSession({
+                        ...requestData,
+                        folder: normalizePath(requestData.folder),
+                    });
+                }),
             },
         };
     },
 });
 
-const restartPaneImplementation = implementor.implementEndpoint(restartPaneEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
-        const folder = normalizePath(requestData.folder);
-        const sessionId = await resolveSessionId({
+const sessionScopeMoveImplementation = implementor.implementEndpoint(sessionScopeMoveEndpoint, {
+    async [HttpMethod.Post]({requestData, context}) {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: await runAsUser(context.user, async () => {
+                    return await moveFolderSessionScope(requestData);
+                }),
+            },
+        };
+    },
+});
+
+async function closeFolderSession({
+    folder,
+    kind,
+    sessionId,
+}: Readonly<{
+    folder: string;
+    kind: PaneKind;
+    sessionId: string;
+}>) {
+    if (
+        !(await hasFolderSession({
             folder,
-            kind: requestData.kind,
-            sessionId: requestData.sessionId ?? undefined,
-        });
-        await restartPane({
-            folder,
-            kind: requestData.kind,
+            kind,
             sessionId,
+        }))
+    ) {
+        return await getFolderSessions(folder);
+    }
+    /**
+     * Kill the PTY and drop the cached daemon snapshot before removing the tab. The other order
+     * leaves a window where the tab is gone but a snapshot still lists its PTY as live, and any
+     * session-list request in that window has `reconcileFolderSessions` re-add it as an unnamed
+     * tab.
+     */
+    await killPaneSession({
+        folder,
+        kind,
+        sessionId,
+    }).catch(() => {
+        /* no live PTY for this session (never attached, or daemon restarted) */
+    });
+    invalidatePaneStatuses();
+    return (
+        await removeFolderSession({
+            folder,
+            kind,
+            sessionId,
+        })
+    ).sessions;
+}
+
+const restartPaneImplementation = implementor.implementEndpoint(restartPaneEndpoint, {
+    async [HttpMethod.Post]({requestData, context}) {
+        const folder = normalizePath(requestData.folder);
+        await runAsUser(context.user, async () => {
+            await restartPane({
+                folder,
+                kind: requestData.kind,
+                sessionId: await resolveSessionId({
+                    folder,
+                    kind: requestData.kind,
+                    sessionId: requestData.sessionId ?? undefined,
+                }),
+            });
         });
         return {
             [HttpStatus.Ok]: {
@@ -775,16 +1094,18 @@ const restartPaneImplementation = implementor.implementEndpoint(restartPaneEndpo
 });
 
 const paneInputImplementation = implementor.implementEndpoint(paneInputEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
+    async [HttpMethod.Post]({requestData, context}) {
         try {
-            await sendPaneText({
-                ...requestData,
-                sessionId:
-                    requestData.sessionId ||
-                    (await findOrCreateFirstSession({
-                        folder: requestData.folder,
-                        kind: requestData.kind,
-                    })),
+            await runAsUser(context.user, async () => {
+                await sendPaneText({
+                    ...requestData,
+                    sessionId:
+                        requestData.sessionId ||
+                        (await findOrCreateFirstSession({
+                            folder: requestData.folder,
+                            kind: requestData.kind,
+                        })),
+                });
             });
         } catch (error) {
             await appendFile(
@@ -914,43 +1235,28 @@ const restartDaemonImplementation = implementor.implementEndpoint(restartDaemonE
 });
 
 /**
- * Updates the saved entry of the repo that owns `folder`: the folder's parent repo when it's a
- * worktree, else the folder itself. Unknown folders (stale paths, freshly deleted worktrees, a race
- * against the folder-info refresh) and an unreadable state are no-ops, since callers only record
- * best-effort metadata.
+ * The saved repo that owns `folder`: the folder's parent repo when it's a worktree, else the folder
+ * itself. Undefined for unknown folders (stale paths, freshly deleted worktrees, a race against the
+ * folder-info refresh) and an unreadable state, since callers only record best-effort metadata.
  */
-async function updateOwningRepo({
-    folder,
-    update,
-}: Readonly<{
-    folder: string;
-    update: (repo: Readonly<SavedRepo>) => SavedRepo;
-}>) {
+async function findOwningRepo(folder: string) {
     const target = normalizePath(folder);
     const cached = (await getCachedFolders()).find((entry) => entry.path === target);
     const repoPath = cached?.parentRepoPath ?? cached?.path ?? target;
-    await updateAppState((state) => {
-        if (!state.repos.some((repo) => repo.path === repoPath)) {
-            return undefined;
-        }
-        return {
-            ...state,
-            repos: state.repos.map((repo) => (repo.path === repoPath ? update(repo) : repo)),
-        };
-    });
+    const state = await loadAppState().catch(() => undefined);
+    return state?.repos.some((repo) => repo.path === repoPath) ? repoPath : undefined;
 }
 
 const touchRepoImplementation = implementor.implementEndpoint(touchRepoEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
-        await updateOwningRepo({
-            folder: requestData.folder,
-            update(repo) {
-                return {
-                    ...repo,
-                    lastInteractedAtMs: Date.now(),
-                };
-            },
-        });
+    async [HttpMethod.Post]({requestData, context}) {
+        const repoPath = await findOwningRepo(requestData.folder);
+        if (repoPath) {
+            recordActivity({
+                kind: ActivityKind.Repo,
+                path: repoPath,
+                user: context.user,
+            });
+        }
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -962,14 +1268,16 @@ const touchRepoImplementation = implementor.implementEndpoint(touchRepoEndpoint,
 });
 
 const hideRepoImplementation = implementor.implementEndpoint(hideRepoEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
-        /** The sidebar's recency filter treats a repo with no timestamp as hidden. */
-        await updateOwningRepo({
-            folder: requestData.folder,
-            update(repo) {
-                return omitObjectKeys(repo, ['lastInteractedAtMs']);
-            },
-        });
+    async [HttpMethod.Post]({requestData, context}) {
+        const repoPath = await findOwningRepo(requestData.folder);
+        if (repoPath) {
+            /** The sidebar's recency filter treats a repo with no timestamp as hidden. */
+            forgetActivity({
+                kind: ActivityKind.Repo,
+                path: repoPath,
+                user: context.user,
+            });
+        }
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -991,6 +1299,11 @@ const removeRepoImplementation = implementor.implementEndpoint(removeRepoEndpoin
                 ...state,
                 repos: state.repos.filter((repo) => repo.path !== folder),
             };
+        });
+        forgetActivity({
+            kind: ActivityKind.Repo,
+            path: folder,
+            user: undefined,
         });
         await refreshFolderInfoNow();
         return {
@@ -1042,49 +1355,52 @@ const createPathImplementation = implementor.implementEndpoint(createPathEndpoin
 });
 
 const ptyImplementation = implementor.implementWebSocket(ptyWebSocket, {
-    async open({webSocket, searchParams}) {
-        const folder = searchParams.folder;
-        const kind = searchParams.kind;
-        /**
-         * Client-requested scrollback line cap (see `ptyWebSocket` search params). Empty or invalid
-         * → undefined, which the daemon treats as "replay the full buffer".
-         */
-        const parsedScrollbackLimit = Number.parseInt(searchParams.scrollbackLimit, 10);
-        const scrollbackLimit = Number.isFinite(parsedScrollbackLimit)
-            ? parsedScrollbackLimit
-            : undefined;
-        /**
-         * Resolve against the stored tab list so a hand-edited URL or a client whose session list
-         * hasn't loaded attaches to a real session rather than spawning a PTY under an id no tab
-         * points at.
-         */
-        const sessionId = await resolveSessionId({
-            folder,
-            kind,
-            sessionId: searchParams.sessionId,
-        });
-        const attachment = await attachPane({
-            folder,
-            kind,
-            sessionId,
-            colors: {
-                foreground: searchParams.foreground,
-                background: searchParams.background,
-            },
-            scrollbackLimit,
-            onData(data) {
-                webSocket.send(data);
-            },
-            async onExit(exitCode) {
-                if (exitCode == undefined) {
-                    await webSocket.close();
-                }
-            },
-        });
-        attachmentsByWebSocket.set(webSocket, {
-            attachment,
-            folder,
-            kind,
+    async open({webSocket, searchParams, context}) {
+        await runAsUser(context.user, async () => {
+            const folder = searchParams.folder;
+            const kind = searchParams.kind;
+            /**
+             * Client-requested scrollback line cap (see `ptyWebSocket` search params). Empty or
+             * invalid → undefined, which the daemon treats as "replay the full buffer".
+             */
+            const parsedScrollbackLimit = Number.parseInt(searchParams.scrollbackLimit, 10);
+            const scrollbackLimit = Number.isFinite(parsedScrollbackLimit)
+                ? parsedScrollbackLimit
+                : undefined;
+            /**
+             * Resolve against the stored tab list so a hand-edited URL or a client whose session
+             * list hasn't loaded attaches to a real session rather than spawning a PTY under an id
+             * no tab points at.
+             */
+            const sessionId = await resolveSessionId({
+                folder,
+                kind,
+                sessionId: searchParams.sessionId,
+            });
+            const attachment = await attachPane({
+                folder,
+                kind,
+                sessionId,
+                colors: {
+                    foreground: searchParams.foreground,
+                    background: searchParams.background,
+                },
+                scrollbackLimit,
+                onData(data) {
+                    webSocket.send(data);
+                },
+                async onExit(exitCode) {
+                    if (exitCode == undefined) {
+                        await webSocket.close();
+                    }
+                },
+            });
+            attachmentsByWebSocket.set(webSocket, {
+                attachment,
+                folder,
+                kind,
+                user: context.user,
+            });
         });
     },
     message({webSocket, message}) {
@@ -1096,7 +1412,11 @@ const ptyImplementation = implementor.implementWebSocket(ptyWebSocket, {
              * String frames are keystrokes (and pastes) from the user; binary frames are resizes,
              * which the browser sends on its own and so say nothing about the user being here.
              */
-            recordFolderActivity(socketAttachment.folder);
+            recordActivity({
+                kind: ActivityKind.Folder,
+                path: socketAttachment.folder,
+                user: socketAttachment.user,
+            });
             socketAttachment.attachment.write(message);
             return;
         } else if ('colors' in message) {
@@ -1112,8 +1432,7 @@ const ptyImplementation = implementor.implementWebSocket(ptyWebSocket, {
     },
 });
 
-const implementation = implementApi<undefined>()(agentStormService, {
-    customHeaders: ['Authorization'],
+const implementation = implementApi<HostContext>()(agentStormService, {
     /**
      * Mute the framework's per-request info chatter (each request, websocket open/close, etc.) but
      * keep its default error logger — runtime failures still need to surface. Only `info` is
@@ -1122,26 +1441,59 @@ const implementation = implementApi<undefined>()(agentStormService, {
     serverLogger: {
         info: silentServerLogger.info,
     },
-    clientOriginRequirement,
-    async createHostContext({requestHeaders, webSocketDefinition}) {
-        const provided = webSocketDefinition
-            ? check.isString(requestHeaders['sec-websocket-protocol'])
-                ? requestHeaders['sec-websocket-protocol'].trim()
-                : undefined
-            : extractBearerToken(requestHeaders.authorization);
-        if (!(await verifyAuthToken(provided))) {
+    async createHostContext({requestHeaders, endpointDefinition, webSocketDefinition, response}) {
+        const access = findRouteAccess((endpointDefinition || webSocketDefinition)?.path || '');
+        if (!access) {
             return {
                 reject: {
-                    statusCode: HttpStatus.Unauthorized,
-                    responseData: 'Unauthorized',
+                    statusCode: HttpStatus.NotFound,
+                },
+            };
+        }
+        const session = await readRequestUser({
+            /** A browser can't set headers on a WebSocket, so the CSRF token comes as its protocol. */
+            requestHeaders: webSocketDefinition
+                ? {
+                      ...requestHeaders,
+                      [resolveCsrfHeaderName(authCsrfOption)]:
+                          requestHeaders['sec-websocket-protocol'],
+                  }
+                : requestHeaders,
+            allowRefresh: !webSocketDefinition && access !== EndpointAccess.Public,
+        });
+        if (session?.setCookie.length) {
+            response.header('set-cookie', session.setCookie);
+        }
+        if (
+            !isRouteAllowed({
+                access,
+                user: session?.user,
+            })
+        ) {
+            return {
+                reject: {
+                    statusCode: session ? HttpStatus.Forbidden : HttpStatus.Unauthorized,
+                    responseData: session ? 'Forbidden' : 'Unauthorized',
                 },
             };
         }
         return {
-            context: undefined,
+            context: {
+                user: session?.user,
+            },
         };
     },
     endpoints: [
+        authStatusImplementation,
+        authSetupImplementation,
+        authLoginImplementation,
+        authLogoutImplementation,
+        changePasswordImplementation,
+        usersImplementation,
+        createUserImplementation,
+        updateUserImplementation,
+        resetUserPasswordImplementation,
+        deleteUserImplementation,
         settingsImplementation,
         folderSettingsImplementation,
         folderSettingsApprovalImplementation,
@@ -1166,6 +1518,7 @@ const implementation = implementApi<undefined>()(agentStormService, {
         sessionCreateImplementation,
         sessionRenameImplementation,
         sessionCloseImplementation,
+        sessionScopeMoveImplementation,
         clientErrorImplementation,
         clientDebugLogImplementation,
         clientPerfImplementation,
@@ -1231,22 +1584,41 @@ startRequestDebugLog(server);
 await attachApi(server, implementation, {
     externalOrigin: launcherOrigin || `${tlsOptions ? 'https' : 'http'}://localhost:${port}`,
 });
-if (releaseBuild) {
-    await server.register(fastifyStatic, {
-        root: releaseFrontendDir,
-    });
-    /** The frontend routes by URL path, so every page load gets the app itself. */
-    server.setNotFoundHandler(async (request, reply) => {
-        if (request.method !== 'GET') {
-            return await reply.code(HttpStatus.NotFound).send();
-        }
+await server.register(fastifyStatic, {
+    root: frontendDir,
+    /** Serves the brotli copies the frontend build writes beside its hashed files. */
+    preCompressed: true,
+    cacheControl: false,
+    setHeaders(reply, filePath) {
+        /** A hashed file's name changes with its contents, so it never needs checking again. */
+        reply.header(
+            'cache-control',
+            filePath.startsWith(join(frontendDir, 'assets', sep))
+                ? 'public, max-age=31536000, immutable'
+                : 'no-cache',
+        );
+    },
+});
+/** The frontend routes by URL path, so every page load gets the app itself. */
+server.setNotFoundHandler(async (request, reply) => {
+    if (request.method !== 'GET' || request.url.startsWith('/assets/')) {
+        return await reply.code(HttpStatus.NotFound).send();
+    } else if (await stat(join(frontendDir, 'index.html')).catch(() => undefined)) {
         return await reply.sendFile('index.html');
-    });
-}
+    } else {
+        /** `npm start` is still writing its first frontend build. */
+        return await reply
+            .code(HttpStatus.ServiceUnavailable)
+            .header('cache-control', 'no-store')
+            .type('text/html')
+            .send(
+                '<meta charset="utf-8" /><meta http-equiv="refresh" content="1" />Building the frontend…',
+            );
+    }
+});
 /**
- * Bind to `0.0.0.0` so the dev server is reachable over LAN (testing the UI from a phone or another
- * laptop after running the vite frontend with `--host`). The auth-secret check in
- * `createHostContext` is what actually keeps a LAN attacker out — the bind alone is just a
+ * Bind to `0.0.0.0` so the app is reachable over LAN, from a phone or another laptop. The login
+ * check in `createHostContext` is what actually keeps a LAN attacker out — the bind alone is just a
  * reachability concern. Behind the launcher, only the launcher needs to reach this server.
  */
 const listenAddress = await server.listen({

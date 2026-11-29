@@ -1,12 +1,12 @@
-import {check} from '@augment-vir/assert';
 import {ensureErrorAndPrependMessage, log} from '@augment-vir/common';
 import {pendingAuthSecretPath} from 'agent-storm-util';
 import {doesPasswordMatchHash, hashPassword} from 'auth-vir';
-import {createHash, randomBytes, timingSafeEqual} from 'node:crypto';
+import {randomBytes} from 'node:crypto';
 import {watch, type FSWatcher} from 'node:fs';
-import {mkdir, readFile, writeFile} from 'node:fs/promises';
+import {mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {authSecretFileName, authSecretPath, serverStateDir} from './file-paths.js';
 import {launcherOriginEnvVar} from './release-build.js';
+import {getUserStore} from './users-database.js';
 
 /**
  * Argon2 encoded hashes always start with `$argon2`. Any other content (e.g. a plain-text key left
@@ -20,15 +20,7 @@ const authState: {
     regenerating: Promise<void> | undefined;
     /** Set while this process writes the secret file, so its own write doesn't trigger a reload. */
     isWritingSelf: boolean;
-    /** The SHA-256 of the last token that matched `hash`, so it isn't checked with argon2 again. */
-    verifiedToken:
-        | {
-              hash: string;
-              tokenDigest: Buffer;
-          }
-        | undefined;
 } = {
-    verifiedToken: undefined,
     cachedHash: undefined,
     watcher: undefined,
     regenerating: undefined,
@@ -70,14 +62,14 @@ async function reportNewSecret(cleartext: string): Promise<void> {
         await writeFile(pendingAuthSecretPath, `${cleartext}\n`, {
             mode: 0o600,
         });
-        log.info('A new auth secret is waiting. Run `npx agent-storm` to print it.');
+        log.info('A setup code is waiting. Run `npx agent-storm` to print it.');
         return;
     }
     log.info(
         [
-            `auth secret: ${cleartext}`,
-            'Save this — only the argon2id hash is stored on disk.',
-            `Delete ${authSecretPath} to generate a new key.`,
+            `setup code: ${cleartext}`,
+            'Enter it in the app to create the first admin account.',
+            `Delete ${authSecretPath} to generate a new code.`,
         ].join('\n'),
     );
 }
@@ -99,7 +91,7 @@ function handleWatchEvent(filename: string | null): void {
     authState.regenerating = loadOrGenerateSecret()
         .catch((error: unknown) => {
             log.error(
-                ensureErrorAndPrependMessage(error, 'Failed to regenerate auth secret.').message,
+                ensureErrorAndPrependMessage(error, 'Failed to regenerate the setup code.').message,
             );
         })
         .finally(() => {
@@ -107,7 +99,15 @@ function handleWatchEvent(filename: string | null): void {
         });
 }
 
+/**
+ * Prepares the setup code, which creates the first account. Once any account exists there is no
+ * setup code, so this only cleans up a leftover one.
+ */
 export async function initAuth(): Promise<void> {
+    if (await (await getUserStore()).hasActiveUsers()) {
+        await removeSetupCode();
+        return;
+    }
     await mkdir(serverStateDir, {
         recursive: true,
     });
@@ -118,47 +118,29 @@ export async function initAuth(): Promise<void> {
     });
 }
 
-export async function verifyAuthToken(provided: string | undefined): Promise<boolean> {
+/** Deletes the setup code, once the first account exists. */
+export async function removeSetupCode() {
+    authState.watcher?.close();
+    authState.watcher = undefined;
+    authState.cachedHash = undefined;
+    await Promise.all([
+        rm(authSecretPath, {
+            force: true,
+        }),
+        rm(pendingAuthSecretPath, {
+            force: true,
+        }),
+    ]);
+}
+
+/** Whether `provided` is the setup code. Always false once an account exists. */
+export async function verifySetupCode(provided: string | undefined): Promise<boolean> {
     const hash = authState.cachedHash;
     if (!provided || !hash) {
         return false;
     }
-    /**
-     * Argon2 is slow on purpose and runs on the main thread, and every request checks the token, so
-     * a token that already matched this hash skips it. A wrong token still pays the full cost.
-     */
-    const tokenDigest = createHash('sha256').update(provided).digest();
-    if (
-        authState.verifiedToken?.hash === hash &&
-        timingSafeEqual(authState.verifiedToken.tokenDigest, tokenDigest)
-    ) {
-        return true;
-    }
-    const isMatch = await doesPasswordMatchHash({
+    return await doesPasswordMatchHash({
         password: provided,
         hash,
     });
-    if (isMatch) {
-        authState.verifiedToken = {
-            hash,
-            tokenDigest,
-        };
-    }
-    return isMatch;
-}
-
-/**
- * The token from an `Authorization: Bearer <token>` header. The scheme matches case-insensitively,
- * as RFC 9110 requires. Undefined for any other scheme, a repeated header, or an empty token.
- */
-export function extractBearerToken(header: string | string[] | undefined) {
-    if (!check.isString(header)) {
-        return undefined;
-    }
-    const trimmed = header.trim();
-    const schemePrefix = 'bearer ';
-    if (trimmed.slice(0, schemePrefix.length).toLowerCase() !== schemePrefix) {
-        return undefined;
-    }
-    return trimmed.slice(schemePrefix.length).trimStart() || undefined;
 }

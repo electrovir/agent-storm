@@ -1,7 +1,7 @@
 import {replaceExtension} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {builtInPluginBuildDirName, ReleaseDir} from 'agent-storm';
-import {instanceName, instanceSuffix, userDataDir} from 'agent-storm-util';
+import {instanceName, instanceSuffix, sqliteWorkerFileName, userDataDir} from 'agent-storm-util';
 import {homedir, tmpdir} from 'node:os';
 import {basename, resolve} from 'node:path';
 import {releaseBuild} from './release-build.js';
@@ -38,18 +38,23 @@ const checkoutStateDir = instanceName
     : notCommittedDir;
 
 /**
- * The server's own files: its auth secret and on-disk caches. A release keeps them in
- * {@link userDataDir} so they outlive switching to another release.
+ * The server's own files: its accounts, setup code, and on-disk caches. Kept in {@link userDataDir}
+ * so they outlive switching to another release, and so running from source and from a release share
+ * one set of accounts on the same origin.
  */
-export const serverStateDir = releaseBuild
-    ? resolve(userDataDir, 'server-state')
-    : checkoutStateDir;
+export const serverStateDir = resolve(userDataDir, 'server-state');
 
 /**
- * Argon2id hash of the bearer secret used for browser ↔ backend auth. Only the hash is stored on
- * disk; the cleartext is shown once at startup and is required by the client.
+ * Argon2id hash of the setup code, which creates the first account. Only the hash is stored on
+ * disk; the cleartext is shown once at startup. Deleted once an account exists.
  */
 export const authSecretPath = resolve(serverStateDir, 'auth-secret');
+
+/** The SQLite database of user accounts. */
+export const usersDatabasePath = resolve(serverStateDir, 'users.db');
+
+/** The keys that sign and encrypt login cookies. Replacing them logs every user out. */
+export const jwtKeysPath = resolve(serverStateDir, 'jwt-keys.json');
 
 /** When the user last touched the app, so time away counts across server restarts. */
 export const lastUserInputPath = resolve(serverStateDir, 'last-user-input.json');
@@ -90,9 +95,15 @@ export const livePanesPath = resolve(userDataDir, 'folder-state', 'live-panes.js
 export const legacySessionStorePath = resolve(checkoutStateDir, 'pane-sessions.json');
 
 /**
- * Per-folder timestamp of the last keystroke the user sent to one of that folder's panes, backing
- * the sidebar's "Sort by activity" option. Persisted because the ordering it produces is only
- * useful if it spans the days the user has been working, not the current server process.
+ * Each account's activity: per folder, the last keystroke sent to one of its panes, and per repo,
+ * the last time it or one of its worktrees was opened. Backs the sidebar's "Sort by activity" and
+ * "Hide Inactive" options. Persisted because the ordering it produces is only useful if it spans
+ * the days the user has been working, not the current server process.
+ */
+export const userActivityPath = resolve(userDataDir, 'folder-state', 'user-activity.json');
+/**
+ * Where folder keystroke times were kept before activity was tracked per account, read only to
+ * migrate it into {@link userActivityPath}.
  */
 export const folderActivityPath = resolve(userDataDir, 'folder-state', 'folder-activity.json');
 /** Where {@link folderActivityPath} was kept before it moved, read only to migrate it. */
@@ -168,6 +179,20 @@ function toSpawnedScriptPath(sourcePath: string) {
         : sourcePath;
 }
 
+/** The migrations that build {@link usersDatabasePath}. A release copies them beside its bundle. */
+export const usersMigrationsDir = releaseBuild
+    ? resolve(import.meta.dirname, 'migrations')
+    : resolve(monorepoRoot, 'packages', 'common', 'prisma', 'migrations');
+
+/**
+ * The bundled worker thread that runs the users database's queries. Running from source, `npm
+ * start` bundles it here.
+ */
+export const sqliteWorkerPath = resolve(
+    releaseBuild ? import.meta.dirname : checkoutStateDir,
+    sqliteWorkerFileName,
+);
+
 /** Daemon entrypoint that `ensureDaemon` spawns when no daemon is alive on {@link daemonSocket}. */
 export const daemonScriptPath = toSpawnedScriptPath(
     resolve(import.meta.dirname, 'daemon', 'pty-daemon.ts'),
@@ -201,8 +226,13 @@ export const legacyConfigPath = resolve(userDataDir, 'config.json');
  */
 export const failedPaneInputsPath = resolve(userDataDir, 'failed-pane-inputs.jsonl');
 
-/** A release's built frontend, which its server serves. */
-export const releaseFrontendDir = resolve(import.meta.dirname, '..', ReleaseDir.Frontend);
+/**
+ * The built frontend the server serves: a release's own, or, running from source, the one `npm
+ * start` rebuilds on every change.
+ */
+export const frontendDir = releaseBuild
+    ? resolve(import.meta.dirname, '..', ReleaseDir.Frontend)
+    : resolve(checkoutStateDir, 'frontend');
 
 /** The folder a built-in plugin's manifest and bundles are in. */
 export function findBuiltInPluginDir(pluginId: string) {

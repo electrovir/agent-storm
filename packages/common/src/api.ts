@@ -18,6 +18,18 @@ import {
     type SchemaShapeToType,
 } from 'schema-vir';
 import {
+    authLoginEndpoint,
+    authLogoutEndpoint,
+    authSetupEndpoint,
+    authStatusEndpoint,
+    changePasswordEndpoint,
+    createUserEndpoint,
+    deleteUserEndpoint,
+    resetUserPasswordEndpoint,
+    updateUserEndpoint,
+    usersEndpoint,
+} from './auth-api.js';
+import {
     DiffLayout,
     DiffView,
     ForgeType,
@@ -36,6 +48,7 @@ import {
     SplitDirection,
     WatchModeStatus,
 } from './enums.js';
+import {UserIdShape} from './generated/shapes.gen.js';
 import {notificationShape} from './notifications.js';
 import {
     FolderSettingsApproval,
@@ -530,9 +543,9 @@ export const settingsJsonSchema = {
                 "When on, a manual review only starts when you click Start Manual Review. Agent Storm stops starting reviews for PRs waiting on you, restarting them when your review is requested again or the PR gets new commits, and reviewing a Build folder's branch once it gets a PR.",
         },
         /**
-         * Path to a TLS certificate. When set, the vite dev server serves the frontend over https
-         * with it, pairing it with the key file of the same name — see `readTlsOptions` in
-         * `packages/frontend/configs/vite.config.ts`. Empty (the default) stays on http.
+         * Path to a TLS certificate. When set, the server serves the app over https with it,
+         * pairing it with the key file of the same name — see `readTlsOptions` in
+         * `packages/server/src/tls-options.ts`. Empty (the default) stays on http.
          *
          * Intentionally absent from `required` so configs written by older builds still load.
          */
@@ -655,8 +668,9 @@ export type SchemaSettingKey = Exclude<
 export const savedRepoShape = defineShape({
     path: '',
     /**
-     * Milliseconds since epoch when the user last activated this repo or one of its worktrees.
-     * Missing until the first activation, and cleared by hiding the repo.
+     * Milliseconds since epoch when the logged-in account last activated this repo or one of its
+     * worktrees. Each account has its own. Missing until the first activation, and cleared by
+     * hiding the repo.
      */
     lastInteractedAtMs: optionalShape(0, {
         alsoUndefined: true,
@@ -699,6 +713,8 @@ export const folderInfoShape = defineShape({
     /** The branch the folder's PR merges into. */
     prBaseBranch: nullableShape(''),
     prStatus: enumShape(PrStatus),
+    /** How many other reviewers the PR waits on while its status is `AwaitingOtherReviews`. */
+    prAwaitedReviewerCount: nullableShape(0),
     panes: paneStatusesShape,
     /**
      * Per-session statuses behind the reduced `panes` values above, one entry per session the
@@ -706,9 +722,9 @@ export const folderInfoShape = defineShape({
      */
     sessionStatuses: [paneSessionStatusShape],
     /**
-     * Milliseconds since epoch of the last keystroke the user sent to any of this folder's panes,
-     * used by the sidebar's "Sort by activity" option. `0` for a folder nobody has typed in since
-     * the activity store was created, which sorts the folder last.
+     * Milliseconds since epoch of the last keystroke the logged-in account sent to any of this
+     * folder's panes, used by the sidebar's "Sort by activity" option. `0` for a folder nobody has
+     * typed in since the activity store was created, which sorts the folder last.
      */
     lastActivityAtMs: 0,
     watchMode: {
@@ -732,6 +748,11 @@ const foldersResponseShape = defineShape({
     uiLayoutRevision: 0,
     /** Changes whenever `/plugins` would answer differently, so a poller only fetches it then. */
     pluginsRevision: '',
+    /**
+     * The entry script of the frontend build the server serves, so a page built from an older one
+     * reloads. Empty while a build is being written.
+     */
+    frontendBuildId: '',
 });
 
 /**
@@ -747,6 +768,10 @@ export const sessionMetaShape = defineShape({
      * {@link toPaneGroupKey}). Missing for the folder's own tabs.
      */
     scope: optionalShape('', {
+        alsoUndefined: true,
+    }),
+    /** The restricted account that made the tab. Missing for admins' tabs. */
+    ownerUserId: optionalShape(UserIdShape, {
         alsoUndefined: true,
     }),
 });
@@ -784,6 +809,12 @@ const sessionCloseRequestShape = defineShape({
     folder: '',
     kind: enumShape(PaneKind),
     sessionId: '',
+});
+
+const sessionScopeMoveRequestShape = defineShape({
+    folder: '',
+    fromScope: '',
+    toScope: '',
 });
 
 /**
@@ -1973,6 +2004,24 @@ export const sessionCloseEndpoint = defineEndpoint({
     },
 });
 
+/**
+ * Moves every session in one pane group of the folder into another, keeping their PTYs running.
+ * Pane group scopes are as in `toPaneGroupKey`.
+ */
+export const sessionScopeMoveEndpoint = defineEndpoint({
+    path: '/sessions/move-scope',
+    requests: {
+        [HttpMethod.Post]: {
+            requestData: sessionScopeMoveRequestShape,
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: folderSessionsShape,
+                },
+            },
+        },
+    },
+});
+
 const clientErrorRequestShape = defineShape({
     /** `error.message`, or the stringified value when something other than an `Error` was thrown. */
     message: '',
@@ -2200,9 +2249,9 @@ export const hideRepoEndpoint = defineEndpoint({
         [HttpMethod.Post]: {
             /**
              * Reuses {@link repoTouchRequestShape} — same `{folder}` payload and same owning-repo
-             * resolution. Clears the repo's `lastInteractedAtMs` (the inverse of touch), which the
-             * sidebar treats as "hidden": dropped from the recency-filtered list while still
-             * showing in search and the unfiltered view.
+             * resolution. Clears the repo's `lastInteractedAtMs` for the logged-in account (the
+             * inverse of touch), which the sidebar treats as "hidden": dropped from the
+             * recency-filtered list while still showing in search and the unfiltered view.
              */
             requestData: repoTouchRequestShape,
             responses: {
@@ -2337,6 +2386,7 @@ export const agentStormService = defineApi({
         sessionCreateEndpoint,
         sessionRenameEndpoint,
         sessionCloseEndpoint,
+        sessionScopeMoveEndpoint,
         clientErrorEndpoint,
         clientDebugLogEndpoint,
         clientPerfEndpoint,
@@ -2353,6 +2403,16 @@ export const agentStormService = defineApi({
         pushSubscribeEndpoint,
         pushUnsubscribeEndpoint,
         pushTestEndpoint,
+        authStatusEndpoint,
+        authSetupEndpoint,
+        authLoginEndpoint,
+        authLogoutEndpoint,
+        changePasswordEndpoint,
+        usersEndpoint,
+        createUserEndpoint,
+        updateUserEndpoint,
+        resetUserPasswordEndpoint,
+        deleteUserEndpoint,
     ],
     webSockets: [
         ptyWebSocket,

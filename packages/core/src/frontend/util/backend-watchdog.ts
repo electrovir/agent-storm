@@ -1,4 +1,5 @@
-import {getStoredSecret} from './auth.js';
+import {authStatusEndpoint} from '@agent-storm/common';
+import {convertDuration} from 'date-vir';
 import {getBackendBaseUrl} from './service-origin.js';
 
 /**
@@ -30,12 +31,41 @@ const state: {
  * Trigger a full page reload exactly once. Guarded by `reloading` so concurrent probes / API calls
  * that all observe the recovery moment don't each call `window.location.reload()` and pile up.
  */
-function reloadOnce(): void {
+export function reloadOnce(): void {
     if (state.reloading) {
         return;
     }
     state.reloading = true;
     window.location.reload();
+}
+
+const chunkErrorReloadKey = 'agent-storm-chunk-error-reload';
+
+/**
+ * Reloads the page when a lazily loaded chunk fails to load, which happens once a rebuild deletes
+ * the chunks an open page was built with. A page that just reloaded for this doesn't reload again,
+ * so a build that is missing a chunk outright doesn't reload forever.
+ */
+export function installChunkErrorReload() {
+    globalThis.addEventListener('vite:preloadError', (event) => {
+        const lastReloadAtMs = Number(globalThis.sessionStorage.getItem(chunkErrorReloadKey));
+        if (
+            Date.now() - lastReloadAtMs <
+            convertDuration(
+                {
+                    seconds: 10,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds
+        ) {
+            return;
+        }
+        event.preventDefault();
+        globalThis.sessionStorage.setItem(chunkErrorReloadKey, String(Date.now()));
+        reloadOnce();
+    });
 }
 
 export function notifyBackendSuccess(): void {
@@ -83,24 +113,15 @@ async function probeAndReload(): Promise<void> {
 }
 
 /**
- * Any HTTP response — even 401 from a stale or missing secret — means the backend process is alive
- * and serving. We only treat true network failures (DNS/connect refused/timeout, i.e. `fetch`
- * itself throwing) as "still down". This avoids reload loops when the user's secret is stale.
- *
- * The stored secret is sent when there is one so a healthy probe doesn't make the backend log a
- * 401.
+ * Any HTTP response means the backend process is alive and serving. We only treat true network
+ * failures (DNS/connect refused/timeout, i.e. `fetch` itself throwing) as "still down". The probe
+ * asks the one route that answers without a login, so a logged-out page still finds the backend.
  */
 async function isBackendReachable(): Promise<boolean> {
-    const secret = getStoredSecret();
     try {
-        const response = await fetch(`${getBackendBaseUrl()}/folders`, {
+        const response = await fetch(`${getBackendBaseUrl()}${authStatusEndpoint.path}`, {
             method: 'GET',
             cache: 'no-store',
-            headers: secret
-                ? {
-                      Authorization: `Bearer ${secret}`,
-                  }
-                : {},
         });
         return response.status > 0;
     } catch {

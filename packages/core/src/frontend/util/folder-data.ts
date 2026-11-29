@@ -12,6 +12,7 @@ import {HttpMethod} from '@rest-vir/api';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
+import {reloadOnce} from './backend-watchdog.js';
 import {setDebugLogEnabled} from './debug-log.js';
 import {localStorageClient, type SidebarSnapshot} from './local-storage-client.js';
 
@@ -35,6 +36,17 @@ export type FolderData = PartialWithUndefined<{
     /** This page load's folder list by absolute path, so empty until the first poll answers. */
     folderInfo: ReadonlyMap<string, FolderInfo>;
 };
+
+/**
+ * The entry script this page loaded, which the server reports as `frontendBuildId` for the build it
+ * now serves. Undefined outside a built page, such as in tests.
+ */
+function readOwnFrontendBuildId() {
+    return (
+        globalThis.document.querySelector('script[type="module"][src]')?.getAttribute('src') ||
+        undefined
+    );
+}
 
 export type FolderDataObservable = ReturnType<typeof createFolderData>;
 
@@ -96,6 +108,10 @@ export function createFolderData() {
                 fetchApi(foldersEndpoint, HttpMethod.Get),
                 fetchUpdateStatus(),
             ]);
+            if (listing.frontendBuildId && listing.frontendBuildId !== readOwnFrontendBuildId()) {
+                reloadOnce();
+                return;
+            }
             /**
              * Fetched after the listing, so a change landing in between shows up as a newer
              * revision next poll.

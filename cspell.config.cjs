@@ -6,6 +6,7 @@ module.exports = {
         ...baseConfig.ignorePaths,
         /** Prisma clients that `prisma generate` writes. */
         'packages/*/src/server/generated/',
+        'packages/common/src/generated/',
         /** Migrations that `prisma migrate` writes. */
         'packages/*/prisma/migrations/',
         /**

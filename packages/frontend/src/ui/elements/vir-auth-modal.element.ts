@@ -1,10 +1,12 @@
 import {
     defineAppElement,
-    getStoredSecret,
-    setStoredSecret,
-    subscribeSecret,
+    logIn,
+    readLoginState,
+    setUpFirstAdmin,
+    subscribeLoginState,
+    type LoginState,
 } from '@agent-storm/core/frontend';
-import {css, html, listen} from 'element-vir';
+import {css, html, listen, nothing} from 'element-vir';
 import {
     ViraButton,
     ViraColorVariant,
@@ -14,19 +16,21 @@ import {
     viraThemeByKeys,
 } from 'vira';
 
-type AuthModalState = {
-    open: boolean;
-    pending: string;
-    unsubscribe: (() => void) | undefined;
-};
-
+/**
+ * Asks for a login while nobody is logged in. Before any account exists, it creates the first admin
+ * instead, using the setup code the server printed.
+ */
 export const VirAuthModal = defineAppElement()({
     tagName: 'vir-auth-modal',
-    state(): AuthModalState {
+    state() {
         return {
-            open: !getStoredSecret(),
-            pending: '',
-            unsubscribe: undefined,
+            loginState: readLoginState(),
+            setupCode: '',
+            username: '',
+            password: '',
+            errorMessage: '',
+            isSubmitting: false,
+            unsubscribe: undefined as (() => void) | undefined,
         };
     },
     styles: css`
@@ -34,7 +38,7 @@ export const VirAuthModal = defineAppElement()({
             display: flex;
             flex-direction: column;
             gap: 12px;
-            width: min(520px, calc(100vw - 48px));
+            width: min(420px, calc(100vw - 48px));
             max-width: 100%;
             box-sizing: border-box;
             color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
@@ -43,6 +47,11 @@ export const VirAuthModal = defineAppElement()({
         .description {
             font-size: 13px;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+        }
+
+        .error {
+            font-size: 13px;
+            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
         }
 
         .footer {
@@ -61,75 +70,142 @@ export const VirAuthModal = defineAppElement()({
                 width: calc(100vw - 32px);
             }
 
-            .footer {
-                justify-content: stretch;
-            }
-
             ${ViraButton} {
                 width: 100%;
             }
         }
     `,
     init({updateState}) {
-        const unsubscribe = subscribeSecret((secret) => {
-            updateState({
-                open: !secret,
-            });
-        });
         updateState({
-            unsubscribe,
+            unsubscribe: subscribeLoginState((loginState: LoginState) => {
+                updateState({
+                    loginState,
+                });
+            }),
         });
     },
     cleanup({state}) {
         state.unsubscribe?.();
     },
     render({state, updateState}) {
-        function submit() {
-            const trimmed = state.pending.trim();
-            if (!trimmed) {
+        const isSetup = state.loginState.hasUsers === false;
+        const canSubmit =
+            !state.isSubmitting &&
+            !!state.username.trim() &&
+            !!state.password &&
+            (!isSetup || !!state.setupCode.trim());
+
+        async function submit() {
+            if (!canSubmit) {
                 return;
             }
-            setStoredSecret(trimmed);
             updateState({
-                pending: '',
+                isSubmitting: true,
+                errorMessage: '',
             });
+            const errorMessage = isSetup
+                ? await setUpFirstAdmin({
+                      setupCode: state.setupCode.trim(),
+                      username: state.username.trim(),
+                      password: state.password,
+                  })
+                : await logIn({
+                      username: state.username.trim(),
+                      password: state.password,
+                  });
+            updateState({
+                isSubmitting: false,
+                errorMessage: errorMessage || '',
+            });
+        }
+
+        function renderInput({
+            value,
+            placeholder,
+            type,
+            onChange,
+        }: Readonly<{
+            value: string;
+            placeholder: string;
+            type: ViraInputType;
+            onChange: (value: string) => void;
+        }>) {
+            return html`
+                <${ViraInput.assign({
+                    value,
+                    type,
+                    placeholder,
+                })}
+                    ${listen(ViraInput.events.valueChange, (event) => {
+                        onChange(event.detail);
+                    })}
+                    ${listen('keydown', async (event) => {
+                        if (event instanceof KeyboardEvent && event.key === 'Enter') {
+                            await submit();
+                        }
+                    })}
+                ></${ViraInput}>
+            `;
         }
 
         return html`
             <${ViraModal.assign({
-                open: state.open,
-                modalTitle: 'Agent Storm auth',
+                open: state.loginState.hasUsers != undefined && !state.loginState.user,
+                modalTitle: isSetup ? 'Create the first account' : 'Log in to Agent Storm',
                 blockLightDismissal: true,
             })}>
                 <div class="body">
-                    <div class="description">
-                        Paste the auth secret Agent Storm printed in its terminal output when it
-                        first started. It's printed only once. To make a new one, delete the
-                        <code>auth-secret</code>
-                        file that output names, then restart Agent Storm.
-                    </div>
-                    <${ViraInput.assign({
-                        value: state.pending,
-                        type: ViraInputType.Password,
-                        placeholder: 'auth secret',
-                        showClearButton: true,
-                    })}
-                        ${listen(ViraInput.events.valueChange, (event) => {
-                            return updateState({
-                                pending: event.detail,
+                    ${isSetup
+                        ? html`
+                              <div class="description">
+                                  This account will be an admin. Enter the setup code Agent Storm
+                                  printed in its terminal output, or the auth secret you used before
+                                  accounts existed. To get a new code, delete the
+                                  <code>auth-secret</code>
+                                  file that output names.
+                              </div>
+                              ${renderInput({
+                                  value: state.setupCode,
+                                  placeholder: 'setup code',
+                                  type: ViraInputType.Password,
+                                  onChange(setupCode) {
+                                      updateState({
+                                          setupCode,
+                                      });
+                                  },
+                              })}
+                          `
+                        : nothing}
+                    ${renderInput({
+                        value: state.username,
+                        placeholder: 'username',
+                        type: ViraInputType.Default,
+                        onChange(username) {
+                            updateState({
+                                username,
                             });
-                        })}
-                        ${listen('keydown', (event) => {
-                            if (event instanceof KeyboardEvent && event.key === 'Enter') {
-                                submit();
-                            }
-                        })}
-                    ></${ViraInput}>
+                        },
+                    })}
+                    ${renderInput({
+                        value: state.password,
+                        placeholder: 'password',
+                        type: ViraInputType.Password,
+                        onChange(password) {
+                            updateState({
+                                password,
+                            });
+                        },
+                    })}
+                    ${state.errorMessage
+                        ? html`
+                              <div class="error">${state.errorMessage}</div>
+                          `
+                        : nothing}
                     <div class="footer">
                         <${ViraButton.assign({
-                            text: 'Submit',
+                            text: isSetup ? 'Create account' : 'Log in',
                             color: ViraColorVariant.Brand,
-                            isDisabled: !state.pending.trim(),
+                            isDisabled: !canSubmit,
                         })}
                             ${listen('click', submit)}
                         ></${ViraButton}>

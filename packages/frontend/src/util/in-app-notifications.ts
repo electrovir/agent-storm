@@ -1,5 +1,5 @@
 import {notificationsWebSocket, type AppNotification} from '@agent-storm/common';
-import {client, ensureSecret} from '@agent-storm/core/frontend';
+import {client, ensureLoggedIn} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, log, wait} from '@augment-vir/common';
 import {type ClientWebSocket} from '@rest-vir/api';
@@ -53,7 +53,7 @@ export function startInAppNotifications({
         try {
             connection.socket = await client.connectWebSocket(notificationsWebSocket, {
                 protocols: [
-                    await ensureSecret(),
+                    await ensureLoggedIn(),
                 ],
                 listeners: {
                     message({message}) {

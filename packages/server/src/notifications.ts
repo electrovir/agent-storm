@@ -17,7 +17,7 @@ import {defineShape, parseJsonWithShape} from 'object-shape-tester';
 import {generateVAPIDKeys, sendNotification as sendWebPush, WebPushError} from 'web-push';
 import {loadAppState, updateAppState} from './app-state.js';
 import {vapidKeysPath} from './file-paths.js';
-import {getCachedFolders} from './folder-info.js';
+import {findParentRepoPath} from './folder-info.js';
 import {loadSettings} from './settings.js';
 
 const vapidKeysShape = defineShape({
@@ -229,11 +229,9 @@ export async function sendTestPush(endpoint: string) {
 }
 
 /** The folders whose notification overrides apply to `folder`, nearest first. */
-async function findOverrideFolders(folder: string) {
+function findOverrideFolders(folder: string) {
     const path = normalizePath(folder);
-    const parentRepoPath = (await getCachedFolders()).find(
-        (info) => info.path === path,
-    )?.parentRepoPath;
+    const parentRepoPath = findParentRepoPath(path);
     return parentRepoPath
         ? [
               path,
@@ -259,7 +257,7 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
     if (settings.muteNotifications || isRouteInView) {
         return;
     }
-    const folders = folder ? await findOverrideFolders(folder) : [];
+    const folders = folder ? findOverrideFolders(folder) : [];
     const isEnabled = mapEnumToObject(NotificationDelivery, (delivery) => {
         return isNotificationEnabled({
             settings,
@@ -280,18 +278,23 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
         [...notificationState.sockets.keys()].forEach((socket) => socket.send(notification));
         /** Mirrors the toasts' own rule: a new toast replaces any toast for the same route. */
         await updateAppState((state) => {
+            const retained = (state.notifications || [])
+                .filter((saved) => !check.jsonEquals(saved.paths, notification.paths))
+                .slice(-4);
+            if (
+                !notification.isPersistent &&
+                retained.length === (state.notifications?.length ?? 0)
+            ) {
+                return undefined;
+            }
             return {
                 ...state,
-                notifications: [
-                    ...(state.notifications || [])
-                        .filter((saved) => !check.jsonEquals(saved.paths, notification.paths))
-                        .slice(-4),
-                    ...(notification.isPersistent
-                        ? [
-                              notification,
-                          ]
-                        : []),
-                ],
+                notifications: notification.isPersistent
+                    ? [
+                          ...retained,
+                          notification,
+                      ]
+                    : retained,
             };
         });
     }

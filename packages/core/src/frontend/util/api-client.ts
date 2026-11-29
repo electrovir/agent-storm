@@ -10,20 +10,19 @@ import {
     HttpMethod,
     RestVirClient,
 } from '@rest-vir/api';
-import {clearStoredSecret, ensureSecret} from './auth.js';
+import {csrfHeaderName, ensureLoggedIn, recheckLogin} from './auth.js';
 import {notifyBackendFailure, notifyBackendSuccess} from './backend-watchdog.js';
 import {logRequestTiming, setDebugLogSender} from './debug-log.js';
 import {PerfCategory, recordPerf} from './perf-stats.js';
 import {getBackendBaseUrl} from './service-origin.js';
 
 /**
- * Inject the bearer secret on every request. The browser can't read a static header into the
- * rest-vir client, so we wrap `fetch`: each call resolves the current secret and sets the
- * `Authorization` header before delegating to the real `fetch`.
+ * Sends the login's CSRF token on every request, beside the login cookie the browser sends itself.
+ * Requests wait until someone is logged in.
  */
 const authFetch: ClientFetch = async (url, requestInit) => {
     const headers = new Headers(requestInit.headers);
-    headers.set('Authorization', `Bearer ${await ensureSecret()}`);
+    headers.set(csrfHeaderName, await ensureLoggedIn());
     return await fetch(url, {
         ...requestInit,
         headers,
@@ -31,7 +30,7 @@ const authFetch: ClientFetch = async (url, requestInit) => {
 };
 
 /**
- * Shared rest-vir client. `baseUrl` is the page-derived backend origin; `authFetch` adds the bearer
+ * Shared rest-vir client. `baseUrl` is the page-derived backend origin; `authFetch` adds the CSRF
  * header to every request. Exposed so the terminal element can open the `/pty` WebSocket through
  * the same client (and thus the same base URL derivation).
  */
@@ -45,7 +44,7 @@ export const client = new RestVirClient(agentStormService, getBackendBaseUrl(), 
  *   process is gone). Count it toward the watchdog's recovery threshold and rethrow.
  * - Anything other than `Ok` means the server answered with an error (every endpoint declares only
  *   `Ok`, so a non-200 surfaces as `unexpectedError`): the backend is alive (notify success), a
- *   `401` clears the stored secret, and the thrown error names the method and path.
+ *   `401` checks the login again, and the thrown error names the method and path.
  */
 export async function fetchApi<
     const Endpoint extends EndpointDefinition & {
@@ -98,7 +97,7 @@ export async function fetchApi<
     }
     const errorOutput = result.unexpectedError;
     if (errorOutput?.status === HttpStatus.Unauthorized) {
-        clearStoredSecret();
+        void recheckLogin();
     }
     throw new Error(`${method} ${endpoint.path} failed: ${String(errorOutput?.responseData)}`);
 }

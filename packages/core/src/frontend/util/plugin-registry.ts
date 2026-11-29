@@ -28,6 +28,7 @@ import {
     type ViraIconSvg,
 } from 'vira';
 import {fetchApi} from './api-client.js';
+import {reloadOnce} from './backend-watchdog.js';
 import {
     defineActivity,
     noTabStateShape,
@@ -478,6 +479,11 @@ type PluginLoad = Readonly<{
         Readonly<
             | {
                   definition: PluginDefinition;
+                  /**
+                   * The hash of the code that is running. A loaded plugin keeps running its old
+                   * code after its files change, so this can differ from the load's `contentHash`.
+                   */
+                  runningContentHash: string;
                   problem?: undefined;
               }
             | {
@@ -642,6 +648,7 @@ export function createPluginRegistry({
                 try {
                     return {
                         definition: await importPlugin(plugin),
+                        runningContentHash: plugin.contentHash,
                     };
                 } catch (error) {
                     return {
@@ -806,15 +813,17 @@ export function createPluginRegistry({
                 activePlugins
                     .filter((plugin) => requestedIds.includes(plugin.id))
                     .map(async (plugin) => {
-                        const load = loadPlugin({
+                        const result = await loadPlugin({
                             plugin,
                             activePlugins,
                             dependents: [],
-                        });
+                        }).result;
                         return {
                             plugin,
-                            isOutdated: load.contentHash !== plugin.contentHash,
-                            ...(await load.result),
+                            isOutdated:
+                                !!result.definition &&
+                                result.runningContentHash !== plugin.contentHash,
+                            ...result,
                         };
                     }),
             ),
@@ -823,6 +832,13 @@ export function createPluginRegistry({
                 : undefined,
         ]);
         if (applyCount !== tracking.applyCount) {
+            return;
+        } else if (loaded.some((entry) => entry.isOutdated && entry.plugin.isBuiltIn)) {
+            /**
+             * A built-in plugin's code only changes while running from source, when `npm start`
+             * rebuilds it, so the page reloads to run the new code like it does for its own.
+             */
+            reloadOnce();
             return;
         }
         const pendingPlugins = (response?.plugins || []).filter(isPluginPending);

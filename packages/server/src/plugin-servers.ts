@@ -1,6 +1,11 @@
-import {type AnyPluginApiDefinition, type pluginEventsWebSocket} from '@agent-storm/common';
+import {
+    type AnyPluginApiDefinition,
+    type pluginEventsWebSocket,
+    type PublicUser,
+} from '@agent-storm/common';
 import {
     type AnyPluginServerDefinition,
+    type PluginEventAudience,
     type PluginServerHost,
     type RunningPluginServer,
 } from '@agent-storm/core/server';
@@ -16,6 +21,7 @@ import {pluginDataDir, pluginTempDir} from './file-paths.js';
 import {setPluginFolderHooks} from './plugin-folder-hooks.js';
 import {pluginServerHost} from './plugin-server-host.js';
 import {listenToPluginChanges, readActivePluginServers} from './plugins.js';
+import {runAsUser} from './request-user.js';
 
 /**
  * Same as {@link pluginServerHost}, but each method's promise is timed as a `host.<method>` span of
@@ -52,15 +58,21 @@ type PluginServerStart = Readonly<{
     >;
 }>;
 
+/** Sends a plugin's event to the open windows `audience` allows, or to all of them without one. */
+export type SendPluginEvent = (
+    params: Readonly<{
+        message: WebSocketHostMessageType<typeof pluginEventsWebSocket>;
+        audience: PluginEventAudience | undefined;
+    }>,
+) => void;
+
 const pluginServers: {
     starts: Readonly<Record<string, PluginServerStart>>;
     /** Runs one sync at a time, so a plugin is never started twice. */
     sync: Promise<void>;
     /** Plugins whose server part stopped, until the sync stopping them starts their new copy. */
     stoppedIds: ReadonlyArray<string>;
-    sendEvent:
-        | ((message: WebSocketHostMessageType<typeof pluginEventsWebSocket>) => void)
-        | undefined;
+    sendEvent: SendPluginEvent | undefined;
 } = {
     starts: {},
     sync: Promise.resolve(),
@@ -216,12 +228,15 @@ function startPluginServer(plugin: ActivePluginServer): PluginServerStart {
                             dependencyId: key.pluginId,
                         })) satisfies unknown as typeof key.exportsType;
                     },
-                    emit(event, data) {
+                    emit(event, data, audience) {
                         assertValidShape(data, definition.api.events[event]);
                         pluginServers.sendEvent?.({
-                            pluginId: plugin.pluginId,
-                            event,
-                            data,
+                            message: {
+                                pluginId: plugin.pluginId,
+                                event,
+                                data,
+                            },
+                            audience,
                         });
                     },
                 });
@@ -340,13 +355,8 @@ function queuePluginServerSync() {
     return pluginServers.sync;
 }
 
-/**
- * Starts every active plugin's server part, and keeps them in step with the plugins from then on.
- * `sendEvent` sends a plugin's event to every open window.
- */
-export async function startPluginServers(
-    sendEvent: (message: WebSocketHostMessageType<typeof pluginEventsWebSocket>) => void,
-) {
+/** Starts every active plugin's server part, and keeps them in step with the plugins from then on. */
+export async function startPluginServers(sendEvent: SendPluginEvent) {
     pluginServers.sendEvent = sendEvent;
     listenToPluginChanges(() => {
         void queuePluginServerSync();
@@ -366,10 +376,13 @@ export async function callPluginServer({
     pluginId,
     call,
     request,
+    user,
 }: Readonly<{
     pluginId: string;
     call: string;
     request: unknown;
+    /** Who is making the call. Undefined for the server's own calls. */
+    user: Readonly<PublicUser> | undefined;
 }>) {
     const running = await tracePerfSpan('wait for plugin server', async () => {
         await pluginServers.sync;
@@ -391,7 +404,7 @@ export async function callPluginServer({
         throw new Error(`Plugin '${pluginId}' has no call '${call}'.`);
     }
     assertValidShape(request, callDefinition.requestShape);
-    const response = await handler(request);
+    const response = await runAsUser(user, async () => await handler(request));
     await tracePerfSpan('check response shape', () => {
         assertValidShape(response, callDefinition.responseShape);
     });

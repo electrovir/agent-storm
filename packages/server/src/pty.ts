@@ -1,5 +1,6 @@
 import {PaneStatus, type PaneKind, type PaneSessionStatus} from '@agent-storm/common';
-import {getObjectTypedEntries, groupArrayBy, mapObjectValues} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {filterMap, getObjectTypedEntries, groupArrayBy, mapObjectValues} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {fetchPaneStatuses} from './daemon/daemon-client.js';
 import {type StatusEntry} from './daemon/protocol.js';
@@ -10,7 +11,6 @@ const cacheTtl: AnyDuration = {
 
 const cacheState: {
     statuses: Partial<Record<string, PaneStatus>>;
-    sessionIds: Partial<Record<string, string[]>>;
     sessionStatuses: Partial<Record<string, PaneSessionStatus[]>>;
     lastFetchAt: number;
     /** Shared by every caller while the daemon answers, so they don't each ask it. */
@@ -19,7 +19,6 @@ const cacheState: {
     generation: number;
 } = {
     statuses: {},
-    sessionIds: {},
     sessionStatuses: {},
     lastFetchAt: 0,
     inFlightRefresh: undefined,
@@ -70,19 +69,6 @@ function filterSessionEntries(entries: ReadonlyArray<Readonly<StatusEntry>>) {
     });
 }
 
-function collectSessionIds(entries: ReadonlyArray<Readonly<StatusEntry>>) {
-    return mapObjectValues(
-        groupArrayBy(
-            filterSessionEntries(entries),
-            (entry) => statusKey(entry.folder, entry.kind),
-            {
-                useRequired: true,
-            },
-        ),
-        (_key, group) => group.map((entry) => entry.sessionId),
-    );
-}
-
 /** Group the raw entries by folder, keeping each session's own status. */
 function collectSessionStatuses(entries: ReadonlyArray<Readonly<StatusEntry>>) {
     return mapObjectValues(
@@ -109,7 +95,6 @@ async function refreshStatuses(): Promise<void> {
         return refreshStatuses();
     }
     cacheState.statuses = reduceStatuses(entries);
-    cacheState.sessionIds = collectSessionIds(entries);
     cacheState.sessionStatuses = collectSessionStatuses(entries);
     cacheState.lastFetchAt = Date.now();
 }
@@ -182,7 +167,14 @@ export async function getLivePaneSessionIds(
     kind: PaneKind,
 ): Promise<ReadonlyArray<string>> {
     await ensureFresh();
-    return cacheState.sessionIds[statusKey(folder, kind)] || [];
+    const sessions = cacheState.sessionStatuses[folder];
+    return check.isArray(sessions)
+        ? filterMap(
+              sessions,
+              ({sessionId}) => sessionId,
+              (_sessionId, session) => check.strictEquals(session.kind, kind),
+          )
+        : [];
 }
 
 /** Every session's own status in every folder, from the same snapshot as the lookups above. */

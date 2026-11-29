@@ -10,7 +10,7 @@ import {
     killHostedProcess,
     listHostedProcessIds,
 } from './daemon/daemon-client.js';
-import {forgetFolderActivity} from './folder-activity.js';
+import {ActivityKind, forgetActivity} from './folder-activity.js';
 import {
     getCachedFolders,
     holdFolderPrStatus,
@@ -41,6 +41,7 @@ import {
 } from './pane-launch.js';
 import {isFolderBusyInPlugins} from './plugin-folder-hooks.js';
 import {getLivePaneSessionIds, getPaneSessionStatusLookup} from './pty.js';
+import {findRequestUser} from './request-user.js';
 import {
     createFolderSession,
     findFolderSession,
@@ -96,6 +97,7 @@ export const pluginServerHost: PluginServerHost = {
     notify: sendNotification,
     readLastUserInputAt,
     listenToUserInput,
+    findRequestUser,
     async createWorktree({folder, name, scope}) {
         const normalizedFolder = normalizePath(folder);
         const isRoot = await isWorktreeRoot(normalizedFolder);
@@ -140,7 +142,11 @@ export const pluginServerHost: PluginServerHost = {
          * created with the same name inherits this one's named, PTY-less tabs.
          */
         await forgetFolderSessions(worktreePath);
-        forgetFolderActivity(worktreePath);
+        forgetActivity({
+            kind: ActivityKind.Folder,
+            path: worktreePath,
+            user: undefined,
+        });
         await deleteFolderState(worktreePath);
         await tracePerfSpan('refresh folder info', refreshFolderInfoNow);
     },

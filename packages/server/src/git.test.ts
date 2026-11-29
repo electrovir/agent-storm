@@ -4,17 +4,22 @@ import {PrStatus, RawPrState, type OpenPrNode} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {createArray} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {startPerfTrace} from 'agent-storm-util';
 import {calculateRelativeDate, getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import {execFile} from 'node:child_process';
-import {mkdir, mkdtemp, rm, stat, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {
     buildPrsByBranch,
+    forgetGitInfo,
     getGitInfo,
+    getRepoSlug,
+    isWorktreeRoot,
     listenToGitInfoChanges,
     listWorktreeChildren,
+    listWorktreeRootChildren,
     parseRepoPrsAnswer,
     removeWorktree,
 } from './git.js';
@@ -43,6 +48,9 @@ function openPrNodes(nodes: ReadonlyArray<Readonly<Partial<OpenPrNode>>>): OpenP
             body: '',
             latestOpinionatedReviews: {
                 nodes: [],
+            },
+            reviewRequests: {
+                totalCount: 0,
             },
             viewerDidAuthor: false,
             reviewThreads: {
@@ -77,6 +85,7 @@ describe(buildPrsByBranch.name, () => {
             url: 'https://github.com/owner/name/pull/2',
             status: PrStatus.AwaitingReview,
             baseBranch: '',
+            awaitedReviewerCount: 0,
         });
     });
 
@@ -383,6 +392,50 @@ describe(buildPrsByBranch.name, () => {
         );
     });
 
+    it('counts the reviewers a PR waits on', () => {
+        const prs = buildPrsByBranch({
+            openNodes: openPrNodes([
+                {
+                    url: 'https://github.com/owner/name/pull/1',
+                    headRefName: 'owners',
+                    body: '<!-- code owners start -->\n@alice @bob @carol\n<!-- code owners end -->',
+                    latestOpinionatedReviews: {
+                        nodes: [
+                            {
+                                state: 'APPROVED',
+                                viewerDidAuthor: false,
+                                author: {
+                                    login: 'carol',
+                                },
+                            },
+                        ],
+                    },
+                    reviewRequests: {
+                        totalCount: 1,
+                    },
+                },
+                {
+                    url: 'https://github.com/owner/name/pull/2',
+                    headRefName: 'requests',
+                    reviewRequests: {
+                        totalCount: 3,
+                    },
+                },
+            ]),
+            terminalNodes: [],
+        });
+        assert.deepEquals(
+            [
+                prs.get('owners')?.awaitedReviewerCount,
+                prs.get('requests')?.awaitedReviewerCount,
+            ],
+            [
+                2,
+                3,
+            ],
+        );
+    });
+
     it('puts a review request ahead of a clean merge state', () => {
         const prs = buildPrsByBranch({
             openNodes: openPrNodes([
@@ -517,6 +570,53 @@ async function git({
         cwd,
     });
 }
+
+describe(listWorktreeChildren.name, () => {
+    it('includes a checkout reached through a visible symlink', async () => {
+        const parent = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
+        const root = join(parent, 'root');
+        const checkout = join(parent, 'checkout');
+        const linked = join(root, 'linked');
+        try {
+            await Promise.all([
+                mkdir(join(root, '.hidden', '.git'), {
+                    recursive: true,
+                }),
+                mkdir(checkout),
+            ]);
+            await writeFile(
+                join(checkout, '.git'),
+                'gitdir: /fixture/main/.git/worktrees/feature\n',
+            );
+            await symlink(checkout, linked, 'junction');
+            await writeFile(join(root, 'notes.txt'), 'A regular file.\n');
+
+            assert.deepEquals(
+                {
+                    isRoot: await isWorktreeRoot(root),
+                    children: await listWorktreeChildren(root),
+                    rootChildren: await listWorktreeRootChildren(root),
+                    plainCheckout: await listWorktreeRootChildren(checkout),
+                },
+                {
+                    isRoot: true,
+                    children: [
+                        linked,
+                    ],
+                    rootChildren: [
+                        linked,
+                    ],
+                    plainCheckout: undefined,
+                },
+            );
+        } finally {
+            await rm(parent, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
 
 describe(removeWorktree.name, () => {
     async function initRepo({
@@ -664,14 +764,11 @@ describe(removeWorktree.name, () => {
 });
 
 describe(getGitInfo.name, () => {
-    it('serves the stored state until a fresh read, which notifies listeners', async () => {
+    async function withCheckout(
+        callback: (folder: string) => Promise<void>,
+        {isUnborn}: Readonly<{isUnborn?: boolean | undefined}> = {},
+    ) {
         const folder = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
-        const changes: unknown[] = [];
-        listenToGitInfoChanges((change) => {
-            if (change.folder === folder) {
-                changes.push(change);
-            }
-        });
         try {
             await git({
                 cwd: folder,
@@ -680,45 +777,181 @@ describe(getGitInfo.name, () => {
                     '--initial-branch=main',
                 ],
             });
+            if (!isUnborn) {
+                await git({
+                    cwd: folder,
+                    args: [
+                        '-c',
+                        'user.name=Test User',
+                        '-c',
+                        'user.email=test@example.com',
+                        'commit',
+                        '--allow-empty',
+                        '-m',
+                        'Initial commit',
+                    ],
+                });
+            }
+            await callback(folder);
+        } finally {
+            forgetGitInfo(folder);
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    }
+
+    async function assertLocalEdits(folder: string) {
+        const clean = await getGitInfo(folder);
+        await writeFile(join(folder, 'new.txt'), 'new\n');
+        const dirty = await getGitInfo(folder, {
+            maxAge: {
+                milliseconds: 0,
+            },
+        });
+        assert.deepEquals(
+            [
+                clean,
+                dirty,
+            ],
+            [
+                {
+                    branch: null,
+                    dirty: false,
+                    notPushed: false,
+                },
+                {
+                    branch: null,
+                    dirty: true,
+                    notPushed: false,
+                },
+            ],
+        );
+    }
+
+    it('shows local edits before the first commit', async () => {
+        await withCheckout(async (folder) => await assertLocalEdits(folder), {
+            isUnborn: true,
+        });
+    });
+
+    it('shows local edits with a detached HEAD', async () => {
+        await withCheckout(async (folder) => {
             await git({
                 cwd: folder,
                 args: [
-                    '-c',
-                    'user.name=Test User',
-                    '-c',
-                    'user.email=test@example.com',
-                    'commit',
-                    '--allow-empty',
-                    '-m',
-                    'Initial commit',
+                    'checkout',
+                    '--detach',
+                    'HEAD',
                 ],
             });
-            const clean = await getGitInfo(folder);
+            await assertLocalEdits(folder);
+        });
+    });
+
+    it('serves the stored state until a fresh read, which notifies listeners', async () => {
+        await withCheckout(async (folder) => {
+            const changes: unknown[] = [];
+            const stop = listenToGitInfoChanges((change) => {
+                if (change.folder === folder) {
+                    changes.push(change);
+                }
+            });
+            try {
+                const clean = await getGitInfo(folder);
+                await writeFile(join(folder, 'new.txt'), 'new\n');
+                assert.deepEquals(
+                    [
+                        await getGitInfo(folder),
+                        changes,
+                    ],
+                    [
+                        clean,
+                        [],
+                    ],
+                );
+                const dirty = await getGitInfo(folder, {
+                    maxAge: {
+                        milliseconds: 0,
+                    },
+                });
+                assert.deepEquals(changes, [
+                    {
+                        folder,
+                        previous: clean,
+                        info: dirty,
+                    },
+                ]);
+                assert.isTrue(dirty.dirty);
+            } finally {
+                stop();
+            }
+        });
+    });
+
+    it('reads status again after forgetting a checkout mid-read', async () => {
+        await withCheckout(async (folder) => {
+            const pending = getGitInfo(folder);
+            forgetGitInfo(folder);
+            assert.isFalse((await pending).dirty);
             await writeFile(join(folder, 'new.txt'), 'new\n');
-            assert.deepEquals(
-                [
-                    await getGitInfo(folder),
-                    changes,
-                ],
-                [
-                    clean,
-                    [],
-                ],
+
+            assert.isTrue(
+                (
+                    await getGitInfo(folder, {
+                        maxAge: {
+                            hours: 1,
+                        },
+                    })
+                ).dirty,
             );
-            const dirty = await getGitInfo(folder, {
-                maxAge: {
-                    milliseconds: 0,
-                },
+        });
+    });
+});
+
+describe(getRepoSlug.name, () => {
+    it('shares one Git command between simultaneous reads of a checkout', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
+        try {
+            await git({
+                cwd: folder,
+                args: [
+                    'init',
+                    '--quiet',
+                ],
             });
-            assert.deepEquals(changes, [
-                {
-                    folder,
-                    previous: clean,
-                    info: dirty,
-                },
-            ]);
-            assert.isTrue(dirty.dirty);
+            await git({
+                cwd: folder,
+                args: [
+                    'config',
+                    'remote.origin.url',
+                    'https://github.com/example/project.git',
+                ],
+            });
+            const slug = {
+                owner: 'example',
+                name: 'project',
+            };
+            await startPerfTrace(async (trace) => {
+                assert.deepEquals(
+                    await Promise.all([
+                        getRepoSlug(folder),
+                        getRepoSlug(folder),
+                    ]),
+                    [
+                        slug,
+                        slug,
+                    ],
+                );
+                assert.deepEquals(await getRepoSlug(folder), slug);
+                assert.isLengthExactly(
+                    trace.spans.filter(({name}) => name === 'git remote get-url'),
+                    1,
+                );
+            });
         } finally {
+            forgetGitInfo(folder);
             await rm(folder, {
                 recursive: true,
                 force: true,

@@ -271,11 +271,12 @@ function ensureEntry(folder: string, kind: PaneKind, sessionId: string | undefin
  *   the alias supplies a full path, but `command claude` (which bypasses aliases and goes through
  *   `PATH` lookup) couldn't find the binary, so "Restart AI session" silently no-op'd even though
  *   the user's raw terminal could run the exact same string.
- * - `BACKEND_PORT` / `FRONTEND_PORT` because those are internal agent-storm orchestration env vars
- *   set in `packages/scripts/src/start.script.ts`. They have no business leaking into the user's
- *   shell — a `claude` session that inspects `env` would otherwise see them and could be tricked
- *   into talking to the backend, and any subshell the user starts would inherit them too. The same
- *   goes for `AGENT_STORM_INSTANCE`: a debug instance started from a tab must not inherit it.
+ * - `BACKEND_PORT` / `AGENT_STORM_FRONTEND_DIR` because those are internal agent-storm orchestration
+ *   env vars set in `packages/scripts/src/start.script.ts`. They have no business leaking into the
+ *   user's shell — a `claude` session that inspects `env` would otherwise see them and could be
+ *   tricked into talking to the backend, and any subshell the user starts would inherit them too.
+ *   The same goes for `AGENT_STORM_INSTANCE`: a debug instance started from a tab must not inherit
+ *   it.
  * - Every `npm_*` var (`npm_config_*`, `npm_lifecycle_*`, `npm_package_*`, `npm_execpath`, …). npm
  *   exports its entire resolved config to child processes, so because the daemon was launched via
  *   `npm exec` / `npx`, those vars are frozen into the daemon's environment — including
@@ -290,7 +291,7 @@ function spawnEnv(): NodeJS.ProcessEnv {
     });
     const base = omitObjectKeys(process.env, [
         'BACKEND_PORT',
-        'FRONTEND_PORT',
+        'AGENT_STORM_FRONTEND_DIR',
         InstanceEnvVar.Name,
         InstanceEnvVar.DataDir,
         /**

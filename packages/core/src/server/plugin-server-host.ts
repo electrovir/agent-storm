@@ -6,6 +6,7 @@ import {
     type PaneKind,
     type PaneSessionStatus,
     type PrStatus,
+    type PublicUser,
     type SessionMeta,
     type Settings,
     type SharedTabLayout,
@@ -278,6 +279,11 @@ export type PluginServerHost = Readonly<{
     readLastUserInputAt(): Promise<number | undefined>;
     /** Calls `listener` whenever the app reports the user's input. */
     listenToUserInput(listener: () => void): () => void;
+    /**
+     * The logged-in account whose call or request is running. Undefined for the app's own work,
+     * such as watch mode or a timer, even when a user's call started it.
+     */
+    findRequestUser(): PublicUser | undefined;
 }>;
 
 /** What a plugin's server part adds to the app's own folder info. */
@@ -292,6 +298,7 @@ export type PluginFolderHooks = Readonly<{
                   owner: string;
                   repoName: string;
                   branchName: string;
+                  url?: string | undefined;
               }>,
           ) => MaybePromise<PrStatus>)
         | undefined;

@@ -16,7 +16,9 @@ import {
     areShortcutsModified,
     defineAppElement,
     fetchApi,
+    HourCycle,
     localStorageClient,
+    readLoginState,
     restoreShortcuts,
     ScreenSize,
     scrollbackLimit,
@@ -29,7 +31,7 @@ import {
     type SettingsTarget,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
-import {assertWrap, check} from '@augment-vir/assert';
+import {assertWrap, check, checkWrap} from '@augment-vir/assert';
 import {
     extractErrorMessage,
     getEnumValues,
@@ -75,12 +77,14 @@ import {
     listSettingsSections,
     type SettingsSectionPage,
 } from '../../util/settings-sections.js';
+import {VirSettingsAccount} from './vir-settings-account.element.js';
 import {VirSettingsFolders} from './vir-settings-folders.element.js';
 import {VirSettingsKeyboardShortcuts} from './vir-settings-keyboard-shortcuts.element.js';
 import {VirSettingsNotifications} from './vir-settings-notifications.element.js';
 import {VirSettingsPlugins} from './vir-settings-plugins.element.js';
 import {VirSettingsSchemaRow, type SettingSchema} from './vir-settings-schema-row.element.js';
 import {VirSettingsTypography} from './vir-settings-typography.element.js';
+import {VirSettingsUsers} from './vir-settings-users.element.js';
 
 /** Each forge with settings to show. A forge with none gets no card. */
 const forgeCards = getEnumValues(ForgeType)
@@ -395,7 +399,10 @@ export const VirSettingsModal = defineAppElement<{
     `,
     render({inputs, state, updateState, host}) {
         const target = inputs.settingsTarget.value;
-        const sections = listSettingsSections(inputs.context.settingsSections);
+        const sections = listSettingsSections(
+            inputs.context.settingsSections,
+            readLoginState().user?.role,
+        );
         const pluginGroups = groupPluginSettingsSections({
             plugins: inputs.context.plugins.value.runningPlugins,
             sections: inputs.context.settingsSections,
@@ -617,6 +624,8 @@ export const VirSettingsModal = defineAppElement<{
                 state.scrollbackDraft == undefined ||
                 Number(state.scrollbackDraft) === state.scrollbackLimit;
             const scrollbackDescription = `Lines each terminal keeps, from ${scrollbackLimit.min.toLocaleString()} to ${scrollbackLimit.max.toLocaleString()}. Stored in this browser.`;
+            const hourCycleDescription =
+                "How times count hours. The browser's default follows its language and ignores your OS's 24-hour setting. Stored in this browser.";
             const restartDescription =
                 'Kills every running terminal session and starts the daemon that holds them again.';
             const startAtLoginDescription =
@@ -638,6 +647,52 @@ export const VirSettingsModal = defineAppElement<{
                             <${ViraThemeSwitcher.assign({
                                 themeClient: inputs.context.themeClient,
                             })}></${ViraThemeSwitcher}>
+                        </${VirSettingsRow}>
+                    `,
+                },
+                {
+                    section: SettingsSection.General,
+                    cardTitle: undefined,
+                    searchText: [
+                        'Clock',
+                        hourCycleDescription,
+                        '12-hour 24-hour time',
+                    ],
+                    template: html`
+                        <${VirSettingsRow.assign({
+                            rowTitle: 'Clock',
+                            description: hourCycleDescription,
+                            isModified: inputs.context.hourCycle != undefined,
+                        })}
+                            ${listen(VirSettingsRow.events.reset, () => {
+                                localStorageClient.hourCycle.clear();
+                            })}
+                        >
+                            <${ViraDropdown.assign({
+                                options: [
+                                    {
+                                        value: '',
+                                        label: 'Browser default',
+                                    },
+                                    {
+                                        value: HourCycle.H12,
+                                        label: '12-hour',
+                                    },
+                                    {
+                                        value: HourCycle.H23,
+                                        label: '24-hour',
+                                    },
+                                ],
+                                selected: [
+                                    inputs.context.hourCycle || '',
+                                ],
+                            })}
+                                ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                                    localStorageClient.hourCycle.write(
+                                        checkWrap.isEnumValue(event.detail[0], HourCycle),
+                                    );
+                                })}
+                            ></${ViraDropdown}>
                         </${VirSettingsRow}>
                     `,
                 },
@@ -892,14 +947,18 @@ export const VirSettingsModal = defineAppElement<{
                     params: Readonly<{
                         settings: Readonly<Settings>;
                         entries: ReadonlyArray<SettingsEntry>;
+                        /** The plugin sections that set this page as their `coreSection`. */
+                        hosted: HtmlInterpolation;
                     }>,
                 ) => HtmlInterpolation
             >
         > = {
-            [SettingsSection.General]({entries}) {
-                return renderEntries(entries);
+            [SettingsSection.General]({entries, hosted}) {
+                return html`
+                    ${renderEntries(entries)} ${hosted}
+                `;
             },
-            [SettingsSection.Typography]({settings, entries}) {
+            [SettingsSection.Typography]({settings, entries, hosted}) {
                 return html`
                     <${VirSettingsTypography.assign({
                         settings,
@@ -908,13 +967,15 @@ export const VirSettingsModal = defineAppElement<{
                             changeSettings(event.detail);
                         })}
                     ></${VirSettingsTypography}>
-                    ${renderEntries(entries)}
+                    ${renderEntries(entries)} ${hosted}
                 `;
             },
-            [SettingsSection.Terminal]({entries}) {
-                return renderEntries(entries);
+            [SettingsSection.Terminal]({entries, hosted}) {
+                return html`
+                    ${renderEntries(entries)} ${hosted}
+                `;
             },
-            [SettingsSection.KeyboardShortcuts]({settings}) {
+            [SettingsSection.KeyboardShortcuts]({settings, hosted}) {
                 return html`
                     <${VirSettingsKeyboardShortcuts.assign({
                         settings,
@@ -925,20 +986,28 @@ export const VirSettingsModal = defineAppElement<{
                             changeSettings(event.detail);
                         })}
                     ></${VirSettingsKeyboardShortcuts}>
+                    ${hosted}
                 `;
             },
-            [SettingsSection.Activities]({entries}) {
-                return renderEntries(entries);
-            },
-            [SettingsSection.Plugins](params) {
-                return renderPluginsPage(params);
-            },
-            [SettingsSection.Ai]({entries}) {
-                return renderEntries(entries);
-            },
-            [SettingsSection.Folders]({settings, entries}) {
+            [SettingsSection.Activities]({entries, hosted}) {
                 return html`
-                    ${renderEntries(entries)}
+                    ${renderEntries(entries)} ${hosted}
+                `;
+            },
+            [SettingsSection.Plugins]({hosted, ...params}) {
+                return html`
+                    ${renderPluginsPage(params)} ${hosted}
+                `;
+            },
+            [SettingsSection.Ai]({entries, hosted}) {
+                return html`
+                    ${renderEntries(entries)} ${hosted}
+                `;
+            },
+            [SettingsSection.Folders]({settings, entries, hosted}) {
+                /** Plugins' folder defaults go beside the core ones, above the per-folder overrides. */
+                return html`
+                    ${renderEntries(entries)} ${hosted}
                     <${VirSettingsFolders.assign({
                         settings,
                         folderInfo: inputs.context.folderData.value.folderInfo,
@@ -956,7 +1025,7 @@ export const VirSettingsModal = defineAppElement<{
                     ></${VirSettingsFolders}>
                 `;
             },
-            [SettingsSection.Notifications]({settings}) {
+            [SettingsSection.Notifications]({settings, hosted}) {
                 return html`
                     <${VirSettingsNotifications.assign({
                         settings,
@@ -968,13 +1037,30 @@ export const VirSettingsModal = defineAppElement<{
                             changeSettings(event.detail);
                         })}
                     ></${VirSettingsNotifications}>
+                    ${hosted}
                 `;
             },
-            [SettingsSection.Forges]({entries}) {
-                return renderEntries(entries);
+            [SettingsSection.Forges]({entries, hosted}) {
+                return html`
+                    ${renderEntries(entries)} ${hosted}
+                `;
             },
-            [SettingsSection.Maintenance]({entries}) {
-                return renderEntries(entries);
+            [SettingsSection.Maintenance]({entries, hosted}) {
+                return html`
+                    ${renderEntries(entries)} ${hosted}
+                `;
+            },
+            [SettingsSection.Account]({hosted}) {
+                return html`
+                    <${VirSettingsAccount}></${VirSettingsAccount}>
+                    ${hosted}
+                `;
+            },
+            [SettingsSection.Users]({hosted}) {
+                return html`
+                    <${VirSettingsUsers}></${VirSettingsUsers}>
+                    ${hosted}
+                `;
             },
         };
 
@@ -1105,12 +1191,10 @@ export const VirSettingsModal = defineAppElement<{
                       changeSettings,
                   })
                 : check.isEnumValue(section.id, SettingsSection)
-                  ? html`
-                        ${sectionContent[section.id]({
-                            settings,
-                            entries: sectionEntries,
-                        })}
-                        ${inputs.context.settingsSections
+                  ? sectionContent[section.id]({
+                        settings,
+                        entries: sectionEntries,
+                        hosted: inputs.context.settingsSections
                             .filter((hosted) => hosted.coreSection === section.id)
                             .map((hosted) => {
                                 return hosted.render
@@ -1123,8 +1207,8 @@ export const VirSettingsModal = defineAppElement<{
                                     : renderEntries(
                                           entries.filter((entry) => entry.section === hosted.id),
                                       );
-                            })}
-                    `
+                            }),
+                    })
                   : renderEntries(sectionEntries);
         }
 
@@ -1234,21 +1318,23 @@ export const VirSettingsModal = defineAppElement<{
                             })}
                         ></${ViraInput}>
                         <${ViraTabs.assign({
-                            tabs: coreSettingsSectionPages.map((tabSection) => {
-                                return {
-                                    label: tabSection.label,
-                                    group: tabSection.group,
-                                    paths: {
-                                        path: tabSection.id,
-                                        fullPaths: [
-                                            tabSection.id,
-                                        ],
-                                        PathsType: [
-                                            tabSection.id,
-                                        ],
-                                    },
-                                };
-                            }),
+                            tabs: coreSettingsSectionPages
+                                .filter((page) => sections.includes(page))
+                                .map((tabSection) => {
+                                    return {
+                                        label: tabSection.label,
+                                        group: tabSection.group,
+                                        paths: {
+                                            path: tabSection.id,
+                                            fullPaths: [
+                                                tabSection.id,
+                                            ],
+                                            PathsType: [
+                                                tabSection.id,
+                                            ],
+                                        },
+                                    };
+                                }),
                             router: staticTabRouter,
                             currentRoute: toStaticTabRoute(isSearching ? undefined : navPage.id),
                             barDirection: isMobile

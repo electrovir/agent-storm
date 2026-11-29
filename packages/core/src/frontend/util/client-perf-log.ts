@@ -2,7 +2,7 @@ import {clientPerfEndpoint, type PerfTiming} from '@agent-storm/common';
 import {HttpMethod} from '@rest-vir/api';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {fetchApi} from './api-client.js';
-import {getStoredSecret} from './auth.js';
+import {csrfHeaderName, readCsrfToken} from './auth.js';
 import {
     PerfCategory,
     peekPerfWindow,
@@ -145,7 +145,8 @@ export function installClientPerfLog() {
         watchdog.postMessage({
             isVisible: document.visibilityState === 'visible',
             backendUrl: getBackendBaseUrl(),
-            secret: getStoredSecret(),
+            csrfHeaderName,
+            csrfToken: readCsrfToken(),
             activity: {
                 totalRenderCount: renders.reduce((sum, render) => sum + render.count, 0),
                 renders: listSlowest(renders),

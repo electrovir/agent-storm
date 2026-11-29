@@ -21,6 +21,7 @@
         "packages/*"
     ],
     "scripts": {
+        "build:pages": "npm run build --workspace packages/landing",
         "build:release": "tsx packages/scripts/src/build-release.script.ts",
         "compile": "virmator compile",
         "format": "virmator format",
@@ -29,7 +30,7 @@
         "perf-report": "tsx packages/scripts/src/perf-report.script.ts",
         "publish": "virmator publish \"npm run test:all\"",
         "start": "npm run init && tsx packages/scripts/src/start.script.ts",
-        "start:debug": "AGENT_STORM_INSTANCE=debug AGENT_STORM_DATA_DIR=\"$HOME/.agent-storm-debug\" BACKEND_PORT=41890 FRONTEND_PORT=41891 npm start",
+        "start:debug": "AGENT_STORM_INSTANCE=debug AGENT_STORM_DATA_DIR=\"$HOME/.agent-storm-debug\" BACKEND_PORT=41890 npm start",
         "test": "mono-vir for-each npm run test",
         "test:all": "npm run compile && npm run build:release && runstorm --names tests,spelling,format,docs,deps,lint \"npm run test\" \"npm run test:spelling\" \"npm run test:format\" \"npm run test:docs\" \"npm run test:deps\" \"npm run test:lint\"",
         "test:deps": "virmator deps check",

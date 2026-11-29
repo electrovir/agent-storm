@@ -81,8 +81,8 @@ export const launcherLogPath = resolve(userDataDir, 'launcher.log');
 export const launcherOriginPath = resolve(userDataDir, 'launcher-origin');
 
 /**
- * A new auth secret, left by a release server for `npx agent-storm` to print and delete, since the
- * server's own output goes to {@link launcherLogPath}.
+ * A new setup code, which creates the first account, left by a release server for `npx agent-storm`
+ * to print and delete, since the server's own output goes to {@link launcherLogPath}.
  *
  * @category Internal
  */

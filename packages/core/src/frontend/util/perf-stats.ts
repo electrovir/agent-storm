@@ -4,7 +4,9 @@ import {type ClientFreezeRequest, type PerfTiming} from '@agent-storm/common';
 export type FreezeWatchdogPing = Readonly<{
     isVisible: boolean;
     backendUrl: string;
-    secret: string | undefined;
+    csrfHeaderName: string;
+    /** The worker can't read cookies, so the page passes the login's CSRF token along. */
+    csrfToken: string | undefined;
     activity: Readonly<Omit<ClientFreezeRequest, 'frozenSeconds' | 'isOngoing'>>;
 }>;
 

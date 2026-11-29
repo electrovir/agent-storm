@@ -196,8 +196,8 @@ export type BuildServerExports = Readonly<{
                  */
                 env: Readonly<Record<string, string>>;
                 /**
-                 * The plugin starting the thread, whose `registerThreadOwner` reader gives its API
-                 * key.
+                 * The plugin starting the thread, whose `registerThreadOwner` reader gives more
+                 * variables for it.
                  */
                 pluginId: string;
                 /** What in that plugin the thread belongs to, such as a bot's id. */
@@ -240,16 +240,16 @@ export type BuildServerExports = Readonly<{
     /** Stops the thread's turn, declining whatever it waits on the user for. */
     interruptPluginThread(threadId: string): Promise<void>;
     /**
-     * Has `readApiKey` give the key that signs in the provider of each thread `pluginId` started,
-     * instead of the user's own login, each time that provider starts. Undefined keeps the user's
-     * login. A thread moved to another provider goes without the key. A restarted Build has none,
-     * and a plugin's dependency restarting doesn't restart the plugin, so register again on a
-     * schedule. Returns the call that removes it.
+     * Has `readEnv` give variables set on the provider of each thread `pluginId` started, over the
+     * folder's own and the thread's `env`, each time that provider starts. A provider API key among
+     * them, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, replaces the user's own login. A
+     * restarted Build has none, and a plugin's dependency restarting doesn't restart the plugin, so
+     * register again on a schedule. Returns the call that removes it.
      */
     registerThreadOwner(
         params: Readonly<{
             pluginId: string;
-            readApiKey(ownerId: string): MaybePromise<string | undefined>;
+            readEnv(ownerId: string): MaybePromise<Readonly<Record<string, string>>>;
         }>,
     ): () => void;
 }>;
