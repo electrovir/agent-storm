@@ -73,4 +73,5 @@ export const testReviewHost: PluginServerHost = {
     listenToGitInfoChanges: throwUnmocked,
     readLastUserInputAt: throwUnmocked,
     listenToUserInput: throwUnmocked,
+    listenToFirstAdmin: throwUnmocked,
 };

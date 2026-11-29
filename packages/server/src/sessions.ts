@@ -3,6 +3,7 @@ import {
     isOwnedByUser,
     PaneKind,
     type FolderSessions,
+    type PublicUser,
     type SessionMeta,
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
@@ -534,4 +535,39 @@ export async function resolveSessionId({
                   kind,
               }))
     );
+}
+
+/** Gives `userId` every tab that has no owner. Exported for tests. */
+export function adoptOwnerlessSessionsInStore({
+    store,
+    userId,
+}: Readonly<{
+    store: Readonly<SessionStore>;
+    userId: PublicUser['id'];
+}>): SessionStore {
+    return mapObjectValues(store, (folder, sessions) => {
+        return mapEnumToObject(PaneKind, (kind) => {
+            return sessions[kind].map((session) => {
+                return session.ownerUserId
+                    ? session
+                    : {
+                          ...session,
+                          ownerUserId: userId,
+                      };
+            });
+        });
+    });
+}
+
+/** Gives `userId` every tab that has no owner, such as the tabs made before accounts existed. */
+export async function adoptOwnerlessSessions(userId: PublicUser['id']) {
+    await loadStore();
+    const adopted = adoptOwnerlessSessionsInStore({
+        store: storeState.sessions,
+        userId,
+    });
+    if (!check.deepEquals(adopted, storeState.sessions)) {
+        storeState.sessions = adopted;
+        persistStore(adopted);
+    }
 }

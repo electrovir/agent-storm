@@ -1,6 +1,6 @@
 import {type PublicUser, UserRole} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {selectFrom, typedObjectFromEntries} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     applySqliteMigrations,
@@ -402,6 +402,50 @@ describe(createThreadStore.name, () => {
             await assert.throws(store.readThread('unowned'), {
                 matchMessage: 'That thread belongs to another account.',
             });
+        });
+    });
+
+    it('gives the admin only ownerless threads, keeping their activity time', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            await store.createThread({
+                ...testThread,
+                id: 'unowned',
+            });
+            await store.createThread({
+                ...testThread,
+                id: 'member-thread',
+                ownerUserId: 'member-1',
+            });
+            await prismaClient.thread.updateMany({
+                data: {
+                    updatedAt: '1970-01-01T00:00:00.000Z',
+                },
+            });
+
+            await store.adoptOwnerlessThreads('admin-1');
+            /** Running again, as each start does, must not hand the threads to a later admin. */
+            await store.adoptOwnerlessThreads('admin-2');
+
+            assert.deepEquals(
+                {
+                    owners: typedObjectFromEntries(Array.from(await store.listThreadOwners())),
+                    activityTime: (await store.findThread('unowned')).updatedAt,
+                },
+                {
+                    owners: {
+                        unowned: 'admin-1',
+                        'member-thread': 'member-1',
+                    },
+                    activityTime: 0,
+                },
+            );
         });
     });
 });

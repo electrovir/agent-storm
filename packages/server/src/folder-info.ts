@@ -70,6 +70,7 @@ import {applyPluginPrStatusOverrides} from './plugin-folder-hooks.js';
 import {getPaneSessionStatusLookup, getPaneStatusLookup} from './pty.js';
 import {findRequestUser} from './request-user.js';
 import {loadSettings} from './settings.js';
+import {getUserStore} from './users-database.js';
 
 type PaneStatusLookup = (folder: string, kind: PaneKind) => PaneStatus;
 
@@ -1123,6 +1124,7 @@ export function computeRepoPrRefreshTtlByRepo({
     targets: ReadonlyArray<RefreshTarget>;
     statusLookup: PaneStatusLookup;
     repos: ReadonlyArray<SavedRepo>;
+    /** Whether every account hides inactive repos. */
     onlyShowRecent: boolean;
     everHadPrPaths: ReadonlySet<string>;
     nowMs: number;
@@ -1180,9 +1182,14 @@ async function prepareSweep() {
     const [
         settings,
         appState,
+        onlyShowRecent,
     ] = await Promise.all([
         loadSettings().catch(() => undefined),
         loadAppState().catch(() => undefined),
+        /** A repo is off screen only when no account's sidebar shows it. */
+        getUserStore()
+            .then((userStore) => userStore.doAllActiveUsersOnlyShowRecent())
+            .catch(() => false),
     ]);
     if (!settings || !appState) {
         return undefined;
@@ -1201,6 +1208,7 @@ async function prepareSweep() {
     refreshState.targets = targets;
     return {
         settings,
+        onlyShowRecent,
         /** Every account's activity, since the sweep refreshes what any of them shows. */
         repos: addRepoActivity({
             repos: appState.repos,
@@ -1224,6 +1232,7 @@ async function runSweep() {
 
 async function refreshSweepFolders({
     settings,
+    onlyShowRecent,
     repos,
     targets,
 }: Readonly<NonNullable<Awaited<ReturnType<typeof prepareSweep>>>>) {
@@ -1238,7 +1247,7 @@ async function refreshSweepFolders({
         targets,
         statusLookup,
         repos,
-        onlyShowRecent: !!settings.onlyShowRecent,
+        onlyShowRecent,
         everHadPrPaths: everHadPrRepoPaths,
         nowMs: Date.now(),
     });

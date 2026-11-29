@@ -184,6 +184,80 @@ export function createUserStore(database: Readonly<PrismaClient>) {
         hasActiveUsers,
         findActiveUser,
         setPassword,
+        /** The first admin account made that is still active, which inherits ownerless records. */
+        async findOldestActiveAdmin(): Promise<PublicUser | undefined> {
+            return (
+                (await database.user.findFirst({
+                    where: {
+                        deactivatedAt: null,
+                        role: UserRole.Admin,
+                    },
+                    orderBy: {
+                        createdAt: 'asc',
+                    },
+                    select: publicUserSelect,
+                })) || undefined
+            );
+        },
+        /** The account's Hide Inactive toggle, and when its row last changed in Unix milliseconds. */
+        async readOnlyShowRecent(userId: PublicUser['id']) {
+            const user = await database.user.findFirst({
+                where: {
+                    id: userId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    onlyShowRecent: true,
+                    updatedAt: true,
+                },
+            });
+            if (!user) {
+                throw new UserInputError('That account no longer exists.');
+            }
+            return {
+                onlyShowRecent: user.onlyShowRecent,
+                updatedAtMs: user.updatedAt.getTime(),
+            };
+        },
+        async setOnlyShowRecent({
+            userId,
+            onlyShowRecent,
+        }: Readonly<{
+            userId: PublicUser['id'];
+            onlyShowRecent: boolean;
+        }>) {
+            await database.user.update({
+                where: {
+                    id: userId,
+                },
+                data: {
+                    onlyShowRecent,
+                },
+                select: {
+                    id: true,
+                },
+            });
+        },
+        /** Whether there are accounts and every one of them hides inactive repos. */
+        async doAllActiveUsersOnlyShowRecent() {
+            const [
+                activeCount,
+                showingAllCount,
+            ] = await Promise.all([
+                database.user.count({
+                    where: {
+                        deactivatedAt: null,
+                    },
+                }),
+                database.user.count({
+                    where: {
+                        deactivatedAt: null,
+                        onlyShowRecent: false,
+                    },
+                }),
+            ]);
+            return activeCount > 0 && !showingAllCount;
+        },
         /** The active user a login belongs to, unless their password changed after it started. */
         async findSessionUser({
             userId,

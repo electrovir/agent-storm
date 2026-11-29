@@ -222,6 +222,20 @@ export default definePluginServer({
         (await store.listThreadOwners()).forEach((ownerUserId, threadId) => {
             threadOwners.set(threadId, ownerUserId);
         });
+        const stopFirstAdminListener = host.listenToFirstAdmin((adminUserId) => {
+            store
+                .adoptOwnerlessThreads(adminUserId)
+                .then(async () => {
+                    (await store.listThreadOwners()).forEach((ownerUserId, threadId) => {
+                        threadOwners.set(threadId, ownerUserId);
+                    });
+                })
+                .catch((error: unknown) => {
+                    log.warning(
+                        `Giving the admin the threads from before accounts existed failed: ${extractErrorMessage(error)}`,
+                    );
+                });
+        });
         const hostedProcessIds = await host.listHostedProcessIds().catch((error: unknown) => {
             log.warning(
                 `Listing AI Chat processes in the daemon failed: ${extractErrorMessage(error)}`,
@@ -3258,6 +3272,7 @@ export default definePluginServer({
                 clearInterval(deletedWorktreeSweep);
                 clearInterval(idleSessionSweep);
                 stopFolderPrListener();
+                stopFirstAdminListener();
                 /**
                  * Providers keep running in the daemon, so nothing stopping below may reach them: a
                  * decline answered on the way out would stop the turn this restart should spare.

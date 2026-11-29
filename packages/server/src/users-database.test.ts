@@ -137,4 +137,54 @@ describe(createUserStore.name, () => {
             );
         });
     });
+
+    it("keeps each account's Hide Inactive and hides repos only when every account does", async () => {
+        await withUserStore(async (store) => {
+            const noAccounts = {
+                oldestAdmin: await store.findOldestActiveAdmin(),
+                allOnlyShowRecent: await store.doAllActiveUsersOnlyShowRecent(),
+            };
+            const admin = await store.createFirstAdmin(adminLogin);
+            const member = await store.createUser({
+                username: 'Bob',
+                password: 'battery staple',
+                role: UserRole.Restricted,
+            });
+            await store.setOnlyShowRecent({
+                userId: admin.id,
+                onlyShowRecent: true,
+            });
+            const adminOnly = {
+                admin: (await store.readOnlyShowRecent(admin.id)).onlyShowRecent,
+                member: (await store.readOnlyShowRecent(member.id)).onlyShowRecent,
+                allOnlyShowRecent: await store.doAllActiveUsersOnlyShowRecent(),
+            };
+            await store.setOnlyShowRecent({
+                userId: member.id,
+                onlyShowRecent: true,
+            });
+
+            assert.deepEquals(
+                {
+                    noAccounts,
+                    oldestAdmin: await store.findOldestActiveAdmin(),
+                    adminOnly,
+                    allOnlyShowRecent: await store.doAllActiveUsersOnlyShowRecent(),
+                },
+                {
+                    noAccounts: {
+                        oldestAdmin: undefined,
+                        allOnlyShowRecent: false,
+                    },
+                    oldestAdmin: admin,
+                    adminOnly: {
+                        admin: true,
+                        member: false,
+                        allOnlyShowRecent: false,
+                    },
+                    allOnlyShowRecent: true,
+                },
+            );
+        });
+    });
 });

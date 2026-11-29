@@ -750,6 +750,18 @@ export function createThreadStore({
                 };
             });
         },
+        /**
+         * Gives `ownerUserId` every thread that has no owner, archived threads included, such as
+         * the threads from before accounts existed.
+         */
+        async adoptOwnerlessThreads(ownerUserId: string) {
+            /** Prisma's `@updatedAt` would move every adopted thread to the top of the sidebar. */
+            await prismaClient.$executeRaw`
+                UPDATE "Thread"
+                SET "ownerUserId" = ${ownerUserId}
+                WHERE "ownerUserId" IS NULL
+            `;
+        },
         /** Every thread's owner, archived threads included, by thread id. */
         async listThreadOwners() {
             const rows = await prismaClient.thread.findMany({

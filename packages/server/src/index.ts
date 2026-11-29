@@ -143,6 +143,7 @@ import {
     setNotificationSocket,
 } from './notifications.js';
 import {finishOnboarding, readOnboardingStatus, setStartAtLogin} from './onboarding.js';
+import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
 import {readPluginWatchMode} from './plugin-folder-hooks.js';
@@ -168,7 +169,7 @@ import {
     resolveSessionId,
 } from './sessions.js';
 import {migrateLegacyConfigFiles} from './settings-migration.js';
-import {loadSettings, readSettingsRevision, saveSettings} from './settings.js';
+import {loadUserSettings, readUserSettingsRevision, saveUserSettings} from './settings.js';
 import {readTlsOptions} from './tls-options.js';
 import {
     loadUiLayout,
@@ -280,6 +281,12 @@ startConfigBackupLoop();
 
 await initAuth();
 
+/** Before the plugins start, so their adoption runs as soon as they listen for the admin. */
+const startupAdmin = await (await getUserStore()).findOldestActiveAdmin();
+if (startupAdmin) {
+    await adoptOwnerlessRecords(startupAdmin.id);
+}
+
 await startPluginServers(({message, audience}) => {
     pluginEventSockets.forEach((user, socket) => {
         if (
@@ -376,6 +383,11 @@ const authSetupImplementation = implementor.implementEndpoint(authSetupEndpoint,
         return await answerUserInputErrors(async () => {
             const user = await (await getUserStore()).createFirstAdmin(requestData);
             await removeSetupCode();
+            await adoptOwnerlessRecords(user.id).catch((error: unknown) => {
+                log.warning(
+                    `Giving the new admin the records from before accounts existed failed, so the next start retries it: ${extractErrorMessage(error)}`,
+                );
+            });
             return {
                 [HttpStatus.Ok]: {
                     responseData: {
@@ -546,16 +558,20 @@ const deleteUserImplementation = implementor.implementEndpoint(deleteUserEndpoin
 });
 
 const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
-    async [HttpMethod.Get]() {
+    async [HttpMethod.Get]({context}) {
         return {
             [HttpStatus.Ok]: {
-                responseData: await loadSettings(),
+                responseData: await loadUserSettings(assertWrap.isDefined(context.user).id),
             },
         };
     },
-    async [HttpMethod.Put]({requestData}) {
-        await saveSettings(requestData);
-        const settings = await loadSettings();
+    async [HttpMethod.Put]({requestData, context}) {
+        const userId = assertWrap.isDefined(context.user).id;
+        await saveUserSettings({
+            userId,
+            settings: requestData,
+        });
+        const settings = await loadUserSettings(userId);
         /** A changed setting has to reach `/folders` before the frontend's next poll. */
         await refreshFolderInfoNow();
         return {
@@ -866,7 +882,7 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                             }),
                         };
                     }),
-                    settingsRevision: await readSettingsRevision(),
+                    settingsRevision: await readUserSettingsRevision(context.user?.id),
                     repos: addRepoActivity({
                         repos: (await loadAppState()).repos,
                         user: context.user,

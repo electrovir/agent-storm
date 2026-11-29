@@ -41,6 +41,8 @@ model User {
     role               UserRole
     /// Logins that started before this are logged out. Set whenever the password changes.
     sessionsResetAt    DateTime?
+    /// The sidebar's Hide Inactive toggle, which each account sets for itself.
+    onlyShowRecent     Boolean   @default(false)
 
     @@index([normalizedUsername])
 }

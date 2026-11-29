@@ -284,6 +284,12 @@ export type PluginServerHost = Readonly<{
      * such as watch mode or a timer, even when a user's call started it.
      */
     findRequestUser(): PublicUser | undefined;
+    /**
+     * Calls `listener` once with the admin account that inherits records kept without an owner,
+     * such as from before accounts existed: right away when there is one, otherwise once setup
+     * creates the first admin. A plugin gives that admin its own ownerless records from it.
+     */
+    listenToFirstAdmin(listener: (adminUserId: PublicUser['id']) => void): () => void;
 }>;
 
 /** What a plugin's server part adds to the app's own folder info. */

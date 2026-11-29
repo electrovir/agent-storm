@@ -494,6 +494,9 @@ export const settingsJsonSchema = {
          * days (and have no running panes). Worktree-roots and their children are always shown
          * regardless of recency. Toggled from the filter icon's dropdown in the sidebar.
          *
+         * Each account has its own value, kept in the users database rather than the settings file:
+         * `/settings` answers with the requesting account's value and saves theirs from it.
+         *
          * Intentionally absent from `required` so older configs without the field load fine — a
          * missing value reads as `undefined` which is falsy, matching the `false` default.
          */
@@ -502,7 +505,7 @@ export const settingsJsonSchema = {
             default: false,
             title: 'Hide inactive repos',
             description:
-                'When on, hide standalone repos with no activity in the last 7 days (and no running panes). Worktrees are always shown.',
+                'When on, hide standalone repos with no activity in the last 7 days (and no running panes). Worktrees are always shown. Each account has its own value.',
         },
         /**
          * When on, the backend skips the periodic comparison between the local agent-storm checkout
@@ -770,7 +773,7 @@ export const sessionMetaShape = defineShape({
     scope: optionalShape('', {
         alsoUndefined: true,
     }),
-    /** The restricted account that made the tab. Missing for admins' tabs. */
+    /** The account that made the tab. Missing for the server's own tabs, which admins see. */
     ownerUserId: optionalShape(UserIdShape, {
         alsoUndefined: true,
     }),

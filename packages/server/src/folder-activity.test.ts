@@ -6,6 +6,7 @@ import {join, resolve} from 'node:path';
 import {
     ActivityKind,
     forgetActivity,
+    mergeUnownedActivity,
     parseActivityStore,
     readActivityAtMs,
     recordActivity,
@@ -223,5 +224,89 @@ describe(parseActivityStore.name, () => {
             },
             byUser: {},
         });
+    });
+});
+
+describe(mergeUnownedActivity.name, () => {
+    it("moves unowned stamps to the account, keeping each path's newer stamp", () => {
+        assert.deepEquals(
+            mergeUnownedActivity({
+                store: {
+                    unowned: {
+                        [ActivityKind.Folder]: {
+                            '/older-elsewhere': 5,
+                            '/newer-elsewhere': 1,
+                        },
+                        [ActivityKind.Repo]: {
+                            '/repo': 2,
+                        },
+                    },
+                    byUser: {
+                        [admin.id]: {
+                            [ActivityKind.Folder]: {
+                                '/older-elsewhere': 3,
+                                '/newer-elsewhere': 4,
+                            },
+                            [ActivityKind.Repo]: {},
+                        },
+                        [member.id]: {
+                            [ActivityKind.Folder]: {
+                                '/member-only': 9,
+                            },
+                            [ActivityKind.Repo]: {},
+                        },
+                    },
+                },
+                userId: admin.id,
+            }),
+            {
+                unowned: {
+                    [ActivityKind.Folder]: {},
+                    [ActivityKind.Repo]: {},
+                },
+                byUser: {
+                    [admin.id]: {
+                        [ActivityKind.Folder]: {
+                            '/older-elsewhere': 5,
+                            '/newer-elsewhere': 4,
+                        },
+                        [ActivityKind.Repo]: {
+                            '/repo': 2,
+                        },
+                    },
+                    [member.id]: {
+                        [ActivityKind.Folder]: {
+                            '/member-only': 9,
+                        },
+                        [ActivityKind.Repo]: {},
+                    },
+                },
+            },
+        );
+    });
+
+    it('gives an account with no activity yet the unowned stamps', () => {
+        assert.deepEquals(
+            mergeUnownedActivity({
+                store: {
+                    unowned: {
+                        [ActivityKind.Folder]: {
+                            '/folder': 1,
+                        },
+                        [ActivityKind.Repo]: {},
+                    },
+                    byUser: {},
+                },
+                userId: admin.id,
+            }).byUser,
+            {
+                [admin.id]: {
+                    [ActivityKind.Folder]: {
+                        '/folder': 1,
+                    },
+                    [ActivityKind.Repo]: {},
+                },
+            },
+        );
     });
 });

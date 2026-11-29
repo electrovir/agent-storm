@@ -32,6 +32,7 @@ import {
     removeWorktree,
 } from './git.js';
 import {sendNotification} from './notifications.js';
+import {listenToFirstAdmin} from './ownerless-records.js';
 import {
     isPaneRunningCommand,
     runInIdleFolderShell,
@@ -98,6 +99,7 @@ export const pluginServerHost: PluginServerHost = {
     readLastUserInputAt,
     listenToUserInput,
     findRequestUser,
+    listenToFirstAdmin,
     async createWorktree({folder, name, scope}) {
         const normalizedFolder = normalizePath(folder);
         const isRoot = await isWorktreeRoot(normalizedFolder);

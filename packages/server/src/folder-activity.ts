@@ -3,7 +3,9 @@ import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
     filterMap,
+    getEnumValues,
     getObjectTypedEntries,
+    getObjectTypedKeys,
     log,
     mapEnumToObject,
     mapObjectValues,
@@ -424,4 +426,49 @@ export function addRepoActivity({
                 }) || undefined,
         };
     });
+}
+
+/**
+ * Moves the unowned activity into `userId`'s, keeping the newer stamp of a path both have. Exported
+ * for tests.
+ */
+export function mergeUnownedActivity({
+    store,
+    userId,
+}: Readonly<{
+    store: ActivityStore;
+    userId: PublicUser['id'];
+}>): ActivityStore {
+    const owned = store.byUser[userId] || createEmptyActivity();
+    return {
+        unowned: createEmptyActivity(),
+        byUser: {
+            ...store.byUser,
+            [userId]: mapEnumToObject(ActivityKind, (kind) => {
+                return mapObjectValues(
+                    {
+                        ...store.unowned[kind],
+                        ...owned[kind],
+                    },
+                    (path, timestamp) => Math.max(timestamp, store.unowned[kind][path] || 0),
+                );
+            }),
+        },
+    };
+}
+
+/** Gives `userId` the unowned activity, such as the activity kept from before accounts existed. */
+export function adoptUnownedActivity(userId: PublicUser['id']): void {
+    if (
+        getEnumValues(ActivityKind).every(
+            (kind) => !getObjectTypedKeys(storeState.store.unowned[kind]).length,
+        )
+    ) {
+        return;
+    }
+    storeState.store = mergeUnownedActivity({
+        store: storeState.store,
+        userId,
+    });
+    persistStore();
 }

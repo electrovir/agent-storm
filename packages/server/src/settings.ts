@@ -1,4 +1,10 @@
-import {defaultSettings, settingsShape, terminalPluginId, type Settings} from '@agent-storm/common';
+import {
+    defaultSettings,
+    settingsShape,
+    terminalPluginId,
+    type PublicUser,
+    type Settings,
+} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
     extractExtension,
@@ -17,6 +23,7 @@ import {join} from 'node:path';
 import {assertValidShape} from 'object-shape-tester';
 import {configBackupDir, settingsJsonPath} from './file-paths.js';
 import {createQueuedFile} from './queued-file.js';
+import {getUserStore} from './users-database.js';
 
 /**
  * Moves the top-level `terminalClickableLinks` to the terminal plugin's `clickableLinks` setting. A
@@ -249,3 +256,57 @@ export const saveSettings = settingsFile.save;
  * read, so a transient read failure never resets the user's settings to defaults.
  */
 export const updateSettings = settingsFile.update;
+
+/**
+ * {@link loadSettings}, with the account's own `onlyShowRecent`, which the settings file never
+ * holds.
+ */
+export async function loadUserSettings(userId: PublicUser['id']): Promise<Settings> {
+    const [
+        settings,
+        account,
+    ] = await Promise.all([
+        loadSettings(),
+        getUserStore().then((userStore) => userStore.readOnlyShowRecent(userId)),
+    ]);
+    return {
+        ...settings,
+        onlyShowRecent: account.onlyShowRecent,
+    };
+}
+
+/**
+ * {@link saveSettings}, except `onlyShowRecent` is saved to the account and left out of the settings
+ * file. Settings without `onlyShowRecent` leave the account's value as it is.
+ */
+export async function saveUserSettings({
+    userId,
+    settings,
+}: Readonly<{
+    userId: PublicUser['id'];
+    settings: Readonly<Settings>;
+}>) {
+    if (settings.onlyShowRecent != undefined) {
+        await (
+            await getUserStore()
+        ).setOnlyShowRecent({
+            userId,
+            onlyShowRecent: settings.onlyShowRecent,
+        });
+    }
+    await saveSettings({
+        ...settings,
+        onlyShowRecent: defaultSettings.onlyShowRecent,
+    });
+}
+
+/**
+ * Same as {@link readSettingsRevision}, but also changes whenever the account's own settings do, so
+ * the account's other windows fetch them again.
+ */
+export async function readUserSettingsRevision(userId: PublicUser['id'] | undefined) {
+    return Math.max(
+        await readSettingsRevision(),
+        userId ? (await (await getUserStore()).readOnlyShowRecent(userId)).updatedAtMs : 0,
+    );
+}

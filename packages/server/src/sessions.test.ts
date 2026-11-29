@@ -1,10 +1,11 @@
-import {PaneKind, type SessionMeta} from '@agent-storm/common';
+import {PaneKind, type PublicUser, type SessionMeta} from '@agent-storm/common';
 import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {
+    adoptOwnerlessSessionsInStore,
     createFolderSession,
     findOrCreateFirstSession,
     forgetFolderSessions,
@@ -366,5 +367,54 @@ describe(parseSessionStore.name, () => {
                 ],
             },
         });
+    });
+});
+
+describe(adoptOwnerlessSessionsInStore.name, () => {
+    it('gives the account only the tabs that have no owner', () => {
+        const adminId = 'sessions-test-admin' satisfies string as PublicUser['id'];
+        const memberId = 'sessions-test-member' satisfies string as PublicUser['id'];
+        assert.deepEquals(
+            adoptOwnerlessSessionsInStore({
+                store: {
+                    '/folder': {
+                        [PaneKind.Shell]: [
+                            storedSession({
+                                id: 'unowned',
+                            }),
+                            storedSession({
+                                id: 'member',
+                                ownerUserId: memberId,
+                            }),
+                        ],
+                    },
+                },
+                userId: adminId,
+            }),
+            {
+                '/folder': {
+                    [PaneKind.Shell]: [
+                        storedSession({
+                            id: 'unowned',
+                            ownerUserId: adminId,
+                        }),
+                        storedSession({
+                            id: 'member',
+                            ownerUserId: memberId,
+                        }),
+                    ],
+                },
+            },
+        );
+    });
+
+    it('leaves an empty store empty', () => {
+        assert.deepEquals(
+            adoptOwnerlessSessionsInStore({
+                store: {},
+                userId: 'sessions-test-admin' satisfies string as PublicUser['id'],
+            }),
+            {},
+        );
     });
 });
