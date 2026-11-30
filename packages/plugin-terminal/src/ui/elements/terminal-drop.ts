@@ -92,9 +92,13 @@ export function reportDropError(
     });
 }
 
-function decodeFileUri(uri: string): string {
+function decodeFileUri(uri: string) {
     const withoutScheme = uri.replace(/^file:\/\/(localhost)?/, '');
-    return decodeURIComponent(withoutScheme);
+    try {
+        return decodeURIComponent(withoutScheme) || undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 /** POSIX-quote a string so a shell receives it verbatim, spaces and all. */
@@ -112,7 +116,8 @@ export function extractDroppedPaths(transfer: DataTransfer): string[] {
         return uriList
             .split(/\r?\n/)
             .filter((line) => line && !line.startsWith('#'))
-            .map((line) => (line.startsWith('file:') ? decodeFileUri(line) : line));
+            .map((line) => (line.startsWith('file:') ? decodeFileUri(line) : line))
+            .filter((path) => path != undefined);
     }
     const plain = transfer.getData('text/plain');
     if (plain) {

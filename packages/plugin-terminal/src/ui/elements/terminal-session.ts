@@ -1,6 +1,12 @@
 // cspell:words meslo menlo keymap toggleable
 
-import {ptyWebSocket, settingsEndpoint, terminalPluginId, type PaneKind} from '@agent-storm/common';
+import {
+    ptyWebSocket,
+    settingsEndpoint,
+    terminalPluginId,
+    type PaneKind,
+    type Settings,
+} from '@agent-storm/common';
 import {
     client,
     ensureLoggedIn,
@@ -12,6 +18,7 @@ import {
     localStorageClient,
     resolvePluginSettings,
 } from '@agent-storm/core/frontend';
+import {ensureError} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {FitAddon} from '@xterm/addon-fit';
 import {WebLinksAddon} from '@xterm/addon-web-links';
@@ -42,12 +49,27 @@ export function toControlByte(input: string): string {
 const terminalDefaultFontFamily = '"MesloLGS NF", Menlo, monospace';
 const terminalDefaultFontSize = 13;
 
+const terminalSettingsLoad: {pending: Promise<Settings | undefined> | undefined} = {
+    pending: undefined,
+};
+
+function readTerminalSettings() {
+    terminalSettingsLoad.pending ||= fetchApi(settingsEndpoint, HttpMethod.Get)
+        .catch(() => undefined)
+        .finally(() => {
+            terminalSettingsLoad.pending = undefined;
+        });
+    return terminalSettingsLoad.pending;
+}
+
 async function createTerminal({
     element,
     inputs,
+    isUnmounted,
 }: Readonly<{
     element: HTMLElement;
     inputs: TerminalSessionInputs;
+    isUnmounted: () => boolean;
 }>) {
     // Wait for the bundled MesloLGS NF to load before xterm measures cell
     // widths against the fallback (Menlo) and ends up with wrong column metrics.
@@ -63,8 +85,11 @@ async function createTerminal({
         document.fonts.load('italic 13px "MesloLGS NF"').catch(() => undefined),
         // If the settings fetch fails (e.g. server briefly unreachable), default
         // to WebGL on — matches the optionalShape default and pre-toggle behavior.
-        fetchApi(settingsEndpoint, HttpMethod.Get).catch(() => undefined),
+        readTerminalSettings(),
     ]);
+    if (isUnmounted()) {
+        return undefined;
+    }
     // optionalShape default is true; treat undefined as on.
     const useWebgl = settings?.useWebgl !== false;
     const clickableLinks = resolvePluginSettings({
@@ -231,12 +256,22 @@ export async function connectTerminalSession({
     onDarkThemeChange: (isDark: boolean) => void;
     reportError: (message: string) => void;
 }>) {
-    const {terminal, fitAddon, scrollbackLimit} = await createTerminal({
+    const terminalSetup = await createTerminal({
         element,
         inputs,
+        isUnmounted,
     });
+    if (!terminalSetup) {
+        return undefined;
+    }
+    const {terminal, fitAddon, scrollbackLimit} = terminalSetup;
 
-    const csrfToken = await ensureLoggedIn();
+    function disposeAndRethrow(error: unknown): never {
+        terminal.dispose();
+        throw ensureError(error);
+    }
+
+    const csrfToken = await ensureLoggedIn().catch(disposeAndRethrow);
     /**
      * Bail before opening the socket if this element was torn down while the awaits above were in
      * flight (a fast session-tab or folder switch). Opening it now would attach a PTY subscriber
@@ -247,7 +282,7 @@ export async function connectTerminalSession({
         return undefined;
     }
     /**
-     * Holds pty output until the terminal knows how wide it is.
+     * Holds pty output while the first fit waits for measurements.
      *
      * A freshly constructed xterm is 120×32 until the first fit, and the pty's replayed scrollback
      * is the very first thing the socket delivers — often before xterm has even measured its cell
@@ -280,24 +315,26 @@ export async function connectTerminalSession({
         queued.forEach((data) => terminal.write(data));
     }
 
-    const socket = await client.connectWebSocket(ptyWebSocket, {
-        searchParams: {
-            folder: inputs.folder,
-            kind: inputs.kind,
-            sessionId: inputs.sessionId,
-            scrollbackLimit: String(scrollbackLimit),
-            ...terminalColors(isDarkMode()),
-        },
-        protocols: [csrfToken],
-        listeners: {
-            message({message}) {
-                writeToTerminal(message);
+    const socket = await client
+        .connectWebSocket(ptyWebSocket, {
+            searchParams: {
+                folder: inputs.folder,
+                kind: inputs.kind,
+                sessionId: inputs.sessionId,
+                scrollbackLimit: String(scrollbackLimit),
+                ...terminalColors(isDarkMode()),
             },
-            close() {
-                writeToTerminal('\r\n[connection closed]\r\n');
+            protocols: [csrfToken],
+            listeners: {
+                message({message}) {
+                    writeToTerminal(message);
+                },
+                close() {
+                    writeToTerminal('\r\n[connection closed]\r\n');
+                },
             },
-        },
-    });
+        })
+        .catch(disposeAndRethrow);
 
     /**
      * The handshake itself is another await, so re-check: if the element went away while it
@@ -358,6 +395,7 @@ export async function connectTerminalSession({
         fitAddon,
         sendResize,
         openWriteGate,
+        isUnmounted,
     });
 
     /*

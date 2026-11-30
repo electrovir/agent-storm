@@ -25,7 +25,7 @@ export const stableFitFrames = 3;
  * Builds the fit loop for one mounted terminal. `fitAndResend` is the sole entry point for
  * resizing: it supersedes any settle chain already in flight, waits for xterm's proposed size to
  * repeat `requiredStableFrames` times, then fits, pushes the size to the pty, and opens the write
- * gate.
+ * gate. A visible pane uses its current size for output if the retries end without a usable size.
  */
 export function createTerminalFitter({
     element,
@@ -33,12 +33,14 @@ export function createTerminalFitter({
     fitAddon,
     sendResize,
     openWriteGate,
+    isUnmounted,
 }: Readonly<{
     element: HTMLElement;
     terminal: Terminal;
     fitAddon: FitAddon;
     sendResize: () => void;
     openWriteGate: () => void;
+    isUnmounted: () => boolean;
 }>) {
     /**
      * Redraw every glyph on screen.
@@ -74,13 +76,16 @@ export function createTerminalFitter({
      * pushes out the row the grow pulled in and the repaint covers the whole screen. The pause
      * between the two lets the TUI see the taller size, or it would see no change at all.
      */
-    async function nudgePtySize() {
+    async function nudgePtySize(generation: number) {
         const restoreRows = terminal.rows;
         terminal.resize(terminal.cols, restoreRows + 1);
         sendResize();
         await wait({
             milliseconds: 80,
         });
+        if (generation !== fitGeneration.lastApplied || isUnmounted()) {
+            return;
+        }
         terminal.resize(terminal.cols, restoreRows);
         sendResize();
     }
@@ -94,6 +99,7 @@ export function createTerminalFitter({
      */
     const fitGeneration = {
         current: 0,
+        lastApplied: 0,
     };
 
     /**
@@ -131,6 +137,7 @@ export function createTerminalFitter({
          */
         if (
             generation !== fitGeneration.current ||
+            isUnmounted() ||
             element.offsetWidth < 10 ||
             element.offsetHeight < 10
         ) {
@@ -154,6 +161,8 @@ export function createTerminalFitter({
         if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) {
             if (remainingFrames > 0) {
                 retry(undefined, 0);
+            } else {
+                openWriteGate();
             }
             return;
         }
@@ -166,6 +175,7 @@ export function createTerminalFitter({
             return;
         }
         fitAddon.fit();
+        fitGeneration.lastApplied = generation;
         /**
          * Sent even when xterm was already this size. A socket that has never reported a size
          * leaves its pty at the 120×32 it was spawned with, and the daemon skips subscribers with
@@ -186,7 +196,7 @@ export function createTerminalFitter({
          * reason to repaint. The nudge is the only thing that has ever reliably fixed that, and
          * running it unconditionally costs one extra repaint.
          */
-        void nudgePtySize();
+        void nudgePtySize(generation);
     }
 
     /**
