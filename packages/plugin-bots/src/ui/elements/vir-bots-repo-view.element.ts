@@ -63,15 +63,10 @@ export const VirBotsRepoView = defineAppElement<{
                 </div>
                 <div class="faint">${inputs.repo.configPath}</div>
                 <div>
-                    ${inputs.repo.approval === BotConfigApproval.Changed
-                        ? 'This file changed since you approved it. '
-                        : nothing}
                     Approving lets Agent Storm run this file, everything it imports, and the bots it
                     lists, with your access, on each bot's schedule once you turn the bot on. Only
-                    this file shows here, so read the bot files it names too. Editing this file or a
-                    bot file it names by path asks again. Edits to what those files import, or to
-                    installed dependencies, don't. For a TS or JS config, only its own text is
-                    checked.
+                    this file shows here, so read the bot files it names too. Approval lasts for
+                    this repo: later edits to any of these files run without asking again.
                 </div>
                 ${state.error
                     ? html`

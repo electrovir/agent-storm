@@ -133,6 +133,17 @@ export type BotDefinition<Args extends ArgDefinitions = ArgDefinitions> = {
     /** Overrides the config's {@link StandalonePolicy} for this bot. */
     standalone: StandalonePolicy;
     limits: BotLimits;
+    /**
+     * False leaves the bot out of `agent-storm-bot --list`, and so out of Agent Storm's Bots tab.
+     * Running the bot by name skips this check. `agentStormCheckoutPath` is the git checkout Agent
+     * Storm itself runs from, undefined when it runs from a release (such as through `npx
+     * agent-storm`) or when the list isn't for Agent Storm.
+     */
+    isAvailable: (
+        params: Readonly<{
+            agentStormCheckoutPath: string | undefined;
+        }>,
+    ) => MaybePromise<boolean>;
 }>;
 
 /**

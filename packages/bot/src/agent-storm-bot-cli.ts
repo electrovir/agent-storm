@@ -12,7 +12,7 @@ import {
     toBotListEntry,
     type LoadedAgentStormConfig,
 } from './load-config.js';
-import {botRunFileShape, BotRunResult} from './protocol.js';
+import {agentStormCheckoutEnvVar, botRunFileShape, BotRunResult} from './protocol.js';
 import {runBotOnce} from './run-bot.js';
 import {resolveStandalonePolicy} from './standalone-policy.js';
 
@@ -156,7 +156,14 @@ async function runCli(importMeta: ImportMeta) {
     const loaded = await loadAgentStormConfig(process.cwd());
 
     if (cliArgs.list) {
-        process.stdout.write(`${JSON.stringify(await listBots(loaded))}\n`);
+        process.stdout.write(
+            `${JSON.stringify(
+                await listBots({
+                    ...loaded,
+                    agentStormCheckoutPath: process.env[agentStormCheckoutEnvVar] || undefined,
+                }),
+            )}\n`,
+        );
         return BotRunResult.Succeeded;
     }
 

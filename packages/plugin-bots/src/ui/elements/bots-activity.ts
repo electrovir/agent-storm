@@ -1,4 +1,4 @@
-import {defineActivity, PaneAttention} from '@agent-storm/core/frontend';
+import {defineActivity, PaneAttention, ScreenSize} from '@agent-storm/core/frontend';
 import {getEnumValues} from '@augment-vir/common';
 import {html} from 'element-vir';
 import {botsPluginId, isBotsScope} from '../../bots-api.js';
@@ -16,11 +16,13 @@ export const botsActivity = defineActivity({
     mobileMenuTitle: 'Bots',
     sidebar: {
         widthSetting: botsMemory.sidebarWidth,
-        render({state, route}) {
+        render({context, state, route}) {
             return html`
                 <${VirBotsSidebar.assign({
+                    context,
                     snapshot: state.snapshot.value,
                     route,
+                    mobileModal: context.screenSize === ScreenSize.Mobile,
                 })}></${VirBotsSidebar}>
             `;
         },

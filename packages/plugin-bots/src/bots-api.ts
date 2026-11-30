@@ -53,8 +53,6 @@ export enum BotRunStatus {
 export enum BotConfigApproval {
     Approved = 'approved',
     Unapproved = 'unapproved',
-    /** Edited since the user approved it. */
-    Changed = 'changed',
 }
 
 /** What a bot is doing, as the Bots sidebar shows it. */
@@ -74,6 +72,10 @@ export const botSettingsShape = defineShape({
     interval: nullableShape(anyDurationShape),
     /** Overrides the bot's own model, and any model one of its runs asks for. */
     ai: nullableShape(botAiShape),
+    /** The faster service tier of the model `ai` picks, when it has one. */
+    speedTier: nullableShape(''),
+    /** What the bot's AI runs log in with. Unset for the folder's default, then the global default. */
+    authMethodId: nullableShape(''),
     /** How much the bot's AI runs may do without asking. */
     runtimeMode: enumShape(RuntimeMode),
     /** Each limit set here overrides the bot's own. */

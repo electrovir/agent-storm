@@ -63,10 +63,6 @@ export const approvalTags: Readonly<Record<BotConfigApproval, TagDisplay>> = {
         text: 'Needs approval',
         color: ViraColorVariant.Warning,
     },
-    [BotConfigApproval.Changed]: {
-        text: 'Changed',
-        color: ViraColorVariant.Warning,
-    },
 };
 
 export const listErrorTag: TagDisplay = {

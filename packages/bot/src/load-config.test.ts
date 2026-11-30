@@ -59,7 +59,10 @@ describe(loadAgentStormConfig.name, () => {
                     ...loaded,
                     name: 'hello',
                 });
-                const listed = await listBots(loaded);
+                const listed = await listBots({
+                    ...loaded,
+                    agentStormCheckoutPath: undefined,
+                });
                 assert.deepEquals(
                     {
                         description: bot.description,
@@ -95,6 +98,48 @@ describe(loadAgentStormConfig.name, () => {
             },
         );
     });
+    it('leaves out a bot whose isAvailable is false', async () => {
+        await withRepo(
+            {
+                '.agent-storm/agent-storm.config.json': JSON.stringify({
+                    bots: {
+                        hello: '../hello.bot.ts',
+                        'app-only': '../app-only.bot.ts',
+                    },
+                }),
+                'hello.bot.ts': botModule,
+                'app-only.bot.ts': botModule.replace(
+                    'execute:',
+                    "isAvailable: ({agentStormCheckoutPath}) => agentStormCheckoutPath === '/app',\n    execute:",
+                ),
+            },
+            async (directory) => {
+                const loaded = await loadAgentStormConfig(directory);
+                async function listNames(agentStormCheckoutPath: string | undefined) {
+                    const listed = await listBots({
+                        ...loaded,
+                        agentStormCheckoutPath,
+                    });
+                    return listed.bots.map((entry) => entry.name);
+                }
+                assert.deepEquals(
+                    {
+                        inApp: await listNames('/app'),
+                        inRelease: await listNames(undefined),
+                    },
+                    {
+                        inApp: [
+                            'hello',
+                            'app-only',
+                        ],
+                        inRelease: [
+                            'hello',
+                        ],
+                    },
+                );
+            },
+        );
+    });
     it('lists no bots from a config of only folder settings', async () => {
         await withRepo(
             {
@@ -103,9 +148,15 @@ describe(loadAgentStormConfig.name, () => {
                 }),
             },
             async (directory) => {
-                assert.deepEquals(await listBots(await loadAgentStormConfig(directory)), {
-                    bots: [],
-                });
+                assert.deepEquals(
+                    await listBots({
+                        ...(await loadAgentStormConfig(directory)),
+                        agentStormCheckoutPath: undefined,
+                    }),
+                    {
+                        bots: [],
+                    },
+                );
             },
         );
     });

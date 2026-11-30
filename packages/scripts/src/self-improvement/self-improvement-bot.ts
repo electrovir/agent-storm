@@ -6,19 +6,21 @@ import {
     defineBot,
     type EndedBotAiRunStatus,
 } from '@agent-storm/bot';
-import {extractErrorMessage, log, wrapInTry} from '@augment-vir/common';
+import {extractErrorMessage, log, shellQuote, wrapInTry} from '@augment-vir/common';
 import {readFileIfExists} from '@augment-vir/node';
 import {userDataDir, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, getNowInIsoString} from 'date-vir';
 import {createHash} from 'node:crypto';
-import {mkdir, rm, writeFile} from 'node:fs/promises';
+import {mkdir, realpath, rm, writeFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {defineShape, enumShape, nullableShape, parseJsonWithShape} from 'object-shape-tester';
 import {updateFixRequestDigest} from './fix-requests.js';
 import {
     carryPatchForward,
     findScratchNotesDir,
+    readScratchPatchIfExists,
     resetScratchCopy,
+    scratchPatchDiffFlags,
     writeScratchPatch,
 } from './self-improvement-scratch.js';
 
@@ -124,10 +126,10 @@ async function moveOn(run: Readonly<Run>) {
     });
     const journal = (await readFileIfExists(journalPath)) || '';
     const codeFingerprint = createHash('sha256')
-        .update(hasChanges ? (await readFileIfExists(progressPatchPath)) || '' : '')
+        .update((hasChanges ? await readScratchPatchIfExists(progressPatchPath) : undefined) ?? '')
         .digest('hex');
     const fingerprint = createHash('sha256').update(codeFingerprint).update(journal).digest('hex');
-    const problem = /^Current problem:(.*)$/im.exec(journal)?.[1]?.trim() || '';
+    const problem = /^Current problem:(.*)/i.exec(journal)?.[1]?.trim() || '';
     const stalledTurnCount = fingerprint === run.progressFingerprint ? run.stalledTurnCount + 1 : 0;
     const isSameProblem = !!problem && problem === run.currentProblem;
     const currentProblemTurnCount = isSameProblem ? run.currentProblemTurnCount + 1 : 1;
@@ -205,10 +207,7 @@ const turnSettlers: Readonly<
     },
 };
 
-/**
- * Ends the run. Returns the prompt that hands its changes to the user in the bot's AI Chat tab,
- * which applies them once they approve there, or undefined when it has none.
- */
+/** Writes the proposal and returns its approval prompt, or undefined when there are no changes. */
 async function wrapUp({
     run,
     checkoutPath,
@@ -218,11 +217,6 @@ async function wrapUp({
     checkoutPath: string;
     report: BotRun['report'];
 }>) {
-    await saveRun({
-        ...run,
-        phase: RunPhase.WrappedUp,
-        isTurnPending: false,
-    });
     const proposalsDir = join(stateDir, 'proposals');
     const patchPath = join(proposalsDir, `${getNowInIsoString().replaceAll(':', '-')}.patch`);
     await mkdir(proposalsDir, {
@@ -243,6 +237,7 @@ async function wrapUp({
     await report(
         "The user is back, so this run is over. Its changes are proposed in the bot's AI Chat tab.",
     );
+    const quotedPatchPath = shellQuote(patchPath);
     return [
         [
             'Agent Storm self-improvement: the user is back, so this run is over. Stop investigating and change nothing else.',
@@ -250,9 +245,9 @@ async function wrapUp({
         ]
             .filter(Boolean)
             .join(' '),
-        `Reply with a very high level summary of this run's changes, which are all in ${patchPath}: a few short bullets grouped by goal (speed, token use, bugs, cleanup, GitHub rate limits), with no file-by-file detail. Then ask the user, through your tool for asking questions, whether to copy them into the live checkout at ${checkoutPath}, and tell them to read the patch itself before approving, since the summary leaves out detail.`,
-        `Do not touch the live checkout until the user approves here. Once they do, run \`git -C ${checkoutPath} apply ${patchPath}\` and report the result. If it fails, say why and change nothing. If they decline, do nothing.`,
-        `If the user asks for changes first, make them in this scratch copy, then rewrite the patch with \`git add --all && git diff --cached --binary ${run.baselineCommit} --output=${patchPath}\` before applying it.`,
+        `Reply with a very high level summary of this run's changes, which are all in ${patchPath}: a few short bullets grouped by goal (speed, token use, bugs, cleanup, GitHub rate limits), with no file-by-file detail. Tell the user to read the patch itself before approving, since the summary leaves out detail. Then ask whether to copy the changes into the live checkout at ${checkoutPath} by calling Agent Storm's \`ask_user\` tool, or \`AskUserQuestion\` if you have it instead, and end your turn. The user is here now, so this question is not declined, despite the instructions file saying not to ask. Never write the question or its options as text in your reply instead: only a tool call shows the user an answerable question and marks this chat as waiting on them.`,
+        `Do not touch the live checkout until the user approves here. If they decline, do nothing. Once they approve, copy the changes over with judgment rather than expecting the patch to apply as is: the live checkout has likely moved on since this run started, and its uncommitted changes are the user's and must survive. Run \`git -C ${shellQuote(checkoutPath)} apply --reject ${quotedPatchPath}\`, which applies every hunk that still fits and writes the rest to \`.rej\` files. Port each rejected hunk by hand to fit the live code as it is now, then delete the \`.rej\` files. Skip a change only when the live code already does it or has made it moot. Type check the packages you touched, then report what landed and what you skipped and why.`,
+        `If the user asks for changes first, make them in this scratch copy, then rewrite the patch with \`git add --all && git diff ${scratchPatchDiffFlags.join(' ')} ${shellQuote(run.baselineCommit)} --output=${quotedPatchPath}\` before applying it.`,
     ].join('\n\n');
 }
 
@@ -336,6 +331,13 @@ export default defineBot({
         model: 'gpt-6.2-sol',
         effort: BotAiEffort.Max,
     },
+    /** Its changes are for the live app, so it's only offered when the app runs from this checkout. */
+    async isAvailable({agentStormCheckoutPath}) {
+        return (
+            !!agentStormCheckoutPath &&
+            (await realpath(agentStormCheckoutPath)) === (await realpath(process.cwd()))
+        );
+    },
     limits: {
         maxSpendPerDayUsd: 200,
         maxAiRunDuration: {
@@ -369,6 +371,11 @@ export default defineBot({
                 checkoutPath,
                 report: run.report,
             });
+            await saveRun({
+                ...current,
+                phase: RunPhase.WrappedUp,
+                isTurnPending: false,
+            });
             return wrapUpPrompt
                 ? {
                       prompt: wrapUpPrompt,
@@ -377,37 +384,38 @@ export default defineBot({
                 : undefined;
         } else if (current?.phase === RunPhase.Halted) {
             return undefined;
+        } else {
+            const isAwayLongEnough =
+                Date.now() - lastUserInputAt >=
+                convertDuration(
+                    {
+                        hours: 3,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds;
+            const working =
+                current?.phase === RunPhase.Working
+                    ? current
+                    : isAwayLongEnough
+                      ? await startRun({
+                            previousRun: current,
+                            checkoutPath,
+                        })
+                      : undefined;
+            if (!working) {
+                return undefined;
+            }
+            await saveRun({
+                ...working,
+                isTurnPending: true,
+            });
+            return {
+                prompt: working.nextPrompt,
+                cwd: scratchPath,
+                isUnattended: true,
+            };
         }
-        const isAwayLongEnough =
-            Date.now() - lastUserInputAt >=
-            convertDuration(
-                {
-                    hours: 3,
-                },
-                {
-                    milliseconds: true,
-                },
-            ).milliseconds;
-        const working =
-            current?.phase === RunPhase.Working
-                ? current
-                : isAwayLongEnough
-                  ? await startRun({
-                        previousRun: current,
-                        checkoutPath,
-                    })
-                  : undefined;
-        if (!working) {
-            return undefined;
-        }
-        await saveRun({
-            ...working,
-            isTurnPending: true,
-        });
-        return {
-            prompt: working.nextPrompt,
-            cwd: scratchPath,
-            isUnattended: true,
-        };
     },
 });

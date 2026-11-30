@@ -1,0 +1,238 @@
+import {environmentShape} from '@agent-storm/bot/src/protocol.js';
+import {defineAppElement, settingsCardCss, VirSettingsRow} from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
+import {extractErrorMessage, PromiseQueue} from '@augment-vir/common';
+import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {checkValidShape} from 'object-shape-tester';
+import {ViraDropdown, ViraForm, ViraJsonForm, type ViraJsonSchema} from 'vira';
+import {type BotsState} from '../../bots-api.js';
+import {botsClient} from '../../util/bots-client.js';
+import {
+    BotSettingsField,
+    createBotSettingsFields,
+    readBotSettingsFields,
+    type BotSettingsFields,
+} from './bot-settings-fields.js';
+import {botViewStyles} from './bots-styles.js';
+
+/** Saves run one at a time so an older save can't land after a newer one. */
+const saveQueue = new PromiseQueue();
+
+/** The Bots page of the Settings modal: a bot picker, then the picked bot's settings. */
+export const VirBotsSettings = defineAppElement<{
+    /** Unset, or a bot that no longer exists, picks the first bot. */
+    botId: string | undefined;
+}>()({
+    tagName: 'vir-bots-settings',
+    events: {
+        botSelect: defineElementEvent<string>(),
+    },
+    state() {
+        return {
+            /** Undefined until the first read answers. */
+            botsState: undefined as Readonly<BotsState> | undefined,
+            /** The bot the edits below belong to. */
+            editedBotId: undefined as string | undefined,
+            /** The form as the user typed it, so a save's refresh doesn't rewrite what's typed. */
+            editedFields: undefined as BotSettingsFields | undefined,
+            /** The environment variables as the user changed them. */
+            editedEnv: undefined as Readonly<Record<string, string>> | undefined,
+            error: undefined as string | undefined,
+            removers: [] as ReadonlyArray<() => void>,
+        };
+    },
+    init({updateState}) {
+        async function load() {
+            try {
+                updateState({
+                    botsState: await botsClient.call('readState', {}),
+                });
+            } catch (error) {
+                updateState({
+                    error: extractErrorMessage(error),
+                });
+            }
+        }
+
+        updateState({
+            removers: [
+                botsClient.listen('stateChanged', load),
+                botsClient.listenToReconnect(load),
+            ],
+        });
+        void load();
+    },
+    cleanup({state}) {
+        state.removers.forEach((remove) => {
+            remove();
+        });
+    },
+    styles: css`
+        ${settingsCardCss}
+        ${botViewStyles}
+
+        :host {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+
+        .view {
+            padding: 12px 16px;
+        }
+
+        .env {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+    `,
+    render({inputs, state, updateState, dispatch, events}) {
+        const bots = (state.botsState?.repos || []).flatMap((repo) => {
+            return repo.bots.map((bot) => {
+                return {
+                    repo,
+                    bot,
+                };
+            });
+        });
+        const bot = (bots.find((entry) => entry.bot.botId === inputs.botId) || bots[0])?.bot;
+        const edits =
+            bot && state.editedBotId === bot.botId
+                ? {
+                      fields: state.editedFields,
+                      env: state.editedEnv,
+                  }
+                : undefined;
+        const fields = edits?.fields || (bot ? createBotSettingsFields(bot) : undefined);
+
+        /** Saves on every change, like the rest of Settings. */
+        async function save(
+            change: Readonly<{
+                fields: BotSettingsFields;
+                env: Readonly<Record<string, string>> | undefined;
+            }>,
+        ) {
+            if (!bot) {
+                return;
+            }
+            updateState({
+                editedBotId: bot.botId,
+                editedFields: change.fields,
+                editedEnv: change.env,
+                error: undefined,
+            });
+            await saveQueue.add(async () => {
+                try {
+                    await botsClient.call('updateBotSettings', {
+                        botId: bot.botId,
+                        settings: readBotSettingsFields({
+                            fields: change.fields,
+                            bot,
+                        }),
+                        env: change.env,
+                    });
+                } catch (error) {
+                    updateState({
+                        error: extractErrorMessage(error),
+                    });
+                }
+            });
+        }
+
+        return html`
+            <div class="card">
+                <${VirSettingsRow.assign({
+                    rowTitle: 'Bot',
+                    description: state.botsState
+                        ? bots.length
+                            ? 'The bot whose settings to change.'
+                            : 'No bots yet. A repo lists its bots in its .agent-storm/agent-storm.config file, which the Bots tab asks you to approve.'
+                        : 'Loading...',
+                })}>
+                    <${ViraDropdown.assign({
+                        options: bots.map((entry) => {
+                            return {
+                                value: entry.bot.botId,
+                                label: `${entry.repo.name}: ${entry.bot.name}`,
+                            };
+                        }),
+                        selected: bot
+                            ? [
+                                  bot.botId,
+                              ]
+                            : [],
+                        placeholder: 'Pick a bot...',
+                        isSearchable: true,
+                    })}
+                        ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                            const botId = event.detail[0];
+                            if (check.isString(botId)) {
+                                dispatch(
+                                    new events.botSelect({
+                                        detail: botId,
+                                    }),
+                                );
+                            }
+                        })}
+                    ></${ViraDropdown}>
+                </${VirSettingsRow}>
+            </div>
+            ${state.error
+                ? html`
+                      <div class="error">${state.error}</div>
+                  `
+                : nothing}
+            ${bot && fields
+                ? html`
+                      <div class="card">
+                          <div class="view">
+                              <${ViraForm.assign({
+                                  fields,
+                              })}
+                                  ${listen(ViraForm.events.valueChange, async (event) => {
+                                      if (!check.isEnumValue(event.detail.key, BotSettingsField)) {
+                                          return;
+                                      }
+                                      await save({
+                                          fields: {
+                                              ...fields,
+                                              [event.detail.key]: event.detail,
+                                          },
+                                          env: edits?.env,
+                                      });
+                                  })}
+                              ></${ViraForm}>
+                              <div class="env">
+                                  <span>Environment variables</span>
+                                  <span class="faint">
+                                      Set on the bot's command and its AI threads. A provider API
+                                      key, such as ANTHROPIC_API_KEY or OPENAI_API_KEY, replaces the
+                                      provider's own login.
+                                  </span>
+                                  <${ViraJsonForm.assign({
+                                      value: edits?.env ?? bot.env,
+                                      schema: {
+                                          type: 'object',
+                                          additionalProperties: {
+                                              type: 'string',
+                                          },
+                                      } satisfies ViraJsonSchema,
+                                  })}
+                                      ${listen(ViraJsonForm.events.valueChange, async (event) => {
+                                          if (checkValidShape(event.detail, environmentShape)) {
+                                              await save({
+                                                  fields,
+                                                  env: event.detail,
+                                              });
+                                          }
+                                      })}
+                                  ></${ViraJsonForm}>
+                              </div>
+                          </div>
+                      </div>
+                  `
+                : nothing}
+        `;
+    },
+});

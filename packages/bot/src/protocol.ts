@@ -60,6 +60,15 @@ export const agentStormRunFlag = 'agent-storm-run';
 export const botCliCommand = 'npx --no -- agent-storm-bot';
 
 /**
+ * Set by Agent Storm on the `agent-storm-bot --list` it runs, to the git checkout Agent Storm
+ * itself runs from. Unset when Agent Storm runs from a release. Bots read it as `isAvailable`'s
+ * `agentStormCheckoutPath`.
+ *
+ * @category Internal
+ */
+export const agentStormCheckoutEnvVar = 'AGENT_STORM_CHECKOUT';
+
+/**
  * Environment variables, by name.
  *
  * @category Internal

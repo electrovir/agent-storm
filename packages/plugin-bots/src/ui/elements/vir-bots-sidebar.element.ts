@@ -1,121 +1,147 @@
 import {
     defineAppElement,
-    sidebarTooltipOptions,
+    SettingsSection,
+    VirSidebarOptionsMenu,
     VirSidebarSearch,
     type ActivityRoute,
+    type AppContext,
 } from '@agent-storm/core/frontend';
-import {extractErrorMessage} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
-import {
-    LucideRotateCwIcon,
-    tooltip,
-    ViraButton,
-    ViraColorVariant,
-    ViraEmphasis,
-    ViraSize,
-    viraThemeByKeys,
-} from 'vira';
+import {viraThemeByKeys} from 'vira';
 import {BotConfigApproval, BotState} from '../../bots-api.js';
-import {botsClient} from '../../util/bots-client.js';
 import {findSelectedBotsTarget, type BotsSnapshot} from '../../util/bots-state.js';
 import {approvalTags, botStateTags, listErrorTag, renderTag} from './bots-display.js';
 import {VirBotsTimeUntil} from './vir-bots-time-until.element.js';
 
 /** The Bots tab's sidebar: each repo with bots in its `.agent-storm/agent-storm.config` file. */
 export const VirBotsSidebar = defineAppElement<{
+    context: AppContext;
     snapshot: BotsSnapshot;
     route: ActivityRoute;
+    /** Sizes the sidebar for fingers, inside the mobile drawer. */
+    mobileModal: boolean;
 }>()({
     tagName: 'vir-bots-sidebar',
     state() {
         return {
             searchQuery: '',
-            isRefreshing: false,
-            refreshError: undefined as string | undefined,
         };
     },
-    styles: css`
-        :host {
-            display: flex;
-            flex-direction: column;
-            height: 100%;
-            font-size: 13px;
-        }
-
-        .header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 6px;
-            padding: 8px 5px;
-            border-bottom: 1px solid
-                ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
-        }
-
-        .list {
-            display: flex;
-            flex-direction: column;
-            gap: 12px;
-            flex-grow: 1;
-            min-height: 0;
-            overflow-y: auto;
-            padding: 8px 0;
-        }
-
-        .note {
-            padding: 0 12px;
-            color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
-        }
-
-        .error {
-            padding: 0 12px;
-            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
-            overflow-wrap: anywhere;
-        }
-
-        .repo {
-            display: flex;
-            flex-direction: column;
-            gap: 2px;
-        }
-
-        .repo-name {
-            padding: 0 12px;
-            font-weight: bold;
-        }
-
-        .row {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            padding: 4px 12px 4px 20px;
-            cursor: pointer;
-            user-select: none;
-
-            &:hover {
-                background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
-                    .value};
+    hostClasses: {
+        'vir-bots-sidebar-mobile'({inputs}) {
+            return inputs.mobileModal;
+        },
+    },
+    styles({hostClasses}) {
+        return css`
+            :host {
+                display: flex;
+                flex-direction: column;
+                height: 100%;
+                font-size: 13px;
             }
 
-            &[data-active] {
-                background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
-                    .value};
+            .header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                flex-wrap: wrap;
+                gap: 6px;
+                padding: 8px 5px;
+                border-bottom: 1px solid
+                    ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
             }
-        }
 
-        .row-name {
-            flex-grow: 1;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
+            .list {
+                display: flex;
+                flex-direction: column;
+                gap: 12px;
+                flex-grow: 1;
+                min-height: 0;
+                overflow-y: auto;
+                padding: 8px 0;
+            }
 
-        .next-run {
-            color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
-            font-size: 12px;
-        }
-    `,
+            .note {
+                padding: 0 12px;
+                color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
+            }
+
+            .error {
+                padding: 0 12px;
+                color: ${viraThemeByKeys.red.foreground.body.foreground.value};
+                overflow-wrap: anywhere;
+            }
+
+            .repo {
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+            }
+
+            .repo-name {
+                padding: 0 12px;
+                font-weight: bold;
+            }
+
+            .row {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                padding: 4px 12px 4px 20px;
+                cursor: pointer;
+                user-select: none;
+
+                &:hover {
+                    background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
+                        .value};
+                }
+
+                &[data-active] {
+                    background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
+                        .value};
+                }
+            }
+
+            .row-name {
+                flex-grow: 1;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .next-run {
+                color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
+                font-size: 12px;
+            }
+
+            ${hostClasses['vir-bots-sidebar-mobile'].selector} {
+                font-size: 16px;
+
+                & .header {
+                    gap: 10px;
+                    padding: 12px 16px;
+                }
+
+                & .note,
+                & .error,
+                & .repo-name {
+                    padding: 0 16px;
+                }
+
+                & .row {
+                    min-height: 48px;
+                    box-sizing: border-box;
+                    gap: 10px;
+                    padding: 6px 16px 6px 28px;
+                }
+
+                & .next-run {
+                    font-size: 13px;
+                }
+            }
+        `;
+    },
     render({inputs, state, updateState}) {
         const repos = inputs.snapshot.state?.repos || [];
         const target = findSelectedBotsTarget({
@@ -257,44 +283,18 @@ export const VirBotsSidebar = defineAppElement<{
                     query: state.searchQuery,
                     hasResult: !!firstResultId,
                 })}></${VirSidebarSearch}>
-                <${ViraButton.assign({
-                    icon: LucideRotateCwIcon,
-                    buttonSize: ViraSize.Small,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Neutral,
-                    isDisabled: state.isRefreshing,
+                <${VirSidebarOptionsMenu.assign({
+                    themeClient: inputs.context.themeClient,
+                    mobileModal: inputs.mobileModal,
                 })}
-                    ${tooltip('Reload the bot list.', sidebarTooltipOptions)}
-                    ${listen('click', async () => {
-                        if (state.isRefreshing) {
-                            return;
-                        }
-                        updateState({
-                            isRefreshing: true,
-                            refreshError: undefined,
+                    ${listen(VirSidebarOptionsMenu.events.settingsRequest, () => {
+                        inputs.context.openSettings({
+                            section: SettingsSection.General,
                         });
-                        try {
-                            await botsClient.call('refresh', {});
-                            updateState({
-                                isRefreshing: false,
-                            });
-                        } catch (error) {
-                            updateState({
-                                isRefreshing: false,
-                                refreshError: extractErrorMessage(error),
-                            });
-                        }
                     })}
-                ></${ViraButton}>
+                ></${VirSidebarOptionsMenu}>
             </div>
-            <div class="list">
-                ${state.refreshError
-                    ? html`
-                          <div class="error">${state.refreshError}</div>
-                      `
-                    : nothing}
-                ${renderList()}
-            </div>
+            <div class="list">${renderList()}</div>
         `;
     },
 });

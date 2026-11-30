@@ -1,4 +1,4 @@
-import {BotAiEffort, BotAiProvider, type BotAi} from '@agent-storm/bot/src/bot-ai.js';
+import {type BotAi} from '@agent-storm/bot/src/bot-ai.js';
 import {
     agentStormRunFlag,
     BotAiRunStatus,
@@ -9,10 +9,8 @@ import {
     type EndedBotAiRunStatus,
 } from '@agent-storm/bot/src/protocol.js';
 import {
-    AiProvider,
     buildExportsKey,
     PaneKind,
-    ReasoningEffort,
     RuntimeMode,
     ThreadOrigin,
     ThreadStatus,
@@ -47,6 +45,7 @@ import {
     type BotSettings,
 } from '../bots-api.js';
 import {BotsNotificationName, botsNotificationTypes} from '../notification-types.js';
+import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
 import {startBotCallServer, type BotCallHandlers} from './bot-call-server.js';
 import {createBotId, createRepoId, listRepoBots, readRepoConfig} from './bot-discovery.js';
 import {
@@ -85,20 +84,6 @@ const isFailedRunStatus: Readonly<Record<BotRunStatus, boolean>> = {
     [BotRunStatus.NothingToDo]: false,
     [BotRunStatus.Failed]: true,
     [BotRunStatus.Interrupted]: true,
-};
-
-const buildProviders: Readonly<Record<BotAiProvider, AiProvider>> = {
-    [BotAiProvider.Claude]: AiProvider.Claude,
-    [BotAiProvider.Codex]: AiProvider.Codex,
-};
-
-const buildEfforts: Readonly<Record<BotAiEffort, ReasoningEffort>> = {
-    [BotAiEffort.Low]: ReasoningEffort.Low,
-    [BotAiEffort.Medium]: ReasoningEffort.Medium,
-    [BotAiEffort.High]: ReasoningEffort.High,
-    [BotAiEffort.XHigh]: ReasoningEffort.ExtraHigh,
-    [BotAiEffort.Max]: ReasoningEffort.Max,
-    [BotAiEffort.Ultra]: ReasoningEffort.Ultra,
 };
 
 const aiRunStatuses: Readonly<Record<ThreadStatus, BotAiRunStatus>> = {
@@ -348,12 +333,10 @@ export default definePluginServer({
             return state.botEnvs.bots.find((stored) => stored.botId === botId)?.env || {};
         }
 
-        function readApproval({repoPath, hash}: Readonly<{repoPath: string; hash: string}>) {
-            const approval = state.stored.approvals.find((stored) => stored.repoPath === repoPath);
-            if (!approval) {
-                return BotConfigApproval.Unapproved;
-            }
-            return approval.hash === hash ? BotConfigApproval.Approved : BotConfigApproval.Changed;
+        function readApproval({repoPath}: Readonly<{repoPath: string}>) {
+            return state.stored.approvals.some((stored) => stored.repoPath === repoPath)
+                ? BotConfigApproval.Approved
+                : BotConfigApproval.Unapproved;
         }
 
         function findActiveRun(botId: string) {
@@ -477,7 +460,10 @@ export default definePluginServer({
                                 },
                             ).milliseconds)
                         ? cached
-                        : await listRepoBots(repoPath).then(
+                        : await listRepoBots({
+                              repoPath,
+                              agentStormCheckoutPath: host.readAgentStormCheckoutPath(),
+                          }).then(
                               (list) => {
                                   return {
                                       hash: config.hash,
@@ -822,21 +808,10 @@ export default definePluginServer({
             });
             emitStateChanged();
             try {
-                /**
-                 * Approval covers the config and the bot files it names by path, not what those
-                 * import, and any of them may have changed since.
-                 */
-                const config = await readRepoConfig(repo.repoPath);
-                if (
-                    !config ||
-                    readApproval({
-                        repoPath: repo.repoPath,
-                        hash: config.hash,
-                    }) !== BotConfigApproval.Approved
-                ) {
+                if (!(await readRepoConfig(repo.repoPath))) {
                     await queueDiscovery(false);
                     throw new Error(
-                        'The .agent-storm/agent-storm.config file or a bot file it names changed since you approved it. Approve it again in the Bots tab.',
+                        'The repo no longer has bots in a .agent-storm/agent-storm.config file.',
                     );
                 }
                 const shell = await ensureBotShell(botId);
@@ -915,6 +890,7 @@ export default definePluginServer({
                 ai: Readonly<BotAi>;
             }
         >) {
+            const runSettings = readSettings(run.botId);
             return await (
                 await requireBuild()
             ).startPluginThread({
@@ -923,7 +899,9 @@ export default definePluginServer({
                 provider: buildProviders[ai.provider],
                 model: ai.model,
                 effort: ai.effort ? buildEfforts[ai.effort] : undefined,
-                runtimeMode: readSettings(run.botId).runtimeMode,
+                speedTier: runSettings.speedTier || undefined,
+                authMethodId: runSettings.authMethodId || undefined,
+                runtimeMode: runSettings.runtimeMode,
                 pluginId: botsPluginId,
                 ownerId: run.botId,
             });
@@ -1168,6 +1146,7 @@ export default definePluginServer({
                     )
                     .digest('hex');
                 const latest = state.aiThreads.findLast((stored) => stored.botId === run.botId);
+                const runSettings = readSettings(run.botId);
                 const botThread =
                     latest?.launchKey === launchKey
                         ? await build.readPluginThread(latest.threadId)
@@ -1184,7 +1163,9 @@ export default definePluginServer({
                             text: request.text,
                             model: request.ai.model,
                             effort: request.ai.effort ? buildEfforts[request.ai.effort] : undefined,
-                            runtimeMode: readSettings(run.botId).runtimeMode,
+                            speedTier: runSettings.speedTier || undefined,
+                            authMethodId: runSettings.authMethodId || undefined,
+                            runtimeMode: runSettings.runtimeMode,
                             isUnattended: !!request.isUnattended,
                         }))) ||
                     (await startRunThread({
@@ -1463,7 +1444,6 @@ export default definePluginServer({
                         }),
                         {
                             repoPath,
-                            hash,
                         },
                     ],
                 });

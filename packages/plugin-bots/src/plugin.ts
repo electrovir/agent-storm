@@ -4,6 +4,7 @@ import {botsPluginId} from './bots-api.js';
 import {botsNotificationTypes} from './notification-types.js';
 import {botPane} from './ui/elements/bot-pane.js';
 import {botsActivity} from './ui/elements/bots-activity.js';
+import {botsSettingsSection} from './ui/elements/bots-settings-section.js';
 
 export const botsPlugin = definePlugin({
     id: botsPluginId,
@@ -15,6 +16,9 @@ export const botsPlugin = definePlugin({
     ],
     panes: [
         botPane,
+    ],
+    settingsSections: [
+        botsSettingsSection,
     ],
     notificationTypes: getObjectTypedValues(botsNotificationTypes),
 });

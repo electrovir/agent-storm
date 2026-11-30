@@ -1,15 +1,23 @@
-// cspell:word gpgsign
-import {readFileIfExists} from '@augment-vir/node';
-import {runCommand} from 'agent-storm-util';
+// cspell:words gpgsign textconv
+import {hasErrorCode, runCommand} from 'agent-storm-util';
 import {type AnyDuration} from 'date-vir';
 import {constants} from 'node:fs';
-import {cp, mkdir, readdir, rm, stat, writeFile} from 'node:fs/promises';
+import {cp, mkdir, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
 import {basename, join, relative, sep} from 'node:path';
 
 /** Copying the checkout includes its `node_modules`, and adding it all to git takes a while. */
 const scratchGitTimeout = {
     minutes: 5,
 } as const satisfies AnyDuration;
+
+export const scratchPatchDiffFlags = [
+    '--cached',
+    '--binary',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+] as const;
 
 /**
  * Top-level folders of the checkout a scratch copy leaves out: git history, logs, the user's own
@@ -63,12 +71,20 @@ export async function writeScratchPatch({
     ]);
     await runScratchGit(scratchPath, [
         'diff',
-        '--cached',
-        '--binary',
+        ...scratchPatchDiffFlags,
         baselineCommit,
         `--output=${patchPath}`,
     ]);
     return ((await stat(patchPath).catch(() => undefined))?.size ?? 0) > 0;
+}
+
+export async function readScratchPatchIfExists(patchPath: string) {
+    return await readFile(patchPath).catch((error: unknown) => {
+        if (hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR')) {
+            return undefined;
+        }
+        throw error;
+    });
 }
 
 /**
@@ -131,20 +147,19 @@ export async function resetScratchCopy({
 }
 
 /**
- * Applies a previous run's unapproved changes to a fresh scratch copy. Changes the live checkout
- * already has are skipped. A patch that no longer applies is kept at `unappliedPatchPath`, and the
- * returned message says so.
+ * Returns a carry-over note after trying the previous patch against a fresh scratch copy. A patch
+ * whose application fails is preserved at `unappliedPatchPath` for comparison.
  */
 export async function carryPatchForward({
     scratchPath,
     patchPath,
     unappliedPatchPath,
 }: Readonly<{scratchPath: string; patchPath: string; unappliedPatchPath: string}>) {
-    const patch = await readFileIfExists(patchPath);
-    if (!patch) {
+    const patch = await readScratchPatchIfExists(patchPath);
+    if (!patch?.length) {
         return undefined;
     }
-    const isAlreadyLive = await runScratchGit(scratchPath, [
+    const isAlreadyApplied = await runScratchGit(scratchPath, [
         'apply',
         '--reverse',
         '--check',
@@ -153,17 +168,17 @@ export async function carryPatchForward({
         () => true,
         () => false,
     );
-    if (isAlreadyLive) {
-        return 'The user already copied your previous changes into the live checkout.';
+    if (isAlreadyApplied) {
+        return 'This scratch copy already contains the changes from your previous patch.';
     }
     try {
         await runScratchGit(scratchPath, [
             'apply',
             patchPath,
         ]);
-        return 'Your previous changes the user has not copied over yet are applied to this copy again.';
+        return 'Your previous patch was applied to this scratch copy.';
     } catch {
         await writeFile(unappliedPatchPath, patch);
-        return `Your previous changes no longer apply to the live checkout, so they were left out. They are in ${unappliedPatchPath}; redo whatever is still worth it.`;
+        return `Applying the previous patch to this scratch copy failed. Some or all of its fixes may already be present. Compare ${unappliedPatchPath} with the current code and carry forward useful fixes that are still missing.`;
     }
 }

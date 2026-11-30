@@ -1,4 +1,8 @@
-import {botCliCommand, botListShape} from '@agent-storm/bot/src/protocol.js';
+import {
+    agentStormCheckoutEnvVar,
+    botCliCommand,
+    botListShape,
+} from '@agent-storm/bot/src/protocol.js';
 import {agentStormConfigBaseName} from '@agent-storm/config';
 import {assert, assertWrap, check} from '@augment-vir/assert';
 import {getObjectTypedValues} from '@augment-vir/common';
@@ -30,9 +34,8 @@ export function createRepoId(repoPath: string) {
 }
 
 /**
- * Undefined when the repo has no `.agent-storm/agent-storm.config` file with bots. `hash` is what
- * the user approves: it covers the config and the bot files it names by path, but not what those
- * import.
+ * Undefined when the repo has no `.agent-storm/agent-storm.config` file with bots. `hash` covers
+ * the config and the bot files it names by path, but not what those import.
  */
 export async function readRepoConfig(repoPath: string) {
     const configPath = await findConfigFile({
@@ -80,8 +83,17 @@ export async function readRepoConfig(repoPath: string) {
     };
 }
 
-/** Runs the repo's own `agent-storm-bot --list`, which loads its config. */
-export async function listRepoBots(repoPath: string) {
+/**
+ * Runs the repo's own `agent-storm-bot --list`, which loads its config. `agentStormCheckoutPath` is
+ * the checkout Agent Storm runs from, which each bot's `isAvailable` gets.
+ */
+export async function listRepoBots({
+    repoPath,
+    agentStormCheckoutPath,
+}: Readonly<{
+    repoPath: string;
+    agentStormCheckoutPath: string | undefined;
+}>) {
     const commandParts = botCliCommand.split(' ');
     assert.isLengthAtLeast(commandParts, 1);
     const [
@@ -96,6 +108,11 @@ export async function listRepoBots(repoPath: string) {
         ],
         {
             cwd: repoPath,
+            env: {
+                ...process.env,
+                /** Node leaves out an undefined value, so a release also drops an inherited one. */
+                [agentStormCheckoutEnvVar]: agentStormCheckoutPath,
+            },
             timeout: {
                 minutes: 1,
             },

@@ -10,11 +10,10 @@ import {botRunShape, botSettingsShape, type BotRun} from '../bots-api.js';
 const maxStoredRuns = 200;
 
 const storedBotsShape = defineShape({
-    /** The config files the user approved, by the hash of the config and the bot files it names. */
+    /** The repos whose config file the user approved. */
     approvals: [
         {
             repoPath: '',
-            hash: '',
         },
     ],
     bots: [

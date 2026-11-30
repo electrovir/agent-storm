@@ -148,33 +148,51 @@ export function toBotListEntry({name, bot}: Readonly<{name: string; bot: AnyBotD
 }
 
 /**
- * Every bot in the config, each with the error that kept it from loading, if any.
+ * Every bot in the config whose `isAvailable` allows it, each with the error that kept it from
+ * loading, if any.
  *
  * @category Internal
  */
-export async function listBots(loaded: LoadedAgentStormConfig) {
-    return {
-        bots: await Promise.all(
-            Object.keys(loaded.config.bots || {}).map(async (name) => {
-                try {
-                    return toBotListEntry({
-                        name,
-                        bot: await loadBot({
-                            ...loaded,
-                            name,
-                        }),
-                    });
-                } catch (error) {
-                    return {
-                        name,
-                        description: '',
-                        interval: {},
-                        ai: undefined,
-                        limits: undefined,
-                        error: extractErrorMessage(error),
-                    };
+export async function listBots({
+    agentStormCheckoutPath,
+    ...loaded
+}: Readonly<
+    LoadedAgentStormConfig & {
+        agentStormCheckoutPath: string | undefined;
+    }
+>) {
+    const bots = await Promise.all(
+        Object.keys(loaded.config.bots || {}).map(async (name) => {
+            try {
+                const bot = await loadBot({
+                    ...loaded,
+                    name,
+                });
+                if (
+                    bot.isAvailable &&
+                    !(await bot.isAvailable({
+                        agentStormCheckoutPath,
+                    }))
+                ) {
+                    return undefined;
                 }
-            }),
-        ),
+                return toBotListEntry({
+                    name,
+                    bot,
+                });
+            } catch (error) {
+                return {
+                    name,
+                    description: '',
+                    interval: {},
+                    ai: undefined,
+                    limits: undefined,
+                    error: extractErrorMessage(error),
+                };
+            }
+        }),
+    );
+    return {
+        bots: bots.filter(check.isDefined),
     };
 }
