@@ -86,8 +86,8 @@ export const VirReviewSidebarRow = defineAppElement<{
             }
 
             &[data-mobile] {
-                min-height: 34px;
-                padding: 4px 16px 4px 30px;
+                min-height: 48px;
+                padding: 6px 16px 6px 30px;
             }
         }
 

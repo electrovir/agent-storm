@@ -68,7 +68,12 @@ export async function hasReviewableChanges({
         ...newPrFiles.split('\0'),
     ];
     return pushChanges.split('\0').some((entry) => {
-        const path = entry.split('\t')[2];
+        const insertionsEnd = entry.indexOf('\t');
+        const deletionsEnd = entry.indexOf('\t', insertionsEnd + 1);
+        if (deletionsEnd < 0) {
+            return false;
+        }
+        const path = entry.slice(deletionsEnd + 1);
         return !!path && prFiles.includes(path) && isReviewablePath(path);
     });
 }

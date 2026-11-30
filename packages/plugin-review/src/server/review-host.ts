@@ -29,15 +29,20 @@ export function setReviewBuild(
     reviewServer.waitForBuild = waitForBuild;
 }
 
+/** Waits out a Build restart. Call after the Review server starts. */
+export async function findReviewBuild() {
+    if (!reviewServer.waitForBuild) {
+        throw new Error('The review plugin read Build before its server part started.');
+    }
+    return await reviewServer.waitForBuild();
+}
+
 /**
  * Build's server part, which runs the review's AI work as threads. Waits out a Build restart, and
  * throws while Build isn't running.
  */
 export async function readReviewBuild() {
-    if (!reviewServer.waitForBuild) {
-        throw new Error('The review plugin read Build before its server part started.');
-    }
-    const build = await reviewServer.waitForBuild();
+    const build = await findReviewBuild();
     if (!build) {
         throw new Error('Reviews run as Build threads, and Build is not running.');
     }

@@ -246,6 +246,18 @@ export const VirReviewStage = defineAppElement<{
                                 folder: target.folder,
                                 active: active && inputs.isShown,
                                 extensionInputs: createReviewExtensionInputs(target.pullRequest),
+                                defaultTabs: [
+                                    [
+                                        {
+                                            kind: diffPaneId,
+                                        },
+                                    ],
+                                    [
+                                        {
+                                            kind: reviewPaneId,
+                                        },
+                                    ],
+                                ],
                             })}></${VirPaneGroup}>
                         </div>
                     `;

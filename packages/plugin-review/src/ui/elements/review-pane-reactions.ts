@@ -1,9 +1,12 @@
-import {type GitHubComment, type GitHubReaction} from '@agent-storm/common';
-import {getObjectTypedEntries} from '@augment-vir/common';
+import {type GitHubComment, type GitHubReaction, type PluginCallRequest} from '@agent-storm/common';
+import {getObjectTypedEntries, type PartialWithUndefined} from '@augment-vir/common';
+import {type reviewApi} from '../../review-api.js';
 import {allReactions} from '../../util/github-reactions.js';
 
+export type ReactionRequest = Readonly<PluginCallRequest<typeof reviewApi, 'setGitHubReaction'>>;
+
 /** Reaction toggles on one comment that the UI already shows but GitHub may not have yet. */
-export type PendingReactions = Partial<Record<GitHubReaction, boolean>>;
+export type PendingReactions = PartialWithUndefined<Record<GitHubReaction, ReactionRequest>>;
 
 /** A failed reaction toggle, shown under its comment. */
 export type ReactionError = {
@@ -21,7 +24,7 @@ export function hasViewerReacted({
     pending: Readonly<PendingReactions> | undefined;
 }>) {
     return (
-        pending?.[reaction] ??
+        pending?.[reaction]?.add ??
         comment.reactions.some((group) => group.reaction === reaction && group.viewerHasReacted)
     );
 }
@@ -36,7 +39,7 @@ export function getDisplayedReactions({
 }>) {
     const existingGroups = comment.reactions
         .map((group) => {
-            const viewerHasReacted = pending[group.reaction] ?? group.viewerHasReacted;
+            const viewerHasReacted = pending[group.reaction]?.add ?? group.viewerHasReacted;
             return {
                 ...group,
                 viewerHasReacted,
@@ -48,9 +51,11 @@ export function getDisplayedReactions({
         .filter(
             ([
                 reaction,
-                isAdded,
+                request,
             ]) => {
-                return isAdded && !comment.reactions.some((group) => group.reaction === reaction);
+                return (
+                    request?.add && !comment.reactions.some((group) => group.reaction === reaction)
+                );
             },
         )
         .map(([reaction]) => {

@@ -10,6 +10,7 @@ import {
 import {convertDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {checkValidShape} from 'object-shape-tester';
+import {createPollResponseOrder} from './poll-response-order.js';
 import {
     getVerdictPrStatus,
     hasRecentVerdict,
@@ -22,13 +23,13 @@ import {reviewClient} from './review-client.js';
 /** The PR lists the Review sidebar switches between. */
 export enum PrQueueKind {
     Review = 'review',
-    Assignee = 'assignee',
+    Local = 'local',
 }
 
 /** The Review plugin's server call that reads each queue. */
-const prQueueCalls: Readonly<Record<PrQueueKind, 'readReviewQueue' | 'readAssigneeQueue'>> = {
+const prQueueCalls: Readonly<Record<PrQueueKind, 'readReviewQueue' | 'readLocalQueue'>> = {
     [PrQueueKind.Review]: 'readReviewQueue',
-    [PrQueueKind.Assignee]: 'readAssigneeQueue',
+    [PrQueueKind.Local]: 'readLocalQueue',
 };
 
 /** The server's last answer for each queue, shown on startup until it answers again. */
@@ -144,7 +145,7 @@ export function getReviewablePrs(prQueues: Readonly<PrQueues>) {
         prQueues[PrQueueKind.Review].queue && [
             ...prQueues[PrQueueKind.Review].queue.pullRequests,
             ...(prQueues[PrQueueKind.Review].queue.reviewedPullRequests || []),
-            ...(prQueues[PrQueueKind.Assignee].queue?.pullRequests || []),
+            ...(prQueues[PrQueueKind.Local].queue?.pullRequests || []),
         ]
     );
 }
@@ -181,6 +182,18 @@ export function createPrQueues() {
             };
         }),
     });
+    const queueLoads = mapObjectValues(
+        prQueueCalls,
+        (): {
+            order: ReturnType<typeof createPollResponseOrder>;
+            refresh: Promise<void> | undefined;
+        } => {
+            return {
+                order: createPollResponseOrder(),
+                refresh: undefined,
+            };
+        },
+    );
 
     function updatePrQueue({
         kind,
@@ -214,35 +227,53 @@ export function createPrQueues() {
             forceRefresh: boolean;
         }>
     >) {
-        try {
-            const queue = await reviewClient.call(prQueueCalls[kind], {
+        const previousQueue = observable.value[kind].queue;
+        const requestNumber = queueLoads[kind].order.startRequest();
+        const response = await reviewClient
+            .call(prQueueCalls[kind], {
                 forceRefresh: !!forceRefresh,
-            });
-            updatePrQueue({
-                kind,
-                queue,
-                loadError: undefined,
-            });
-            if (!check.deepEquals(observable.value[kind].cachedQueue, queue)) {
-                prQueueCaches[kind].write(queue);
-                updatePrQueue({
-                    kind,
-                    cachedQueue: queue,
-                });
-            }
-        } catch (error) {
-            updatePrQueue({
-                kind,
-                loadError: extractErrorMessage(error),
-            });
+            })
+            .then(
+                (queue) => {
+                    return {
+                        queue,
+                        cachedQueue: queue,
+                        loadError: undefined,
+                    };
+                },
+                (error: unknown) => {
+                    return {
+                        ...(forceRefresh
+                            ? {
+                                  queue: previousQueue,
+                              }
+                            : {}),
+                        loadError: extractErrorMessage(error),
+                    };
+                },
+            );
+        if (!queueLoads[kind].order.acceptResponse(requestNumber)) {
+            return;
         }
+        if (
+            'cachedQueue' in response &&
+            !check.deepEquals(observable.value[kind].cachedQueue, response.cachedQueue)
+        ) {
+            prQueueCaches[kind].write(response.cachedQueue);
+        }
+        updatePrQueue({
+            kind,
+            ...response,
+        });
     }
 
     function loadAllPrQueues() {
         getObjectTypedValues(PrQueueKind).forEach((kind) => {
-            void loadPrQueue({
-                kind,
-            });
+            if (!queueLoads[kind].refresh) {
+                void loadPrQueue({
+                    kind,
+                });
+            }
         });
     }
 
@@ -275,19 +306,25 @@ export function createPrQueues() {
             };
         },
         async forceRefresh(kind: PrQueueKind) {
-            const queue = observable.value[kind].queue;
-            /** Shows the spinner right away instead of after the next poll. */
-            updatePrQueue({
-                kind,
-                queue: queue && {
-                    ...queue,
-                    isUpdating: true,
-                },
-            });
-            await loadPrQueue({
-                kind,
-                forceRefresh: true,
-            });
+            if (!queueLoads[kind].refresh) {
+                queueLoads[kind].order.discardPendingResponses();
+                queueLoads[kind].refresh = loadPrQueue({
+                    kind,
+                    forceRefresh: true,
+                }).finally(() => {
+                    queueLoads[kind].refresh = undefined;
+                });
+                const queue = observable.value[kind].queue;
+                /** Shows the spinner right away instead of after the next poll. */
+                updatePrQueue({
+                    kind,
+                    queue: queue && {
+                        ...queue,
+                        isUpdating: true,
+                    },
+                });
+            }
+            await queueLoads[kind].refresh;
         },
     });
 }

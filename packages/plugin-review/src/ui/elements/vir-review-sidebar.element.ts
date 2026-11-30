@@ -3,6 +3,7 @@ import {
     createSettingsTarget,
     defineAppElement,
     restartFolderPanes,
+    VirSidebarOptionsMenu,
     VirSidebarRepoHeader,
     VirSidebarSearch,
     type PaneRestartedEvent,
@@ -11,7 +12,7 @@ import {
 import {extractErrorMessage} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
 import {css, defineElementEvent, html, listen, nothing, repeat} from 'element-vir';
-import {ViraCollapsibleCard, viraThemeByKeys} from 'vira';
+import {ViraCollapsibleCard, viraThemeByKeys, type ViraThemeClient} from 'vira';
 import {PrQueueKind, pullRequestRouteKey} from '../../util/pr-queues.js';
 import {type ReviewedRepo} from '../../util/pr-reviews.js';
 import {reviewClient} from '../../util/review-client.js';
@@ -24,12 +25,11 @@ import {
 } from './review-sidebar-display.js';
 import {VirReviewSidebarHeader} from './vir-review-sidebar-header.element.js';
 import {VirReviewSidebarRow} from './vir-review-sidebar-row.element.js';
-import {VirReviewSidebarSettingsMenu} from './vir-review-sidebar-settings-menu.element.js';
 
 /**
- * The Review tab's sidebar: every open PR waiting on the `gh` account's review, or on the Assignee
- * tab every open PR assigned to it, grouped under its repo. The viewer's own PRs open on GitHub;
- * every other PR can be selected.
+ * The Review tab's sidebar: every open PR waiting on the `gh` account's review, or on the Local tab
+ * every open PR assigned to it that the Build tab has checked out, grouped under its repo. The
+ * viewer's own PRs open on GitHub; every other PR can be selected.
  */
 export const VirReviewSidebar = defineAppElement<{
     /** {@link pullRequestRouteKey} of the selected PR. */
@@ -42,6 +42,7 @@ export const VirReviewSidebar = defineAppElement<{
     fixedQueue?: PrQueueKind | undefined;
     hideBorder?: boolean | undefined;
     mobileModal?: boolean | undefined;
+    themeClient: Readonly<ViraThemeClient>;
 }>()({
     tagName: 'vir-review-sidebar',
     events: {
@@ -326,6 +327,7 @@ export const VirReviewSidebar = defineAppElement<{
                 mobileModal: inputs.mobileModal,
                 searchQuery: state.searchQuery,
                 hasSearchResult: !!firstSearchResult,
+                themeClient: inputs.themeClient,
             })}
                 ${listen(VirSidebarSearch.events.searchQueryChange, (event) => {
                     updateState({
@@ -353,8 +355,8 @@ export const VirReviewSidebar = defineAppElement<{
                         }),
                     );
                 })}
-                ${listen(VirReviewSidebarSettingsMenu.events.settingsRequested, (event) => {
-                    openInitCmdSettings(event.detail);
+                ${listen(VirSidebarOptionsMenu.events.settingsRequest, () => {
+                    openInitCmdSettings(undefined);
                 })}
             ></${VirReviewSidebarHeader}>
             ${errorMessage

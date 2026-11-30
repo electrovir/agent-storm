@@ -49,7 +49,8 @@
         "@web/dev-server-esbuild": "^2.0.1",
         "@web/test-runner": "^1.0.1",
         "@web/test-runner-playwright": "^1.0.1",
-        "istanbul-smart-text-reporter": "^1.1.5"
+        "istanbul-smart-text-reporter": "^1.1.5",
+        "typescript": "^6.0.3"
     },
     "engines": {
         "node": ">=22"

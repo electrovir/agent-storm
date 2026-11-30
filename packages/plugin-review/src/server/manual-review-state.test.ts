@@ -77,6 +77,116 @@ describe(readManualReviewStateLookup.name, () => {
             });
         }
     });
+
+    it('matches an alternate repo spelling for the same PR and exact branch', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'manual-review-state-'));
+        const statePath = join(folder, 'state.json');
+        const branch = {
+            owner: 'owner',
+            repoName: 'repo',
+            branchName: 'feature',
+        };
+        const review = {
+            status: ManualReviewStatus.Started,
+            isPending: true,
+            lastUpdatedAt: 456,
+            headSha: 'current-head',
+        };
+        const previousReview = {
+            ...review,
+            status: ManualReviewStatus.Approved,
+            isPending: false,
+            lastUpdatedAt: 123,
+            headSha: 'previous-head',
+        };
+        const prUrl = 'https://github.com/Owner/Repo/pull/18';
+        const currentEntry = {
+            ...review,
+            prNumber: 18,
+            prUrl,
+        };
+        try {
+            await writeFile(
+                statePath,
+                JSON.stringify({
+                    'owner/repo': {
+                        feature: {
+                            ...previousReview,
+                            prNumber: 17,
+                            prUrl: 'https://github.com/Owner/Repo/pull/17',
+                        },
+                    },
+                    'Owner/Repo': {
+                        feature: currentEntry,
+                        ['__proto__']: currentEntry,
+                    },
+                }),
+            );
+            const findReview = await readManualReviewStateLookup(statePath);
+            assert.deepEquals(
+                [
+                    findReview({
+                        ...branch,
+                        number: 18,
+                    }),
+                    findReview({
+                        ...branch,
+                        url: prUrl,
+                    }),
+                    findReview({
+                        ...branch,
+                        owner: 'OWNER',
+                        number: 18,
+                    }),
+                    findReview({
+                        ...branch,
+                        owner: 'OWNER',
+                    }),
+                    findReview(branch),
+                    findReview({
+                        ...branch,
+                        number: 17,
+                    }),
+                    findReview({
+                        ...branch,
+                        number: 19,
+                    }),
+                    findReview({
+                        ...branch,
+                        branchName: 'Feature',
+                        number: 18,
+                    }),
+                    findReview({
+                        ...branch,
+                        repoName: 'other',
+                        number: 18,
+                    }),
+                    findReview({
+                        ...branch,
+                        branchName: '__proto__',
+                        number: 18,
+                    }),
+                ],
+                [
+                    review,
+                    review,
+                    review,
+                    undefined,
+                    previousReview,
+                    previousReview,
+                    undefined,
+                    undefined,
+                    undefined,
+                    review,
+                ],
+            );
+        } finally {
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
 });
 
 describe(parseLsofFolders.name, () => {

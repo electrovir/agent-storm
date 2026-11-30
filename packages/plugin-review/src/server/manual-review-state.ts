@@ -9,9 +9,13 @@ import {
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
+    awaitedFilter,
     createBlockingInterval,
     extractErrorMessage,
+    filterMap,
+    getObjectTypedKeys,
     log,
+    typedObjectFromEntries,
     type MaybePromise,
     type UnknownObject,
 } from '@augment-vir/common';
@@ -85,16 +89,35 @@ export type ListedManualReviewEntry = ReturnType<
 
 async function readManualReviewEntryLookup(statePath = manualReviewStatePath) {
     const file = await readManualReviewFile(statePath).catch(() => undefined);
+    const repoKeysByLowercase = Map.groupBy(file ? getObjectTypedKeys(file) : [], (key) => {
+        return key.toLowerCase();
+    });
     return ({owner, repoName, branchName, number, url}: Readonly<ManualReviewTarget>) => {
-        const entry = file?.[`${owner}/${repoName}`]?.[branchName];
-        if (!checkValidShape(entry, manualReviewEntryShape)) {
-            return undefined;
+        function findMatchingEntry(repoKey: string) {
+            const branches = file?.[repoKey];
+            const entry =
+                branches && Object.hasOwn(branches, branchName) ? branches[branchName] : undefined;
+            if (!checkValidShape(entry, manualReviewEntryShape)) {
+                return undefined;
+            }
+            const isDifferentPr =
+                number && entry.prNumber
+                    ? number !== entry.prNumber
+                    : url && entry.prUrl && url !== entry.prUrl;
+            return isDifferentPr ? undefined : entry;
         }
-        const isDifferentPr =
-            number && entry.prNumber
-                ? number !== entry.prNumber
-                : url && entry.prUrl && url !== entry.prUrl;
-        return isDifferentPr ? undefined : entry;
+
+        const repoKey = `${owner}/${repoName}`;
+        const exactMatch = findMatchingEntry(repoKey);
+        if (exactMatch) {
+            return exactMatch;
+        }
+        const matches = filterMap(
+            repoKeysByLowercase.get(repoKey.toLowerCase()) || [],
+            findMatchingEntry,
+            check.isDefined,
+        );
+        return check.isLengthExactly(matches, 1) ? matches[0] : undefined;
     };
 }
 
@@ -279,33 +302,29 @@ export function isInReviewFolder({folder, cwd}: Readonly<{folder: string; cwd: s
 
 /** Parses the `p<pid>` and `n<path>` lines of `lsof -Fn` into each pid's path. */
 export function parseLsofFolders(output: string) {
-    return output.split('\n').reduce<{
-        pid: string | undefined;
-        folders: Readonly<Record<string, string>>;
-    }>(
-        (parsed, line) => {
-            if (line.startsWith('p')) {
-                return {
-                    ...parsed,
-                    pid: line.slice(1),
-                };
-            } else if (line.startsWith('n') && parsed.pid) {
-                return {
-                    ...parsed,
-                    folders: {
-                        ...parsed.folders,
-                        [parsed.pid]: line.slice(1),
-                    },
-                };
-            } else {
-                return parsed;
-            }
-        },
-        {
-            pid: undefined,
-            folders: {},
-        },
-    ).folders;
+    return typedObjectFromEntries(
+        output
+            .split(/(?:^|\n)p/)
+            .slice(1)
+            .flatMap((processRecord) => {
+                const [
+                    pid,
+                    ...fields
+                ] = processRecord.split('\n');
+                const pathLine = fields.findLast((line) => line.startsWith('n'));
+                return pid && pathLine
+                    ? [
+                          [
+                              pid,
+                              pathLine.slice(1),
+                          ] satisfies [
+                              string,
+                              string,
+                          ],
+                      ]
+                    : [];
+            }),
+    );
 }
 
 /**
@@ -478,24 +497,18 @@ async function isCheckout(folder: string) {
  * the Review pane unable to start it again and the skill's abort script unable to run in it.
  */
 async function abortReviewsWithoutFolder(entries: ReadonlyArray<ListedManualReviewEntry>) {
-    const withoutFolder = (
-        await Promise.all(
-            entries.map(async (listed) => {
-                const folder = listed.entry.folder;
-                const isFolderGone =
-                    !!folder &&
-                    !!listed.entry.status &&
-                    folderReviewStatuses[listed.entry.status] &&
-                    !listed.entry.isPending &&
-                    !(await isCheckout(folder));
-                return isFolderGone
-                    ? [
-                          listed,
-                      ]
-                    : [];
-            }),
-        )
-    ).flat();
+    const checkoutProbes = new Map<string, Promise<boolean>>();
+    const withoutFolder = await awaitedFilter(
+        entries,
+        async ({entry: {folder, status, isPending}}) => {
+            if (!folder || !status || !folderReviewStatuses[status] || isPending) {
+                return false;
+            }
+            const probe = checkoutProbes.get(folder) ?? isCheckout(folder);
+            checkoutProbes.set(folder, probe);
+            return !(await probe);
+        },
+    );
     if (!withoutFolder.length) {
         return;
     }

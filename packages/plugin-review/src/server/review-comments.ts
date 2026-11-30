@@ -55,13 +55,14 @@ async function resolveEntryKey(folder: string, state: Readonly<ManualReviewFile>
     }).filter(({entry}) => {
         return !!entry.folder;
     });
+    /** Not `.trim()`, which would strip whitespace that is part of the path. */
     const topLevel = recordedReviews.length
         ? (
               await tryGit(folder, [
                   'rev-parse',
                   '--show-toplevel',
               ])
-          )?.trim()
+          )?.replace(process.platform === 'win32' ? /\r?\n$/ : /\n$/, '')
         : undefined;
     /** Git prints `/` separators even on Windows, where Node's paths use `\\`. */
     const checkoutRoot = topLevel && normalizePath(topLevel);

@@ -2,11 +2,13 @@
 
 import {
     checkResultStates,
+    countAwaitedReviewers,
     GitHubCheckState,
     GitHubCommentTarget,
     GitHubPrState,
     GitHubReaction,
     GitHubReviewState,
+    openPrNodeShape,
     PrStatus,
     RawCheckContextType,
     RawCheckResult,
@@ -139,7 +141,7 @@ const prQuery = [
     '  headRepository { nameWithOwner }',
     `  commits(last: 1) { nodes { commit { ${statusCheckRollupFields} } } }`,
     `  latestReviews(first: ${maxReviews}) { nodes { ${reviewFields} } }`,
-    `  reviewRequests(first: ${maxReviews}) { nodes { ${reviewRequestFields} } }`,
+    `  reviewRequests(first: ${maxReviews}) { totalCount nodes { ${reviewRequestFields} } }`,
     `  reviewThreads(first: ${maxThreads}) {`,
     '    nodes {',
     '      id path line isResolved isOutdated viewerCanResolve viewerCanUnresolve',
@@ -572,6 +574,7 @@ export const rawPrShape = defineShape({
         ],
     },
     reviewRequests: {
+        totalCount: openPrNodeShape.default.reviewRequests.totalCount,
         nodes: [
             rawReviewRequestShape,
         ],
@@ -1026,14 +1029,21 @@ export async function shareFolderPrStatus({
 }: Readonly<{
     folder: string;
     slug: Readonly<RepoSlug>;
-    pr: StatusFieldsPr;
+    pr: StatusFieldsPr & Pick<Parameters<typeof countAwaitedReviewers>[0], 'reviewRequests'>;
 }>) {
     const status = toFetchedPrStatus(pr);
+    const prFields = {
+        url: pr.url,
+        baseBranch: pr.baseRefName || undefined,
+        ...(status === PrStatus.AwaitingOtherReviews && {
+            awaitedReviewerCount: countAwaitedReviewers(pr),
+        }),
+    };
     if (
         readReviewHost().readBranchPrStatus({
             ...slug,
             branchName: pr.headRefName,
-            url: pr.url,
+            ...prFields,
         }) === status
     ) {
         return;
@@ -1043,9 +1053,8 @@ export async function shareFolderPrStatus({
         slug,
         branchName: pr.headRefName,
         prInfo: {
-            url: pr.url,
+            ...prFields,
             status,
-            baseBranch: pr.baseRefName,
         },
     });
 }

@@ -15,6 +15,7 @@ import {
 import {extractErrorMessage, mapObjectValues, pickObjectKeys, wait} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {Observable} from 'element-vir';
+import {createPollResponseOrder} from './poll-response-order.js';
 import {reviewPrKey, type PrReviewsObservable, type ReviewVerdict} from './pr-reviews.js';
 import {reviewClient} from './review-client.js';
 
@@ -190,6 +191,7 @@ export function createPaneReview({
     const reviewPollOrder = createPollResponseOrder();
     const reviewCopyPollOrder = createPollResponseOrder();
     const threadPollOrder = createPollResponseOrder();
+    const verdictResponseOrder = createPollResponseOrder();
 
     function update(partial: Partial<PaneReviewState>) {
         observable.setValue({
@@ -211,6 +213,10 @@ export function createPaneReview({
         };
         update({
             buildPrLookup: lookup,
+            buildPr:
+                prUrl && observable.value.buildPr?.url !== prUrl
+                    ? undefined
+                    : observable.value.buildPr,
             isBuildPrMissing: false,
         });
         try {
@@ -639,6 +645,8 @@ export function createPaneReview({
             if (!review || !canPostVerdict(observable.value) || !pullRequest) {
                 return;
             }
+            verdictResponseOrder.discardPendingResponses();
+            const requestNumber = verdictResponseOrder.startRequest();
             update({
                 verdictSentAt: review.lastUpdatedAt,
             });
@@ -653,7 +661,7 @@ export function createPaneReview({
                     });
                 },
             });
-            if (!isSent) {
+            if (!isSent && verdictResponseOrder.acceptResponse(requestNumber)) {
                 update({
                     verdictSentAt: undefined,
                 });
@@ -701,29 +709,10 @@ export function createPaneReview({
             clearInterval(observable.value.reviewCopyPollHandle);
             clearInterval(observable.value.threadPollHandle);
             threadPollOrder.discardPendingResponses();
+            verdictResponseOrder.discardPendingResponses();
             destroyObservable();
         },
     });
-}
-
-function createPollResponseOrder() {
-    let startedRequestCount = 0;
-    let lastHandledRequest = 0;
-    return {
-        startRequest() {
-            return ++startedRequestCount;
-        },
-        acceptResponse(requestNumber: number) {
-            if (requestNumber <= lastHandledRequest) {
-                return false;
-            }
-            lastHandledRequest = requestNumber;
-            return true;
-        },
-        discardPendingResponses() {
-            lastHandledRequest = startedRequestCount;
-        },
-    };
 }
 
 async function refreshStaleReviewPr({

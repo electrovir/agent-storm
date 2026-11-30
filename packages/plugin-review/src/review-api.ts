@@ -165,8 +165,8 @@ export const reviewApi = definePluginApi({
         },
         /**
          * Open PRs from any repo still waiting on the `gh` account's review, in review-vir's
-         * Reviewer-list order. PRs assigned to that account, and PRs review-vir greys out, are left
-         * out.
+         * Reviewer-list order, followed by the PRs assigned to that account that `readLocalQueue`
+         * leaves out, except its own. PRs review-vir greys out are left out.
          */
         readReviewQueue: {
             requestShape: queueRequestShape,
@@ -174,10 +174,10 @@ export const reviewApi = definePluginApi({
         },
         /**
          * Open PRs, drafts included, assigned to the `gh` account (or authored by it with no
-         * assignees), in review-vir's Assignee-list order. Cached and refreshed separately from the
-         * review queue.
+         * assignees) whose branch a Build tab folder has checked out, in review-vir's Assignee-list
+         * order. Cached and refreshed separately from the review queue.
          */
-        readAssigneeQueue: {
+        readLocalQueue: {
             requestShape: queueRequestShape,
             responseShape: reviewQueueResponseShape,
         },

@@ -29,7 +29,7 @@ import {
     type ReviewQueue,
     type ReviewQueuePr,
 } from '@agent-storm/common';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     arrayToObject,
     awaitedBlockingMap,
@@ -39,6 +39,7 @@ import {
     log,
     removeDuplicates,
     wait,
+    wrapInTry,
     type MaybePromise,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
@@ -94,6 +95,7 @@ import {
 import {deleteReviewFolder} from './review-folders.js';
 import {readReviewHost} from './review-host.js';
 import {readReviewThreadStatusLookup} from './review-threads.js';
+import {findReviewedCheckouts} from './reviewed-checkouts.js';
 
 const githubUserFields = {
     login: '',
@@ -490,54 +492,17 @@ function createPrQueue({
         runCount: 0,
     };
 
-    /**
-     * Statuses come from the server's shared branch store, so a newer answer from a folder's PR
-     * lookup shows here too.
-     */
-    async function snapshot() {
-        const pullRequests = cache.pullRequests;
-        const fetchStartedAt = cache.fetchStartedAt;
-        const updatedAt = cache.updatedAt;
-        const [
-            aiStatusLookup,
-            findManualReview,
-        ] = await Promise.all([
-            readReviewThreadStatusLookup({
-                folders: pullRequests.map(toReviewFolder),
-                origin: ThreadOrigin.Review,
-            }),
-            pullRequests.length ? readManualReviewStateLookup() : undefined,
-        ]);
+    function snapshot() {
         return {
-            pullRequests: pullRequests.map((pr) => {
-                const folder = toReviewFolder(pr);
-                const manualReview = findManualReview?.(pr);
+            pullRequests: cache.pullRequests,
+            fetchStartedAt: cache.fetchStartedAt,
+            updatedAt: cache.updatedAt,
+            getRefreshStatus() {
                 return {
-                    ...pr,
-                    isAwaitingViewerReview:
-                        pr.isAwaitingViewerReview &&
-                        !(
-                            manualReview &&
-                            !manualReview.isPending &&
-                            submittedReviewStatuses[manualReview.status] &&
-                            manualReview.lastUpdatedAt > fetchStartedAt
-                        ),
-                    threadStatus: aiStatusLookup(folder),
-                    prStatus: toManualReviewPrStatus({
-                        prStatus:
-                            readReviewHost().readBranchPrStatus({
-                                owner: pr.owner,
-                                name: pr.repoName,
-                                branchName: pr.branchName,
-                                url: pr.url,
-                            }) || pr.prStatus,
-                        review: manualReview,
-                    }),
+                    isUpdating: !!cache.inFlightUpdate,
+                    error: cache.error,
                 };
-            }),
-            updatedAt,
-            isUpdating: !!cache.inFlightUpdate,
-            error: cache.error,
+            },
         };
     }
 
@@ -549,8 +514,6 @@ function createPrQueue({
                     searchQueries.map(async (searchQuery) => {
                         const searchPages = await fetchSearchPages({
                             searchQuery,
-                            afterCursor: undefined,
-                            pageIndex: 0,
                         });
                         matchCountBySearch.set(
                             searchQuery,
@@ -678,13 +641,13 @@ function createPrQueue({
     }
 
     /** The cached list. The first call starts the auto-refresh loop. */
-    async function read() {
+    function read() {
         cache.lastReadAt = Date.now();
         if (!cache.hasStartedAutoUpdates) {
             cache.hasStartedAutoUpdates = true;
             void runScheduledUpdate();
         }
-        return await snapshot();
+        return snapshot();
     }
 
     /**
@@ -695,7 +658,7 @@ function createPrQueue({
         if (cache.inFlightUpdate || !canReuseForForcedRefresh(cache.fetchStartedAt)) {
             await update();
         }
-        return await snapshot();
+        return snapshot();
     }
 
     /** Ends the auto-refresh loop until the next `read`. */
@@ -819,6 +782,13 @@ function listReviewablePrs() {
     ];
 }
 
+function listOwedReviewFolders() {
+    return [
+        ...reviewQueue.cache.pullRequests,
+        ...assigneeQueue.cache.pullRequests,
+    ].map(toReviewFolder);
+}
+
 /** PRs the viewer has reviewed that no longer wait on that review. */
 const reviewedQueue = createPrQueue({
     searchQueries: [
@@ -827,46 +797,169 @@ const reviewedQueue = createPrQueue({
     organize: organizeReviewQueue,
 });
 
-function combineReviewerQueues([
+export function combineReviewerQueues([
     queue,
     reviewed,
+    assigned,
 ]: Readonly<
     [
+        ReviewQueue,
         ReviewQueue,
         ReviewQueue,
     ]
 >) {
     const staleRequests = queue.pullRequests.filter((pr) => !pr.isAwaitingViewerReview);
+    const staleRequestUrls = new Set(staleRequests.map((pr) => pr.url));
     return {
         ...queue,
-        pullRequests: filterAwaitingViewer(queue.pullRequests),
+        pullRequests: [
+            ...filterAwaitingViewer(queue.pullRequests),
+            ...assigned.pullRequests,
+        ],
         reviewedPullRequests: [
             ...staleRequests,
-            ...reviewed.pullRequests.filter((pr) => {
-                return !staleRequests.some((stale) => stale.url === pr.url);
-            }),
+            ...reviewed.pullRequests.filter((pr) => !staleRequestUrls.has(pr.url)),
         ],
-        isUpdating: queue.isUpdating || reviewed.isUpdating,
-        error: queue.error || reviewed.error,
+        isUpdating: queue.isUpdating || reviewed.isUpdating || assigned.isUpdating,
+        error: queue.error || reviewed.error || assigned.error,
+    };
+}
+
+type PrQueueSnapshot = ReturnType<ReturnType<typeof createPrQueue>['read']>;
+
+/**
+ * Statuses come from the server's shared branch store, so a newer answer from a folder's PR lookup
+ * shows here too.
+ */
+async function resolvePrQueue({
+    queue,
+    reviewer,
+}: Readonly<{
+    queue: Readonly<PrQueueSnapshot>;
+    /** Only the Reviewer list has these, which it shows alongside `queue`. */
+    reviewer?:
+        | Readonly<{
+              reviewed: Readonly<PrQueueSnapshot>;
+              assigned: Readonly<PrQueueSnapshot>;
+          }>
+        | undefined;
+}>) {
+    const folders = removeDuplicates(
+        [
+            queue,
+            reviewer?.reviewed,
+            reviewer?.assigned,
+        ].flatMap((snapshot) => snapshot?.pullRequests.map(toReviewFolder) || []),
+    );
+    const [
+        aiStatusLookup,
+        findManualReview,
+    ] = await Promise.all([
+        readReviewThreadStatusLookup({
+            folders,
+            origin: ThreadOrigin.Review,
+        }),
+        folders.length ? readManualReviewStateLookup() : undefined,
+    ]);
+
+    function withStatuses({
+        pullRequests,
+        fetchStartedAt,
+        updatedAt,
+        getRefreshStatus,
+    }: Readonly<PrQueueSnapshot>) {
+        return {
+            pullRequests: pullRequests.map((pr) => {
+                const manualReview = findManualReview?.(pr);
+                return {
+                    ...pr,
+                    isAwaitingViewerReview:
+                        pr.isAwaitingViewerReview &&
+                        !(
+                            manualReview &&
+                            !manualReview.isPending &&
+                            submittedReviewStatuses[manualReview.status] &&
+                            manualReview.lastUpdatedAt > fetchStartedAt
+                        ),
+                    threadStatus: aiStatusLookup(toReviewFolder(pr)),
+                    prStatus: toManualReviewPrStatus({
+                        prStatus:
+                            readReviewHost().readBranchPrStatus({
+                                owner: pr.owner,
+                                name: pr.repoName,
+                                branchName: pr.branchName,
+                                url: pr.url,
+                            }) || pr.prStatus,
+                        review: manualReview,
+                    }),
+                };
+            }),
+            updatedAt,
+            ...getRefreshStatus(),
+        };
+    }
+
+    const shownQueue = withStatuses(queue);
+    return reviewer
+        ? combineReviewerQueues([
+              shownQueue,
+              withStatuses(reviewer.reviewed),
+              withStatuses(reviewer.assigned),
+          ])
+        : shownQueue;
+}
+
+/**
+ * Splits the Assignee list by whether a Build tab folder has the PR's branch checked out. The Local
+ * list shows the checked-out ones. The Reviewer list shows the rest, except the viewer's own, which
+ * can't get a review folder.
+ */
+async function splitAssignedPrs(assigned: Readonly<PrQueueSnapshot>) {
+    const checkouts = await findReviewedCheckouts({
+        deps: readReviewHost(),
+        branches: assigned.pullRequests,
+    });
+    return {
+        local: {
+            ...assigned,
+            pullRequests: assigned.pullRequests.filter((_pr, index) => !!checkouts[index]),
+        },
+        reviewable: {
+            ...assigned,
+            pullRequests: assigned.pullRequests.filter((pr, index) => {
+                return !checkouts[index] && !pr.isViewerAuthor;
+            }),
+        },
     };
 }
 
 export async function readReviewQueue() {
-    return combineReviewerQueues(
-        await Promise.all([
-            reviewQueue.read(),
-            reviewedQueue.read(),
-        ]),
-    );
+    return await resolvePrQueue({
+        queue: reviewQueue.read(),
+        reviewer: {
+            reviewed: reviewedQueue.read(),
+            assigned: (await splitAssignedPrs(assigneeQueue.read())).reviewable,
+        },
+    });
 }
 
 export async function refreshReviewQueue() {
-    return combineReviewerQueues(
-        await Promise.all([
-            reviewQueue.refresh(),
-            reviewedQueue.refresh(),
-        ]),
-    );
+    const [
+        queue,
+        reviewed,
+        assigned,
+    ] = await Promise.all([
+        reviewQueue.refresh(),
+        reviewedQueue.refresh(),
+        assigneeQueue.refresh(),
+    ]);
+    return await resolvePrQueue({
+        queue,
+        reviewer: {
+            reviewed,
+            assigned: (await splitAssignedPrs(assigned)).reviewable,
+        },
+    });
 }
 
 /** Ends every queue's auto-refresh loop. */
@@ -878,20 +971,16 @@ export function stopPrQueues() {
     ].forEach((queue) => queue.stop());
 }
 
-export const readAssigneeQueue = assigneeQueue.read;
-export const refreshAssigneeQueue = assigneeQueue.refresh;
+export async function readLocalQueue() {
+    return await resolvePrQueue({
+        queue: (await splitAssignedPrs(assigneeQueue.read())).local,
+    });
+}
 
-/** The `gh` account's login. Fetches the Reviewer list when it hasn't been fetched yet. */
-export async function readViewerLogin() {
-    if (!reviewQueue.cache.viewerLogin) {
-        await reviewQueue.update();
-    }
-    if (!reviewQueue.cache.viewerLogin) {
-        throw new Error(
-            `Couldn't read your GitHub login: ${reviewQueue.cache.error || 'unknown error'}`,
-        );
-    }
-    return reviewQueue.cache.viewerLogin;
+export async function refreshLocalQueue() {
+    return await resolvePrQueue({
+        queue: (await splitAssignedPrs(await assigneeQueue.refresh())).local,
+    });
 }
 
 async function handleDroppedReviewFolders() {
@@ -903,34 +992,41 @@ async function handleDroppedReviewFolders() {
     ) {
         return;
     }
-    const queuedFolders = listReviewablePrs().map(toReviewFolder);
-    await killDroppedReviewPanes(queuedFolders);
+    const paneFolders = await wrapInTry(() => readReviewHost().listPaneFolders(), {
+        fallbackValue: [],
+    });
+    /** Another queue can publish a returning PR while the daemon answers. */
+    const queuedFolders = new Set(listReviewablePrs().map(toReviewFolder));
+    await killDroppedReviewPanes({
+        paneFolders,
+        queuedFolders,
+    });
     await deleteFinishedReviewFolders({
         queuedFolders,
-        owedFolders: [
-            ...reviewQueue.cache.pullRequests,
-            ...assigneeQueue.cache.pullRequests,
-        ].map(toReviewFolder),
+        owedFolders: new Set(listOwedReviewFolders()),
     });
 }
 
 /**
  * Kills the processes of every pane open in a review folder whose PR has left the queue, keeping
- * its tabs. Reads the daemon's panes rather than diffing against the previous fetch, so panes that
- * outlived a server restart are caught too.
+ * its tabs. The daemon's pane list includes panes that outlived a server restart.
  */
-async function killDroppedReviewPanes(queuedFolders: ReadonlyArray<string>) {
+async function killDroppedReviewPanes({
+    paneFolders,
+    queuedFolders,
+}: Readonly<{
+    paneFolders: ReadonlyArray<string>;
+    queuedFolders: ReadonlySet<string>;
+}>) {
     try {
-        const droppedFolders = removeDuplicates(await readReviewHost().listPaneFolders()).filter(
-            (folder) => {
-                return (
-                    doesPathContain({
-                        potentialParentPath: manualReviewSkillDir,
-                        potentialChildPath: folder,
-                    }) && !queuedFolders.includes(folder)
-                );
-            },
-        );
+        const droppedFolders = removeDuplicates(paneFolders).filter((folder) => {
+            return (
+                doesPathContain({
+                    potentialParentPath: manualReviewSkillDir,
+                    potentialChildPath: folder,
+                }) && !queuedFolders.has(folder)
+            );
+        });
         await Promise.all(
             droppedFolders.map(async (folder) => {
                 await readReviewHost().killFolderPanes({
@@ -950,30 +1046,65 @@ const reviewFolderCleanup = {
     lastRunAt: 0,
 };
 
-/**
- * True when the skill's latest record for the review in `reviewFolder` is a review it finished
- * posting, so nothing in the folder is waiting to be posted.
- */
-function hasPostedReview({
-    reviewFolder,
-    entries,
-}: Readonly<{
-    reviewFolder: Readonly<PullRequestRef>;
-    entries: ReadonlyArray<Readonly<ListedManualReviewEntry>>;
-}>) {
-    const latest = entries
-        .filter(({owner, repoName, entry}) => {
-            return (
-                owner === reviewFolder.owner &&
-                repoName === reviewFolder.repoName &&
-                (entry.prNumber === reviewFolder.number ||
-                    entry.folder === toReviewFolder(reviewFolder))
-            );
-        })
-        .toSorted((first, second) => {
-            return (second.entry.lastUpdatedAt ?? 0) - (first.entry.lastUpdatedAt ?? 0);
-        })[0]?.entry;
-    return !!latest?.status && !latest.isPending && submittedReviewStatuses[latest.status];
+function toReviewFolderKey({
+    owner,
+    repoName,
+    folder,
+}: Readonly<Pick<PullRequestRef, 'owner' | 'repoName'> & {folder: string}>) {
+    return JSON.stringify([
+        owner,
+        repoName,
+        folder,
+    ]);
+}
+
+/** Looks up whether the skill's latest record for a checkout was a submitted review. */
+export function createPostedReviewLookup(
+    entries: ReadonlyArray<Readonly<ListedManualReviewEntry>>,
+) {
+    const entriesByFolder = Map.groupBy(
+        entries.flatMap(({owner, repoName, entry}) => {
+            return [
+                entry.folder,
+                entry.prNumber == undefined
+                    ? undefined
+                    : toReviewFolder({
+                          owner,
+                          repoName,
+                          number: entry.prNumber,
+                      }),
+            ]
+                .filter(check.isDefined)
+                .map((folder) => {
+                    return {
+                        key: toReviewFolderKey({
+                            owner,
+                            repoName,
+                            folder,
+                        }),
+                        entry,
+                    };
+                });
+        }),
+        ({key}) => key,
+    );
+    return (folder: Parameters<typeof toReviewFolderKey>[0]) => {
+        const latest = entriesByFolder
+            .get(toReviewFolderKey(folder))
+            ?.reduce((newest, candidate) => {
+                return (candidate.entry.lastUpdatedAt ?? 0) > (newest.entry.lastUpdatedAt ?? 0)
+                    ? candidate
+                    : newest;
+            }).entry;
+        return !!latest?.status && !latest.isPending && submittedReviewStatuses[latest.status];
+    };
+}
+
+function readPaneFolderSet() {
+    return readReviewHost()
+        .listPaneFolders()
+        .then((folders) => new Set(folders))
+        .catch(() => undefined);
 }
 
 /** False when git can't answer, so a folder that can't be checked is kept. */
@@ -1000,9 +1131,9 @@ async function deleteFinishedReviewFolders({
     owedFolders,
 }: Readonly<{
     /** Every listed PR's folder. A PR can leave every list while still open, as a draft. */
-    queuedFolders: ReadonlyArray<string>;
+    queuedFolders: ReadonlySet<string>;
     /** The folders of PRs waiting on the viewer's review or assigned to the viewer. */
-    owedFolders: ReadonlyArray<string>;
+    owedFolders: ReadonlySet<string>;
 }>) {
     const now = Date.now();
     if (
@@ -1030,35 +1161,59 @@ async function deleteFinishedReviewFolders({
                 })
                 .catch(() => []),
             /** Undefined when the daemon can't answer, which keeps every posted review's folder. */
-            readReviewHost()
-                .listPaneFolders()
-                .catch(() => undefined),
+            readPaneFolderSet(),
         ]);
+        const hasPostedReview = createPostedReviewLookup(
+            paneFolders && reviewFolders.length ? entries : [],
+        );
         /** One PR at a time, so a big backlog doesn't spend the rate limit in a burst. */
-        const finishedFolders = (
+        const candidates = (
             await awaitedBlockingMap(reviewFolders, async (reviewFolder) => {
                 const folder = toReviewFolder(reviewFolder);
-                if (owedFolders.includes(folder)) {
+                if (owedFolders.has(folder)) {
                     return [];
                 }
                 const isPostedReviewIdle =
                     !!paneFolders &&
-                    !paneFolders.includes(folder) &&
+                    !paneFolders.has(folder) &&
                     hasPostedReview({
-                        reviewFolder,
-                        entries,
+                        ...reviewFolder,
+                        folder,
                     }) &&
                     (await isWorktreeClean(folder));
                 const isFinished =
                     isPostedReviewIdle ||
-                    (!queuedFolders.includes(folder) && (await isPrClosed(reviewFolder)));
+                    (!queuedFolders.has(folder) && (await isPrClosed(reviewFolder)));
                 return isFinished
                     ? [
-                          folder,
+                          {
+                              folder,
+                              isPostedReviewIdle,
+                          },
                       ]
                     : [];
             })
         ).flat();
+        if (!candidates.length) {
+            return;
+        }
+        /** A review pane can open while the scan checks other folders. */
+        const currentPaneFolders = candidates.some(({isPostedReviewIdle}) => isPostedReviewIdle)
+            ? await readPaneFolderSet()
+            : undefined;
+        /** A queue can publish new work for a folder while Git or GitHub checks are in progress. */
+        const currentOwedFolders = new Set(listOwedReviewFolders());
+        const currentQueuedFolders = new Set(listReviewablePrs().map(toReviewFolder));
+        const finishedFolders = candidates
+            .filter(({folder, isPostedReviewIdle}) => {
+                return (
+                    !currentOwedFolders.has(folder) &&
+                    (isPostedReviewIdle
+                        ? !!currentPaneFolders && !currentPaneFolders.has(folder)
+                        : !currentQueuedFolders.has(folder))
+                );
+            })
+            .map(({folder}) => folder);
         await Promise.all(finishedFolders.map(deleteReviewFolder));
         await Promise.all(
             finishedFolders.map(async (folder) => {
@@ -1378,7 +1533,7 @@ function createReviewPrGraphql(number: number) {
         `          comments(first: ${maxReviewPrThreadComments}) { nodes { ${commentFields} diffHunk } }`,
         '        }',
         '      }',
-        `      reviews(first: ${maxReviewPrReviews}) { nodes { ${reviewFields} } }`,
+        `      reviews(last: ${maxReviewPrReviews}) { ${reviewPageFields} }`,
         `      timelineItems(last: ${maxReviewPrReviews}, itemTypes: [REVIEW_REQUESTED_EVENT]) { nodes { ... on ReviewRequestedEvent { id createdAt actor { login avatarUrl } requestedReviewer { ... on User { login } } } } }`,
         `      commits: timelineItems(last: ${maxReviewPrReviews}, itemTypes: [PULL_REQUEST_COMMIT]) { nodes { ... on PullRequestCommit { id commit { abbreviatedOid committedDate author { avatarUrl user { login } } } } } }`,
         `      forcePushes: timelineItems(last: ${maxReviewPrReviews}, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) { nodes { ... on HeadRefForcePushedEvent { id createdAt actor { login avatarUrl } afterCommit { abbreviatedOid } } } }`,
@@ -1388,6 +1543,94 @@ function createReviewPrGraphql(number: number) {
         '  }',
         '}',
     ].join('\n');
+}
+
+const reviewPageFields = `pageInfo { hasPreviousPage startCursor } nodes { ${reviewFields} }`;
+
+function createOlderReviewsGraphql(number: number) {
+    assertPrNumber(number);
+    return [
+        'query($owner: String!, $name: String!, $before: String!) {',
+        '  repository(owner: $owner, name: $name) {',
+        `    pullRequest(number: ${number}) {`,
+        `      reviews(last: ${maxReviewPrReviews}, before: $before) { ${reviewPageFields} }`,
+        '    }',
+        '  }',
+        '}',
+    ].join('\n');
+}
+
+const rawReviewPageShape = defineShape({
+    pageInfo: {
+        hasPreviousPage: false,
+        startCursor: nullableShape(''),
+    },
+    nodes: [
+        rawReviewShape,
+    ],
+});
+
+const olderReviewsPageShape = defineShape({
+    repository: nullableShape({
+        pullRequest: nullableShape({
+            reviews: rawReviewPageShape,
+        }),
+    }),
+});
+
+/**
+ * Every review from `page` back to the PR's first, oldest first. Each inline comment posted on its
+ * own is a review, so a long-running PR passes one page.
+ *
+ * Annotated because it recurses.
+ */
+async function fetchAllReviews({
+    owner,
+    repoName,
+    number,
+    page,
+    seenCursors = [],
+}: Readonly<
+    PullRequestRef & {
+        page: Readonly<typeof rawReviewPageShape.runtimeType>;
+        seenCursors?: ReadonlyArray<string> | undefined;
+    }
+>): Promise<Array<typeof rawReviewShape.runtimeType>> {
+    if (!page.pageInfo.hasPreviousPage) {
+        return [
+            ...page.nodes,
+        ];
+    }
+    const cursor = page.pageInfo.startCursor;
+    if (!cursor || seenCursors.includes(cursor)) {
+        throw new Error(
+            'The GitHub cursor for the previous page of PR reviews is missing or repeated.',
+        );
+    }
+    const previousPage = assertWrapValidShape(
+        await runGraphql(createOlderReviewsGraphql(number), {
+            owner,
+            name: repoName,
+            before: cursor,
+        }),
+        olderReviewsPageShape,
+    ).repository?.pullRequest?.reviews;
+    if (!previousPage) {
+        throw new Error(`GitHub has no ${owner}/${repoName}#${number}.`);
+    }
+    return [
+        ...(await fetchAllReviews({
+            owner,
+            repoName,
+            number,
+            page: previousPage,
+            seenCursors: [
+                ...seenCursors,
+                cursor,
+            ],
+        })),
+        ...page.nodes,
+    ];
 }
 
 const rawReviewRequestedEventShape = defineShape({
@@ -1446,11 +1689,7 @@ const reviewPrPageShape = defineShape({
                     }),
                 ],
             },
-            reviews: {
-                nodes: [
-                    rawReviewShape,
-                ],
-            },
+            reviews: rawReviewPageShape,
             timelineItems: {
                 nodes: [
                     rawReviewRequestedEventShape,
@@ -1624,7 +1863,14 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
                       }
                     : thread;
             }),
-            reviews: pullRequest.reviews.nodes
+            reviews: (
+                await fetchAllReviews({
+                    owner,
+                    repoName,
+                    number,
+                    page: pullRequest.reviews,
+                })
+            )
                 .filter((rawReview) => {
                     return (
                         rawReview.author?.login === page.viewer.login ||
@@ -1764,7 +2010,7 @@ export async function readReviewPr({
         forceRefresh: boolean;
     }
 >) {
-    const cacheKey = `${owner}/${repoName}>${branchName}`;
+    const cacheKey = `${owner.toLowerCase()}/${repoName.toLowerCase()}>${branchName}`;
     const cached = reviewPrCache.get(cacheKey);
     if (
         cached?.number === number &&
@@ -1804,13 +2050,12 @@ export async function readReviewPr({
 /** Recursive, so the return type can't be inferred. */
 async function fetchSearchPages({
     searchQuery,
-    afterCursor,
-    pageIndex,
+    seenCursors = [],
 }: Readonly<{
     searchQuery: string;
-    afterCursor: string | undefined;
-    pageIndex: number;
+    seenCursors?: ReadonlyArray<string> | undefined;
 }>): Promise<SearchPage[]> {
+    const afterCursor = seenCursors.at(-1);
     const page = afterCursor
         ? assertWrapValidShape(
               await runGraphql(searchGraphql, {
@@ -1820,17 +2065,26 @@ async function fetchSearchPages({
               searchPageShape,
           )
         : await fetchFirstSearchPage(searchQuery);
+    if (!page.search.pageInfo.hasNextPage || seenCursors.length + 1 >= maxSearchPages) {
+        return [
+            page,
+        ];
+    }
+    const cursor = page.search.pageInfo.endCursor;
+    if (!cursor || seenCursors.includes(cursor)) {
+        throw new Error(
+            'The GitHub cursor for the next page of the PR list is missing or repeated.',
+        );
+    }
     return [
         page,
-        ...(page.search.pageInfo.hasNextPage &&
-        page.search.pageInfo.endCursor &&
-        pageIndex + 1 < maxSearchPages
-            ? await fetchSearchPages({
-                  searchQuery,
-                  afterCursor: page.search.pageInfo.endCursor,
-                  pageIndex: pageIndex + 1,
-              })
-            : []),
+        ...(await fetchSearchPages({
+            searchQuery,
+            seenCursors: [
+                ...seenCursors,
+                cursor,
+            ],
+        })),
     ];
 }
 

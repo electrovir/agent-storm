@@ -74,7 +74,7 @@ export const queuePrStatusDisplays: Record<
         shownStatuses: reviewerPrStatuses,
         tooltips: prStatusTooltips,
     },
-    [PrQueueKind.Assignee]: {
+    [PrQueueKind.Local]: {
         shownStatuses: getObjectTypedValues(PrStatus),
         tooltips: assigneePrStatusTooltips,
     },
@@ -84,16 +84,21 @@ export const prQueueTabs: Record<
     PrQueueKind,
     {
         label: string;
+        tooltip: string;
         emptyMessage: string;
     }
 > = {
     [PrQueueKind.Review]: {
         label: 'Reviewer',
+        tooltip:
+            "PRs waiting on your review, plus PRs assigned to you that aren't checked out in this Agent Storm instance's Build tab.",
         emptyMessage: 'No pull requests are waiting on your review.',
     },
-    [PrQueueKind.Assignee]: {
-        label: 'Assignee',
-        emptyMessage: 'No open pull requests are assigned to you.',
+    [PrQueueKind.Local]: {
+        label: 'Local',
+        tooltip:
+            "PRs assigned to you that are already checked out in this Agent Storm instance's Build tab.",
+        emptyMessage: 'No pull requests assigned to you are checked out in the Build tab.',
     },
 };
 

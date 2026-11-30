@@ -8,20 +8,14 @@ import {
     type PullRequestRef,
     type ReviewQueuePr,
 } from '@agent-storm/common';
-import {
-    awaitedForEach,
-    extractErrorMessage,
-    log,
-    removeDuplicates,
-    wait,
-} from '@augment-vir/common';
+import {awaitedForEach, extractErrorMessage, log, wait} from '@augment-vir/common';
 import {tryGit} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {readdir} from 'node:fs/promises';
 import {
     listenToAssigneeQueue,
     listenToReviewQueue,
-    readAssigneeQueue,
+    readLocalQueue,
     readReviewQueue,
     resolveReviewFolder,
 } from './github-review-queue.js';
@@ -32,7 +26,7 @@ import {
 } from './manual-review-state.js';
 import {readReviewHost} from './review-host.js';
 import {readReviewThreadStatus} from './review-threads.js';
-import {findReviewedCheckouts} from './watch-mode.js';
+import {findReviewedCheckouts} from './reviewed-checkouts.js';
 
 /** An unreadable settings file leaves automatic reviews on, like the setting's default. */
 async function isAutoManualReviewDisabled() {
@@ -54,12 +48,12 @@ export type ReviewAutoStartDeps = {
 
 const autoStartState: {
     /** PRs already looked at since the server started, so each is only tried once. */
-    triedUrls: ReadonlyArray<string>;
+    triedUrls: Set<string>;
     /**
      * `<url>@<head sha>` of each outdated review restarted or being checked, so each head is tried
      * once.
      */
-    restartedHeads: ReadonlyArray<string>;
+    restartedHeads: Set<string>;
     /** Each PR's latest launch from the Reviewer or Assignee list, by URL. */
     launches: Map<string, Readonly<{startedAt: number; isLaunching: boolean}>>;
     /** The latest setup target and deadline for each PR still waiting to run its init command. */
@@ -72,8 +66,8 @@ const autoStartState: {
     /** How many times each PR's failed review start has been launched again, by URL. */
     failedStartRetries: Readonly<Record<string, number>>;
 } = {
-    triedUrls: [],
-    restartedHeads: [],
+    triedUrls: new Set(),
+    restartedHeads: new Set(),
     launches: new Map(),
     reviewInitWaits: new Map(),
     failedPostRetries: {},
@@ -115,14 +109,11 @@ export function startReviewAutoStart(deps: Readonly<ReviewAutoStartDeps>) {
                 !branch ||
                 !prUrl ||
                 finishedPrStatuses[prStatus] ||
-                autoStartState.triedUrls.includes(prUrl)
+                autoStartState.triedUrls.has(prUrl)
             ) {
                 return;
             }
-            autoStartState.triedUrls = [
-                ...autoStartState.triedUrls,
-                prUrl,
-            ];
+            autoStartState.triedUrls.add(prUrl);
             void autoStartBuildReview({
                 folder: path,
                 branchName: branch,
@@ -138,7 +129,7 @@ export function startReviewAutoStart(deps: Readonly<ReviewAutoStartDeps>) {
      * lookup, so a failing lookup can be ignored.
      */
     readReviewQueue().catch(() => undefined);
-    readAssigneeQueue().catch(() => undefined);
+    readLocalQueue().catch(() => undefined);
     return () => {
         stopListeners.forEach((stopListener) => stopListener());
     };
@@ -154,15 +145,15 @@ export function startReviewAutoStart(deps: Readonly<ReviewAutoStartDeps>) {
 function createQueueListener(deps: Readonly<ReviewAutoStartDeps>) {
     const queueState: {
         /** Undefined until the list's first update. */
-        awaitingUrls: ReadonlyArray<string> | undefined;
+        awaitingUrls: ReadonlySet<string> | undefined;
     } = {
         awaitingUrls: undefined,
     };
     return (pullRequests: ReadonlyArray<Readonly<ReviewQueuePr>>) => {
         const previousAwaitingUrls = queueState.awaitingUrls;
-        queueState.awaitingUrls = pullRequests
-            .filter((pr) => pr.isAwaitingViewerReview)
-            .map((pr) => pr.url);
+        queueState.awaitingUrls = new Set(
+            pullRequests.filter((pr) => pr.isAwaitingViewerReview).map((pr) => pr.url),
+        );
         /** A PR from outside the repo would put a stranger's code and text in front of the AI. */
         const reviewablePrs = pullRequests.filter((pr) => {
             return pr.isAuthorTrusted && !pr.isViewerAuthor && !pr.isDraft;
@@ -174,22 +165,21 @@ function createQueueListener(deps: Readonly<ReviewAutoStartDeps>) {
                     isReRequested:
                         !!previousAwaitingUrls &&
                         pr.isAwaitingViewerReview &&
-                        !previousAwaitingUrls.includes(pr.url),
+                        !previousAwaitingUrls.has(pr.url),
                 };
             })
             .filter(({pullRequest, isReRequested}) => {
                 return (
                     isReRequested ||
                     pullRequest.isAwaitingViewerReview ||
-                    !autoStartState.triedUrls.includes(pullRequest.url) ||
+                    !autoStartState.triedUrls.has(pullRequest.url) ||
                     (autoStartState.launches.has(pullRequest.url) &&
                         canLaunchReview(pullRequest.url))
                 );
             });
-        autoStartState.triedUrls = removeDuplicates([
-            ...autoStartState.triedUrls,
-            ...candidates.map(({pullRequest}) => pullRequest.url),
-        ]);
+        candidates.forEach(({pullRequest}) => {
+            autoStartState.triedUrls.add(pullRequest.url);
+        });
         /** Starting an AI takes a while, and the queue's next update shouldn't wait on it. */
         void awaitedForEach(candidates, async ({pullRequest, isReRequested}) => {
             await autoStartReview({
@@ -252,21 +242,15 @@ async function restartOutdatedReview({
         return;
     }
     const restartKey = `${pullRequest.url}@${pullRequest.headSha}`;
-    if (!pullRequest.headSha || autoStartState.restartedHeads.includes(restartKey)) {
+    if (!pullRequest.headSha || autoStartState.restartedHeads.has(restartKey)) {
         return;
     }
     /** Claimed before the checks, since the Reviewer and Assignee lists can both list the PR. */
-    autoStartState.restartedHeads = [
-        ...autoStartState.restartedHeads,
-        restartKey,
-    ];
+    autoStartState.restartedHeads.add(restartKey);
+    let didAttemptSend = false;
     try {
         const folder = await findUnreadOutdatedReviewFolder(pullRequest);
         if (!folder) {
-            /** The review can still become restartable for this head, such as once it stops pending. */
-            autoStartState.restartedHeads = autoStartState.restartedHeads.filter((key) => {
-                return key !== restartKey;
-            });
             return;
         }
         const [checkout] = await findReviewedCheckouts({
@@ -275,7 +259,7 @@ async function restartOutdatedReview({
                 pullRequest,
             ],
         });
-        await deps.sendToReviewThread({
+        const request = {
             /**
              * Build's sidebar row spins, and the checkout's AI Review tab shows the run, only for
              * the review thread whose folder is the checkout itself.
@@ -291,7 +275,10 @@ async function restartOutdatedReview({
                 folder: checkout || folder,
                 isPrCheckedOut: !!checkout,
             }),
-        });
+        };
+        /** Build can queue the message and then fail to read its thread back. */
+        didAttemptSend = true;
+        await deps.sendToReviewThread(request);
         log.info(
             `Restarted the manual review of ${pullRequest.url} on its new head ${pullRequest.headSha.slice(0, 7)}.`,
         );
@@ -299,6 +286,10 @@ async function restartOutdatedReview({
         log.warning(
             `Failed to restart the outdated manual review of ${pullRequest.url}: ${extractErrorMessage(error)}`,
         );
+    } finally {
+        if (!didAttemptSend) {
+            autoStartState.restartedHeads.delete(restartKey);
+        }
     }
 }
 

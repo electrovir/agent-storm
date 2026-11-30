@@ -23,17 +23,20 @@ export async function readReviewExplanations(
     const [
         ,
         branch,
+        ,
         gitDir,
     ] =
-        /^([^\r\n]+)\r?\n(.+)$/s.exec(
-            (
-                await tryGit(folder, [
-                    'rev-parse',
-                    '--abbrev-ref',
-                    'HEAD',
-                    '--absolute-git-dir',
-                ])
-            )?.trim() || '',
+        /**
+         * Matches the line endings exactly instead of `.trim()`, which would strip whitespace that
+         * is part of the path.
+         */
+        /^([^\r\n]+)(?<lineEnding>\r?\n)(.+)\k<lineEnding>$/s.exec(
+            (await tryGit(folder, [
+                'rev-parse',
+                '--abbrev-ref',
+                'HEAD',
+                '--absolute-git-dir',
+            ])) || '',
         ) || [];
     const headBranch = branch?.startsWith(reviewBranchPrefix)
         ? branch.slice(reviewBranchPrefix.length)

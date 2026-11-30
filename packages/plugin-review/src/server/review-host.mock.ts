@@ -10,9 +10,13 @@ function throwUnmocked(): never {
  * everything else.
  */
 export const testReviewHost: PluginServerHost = {
+    readAgentStormCheckoutPath: throwUnmocked,
     loadSettings: throwUnmocked,
     loadFolderSettings: throwUnmocked,
     listFolders: throwUnmocked,
+    listFolderPrStatuses: throwUnmocked,
+    findFolderRepoPath: throwUnmocked,
+    resolveCheckoutPath: throwUnmocked,
     findRequestUser: throwUnmocked,
     isFolderBusyInPlugins: throwUnmocked,
     listenToNewFolderPrs: throwUnmocked,

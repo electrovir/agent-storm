@@ -66,6 +66,7 @@ export const VirReviewQueueSidebar = defineAppElement<{
                 fixedQueue: inputs.fixedQueue,
                 hideBorder: isMobile,
                 mobileModal: isMobile,
+                themeClient: inputs.context.themeClient,
             })}
                 ${listen(VirReviewSidebar.events.paneRestarted, async (event) => {
                     await inputs.context.paneRestarts.restart(event.detail);

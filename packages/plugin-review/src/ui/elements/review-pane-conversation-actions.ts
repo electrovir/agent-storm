@@ -3,23 +3,32 @@ import {
     type GitHubComment,
     type GitHubReaction,
     type GitHubReviewThread,
+    type PluginCallRequest,
 } from '@agent-storm/common';
 import {extractErrorMessage} from '@augment-vir/common';
+import {type reviewApi} from '../../review-api.js';
 import {reviewClient} from '../../util/review-client.js';
 import {
     hasViewerReacted,
     type PendingReactions,
     type ReactionError,
+    type ReactionRequest,
 } from './review-pane-reactions.js';
+
+type ResolveThreadRequest = Readonly<
+    PluginCallRequest<typeof reviewApi, 'setGitHubThreadResolved'>
+>;
 
 /** The conversation list's unsent and in-flight replies, resolves, and reactions. */
 export function createConversationState() {
+    const pendingResolved: Partial<Record<string, ResolveThreadRequest>> = {};
+    const pendingReactions: Partial<Record<string, PendingReactions>> = {};
     return {
         /** Unsent reply text, by review thread id. */
         replyDrafts: {} as Partial<Record<string, string>>,
         sendingReplyThreadId: '',
         /** Resolve toggles the UI already shows but GitHub may not have yet, by review thread id. */
-        pendingResolved: {} as Partial<Record<string, boolean>>,
+        pendingResolved,
         /** Resolve toggles run one at a time so a burst of clicks doesn't hit GitHub at once. */
         resolveQueue: Promise.resolve() as Promise<void>,
         queuedResolveCount: 0,
@@ -31,7 +40,7 @@ export function createConversationState() {
               }
             | undefined,
         /** By comment id. */
-        pendingReactions: {} as Partial<Record<string, PendingReactions>>,
+        pendingReactions,
         /** Reaction toggles run one at a time so a burst of clicks doesn't hit GitHub at once. */
         reactionQueue: Promise.resolve() as Promise<void>,
         queuedReactionCount: 0,
@@ -66,55 +75,25 @@ export function createConversationActions({
     updateState: (newState: Partial<ConversationState>) => void;
     refreshPr: () => Promise<void>;
 }>) {
-    function setPendingReaction({
-        commentId,
-        reaction,
-        isAdded,
-    }: Readonly<{
-        commentId: string;
-        reaction: GitHubReaction;
-        isAdded: boolean | undefined;
-    }>) {
-        updateState({
-            pendingReactions: {
-                ...state.pendingReactions,
-                [commentId]: {
-                    ...state.pendingReactions[commentId],
-                    [reaction]: isAdded,
-                },
-            },
-        });
-    }
-
-    async function sendReaction({
-        commentId,
-        reaction,
-        add,
-    }: Readonly<{
-        commentId: string;
-        reaction: GitHubReaction;
-        add: boolean;
-    }>) {
+    async function sendReaction(request: ReactionRequest) {
         try {
-            await reviewClient.call('setGitHubReaction', {
-                subjectId: commentId,
-                reaction,
-                add,
-            });
+            await reviewClient.call('setGitHubReaction', request);
         } catch (error) {
-            if (state.pendingReactions[commentId]?.[reaction] === add) {
-                setPendingReaction({
-                    commentId,
-                    reaction,
-                    isAdded: undefined,
+            if (state.pendingReactions[request.subjectId]?.[request.reaction] === request) {
+                updateState({
+                    pendingReactions: {
+                        ...state.pendingReactions,
+                        [request.subjectId]: {
+                            ...state.pendingReactions[request.subjectId],
+                            [request.reaction]: undefined,
+                        },
+                    },
+                    reactionError: {
+                        commentId: request.subjectId,
+                        message: extractErrorMessage(error),
+                    },
                 });
             }
-            updateState({
-                reactionError: {
-                    commentId,
-                    message: extractErrorMessage(error),
-                },
-            });
         }
         updateState({
             queuedReactionCount: state.queuedReactionCount - 1,
@@ -132,26 +111,28 @@ export function createConversationActions({
     }
 
     function toggleReaction(comment: Readonly<GitHubComment>, reaction: GitHubReaction) {
-        const add = !hasViewerReacted({
-            comment,
+        const request = {
+            subjectId: comment.id,
             reaction,
-            pending: state.pendingReactions[comment.id],
-        });
-        setPendingReaction({
-            commentId: comment.id,
-            reaction,
-            isAdded: add,
-        });
+            add: !hasViewerReacted({
+                comment,
+                reaction,
+                pending: state.pendingReactions[comment.id],
+            }),
+        };
         updateState({
+            pendingReactions: {
+                ...state.pendingReactions,
+                [comment.id]: {
+                    ...state.pendingReactions[comment.id],
+                    [reaction]: request,
+                },
+            },
             reactionError:
                 state.reactionError?.commentId === comment.id ? undefined : state.reactionError,
             queuedReactionCount: state.queuedReactionCount + 1,
             reactionQueue: state.reactionQueue.then(async () => {
-                await sendReaction({
-                    commentId: comment.id,
-                    reaction,
-                    add,
-                });
+                await sendReaction(request);
             }),
         });
     }
@@ -246,36 +227,25 @@ export function createConversationActions({
     }
 
     function isThreadResolved(thread: Readonly<GitHubReviewThread>) {
-        return state.pendingResolved[thread.id] ?? thread.isResolved;
+        return state.pendingResolved[thread.id]?.resolved ?? thread.isResolved;
     }
 
-    async function sendThreadResolved({
-        threadId,
-        resolved,
-    }: Readonly<{
-        threadId: string;
-        resolved: boolean;
-    }>) {
+    async function sendThreadResolved(request: ResolveThreadRequest) {
         try {
-            await reviewClient.call('setGitHubThreadResolved', {
-                threadId,
-                resolved,
-            });
+            await reviewClient.call('setGitHubThreadResolved', request);
         } catch (error) {
-            if (state.pendingResolved[threadId] === resolved) {
+            if (state.pendingResolved[request.threadId] === request) {
                 updateState({
                     pendingResolved: {
                         ...state.pendingResolved,
-                        [threadId]: undefined,
+                        [request.threadId]: undefined,
+                    },
+                    replyError: {
+                        threadId: request.threadId,
+                        message: extractErrorMessage(error),
                     },
                 });
             }
-            updateState({
-                replyError: {
-                    threadId,
-                    message: extractErrorMessage(error),
-                },
-            });
         }
         updateState({
             queuedResolveCount: state.queuedResolveCount - 1,
@@ -293,19 +263,19 @@ export function createConversationActions({
     }
 
     function toggleThreadResolved(thread: Readonly<GitHubReviewThread>) {
-        const resolved = !isThreadResolved(thread);
+        const request = {
+            threadId: thread.id,
+            resolved: !isThreadResolved(thread),
+        };
         updateState({
             pendingResolved: {
                 ...state.pendingResolved,
-                [thread.id]: resolved,
+                [thread.id]: request,
             },
             replyError: state.replyError?.threadId === thread.id ? undefined : state.replyError,
             queuedResolveCount: state.queuedResolveCount + 1,
             resolveQueue: state.resolveQueue.then(async () => {
-                await sendThreadResolved({
-                    threadId: thread.id,
-                    resolved,
-                });
+                await sendThreadResolved(request);
             }),
         });
     }

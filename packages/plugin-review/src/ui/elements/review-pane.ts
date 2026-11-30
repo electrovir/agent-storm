@@ -77,10 +77,10 @@ export const reviewPane: PaneDefinition = {
         return true;
     },
     render: renderReview,
-    defaultPlacement(view) {
+    defaultPlacement() {
         return {
             group: PaneKind.Shell,
-            position: isReviewFolder(view) ? DefaultTabPosition.Start : DefaultTabPosition.End,
+            position: DefaultTabPosition.End,
         };
     },
 };

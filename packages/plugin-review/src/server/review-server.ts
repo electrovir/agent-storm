@@ -14,10 +14,10 @@ import {
 import {
     applyManualReviewStatus,
     closeReviewWindow,
-    readAssigneeQueue,
+    readLocalQueue,
     readReviewPr,
     readReviewQueue,
-    refreshAssigneeQueue,
+    refreshLocalQueue,
     refreshReviewQueue,
     resolveReviewFolder,
     runReviewInitCmd,
@@ -154,8 +154,8 @@ export default definePluginServer({
                 async readReviewQueue({forceRefresh}) {
                     return forceRefresh ? await refreshReviewQueue() : await readReviewQueue();
                 },
-                async readAssigneeQueue({forceRefresh}) {
-                    return forceRefresh ? await refreshAssigneeQueue() : await readAssigneeQueue();
+                async readLocalQueue({forceRefresh}) {
+                    return forceRefresh ? await refreshLocalQueue() : await readLocalQueue();
                 },
                 async resolveReviewFolder(request) {
                     return await resolveReviewFolder(request);

@@ -1,4 +1,5 @@
 import {assert} from '@augment-vir/assert';
+import {getObjectTypedKeys} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {startPerfTrace} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
@@ -21,9 +22,10 @@ setReviewHost(testReviewHost);
 
 async function withReviewRepo(
     callback: (params: {folder: string; statePath: string}) => Promise<void>,
+    folderName = 'repo',
 ) {
     const dir = await realpath(await mkdtemp(join(tmpdir(), 'review-comments-')));
-    const folder = join(dir, 'repo');
+    const folder = join(dir, folderName);
     try {
         await exec('git', [
             'init',
@@ -158,6 +160,58 @@ describe(addReviewComment.name, () => {
                 'fork-owner/web',
             ]);
         });
+    });
+    it('updates the recorded review for a checkout ending in whitespace', async () => {
+        await withReviewRepo(
+            async ({folder, statePath}) => {
+                const comment = {
+                    id: 'saved-comment',
+                    path: 'src/a.ts',
+                    line: 1,
+                    body: 'Original note',
+                };
+                await writeFile(
+                    statePath,
+                    JSON.stringify({
+                        'fork-owner/web': {
+                            'feature/one': {
+                                folder,
+                                comments: [comment],
+                            },
+                        },
+                    }),
+                );
+                const read = await readReviewComments({
+                    folder,
+                    statePath,
+                });
+                const body = 'Edited note';
+                const updated = await updateReviewComment({
+                    folder,
+                    statePath,
+                    id: comment.id,
+                    body,
+                });
+                assert.deepEquals(
+                    {
+                        read,
+                        updated,
+                        repos: getObjectTypedKeys(JSON.parse(await readFile(statePath, 'utf8'))),
+                    },
+                    {
+                        read: [comment],
+                        updated: [
+                            {
+                                ...comment,
+                                body,
+                            },
+                        ],
+                        repos: ['fork-owner/web'],
+                    },
+                );
+            },
+            process.platform === 'win32' ? 'repo\u00A0' : 'repo ',
+        );
     });
     it('leaves an unreadable state file alone', async () => {
         await withReviewRepo(async ({folder, statePath}) => {

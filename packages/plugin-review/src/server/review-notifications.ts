@@ -24,7 +24,7 @@ async function readRepoFolders(
  */
 export function startReviewNotifications(host: Readonly<PluginServerHost>) {
     const notifierState: {
-        seenUrls: ReadonlyArray<string> | undefined;
+        seenUrls: ReadonlySet<string> | undefined;
     } = {
         seenUrls: undefined,
     };
@@ -33,12 +33,12 @@ export function startReviewNotifications(host: Readonly<PluginServerHost>) {
             return pr.isAwaitingViewerReview && !pr.isViewerAuthor && !pr.isDraft;
         });
         const seenUrls = notifierState.seenUrls;
-        const latestUrls = requests.map((pr) => pr.url);
+        const latestUrls = new Set(requests.map((pr) => pr.url));
         if (!seenUrls) {
             notifierState.seenUrls = latestUrls;
             return;
         }
-        const newRequests = requests.filter((pr) => !seenUrls.includes(pr.url));
+        const newRequests = requests.filter((pr) => !seenUrls.has(pr.url));
         if (!newRequests.length) {
             notifierState.seenUrls = latestUrls;
             return;
@@ -51,13 +51,23 @@ export function startReviewNotifications(host: Readonly<PluginServerHost>) {
         });
         notifierState.seenUrls = repoFolders
             ? latestUrls
-            : latestUrls.filter((url) => seenUrls.includes(url));
+            : new Set([...latestUrls].filter((url) => seenUrls.has(url)));
         if (!repoFolders) {
             return;
         }
+        const repoFoldersBySlug = Map.groupBy(repoFolders, ({slug}) => {
+            return slug ? `${slug.owner}/${slug.name}`.toLowerCase() : undefined;
+        });
         await Promise.all(
             newRequests.map(async (pr) => {
                 try {
+                    const matchingFolders = repoFoldersBySlug.get(
+                        `${pr.owner}/${pr.repoName}`.toLowerCase(),
+                    );
+                    const repoFolder =
+                        matchingFolders?.find(({slug}) => {
+                            return slug?.owner === pr.owner && slug.name === pr.repoName;
+                        }) || matchingFolders?.[0];
                     await host.notify({
                         type: reviewNotificationTypes[ReviewNotificationName.NewReviewRequest],
                         title: pr.title,
@@ -72,9 +82,7 @@ export function startReviewNotifications(host: Readonly<PluginServerHost>) {
                             repoName: pr.repoName,
                             number: String(pr.number),
                         }),
-                        folder: repoFolders.find(({slug}) => {
-                            return slug?.owner === pr.owner && slug.name === pr.repoName;
-                        })?.path,
+                        folder: repoFolder?.path,
                     });
                 } catch (error) {
                     log.warning(

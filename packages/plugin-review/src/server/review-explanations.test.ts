@@ -59,6 +59,30 @@ describe(readReviewExplanations.name, () => {
             assert.deepEquals(await readReviewExplanations(folder), explanations);
         });
     });
+    it('preserves trailing whitespace in the Git directory path', async () => {
+        await withRepo('review__feature/one', async (folder) => {
+            const gitDir = join(
+                folder,
+                process.platform === 'win32' ? 'metadata\u00A0' : 'metadata ',
+            );
+            await exec('git', [
+                '-C',
+                folder,
+                'init',
+                '--quiet',
+                '--separate-git-dir',
+                gitDir,
+            ]);
+            const explanations = {
+                'src/a.ts': 'Adds the parser.',
+            };
+            await writeFile(
+                join(gitDir, 'reviewer-review-explanations-feature-one.json'),
+                JSON.stringify(explanations),
+            );
+            assert.deepEquals(await readReviewExplanations(folder), explanations);
+        });
+    });
     it('answers with none off a review branch or for a malformed file', async () => {
         await withRepo('feature/one', async (folder) => {
             await writeFile(

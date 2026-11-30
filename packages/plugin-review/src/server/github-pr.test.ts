@@ -324,6 +324,7 @@ describe(toPr.name, () => {
         const pr = toPr({
             ...baseRawPr,
             reviewRequests: {
+                totalCount: 3,
                 nodes: [
                     {
                         requestedReviewer: {

@@ -3,6 +3,7 @@ import {
     sidebarTooltipOptions,
     spinAnimationCss,
     spinKeyframesCss,
+    VirSidebarOptionsMenu,
     VirSidebarSearch,
 } from '@agent-storm/core/frontend';
 import {getObjectTypedValues} from '@augment-vir/common';
@@ -16,20 +17,27 @@ import {
     ViraButton,
     ViraColorVariant,
     ViraEmphasis,
-    ViraIcon,
     ViraSize,
     viraThemeByKeys,
+    type ViraThemeClient,
 } from 'vira';
 import {PrQueueKind} from '../../util/pr-queues.js';
 import {prQueueTabs, type ReviewSidebarQueues} from './review-sidebar-display.js';
-import {VirReviewSidebarSettingsMenu} from './vir-review-sidebar-settings-menu.element.js';
 
 /** Same tap-target sizing as the Build sidebar's mobile header buttons. */
 const mobileRefreshIcon = createSizedIcon(LucideRotateCwIcon, 24);
+const mobileLoaderIcon = createSizedIcon(LucideLoaderIcon, 24);
+
+function toUpdateIcon({isUpdating, isMobile}: Readonly<{isUpdating: boolean; isMobile: boolean}>) {
+    if (isUpdating) {
+        return isMobile ? mobileLoaderIcon : LucideLoaderIcon;
+    }
+    return isMobile ? mobileRefreshIcon : LucideRotateCwIcon;
+}
 
 /**
- * The Review sidebar's search, refresh status, and list tabs. The search's events and its settings
- * menu's `settingsRequested` event bubble out unchanged.
+ * The Review sidebar's search, refresh status, options menu, and list tabs. The search's and
+ * options menu's events bubble out unchanged.
  */
 export const VirReviewSidebarHeader = defineAppElement<{
     queues: ReviewSidebarQueues | undefined;
@@ -41,6 +49,7 @@ export const VirReviewSidebarHeader = defineAppElement<{
     searchQuery: string;
     /** Whether Enter in the search input has a PR to open. */
     hasSearchResult: boolean;
+    themeClient: Readonly<ViraThemeClient>;
 }>()({
     tagName: 'vir-review-sidebar-header',
     events: {
@@ -87,7 +96,7 @@ export const VirReviewSidebarHeader = defineAppElement<{
             gap: 4px;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
 
-            & > ${ViraIcon} {
+            & > ${ViraButton}[data-updating] {
                 ${spinAnimationCss}
             }
         }
@@ -150,6 +159,7 @@ export const VirReviewSidebarHeader = defineAppElement<{
                                   ?data-selected=${isSelected}
                                   ?data-mobile=${inputs.mobileModal}
                                   aria-selected=${isSelected}
+                                  ${tooltip(prQueueTabs[kind].tooltip, sidebarTooltipOptions)}
                                   ${listen('click', () => {
                                       dispatch(
                                           new events.queueSelected({
@@ -169,7 +179,15 @@ export const VirReviewSidebarHeader = defineAppElement<{
             <div class="header" ?data-mobile=${inputs.mobileModal}>
                 ${inputs.fixedQueue
                     ? html`
-                          <span class="title">${renderQueueLabel(inputs.fixedQueue)}</span>
+                          <span
+                              class="title"
+                              ${tooltip(
+                                  prQueueTabs[inputs.fixedQueue].tooltip,
+                                  sidebarTooltipOptions,
+                              )}
+                          >
+                              ${renderQueueLabel(inputs.fixedQueue)}
+                          </span>
                       `
                     : nothing}
                 <span class="updates">
@@ -177,20 +195,17 @@ export const VirReviewSidebarHeader = defineAppElement<{
                         query: inputs.searchQuery,
                         hasResult: inputs.hasSearchResult,
                     })}></${VirSidebarSearch}>
-                    ${isUpdating
-                        ? html`
-                              <${ViraIcon.assign({
-                                  icon: LucideLoaderIcon,
-                              })}></${ViraIcon}>
-                          `
-                        : nothing}
                     <${ViraButton.assign({
-                        icon: inputs.mobileModal ? mobileRefreshIcon : LucideRotateCwIcon,
+                        icon: toUpdateIcon({
+                            isUpdating,
+                            isMobile: !!inputs.mobileModal,
+                        }),
                         buttonSize: inputs.mobileModal ? ViraSize.Large : ViraSize.Small,
                         buttonEmphasis: ViraEmphasis.Subtle,
                         color: ViraColorVariant.Neutral,
                         isDisabled: isUpdating,
                     })}
+                        ?data-updating=${isUpdating}
                         ${tooltip('Refresh now.', sidebarTooltipOptions)}
                         ${listen('click', () => {
                             if (isUpdating) {
@@ -203,11 +218,10 @@ export const VirReviewSidebarHeader = defineAppElement<{
                             );
                         })}
                     ></${ViraButton}>
-                    <${VirReviewSidebarSettingsMenu.assign({
-                        menuTitle: 'Review actions',
-                        repo: undefined,
+                    <${VirSidebarOptionsMenu.assign({
+                        themeClient: inputs.themeClient,
                         mobileModal: inputs.mobileModal,
-                    })}></${VirReviewSidebarSettingsMenu}>
+                    })}></${VirSidebarOptionsMenu}>
                 </span>
             </div>
             ${tabsTemplate}

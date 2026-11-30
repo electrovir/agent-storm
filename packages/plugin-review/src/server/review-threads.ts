@@ -1,5 +1,5 @@
 import {PaneStatus, type ThreadOrigin, ThreadStatus} from '@agent-storm/common';
-import {readReviewBuild} from './review-host.js';
+import {findReviewBuild, readReviewBuild} from './review-host.js';
 
 /** A review thread's status as the pane status the review queue and the busy checks read. */
 const threadPaneStatuses: Readonly<Record<ThreadStatus, PaneStatus>> = {
@@ -28,8 +28,8 @@ export async function readReviewThreadStatus({
 
 /**
  * Same as {@link readReviewThreadStatus} for every one of `folders`, with one database query for a
- * nonempty list. Resolves to a lookup by folder, which answers `PaneStatus.None` for a folder not
- * in `folders`.
+ * nonempty list. The lookup answers `PaneStatus.None` for unlisted folders and while Build is
+ * unavailable.
  */
 export async function readReviewThreadStatusLookup({
     folders,
@@ -38,12 +38,11 @@ export async function readReviewThreadStatusLookup({
     folders: ReadonlyArray<string>;
     origin: ThreadOrigin;
 }>) {
-    if (!folders.length) {
+    const build = folders.length ? await findReviewBuild() : undefined;
+    if (!build) {
         return () => PaneStatus.None;
     }
-    const threads = await (
-        await readReviewBuild()
-    ).findPluginThreads({
+    const threads = await build.findPluginThreads({
         folders,
         origin,
     });
