@@ -1,24 +1,28 @@
 import {definePluginServer, type PluginCallHandlers} from '@agent-storm/core/server';
+import {assertWrap} from '@augment-vir/assert';
 import {
     arrayToObject,
     extractErrorMessage,
     getEnumValues,
     getObjectTypedValues,
+    getOrSetFromMap,
     log,
     mapObjectValues,
     type PartialWithUndefined,
+    PromiseQueue,
     wrapPromiseInTimeout,
 } from '@augment-vir/common';
 import {type AnyDuration, convertDuration} from 'date-vir';
 import {
+    type AuthMethodColor,
     type PlanLimits,
     type PlanLimitWindow,
+    type PlanResetCredit,
     usageApi,
     UsageAuthMethod,
     UsageProvider,
 } from '../usage-api.js';
 import {type UsageRecordInput, type UsageServerExports} from '../usage-exports.js';
-import {readClaudePlanLimits} from './claude-plan-limits.js';
 import {readCodexPlanLimits} from './codex-plan-limits.js';
 import {loadModelPrices, type ModelPriceHistory} from './model-prices.js';
 import {openUsageDatabase} from './usage-database.js';
@@ -30,22 +34,38 @@ function toMilliseconds(duration: Readonly<AnyDuration>) {
     }).milliseconds;
 }
 
+/**
+ * How to read the plan of each provider's own login. Unset for Claude: the Build plugin reads each
+ * saved Claude plan login's plan instead, through its own login.
+ */
 const planLimitReaders: Readonly<
     Record<
         UsageProvider,
-        (cwd: string) => Promise<
-            Readonly<{
-                planName: string | undefined;
-                windows: PlanLimitWindow[];
-                /** What the plan billed beyond its limits this billing period, when it says. */
-                overageSpentUsd?: number | undefined;
-            }>
-        >
+        | ((cwd: string) => Promise<
+              Readonly<
+                  {
+                      planName: string | undefined;
+                      windows: PlanLimitWindow[];
+                  } & PartialWithUndefined<{
+                      /** What the plan billed beyond its limits this billing period, when it says. */
+                      overageSpentUsd: number;
+                      /** Free resets of the plan's limits it has left, when it says. */
+                      resetCreditCount: number;
+                      /** The plan's free resets, when it lists them. */
+                      resetCredits: PlanResetCredit[];
+                  }>
+              >
+          >)
+        | undefined
     >
 > = {
-    [UsageProvider.Claude]: readClaudePlanLimits,
+    [UsageProvider.Claude]: undefined,
     [UsageProvider.Codex]: readCodexPlanLimits,
 };
+
+const loginReadProviders = getEnumValues(UsageProvider).filter((provider) => {
+    return planLimitReaders[provider];
+});
 
 /** The auth method key of `provider`'s own login's plan. */
 function toLoginPlanKey(provider: UsageProvider) {
@@ -61,17 +81,24 @@ export default definePluginServer({
         const prismaClient = await openUsageDatabase(dataDir);
         const store = createUsageStore(prismaClient);
         await store.deleteOldPlanLimits();
-        await store.ensureStartingAuthMethods();
+        await store.ensureStartingAuthMethods(loginReadProviders);
         const latestPlanLimits = await store.readLatestPlanLimits();
+        const savedResetCredits = await store.readResetCredits();
 
         const state: {
             prices: ModelPriceHistory;
             /**
              * Each plan's latest plan limits, by auth method key: each provider login's, which this
-             * plugin reads, and each Agent Storm plan token's, which the Build plugin reads. Starts
+             * plugin reads, and each Agent Storm plan login's, which the Build plugin reads. Starts
              * with the readings saved before a restart.
              */
             planLimits: Record<string, PlanLimits>;
+            visiblePlanLimitKeys: ReadonlySet<string> | undefined;
+            /**
+             * Each Agent Storm auth method's color, by auth method key, as the Build plugin last
+             * synced them. Kept out of the database since only existing auth methods have one.
+             */
+            authMethodColors: Readonly<Partial<Record<string, AuthMethodColor>>>;
             /** Each provider login's reading in progress. */
             planReads: PartialWithUndefined<Record<UsageProvider, Promise<void>>>;
             /** Each provider login's reading waiting out the gap between readings. */
@@ -81,43 +108,59 @@ export default definePluginServer({
             usageEventTimer: ReturnType<typeof setTimeout> | undefined;
             isStopped: boolean;
         } = {
-            prices: {},
-            planLimits: {
-                ...arrayToObject(
-                    getEnumValues(UsageProvider),
-                    (provider) => {
+            prices: await store.readModelPriceHistory().catch((error: unknown) => {
+                log.warning(
+                    `Usage failed to read saved model prices: ${extractErrorMessage(error)}`,
+                );
+                return {};
+            }),
+            planLimits: mapObjectValues(
+                {
+                    ...arrayToObject(
+                        loginReadProviders,
+                        (provider) => {
+                            return {
+                                key: toLoginPlanKey(provider),
+                                value: {
+                                    provider,
+                                    authMethodKey: toLoginPlanKey(provider),
+                                    planName: undefined,
+                                    windows: [],
+                                    problem: undefined,
+                                    checkedAt: 0,
+                                },
+                            };
+                        },
+                        {
+                            useRequired: true,
+                        },
+                    ),
+                    ...mapObjectValues(latestPlanLimits, (authMethodKey, latest) => {
                         return {
-                            key: toLoginPlanKey(provider),
-                            value: {
-                                provider,
-                                authMethodKey: toLoginPlanKey(provider),
-                                planName: undefined,
-                                windows: [],
-                                problem: undefined,
-                                checkedAt: 0,
-                            },
+                            provider: latest.provider,
+                            authMethodKey,
+                            planName: undefined,
+                            windows: latest.windows,
+                            problem: undefined,
+                            checkedAt: latest.recordedAt,
                         };
-                    },
-                    {
-                        useRequired: true,
-                    },
-                ),
-                ...mapObjectValues(latestPlanLimits, (authMethodKey, latest) => {
+                    }),
+                },
+                (authMethodKey, planLimits) => {
                     return {
-                        provider: latest.provider,
-                        authMethodKey,
-                        planName: undefined,
-                        windows: latest.windows,
-                        problem: undefined,
-                        checkedAt: latest.recordedAt,
+                        ...planLimits,
+                        resetCreditCount: savedResetCredits[authMethodKey],
                     };
-                }),
-            },
+                },
+            ),
+            visiblePlanLimitKeys: undefined,
+            authMethodColors: {},
             planReads: {},
             planReadTimers: {},
             usageEventTimer: undefined,
             isStopped: false,
         };
+        const savedPlanLimitWrites = new Map<string, PromiseQueue>();
 
         function emitPlanLimits() {
             if (!state.isStopped) {
@@ -127,7 +170,9 @@ export default definePluginServer({
 
         function listPlanLimits() {
             return {
-                planLimits: getObjectTypedValues(state.planLimits),
+                planLimits: getObjectTypedValues(state.planLimits).filter(({authMethodKey}) => {
+                    return state.visiblePlanLimitKeys?.has(authMethodKey) ?? true;
+                }),
             };
         }
 
@@ -163,37 +208,75 @@ export default definePluginServer({
             announceUsage();
         }
 
+        async function savePlanReading({
+            provider,
+            authMethodKey,
+            windows,
+            resetCreditCount,
+            overageSpentUsd,
+            recordedAt,
+        }: Readonly<{
+            provider: UsageProvider;
+            authMethodKey: string;
+            windows: Parameters<typeof store.recordPlanLimits>[0]['windows'];
+            resetCreditCount: number | null | undefined;
+            overageSpentUsd: number | undefined;
+            recordedAt: number;
+        }>) {
+            await store.recordPlanLimits({
+                provider,
+                authMethodKey,
+                windows,
+                recordedAt,
+            });
+            if (resetCreditCount != undefined) {
+                await store.recordResetCredits({
+                    provider,
+                    authMethodKey,
+                    availableCount: resetCreditCount,
+                    recordedAt,
+                });
+            }
+            if (
+                overageSpentUsd != undefined &&
+                (await store.recordOverageSpend({
+                    provider,
+                    authMethodKey,
+                    spentUsd: overageSpentUsd,
+                    recordedAt,
+                }))
+            ) {
+                announceUsage();
+            }
+        }
+
         async function readPlanLimitsNow(provider: UsageProvider) {
             const checkedAt = Date.now();
             const authMethodKey = toLoginPlanKey(provider);
             try {
-                const {planName, windows, overageSpentUsd} = await wrapPromiseInTimeout(
-                    {
-                        seconds: 60,
-                    },
-                    planLimitReaders[provider](dataDir),
-                );
-                await store.recordPlanLimits({
+                const {planName, windows, overageSpentUsd, resetCreditCount, resetCredits} =
+                    await wrapPromiseInTimeout(
+                        {
+                            seconds: 60,
+                        },
+                        assertWrap.isDefined(planLimitReaders[provider])(dataDir),
+                    );
+                await savePlanReading({
                     provider,
                     authMethodKey,
                     windows,
+                    resetCreditCount,
+                    overageSpentUsd,
                     recordedAt: checkedAt,
                 });
-                if (
-                    overageSpentUsd != undefined &&
-                    (await store.recordOverageSpend({
-                        provider,
-                        spentUsd: overageSpentUsd,
-                        recordedAt: checkedAt,
-                    }))
-                ) {
-                    announceUsage();
-                }
                 state.planLimits[authMethodKey] = {
                     provider,
                     authMethodKey,
                     planName,
                     windows,
+                    resetCreditCount:
+                        resetCreditCount ?? state.planLimits[authMethodKey]?.resetCreditCount,
+                    resetCredits: resetCredits ?? state.planLimits[authMethodKey]?.resetCredits,
                     problem: undefined,
                     checkedAt,
                 };
@@ -227,7 +310,7 @@ export default definePluginServer({
         });
 
         function notifyRateLimitsChanged(provider: UsageProvider) {
-            if (state.planReadTimers[provider] || state.isStopped) {
+            if (!planLimitReaders[provider] || state.planReadTimers[provider] || state.isStopped) {
                 return;
             }
             state.planReadTimers[provider] = setTimeout(
@@ -245,7 +328,7 @@ export default definePluginServer({
         }
 
         async function readAllPlanLimits() {
-            await Promise.all(getEnumValues(UsageProvider).map(readPlanLimits));
+            await Promise.all(loginReadProviders.map(readPlanLimits));
         }
 
         async function refreshPrices() {
@@ -293,11 +376,21 @@ export default definePluginServer({
                 };
             },
             async readUsage({sinceDay}) {
-                return await store.readUsage(sinceDay, state.prices);
+                const usage = await store.readUsage(sinceDay, state.prices);
+                return {
+                    ...usage,
+                    authMethods: usage.authMethods.map((authMethod) => {
+                        return {
+                            ...authMethod,
+                            color: state.authMethodColors[authMethod.key],
+                        };
+                    }),
+                };
             },
             async setHiddenAuthMethods({authMethodKeys}) {
-                await store.setHiddenAuthMethods(authMethodKeys);
-                announceAuthMethods();
+                if (await store.setHiddenAuthMethods(authMethodKeys)) {
+                    announceAuthMethods();
+                }
                 return {};
             },
         };
@@ -312,45 +405,61 @@ export default definePluginServer({
                 },
                 notifyRateLimitsChanged,
                 async syncSavedAuthMethods(authMethods) {
+                    state.visiblePlanLimitKeys = new Set([
+                        ...loginReadProviders.map(toLoginPlanKey),
+                        ...authMethods.map(({id}) => id),
+                    ]);
+                    state.authMethodColors = arrayToObject(authMethods, ({id, color}) => {
+                        return {
+                            key: id,
+                            value: color,
+                        };
+                    });
                     await store.syncSavedAuthMethods(authMethods);
-                    const loginKeys = getEnumValues(UsageProvider).map(toLoginPlanKey);
-                    state.planLimits = arrayToObject(
-                        getObjectTypedValues(state.planLimits).filter(({authMethodKey}) => {
-                            return (
-                                loginKeys.includes(authMethodKey) ||
-                                authMethods.some(({id}) => id === authMethodKey)
-                            );
-                        }),
-                        (planLimits) => {
-                            return {
-                                key: planLimits.authMethodKey,
-                                value: planLimits,
-                            };
-                        },
-                        {
-                            useRequired: true,
-                        },
-                    );
                     announceAuthMethods();
                     emitPlanLimits();
                 },
-                async recordSavedPlanLimits({savedAuthMethodId, planLimits}) {
-                    if (!planLimits.problem) {
-                        await store.recordPlanLimits({
-                            provider: planLimits.provider,
-                            authMethodKey: savedAuthMethodId,
-                            windows: planLimits.windows,
-                            recordedAt: planLimits.checkedAt,
-                        });
+                async recordSavedPlanLimits({savedAuthMethodId, planLimits, overageSpentUsd}) {
+                    if (state.isStopped) {
+                        return;
                     }
-                    state.planLimits[savedAuthMethodId] = {
-                        ...planLimits,
-                        authMethodKey: savedAuthMethodId,
-                    };
-                    emitPlanLimits();
+                    const queue = getOrSetFromMap(
+                        savedPlanLimitWrites,
+                        savedAuthMethodId,
+                        () => new PromiseQueue(),
+                    );
+                    try {
+                        await queue.add(async () => {
+                            if (!planLimits.problem) {
+                                await savePlanReading({
+                                    provider: planLimits.provider,
+                                    authMethodKey: savedAuthMethodId,
+                                    windows: planLimits.windows,
+                                    resetCreditCount: planLimits.resetCreditCount,
+                                    overageSpentUsd,
+                                    recordedAt: planLimits.checkedAt,
+                                });
+                            }
+                            const latest = state.planLimits[savedAuthMethodId];
+                            if (!latest || latest.checkedAt <= planLimits.checkedAt) {
+                                state.planLimits[savedAuthMethodId] = {
+                                    ...planLimits,
+                                    authMethodKey: savedAuthMethodId,
+                                };
+                            }
+                            emitPlanLimits();
+                        });
+                    } finally {
+                        if (!queue.size && savedPlanLimitWrites.get(savedAuthMethodId) === queue) {
+                            savedPlanLimitWrites.delete(savedAuthMethodId);
+                        }
+                    }
                 },
                 async readThreadsCost(params) {
                     return await store.readThreadsCost(params);
+                },
+                async readPlanLimitHistory({authMethodKey, since}) {
+                    return await store.readPlanLimitHistory(since, authMethodKey);
                 },
             } satisfies UsageServerExports,
             async stop() {
@@ -360,6 +469,9 @@ export default definePluginServer({
                 getEnumValues(UsageProvider).forEach((provider) => {
                     clearTimeout(state.planReadTimers[provider]);
                 });
+                await Promise.all(
+                    [...savedPlanLimitWrites.values()].map((queue) => queue.waitUntilEmpty()),
+                );
                 await prismaClient.$disconnect();
             },
         };

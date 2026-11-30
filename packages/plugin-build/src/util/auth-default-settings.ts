@@ -1,9 +1,22 @@
-import {type Settings} from '@agent-storm/common';
-import {type PartialWithUndefined} from '@augment-vir/common';
-import {checkValidShape, defineShape, enumShape, recordShape} from 'object-shape-tester';
-import {AiProvider, buildPluginId, type AuthMethod} from '../build-api.js';
+import {ThreadOrigin, type Settings} from '@agent-storm/common';
+import {getObjectTypedKeys, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    checkValidShape,
+    defineShape,
+    enumShape,
+    optionalShape,
+    recordShape,
+} from 'object-shape-tester';
+import {
+    AiProvider,
+    authMethodKinds,
+    buildPluginId,
+    type AuthMethod,
+    type AuthScope,
+} from '../build-api.js';
+import {pluginThreadModelLabels, readModelDefaults} from './model-default-settings.js';
 
-/** An auth method id, or `providerLoginAuthMethodId`, for each provider that has a default. */
+/** An auth method id for each provider that has a default. */
 const providerAuthDefaultsShape = recordShape({
     keys: enumShape(AiProvider),
     values: '',
@@ -20,6 +33,20 @@ const authDefaultsShape = defineShape({
         values: providerAuthDefaultsShape,
         partial: true,
     }),
+    /**
+     * Keyed by the origin of a plugin's threads. Overrides the folder and global defaults, for that
+     * origin's existing threads too.
+     */
+    origins: optionalShape(
+        recordShape({
+            keys: enumShape(ThreadOrigin),
+            values: providerAuthDefaultsShape,
+            partial: true,
+        }),
+        {
+            alsoUndefined: true,
+        },
+    ),
 });
 
 export type AuthDefaults = typeof authDefaultsShape.runtimeType;
@@ -40,44 +67,92 @@ export function readAuthDefaults(
 }
 
 /**
- * The auth method ids a thread tries, in order: its own, its folder's default, then the global
- * default.
+ * The auth method ids a thread tries, in order: its own, its origin's, its folder's default, then
+ * the global default.
  */
 export function listAuthMethodCandidates({
     defaults,
     folder,
     provider,
     threadAuthMethodId,
+    origin,
 }: Readonly<{
     defaults: Readonly<AuthDefaults>;
     /** A worktree's repo, since a worktree uses its repo's default. */
     folder: string;
     provider: AiProvider;
     threadAuthMethodId: string | undefined;
+    /** Undefined for a chat that hasn't started a thread yet. */
+    origin: ThreadOrigin | undefined;
 }>) {
     return [
         threadAuthMethodId,
+        origin ? defaults.origins?.[origin]?.[provider] : undefined,
         defaults.folders[folder]?.[provider],
         defaults.global[provider],
     ];
 }
 
 /**
+ * Every background origin has a model picked and, for that model's provider, an auth method that is
+ * still saved.
+ */
+export function isBackgroundAuthPicked({
+    settings,
+    authMethodIds,
+}: Readonly<{
+    settings: Readonly<Pick<Settings, 'pluginSettings'>> | undefined;
+    authMethodIds: ReadonlyArray<string>;
+}>) {
+    const modelDefaults = readModelDefaults(settings);
+    const authDefaults = readAuthDefaults(settings);
+    return getObjectTypedKeys(pluginThreadModelLabels).every((origin) => {
+        const modelDefault = modelDefaults.origins?.[origin];
+        const authMethodId =
+            modelDefault && authDefaults.origins?.[origin]?.[modelDefault.provider];
+        return !!authMethodId && authMethodIds.includes(authMethodId);
+    });
+}
+
+/**
+ * The saved methods a thread of `provider` in `scope` may log in with. Unset `scope` keeps every
+ * tab's, as for a default any tab can follow.
+ */
+export function filterUsableAuthMethods<
+    const Method extends Readonly<Pick<AuthMethod, 'kind' | 'scopes'>>,
+>({
+    authMethods,
+    provider,
+    scope,
+}: Readonly<{
+    authMethods: ReadonlyArray<Method>;
+    provider: AiProvider;
+    scope: AuthScope | undefined;
+}>) {
+    return authMethods.filter(({kind, scopes}) => {
+        return (
+            authMethodKinds[kind].provider === provider &&
+            (!scope || !scopes || scopes.includes(scope))
+        );
+    });
+}
+
+/**
  * The first of `candidateIds` that names a saved method of the thread's provider, skipping ones
- * deleted or saved for the other provider. Undefined for the provider's own login.
+ * deleted or saved for the other provider.
  */
 export function pickAuthMethodId({
     candidateIds,
     availableIds,
 }: Readonly<{
     candidateIds: ReadonlyArray<string | undefined>;
-    /** The ids of the provider's saved methods, plus `providerLoginAuthMethodId`. */
+    /** The ids of the provider's saved methods. */
     availableIds: ReadonlyArray<string>;
 }>) {
     return candidateIds.find((id) => !!id && availableIds.includes(id));
 }
 
-/** The plan token reached its plan limit, which hasn't reset yet. */
+/** The plan login reached its plan limit, which hasn't reset yet. */
 export function isPlanSpent({planLimitResetsAt}: Readonly<Pick<AuthMethod, 'planLimitResetsAt'>>) {
     return (planLimitResetsAt ?? 0) > Date.now();
 }
@@ -116,6 +191,35 @@ export function skipSpentPlans<
                   authMethod.id,
               ],
           })
+        : undefined;
+}
+
+/**
+ * The saved method a thread with `candidateIds` logs in with, past any spent plans. The first saved
+ * method when no candidate matches, and undefined only when the provider has none.
+ */
+export function findLoginAuthMethod<
+    const Method extends Readonly<
+        Pick<AuthMethod, 'id' | 'fallbackAuthMethodId' | 'planLimitResetsAt'>
+    >,
+>({
+    candidateIds,
+    authMethods,
+}: Readonly<{
+    candidateIds: ReadonlyArray<string | undefined>;
+    /** Only the ones the thread may use, as `filterUsableAuthMethods` lists them. */
+    authMethods: ReadonlyArray<Method>;
+}>) {
+    const pickedId = pickAuthMethodId({
+        candidateIds,
+        availableIds: authMethods.map(({id}) => id),
+    });
+    const authMethod = authMethods.find(({id}) => id === pickedId) || authMethods[0];
+    return authMethod
+        ? skipSpentPlans({
+              authMethod,
+              authMethods,
+          }) || authMethod
         : undefined;
 }
 

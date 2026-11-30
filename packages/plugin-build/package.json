@@ -48,6 +48,7 @@
         "better-sqlite3": "^13.0.3",
         "date-vir": "^9.4.1",
         "element-vir": "^27.0.2",
+        "local-db-client": "^2.0.1",
         "micromark": "^4.0.3",
         "micromark-extension-gfm": "^3.0.0",
         "object-shape-tester": "^6.15.3",

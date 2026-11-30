@@ -7,7 +7,7 @@ import {
 } from '@agent-storm/core/frontend';
 import {getEnumValues, omitObjectKeys} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen} from 'element-vir';
-import {AiProvider, providerLabels} from '../../build-api.js';
+import {AiProvider, AuthScope, providerLabels} from '../../build-api.js';
 import {readAuthDefaults, writeAuthDefaults} from '../../util/auth-default-settings.js';
 import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
 
@@ -91,7 +91,7 @@ export const VirAiChatAuthDefaults = defineAppElement<{
                                 ? `What ${providerLabels[provider]} threads${folder ? ' here' : ''} log in with when they don't pick their own.`
                                 : folder
                                   ? `Unset, ${providerLabels[provider]} threads here use the global default.`
-                                  : `Unset, ${providerLabels[provider]} threads use the login its CLI already has.`,
+                                  : `Unset, ${providerLabels[provider]} threads use the first saved ${providerLabels[provider]} auth method.`,
                             isModified: !!value,
                         })}
                             ${listen(VirSettingsRow.events.reset, () => {
@@ -106,6 +106,7 @@ export const VirAiChatAuthDefaults = defineAppElement<{
                                 candidateIds: [
                                     value,
                                 ],
+                                authScope: AuthScope.Build,
                                 isDisabled: false,
                                 unsetLabel: folder ? 'Use default' : undefined,
                             })}

@@ -10,21 +10,19 @@ const resumeWithMessagesPrefix = `${resumeIntro}\n\nThe user sent these messages
 function unwrapResumeMessage(message: string): string[] {
     if (message === resumeIntro) {
         return [];
-    } else if (message.startsWith(resumeWithMessagesPrefix)) {
-        return message
-            .slice(resumeWithMessagesPrefix.length)
-            .split('\n\n')
-            .filter((block) => block.trim())
-            .map((block) => {
-                return block
-                    .split('\n')
-                    .map((line) => line.replace(/^> ?/, ''))
-                    .join('\n');
-            })
-            .flatMap(unwrapResumeMessage);
-    } else {
+    } else if (!message.startsWith(resumeWithMessagesPrefix)) {
         return [message];
     }
+    const quotedMessages = message
+        .slice(resumeWithMessagesPrefix.length)
+        .split('\n\n')
+        .map((block) => block.split('\n'));
+    if (!quotedMessages.every((lines) => lines.every((line) => line.startsWith('>')))) {
+        return [message];
+    }
+    return quotedMessages.flatMap((lines) => {
+        return unwrapResumeMessage(lines.map((line) => line.replace(/^> ?/, '')).join('\n'));
+    });
 }
 
 /** The message that tells a thread a restart cut off its turn, quoting the turn's user messages. */

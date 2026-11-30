@@ -1,11 +1,11 @@
 import {
     botsPluginId,
-    type FolderInfo,
     type NotifyParams,
     PrStatus,
     sidebarThreadOrigins,
     toReviewPrPaths,
 } from '@agent-storm/common';
+import {type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
     buildPluginId,
@@ -35,7 +35,7 @@ export type NotifierThread = Readonly<
 >;
 
 /** The parts of a folder its review notification depends on. */
-export type NotifierFolder = Readonly<Pick<FolderInfo, 'path' | 'prUrl' | 'prStatus'>>;
+export type NotifierFolder = ReturnType<PluginServerHost['listFolderPrStatuses']>[number];
 
 /** What a thread entering each status says, for the statuses that need the user. */
 const attentionBodies: Readonly<
@@ -149,19 +149,16 @@ const threadPathFinders: Readonly<
               ];
     },
     [ThreadOrigin.PaneChat]({thread, threads}) {
-        const owner = [
-            ...threads,
-        ].find((candidate) => {
-            return candidate.origin === ThreadOrigin.User && candidate.cwd === thread.cwd;
-        });
-        return owner
-            ? [
-                  buildPluginId,
-                  owner.id,
-              ]
-            : [
-                  buildPluginId,
-              ];
+        for (const candidate of threads) {
+            if (candidate.origin === ThreadOrigin.User && candidate.cwd === thread.cwd) {
+                return findOwnThreadPaths({
+                    thread: candidate,
+                });
+            }
+        }
+        return [
+            buildPluginId,
+        ];
     },
     [ThreadOrigin.Review]: findPrThreadPaths,
     [ThreadOrigin.Watch]: findPrThreadPaths,
@@ -238,25 +235,39 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
     const waitingFinishes = new Map<string, NotifierThread>();
     const notifierState = {
         isSeeded: false,
+        shouldRecheckAllFinishes: false,
     };
+
+    function isThreadCompanion({
+        thread,
+        companion,
+    }: Readonly<{thread: NotifierThread; companion: NotifierThread}>) {
+        return (
+            companion.id !== thread.id &&
+            (companion.parentThreadId === thread.id ||
+                (companion.cwd === thread.cwd &&
+                    companion.origin !== ThreadOrigin.SideChat &&
+                    !sidebarThreadOrigins.includes(companion.origin)))
+        );
+    }
 
     /** A companion can report idle while after-turn actions or session recovery still run. */
     function hasWorkingCompanion(thread: NotifierThread) {
-        return (
-            sidebarThreadOrigins.includes(thread.origin) &&
-            [
-                ...threads.values(),
-            ].some((other) => {
-                return (
-                    other.id !== thread.id &&
-                    (isThreadWorking(other) || heldThreads.has(other.id)) &&
-                    (other.parentThreadId === thread.id ||
-                        (other.cwd === thread.cwd &&
-                            other.origin !== ThreadOrigin.SideChat &&
-                            !sidebarThreadOrigins.includes(other.origin)))
-                );
-            })
-        );
+        if (!sidebarThreadOrigins.includes(thread.origin)) {
+            return false;
+        }
+        for (const other of threads.values()) {
+            if (
+                isThreadCompanion({
+                    thread,
+                    companion: other,
+                }) &&
+                (isThreadWorking(other) || heldThreads.has(other.id))
+            ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     function sendFinish({
@@ -278,10 +289,33 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
         }
     }
 
-    function sendWaitingFinishes() {
+    function sendWaitingFinishes({
+        changedThread,
+        previous,
+    }: Readonly<{
+        changedThread: NotifierThread | undefined;
+        previous?: NotifierThread | undefined;
+    }>) {
+        const shouldRecheckAll = notifierState.shouldRecheckAllFinishes;
+        notifierState.shouldRecheckAllFinishes = false;
         waitingFinishes.forEach((workingThread, threadId) => {
             const thread = threads.get(threadId);
-            if (thread && !heldThreads.has(threadId)) {
+            if (
+                thread &&
+                !heldThreads.has(threadId) &&
+                (shouldRecheckAll ||
+                    !changedThread ||
+                    threadId === changedThread.id ||
+                    isThreadCompanion({
+                        thread,
+                        companion: changedThread,
+                    }) ||
+                    (previous &&
+                        isThreadCompanion({
+                            thread,
+                            companion: previous,
+                        })))
+            ) {
                 sendFinish({
                     workingThread,
                     thread,
@@ -290,7 +324,10 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
         });
     }
 
-    function checkFolder(path: string) {
+    function checkFolder(
+        path: string,
+        threadsByFolder?: ReadonlyMap<string, ReadonlyArray<NotifierThread>> | undefined,
+    ) {
         const folder = folders.get(path);
         const notifiedUrl = notifiedReviewUrls.get(path);
         if (
@@ -307,21 +344,21 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
         ) {
             return;
         }
-        const folderThreads = [
-            ...threads.values(),
-        ].filter((thread) => thread.cwd === path);
-        if (
-            folderThreads.some((thread) => {
-                return (
-                    busyThreadStatuses[thread.status] ||
-                    isThreadWorking(thread) ||
-                    heldThreads.has(thread.id)
-                );
-            })
-        ) {
-            return;
+        let userThread: NotifierThread | undefined;
+        const folderThreads = threadsByFolder ? threadsByFolder.get(path) || [] : threads.values();
+        for (const thread of folderThreads) {
+            if (!threadsByFolder && thread.cwd !== path) {
+                continue;
+            } else if (
+                busyThreadStatuses[thread.status] ||
+                isThreadWorking(thread) ||
+                heldThreads.has(thread.id)
+            ) {
+                return;
+            } else if (thread.origin === ThreadOrigin.User) {
+                userThread ??= thread;
+            }
         }
-        const userThread = folderThreads.find((thread) => thread.origin === ThreadOrigin.User);
         if (userThread) {
             notifiedReviewUrls.set(path, folder.prUrl);
             if (notifierState.isSeeded) {
@@ -347,6 +384,8 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
             threads: ReadonlyArray<NotifierThread>;
             folders: ReadonlyArray<NotifierFolder>;
         }>) {
+            notifierState.shouldRecheckAllFinishes ||=
+                !!seedThreads.length && !!waitingFinishes.size;
             seedThreads.forEach((thread) => threads.set(thread.id, thread));
             /** A folder's PR can change while the startup thread list is still loading. */
             seedFolders.forEach((folder) => {
@@ -354,7 +393,14 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
                     folders.set(folder.path, folder);
                 }
             });
-            folders.forEach((folder) => checkFolder(folder.path));
+            const threadsByFolder =
+                !notifierState.isSeeded &&
+                Array.from(folders.values()).some(
+                    ({prStatus, prUrl}) => prStatus === PrStatus.ReviewStarted && !!prUrl,
+                )
+                    ? Map.groupBy(threads.values(), ({cwd}) => cwd)
+                    : undefined;
+            folders.forEach(({path}) => checkFolder(path, threadsByFolder));
             notifierState.isSeeded = true;
         },
         observeThread(thread: NotifierThread) {
@@ -395,7 +441,10 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
             } else if (notification) {
                 notify(notification);
             }
-            sendWaitingFinishes();
+            sendWaitingFinishes({
+                changedThread: thread,
+                previous,
+            });
             checkFolder(thread.cwd);
             if (previous && previous.cwd !== thread.cwd) {
                 checkFolder(previous.cwd);
@@ -427,7 +476,9 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
                         thread,
                     });
                 }
-                sendWaitingFinishes();
+                sendWaitingFinishes({
+                    changedThread: thread,
+                });
                 checkFolder(thread.cwd);
             }
 
@@ -446,7 +497,9 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
             threads.delete(threadId);
             heldThreads.delete(threadId);
             waitingFinishes.delete(threadId);
-            sendWaitingFinishes();
+            sendWaitingFinishes({
+                changedThread: previous,
+            });
             if (previous) {
                 checkFolder(previous.cwd);
             }

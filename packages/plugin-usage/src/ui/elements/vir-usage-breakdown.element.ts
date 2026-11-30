@@ -1,9 +1,13 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
+import {type PartialWithUndefined} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
-import {tooltip, ViraButton, ViraEmphasis, ViraSize, viraThemeByKeys} from 'vira';
+import {tooltip, ViraButton, viraColorPalette, ViraEmphasis, ViraSize, viraThemeByKeys} from 'vira';
 import {
+    type AuthMethodColor,
     type UsageGroup,
+    type UsageProvider,
     usageProviderLabels,
+    type UsageSource,
     usageSourceLabels,
     type UsageTotals,
 } from '../../usage-api.js';
@@ -33,6 +37,35 @@ function findGroupLocation(group: Readonly<UsageGroup>) {
           ].join(' / ');
 }
 
+/** One row of a `VirUsageBreakdown` table. */
+export type UsageBreakdownRow = Readonly<
+    {
+        name: string;
+        provider: UsageProvider;
+        totals: Readonly<UsageTotals>;
+    } & PartialWithUndefined<{
+        /** Shown under `name`. */
+        location: string;
+        /** The table shows a Plugin column when any row sets this. */
+        source: UsageSource;
+        /** Drawn as a dot before `name` when the table `hasColorDots`. */
+        color: AuthMethodColor;
+        /** The part of `totals` spent at a faster speed. */
+        fastTotals: Readonly<UsageTotals>;
+    }>
+>;
+
+export function toGroupBreakdownRow(group: Readonly<UsageGroup>) {
+    return {
+        name: findGroupName(group),
+        location: findGroupLocation(group),
+        provider: group.provider,
+        source: group.source,
+        totals: group.totals,
+        fastTotals: group.fastTotals || undefined,
+    };
+}
+
 /** A cost, marked when part of it is estimated or when some tokens couldn't be priced. */
 export function renderCost(
     totals: Readonly<UsageTotals>,
@@ -50,12 +83,13 @@ export function renderCost(
         : cost;
 }
 
-/**
- * Usage for each folder, thread and PR that ran AI, highest real cost first. Only the top rows show
- * until the user asks for all of them.
- */
+/** A table of usage rows, in the order given. Only the top rows show until the user asks for all. */
 export const VirUsageBreakdown = defineAppElement<{
-    groups: ReadonlyArray<Readonly<UsageGroup>>;
+    /** Heads the column of each row's `name`. */
+    nameHeader: string;
+    rows: ReadonlyArray<UsageBreakdownRow>;
+    /** Leaves room for a dot before every row's `name`, so names line up whether or not one shows. */
+    hasColorDots?: boolean | undefined;
 }>()({
     tagName: 'vir-usage-breakdown',
     styles: css`
@@ -92,6 +126,19 @@ export const VirUsageBreakdown = defineAppElement<{
             white-space: nowrap;
         }
 
+        .name {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .dot {
+            flex-shrink: 0;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+        }
+
         .location {
             display: block;
             font-size: 12px;
@@ -109,18 +156,23 @@ export const VirUsageBreakdown = defineAppElement<{
         };
     },
     render({inputs, state, updateState}) {
-        if (!inputs.groups.length) {
+        if (!inputs.rows.length) {
             return html`
                 <span class="empty">No AI usage was recorded in this range.</span>
             `;
         }
-        const isCollapsed = !state.isShowingAll && inputs.groups.length > collapsedRowCount;
+        const isCollapsed = !state.isShowingAll && inputs.rows.length > collapsedRowCount;
+        const hasSourceColumn = inputs.rows.some((row) => row.source);
         return html`
             <table>
                 <thead>
                     <tr>
-                        <th>Plugin</th>
-                        <th>Where</th>
+                        ${hasSourceColumn
+                            ? html`
+                                  <th>Plugin</th>
+                              `
+                            : nothing}
+                        <th>${inputs.nameHeader}</th>
                         <th>Provider</th>
                         <th class="number">Tokens</th>
                         <th class="number">Token cost</th>
@@ -129,27 +181,53 @@ export const VirUsageBreakdown = defineAppElement<{
                     </tr>
                 </thead>
                 <tbody>
-                    ${(isCollapsed ? inputs.groups.slice(0, collapsedRowCount) : inputs.groups).map(
-                        (group) => {
+                    ${(isCollapsed ? inputs.rows.slice(0, collapsedRowCount) : inputs.rows).map(
+                        (row) => {
                             return html`
                                 <tr>
-                                    <td>${usageSourceLabels[group.source]}</td>
+                                    ${hasSourceColumn
+                                        ? html`
+                                              <td>
+                                                  ${row.source ? usageSourceLabels[row.source] : ''}
+                                              </td>
+                                          `
+                                        : nothing}
                                     <td>
-                                        ${findGroupName(group)}
-                                        <span class="location">${findGroupLocation(group)}</span>
+                                        <span class="name">
+                                            ${inputs.hasColorDots
+                                                ? html`
+                                                      <span
+                                                          class="dot"
+                                                          style=${row.color
+                                                              ? css`
+                                                                    background-color: ${viraColorPalette[
+                                                                        `vira-${row.color}-500`
+                                                                    ].value};
+                                                                `
+                                                              : nothing}
+                                                      ></span>
+                                                  `
+                                                : nothing}
+                                            ${row.name}
+                                        </span>
+                                        ${row.location
+                                            ? html`
+                                                  <span class="location">${row.location}</span>
+                                              `
+                                            : nothing}
                                     </td>
-                                    <td>${usageProviderLabels[group.provider]}</td>
+                                    <td>${usageProviderLabels[row.provider]}</td>
                                     <td class="number">
                                         ${formatTokenCount(
-                                            usageMeasureReaders[UsageMeasure.Tokens](group.totals),
+                                            usageMeasureReaders[UsageMeasure.Tokens](row.totals),
                                         )}
                                     </td>
-                                    <td class="number">${renderCost(group.totals)}</td>
+                                    <td class="number">${renderCost(row.totals)}</td>
                                     <td class="number">
-                                        ${renderCost(group.totals, UsageMeasure.RealCost)}
+                                        ${renderCost(row.totals, UsageMeasure.RealCost)}
                                     </td>
                                     <td class="number">
-                                        ${group.fastTotals ? renderCost(group.fastTotals) : '–'}
+                                        ${row.fastTotals ? renderCost(row.fastTotals) : '–'}
                                     </td>
                                 </tr>
                             `;

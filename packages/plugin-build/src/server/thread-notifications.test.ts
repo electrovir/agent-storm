@@ -233,6 +233,42 @@ describe(createThreadNotifier.name, () => {
         );
     });
 
+    it('releases a waiting finish when its companion moves to another checkout', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier((params) => sent.push(params));
+        const companion = {
+            ...runningThread,
+            id: 'companion',
+            origin: ThreadOrigin.Watch,
+        };
+        notifier.seed({
+            threads: [
+                runningThread,
+                companion,
+            ],
+            folders: [],
+        });
+        notifier.observeThread(userThread);
+        const whileWaiting = sent.length;
+        notifier.observeThread({
+            ...companion,
+            cwd: '/repos/other-checkout',
+        });
+
+        assert.deepEquals(
+            {
+                whileWaiting,
+                types: sent.map(({type}) => type.id),
+            },
+            {
+                whileWaiting: 0,
+                types: [
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
+                ],
+            },
+        );
+    });
+
     it('waits for a companion to release its finish after reporting idle', () => {
         const sent: NotifyParams[] = [];
         const notifier = createThreadNotifier((params) => sent.push(params));

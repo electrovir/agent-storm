@@ -1,16 +1,28 @@
-import {defineAppElement, formatLocalTime, type HourCycle} from '@agent-storm/core/frontend';
+import {
+    ClaudeLogoIcon,
+    defineAppElement,
+    formatLocalTime,
+    type HourCycle,
+    OpenAiLogoIcon,
+} from '@agent-storm/core/frontend';
 import {createFullDateInUserTimezone} from 'date-vir';
 import {css, html, nothing, unsafeCSS} from 'element-vir';
-import {ViraRelativeTime, viraThemeByKeys} from 'vira';
+import {createSizedIcon, ViraIcon, type ViraIconSvg, ViraRelativeTime, viraThemeByKeys} from 'vira';
 import {
     type AuthMethodInfo,
     type PlanLimitPoint,
     type PlanLimits,
+    UsageProvider,
     usageProviderLabels,
     UsageSpeed,
 } from '../../usage-api.js';
 import {providerColors} from '../../util/usage-chart.js';
 import {VirUsageLineChart} from './vir-usage-line-chart.element.js';
+
+const providerLogos: Readonly<Record<UsageProvider, ViraIconSvg>> = {
+    [UsageProvider.Claude]: createSizedIcon(ClaudeLogoIcon, 20),
+    [UsageProvider.Codex]: createSizedIcon(OpenAiLogoIcon, 20),
+};
 
 /** Each plan's limit windows: how much is used, when it resets, and its history. */
 export const VirUsagePlanLimits = defineAppElement<{
@@ -42,7 +54,7 @@ export const VirUsagePlanLimits = defineAppElement<{
 
         .provider-header {
             display: flex;
-            align-items: baseline;
+            align-items: center;
             gap: 8px;
 
             & h3 {
@@ -94,8 +106,16 @@ export const VirUsagePlanLimits = defineAppElement<{
         }
     `,
     render({inputs}) {
+        if (!inputs.planLimits.length) {
+            return [];
+        }
         const now = Date.now();
+        const historyByAuthMethod = Map.groupBy(inputs.history, ({authMethodKey}) => authMethodKey);
         return inputs.planLimits.map((limits) => {
+            const historyByWindow = Map.groupBy(
+                historyByAuthMethod.get(limits.authMethodKey) ?? [],
+                ({windowId}) => windowId,
+            );
             const color =
                 providerColors[limits.provider][UsageSpeed.Standard][
                     inputs.isDark ? 'dark' : 'light'
@@ -103,6 +123,9 @@ export const VirUsagePlanLimits = defineAppElement<{
             return html`
                 <section class="provider">
                     <div class="provider-header">
+                        <${ViraIcon.assign({
+                            icon: providerLogos[limits.provider],
+                        })}></${ViraIcon}>
                         <h3>
                             ${inputs.authMethods.find((authMethod) => {
                                 return authMethod.key === limits.authMethodKey;
@@ -168,19 +191,14 @@ export const VirUsagePlanLimits = defineAppElement<{
                                       `
                                     : nothing}
                                 <${VirUsageLineChart.assign({
-                                    points: inputs.history
-                                        .filter((point) => {
-                                            return (
-                                                point.authMethodKey === limits.authMethodKey &&
-                                                point.windowId === window.windowId
-                                            );
-                                        })
-                                        .map((point) => {
+                                    points: (historyByWindow.get(window.windowId) ?? []).map(
+                                        (point) => {
                                             return {
                                                 at: point.recordedAt,
                                                 percent: point.usedPercent,
                                             };
-                                        }),
+                                        },
+                                    ),
                                     startAt: inputs.historyStartAt,
                                     endAt: now,
                                     color,

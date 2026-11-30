@@ -4,7 +4,6 @@ import {
     removeRepoEndpoint,
     settingsEndpoint,
     touchRepoEndpoint,
-    type Settings,
 } from '@agent-storm/common';
 import {
     createSettingsTarget,
@@ -14,13 +13,14 @@ import {
     SettingsSection,
     sidebarContextMenuOffset,
     sidebarFolderMenuStyles,
+    VirSidebarOptionsMenu,
     VirSidebarSearch,
     type ActivityRoute,
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {reviewClient} from '@agent-storm/plugin-review';
-import {extractErrorMessage} from '@augment-vir/common';
-import {HttpMethod} from '@rest-vir/api';
+import {arrayToObject, extractErrorMessage} from '@augment-vir/common';
+import {HttpMethod, type EndpointRequestType} from '@rest-vir/api';
 import {classMap, css, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -37,6 +37,7 @@ import {
 } from 'vira';
 import {type Thread} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
+import {setRepoCollapsed} from '../../util/build-local-db.client.js';
 import {buildMemory} from '../../util/build-memory.js';
 import {
     confirmThreadArchive,
@@ -69,219 +70,272 @@ export const VirBuildSidebar = defineAppElement<{
     state() {
         return {
             actionError: undefined as string | undefined,
-            collapsedRepoPaths: [] as ReadonlyArray<string>,
-            searchQuery: '',
+            search: {
+                query: '',
+            },
             isAddFolderModalOpen: false,
+            archivingThreadIds: [] satisfies ReadonlyArray<string> as ReadonlyArray<string>,
             /** The title of the thread being unarchived, which can take a while to check out. */
             unarchivingTitle: undefined as string | undefined,
         };
     },
-    styles: css`
-        ${sidebarFolderMenuStyles}
+    hostClasses: {
+        'vir-build-sidebar-mobile'({inputs}) {
+            return inputs.context.screenSize === ScreenSize.Mobile;
+        },
+    },
+    styles({hostClasses}) {
+        return css`
+            ${sidebarFolderMenuStyles}
 
-        :host {
-            display: flex;
-            flex-direction: column;
-            min-height: 0;
-        }
-
-        .sidebar {
-            display: flex;
-            box-sizing: border-box;
-            flex-direction: column;
-            flex-grow: 1;
-            width: 100%;
-            min-width: 0;
-            min-height: 0;
-            overflow-y: auto;
-            padding: 4px 0;
-            user-select: none;
-            -webkit-user-select: none;
-        }
-
-        .message {
-            padding: 4px 8px;
-            font-size: 12px;
-            overflow-wrap: anywhere;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
-
-            &.error {
+            :host {
                 display: flex;
                 flex-direction: column;
-                align-items: flex-start;
-                gap: 6px;
-                color: ${viraThemeByKeys.red.foreground.body.foreground.value};
-            }
-        }
-
-        .retry {
-            height: 24px;
-            padding: 0 8px;
-            border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
-            border-radius: 6px;
-            background-color: ${viraThemeByKeys.grey['behind-bg'].body.foreground.value};
-            font: inherit;
-            font-size: 12px;
-            cursor: pointer;
-            color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
-
-            &:hover {
-                background-color: ${viraThemeByKeys.grey['behind-fg']['highest-contrast'].background
-                    .value};
-            }
-        }
-
-        ul {
-            display: flex;
-            flex-direction: column;
-            margin: 0;
-            padding: 0;
-            list-style: none;
-        }
-
-        li {
-            list-style: none;
-        }
-
-        .project {
-            position: relative;
-        }
-
-        /* A menu trigger is inline by default, which would shrink the header to its content. */
-        .project ${ViraMenuTrigger} {
-            display: flex;
-            width: 100%;
-        }
-
-        .project-header {
-            display: flex;
-            flex-grow: 1;
-            box-sizing: border-box;
-            width: 100%;
-            height: 22px;
-            align-items: center;
-            gap: 10px;
-            padding: 0 5px;
-            background: transparent;
-            font: inherit;
-            text-align: left;
-            color: ${viraThemeByKeys.grey.foreground['highest-contrast'].foreground.value};
-
-            &:hover {
-                background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
-                    .value};
+                min-height: 0;
             }
 
-            &.drafting {
-                background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
-                    .value};
+            .sidebar {
+                display: flex;
+                box-sizing: border-box;
+                flex-direction: column;
+                flex-grow: 1;
+                width: 100%;
+                min-width: 0;
+                min-height: 0;
+                overflow-y: auto;
+                padding: 4px 0;
+                user-select: none;
+                -webkit-user-select: none;
             }
-        }
 
-        /* Only the chevron collapses the folder, so it gets a hit area bigger than its icon. */
-        .chevron {
-            display: inline-flex;
-            flex-shrink: 0;
-            /* Any larger and it reaches past the header's padding, overflowing the sidebar. */
-            margin: -5px;
-            padding: 5px;
-            transition: transform 120ms;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+            .message {
+                padding: 4px 8px;
+                font-size: 12px;
+                overflow-wrap: anywhere;
+                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
 
-            &.collapsed {
-                transform: rotate(-90deg);
+                &.error {
+                    display: flex;
+                    flex-direction: column;
+                    align-items: flex-start;
+                    gap: 6px;
+                    color: ${viraThemeByKeys.red.foreground.body.foreground.value};
+                }
             }
-        }
 
-        .project-label {
-            display: flex;
-            flex-grow: 1;
-            min-width: 0;
-            gap: 4px;
-        }
+            .retry {
+                height: 24px;
+                padding: 0 8px;
+                border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
+                border-radius: 6px;
+                background-color: ${viraThemeByKeys.grey['behind-bg'].body.foreground.value};
+                font: inherit;
+                font-size: 12px;
+                cursor: pointer;
+                color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
 
-        .project-name {
-            min-width: 0;
-            overflow: hidden;
-            white-space: nowrap;
-            text-overflow: ellipsis;
-            font-size: 13px;
-            font-weight: 500;
-        }
-
-        .folder-dot {
-            width: 6px;
-            height: 6px;
-            flex-shrink: 0;
-            border-radius: 50%;
-        }
-
-        .screen-reader-only {
-            position: absolute;
-            width: 1px;
-            height: 1px;
-            overflow: hidden;
-            clip-path: inset(50%);
-            white-space: nowrap;
-        }
-
-        .thread-count {
-            flex-shrink: 0;
-            font-size: 13px;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
-        }
-
-        .new-thread-wrapper {
-            position: absolute;
-            top: 0;
-            right: 22px;
-            display: flex;
-            height: 22px;
-            align-items: center;
-            opacity: 0;
-
-            &.empty-project {
-                right: 2px;
+                &:hover {
+                    background-color: ${viraThemeByKeys.grey['behind-fg']['highest-contrast']
+                        .background.value};
+                }
             }
-        }
 
-        .project:hover .new-thread-wrapper,
-        .new-thread-wrapper:focus-within {
-            opacity: 1;
-        }
+            ul {
+                display: flex;
+                flex-direction: column;
+                margin: 0;
+                padding: 0;
+                list-style: none;
+            }
 
-        @media (pointer: coarse) {
-            & .new-thread-wrapper {
+            li {
+                list-style: none;
+            }
+
+            .project {
+                position: relative;
+            }
+
+            /* A menu trigger is inline by default, which would shrink the header to its content. */
+            .project ${ViraMenuTrigger} {
+                display: flex;
+                width: 100%;
+            }
+
+            .project-header {
+                display: flex;
+                flex-grow: 1;
+                box-sizing: border-box;
+                width: 100%;
+                height: 22px;
+                align-items: center;
+                gap: 10px;
+                padding: 0 5px;
+                background: transparent;
+                font: inherit;
+                text-align: left;
+                color: ${viraThemeByKeys.grey.foreground['highest-contrast'].foreground.value};
+
+                &:hover {
+                    background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
+                        .value};
+                }
+
+                &.drafting {
+                    background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
+                        .value};
+                }
+            }
+
+            /* Only the chevron collapses the folder, so it gets a hit area bigger than its icon. */
+            .chevron {
+                display: inline-flex;
+                flex-shrink: 0;
+                /* Any larger and it reaches past the header's padding, overflowing the sidebar. */
+                margin: -5px;
+                padding: 5px;
+                transition: transform 120ms;
+                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+
+                &.collapsed {
+                    transform: rotate(-90deg);
+                }
+            }
+
+            .project-label {
+                display: flex;
+                flex-grow: 1;
+                min-width: 0;
+                gap: 4px;
+            }
+
+            .project-name {
+                min-width: 0;
+                overflow: hidden;
+                white-space: nowrap;
+                text-overflow: ellipsis;
+                font-size: 13px;
+                font-weight: 500;
+            }
+
+            .folder-dot {
+                width: 6px;
+                height: 6px;
+                flex-shrink: 0;
+                border-radius: 50%;
+            }
+
+            .screen-reader-only {
+                position: absolute;
+                width: 1px;
+                height: 1px;
+                overflow: hidden;
+                clip-path: inset(50%);
+                white-space: nowrap;
+            }
+
+            .thread-count {
+                flex-shrink: 0;
+                font-size: 13px;
+                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+            }
+
+            .new-thread-wrapper {
+                position: absolute;
+                top: 0;
+                right: 22px;
+                display: flex;
+                height: 22px;
+                align-items: center;
+                opacity: 0;
+
+                &.empty-project {
+                    right: 2px;
+                }
+            }
+
+            .project:hover .new-thread-wrapper,
+            .new-thread-wrapper:focus-within {
                 opacity: 1;
             }
-        }
 
-        .new-thread {
-            display: inline-flex;
-            width: 24px;
-            height: 24px;
-            align-items: center;
-            justify-content: center;
-            border: none;
-            border-radius: 6px;
-            background: transparent;
-            cursor: pointer;
-            outline: none;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
-
-            &:hover {
-                background-color: ${viraThemeByKeys.grey['behind-fg']['highest-contrast'].background
-                    .value};
-                color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+            @media (pointer: coarse) {
+                & .new-thread-wrapper {
+                    opacity: 1;
+                }
             }
 
-            &:focus-visible {
-                outline: 2px solid ${viraThemeByKeys.blue.foreground.body.foreground.value};
-                outline-offset: -2px;
+            .new-thread {
+                display: inline-flex;
+                width: 24px;
+                height: 24px;
+                align-items: center;
+                justify-content: center;
+                border: none;
+                border-radius: 6px;
+                background: transparent;
+                cursor: pointer;
+                outline: none;
+                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+
+                &:hover {
+                    background-color: ${viraThemeByKeys.grey['behind-fg']['highest-contrast']
+                        .background.value};
+                    color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+                }
+
+                &:focus-visible {
+                    outline: 2px solid ${viraThemeByKeys.blue.foreground.body.foreground.value};
+                    outline-offset: -2px;
+                }
             }
-        }
-    `,
+
+            /* Sized for fingers, inside the mobile drawer. */
+            ${hostClasses['vir-build-sidebar-mobile'].selector} {
+                & .message {
+                    padding: 8px 16px;
+                    font-size: 15px;
+                }
+
+                & .project-header {
+                    height: 48px;
+                    gap: 12px;
+                    padding: 0 16px;
+                }
+
+                & .project-name,
+                & .thread-count {
+                    font-size: 17px;
+                }
+
+                & .folder-dot {
+                    width: 8px;
+                    height: 8px;
+                }
+
+                & .chevron {
+                    margin: -12px;
+                    padding: 12px;
+                }
+
+                & .new-thread-wrapper {
+                    right: 48px;
+                    height: 48px;
+
+                    &.empty-project {
+                        right: 8px;
+                    }
+                }
+
+                & .new-thread {
+                    width: 40px;
+                    height: 40px;
+                }
+            }
+        `;
+    },
     render({inputs, state, updateState}) {
+        const search = state.search;
         const threads = inputs.buildState.threads.value;
         const archivedThreads = inputs.buildState.archivedThreads.value;
         const archivedThreadIds = new Set(archivedThreads?.map((thread) => thread.id));
@@ -294,6 +348,7 @@ export const VirBuildSidebar = defineAppElement<{
             (paneThread) => paneThread.cwd,
         );
         const loadError = inputs.buildState.loadError.value;
+        const archivedLoadError = inputs.buildState.archivedLoadError.value;
         const draftRepoPath = inputs.buildState.draftRepoPath.value;
         const activeThreadId =
             inputs.route.subPaths[0] === newThreadSubPath ? undefined : inputs.route.subPaths[0];
@@ -312,9 +367,15 @@ export const VirBuildSidebar = defineAppElement<{
             repos: snapshot?.repos || [],
             sorting: snapshot?.settings.sidebarSorting,
             onlyShowRecent: snapshot?.settings.onlyShowRecent,
-            searchQuery: state.searchQuery,
+            searchQuery: search.query,
         });
-        const isSearching = !!state.searchQuery.trim();
+        const allThreadsByRepo = arrayToObject(allGroups, ({repo, threads: repoThreads}) => {
+            return {
+                key: repo.path,
+                value: repoThreads,
+            };
+        });
+        const isSearching = !!search.query.trim();
 
         async function runAction(action: () => Promise<void>) {
             try {
@@ -338,14 +399,12 @@ export const VirBuildSidebar = defineAppElement<{
             }).catch(() => undefined);
         }
 
-        async function updateSettings(change: Readonly<Partial<Settings>>) {
+        async function updateSettings(
+            change: Readonly<EndpointRequestType<typeof settingsEndpoint, typeof HttpMethod.Patch>>,
+        ) {
             await runAction(async () => {
-                const settings = await fetchApi(settingsEndpoint, HttpMethod.Get);
-                await fetchApi(settingsEndpoint, HttpMethod.Put, {
-                    requestData: {
-                        ...settings,
-                        ...change,
-                    },
+                await fetchApi(settingsEndpoint, HttpMethod.Patch, {
+                    requestData: change,
                 });
                 await inputs.context.folderData.refresh();
             });
@@ -368,9 +427,18 @@ export const VirBuildSidebar = defineAppElement<{
             ]);
             await touchFolder(repoPath);
             await inputs.context.folderData.refresh();
-            updateState({
-                searchQuery: '',
-            });
+            if (
+                search.query &&
+                state.search === search &&
+                inputs.route.subPaths[0] === newThreadSubPath &&
+                inputs.buildState.draftRepoPath.value === repoPath
+            ) {
+                updateState({
+                    search: {
+                        query: '',
+                    },
+                });
+            }
         }
 
         /** Opening a thread counts as reading it, even when its AI chat pane isn't shown. */
@@ -387,6 +455,42 @@ export const VirBuildSidebar = defineAppElement<{
                     await buildClient.call('markThreadRead', {
                         threadId: thread.id,
                     });
+                });
+            }
+        }
+
+        async function archiveThread(thread: Readonly<Thread>) {
+            if (state.archivingThreadIds.includes(thread.id)) {
+                return;
+            }
+            updateState({
+                archivingThreadIds: [
+                    ...state.archivingThreadIds,
+                    thread.id,
+                ],
+            });
+            try {
+                if (
+                    !(await confirmThreadArchive({
+                        context: inputs.context,
+                        thread,
+                    }))
+                ) {
+                    return;
+                }
+                await runAction(async () => {
+                    await buildClient.call('archiveThread', {
+                        threadId: thread.id,
+                        deleteWorktree: true,
+                    });
+                    markThreadArchived(inputs.buildState, thread.id);
+                    if (thread.id === inputs.route.subPaths[0]) {
+                        inputs.route.navigate([]);
+                    }
+                });
+            } finally {
+                updateState({
+                    archivingThreadIds: state.archivingThreadIds.filter((id) => id !== thread.id),
                 });
             }
         }
@@ -414,7 +518,7 @@ export const VirBuildSidebar = defineAppElement<{
         return html`
             <${VirBuildSidebarHeader.assign({
                 mobileModal: inputs.context.screenSize === ScreenSize.Mobile,
-                searchQuery: state.searchQuery,
+                searchQuery: search.query,
                 hasSearchResult: isSearching && !!groups.length,
                 sidebarSorting: snapshot?.settings.sidebarSorting,
                 onlyShowRecent: snapshot?.settings.onlyShowRecent,
@@ -423,7 +527,9 @@ export const VirBuildSidebar = defineAppElement<{
             })}
                 ${listen(VirSidebarSearch.events.searchQueryChange, (event) => {
                     updateState({
-                        searchQuery: event.detail,
+                        search: {
+                            query: event.detail,
+                        },
                     });
                 })}
                 ${listen(VirSidebarSearch.events.searchSubmit, async () => {
@@ -456,24 +562,30 @@ export const VirBuildSidebar = defineAppElement<{
                         await loadArchivedThreads(inputs.buildState);
                     } else {
                         inputs.buildState.archivedThreads.setValue(undefined);
+                        inputs.buildState.archivedLoadError.setValue(undefined);
                     }
                 })}
-                ${listen(VirBuildSidebarHeader.events.settingsRequest, () => {
+                ${listen(VirSidebarOptionsMenu.events.settingsRequest, () => {
                     inputs.context.openSettings({
                         section: SettingsSection.General,
                     });
                 })}
             ></${VirBuildSidebarHeader}>
             <div class="sidebar">
-                ${loadError
+                ${loadError || archivedLoadError
                     ? html`
                           <div class="message error">
-                              Can't load threads: ${loadError}
+                              ${loadError
+                                  ? "Couldn't load threads."
+                                  : "Couldn't load archived threads."}
+                              ${loadError || archivedLoadError}
                               <button
                                   type="button"
                                   class="retry"
                                   ${listen('click', async () => {
-                                      await loadThreads(inputs.buildState);
+                                      await (loadError ? loadThreads : loadArchivedThreads)(
+                                          inputs.buildState,
+                                      );
                                   })}
                               >
                                   Retry
@@ -516,7 +628,8 @@ export const VirBuildSidebar = defineAppElement<{
                     ${groups.map((group) => {
                         /** A collapsed folder would hide the threads a search matched. */
                         const isCollapsed =
-                            !isSearching && state.collapsedRepoPaths.includes(group.repo.path);
+                            !isSearching &&
+                            inputs.buildState.collapsedRepoPaths.value.includes(group.repo.path);
                         const isDrafting =
                             draftRepoPath === group.repo.path &&
                             inputs.route.subPaths[0] === newThreadSubPath;
@@ -525,10 +638,9 @@ export const VirBuildSidebar = defineAppElement<{
                                   .map((thread) => sidebarStatusDisplays[thread.status].folderDot)
                                   .find((dot) => dot)
                             : undefined;
+                        const allThreads = allThreadsByRepo[group.repo.path] ?? group.threads;
                         /** Counted before search filtering. */
-                        const threadCount =
-                            allGroups.find((entry) => entry.repo.path === group.repo.path)?.threads
-                                .length ?? group.threads.length;
+                        const threadCount = allThreads.length;
                         return html`
                             <li class="project">
                                 <${ViraCollapsibleWrapper.assign({
@@ -536,19 +648,13 @@ export const VirBuildSidebar = defineAppElement<{
                                 })}
                                     ${listen(
                                         ViraCollapsibleWrapper.events.expandChange,
-                                        (event) => {
+                                        async (event) => {
                                             if (!group.threads.length) {
                                                 return;
                                             }
-                                            updateState({
-                                                collapsedRepoPaths: event.detail
-                                                    ? state.collapsedRepoPaths.filter(
-                                                          (path) => path !== group.repo.path,
-                                                      )
-                                                    : [
-                                                          ...state.collapsedRepoPaths,
-                                                          group.repo.path,
-                                                      ],
+                                            await setRepoCollapsed({
+                                                repoPath: group.repo.path,
+                                                isCollapsed: !event.detail,
                                             });
                                         },
                                     )}
@@ -685,15 +791,13 @@ export const VirBuildSidebar = defineAppElement<{
                                                      * A search may have filtered out some of the
                                                      * folder's threads.
                                                      */
-                                                    const activeThreads = (
-                                                        allGroups.find((entry) => {
-                                                            return (
-                                                                entry.repo.path === group.repo.path
+                                                    const activeThreads = allThreads.filter(
+                                                        (thread) => {
+                                                            return !archivedThreadIds.has(
+                                                                thread.id,
                                                             );
-                                                        })?.threads ?? group.threads
-                                                    ).filter((thread) => {
-                                                        return !archivedThreadIds.has(thread.id);
-                                                    });
+                                                        },
+                                                    );
                                                     if (
                                                         !globalThis.confirm(
                                                             [
@@ -738,7 +842,10 @@ export const VirBuildSidebar = defineAppElement<{
                                                         await inputs.context.folderData.refresh();
                                                         if (
                                                             activeThreads.some((thread) => {
-                                                                return thread.id === activeThreadId;
+                                                                return (
+                                                                    thread.id ===
+                                                                    inputs.route.subPaths[0]
+                                                                );
                                                             })
                                                         ) {
                                                             inputs.route.navigate([]);
@@ -765,8 +872,15 @@ export const VirBuildSidebar = defineAppElement<{
                                                         isArchived: archivedThreadIds.has(
                                                             thread.id,
                                                         ),
+                                                        isArchiving:
+                                                            state.archivingThreadIds.includes(
+                                                                thread.id,
+                                                            ),
                                                         sideChats: findSideChats(thread.id),
                                                         paneThreads: findPaneThreads(thread.cwd),
+                                                        mobileModal:
+                                                            inputs.context.screenSize ===
+                                                            ScreenSize.Mobile,
                                                     })}
                                                         ${listen(
                                                             VirBuildThreadRow.events.selected,
@@ -860,32 +974,7 @@ export const VirBuildSidebar = defineAppElement<{
                                                         ${listen(
                                                             VirBuildThreadRow.events.archived,
                                                             async () => {
-                                                                if (
-                                                                    !(await confirmThreadArchive({
-                                                                        context: inputs.context,
-                                                                        thread,
-                                                                    }))
-                                                                ) {
-                                                                    return;
-                                                                }
-                                                                await runAction(async () => {
-                                                                    await buildClient.call(
-                                                                        'archiveThread',
-                                                                        {
-                                                                            threadId: thread.id,
-                                                                            deleteWorktree: true,
-                                                                        },
-                                                                    );
-                                                                    markThreadArchived(
-                                                                        inputs.buildState,
-                                                                        thread.id,
-                                                                    );
-                                                                    if (
-                                                                        thread.id === activeThreadId
-                                                                    ) {
-                                                                        inputs.route.navigate([]);
-                                                                    }
-                                                                });
+                                                                await archiveThread(thread);
                                                             },
                                                         )}
                                                     ></${VirBuildThreadRow}>

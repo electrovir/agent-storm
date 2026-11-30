@@ -5,7 +5,6 @@ import {
     getObjectTypedEntries,
     getObjectTypedValues,
     groupArrayBy,
-    removeDuplicates,
 } from '@augment-vir/common';
 import {ThreadItemKind, type Thread, type ThreadItem} from '../build-api.js';
 
@@ -36,8 +35,8 @@ export function createThreadLookup(
     threads: ReadonlyArray<Readonly<Thread>>,
     getKey: (thread: Readonly<Thread>) => string | null | undefined,
 ) {
-    const threadsByKey = groupArrayBy(threads, (thread) => JSON.stringify(getKey(thread) ?? null));
-    return (key: string) => threadsByKey[JSON.stringify(key)] || [];
+    const threadsByKey = Map.groupBy(threads, (thread) => getKey(thread) ?? null);
+    return (key: string) => threadsByKey.get(key) || [];
 }
 
 /**
@@ -53,8 +52,10 @@ export function groupThreadsByRepo({
     threads: ReadonlyArray<Readonly<Thread>>;
 }>): ThreadRepoGroup[] {
     const listedPaths = new Set(repos.map((repo) => repo.path));
-    const findThreadsByRepo = createThreadLookup(threads, (thread) => thread.repoPath);
-    const unlistedRepos = removeDuplicates(threads.map((thread) => thread.repoPath))
+    const threadsByRepo = Map.groupBy(threads, ({repoPath}) => repoPath);
+    const unlistedRepos = [
+        ...threadsByRepo.keys(),
+    ]
         .filter((repoPath) => !listedPaths.has(repoPath))
         .toSorted()
         .map((repoPath) => {
@@ -69,7 +70,7 @@ export function groupThreadsByRepo({
         ...unlistedRepos,
     ]
         .map((repo) => {
-            const repoThreads = findThreadsByRepo(repo.path).toSorted(
+            const repoThreads = (threadsByRepo.get(repo.path) || []).toSorted(
                 (first, second) => second.lastUserMessageAt - first.lastUserMessageAt,
             );
             return {
@@ -139,6 +140,7 @@ export enum TimelineEntryKind {
     Work = 'work',
     Notice = 'notice',
     QuestionAnswer = 'questionAnswer',
+    ShellCommand = 'shellCommand',
 }
 
 const timelineEntryKinds: Record<ThreadItemKind, TimelineEntryKind> = {
@@ -151,6 +153,7 @@ const timelineEntryKinds: Record<ThreadItemKind, TimelineEntryKind> = {
     [ThreadItemKind.Plan]: TimelineEntryKind.Work,
     [ThreadItemKind.Notice]: TimelineEntryKind.Notice,
     [ThreadItemKind.QuestionAnswer]: TimelineEntryKind.QuestionAnswer,
+    [ThreadItemKind.ShellCommand]: TimelineEntryKind.ShellCommand,
 };
 
 /** One row of the chat timeline. Only a work entry holds more than one item. */
@@ -248,6 +251,7 @@ const workSummaries: Record<ThreadItemKind, ((count: number) => string) | undefi
     [ThreadItemKind.AssistantMessage]: undefined,
     [ThreadItemKind.Notice]: undefined,
     [ThreadItemKind.QuestionAnswer]: undefined,
+    [ThreadItemKind.ShellCommand]: undefined,
     [ThreadItemKind.Reasoning](count) {
         return count === 1 ? 'Thought' : `Thought ×${count}`;
     },

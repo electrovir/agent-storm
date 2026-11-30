@@ -34,11 +34,11 @@ enum UsageSpeed {
 
 /// Tokens one model spent on one AI run, attributed to the plugin and place that ran it.
 model UsageRecord {
-  id               String        @id @default(cuid(2))
-  createdAt        DateTime      @default(now())
-  updatedAt        DateTime      @default(now()) @updatedAt
+  id               String          @id @default(cuid(2))
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @default(now()) @updatedAt
   /// Repeating a record with the same key replaces it rather than counting it twice.
-  dedupeKey        String        @unique
+  dedupeKey        String          @unique
   /// Epoch milliseconds.
   occurredAt       Float
   /// The server's local day of `occurredAt`, as YYYY-MM-DD, which the daily totals group by.
@@ -46,7 +46,7 @@ model UsageRecord {
   source           UsageSource
   provider         UsageProvider
   model            String
-  speed            UsageSpeed    @default(standard)
+  speed            UsageSpeed      @default(standard)
   inputTokens      Int
   outputTokens     Int
   cacheReadTokens  Int
@@ -56,13 +56,13 @@ model UsageRecord {
   /// Unset while no price is known for `model`.
   costUsd          Float?
   /// The cost came from public list prices rather than from the provider itself.
-  isCostEstimated  Boolean       @default(false)
+  isCostEstimated  Boolean         @default(false)
   /// A subscription plan paid for the tokens, so they cost nothing beyond the plan.
-  isPlanCovered    Boolean       @default(false)
+  isPlanCovered    Boolean         @default(false)
   authMethod       UsageAuthMethod @default(apiKey)
   /// The `KnownAuthMethod` that spent the tokens.
   authMethodKey    String
-  repoPath        String
+  repoPath         String
   folder           String
   threadId         String?
   prUrl            String?
@@ -75,19 +75,19 @@ model UsageRecord {
 
 /// One reading of a plan's rate-limit window.
 model PlanLimitSnapshot {
-  id          String        @id @default(cuid(2))
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @default(now()) @updatedAt
+  id            String        @id @default(cuid(2))
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @default(now()) @updatedAt
   /// Epoch milliseconds.
-  recordedAt  Float
-  provider    UsageProvider
+  recordedAt    Float
+  provider      UsageProvider
   /// The `KnownAuthMethod` whose plan this is.
   authMethodKey String
-  windowId    String
-  label       String
-  usedPercent Float
+  windowId      String
+  label         String
+  usedPercent   Float
   /// Epoch milliseconds.
-  resetsAt    Float?
+  resetsAt      Float?
 
   @@index([recordedAt])
 }
@@ -110,14 +110,28 @@ model ModelPriceChange {
 
 /// The latest reading of what a plan billed beyond its limits in the current billing period.
 model PlanOverageSpend {
-  id         String        @id @default(cuid(2))
-  createdAt  DateTime      @default(now())
-  updatedAt  DateTime      @default(now()) @updatedAt
-  provider   UsageProvider @unique
+  id            String        @id @default(cuid(2))
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @default(now()) @updatedAt
+  provider      UsageProvider
+  authMethodKey String        @unique
   /// Epoch milliseconds.
-  recordedAt Float
+  recordedAt    Float
   /// Starts again from zero with each billing period.
-  spentUsd   Float
+  spentUsd      Float
+}
+
+/// The latest reading of how many free resets of its limits a plan has left.
+model PlanResetCredits {
+  id             String        @id @default(cuid(2))
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @default(now()) @updatedAt
+  /// The `KnownAuthMethod` whose plan this is.
+  authMethodKey  String        @unique
+  provider       UsageProvider
+  /// Epoch milliseconds.
+  recordedAt     Float
+  availableCount Int
 }
 
 /// A login that spent tokens or has plan limits: an Agent Storm auth method or a provider's own login.

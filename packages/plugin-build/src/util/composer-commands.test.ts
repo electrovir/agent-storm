@@ -6,6 +6,8 @@ import {
     findComposerCompletionHint,
     insertComposerCommand,
     listComposerMenuCommands,
+    measureShellCommandPrefix,
+    parseShellCommand,
     splitComposerCommandMentions,
 } from './composer-commands.js';
 
@@ -277,6 +279,55 @@ describe(findComposerCompletionHint.name, () => {
                 },
                 command: createCommand('review', ComposerCommandKind.Command),
             }),
+        );
+    });
+});
+
+describe(parseShellCommand.name, () => {
+    it('reads the command after a leading `!`', () => {
+        assert.deepEquals(
+            [
+                '!ls -la',
+                '  ! git status ',
+                '!echo one\necho two',
+            ].map(parseShellCommand),
+            [
+                'ls -la',
+                'git status',
+                'echo one\necho two',
+            ],
+        );
+    });
+
+    it('ignores other messages and a bare `!`', () => {
+        assert.deepEquals(
+            [
+                'Run !ls',
+                '!',
+                '!   ',
+            ].map(parseShellCommand),
+            [
+                undefined,
+                undefined,
+                undefined,
+            ],
+        );
+    });
+});
+
+describe(measureShellCommandPrefix.name, () => {
+    it('counts through the leading `!`', () => {
+        assert.deepEquals(
+            [
+                '!ls',
+                '  !',
+                'say !hi',
+            ].map(measureShellCommandPrefix),
+            [
+                1,
+                3,
+                0,
+            ],
         );
     });
 });

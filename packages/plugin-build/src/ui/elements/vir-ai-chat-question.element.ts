@@ -13,6 +13,12 @@ import {
 } from 'vira';
 import {type ApprovalRequest, type UserQuestion} from '../../build-api.js';
 import {chatMarkdownStyles, renderChatMarkdown} from './markdown-styles.js';
+import {
+    listenToQuoteSelection,
+    quotePopoverStyles,
+    renderQuotePopover,
+    type QuoteSelection,
+} from './quote-selection.js';
 
 const chevronIcon = createSizedIcon(LucideChevronDownIcon, 14);
 const backIcon = createSizedIcon(LucideChevronLeftIcon, 14);
@@ -68,8 +74,9 @@ export function resolveQuestionAnswer(answer: QuestionAnswerDraft | undefined) {
 }
 
 /**
- * The question an agent waits on, docked above the composer. The composer types a custom answer,
- * and its send button moves to the next question or submits.
+ * The question an agent waits on, at the end of the thread above the composer. The composer types a
+ * custom answer, and its send button moves to the next question or submits. Selecting text in the
+ * question shows a button that emits it as `quoteRequested`.
  */
 export const VirAiChatQuestion = defineAppElement<{
     request: Readonly<ApprovalRequest>;
@@ -82,18 +89,40 @@ export const VirAiChatQuestion = defineAppElement<{
         optionToggled: defineElementEvent<Pick<UserQuestion, 'isMultiSelect'> & {label: string}>(),
         previousRequested: defineElementEvent<void>(),
         dismissed: defineElementEvent<void>(),
+        /** The selected question text. */
+        quoteRequested: defineElementEvent<string>(),
     },
     state() {
         return {
             /** The question the user collapsed, so the next one opens again. */
             collapsedQuestion: undefined as string | undefined,
+            quoteSelection: undefined as QuoteSelection | undefined,
+            removeSelectionListener() {},
         };
+    },
+    init({host, updateState}) {
+        updateState({
+            removeSelectionListener: listenToQuoteSelection({
+                host,
+                quotableSelector: '.question',
+                onChange(quoteSelection) {
+                    updateState({
+                        quoteSelection,
+                    });
+                },
+            }),
+        });
+    },
+    cleanup({state}) {
+        state.removeSelectionListener();
     },
     styles: css`
         ${chatMarkdownStyles}
+        ${quotePopoverStyles}
 
         :host {
             display: block;
+            position: relative;
             font-size: 14px;
             color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
         }
@@ -101,7 +130,6 @@ export const VirAiChatQuestion = defineAppElement<{
         .card {
             display: flex;
             flex-direction: column;
-            max-height: 50vh;
             box-sizing: border-box;
             border-radius: 16px;
             border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
@@ -194,10 +222,8 @@ export const VirAiChatQuestion = defineAppElement<{
         }
 
         .body {
-            overflow-y: auto;
             padding: 0 16px 8px 24px;
             overflow-wrap: anywhere;
-            scrollbar-width: thin;
         }
 
         .question {
@@ -534,6 +560,18 @@ export const VirAiChatQuestion = defineAppElement<{
                           </div>
                       `}
             </div>
+            ${state.quoteSelection
+                ? renderQuotePopover({
+                      quoteSelection: state.quoteSelection,
+                      onQuote(text) {
+                          dispatch(
+                              new events.quoteRequested({
+                                  detail: text,
+                              }),
+                          );
+                      },
+                  })
+                : nothing}
         `;
     },
 });

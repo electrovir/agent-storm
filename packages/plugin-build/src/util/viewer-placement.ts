@@ -23,21 +23,21 @@ export function findChatTab({
     tabLayouts: Readonly<Record<string, Readonly<SharedTabLayout>>>;
     threadId: string;
 }>) {
-    return getObjectTypedEntries(tabLayouts)
-        .map(
-            ([
+    for (const [
+        layoutKey,
+        layout,
+    ] of getObjectTypedEntries(tabLayouts)) {
+        const tabId = getObjectTypedValues(layout.tabs).find((tab) => {
+            return tab.kind === aiChatPaneId && tab.state?.threadId === threadId;
+        })?.id;
+        if (tabId) {
+            return {
                 layoutKey,
-                layout,
-            ]) => {
-                return {
-                    layoutKey,
-                    tabId: getObjectTypedValues(layout.tabs).find((tab) => {
-                        return tab.kind === aiChatPaneId && tab.state?.threadId === threadId;
-                    })?.id,
-                };
-            },
-        )
-        .find((chat): chat is {layoutKey: string; tabId: string} => !!chat.tabId);
+                tabId,
+            };
+        }
+    }
+    return undefined;
 }
 
 /** The top group of the layout's rightmost column. Undefined while the layout has one column. */

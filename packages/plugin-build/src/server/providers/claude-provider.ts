@@ -5,6 +5,7 @@ import {
     type CanUseTool,
     type McpServerStatus as ClaudeMcpServerStatus,
     type EffortLevel,
+    type FastModeDisabledReason,
     type HookCallback,
     type McpServerConfig,
     type PermissionMode,
@@ -19,7 +20,9 @@ import {check} from '@augment-vir/assert';
 import {arrayToObject, extractErrorMessage, wait, wrapInTry} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
-import {homedir} from 'node:os';
+import {mkdtemp, rm} from 'node:fs/promises';
+import {homedir, tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {
     assertValidShape,
     assertWrapValidShape,
@@ -29,6 +32,7 @@ import {
     optionalShape,
 } from 'object-shape-tester';
 import {
+    AiProvider,
     ApprovalDecision,
     AuthBilling,
     McpServerState,
@@ -42,6 +46,7 @@ import {
 import {parseReasoningEfforts} from '../../util/reasoning-effort.js';
 import {agentStormSkillsDir, claudePluginDir} from '../agent-storm-skills.js';
 import {agentToolServerName, agentToolTimeout} from '../agent-tool-server.js';
+import {providerAuthEnvNames} from '../auth-method-store.js';
 import {
     classifyClaudeCommands,
     dispatchClaudeSkillMentions,
@@ -65,6 +70,7 @@ import {
     type McpControl,
     type ProviderAdapter,
     type ProviderSink,
+    type SpeedTierCheck,
 } from './provider-session.js';
 
 /**
@@ -124,6 +130,77 @@ const claudeFastSpeedTiers: ProviderModel['speedTiers'] = [
         name: 'Fast',
     },
 ];
+
+/**
+ * Why Claude Code ran a fast request at standard speed, worded as Claude Code words it. `pending`
+ * isn't here: it only means Claude Code hasn't finished checking the account yet.
+ */
+const claudeFastModeProblems: Readonly<
+    Record<Exclude<FastModeDisabledReason, 'pending'>, SpeedTierCheck>
+> = {
+    free: {
+        problem: 'Fast mode requires a paid subscription.',
+        isLasting: true,
+    },
+    preference: {
+        problem: 'Fast mode has been disabled by your organization.',
+        isLasting: true,
+    },
+    extra_usage_disabled: {
+        problem: 'Fast mode requires usage credits. Turn on extra usage for this account.',
+        isLasting: true,
+    },
+    network_error: {
+        problem: 'Fast mode is unavailable due to network connectivity issues.',
+        isLasting: false,
+    },
+    unknown: {
+        problem: 'Fast mode is currently unavailable.',
+        isLasting: false,
+    },
+    not_first_party: {
+        problem: 'Fast mode is not available on this provider.',
+        isLasting: true,
+    },
+    disabled_by_env: {
+        problem: 'Fast mode is turned off by an environment variable.',
+        isLasting: true,
+    },
+    model_not_allowed: {
+        problem: "This model is not in your organization's allowed models for fast mode.",
+        isLasting: true,
+    },
+    sdk_opt_in_required: {
+        problem: 'Fast mode is not available in the Agent SDK.',
+        isLasting: true,
+    },
+};
+
+/**
+ * What a Claude Code result says about the fast mode its request asked for. Undefined while Claude
+ * Code is still checking the account.
+ */
+function readClaudeFastModeCheck({
+    fast_mode_state: fastModeState,
+    fast_mode_disabled_reason: disabledReason,
+}: Readonly<
+    Pick<Extract<SDKMessage, {type: 'result'}>, 'fast_mode_state' | 'fast_mode_disabled_reason'>
+>) {
+    if (fastModeState == undefined || disabledReason === 'pending') {
+        return undefined;
+    }
+    return fastModeState === 'on'
+        ? {
+              problem: undefined,
+              isLasting: true,
+          }
+        : fastModeState === 'cooldown'
+          ? {
+                problem: 'Fast mode is paused after a rate limit.',
+                isLasting: false,
+            }
+          : claudeFastModeProblems[disabledReason || 'unknown'];
+}
 
 /**
  * Older Claude versions. Claude Code lists only the current version of each family, so the version
@@ -463,11 +540,17 @@ async function waitForMcpServersToSettle({
 /**
  * The environment every Claude Code process gets. It turns off claude.ai connectors, so a session
  * loads only the MCP servers the CLI itself is configured with.
+ *
+ * It also skips Claude Code's guess at whether the account has fast mode. A plan login can't ask
+ * the API ahead of time, so Claude Code guesses from one flag in its global config, which any
+ * account's refusal turns off for every account. Skipped, it asks for fast mode and learns from the
+ * API's answer.
  */
 function createClaudeEnv(env: Readonly<Record<string, string>> | undefined) {
     return {
         ...(env || process.env),
         ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
+        CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK: '1',
     };
 }
 
@@ -687,6 +770,72 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             }
             return '';
         },
+        async checkSpeedTier({model, speedTier, env}) {
+            if (speedTier !== claudeFastSpeedTier) {
+                throw new Error(`Claude has no '${speedTier}' speed tier.`);
+            }
+            const claudeEnv = createClaudeEnv(env);
+            const configDir = await mkdtemp(join(tmpdir(), 'agent-storm-speed-check-'));
+            try {
+                const claudeQuery = query({
+                    prompt: 'ok',
+                    options: {
+                        cwd: configDir,
+                        /**
+                         * An empty config keeps Claude Code's account-wide fast mode flag out of
+                         * the answer, and keeps a refusal from turning off the user's own fast mode
+                         * setting. The CLI's own login is kept in its usual config, so only a login
+                         * from the environment can run there.
+                         */
+                        env: providerAuthEnvNames[AiProvider.Claude].some((name) => {
+                            return !!(env || process.env)[name];
+                        })
+                            ? {
+                                  ...claudeEnv,
+                                  CLAUDE_CONFIG_DIR: configDir,
+                              }
+                            : claudeEnv,
+                        ...(model
+                            ? {
+                                  model,
+                              }
+                            : {}),
+                        settings: {
+                            fastMode: true,
+                        },
+                        systemPrompt: 'Reply with ok.',
+                        tools: [],
+                        maxTurns: 1,
+                        persistSession: false,
+                        settingSources: [],
+                        strictMcpConfig: true,
+                    },
+                });
+                for await (const message of claudeQuery) {
+                    if (message.type !== 'result') {
+                        continue;
+                    }
+                    if (message.subtype !== 'success') {
+                        throw new Error(
+                            message.errors.join('\n') || `Claude stopped: ${message.subtype}.`,
+                        );
+                    } else if (message.is_error) {
+                        throw new Error(message.result || 'Claude failed to reply.');
+                    }
+                    const fastModeCheck = readClaudeFastModeCheck(message);
+                    if (!fastModeCheck) {
+                        throw new Error("Claude didn't say whether fast mode works.");
+                    }
+                    return fastModeCheck;
+                }
+                throw new Error('Claude ended without replying.');
+            } finally {
+                await rm(configDir, {
+                    recursive: true,
+                    force: true,
+                });
+            }
+        },
         async readAuthBilling({cwd, env}) {
             /**
              * `claude auth status` reports this gateway token as `oauth_token`, as it does a
@@ -746,6 +895,12 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             }
             const state = {
                 runtimeMode,
+                speedTier,
+                /**
+                 * The fast mode problem the thread last showed, so each turn that runs at standard
+                 * speed for the same reason doesn't repeat it.
+                 */
+                reportedFastModeProblem: undefined as string | undefined,
                 /** The id of the message the stream events currently belong to. */
                 streamMessageId: '',
                 /** How many content blocks each message's `assistant` messages have carried. */
@@ -1137,7 +1292,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                             await sink.setStatus(ThreadStatus.Running);
                         }
                     } else if (message.subtype === 'mirror_error') {
-                        await sink.addNotice(`Saving the transcript failed: ${message.error}`);
+                        await sink.addErrorNotice(`Saving the transcript failed: ${message.error}`);
                     }
                 } else if (message.type === 'stream_event') {
                     await handleStreamEvent(message.event);
@@ -1152,6 +1307,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     await handleToolResults(message.message.content);
                 } else if (message.type === 'result') {
                     state.isReplying = false;
+                    await reportFastModeProblem(message);
                     /**
                      * A failed request, such as one for a model that doesn't exist, ends with a
                      * `success` result flagged `is_error`.
@@ -1171,7 +1327,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     } else {
                         /** An `is_error` success already showed its error as an assistant message. */
                         if (message.subtype !== 'success') {
-                            await sink.addNotice(
+                            await sink.addErrorNotice(
                                 message.errors.join('\n') || `Claude stopped: ${message.subtype}.`,
                             );
                         }
@@ -1197,6 +1353,36 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         sink.releaseSession();
                     }
                 }
+            }
+
+            /**
+             * Claude Code quietly retries a rejected fast request at standard speed and keeps the
+             * session there, so the thread would otherwise still look fast.
+             */
+            async function reportFastModeProblem(
+                result: Parameters<typeof readClaudeFastModeCheck>[0],
+            ) {
+                if (state.speedTier !== claudeFastSpeedTier) {
+                    state.reportedFastModeProblem = undefined;
+                    return;
+                }
+                const fastModeCheck = readClaudeFastModeCheck(result);
+                if (!fastModeCheck) {
+                    return;
+                }
+                if (
+                    fastModeCheck.problem &&
+                    fastModeCheck.problem !== state.reportedFastModeProblem
+                ) {
+                    await sink.addErrorNotice(
+                        `${fastModeCheck.problem} Replies run at standard speed.`,
+                    );
+                }
+                state.reportedFastModeProblem = fastModeCheck.problem;
+                await sink.reportSpeedTierCheck({
+                    ...fastModeCheck,
+                    speedTier: claudeFastSpeedTier,
+                });
             }
 
             async function handleStreamEvent(
@@ -1328,7 +1514,9 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                      */
                     const wasIdle = state.isSettled && !state.isReplying;
                     if (!state.isStopped && !wasIdle) {
-                        await sessionSink.addNotice(`Claude failed: ${extractErrorMessage(error)}`);
+                        await sessionSink.addErrorNotice(
+                            `Claude failed: ${extractErrorMessage(error)}`,
+                        );
                         await sessionSink.setStatus(ThreadStatus.Failed);
                     }
                 } finally {
@@ -1466,6 +1654,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     await claudeQuery.setPermissionMode(claudePermissionModes[newRuntimeMode]);
                 },
                 async setModel(settings) {
+                    state.speedTier = settings.speedTier;
                     await claudeQuery.setModel(settings.model || undefined);
                     await claudeQuery.applyFlagSettings({
                         fastMode: settings.speedTier === claudeFastSpeedTier,

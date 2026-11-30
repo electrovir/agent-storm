@@ -22,6 +22,14 @@ export const modelDefaultShape = defineShape({
 
 export type ModelDefault = typeof modelDefaultShape.runtimeType;
 
+/** The background threads whose model and auth the Settings modal sets. */
+export const pluginThreadModelLabels: Readonly<
+    Record<ThreadOrigin.Review | ThreadOrigin.Watch, string>
+> = {
+    [ThreadOrigin.Review]: 'Manual review model',
+    [ThreadOrigin.Watch]: 'Watch mode model',
+};
+
 const modelDefaultsShape = defineShape({
     global: nullableShape(modelDefaultShape),
     /** Keyed by repo path. A worktree uses its repo's. */

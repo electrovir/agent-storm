@@ -1,9 +1,11 @@
-import {defaultSettings} from '@agent-storm/common';
+import {defaultSettings, ThreadOrigin} from '@agent-storm/common';
 import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {convertDuration} from 'date-vir';
-import {AiProvider, providerLoginAuthMethodId} from '../build-api.js';
+import {AiProvider, AuthMethodKind, AuthScope} from '../build-api.js';
 import {
+    filterUsableAuthMethods,
+    findLoginAuthMethod,
     listAuthMethodCandidates,
     pickAuthMethodId,
     readAuthDefaults,
@@ -20,6 +22,11 @@ const defaults: AuthDefaults = {
     folders: {
         '/repos/personal': {
             [AiProvider.Claude]: 'personal-plan',
+        },
+    },
+    origins: {
+        [ThreadOrigin.Review]: {
+            [AiProvider.Claude]: 'review-plan',
         },
     },
 };
@@ -47,7 +54,6 @@ describe(readAuthDefaults.name, () => {
 
 describe(pickAuthMethodId.name, () => {
     const claudeIds = [
-        providerLoginAuthMethodId,
         'work-key',
         'personal-plan',
     ];
@@ -64,6 +70,7 @@ describe(pickAuthMethodId.name, () => {
                         folder: '/repos/other',
                         provider: AiProvider.Claude,
                         threadAuthMethodId,
+                        origin: undefined,
                     }),
                     availableIds: claudeIds,
                 });
@@ -80,10 +87,30 @@ describe(pickAuthMethodId.name, () => {
                     folder: '/repos/personal',
                     provider: AiProvider.Claude,
                     threadAuthMethodId: undefined,
+                    origin: undefined,
                 }),
                 availableIds: claudeIds,
             }),
             'personal-plan',
+        );
+    });
+
+    it("prefers the origin's default over the folder's", () => {
+        assert.strictEquals(
+            pickAuthMethodId({
+                candidateIds: listAuthMethodCandidates({
+                    defaults,
+                    folder: '/repos/personal',
+                    provider: AiProvider.Claude,
+                    threadAuthMethodId: undefined,
+                    origin: ThreadOrigin.Review,
+                }),
+                availableIds: [
+                    ...claudeIds,
+                    'review-plan',
+                ],
+            }),
+            'review-plan',
         );
     });
 
@@ -162,6 +189,113 @@ describe(skipSpentPlans.name, () => {
                 'team',
                 'backup',
             ]),
+        );
+    });
+});
+
+describe(filterUsableAuthMethods.name, () => {
+    const authMethods = [
+        {
+            id: 'everywhere',
+            kind: AuthMethodKind.ClaudeApiKey,
+            scopes: undefined,
+        },
+        {
+            id: 'bots-only',
+            kind: AuthMethodKind.ClaudeApiKey,
+            scopes: [
+                AuthScope.Bots,
+            ],
+        },
+        {
+            id: 'codex',
+            kind: AuthMethodKind.CodexApiKey,
+            scopes: undefined,
+        },
+    ];
+
+    it("keeps the provider's methods allowed in the scope, or all of them without one", () => {
+        assert.deepEquals(
+            [
+                AuthScope.Build,
+                AuthScope.Bots,
+                undefined,
+            ].map((scope) => {
+                return filterUsableAuthMethods({
+                    authMethods,
+                    provider: AiProvider.Claude,
+                    scope,
+                }).map(({id}) => id);
+            }),
+            [
+                [
+                    'everywhere',
+                ],
+                [
+                    'everywhere',
+                    'bots-only',
+                ],
+                [
+                    'everywhere',
+                    'bots-only',
+                ],
+            ],
+        );
+    });
+});
+
+describe(findLoginAuthMethod.name, () => {
+    const authMethods = [
+        {
+            id: 'team',
+            fallbackAuthMethodId: 'backup',
+            planLimitResetsAt:
+                Date.now() +
+                convertDuration(
+                    {
+                        minutes: 1,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds,
+        },
+        {
+            id: 'backup',
+            fallbackAuthMethodId: undefined,
+            planLimitResetsAt: undefined,
+        },
+    ];
+
+    it("logs in with a spent plan's fallback, or with the first method when none match", () => {
+        assert.deepEquals(
+            [
+                findLoginAuthMethod({
+                    candidateIds: [
+                        undefined,
+                        'deleted',
+                        'team',
+                    ],
+                    authMethods,
+                })?.id,
+                findLoginAuthMethod({
+                    candidateIds: [
+                        'deleted',
+                    ],
+                    authMethods: authMethods.toReversed(),
+                })?.id,
+                findLoginAuthMethod({
+                    candidateIds: [
+                        'team',
+                    ],
+                    authMethods: authMethods.slice(0, 0),
+                })?.id,
+            ],
+            [
+                'backup',
+                'backup',
+                undefined,
+            ],
         );
     });
 });

@@ -46,6 +46,18 @@ describe(buildContextHandoff.name, () => {
             items: [
                 {
                     kind: ThreadItemKind.UserMessage,
+                    text: 'Earliest request.',
+                },
+                {
+                    kind: ThreadItemKind.AssistantMessage,
+                    text: ' \t\u00A0\n',
+                },
+                {
+                    kind: ThreadItemKind.ToolCall,
+                    text: 'Skipped tool call.',
+                },
+                {
+                    kind: ThreadItemKind.UserMessage,
                     text: `old ${'a'.repeat(40_000)}`,
                 },
                 {
@@ -55,7 +67,8 @@ describe(buildContextHandoff.name, () => {
             ],
             text: 'Next.',
         });
-        assert.isTrue(handoff.includes('1 older messages are left out.'));
+        assert.isTrue(handoff.includes('2 older messages are left out.'));
+        assert.isFalse(handoff.includes('Earliest request.'));
         assert.isFalse(handoff.includes('old '));
         assert.isTrue(handoff.includes('new '));
     });
@@ -100,5 +113,21 @@ describe(buildContextHandoff.name, () => {
             handoff.endsWith('Keep the recent requirement.\n\nUser message:\nCurrent request.'),
         );
         assert.isFalse(handoff.includes('Earlier request.'));
+    });
+
+    it('skips a split emoji when clipping the latest message', () => {
+        const prefix = '[User]\n';
+        const tail = 'x'.repeat(64_000 - prefix.length - 1);
+        const handoff = buildContextHandoff({
+            items: [
+                {
+                    kind: ThreadItemKind.UserMessage,
+                    text: `🙂${tail}`,
+                },
+            ],
+            text: 'Next.',
+        });
+
+        assert.isTrue(handoff.endsWith(`${prefix}${tail}\n\nUser message:\nNext.`));
     });
 });

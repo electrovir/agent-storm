@@ -124,6 +124,34 @@ describe(groupThreadsByRepo.name, () => {
             ],
         );
     });
+
+    it('groups threads with a blank repo path once', () => {
+        const threads = [
+            createThread({
+                id: 'first',
+                repoPath: '',
+            }),
+            createThread({
+                id: 'second',
+                repoPath: '',
+            }),
+        ];
+        assert.deepEquals(
+            groupThreadsByRepo({
+                repos: [],
+                threads,
+            }),
+            [
+                {
+                    repo: {
+                        path: '',
+                        name: '',
+                    },
+                    threads,
+                },
+            ],
+        );
+    });
 });
 
 describe(upsertThread.name, () => {

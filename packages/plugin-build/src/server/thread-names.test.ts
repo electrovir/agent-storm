@@ -1,14 +1,58 @@
 // cspell:word shouldnt
 
 import {assert} from '@augment-vir/assert';
+import {createArray} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {ThreadItemKind} from '../build-api.js';
 import {
     createThreadTitle,
+    createThreadTitlePrompt,
     createWorktreeName,
     isPlaceholderWorktreeName,
     parseGeneratedTabName,
     parseGeneratedTitle,
 } from './thread-names.js';
+
+describe(createThreadTitlePrompt.name, () => {
+    it('keeps the first message and the last six nonempty messages in order', () => {
+        const first = {
+            kind: ThreadItemKind.UserMessage,
+            text: 'First request.',
+        };
+        const prompt = createThreadTitlePrompt({
+            items: [
+                {
+                    kind: ThreadItemKind.Command,
+                    text: 'Unquoted command',
+                },
+                first,
+                ...createArray(8, (index) => {
+                    return {
+                        kind: ThreadItemKind.AssistantMessage,
+                        text: `Reply ${index}.`,
+                    };
+                }),
+                {
+                    kind: ThreadItemKind.UserMessage,
+                    text: '\n  \t',
+                },
+                first,
+            ],
+        });
+        assert.deepEquals(
+            Array.from(prompt.matchAll(/<(?:user|assistant)>\n([^\n]+)/g), (match) => match[1]),
+            [
+                'First request.',
+                'Reply 3.',
+                'Reply 4.',
+                'Reply 5.',
+                'Reply 6.',
+                'Reply 7.',
+                'First request.',
+            ],
+        );
+    });
+});
 
 describe(createThreadTitle.name, () => {
     it('uses the first non-empty line', () => {

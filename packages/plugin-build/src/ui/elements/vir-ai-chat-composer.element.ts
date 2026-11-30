@@ -41,6 +41,7 @@ import {
 } from 'vira';
 import {
     type AiProvider,
+    type AuthScope,
     type ComposerCommand,
     type ReasoningEffort,
     type RuntimeMode,
@@ -50,6 +51,7 @@ import {
     findComposerCompletionHint,
     insertComposerCommand,
     listComposerMenuCommands,
+    measureShellCommandPrefix,
     splitComposerCommandMentions,
 } from '../../util/composer-commands.js';
 import {type composerShortcutActions} from '../../util/composer-shortcuts.js';
@@ -139,7 +141,7 @@ export const VirAiChatComposer = defineAppElement<{
     history: ReadonlyArray<string>;
     placeholder: string;
     isRunning: boolean;
-    /** While a send or stop is in flight. */
+    /** Disables Send, Stop, and Archive, including their keyboard shortcuts. */
     isBusy: boolean;
     /** Shows the archive button beside send. */
     canArchive: boolean;
@@ -158,6 +160,10 @@ export const VirAiChatComposer = defineAppElement<{
     runtimeMode: RuntimeMode;
     /** As the auth picker's `candidateIds`. */
     authCandidateIds: ReadonlyArray<string | undefined>;
+    /** The tab whose threads the auth pickers offer methods for. */
+    authScope: AuthScope;
+    /** Unset for a draft. */
+    threadId: string | undefined;
     /** Whether the thread this message creates starts as a priority. Unset hides the flag button. */
     isPriority: boolean | undefined;
     /**
@@ -179,6 +185,8 @@ export const VirAiChatComposer = defineAppElement<{
               isEnabled: boolean;
           }>
         | undefined;
+    /** Whether `!` starts a shell command, which needs a thread to run in. */
+    canRunShell: boolean;
     /** For the plan usage's reset times. */
     hourCycle: HourCycle | undefined;
 }>()({
@@ -191,8 +199,8 @@ export const VirAiChatComposer = defineAppElement<{
         archiveRequested: defineElementEvent<void>(),
         modelChange: defineElementEvent<ModelSelection>(),
         runtimeModeChange: defineElementEvent<RuntimeMode>(),
-        /** An auth method's id, or `providerLoginAuthMethodId`. */
-        authMethodChange: defineElementEvent<string>(),
+        /** Undefined to follow the folder's or global default. */
+        authMethodChange: defineElementEvent<string | undefined>(),
         priorityChange: defineElementEvent<boolean>(),
         filesPicked: defineElementEvent<ReadonlyArray<File>>(),
         textPasted: defineElementEvent<string>(),
@@ -336,18 +344,44 @@ export const VirAiChatComposer = defineAppElement<{
             &.replacing textarea {
                 caret-color: transparent;
             }
+
+            &.shell {
+                & textarea,
+                & .highlights {
+                    font-family: monospace;
+                }
+
+                & .highlights {
+                    color: inherit;
+                }
+
+                & textarea {
+                    color: transparent;
+                    caret-color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+                }
+
+                & .shell-marker {
+                    color: ${viraThemeByKeys.red.foreground.body.foreground.value};
+                    font-weight: bold;
+                }
+            }
         }
 
         textarea,
         .highlights {
             box-sizing: border-box;
             width: 100%;
-            padding: 14px 16px 8px;
+            padding: 12px 14px 6px;
             font: inherit;
-            font-size: 14px;
+            font-size: 16px;
             white-space: pre-wrap;
             overflow-wrap: break-word;
             overflow-y: auto;
+
+            @media (min-width: 640px) {
+                padding: 14px 16px 8px;
+                font-size: 14px;
+            }
         }
 
         .highlights {
@@ -370,8 +404,12 @@ export const VirAiChatComposer = defineAppElement<{
             position: relative;
             display: block;
             field-sizing: content;
-            min-height: 3.5em;
+            min-height: 2em;
             max-height: 208px;
+
+            @media (min-width: 640px) {
+                min-height: 3.5em;
+            }
             color: inherit;
             background: none;
             border: none;
@@ -533,18 +571,17 @@ export const VirAiChatComposer = defineAppElement<{
             isOlder: boolean;
         }>) {
             const caret = textarea.selectionStart;
+            const nextIndex = (state.historyIndex ?? inputs.history.length) + (isOlder ? -1 : 1);
             if (
                 inputs.questionAction ||
+                nextIndex < 0 ||
+                nextIndex > inputs.history.length ||
                 textarea.selectionEnd !== caret ||
                 !isCaretOnEdgeLine({
                     textarea,
                     isTop: isOlder,
                 })
             ) {
-                return false;
-            }
-            const nextIndex = (state.historyIndex ?? inputs.history.length) + (isOlder ? -1 : 1);
-            if (nextIndex < 0 || nextIndex > inputs.history.length) {
                 return false;
             }
             const isDraft = nextIndex === inputs.history.length;
@@ -597,7 +634,13 @@ export const VirAiChatComposer = defineAppElement<{
             caret: state.caret,
             isFocused: state.isFocused,
         });
-        const trigger = caretTrigger.isDismissed ? undefined : caretTrigger.trigger;
+        const shellPrefixLength =
+            inputs.questionAction || !inputs.canRunShell
+                ? 0
+                : measureShellCommandPrefix(inputs.text);
+        /** A shell command's paths would open the menu, and it has no commands to complete. */
+        const trigger =
+            shellPrefixLength || caretTrigger.isDismissed ? undefined : caretTrigger.trigger;
         const menuCommands =
             trigger && inputs.commands
                 ? listComposerMenuCommands({
@@ -865,19 +908,27 @@ export const VirAiChatComposer = defineAppElement<{
         }
 
         /**
-         * A message box can't color part of its text, so while the hint shows, the box's text turns
-         * transparent and the highlights draw it instead, with the hint replacing the typed word.
+         * A message box can't color part of its text, so while the hint or a shell command's `!`
+         * shows, the box's text turns transparent and the highlights draw it instead, with the hint
+         * replacing the typed word.
          */
         const highlights = [
-            ...(completionHint && trigger
+            ...(shellPrefixLength
                 ? [
-                      ...renderHighlights(inputs.text.slice(0, trigger.rangeStart)),
-                      completionHint.kept,
+                      inputs.text.slice(0, shellPrefixLength - 1),
                       // prettier-ignore
-                      html`<span class="completion-hint">${completionHint.completion}</span>`,
-                      ...renderHighlights(inputs.text.slice(trigger.rangeEnd)),
+                      html`<span class="shell-marker">!</span>`,
+                      inputs.text.slice(shellPrefixLength),
                   ]
-                : renderHighlights(inputs.text)),
+                : completionHint && trigger
+                  ? [
+                        ...renderHighlights(inputs.text.slice(0, trigger.rangeStart)),
+                        completionHint.kept,
+                        // prettier-ignore
+                        html`<span class="completion-hint">${completionHint.completion}</span>`,
+                        ...renderHighlights(inputs.text.slice(trigger.rangeEnd)),
+                    ]
+                  : renderHighlights(inputs.text)),
             /** Gives a trailing newline its own line, as the message box does. */
             ' ',
         ];
@@ -944,6 +995,7 @@ export const VirAiChatComposer = defineAppElement<{
                         editor: true,
                         previewing: !!completionHint,
                         replacing: completionHint?.isTypedWordKept === false,
+                        shell: !!shellPrefixLength,
                     })}
                 >
                     <div class="highlights" aria-hidden="true">${highlights}</div>
@@ -1150,6 +1202,9 @@ export const VirAiChatComposer = defineAppElement<{
                             model: inputs.model,
                             effort: inputs.effort,
                             speedTier: inputs.speedTier,
+                            authCandidateIds: inputs.authCandidateIds,
+                            authScope: inputs.authScope,
+                            threadId: inputs.threadId,
                             isDisabled: inputs.isBusy,
                         })}
                             ${listen(VirAiChatModelPicker.events.modelChange, (event) => {
@@ -1163,14 +1218,23 @@ export const VirAiChatComposer = defineAppElement<{
                         <${VirAiChatAuthPicker.assign({
                             provider: inputs.provider,
                             candidateIds: inputs.authCandidateIds,
+                            authScope: inputs.authScope,
                             isDisabled: inputs.isBusy,
                             showsPlanUsage: true,
                             hourCycle: inputs.hourCycle,
+                            unsetLabel: 'Use default',
                         })}
                             ${listen(VirAiChatAuthPicker.events.authMethodChange, (event) => {
                                 dispatch(
                                     new events.authMethodChange({
                                         detail: event.detail,
+                                    }),
+                                );
+                            })}
+                            ${listen(VirAiChatAuthPicker.events.authMethodUnset, () => {
+                                dispatch(
+                                    new events.authMethodChange({
+                                        detail: undefined,
                                     }),
                                 );
                             })}

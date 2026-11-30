@@ -153,6 +153,7 @@ export const claudeApprovalKinds: Readonly<Record<ThreadItemKind, ApprovalKind>>
     [ThreadItemKind.ToolCall]: ApprovalKind.Permission,
     [ThreadItemKind.Plan]: ApprovalKind.Permission,
     [ThreadItemKind.Notice]: ApprovalKind.Permission,
+    [ThreadItemKind.ShellCommand]: ApprovalKind.Permission,
     [ThreadItemKind.QuestionAnswer]: ApprovalKind.Permission,
 };
 

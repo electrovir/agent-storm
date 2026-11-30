@@ -6,6 +6,7 @@ import {extractErrorMessage, filterMap} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {buildPluginId, ThreadOrigin, type buildApi, type Thread} from '../build-api.js';
 import {buildClient} from './build-client.js';
+import {collapsedRepoPaths} from './build-local-db.client.js';
 import {buildMemory} from './build-memory.js';
 import {findPathName, upsertThread, type ThreadRepo} from './thread-timeline.js';
 
@@ -26,9 +27,13 @@ export function createBuildState() {
         buildMemory.draftRepoPath.write(value);
     });
     return {
-        /** Every thread that isn't archived. Undefined until the first list loads. */
+        collapsedRepoPaths,
+        /** Active sidebar threads. Live updates can fill this before the first full list loads. */
         threads: new Observable<ReadonlyArray<Readonly<Thread>> | undefined>({
             defaultValue: undefined,
+        }),
+        hasLoadedInitialThreads: new Observable<boolean>({
+            defaultValue: false,
         }),
         /** Every `ThreadOrigin.SideChat` thread that isn't archived. */
         sideChats: new Observable<ReadonlyArray<Readonly<Thread>>>({
@@ -55,6 +60,9 @@ export function createBuildState() {
         loadError: new Observable<string | undefined>({
             defaultValue: undefined,
         }),
+        archivedLoadError: new Observable<string | undefined>({
+            defaultValue: undefined,
+        }),
         /** The checkout the new-thread composer starts its thread in. */
         draftRepoPath,
         /**
@@ -68,6 +76,8 @@ export function createBuildState() {
 }
 
 export type BuildState = ReturnType<typeof createBuildState>;
+
+export type ActiveThreadLists = Pick<BuildState, 'threads' | 'sideChats' | 'paneThreads'>;
 
 /** The Build activity's state. Undefined while the plugin is off. */
 export function findBuildState({activityStates}: Readonly<Pick<AppContext, 'activityStates'>>) {
@@ -256,6 +266,7 @@ export async function loadThreads(state: Readonly<BuildState>) {
                   ]),
         );
         state.loadError.setValue(undefined);
+        state.hasLoadedInitialThreads.setValue(true);
     } catch (error) {
         if (pendingThreadLoads.get(state) === changedThreadIds) {
             state.loadError.setValue(extractErrorMessage(error));
@@ -282,13 +293,14 @@ export async function loadArchivedThreads(state: Readonly<BuildState>) {
                     changedThreadIds,
                 }),
             );
+            state.archivedLoadError.setValue(undefined);
         }
     } catch (error) {
         if (
             state.archivedThreads.value &&
             pendingArchivedThreadLoads.get(state) === changedThreadIds
         ) {
-            state.loadError.setValue(extractErrorMessage(error));
+            state.archivedLoadError.setValue(extractErrorMessage(error));
         }
     } finally {
         if (pendingArchivedThreadLoads.get(state) === changedThreadIds) {
@@ -334,10 +346,43 @@ export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread
 
 /** Finds a thread in the state's list or, while the sidebar shows them, among archived threads. */
 export function findStateThread(state: Readonly<BuildState>, threadId: string) {
-    return [
-        ...(state.threads.value || []),
-        ...(state.archivedThreads.value || []),
-    ].find((thread) => thread.id === threadId);
+    function matchesThread(thread: Readonly<Thread>) {
+        return thread.id === threadId;
+    }
+    return (
+        state.threads.value?.find(matchesThread) || state.archivedThreads.value?.find(matchesThread)
+    );
+}
+
+export function findBuildRedirect({
+    subPaths,
+    state,
+}: Readonly<{subPaths: ReadonlyArray<string>; state: Readonly<BuildState>}>) {
+    const [firstSubPath] = subPaths;
+    const isUnknownThread =
+        !!firstSubPath &&
+        firstSubPath !== newThreadSubPath &&
+        state.hasLoadedInitialThreads.value &&
+        !findStateThread(state, firstSubPath);
+    return subPaths.length > 1 ||
+        (firstSubPath === newThreadSubPath && !state.draftRepoPath.value) ||
+        isUnknownThread
+        ? []
+        : undefined;
+}
+
+export function findActiveThread(
+    {threads, sideChats, paneThreads}: Readonly<ActiveThreadLists>,
+    threadId: string,
+) {
+    function matchesThread(thread: Readonly<Thread>) {
+        return thread.id === threadId;
+    }
+    return (
+        threads.value?.find(matchesThread) ||
+        sideChats.value.find(matchesThread) ||
+        paneThreads.value.find(matchesThread)
+    );
 }
 
 /** Drops one thread from the state's list, such as one archived or one that failed to create. */

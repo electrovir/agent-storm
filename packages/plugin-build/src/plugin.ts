@@ -3,6 +3,10 @@ import {getObjectTypedValues} from '@augment-vir/common';
 import {buildPluginId} from './build-api.js';
 import {buildNotificationTypes} from './notification-types.js';
 import {aiChatPane} from './ui/elements/ai-chat-pane.js';
+import {
+    authMethodsOnboardingStep,
+    backgroundAuthOnboardingStep,
+} from './ui/elements/auth-methods-onboarding-step.js';
 import {buildActivity} from './ui/elements/build-activity.js';
 import {
     aiChatSettingsSection,
@@ -32,6 +36,10 @@ export const buildPlugin = definePlugin({
         folderSettingsSection,
         authDefaultsSettingsSection,
         reviewModelSettingsSection,
+    ],
+    onboardingSteps: [
+        authMethodsOnboardingStep,
+        backgroundAuthOnboardingStep,
     ],
     shortcutActions: getObjectTypedValues(composerShortcutActions),
     notificationTypes: getObjectTypedValues(buildNotificationTypes),

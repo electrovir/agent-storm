@@ -12,6 +12,7 @@ import {ThreadOrigin, threadShape, type buildApi} from '../build-api.js';
 import {
     createBuildState,
     describeArchiveLoss,
+    findBuildRedirect,
     loadArchivedThreads,
     loadThreads,
     markThreadArchived,
@@ -33,7 +34,7 @@ async function withThreadListResponse({
     response,
     test,
 }: Readonly<{
-    response: PluginCallResponse<typeof buildApi, 'listThreads' | 'listArchivedThreads'>;
+    response: PluginCallResponse<typeof buildApi, 'listThreads' | 'listArchivedThreads'> | Error;
     test: () => Promise<void>;
 }>) {
     const originalFetch = globalThis.fetch;
@@ -60,9 +61,13 @@ async function withThreadListResponse({
                               role: UserRole.Admin,
                           },
                       }
-                    : {
-                          response,
-                      },
+                    : response instanceof Error
+                      ? {
+                            errorMessage: response.message,
+                        }
+                      : {
+                            response,
+                        },
             ),
         );
     };
@@ -117,8 +122,36 @@ describe(loadThreads.name, () => {
                 const loading = loadThreads(state);
                 storeThread(state, updated);
                 markThreadArchived(state, archived.id);
+                const redirectWhileLoading = findBuildRedirect({
+                    state,
+                    subPaths: [
+                        unchanged.id,
+                    ],
+                });
                 await loading;
 
+                assert.deepEquals(
+                    {
+                        redirectWhileLoading,
+                        loadedThreadRedirect: findBuildRedirect({
+                            state,
+                            subPaths: [
+                                unchanged.id,
+                            ],
+                        }),
+                        archivedThreadRedirect: findBuildRedirect({
+                            state,
+                            subPaths: [
+                                archived.id,
+                            ],
+                        }),
+                    },
+                    {
+                        redirectWhileLoading: undefined,
+                        loadedThreadRedirect: undefined,
+                        archivedThreadRedirect: [],
+                    },
+                );
                 assert.deepEquals(state.threads.value, [
                     unchanged,
                     updated,
@@ -133,6 +166,43 @@ describe(loadThreads.name, () => {
 });
 
 describe(loadArchivedThreads.name, () => {
+    it('clears the archive load error on retry while keeping the active thread load error', async () => {
+        const state = createBuildState();
+        const activeError = 'The active thread list is unavailable.';
+        const archiveError = 'The archived thread list is unavailable.';
+        state.loadError.setValue(activeError);
+        state.archivedThreads.setValue([]);
+
+        await withThreadListResponse({
+            response: new Error(archiveError),
+            async test() {
+                await loadArchivedThreads(state);
+            },
+        });
+        const firstArchiveError = state.archivedLoadError.value;
+        await withThreadListResponse({
+            response: {
+                threads: [],
+            },
+            async test() {
+                await loadArchivedThreads(state);
+            },
+        });
+
+        assert.deepEquals(
+            {
+                firstArchiveError,
+                archiveErrorAfterRetry: state.archivedLoadError.value,
+                activeErrorAfterRetry: state.loadError.value,
+            },
+            {
+                firstArchiveError: archiveError,
+                archiveErrorAfterRetry: undefined,
+                activeErrorAfterRetry: activeError,
+            },
+        );
+    });
+
     it('keeps archive and restore changes received during a list request', async () => {
         const state = createBuildState();
         const archived = {

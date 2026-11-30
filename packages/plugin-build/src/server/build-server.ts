@@ -11,10 +11,10 @@ import {
     type HostedProcessAttachment,
     type PluginCallHandlers,
 } from '@agent-storm/core/server';
+import {readClaudePlanLimits} from '@agent-storm/plugin-usage/src/server/claude-plan-limits.js';
 import {
     type PlanLimits,
     UsageAuthMethod,
-    UsageProvider,
     UsageSource,
 } from '@agent-storm/plugin-usage/src/usage-api.js';
 import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
@@ -25,9 +25,11 @@ import {
     createCuid2,
     extractErrorMessage,
     log,
+    type MaybePromise,
     omitObjectKeys,
     type PartialWithUndefined,
     removeDuplicates,
+    retry,
     wrapPromiseInTimeout,
 } from '@augment-vir/common';
 import {gitTimeout, hasErrorCode, normalizePath, runCommand, tracePerfSpan} from 'agent-storm-util';
@@ -49,16 +51,20 @@ import {
     ApprovalDecision,
     ApprovalKind,
     type ApprovalRequest,
+    AuthBilling,
     AuthMethodKind,
     authMethodKinds,
+    authScopesByOrigin,
     buildApi,
+    BuildOnboardingStep,
     busyThreadStatuses,
     type ComposerCommand,
     isTabName,
+    PlanResetOutcome,
     providerLabels,
-    providerLoginAuthMethodId,
     type ProviderModel,
     RuntimeMode,
+    type ThreadItem,
     ThreadItemKind,
     ThreadItemStatus,
     ThreadOrigin,
@@ -69,11 +75,12 @@ import {
     usageProviders,
 } from '../build-api.js';
 import {
+    filterUsableAuthMethods,
+    findLoginAuthMethod,
+    isBackgroundAuthPicked,
     isPlanSpent,
     listAuthMethodCandidates,
-    pickAuthMethodId,
     readAuthDefaults,
-    skipSpentPlans,
 } from '../util/auth-default-settings.js';
 import {
     type ModelDefault,
@@ -83,13 +90,30 @@ import {
 import {claudePluginName} from './agent-storm-skills.js';
 import {findToolCallerOwner, startAgentToolServer} from './agent-tool-server.js';
 import {agentToolInstructions, agentTools} from './agent-tools.js';
-import {openAuthMethodStore, providerAuthEnvNames} from './auth-method-store.js';
+import {
+    openAuthMethodStore,
+    providerAuthEnvNames,
+    type StoredAuthMethod,
+} from './auth-method-store.js';
 import {openBuildDatabase} from './build-database.js';
 import {convertBuildV1Worktrees} from './build-v1-conversion.js';
 import {checkChatImage, readChatImage} from './chat-images.js';
+import {startClaudeMcpLoginSync} from './claude-mcp-logins.js';
+import {
+    createClaudePlanHomeEnv,
+    removeClaudePlanHome,
+    runClaudePlanLogin,
+} from './claude-plan-login.js';
 import {createClaudeSessionStore} from './claude-session-store.js';
-import {runClaudeSetupToken} from './claude-setup-token.js';
-import {readClaudeTokenPlanLimits} from './claude-token-plan-limits.js';
+import {createCliUpdates} from './cli-updates.js';
+import {
+    findSharedCodexHome,
+    linkCodexPlanHome,
+    readCodexPlanHomeLimits,
+    redeemCodexPlanHomeResetCredit,
+    removeCodexPlanHome,
+    runCodexPlanSignIn,
+} from './codex-plan-login.js';
 import {buildContextHandoff, handoffMessageKinds} from './context-handoff.js';
 import {readFolderEnv} from './folder-env.js';
 import {openListingCache} from './listing-cache.js';
@@ -98,6 +122,7 @@ import {type PluginLaunch} from './plugin-launch.js';
 import {createClaudeProvider} from './providers/claude-provider.js';
 import {codexProvider} from './providers/codex-provider.js';
 import {
+    filterStringEnv,
     type McpControl,
     type ProviderAdapter,
     type ProviderProcessHost,
@@ -108,6 +133,7 @@ import {
 import {buildResumeMessage} from './resume-message.js';
 import {resolveReviewSkill} from './review-skill.js';
 import {readUpload, saveUpload} from './save-upload.js';
+import {openSpeedTierProblemStore} from './speed-tier-problem-store.js';
 import {
     createThreadTitle,
     createThreadTitlePrompt,
@@ -119,6 +145,7 @@ import {
 } from './thread-names.js';
 import {createThreadNotifier} from './thread-notifications.js';
 import {askUserRequestIdPrefix, createThreadStore, interruptedTurnNotice} from './thread-store.js';
+import {addShellCommandContext, runUserShellCommand} from './user-shell.js';
 import {readViewerFile} from './viewer-file.js';
 import {createVoiceCalls} from './voice-call.js';
 
@@ -168,6 +195,22 @@ const usageSources: Readonly<Record<ThreadOrigin, UsageSource>> = {
     [ThreadOrigin.SelfImprove]: UsageSource.Build,
     [ThreadOrigin.Bot]: UsageSource.Build,
 };
+
+const usageAuthMethods: Readonly<Record<AuthBilling, UsageAuthMethod>> = {
+    [AuthBilling.ClaudePlan]: UsageAuthMethod.Plan,
+    [AuthBilling.ClaudeApiKey]: UsageAuthMethod.ApiKey,
+    [AuthBilling.CodexPlan]: UsageAuthMethod.Plan,
+    [AuthBilling.CodexApiKey]: UsageAuthMethod.ApiKey,
+};
+
+/** A kind without a `secretHint` gets its secret only from signing in. */
+function assertSecretCanBePasted(kind: AuthMethodKind) {
+    if (!authMethodKinds[kind].secretHint) {
+        throw new Error(
+            `A ${providerLabels[authMethodKinds[kind].provider]} ${authMethodKinds[kind].label} can only be added by signing in.`,
+        );
+    }
+}
 
 async function isFolderMissing(folder: string) {
     return await stat(folder).then(
@@ -236,56 +279,67 @@ export default definePluginServer({
                     );
                 });
         });
-        const hostedProcessIds = await host.listHostedProcessIds().catch((error: unknown) => {
-            log.warning(
-                `Listing AI Chat processes in the daemon failed: ${extractErrorMessage(error)}`,
+        /** Threads whose process the daemon still names with the legacy prefix. Mutated in place. */
+        const legacyProcessThreadIds = new Set<string>();
+        /**
+         * Settles the work a restart interrupted against the daemon's surviving processes. When the
+         * process list is unavailable, recovery is deferred and `isDeferred` is true.
+         */
+        async function settleInterruptedThreads() {
+            const hostedProcessIds = await retry(1, () => host.listHostedProcessIds()).catch(
+                (error: unknown) => {
+                    log.warning(
+                        `Listing AI Chat processes in the daemon failed. Interrupted work recovery is deferred. ${extractErrorMessage(error)}`,
+                    );
+                    return undefined;
+                },
             );
-            return [];
-        });
-        /** Threads whose process the daemon still names with the legacy prefix. */
-        const legacyProcessThreadIds = new Set(
             readPrefixedThreadIds({
-                processIds: hostedProcessIds,
+                processIds: hostedProcessIds ?? [],
                 prefix: legacyHostedProcessIdPrefix,
-            }),
-        );
-        const liveThreadIds = [
-            ...readPrefixedThreadIds({
-                processIds: hostedProcessIds,
-                prefix: hostedProcessIdPrefix,
-            }),
-            ...legacyProcessThreadIds,
-        ];
-        const busyThreads = await store.settleInterruptedWork({
-            liveThreadIds,
-        });
+            }).forEach((threadId) => legacyProcessThreadIds.add(threadId));
+            const liveThreadIds = [
+                ...readPrefixedThreadIds({
+                    processIds: hostedProcessIds ?? [],
+                    prefix: hostedProcessIdPrefix,
+                }),
+                ...legacyProcessThreadIds,
+            ];
+            return {
+                isDeferred: !hostedProcessIds,
+                liveThreadIds,
+                busyThreads: await store.settleInterruptedWork({
+                    liveThreadIds: hostedProcessIds ? liveThreadIds : undefined,
+                }),
+            };
+        }
+        const settledThreads = await settleInterruptedThreads();
         const stopFolderPrListener = host.listenToFolderPrChanges((folder) => {
             threadNotifier.observeFolder(folder);
         });
-        try {
-            const [
-                groups,
-                folders,
-            ] = await Promise.all([
-                store.listActiveThreadGroups(),
-                host.listFolders().catch((error: unknown) => {
+        const [
+            threads,
+            folders,
+        ] = await Promise.all([
+            store.listNotificationThreads().catch((error: unknown) => {
+                log.warning(
+                    `Reading threads for notifications failed: ${extractErrorMessage(error)}`,
+                );
+                return [];
+            }),
+            Promise.resolve()
+                .then(() => host.listFolderPrStatuses())
+                .catch((error: unknown) => {
                     log.warning(
                         `Reading folders for notifications failed: ${extractErrorMessage(error)}`,
                     );
                     return [];
                 }),
-            ]);
-            threadNotifier.seed({
-                threads: [
-                    ...groups.threads,
-                    ...groups.sideChats,
-                    ...groups.paneThreads,
-                ],
-                folders,
-            });
-        } catch (error) {
-            log.warning(`Reading threads for notifications failed: ${extractErrorMessage(error)}`);
-        }
+        ]);
+        threadNotifier.seed({
+            threads,
+            folders,
+        });
         /** Not awaited: reading the worktrees' transcripts can take a while. */
         convertBuildV1Worktrees({
             prismaClient,
@@ -307,21 +361,29 @@ export default definePluginServer({
         };
         const listingCache = await openListingCache(dataDir);
         const authMethodStore = openAuthMethodStore(dataDir);
+        const speedTierProblemStore = await openSpeedTierProblemStore(dataDir);
 
-        /** Gives the Usage plugin the saved auth methods' names, which it shows their usage under. */
+        function emitSpeedTierProblems() {
+            emit('speedTierProblemsChanged', {
+                speedTierProblems: speedTierProblemStore.list(),
+            });
+        }
+
+        /**
+         * Gives the Usage plugin the saved auth methods' names and colors, which it shows their
+         * usage under.
+         */
         async function syncUsageAuthMethods() {
             try {
                 const usageExports = await waitForPlugin(usageExportsKey);
                 await usageExports?.syncSavedAuthMethods(
-                    (await authMethodStore.list()).map(({id, name, kind}) => {
+                    (await authMethodStore.list()).map(({id, name, kind, color}) => {
                         return {
                             id,
                             name,
+                            color: color || undefined,
                             provider: usageProviders[authMethodKinds[kind].provider],
-                            authMethod:
-                                kind === AuthMethodKind.ClaudeOauthToken
-                                    ? UsageAuthMethod.Plan
-                                    : UsageAuthMethod.ApiKey,
+                            authMethod: usageAuthMethods[authMethodKinds[kind].billing],
                         };
                     }),
                 );
@@ -332,18 +394,41 @@ export default definePluginServer({
             }
         }
 
+        const authMethodRefreshes = {
+            isStopped: false,
+            timers: new Map<number, ReturnType<typeof setTimeout>>(),
+        };
+
         async function emitAuthMethods() {
+            const authMethods = await authMethodStore.list();
+            if (authMethodRefreshes.isStopped) {
+                return;
+            }
             emit('authMethodsChanged', {
-                authMethods: await authMethodStore.list(),
+                authMethods,
             });
             void syncUsageAuthMethods();
         }
 
         /** So pickers stop showing a fallback once its plan's limit resets. */
         function emitAuthMethodsAt(epochMilliseconds: number) {
-            setTimeout(() => {
-                void emitAuthMethods();
-            }, epochMilliseconds - Date.now());
+            if (
+                authMethodRefreshes.isStopped ||
+                authMethodRefreshes.timers.has(epochMilliseconds)
+            ) {
+                return;
+            }
+            authMethodRefreshes.timers.set(
+                epochMilliseconds,
+                setTimeout(() => {
+                    authMethodRefreshes.timers.delete(epochMilliseconds);
+                    emitAuthMethods().catch(() => {
+                        if (!authMethodRefreshes.isStopped) {
+                            log.warning('Refreshing saved logins after a plan limit reset failed.');
+                        }
+                    });
+                }, epochMilliseconds - Date.now()),
+            );
         }
 
         void authMethodStore.list().then(
@@ -360,56 +445,137 @@ export default definePluginServer({
 
         void syncUsageAuthMethods();
 
-        /** Each Claude plan token's latest plan usage, by auth method id. Mutated in place. */
-        const tokenPlanLimits = new Map<string, PlanLimits>();
-        /** Each token's reading in progress, by auth method id. Mutated in place. */
-        const tokenPlanReads = new Map<string, Promise<PlanLimits>>();
-        /**
-         * Each token's reading waiting out the gap between readings, by auth method id. Mutated in
-         * place.
-         */
-        const tokenPlanReadTimers = new Map<string, ReturnType<typeof setTimeout>>();
+        /** The user's own login-shell environment, which saved plan logins run in. */
+        async function readUserEnv() {
+            return (await readFolderEnv(homedir())) || process.env;
+        }
 
-        async function readTokenPlanLimitsNow(authMethodId: string) {
+        /** Reads the plan usage of each kind of saved auth method that bills a plan. */
+        const savedPlanLimitReaders: Readonly<
+            Record<
+                AuthMethodKind,
+                | ((authMethod: Readonly<StoredAuthMethod>) => Promise<
+                      Pick<
+                          PlanLimits,
+                          'planName' | 'windows' | 'resetCreditCount' | 'resetCredits'
+                      > & {
+                          /**
+                           * What the plan billed beyond its limits this billing period, when it
+                           * says.
+                           */
+                          overageSpentUsd?: number | undefined;
+                      }
+                  >)
+                | undefined
+            >
+        > = {
+            [AuthMethodKind.ClaudeApiKey]: undefined,
+            async [AuthMethodKind.ClaudePlan]({secret}) {
+                const timeout = {
+                    seconds: 60,
+                } as const satisfies AnyDuration;
+                return await wrapPromiseInTimeout(
+                    timeout,
+                    readClaudePlanLimits({
+                        /** Ends the read's Claude process when it hangs past the timeout. */
+                        signal: AbortSignal.timeout(
+                            convertDuration(timeout, {
+                                milliseconds: true,
+                            }).milliseconds,
+                        ),
+                        cwd: dataDir,
+                        env: createClaudePlanHomeEnv({
+                            env: await readUserEnv(),
+                            planHome: secret,
+                        }),
+                    }),
+                );
+            },
+            [AuthMethodKind.CodexApiKey]: undefined,
+            async [AuthMethodKind.CodexPlan]({secret}) {
+                return await readCodexPlanHomeLimits({
+                    env: await readUserEnv(),
+                    planHome: secret,
+                });
+            },
+        };
+        /** Each saved plan login's latest plan usage, by auth method id. Mutated in place. */
+        const planLoginLimits = new Map<
+            string,
+            Readonly<{
+                readId: number;
+                planLimits: PlanLimits;
+            }>
+        >();
+        const planLoginReadIds = {
+            lastStarted: 0,
+        };
+        /** Each plan login's reading in progress, by auth method id. Mutated in place. */
+        const planLoginReads = new Map<string, Promise<PlanLimits>>();
+        /**
+         * Each plan login's reading waiting out the gap between readings, by auth method id.
+         * Mutated in place.
+         */
+        const planLoginReadTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+        async function readPlanLoginLimitsNow(authMethodId: string) {
+            const readId = ++planLoginReadIds.lastStarted;
             const checkedAt = Date.now();
-            const authMethod = (await authMethodStore.listWithSecrets()).find(
-                ({id}) => id === authMethodId,
-            );
-            if (authMethod?.kind !== AuthMethodKind.ClaudeOauthToken) {
-                throw new Error('Only a saved Claude plan token has plan usage to read.');
+            const authMethod = await authMethodStore.findWithSecret(authMethodId);
+            const readPlanLimits = authMethod && savedPlanLimitReaders[authMethod.kind];
+            if (!authMethod || !readPlanLimits) {
+                throw new Error('Only a saved plan login has plan usage to read.');
             }
-            const planLimits: PlanLimits = await readClaudeTokenPlanLimits(authMethod.secret).then(
-                (windows) => {
+            const provider = usageProviders[authMethodKinds[authMethod.kind].provider];
+            const latest = planLoginLimits.get(authMethodId)?.planLimits;
+            const {planLimits, overageSpentUsd} = await readPlanLimits(authMethod).then(
+                ({overageSpentUsd, ...reading}) => {
                     return {
-                        provider: UsageProvider.Claude,
-                        authMethodKey: authMethodId,
-                        planName: undefined,
-                        windows,
-                        problem: undefined,
-                        checkedAt,
+                        planLimits: {
+                            ...reading,
+                            provider,
+                            authMethodKey: authMethodId,
+                            resetCreditCount: reading.resetCreditCount ?? latest?.resetCreditCount,
+                            resetCredits: reading.resetCredits ?? latest?.resetCredits,
+                            problem: undefined,
+                            checkedAt,
+                        } satisfies PlanLimits,
+                        overageSpentUsd,
                     };
                 },
                 (error: unknown) => {
                     return {
-                        provider: UsageProvider.Claude,
-                        authMethodKey: authMethodId,
-                        planName: undefined,
-                        windows: tokenPlanLimits.get(authMethodId)?.windows || [],
-                        problem: extractErrorMessage(error),
-                        checkedAt,
+                        planLimits: {
+                            provider,
+                            authMethodKey: authMethodId,
+                            planName: latest?.planName,
+                            windows: latest?.windows || [],
+                            resetCreditCount: latest?.resetCreditCount,
+                            resetCredits: latest?.resetCredits,
+                            problem: extractErrorMessage(error),
+                            checkedAt,
+                        } satisfies PlanLimits,
+                        overageSpentUsd: undefined,
                     };
                 },
             );
-            /** The token was replaced or deleted while its usage was being read. */
-            const isTokenUnchanged = (await authMethodStore.listWithSecrets()).some(
+            /** The saved login was replaced or deleted while its usage was being read. */
+            const isSecretUnchanged = (await authMethodStore.listWithSecrets()).some(
                 ({id, secret}) => {
                     return id === authMethodId && secret === authMethod.secret;
                 },
             );
-            if (!isTokenUnchanged) {
-                return planLimits;
+            if (!isSecretUnchanged) {
+                throw new Error('The saved login changed while reading its plan usage.');
             }
-            tokenPlanLimits.set(authMethodId, planLimits);
+            const current = planLoginLimits.get(authMethodId);
+            if (current && current.readId > readId) {
+                return current.planLimits;
+            }
+            planLoginLimits.set(authMethodId, {
+                readId,
+                planLimits,
+            });
             emit('authPlanLimitsChanged', {
                 authMethodId,
                 planLimits,
@@ -419,22 +585,23 @@ export default definePluginServer({
                     await usageExports?.recordSavedPlanLimits({
                         savedAuthMethodId: authMethodId,
                         planLimits,
+                        overageSpentUsd,
                     });
                 })
                 .catch((error: unknown) => {
                     log.warning(
-                        `Giving the Usage plugin a plan token's limits failed: ${extractErrorMessage(error)}`,
+                        `Giving the Usage plugin a plan login's limits failed: ${extractErrorMessage(error)}`,
                     );
                 });
             return planLimits;
         }
 
         /**
-         * Answers from the token's latest reading while it is younger than `maxAge`, and joins a
-         * reading in progress instead of starting another.
+         * Answers from the plan login's latest reading while it is younger than `maxAge`, and joins
+         * a reading in progress instead of starting another.
          */
-        async function readTokenPlanLimits(authMethodId: string, maxAge: Readonly<AnyDuration>) {
-            const latest = tokenPlanLimits.get(authMethodId);
+        async function readPlanLoginLimits(authMethodId: string, maxAge: Readonly<AnyDuration>) {
+            const latest = planLoginLimits.get(authMethodId)?.planLimits;
             if (
                 latest &&
                 Date.now() - latest.checkedAt <
@@ -445,63 +612,233 @@ export default definePluginServer({
                 return latest;
             }
             const reading =
-                tokenPlanReads.get(authMethodId) || readTokenPlanLimitsNow(authMethodId);
-            tokenPlanReads.set(authMethodId, reading);
+                planLoginReads.get(authMethodId) || readPlanLoginLimitsNow(authMethodId);
+            planLoginReads.set(authMethodId, reading);
             try {
                 return await reading;
             } finally {
-                tokenPlanReads.delete(authMethodId);
+                if (planLoginReads.get(authMethodId) === reading) {
+                    planLoginReads.delete(authMethodId);
+                }
             }
         }
 
-        const minTokenPlanReadGap = {
+        const minPlanLoginReadGap = {
             milliseconds: 60_000,
         } as const satisfies AnyDuration;
 
-        /** Reads the token's plan usage again soon. Calls close together share one reading. */
-        function scheduleTokenPlanRead(authMethodId: string) {
-            if (tokenPlanReadTimers.has(authMethodId)) {
+        /** Reads the plan login's plan usage again soon. Calls close together share one reading. */
+        function schedulePlanLoginRead(authMethodId: string) {
+            if (planLoginReadTimers.has(authMethodId)) {
                 return;
             }
-            tokenPlanReadTimers.set(
+            planLoginReadTimers.set(
                 authMethodId,
                 setTimeout(
                     async () => {
-                        tokenPlanReadTimers.delete(authMethodId);
+                        planLoginReadTimers.delete(authMethodId);
                         try {
-                            await readTokenPlanLimits(authMethodId, minTokenPlanReadGap);
+                            await readPlanLoginLimits(authMethodId, minPlanLoginReadGap);
                         } catch (error) {
                             log.warning(
-                                `Reading a Claude plan token's usage failed: ${extractErrorMessage(error)}`,
+                                `Reading a saved plan login's usage failed: ${extractErrorMessage(error)}`,
                             );
                         }
                     },
                     Math.max(
                         0,
-                        (tokenPlanLimits.get(authMethodId)?.checkedAt || 0) +
-                            minTokenPlanReadGap.milliseconds -
+                        (planLoginLimits.get(authMethodId)?.planLimits.checkedAt || 0) +
+                            minPlanLoginReadGap.milliseconds -
                             Date.now(),
                     ),
                 ),
             );
         }
 
-        function forgetTokenPlanLimits(authMethodId: string) {
-            tokenPlanLimits.delete(authMethodId);
-            clearTimeout(tokenPlanReadTimers.get(authMethodId));
-            tokenPlanReadTimers.delete(authMethodId);
+        /**
+         * Reading the usage of a saved plan login spends nothing of its plan, so each one is kept
+         * current without waiting for a thread or window to ask.
+         */
+        async function readFreePlanLimits() {
+            const authMethods = await authMethodStore.list().catch(
+                /** The calls that need the list report a file that doesn't parse. */
+                () => [],
+            );
+            await Promise.all(
+                authMethods
+                    .filter(({kind}) => savedPlanLimitReaders[kind])
+                    .map(async ({id}) => {
+                        await readPlanLoginLimits(id, {
+                            minutes: 4,
+                        }).catch((error: unknown) => {
+                            log.warning(
+                                `Reading a saved plan login's usage failed: ${extractErrorMessage(error)}`,
+                            );
+                        });
+                    }),
+            );
         }
 
+        const freePlanReadInterval = setInterval(
+            readFreePlanLimits,
+            convertDuration(
+                {
+                    minutes: 5,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds,
+        );
+        void readFreePlanLimits();
+
+        const claudeMcpLoginSync = startClaudeMcpLoginSync({
+            async readEnv() {
+                return await readUserEnv();
+            },
+            async listPlanHomes() {
+                return (
+                    await authMethodStore.listWithSecrets().catch(
+                        /** The calls that need the list report a file that doesn't parse. */
+                        () => [],
+                    )
+                )
+                    .filter(({kind}) => kind === AuthMethodKind.ClaudePlan)
+                    .map(({secret}) => secret);
+            },
+        });
+
+        function forgetPlanLoginLimits(authMethodId: string) {
+            planLoginLimits.delete(authMethodId);
+            planLoginReads.delete(authMethodId);
+            clearTimeout(planLoginReadTimers.get(authMethodId));
+            planLoginReadTimers.delete(authMethodId);
+        }
+
+        /** Starts the sign-in of each kind Agent Storm can sign in for. */
+        const planSignInStarters: Readonly<
+            Record<
+                AuthMethodKind,
+                | ((env: Readonly<Record<string, string | undefined>>) => Readonly<{
+                      signInUrl: Promise<string>;
+                      /** The new auth method's secret. */
+                      secret: Promise<string>;
+                      sendCode(code: string): MaybePromise<void>;
+                      /** Also drops a finished sign-in's secret. */
+                      stop(): void;
+                  }>)
+                | undefined
+            >
+        > = {
+            [AuthMethodKind.ClaudeApiKey]: undefined,
+            [AuthMethodKind.ClaudePlan](env) {
+                return runClaudePlanLogin({
+                    env,
+                    dataDir,
+                });
+            },
+            [AuthMethodKind.CodexApiKey]: undefined,
+            [AuthMethodKind.CodexPlan](env) {
+                return runCodexPlanSignIn({
+                    env,
+                    dataDir,
+                });
+            },
+        };
+        /** Deletes the folder of each kind whose secret is a folder Agent Storm made. */
+        const planHomeRemovers: Readonly<
+            Record<AuthMethodKind, ((planHome: string) => Promise<void>) | undefined>
+        > = {
+            [AuthMethodKind.ClaudeApiKey]: undefined,
+            async [AuthMethodKind.ClaudePlan](planHome) {
+                await removeClaudePlanHome({
+                    env: await readUserEnv(),
+                    dataDir,
+                    planHome,
+                });
+            },
+            [AuthMethodKind.CodexApiKey]: undefined,
+            async [AuthMethodKind.CodexPlan](planHome) {
+                await removeCodexPlanHome({
+                    dataDir,
+                    planHome,
+                });
+            },
+        };
+        /** Readies the folder of each kind whose secret is a folder, before a thread uses it. */
+        const planHomePreparers: Readonly<
+            Record<AuthMethodKind, ((planHome: string) => Promise<void>) | undefined>
+        > = {
+            [AuthMethodKind.ClaudeApiKey]: undefined,
+            async [AuthMethodKind.ClaudePlan]() {
+                /** Claude reads its MCP logins once, as it starts. */
+                await claudeMcpLoginSync.syncNow();
+            },
+            [AuthMethodKind.CodexApiKey]: undefined,
+            async [AuthMethodKind.CodexPlan](planHome) {
+                await linkCodexPlanHome({
+                    sharedHome: findSharedCodexHome(),
+                    planHome,
+                });
+            },
+        };
         /**
-         * Each `claude setup-token` that is running or holds a token not yet added, by sign-in
-         * session id. Mutated in place.
+         * Each sign-in that is running or holds a secret not yet added, by sign-in session id.
+         * Mutated in place.
          */
-        const setupTokenRuns = new Map<string, ReturnType<typeof runClaudeSetupToken>>();
+        const planSignInRuns = new Map<
+            string,
+            Readonly<{
+                kind: AuthMethodKind;
+                run: ReturnType<NonNullable<(typeof planSignInStarters)[AuthMethodKind]>>;
+            }>
+        >();
         /**
          * Each provider's models, listed once per process. Calls answer from the listing cache
          * meanwhile. A failed listing is dropped so the next call retries.
          */
         const modelLists = new Map<AiProvider, Promise<ProviderModel[]>>();
+        function readModelListing(provider: AiProvider) {
+            const existing = modelLists.get(provider);
+            if (existing) {
+                return existing;
+            }
+            const listing = tracePerfSpan(`${provider} listModels`, () => {
+                return providers[provider].listModels({
+                    cwd: tempDir,
+                });
+            });
+            modelLists.set(provider, listing);
+            void listing.then(
+                (models) => {
+                    if (modelLists.get(provider) === listing) {
+                        listingCache.saveModels(provider, models);
+                    }
+                },
+                () => {
+                    if (modelLists.get(provider) === listing) {
+                        modelLists.delete(provider);
+                    }
+                },
+            );
+            return listing;
+        }
+        const cliUpdateTracker = createCliUpdates({
+            providers,
+            onChange(cliUpdates) {
+                emit('cliUpdatesChanged', {
+                    cliUpdates,
+                });
+            },
+            async onUpdated(provider) {
+                /** The saved listing came from the CLI before it updated. */
+                modelLists.delete(provider);
+                emit('modelsChanged', {
+                    provider,
+                    models: await readModelListing(provider),
+                });
+            },
+        });
         /**
          * Each provider's commands and skills in each folder, by `provider:cwd`. Kept only briefly,
          * so a skill the user just added shows up. A failed read is dropped so the next call
@@ -633,6 +970,7 @@ export default definePluginServer({
                         await addNotice({
                             threadId,
                             text: extractErrorMessage(error),
+                            isError: true,
                         });
                     }
                 });
@@ -645,12 +983,17 @@ export default definePluginServer({
             return turnIds.get(threadId) || '';
         }
 
-        async function addNotice({threadId, text}: Readonly<{threadId: string; text: string}>) {
+        async function addNotice({
+            threadId,
+            text,
+            isError,
+        }: Readonly<{threadId: string; text: string; isError?: boolean | undefined}>) {
             await store.putItem(
                 store.notice({
                     threadId,
                     turnId: readTurnId(threadId),
                     text,
+                    isError,
                 }),
             );
         }
@@ -1002,8 +1345,8 @@ export default definePluginServer({
                         .findSessionDetails(threadId)
                         .then(resolveAuthMethod)
                         .then((authMethod) => {
-                            if (authMethod?.kind === AuthMethodKind.ClaudeOauthToken) {
-                                scheduleTokenPlanRead(authMethod.id);
+                            if (authMethod && savedPlanLimitReaders[authMethod.kind]) {
+                                schedulePlanLoginRead(authMethod.id);
                             }
                         })
                         .catch((error: unknown) => {
@@ -1034,12 +1377,35 @@ export default definePluginServer({
                         });
                     }
                 },
-                async addNotice(text) {
+                async addErrorNotice(text) {
                     if (isCurrent()) {
                         await addNotice({
                             threadId,
                             text,
+                            isError: true,
                         });
+                    }
+                },
+                async reportSpeedTierCheck({speedTier, ...check}) {
+                    try {
+                        const authMethod = await resolveAuthMethod(
+                            await store.findSessionDetails(threadId),
+                        );
+                        if (
+                            authMethod &&
+                            (await speedTierProblemStore.record({
+                                provider,
+                                authMethodId: authMethod.id,
+                                speedTier,
+                                check,
+                            }))
+                        ) {
+                            emitSpeedTierProblems();
+                        }
+                    } catch (error) {
+                        log.warning(
+                            `Saving thread ${threadId}'s speed tier check failed: ${extractErrorMessage(error)}`,
+                        );
                     }
                 },
                 endSession() {
@@ -1153,46 +1519,36 @@ export default definePluginServer({
 
         /**
          * The saved auth method the thread logs in with, or the fallback it switched to while its
-         * plan is spent. Undefined for the provider's own login.
+         * plan is spent. Undefined when the provider has no saved method.
          */
         async function resolveAuthMethod({
             provider,
             repoPath,
             authMethodId,
+            origin,
         }: Readonly<
             Pick<
                 Awaited<ReturnType<typeof store.findSessionDetails>>,
-                'provider' | 'repoPath' | 'authMethodId'
+                'provider' | 'repoPath' | 'authMethodId' | 'origin'
             >
         >) {
-            const authMethods = (await authMethodStore.listWithSecrets()).filter(
-                ({kind}) => authMethodKinds[kind].provider === provider,
-            );
-            const resolvedId = pickAuthMethodId({
+            return findLoginAuthMethod({
                 candidateIds: listAuthMethodCandidates({
                     defaults: readAuthDefaults(await host.loadSettings()),
                     folder: repoPath,
                     provider,
                     threadAuthMethodId: authMethodId || undefined,
+                    origin,
                 }),
-                availableIds: [
-                    providerLoginAuthMethodId,
-                    ...authMethods.map(({id}) => id),
-                ],
+                authMethods: filterUsableAuthMethods({
+                    authMethods: await authMethodStore.listWithSecrets(),
+                    provider,
+                    scope: authScopesByOrigin[origin],
+                }),
             });
-            const authMethod = authMethods.find(({id}) => id === resolvedId);
-            return authMethod
-                ? skipSpentPlans({
-                      authMethod,
-                      authMethods,
-                  }) || authMethod
-                : undefined;
         }
 
-        /**
-         * The variables that log a provider in with the auth method. Undefined for the provider's
-         * own login.
-         */
+        /** The variables that log a provider in with the auth method. Undefined without one. */
         function toAuthEnv(authMethod: Awaited<ReturnType<typeof resolveAuthMethod>>) {
             return authMethod
                 ? {
@@ -1225,7 +1581,7 @@ export default definePluginServer({
             if (hasSession) {
                 await addNotice({
                     threadId,
-                    text: `Restarted ${providerLabels[details.provider]} to log in with this thread's current auth method.`,
+                    text: 'Restarted agent for new auth method.',
                 });
             }
         }
@@ -1237,6 +1593,10 @@ export default definePluginServer({
                 return await existing;
             }
             const details = await store.findSessionDetails(threadId);
+            const sessionStartedDuringRead = sessions.get(threadId);
+            if (sessionStartedDuringRead) {
+                return await sessionStartedDuringRead;
+            }
             const session: {current?: Promise<ProviderSession>} = {};
             /** AI Session panes get per-folder variables (such as direnv's) from their shell. */
             session.current = Promise.all([
@@ -1249,6 +1609,9 @@ export default definePluginServer({
                     ownerEnv,
                     authMethod,
                 ]) => {
+                    if (authMethod) {
+                        await planHomePreparers[authMethod.kind]?.(authMethod.secret);
+                    }
                     const authEnv = toAuthEnv(authMethod);
                     const launchEnv = {
                         ...details.pluginLaunch?.env,
@@ -1272,9 +1635,16 @@ export default definePluginServer({
                         ...authEnv,
                         ...ownerEnv,
                     };
+                    const hasOwnerAuth = providerAuthEnvNames[details.provider].some(
+                        (name) => name in launchEnv,
+                    );
+                    if (!authMethod && !hasOwnerAuth) {
+                        throw new Error(
+                            `Add a ${providerLabels[details.provider]} auth method to log in with.`,
+                        );
+                    }
                     const authBilling =
-                        authMethod &&
-                        !providerAuthEnvNames[details.provider].some((name) => name in launchEnv)
+                        authMethod && !hasOwnerAuth
                             ? authMethodKinds[authMethod.kind].billing
                             : await providers[details.provider].readAuthBilling({
                                   cwd: details.cwd,
@@ -1462,7 +1832,7 @@ export default definePluginServer({
         }
 
         /**
-         * Marks the plan token the thread's process logs in with spent until `resetsAt`. When the
+         * Marks the plan login the thread's process logs in with spent until `resetsAt`. When the
          * thread's fallback chain has a plan that isn't spent, a reply that failed at the limit
          * restarts on that plan and continues, and one that finished on extra usage switches at the
          * thread's next message.
@@ -1502,10 +1872,13 @@ export default definePluginServer({
                             milliseconds: true,
                         },
                     ).milliseconds;
-            await authMethodStore.markPlanSpent({
-                id: spent.id,
+            const isCurrentLogin = await authMethodStore.setPlanLimitResetsAt({
+                authMethod: spent,
                 resetsAt: spentUntil,
             });
+            if (!isCurrentLogin) {
+                return;
+            }
             await emitAuthMethods();
             emitAuthMethodsAt(spentUntil);
             const fallback = await resolveAuthMethod(details);
@@ -1822,25 +2195,34 @@ export default definePluginServer({
             /** Only between turns may the provider restart, since a restart ends the turn. */
             isNewTurn: boolean;
         }>) {
-            if (isNewTurn) {
-                await releaseOutdatedAuth(threadId);
-            }
-            /** A provider starting without a conversation to resume hasn't seen the thread so far. */
-            const earlierItems =
-                sessions.has(threadId) ||
-                (await store.findSessionDetails(threadId)).providerSessionId
-                    ? []
-                    : await store.readConversationMessages({
-                          threadId,
-                          kinds: handoffMessageKinds,
-                          beforeOrder: order,
-                      });
-            /** Ends with `text` itself, after any earlier messages. */
-            const handoff = buildContextHandoff({
-                items: earlierItems,
-                text,
-            });
             try {
+                if (isNewTurn) {
+                    await releaseOutdatedAuth(threadId);
+                }
+                /**
+                 * A provider starting without a conversation to resume hasn't seen the thread so
+                 * far.
+                 */
+                const earlierItems =
+                    sessions.has(threadId) ||
+                    (await store.findSessionDetails(threadId)).providerSessionId
+                        ? []
+                        : await store.readConversationMessages({
+                              threadId,
+                              kinds: handoffMessageKinds,
+                              beforeOrder: order,
+                          });
+                /** Ends with `text` itself, after any earlier messages. */
+                const handoff = buildContextHandoff({
+                    items: earlierItems,
+                    text: addShellCommandContext({
+                        commands: await store.readUnsentShellCommands({
+                            threadId,
+                            beforeOrder: order,
+                        }),
+                        text,
+                    }),
+                });
                 await (
                     await ensureSession(threadId)
                 ).send({
@@ -1851,6 +2233,7 @@ export default definePluginServer({
                 await addNotice({
                     threadId,
                     text: extractErrorMessage(error),
+                    isError: true,
                 });
                 await store.updateThread(threadId, {
                     status: ThreadStatus.Failed,
@@ -1897,6 +2280,63 @@ export default definePluginServer({
             );
         }
 
+        /**
+         * Shows the command in the thread right away and streams its output there while it runs in
+         * the background.
+         */
+        async function runShellCommand({
+            threadId,
+            command,
+        }: Readonly<{
+            threadId: string;
+            command: string;
+        }>) {
+            const {status, cwd} = await store.findThread(threadId);
+            const providerItemId = `shell-${randomUUID()}`;
+            /** A command run between turns would otherwise stretch the last turn's time to its end. */
+            const turnId = busyThreadStatuses[status] ? readTurnId(threadId) : '';
+            async function putShellItem(update: Readonly<Pick<ThreadItem, 'status' | 'text'>>) {
+                await store.putItem({
+                    ...update,
+                    threadId,
+                    turnId,
+                    kind: ThreadItemKind.ShellCommand,
+                    title: command,
+                    providerItemId,
+                });
+            }
+            async function finishShellCommand() {
+                const {isSuccess, output} = await runUserShellCommand({
+                    command,
+                    cwd,
+                    env: (await readFolderEnv(cwd)) || process.env,
+                    timeout: {
+                        minutes: 10,
+                    },
+                    onOutput(delta) {
+                        store.appendDelta({
+                            threadId,
+                            providerItemId,
+                            delta,
+                        });
+                    },
+                });
+                await putShellItem({
+                    status: isSuccess ? ThreadItemStatus.Completed : ThreadItemStatus.Failed,
+                    text: output,
+                });
+            }
+            await putShellItem({
+                status: ThreadItemStatus.InProgress,
+                text: '',
+            });
+            void finishShellCommand().catch((error: unknown) => {
+                log.warning(
+                    `A shell command in thread ${threadId} failed: ${extractErrorMessage(error)}`,
+                );
+            });
+        }
+
         async function createThread({
             id: requestedId,
             repoPath,
@@ -1930,16 +2370,13 @@ export default definePluginServer({
         >) {
             const customTitle = title?.trim();
             const folder = normalizePath(repoPath);
-            /**
-             * The sidebar groups threads by `repoPath`, so a thread started in a worktree (such as
-             * from an AI Chat tab on a worktree folder) belongs to its main checkout.
-             */
-            const folderInfo = (await host.listFolders()).find((info) => info.path === folder);
             const {id} = await store.createThread({
                 id: requestedId || createCuid2(),
-                repoPath: folderInfo?.parentRepoPath
-                    ? normalizePath(folderInfo.parentRepoPath)
-                    : folder,
+                /**
+                 * The sidebar groups threads by `repoPath`, so a thread started in a worktree (such
+                 * as from an AI Chat tab on a worktree folder) belongs to its main checkout.
+                 */
+                repoPath: host.findFolderRepoPath(folder) || folder,
                 cwd: cwd ? normalizePath(cwd) : folder,
                 provider,
                 model,
@@ -2003,6 +2440,7 @@ export default definePluginServer({
                         await addNotice({
                             threadId: id,
                             text: `Making a worktree failed, so this thread stays in ${folder}: ${extractErrorMessage(error)}`,
+                            isError: true,
                         });
                     }
                 } else {
@@ -2034,6 +2472,7 @@ export default definePluginServer({
                         await addNotice({
                             threadId: id,
                             text: extractErrorMessage(error),
+                            isError: true,
                         });
                     } catch (failureError) {
                         log.warning(
@@ -2123,12 +2562,9 @@ export default definePluginServer({
                     return await store.findThread(existing.id);
                 }
                 const folder = normalizePath(cwd);
-                const folderInfo = (await host.listFolders()).find((info) => info.path === folder);
                 const modelDefault = resolveThreadModelDefault({
                     defaults: modelDefaults,
-                    folder: folderInfo?.parentRepoPath
-                        ? normalizePath(folderInfo.parentRepoPath)
-                        : folder,
+                    folder: host.findFolderRepoPath(folder) || folder,
                     origin,
                 });
                 return (
@@ -2164,6 +2600,8 @@ export default definePluginServer({
                 provider,
                 model,
                 effort,
+                speedTier,
+                authMethodId,
                 runtimeMode,
                 isInWorktree,
                 env,
@@ -2180,7 +2618,8 @@ export default definePluginServer({
                         provider,
                         model,
                         effort,
-                        speedTier: undefined,
+                        speedTier,
+                        authMethodId,
                         runtimeMode,
                         text,
                         title,
@@ -2197,7 +2636,16 @@ export default definePluginServer({
                     })
                 ).thread;
             },
-            async continuePluginThread({threadId, text, model, effort, runtimeMode, isUnattended}) {
+            async continuePluginThread({
+                threadId,
+                text,
+                model,
+                effort,
+                speedTier,
+                authMethodId,
+                runtimeMode,
+                isUnattended,
+            }) {
                 if (!(await store.isThreadActive(threadId))) {
                     return undefined;
                 }
@@ -2212,14 +2660,26 @@ export default definePluginServer({
                         provider: thread.provider,
                         model,
                         effort,
+                        speedTier,
                     },
                 });
+                if ((thread.authMethodId || undefined) !== (authMethodId || undefined)) {
+                    await calls.setThreadAuthMethod({
+                        threadId,
+                        authMethodId,
+                    });
+                }
                 if (thread.runtimeMode !== runtimeMode) {
                     await calls.setThreadRuntimeMode({
                         threadId,
                         runtimeMode,
                     });
                 }
+                /** The plugin's new prompt supersedes whatever it asked the user in an earlier turn. */
+                await declineThreadRequests({
+                    threadId,
+                    isAskUser: true,
+                });
                 await sendMessage({
                     threadId,
                     text,
@@ -2267,46 +2727,29 @@ export default definePluginServer({
                 };
             },
             async listModels({provider}) {
-                const existing = modelLists.get(provider);
-                const listing =
-                    existing ||
-                    tracePerfSpan(`${provider} listModels`, () => {
-                        return providers[provider].listModels({
-                            cwd: tempDir,
-                        });
-                    }).then((models) => {
-                        listingCache.saveModels(provider, models);
-                        return models;
-                    });
-                if (!existing) {
-                    modelLists.set(provider, listing);
-                    listing.catch(() => {
-                        modelLists.delete(provider);
-                    });
-                }
+                const listing = readModelListing(provider);
                 return {
                     models: listingCache.readModels(provider) || (await listing),
                 };
             },
+            async listCliUpdates() {
+                return {
+                    cliUpdates: await cliUpdateTracker.list(),
+                };
+            },
+            runCliUpdate({provider}) {
+                cliUpdateTracker.startUpdate(provider);
+                return {
+                    ok: true,
+                };
+            },
             async listCommands({provider, cwd}) {
-                const folder = normalizePath(cwd);
-                const folders = await host.listFolders();
                 /**
                  * A worktree root only holds the repo's worktrees and has no `.claude/skills` or
                  * `.agents/skills` of its own, so its repo skills are read from its newest
                  * worktree, the one most likely to be up to date.
                  */
-                const commandFolder = folders.find((info) => info.path === folder)?.isWorktreeRoot
-                    ? folders
-                          .filter((info) => {
-                              return (
-                                  !!info.parentRepoPath &&
-                                  normalizePath(info.parentRepoPath) === folder
-                              );
-                          })
-                          .toSorted((left, right) => right.createdAtMs - left.createdAtMs)[0]
-                          ?.path || folder
-                    : folder;
+                const commandFolder = host.resolveCheckoutPath(cwd);
                 const key = `${provider}:${commandFolder}`;
                 const cached = commandLists.get(key);
                 const entry =
@@ -2476,6 +2919,10 @@ export default definePluginServer({
                 await sendMessage(request);
                 return ok;
             },
+            async runShellCommand(request) {
+                await runShellCommand(request);
+                return ok;
+            },
             async interrupt({threadId}) {
                 await declineThreadRequests({
                     threadId,
@@ -2536,15 +2983,13 @@ export default definePluginServer({
             },
             async moveToFolder({threadId, folder: rawFolder}) {
                 const folder = normalizePath(rawFolder);
-                const folderInfo = (await host.listFolders()).find((info) => info.path === folder);
-                if (!folderInfo) {
+                const repoPath = host.findFolderRepoPath(folder);
+                if (repoPath == undefined) {
                     throw new Error(`${folder} isn't a folder in Agent Storm's sidebar.`);
                 }
                 await stopSession(threadId);
                 await store.updateThread(threadId, {
-                    repoPath: folderInfo.parentRepoPath
-                        ? normalizePath(folderInfo.parentRepoPath)
-                        : folder,
+                    repoPath,
                     cwd: folder,
                     /** Set only for a worktree the thread made, which archiving may delete. */
                     worktreeBranch: null,
@@ -2599,6 +3044,9 @@ export default definePluginServer({
                 };
             },
             async setThreadAuthMethod({threadId, authMethodId}) {
+                const previousAuthMethod = await resolveAuthMethod(
+                    await store.findSessionDetails(threadId),
+                );
                 const thread = await store.updateThread(threadId, {
                     authMethodId: authMethodId || null,
                 });
@@ -2613,10 +3061,12 @@ export default definePluginServer({
                 const resolvedAuthMethod = await resolveAuthMethod(
                     await store.findSessionDetails(threadId),
                 );
-                await addNotice({
-                    threadId,
-                    text: `Switched to ${resolvedAuthMethod?.name || providerLabels[thread.provider] + ' login'}. The next ${isRunning ? 'turn' : 'message'} logs in with it.`,
-                });
+                if (resolvedAuthMethod?.id !== previousAuthMethod?.id) {
+                    await addNotice({
+                        threadId,
+                        text: `Switched to ${resolvedAuthMethod?.name || 'no auth method'}. The next ${isRunning ? 'turn' : 'message'} logs in with it.`,
+                    });
+                }
                 return {
                     thread,
                 };
@@ -2626,25 +3076,90 @@ export default definePluginServer({
                     authMethods: await authMethodStore.list(),
                 };
             },
-            async addAuthMethod({name, kind, secret, color, fallbackAuthMethodId}) {
+            listSpeedTierProblems() {
+                return {
+                    speedTierProblems: speedTierProblemStore.list(),
+                };
+            },
+            async checkSpeedTier({provider, authMethodId, model, speedTier, threadId}) {
+                const checkSpeedTier = providers[provider].checkSpeedTier;
+                if (!checkSpeedTier) {
+                    return {
+                        problem: '',
+                    };
+                }
+                const authMethod = await authMethodStore.findWithSecret(authMethodId);
+                if (!authMethod) {
+                    throw new Error('That auth method no longer exists.');
+                }
+                const check = await checkSpeedTier({
+                    model,
+                    speedTier,
+                    env: {
+                        ...omitObjectKeys<Record<string, string>, string>(
+                            filterStringEnv(process.env),
+                            providerAuthEnvNames[provider],
+                        ),
+                        ...toAuthEnv(authMethod),
+                    },
+                }).catch(async (error: unknown) => {
+                    if (threadId) {
+                        await addNotice({
+                            threadId,
+                            text: `Checking whether this account can use ${speedTier} speed failed: ${extractErrorMessage(error)}`,
+                            isError: true,
+                        });
+                    }
+                    throw error;
+                });
+                if (check.problem && threadId) {
+                    await addNotice({
+                        threadId,
+                        text: `${check.problem} The thread stays at its current speed.`,
+                        isError: true,
+                    });
+                }
+                if (
+                    await speedTierProblemStore.record({
+                        provider,
+                        authMethodId,
+                        speedTier,
+                        check,
+                    })
+                ) {
+                    emitSpeedTierProblems();
+                }
+                return {
+                    problem: check.problem || '',
+                };
+            },
+            async addAuthMethod({name, kind, secret, color, fallbackAuthMethodId, scopes}) {
                 if (!name.trim() || !secret.trim()) {
                     throw new Error('An auth method needs a name and a secret.');
                 }
+                assertSecretCanBePasted(kind);
                 const authMethod = await authMethodStore.add({
                     name: name.trim(),
                     kind,
                     secret: secret.trim(),
                     color: color || undefined,
                     fallbackAuthMethodId: fallbackAuthMethodId || undefined,
+                    scopes,
                 });
                 await emitAuthMethods();
                 return {
                     authMethod,
                 };
             },
-            async updateAuthMethod({id, name, secret, color, fallbackAuthMethodId}) {
+            async updateAuthMethod({id, name, secret, color, fallbackAuthMethodId, scopes}) {
                 if (!name.trim()) {
                     throw new Error('An auth method needs a name.');
+                }
+                const kind = (await authMethodStore.list()).find(
+                    (authMethod) => authMethod.id === id,
+                )?.kind;
+                if (secret?.trim() && kind) {
+                    assertSecretCanBePasted(kind);
                 }
                 await authMethodStore.update({
                     id,
@@ -2652,9 +3167,13 @@ export default definePluginServer({
                     secret: secret?.trim() || undefined,
                     color: color || undefined,
                     fallbackAuthMethodId: fallbackAuthMethodId || undefined,
+                    scopes: scopes || undefined,
                 });
                 if (secret?.trim()) {
-                    forgetTokenPlanLimits(id);
+                    forgetPlanLoginLimits(id);
+                    if (await speedTierProblemStore.forgetAuthMethod(id)) {
+                        emitSpeedTierProblems();
+                    }
                 }
                 await emitAuthMethods();
                 return {
@@ -2662,35 +3181,97 @@ export default definePluginServer({
                 };
             },
             async deleteAuthMethod({id}) {
+                const deleted = await authMethodStore.findWithSecret(id);
                 await authMethodStore.remove(id);
-                forgetTokenPlanLimits(id);
+                forgetPlanLoginLimits(id);
+                if (await speedTierProblemStore.forgetAuthMethod(id)) {
+                    emitSpeedTierProblems();
+                }
+                if (deleted) {
+                    await planHomeRemovers[deleted.kind]?.(deleted.secret);
+                }
                 await emitAuthMethods();
                 return {
                     ok: true,
                 };
             },
             async readAuthPlanLimits({authMethodId}) {
-                return await readTokenPlanLimits(authMethodId, {
+                return await readPlanLoginLimits(authMethodId, {
                     minutes: 4,
                 });
             },
-            async startClaudeSetupToken() {
+            async readAuthPlanLimitHistory({authMethodId, since}) {
+                const usageExports = await waitForPlugin(usageExportsKey);
+                return {
+                    points:
+                        (await usageExports?.readPlanLimitHistory({
+                            authMethodKey: authMethodId,
+                            since,
+                        })) || [],
+                };
+            },
+            async redeemAuthPlanResetCredit({authMethodId, creditId}) {
+                const authMethod = await authMethodStore.findWithSecret(authMethodId);
+                if (authMethod?.kind !== AuthMethodKind.CodexPlan) {
+                    throw new Error('Only a saved Codex plan login has free resets to use.');
+                }
+                const outcome = await redeemCodexPlanHomeResetCredit({
+                    env: await readUserEnv(),
+                    planHome: authMethod.secret,
+                    creditId,
+                });
+                if (outcome === PlanResetOutcome.Reset && isPlanSpent(authMethod)) {
+                    try {
+                        if (
+                            await authMethodStore.setPlanLimitResetsAt({
+                                authMethod,
+                                resetsAt: undefined,
+                            })
+                        ) {
+                            await emitAuthMethods();
+                        }
+                    } catch {
+                        log.warning(
+                            'Failed to update the saved login after resetting its plan limits.',
+                        );
+                    }
+                }
+                try {
+                    await readPlanLoginLimitsNow(authMethodId);
+                } catch {
+                    log.warning('Failed to refresh plan usage after a reset request.');
+                }
+                return {
+                    outcome,
+                };
+            },
+            async startPlanSignIn({kind}) {
+                const startRun = planSignInStarters[kind];
+                if (!startRun) {
+                    throw new Error(
+                        `Agent Storm can't sign in for a ${providerLabels[authMethodKinds[kind].provider]} ${authMethodKinds[kind].label}.`,
+                    );
+                }
                 const sessionId = randomUUID();
-                const run = runClaudeSetupToken((await readFolderEnv(homedir())) || process.env);
-                setupTokenRuns.set(sessionId, run);
-                run.token.then(
+                const run = startRun(await readUserEnv());
+                planSignInRuns.set(sessionId, {
+                    kind,
+                    run,
+                });
+                run.secret.then(
                     () => {
-                        emit('claudeSetupTokenDone', {
+                        emit('planSignInDone', {
                             sessionId,
                             errorMessage: '',
                         });
                         /**
-                         * Drops the token if the user closes the page without adding or canceling
+                         * Drops the secret if the user closes the page without adding or canceling
                          * it.
                          */
                         setTimeout(
                             () => {
-                                setupTokenRuns.delete(sessionId);
+                                planSignInRuns.get(sessionId)?.run.stop();
+                                planSignInRuns.delete(sessionId);
                             },
                             convertDuration(
                                 {
@@ -2704,9 +3285,9 @@ export default definePluginServer({
                     },
                     (error: unknown) => {
                         /** A canceled run is already gone, and nobody waits on it. */
-                        if (setupTokenRuns.has(sessionId)) {
-                            setupTokenRuns.delete(sessionId);
-                            emit('claudeSetupTokenDone', {
+                        if (planSignInRuns.has(sessionId)) {
+                            planSignInRuns.delete(sessionId);
+                            emit('planSignInDone', {
                                 sessionId,
                                 errorMessage: extractErrorMessage(error),
                             });
@@ -2718,40 +3299,41 @@ export default definePluginServer({
                     signInUrl: await run.signInUrl,
                 };
             },
-            sendClaudeSetupTokenCode({sessionId, code}) {
-                const run = setupTokenRuns.get(sessionId);
-                if (!run) {
+            async sendPlanSignInCode({sessionId, code}) {
+                const signIn = planSignInRuns.get(sessionId);
+                if (!signIn) {
                     throw new Error('This sign-in already ended. Start it again.');
                 }
-                run.sendCode(code);
+                await signIn.run.sendCode(code);
                 return {
                     ok: true,
                 };
             },
-            async addClaudeSetupToken({sessionId, name, color, fallbackAuthMethodId}) {
-                const run = setupTokenRuns.get(sessionId);
-                if (!run) {
+            async addPlanSignIn({sessionId, name, color, fallbackAuthMethodId, scopes}) {
+                const signIn = planSignInRuns.get(sessionId);
+                if (!signIn) {
                     throw new Error('This sign-in already ended. Start it again.');
                 } else if (!name.trim()) {
                     throw new Error('An auth method needs a name.');
                 }
                 const authMethod = await authMethodStore.add({
                     name: name.trim(),
-                    kind: AuthMethodKind.ClaudeOauthToken,
-                    secret: await run.token,
+                    kind: signIn.kind,
+                    secret: await signIn.run.secret,
                     color: color || undefined,
                     fallbackAuthMethodId: fallbackAuthMethodId || undefined,
+                    scopes,
                 });
-                setupTokenRuns.delete(sessionId);
+                planSignInRuns.delete(sessionId);
                 await emitAuthMethods();
                 return {
                     authMethod,
                 };
             },
-            cancelClaudeSetupToken({sessionId}) {
-                const run = setupTokenRuns.get(sessionId);
-                setupTokenRuns.delete(sessionId);
-                run?.stop();
+            cancelPlanSignIn({sessionId}) {
+                const signIn = planSignInRuns.get(sessionId);
+                planSignInRuns.delete(sessionId);
+                signIn?.run.stop();
                 return {
                     ok: true,
                 };
@@ -3113,7 +3695,7 @@ export default definePluginServer({
             });
         }
 
-        const archivedOnStartThreadIds = await archiveThreadsWithDeletedFolders();
+        const archivedOnStartThreadIds = new Set(await archiveThreadsWithDeletedFolders());
 
         const idleSessionSweep = setInterval(
             () => {
@@ -3194,6 +3776,40 @@ export default definePluginServer({
             });
         }
 
+        function recoverThreads({
+            liveThreadIds,
+            busyThreads,
+        }: Readonly<Awaited<ReturnType<typeof settleInterruptedThreads>>>) {
+            const busyThreadIds = new Set(busyThreads.map(({threadId}) => threadId));
+            /**
+             * An idle thread's process can still be working, as when a background command ends and
+             * starts a reply, so it needs a listener too.
+             */
+            liveThreadIds
+                .filter((threadId) => {
+                    return !archivedOnStartThreadIds.has(threadId) && !busyThreadIds.has(threadId);
+                })
+                .forEach((threadId) => {
+                    ensureSession(threadId).catch((error: unknown) => {
+                        log.warning(
+                            `Reattaching thread ${threadId} failed: ${extractErrorMessage(error)}`,
+                        );
+                    });
+                });
+            busyThreads.forEach((thread) => {
+                if (archivedOnStartThreadIds.has(thread.threadId)) {
+                    return;
+                }
+                (thread.isLive ? reattachThread(thread) : resumeThread(thread)).catch(
+                    (error: unknown) => {
+                        log.warning(
+                            `Resuming thread ${thread.threadId} failed: ${extractErrorMessage(error)}`,
+                        );
+                    },
+                );
+            });
+        }
+
         (await store.listProviderRequests()).forEach((request) => {
             const isAskUser = request.providerRequestId.startsWith(askUserRequestIdPrefix);
             const resolution = trackPendingRequest({
@@ -3213,38 +3829,15 @@ export default definePluginServer({
         });
 
         /**
-         * An idle thread's process can still be working, as when a background command ends and
-         * starts a reply, so it needs a listener too.
-         */
-        liveThreadIds
-            .filter((threadId) => {
-                return (
-                    !archivedOnStartThreadIds.includes(threadId) &&
-                    !busyThreads.some((thread) => thread.threadId === threadId)
-                );
-            })
-            .forEach((threadId) => {
-                ensureSession(threadId).catch((error: unknown) => {
-                    log.warning(
-                        `Reattaching thread ${threadId} failed: ${extractErrorMessage(error)}`,
-                    );
-                });
-            });
-
-        /**
          * A thread's first message after a restart waits on a login shell reading its folder's
          * environment, which takes seconds, so the latest threads' folders are read ahead. Only a
          * few: the shell reads share a small pool, and a message to any other folder would queue
          * behind them.
          */
         store
-            .listThreads()
-            .then(async (threads) => {
-                await Promise.all(
-                    removeDuplicates(threads.map((thread) => thread.cwd))
-                        .slice(0, 3)
-                        .map(async (cwd) => await readFolderEnv(cwd)),
-                );
+            .listRecentSidebarThreadFolders(3)
+            .then(async (folders) => {
+                await Promise.all(folders.map(async (cwd) => await readFolderEnv(cwd)));
             })
             .catch((error: unknown) => {
                 log.warning(
@@ -3252,23 +3845,86 @@ export default definePluginServer({
                 );
             });
 
-        busyThreads.forEach((thread) => {
-            if (archivedOnStartThreadIds.includes(thread.threadId)) {
-                return;
-            }
-            (thread.isLive ? reattachThread(thread) : resumeThread(thread)).catch(
-                (error: unknown) => {
-                    log.warning(
-                        `Resuming thread ${thread.threadId} failed: ${extractErrorMessage(error)}`,
-                    );
+        recoverThreads(settledThreads);
+
+        /**
+         * Only a process list that failed at start defers recovery. The list is read again until it
+         * succeeds, so threads left running aren't stuck until the next restart.
+         */
+        const deferredRecovery: {
+            isStopped: boolean;
+            timer: ReturnType<typeof setTimeout> | undefined;
+        } = {
+            isStopped: false,
+            timer: undefined,
+        };
+
+        function retryDeferredRecovery() {
+            deferredRecovery.timer = setTimeout(
+                async () => {
+                    try {
+                        const retried = await settleInterruptedThreads();
+                        if (deferredRecovery.isStopped) {
+                            return;
+                        } else if (retried.isDeferred) {
+                            retryDeferredRecovery();
+                            return;
+                        }
+                        /** A thread started since already has its session. */
+                        recoverThreads({
+                            ...retried,
+                            busyThreads: retried.busyThreads.filter(({threadId}) => {
+                                return !sessions.has(threadId);
+                            }),
+                        });
+                    } catch (error) {
+                        log.warning(
+                            `Recovering interrupted work failed: ${extractErrorMessage(error)}`,
+                        );
+                        if (!deferredRecovery.isStopped) {
+                            retryDeferredRecovery();
+                        }
+                    }
                 },
+                convertDuration(
+                    {
+                        seconds: 30,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds,
             );
-        });
+        }
+
+        if (settledThreads.isDeferred) {
+            retryDeferredRecovery();
+        }
 
         return {
             calls,
             exports: pluginExports,
+            onboardingSteps: {
+                [BuildOnboardingStep.AuthMethods]: {
+                    async isDone() {
+                        return !!(await authMethodStore.list()).length;
+                    },
+                },
+                [BuildOnboardingStep.BackgroundAuth]: {
+                    async isDone() {
+                        return isBackgroundAuthPicked({
+                            settings: await host.loadSettings(),
+                            authMethodIds: (await authMethodStore.list()).map(({id}) => id),
+                        });
+                    },
+                },
+            } satisfies Record<BuildOnboardingStep, unknown>,
             async stop() {
+                authMethodRefreshes.isStopped = true;
+                deferredRecovery.isStopped = true;
+                clearTimeout(deferredRecovery.timer);
+                authMethodRefreshes.timers.forEach((timer) => clearTimeout(timer));
+                authMethodRefreshes.timers.clear();
                 clearInterval(deletedWorktreeSweep);
                 clearInterval(idleSessionSweep);
                 stopFolderPrListener();
@@ -3297,13 +3953,15 @@ export default definePluginServer({
                     held.control.close();
                 });
                 mcpSignInSessions.clear();
-                const runningSetupTokens = [
-                    ...setupTokenRuns.values(),
+                const runningSignIns = [
+                    ...planSignInRuns.values(),
                 ];
-                setupTokenRuns.clear();
-                runningSetupTokens.forEach((run) => run.stop());
-                tokenPlanReadTimers.forEach((timer) => clearTimeout(timer));
-                tokenPlanReadTimers.clear();
+                planSignInRuns.clear();
+                runningSignIns.forEach((signIn) => signIn.run.stop());
+                clearInterval(freePlanReadInterval);
+                claudeMcpLoginSync.stop();
+                planLoginReadTimers.forEach((timer) => clearTimeout(timer));
+                planLoginReadTimers.clear();
                 voiceCalls.stop();
                 await agentToolServer.stop();
                 await prismaClient.$disconnect();

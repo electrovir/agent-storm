@@ -11,8 +11,13 @@ import {
     ViraEmphasis,
     viraThemeByKeys,
 } from 'vira';
-import {authMethodKinds, providerLabels, type AuthMethod} from '../../build-api.js';
-import {buildClient} from '../../util/build-client.js';
+import {
+    authMethodKinds,
+    authScopeLabels,
+    providerLabels,
+    type AuthMethod,
+} from '../../build-api.js';
+import {buildClient, listenToAuthMethods} from '../../util/build-client.js';
 import {VirAiChatAuthMethodForm} from './vir-ai-chat-auth-method-form.element.js';
 
 /**
@@ -25,6 +30,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
         return {
             /** Undefined until the list loads. */
             authMethods: undefined as ReadonlyArray<AuthMethod> | undefined,
+            loadError: undefined as string | undefined,
             /** The method being edited, `true` while adding one, or undefined for neither. */
             editing: undefined as string | true | undefined,
             error: undefined as string | undefined,
@@ -32,28 +38,20 @@ export const VirAiChatAuthMethods = defineAppElement()({
         };
     },
     init({updateState}) {
-        async function load() {
-            try {
-                updateState({
-                    authMethods: (await buildClient.call('listAuthMethods', {})).authMethods,
-                    error: undefined,
-                });
-            } catch (error) {
-                updateState({
-                    error: extractErrorMessage(error),
-                });
-            }
-        }
-        void load();
         updateState({
             removers: [
-                buildClient.listen('authMethodsChanged', ({authMethods}) => {
-                    updateState({
-                        authMethods,
-                    });
-                }),
-                buildClient.listenToReconnect(() => {
-                    void load();
+                listenToAuthMethods({
+                    onList({authMethods}) {
+                        updateState({
+                            authMethods,
+                            loadError: undefined,
+                        });
+                    },
+                    onError(loadError) {
+                        updateState({
+                            loadError,
+                        });
+                    },
                 }),
             ],
         });
@@ -94,6 +92,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
                         kinds: getObjectTypedKeys(authMethodKinds),
                         authMethod,
                         authMethods: state.authMethods || [],
+                        isCancelable: true,
                     })}
                         ${listen(VirAiChatAuthMethodForm.events.saved, () => {
                             updateState({
@@ -118,6 +117,9 @@ export const VirAiChatAuthMethods = defineAppElement()({
             ) {
                 return;
             }
+            updateState({
+                error: undefined,
+            });
             try {
                 await buildClient.call('deleteAuthMethod', {
                     id: authMethod.id,
@@ -129,6 +131,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
             }
         }
 
+        const errorMessage = state.error || state.loadError;
         return html`
             <span class="card-title">Auth methods</span>
             <div class="card">
@@ -139,7 +142,13 @@ export const VirAiChatAuthMethods = defineAppElement()({
                         : html`
                               <${VirSettingsRow.assign({
                                   rowTitle: authMethod.name,
-                                  description: `${providerLabels[kind.provider]}: ${kind.label}`,
+                                  description: `${providerLabels[kind.provider]}: ${kind.label}${
+                                      authMethod.scopes
+                                          ? `, only in ${authMethod.scopes
+                                                .map((scope) => authScopeLabels[scope])
+                                                .join(', ')}`
+                                          : ''
+                                  }`,
                               })}>
                                   <div class="buttons">
                                       <${ViraButton.assign({
@@ -147,7 +156,11 @@ export const VirAiChatAuthMethods = defineAppElement()({
                                           color: ViraColorVariant.Neutral,
                                           buttonEmphasis: ViraEmphasis.Subtle,
                                       })}
-                                          ${tooltip('Rename or replace the secret')}
+                                          ${tooltip(
+                                              kind.secretHint
+                                                  ? 'Rename or replace the secret'
+                                                  : 'Rename',
+                                          )}
                                           aria-label=${`Edit ${authMethod.name}`}
                                           ${listen('click', () => {
                                               updateState({
@@ -176,7 +189,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
                           <${VirSettingsRow.assign({
                               rowTitle: 'Add an auth method',
                               description:
-                                  'An API key or Claude plan token that threads, folders, or the defaults above can log in with.',
+                                  'An API key or plan login that threads, folders, or the defaults above can log in with.',
                           })}>
                               <${ViraButton.assign({
                                   icon: LucidePlusIcon,
@@ -191,9 +204,9 @@ export const VirAiChatAuthMethods = defineAppElement()({
                               ></${ViraButton}>
                           </${VirSettingsRow}>
                       `}
-                ${state.error
+                ${errorMessage
                     ? html`
-                          <span class="error">${state.error}</span>
+                          <span class="error">${errorMessage}</span>
                       `
                     : nothing}
             </div>

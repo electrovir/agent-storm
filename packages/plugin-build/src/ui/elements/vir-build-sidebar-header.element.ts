@@ -3,6 +3,7 @@ import {
     defineAppElement,
     sidebarSortingLabels,
     sidebarTooltipOptions,
+    VirSidebarOptionsMenu,
     VirSidebarSearch,
 } from '@agent-storm/core/frontend';
 import {getObjectTypedKeys} from '@augment-vir/common';
@@ -10,7 +11,6 @@ import {css, defineElementEvent, html, listen} from 'element-vir';
 import {
     createSizedIcon,
     LucideCheckIcon,
-    LucideEllipsisIcon,
     LucideListFilterIcon,
     LucidePlusIcon,
     renderMenuItemEntries,
@@ -22,18 +22,16 @@ import {
     ViraSize,
     viraThemeByKeys,
     type ViraThemeClient,
-    ViraThemeSwitcher,
 } from 'vira';
 
 /** Paired with `ViraSize.Large` so mobile tap targets land near Apple's recommended 44px. */
 const mobileButtonIconSize = 24;
 const mobilePlusIcon = createSizedIcon(LucidePlusIcon, mobileButtonIconSize);
-const mobileEllipsisIcon = createSizedIcon(LucideEllipsisIcon, mobileButtonIconSize);
 const mobileFilterIcon = createSizedIcon(LucideListFilterIcon, mobileButtonIconSize);
 
 /**
  * The Build sidebar's top bar: search, add-folder button, and the filter and options menus. The
- * search's events bubble out of it unchanged.
+ * search's and options menu's events bubble out of it unchanged.
  */
 export const VirBuildSidebarHeader = defineAppElement<{
     mobileModal: boolean;
@@ -51,7 +49,6 @@ export const VirBuildSidebarHeader = defineAppElement<{
         sortingSelect: defineElementEvent<SidebarSorting>(),
         hideInactiveChange: defineElementEvent<boolean>(),
         showArchivedChange: defineElementEvent<boolean>(),
-        settingsRequest: defineElementEvent<void>(),
     },
     hostClasses: {
         'vir-build-sidebar-header-mobile'({inputs}) {
@@ -86,12 +83,6 @@ export const VirBuildSidebarHeader = defineAppElement<{
                     ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
                 margin: 4px 0;
                 width: 100%;
-            }
-
-            .theme-switcher-menu-row {
-                display: flex;
-                justify-content: center;
-                padding: 8px 10px;
             }
 
             ${hostClasses['vir-build-sidebar-header-mobile'].selector} {
@@ -181,34 +172,10 @@ export const VirBuildSidebarHeader = defineAppElement<{
                         },
                     ])}
                 </${ViraMenuTrigger}>
-                <${ViraMenuTrigger}>
-                    <${ViraButton.assign({
-                        icon: inputs.mobileModal ? mobileEllipsisIcon : LucideEllipsisIcon,
-                        buttonSize,
-                        buttonEmphasis: ViraEmphasis.Subtle,
-                        color: ViraColorVariant.Neutral,
-                    })}
-                        slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
-                        ${tooltip('More options', sidebarTooltipOptions)}
-                    ></${ViraButton}>
-                    <div class="theme-switcher-menu-row">
-                        <${ViraThemeSwitcher.assign({
-                            themeClient: inputs.themeClient,
-                        })}></${ViraThemeSwitcher}>
-                    </div>
-                    ${renderMenuItemEntries([
-                        {
-                            content: 'Settings',
-                            onClick() {
-                                dispatch(
-                                    new events.settingsRequest({
-                                        detail: undefined,
-                                    }),
-                                );
-                            },
-                        },
-                    ])}
-                </${ViraMenuTrigger}>
+                <${VirSidebarOptionsMenu.assign({
+                    themeClient: inputs.themeClient,
+                    mobileModal: inputs.mobileModal,
+                })}></${VirSidebarOptionsMenu}>
             </span>
         `;
     },

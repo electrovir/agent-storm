@@ -53,27 +53,37 @@ function revokeImage(file: ViewerFile | undefined) {
     }
 }
 
+type ViewerTarget = Readonly<{
+    folder: string;
+    path: string;
+}>;
+
+const viewerReadOrder = new WeakMap<
+    AbortSignal,
+    Readonly<{
+        lastStarted: number;
+        lastApplied: number;
+    }>
+>();
+
 /**
  * Shows one file, picked by typing its path. While shown, the file is polled for changes, so a page
  * an AI rewrites updates in place.
  */
-export const VirPaneViewer = defineAppElement<{
-    folder: string;
-    path: string;
-    isShown: boolean;
-}>()({
+export const VirPaneViewer = defineAppElement<ViewerTarget & {isShown: boolean}>()({
     tagName: 'vir-pane-viewer',
     events: {
         pathChange: defineElementEvent<string>(),
     },
     state() {
         return {
-            /** The path `file` and `problem` belong to. */
-            loadedPath: undefined as string | undefined,
+            /** The folder and path `file` and `problem` belong to. */
+            loadedTarget: undefined as ViewerTarget | undefined,
             file: undefined as ViewerFile | undefined,
             problem: undefined as string | undefined,
             draftPath: '',
             pollHandle: undefined as ReturnType<typeof setInterval> | undefined,
+            lifecycle: new AbortController(),
         };
     },
     init({updateState, host}) {
@@ -106,6 +116,7 @@ export const VirPaneViewer = defineAppElement<{
         });
     },
     cleanup({state}) {
+        state.lifecycle.abort();
         clearInterval(state.pollHandle);
         revokeImage(state.file);
     },
@@ -189,12 +200,21 @@ export const VirPaneViewer = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events, host}) {
-        if (inputs.path !== state.loadedPath) {
+        if (
+            !state.loadedTarget ||
+            inputs.folder !== state.loadedTarget.folder ||
+            inputs.path !== state.loadedTarget.path
+        ) {
+            state.lifecycle.abort();
             revokeImage(state.file);
             updateState({
-                loadedPath: inputs.path,
+                loadedTarget: {
+                    folder: inputs.folder,
+                    path: inputs.path,
+                },
                 file: undefined,
                 problem: undefined,
+                lifecycle: new AbortController(),
             });
             if (inputs.path) {
                 void refresh({
@@ -316,6 +336,13 @@ async function refresh({
     isForced: boolean;
 }>) {
     const {folder, path} = host.instanceInputs;
+    const signal = host.instanceState.lifecycle.signal;
+    const previousReadOrder = viewerReadOrder.get(signal);
+    const readNumber = (previousReadOrder?.lastStarted ?? 0) + 1;
+    viewerReadOrder.set(signal, {
+        lastStarted: readNumber,
+        lastApplied: previousReadOrder?.lastApplied ?? 0,
+    });
     const knownFile = host.instanceState.file;
     const result = await loadViewerFile({
         folder,
@@ -325,11 +352,24 @@ async function refresh({
         return extractErrorMessage(error);
     });
 
-    if (host.instanceInputs.path !== path) {
+    const currentReadOrder = viewerReadOrder.get(signal);
+    if (
+        signal.aborted ||
+        host.instanceInputs.folder !== folder ||
+        host.instanceInputs.path !== path ||
+        !currentReadOrder ||
+        readNumber < currentReadOrder.lastApplied
+    ) {
         if (!check.isString(result)) {
             revokeImage(result.file);
         }
-    } else if (check.isString(result)) {
+        return;
+    }
+    viewerReadOrder.set(signal, {
+        ...currentReadOrder,
+        lastApplied: readNumber,
+    });
+    if (check.isString(result)) {
         updateState({
             problem: result,
         });
@@ -338,6 +378,10 @@ async function refresh({
         updateState({
             file: result.file,
             problem: viewerStatusMessages[result.status],
+        });
+    } else if (host.instanceState.problem != undefined) {
+        updateState({
+            problem: undefined,
         });
     }
 }

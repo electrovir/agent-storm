@@ -4,7 +4,7 @@ import {convertDuration} from 'date-vir';
 import {mkdtemp, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AuthMethodKind} from '../build-api.js';
+import {AuthMethodKind, AuthScope} from '../build-api.js';
 import {openAuthMethodStore} from './auth-method-store.js';
 
 describe(openAuthMethodStore.name, () => {
@@ -23,8 +23,8 @@ describe(openAuthMethodStore.name, () => {
                 }),
                 store.add({
                     name: 'Personal plan',
-                    kind: AuthMethodKind.ClaudeOauthToken,
-                    secret: 'sk-ant-oat-second',
+                    kind: AuthMethodKind.ClaudePlan,
+                    secret: '/plans/second',
                 }),
             ]);
             await store.update({
@@ -49,6 +49,7 @@ describe(openAuthMethodStore.name, () => {
                     kind: AuthMethodKind.ClaudeApiKey,
                     color: undefined,
                     fallbackAuthMethodId: undefined,
+                    scopes: undefined,
                     planLimitResetsAt: undefined,
                 },
             ]);
@@ -61,19 +62,19 @@ describe(openAuthMethodStore.name, () => {
         }
     });
 
-    it('falls back only to another plan token and forgets a deleted fallback', async () => {
+    it('falls back only to another plan login and forgets a deleted fallback', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
         try {
             const store = openAuthMethodStore(dir);
             const team = await store.add({
                 name: 'Team plan',
-                kind: AuthMethodKind.ClaudeOauthToken,
-                secret: 'sk-ant-oat-team',
+                kind: AuthMethodKind.ClaudePlan,
+                secret: '/plans/team',
             });
             const backup = await store.add({
                 name: 'Backup plan',
-                kind: AuthMethodKind.ClaudeOauthToken,
-                secret: 'sk-ant-oat-backup',
+                kind: AuthMethodKind.ClaudePlan,
+                secret: '/plans/backup',
                 fallbackAuthMethodId: team.id,
             });
             const apiKey = await store.add({
@@ -98,9 +99,10 @@ describe(openAuthMethodStore.name, () => {
                 {
                     id: backup.id,
                     name: 'Backup plan',
-                    kind: AuthMethodKind.ClaudeOauthToken,
+                    kind: AuthMethodKind.ClaudePlan,
                     color: undefined,
                     fallbackAuthMethodId: undefined,
+                    scopes: undefined,
                     planLimitResetsAt: undefined,
                 },
                 {
@@ -109,6 +111,7 @@ describe(openAuthMethodStore.name, () => {
                     kind: AuthMethodKind.ClaudeApiKey,
                     color: undefined,
                     fallbackAuthMethodId: undefined,
+                    scopes: undefined,
                     planLimitResetsAt: undefined,
                 },
             ]);
@@ -120,19 +123,21 @@ describe(openAuthMethodStore.name, () => {
         }
     });
 
-    it('keeps a plan spent until it resets or gets a new token', async () => {
+    it('keeps a plan spent until it resets or gets a new login', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
         try {
             const store = openAuthMethodStore(dir);
+            const teamSecret = 'fixture-team-plan';
+            const backupSecret = 'fixture-backup-plan';
             const team = await store.add({
                 name: 'Team plan',
-                kind: AuthMethodKind.ClaudeOauthToken,
-                secret: 'sk-ant-oat-team',
+                kind: AuthMethodKind.ClaudePlan,
+                secret: teamSecret,
             });
             const backup = await store.add({
                 name: 'Backup plan',
-                kind: AuthMethodKind.ClaudeOauthToken,
-                secret: 'sk-ant-oat-backup',
+                kind: AuthMethodKind.ClaudePlan,
+                secret: backupSecret,
             });
             const oneMinute = convertDuration(
                 {
@@ -143,12 +148,18 @@ describe(openAuthMethodStore.name, () => {
                 },
             ).milliseconds;
             const resetsAt = Date.now() + oneMinute;
-            await store.markPlanSpent({
-                id: team.id,
+            await store.setPlanLimitResetsAt({
+                authMethod: {
+                    id: team.id,
+                    secret: teamSecret,
+                },
                 resetsAt,
             });
-            await store.markPlanSpent({
-                id: backup.id,
+            await store.setPlanLimitResetsAt({
+                authMethod: {
+                    id: backup.id,
+                    secret: backupSecret,
+                },
                 resetsAt: Date.now() - oneMinute,
             });
             await store.update({
@@ -162,7 +173,7 @@ describe(openAuthMethodStore.name, () => {
             await store.update({
                 id: team.id,
                 name: 'Renamed team plan',
-                secret: 'sk-ant-oat-new',
+                secret: '/plans/new',
             });
 
             assert.deepEquals(
@@ -179,6 +190,146 @@ describe(openAuthMethodStore.name, () => {
                         undefined,
                         undefined,
                     ],
+                ],
+            );
+        } finally {
+            await rm(dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('ignores plan reports and resets from a replaced login', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
+        try {
+            const store = openAuthMethodStore(dir);
+            const originalSecret = 'fixture-original-plan';
+            const {id, name} = await store.add({
+                name: 'Team plan',
+                kind: AuthMethodKind.ClaudePlan,
+                secret: originalSecret,
+            });
+            const original = {
+                id,
+                secret: originalSecret,
+            };
+            const replacement = {
+                id,
+                secret: 'fixture-replacement-plan',
+            };
+            const resetsAt =
+                Date.now() +
+                convertDuration(
+                    {
+                        minutes: 1,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds;
+            const [
+                ,
+                markedOriginal,
+            ] = await Promise.all([
+                store.update({
+                    ...replacement,
+                    name,
+                }),
+                store.setPlanLimitResetsAt({
+                    authMethod: original,
+                    resetsAt,
+                }),
+            ]);
+            const afterLateReport = (await store.list()).map(({planLimitResetsAt}) => {
+                return planLimitResetsAt;
+            });
+            const markedReplacement = await store.setPlanLimitResetsAt({
+                authMethod: replacement,
+                resetsAt,
+            });
+            const clearedOriginal = await store.setPlanLimitResetsAt({
+                authMethod: original,
+                resetsAt: undefined,
+            });
+            assert.deepEquals(
+                {
+                    markedOriginal,
+                    afterLateReport,
+                    markedReplacement,
+                    clearedOriginal,
+                    afterLateReset: (await store.list()).map(({planLimitResetsAt}) => {
+                        return planLimitResetsAt;
+                    }),
+                },
+                {
+                    markedOriginal: false,
+                    afterLateReport: [undefined],
+                    markedReplacement: true,
+                    clearedOriginal: false,
+                    afterLateReset: [resetsAt],
+                },
+            );
+        } finally {
+            await rm(dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('saves every tab as unset and refuses no tabs', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
+        try {
+            const store = openAuthMethodStore(dir);
+            const botKey = await store.add({
+                name: 'Bot key',
+                kind: AuthMethodKind.ClaudeApiKey,
+                secret: 'sk-ant-bot',
+                scopes: [
+                    AuthScope.Bots,
+                ],
+            });
+            const sharedKey = await store.add({
+                name: 'Shared key',
+                kind: AuthMethodKind.ClaudeApiKey,
+                secret: 'sk-ant-shared',
+                scopes: [
+                    AuthScope.Bots,
+                    AuthScope.Review,
+                    AuthScope.Build,
+                ],
+            });
+            await assert.throws(
+                store.update({
+                    id: botKey.id,
+                    name: 'Bot key',
+                    secret: undefined,
+                    scopes: [],
+                }),
+                {
+                    matchMessage: 'at least one tab',
+                },
+            );
+
+            assert.deepEquals(
+                (await store.list()).map(({id, scopes}) => {
+                    return {
+                        id,
+                        scopes,
+                    };
+                }),
+                [
+                    {
+                        id: botKey.id,
+                        scopes: [
+                            AuthScope.Bots,
+                        ],
+                    },
+                    {
+                        id: sharedKey.id,
+                        scopes: undefined,
+                    },
                 ],
             );
         } finally {

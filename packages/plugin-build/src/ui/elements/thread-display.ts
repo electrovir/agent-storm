@@ -98,6 +98,8 @@ export const workItemDisplays: Record<
         describe(item: Readonly<ThreadItem>): string;
         /** Whether the expanded body is Markdown rather than raw output. */
         isMarkdown: boolean;
+        /** Whether the body shows expanded until the user collapses it. */
+        isOpenByDefault: boolean;
     }>
 > = {
     [ThreadItemKind.UserMessage]: {
@@ -106,6 +108,7 @@ export const workItemDisplays: Record<
             return item.title || 'Message';
         },
         isMarkdown: true,
+        isOpenByDefault: false,
     },
     [ThreadItemKind.QuestionAnswer]: {
         icon: LucideMessageSquareIcon,
@@ -113,6 +116,7 @@ export const workItemDisplays: Record<
             return item.title || 'Answer';
         },
         isMarkdown: true,
+        isOpenByDefault: false,
     },
     [ThreadItemKind.AssistantMessage]: {
         icon: LucideMessageSquareIcon,
@@ -120,6 +124,7 @@ export const workItemDisplays: Record<
             return item.title || 'Response';
         },
         isMarkdown: true,
+        isOpenByDefault: false,
     },
     [ThreadItemKind.Notice]: {
         icon: LucideInfoIcon,
@@ -127,6 +132,7 @@ export const workItemDisplays: Record<
             return item.title || 'Notice';
         },
         isMarkdown: true,
+        isOpenByDefault: false,
     },
     [ThreadItemKind.Reasoning]: {
         icon: LucideBrainIcon,
@@ -134,6 +140,7 @@ export const workItemDisplays: Record<
             return item.status === ThreadItemStatus.InProgress ? 'Thinking' : 'Thought';
         },
         isMarkdown: true,
+        isOpenByDefault: false,
     },
     [ThreadItemKind.Plan]: {
         icon: LucideListTodoIcon,
@@ -141,6 +148,7 @@ export const workItemDisplays: Record<
             return item.title || 'Plan';
         },
         isMarkdown: true,
+        isOpenByDefault: false,
     },
     [ThreadItemKind.Command]: {
         icon: LucideTerminalIcon,
@@ -154,6 +162,20 @@ export const workItemDisplays: Record<
             'a command',
         ),
         isMarkdown: false,
+        isOpenByDefault: false,
+    },
+    [ThreadItemKind.ShellCommand]: {
+        icon: LucideTerminalIcon,
+        /** The command itself shows in the user's bubble above. */
+        describe(item) {
+            return item.status === ThreadItemStatus.InProgress
+                ? 'Running'
+                : item.text
+                  ? 'Output'
+                  : 'No output';
+        },
+        isMarkdown: false,
+        isOpenByDefault: true,
     },
     [ThreadItemKind.FileChange]: {
         icon: LucideFilePenIcon,
@@ -167,6 +189,7 @@ export const workItemDisplays: Record<
             'files',
         ),
         isMarkdown: false,
+        isOpenByDefault: false,
     },
     [ThreadItemKind.ToolCall]: {
         icon: LucideWrenchIcon,
@@ -180,6 +203,7 @@ export const workItemDisplays: Record<
             'a tool',
         ),
         isMarkdown: false,
+        isOpenByDefault: false,
     },
 };
 

@@ -1,19 +1,36 @@
 import {assertWrap} from '@augment-vir/assert';
 import {
+    arrayToObject,
     awaitedForEach,
-    getEnumValues,
+    createCuid2,
     getObjectTypedValues,
+    getOrSetFromMap,
     groupArrayBy,
     mapObjectValues,
     omitObjectKeys,
 } from '@augment-vir/common';
-import {convertDuration, createFullDateInUserTimezone, toSimpleDatePartString} from 'date-vir';
+import {
+    convertDuration,
+    createFullDateInUserTimezone,
+    getNowInUtcTimezone,
+    toSimpleDatePartString,
+    toUtcIsoString,
+} from 'date-vir';
+import {
+    assertValidShape,
+    defineShape,
+    intersectShape,
+    pickShape,
+    tupleShape,
+} from 'object-shape-tester';
 import {
     type AuthMethodInfo,
     type DailyUsage,
     type ModelUsage,
     type PlanLimitPoint,
+    planLimitPointShape,
     type PlanLimitWindow,
+    planLimitWindowShape,
     UsageAuthMethod,
     type UsageGroup,
     UsageProvider,
@@ -37,6 +54,22 @@ import {
 const planLimitHistoryAge = {
     days: 90,
 } as const;
+
+const latestPlanLimitRowsShape = defineShape([
+    intersectShape(
+        planLimitPointShape,
+        pickShape(planLimitWindowShape, {
+            resetsAt: true,
+        }),
+    ),
+]);
+
+const threadCostRowsShape = tupleShape(
+    defineShape({
+        costUsd: 0,
+        unpricedCount: 0n,
+    }),
+);
 
 type SummedRow = Readonly<{
     isCostEstimated: boolean;
@@ -211,8 +244,10 @@ export function createUsageStore(prismaClient: PrismaClient) {
         return newEntries.length > 0;
     }
 
-    async function readAuthMethods() {
-        const rows = await prismaClient.knownAuthMethod.findMany({
+    async function readAuthMethods(
+        reader: Readonly<Pick<PrismaClient, 'knownAuthMethod'>> = prismaClient,
+    ) {
+        const rows = await reader.knownAuthMethod.findMany({
             orderBy: {
                 createdAt: 'asc',
             },
@@ -241,10 +276,10 @@ export function createUsageStore(prismaClient: PrismaClient) {
 
     return {
         /**
-         * Adds a row for each auth method that spent tokens, and for each provider login's plan,
-         * which always has plan limits to show.
+         * Adds a row for each auth method that spent tokens, and for the plan of each provider
+         * login in `loginReadProviders`, which always has plan limits to show.
          */
-        async ensureStartingAuthMethods() {
+        async ensureStartingAuthMethods(loginReadProviders: ReadonlyArray<UsageProvider>) {
             const recorded = await prismaClient.usageRecord.groupBy({
                 by: [
                     'authMethodKey',
@@ -261,7 +296,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         authMethod: assertWrap.isEnumValue(row.authMethod, UsageAuthMethod),
                     };
                 }),
-                ...getEnumValues(UsageProvider).map((provider) => {
+                ...loginReadProviders.map((provider) => {
                     return {
                         key: toLoginAuthMethodKey({
                             provider,
@@ -302,13 +337,15 @@ export function createUsageStore(prismaClient: PrismaClient) {
             authMethods.forEach(({id}) => knownAuthMethodKeys.add(id));
         },
         async setHiddenAuthMethods(authMethodKeys: ReadonlyArray<string>) {
-            await prismaClient.$transaction([
+            const keys = [
+                ...authMethodKeys,
+            ];
+            const changes = await prismaClient.$transaction([
                 prismaClient.knownAuthMethod.updateMany({
                     where: {
+                        isHidden: false,
                         key: {
-                            in: [
-                                ...authMethodKeys,
-                            ],
+                            in: keys,
                         },
                     },
                     data: {
@@ -317,10 +354,9 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 }),
                 prismaClient.knownAuthMethod.updateMany({
                     where: {
+                        isHidden: true,
                         key: {
-                            notIn: [
-                                ...authMethodKeys,
-                            ],
+                            notIn: keys,
                         },
                     },
                     data: {
@@ -328,6 +364,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     },
                 }),
             ]);
+            return changes.some(({count}) => count > 0);
         },
         /** Returns whether a record spent tokens through an auth method not seen before. */
         async recordUsages(
@@ -412,30 +449,24 @@ export function createUsageStore(prismaClient: PrismaClient) {
             threadIds,
             since,
         }: Readonly<{threadIds: ReadonlyArray<string>; since: number}>) {
-            const totals = await prismaClient.usageRecord.aggregate({
-                where: {
-                    threadId: {
-                        in: [
-                            ...threadIds,
-                        ],
-                    },
-                    occurredAt: {
-                        gte: since,
-                    },
-                },
-                _sum: {
-                    costUsd: true,
-                },
-                _count: {
-                    _all: true,
-                    costUsd: true,
-                },
-            });
+            const rows = await prismaClient.$queryRaw`
+                SELECT
+                    COALESCE(SUM("costUsd"), 0.0) AS "costUsd",
+                    COUNT(*) - COUNT("costUsd") AS "unpricedCount"
+                FROM "UsageRecord"
+                WHERE "threadId" IN (
+                    SELECT "value" FROM json_each(${JSON.stringify(threadIds)})
+                )
+                    AND "occurredAt" >= ${since}
+            `;
+            assertValidShape(rows, threadCostRowsShape);
+            const [totals] = rows;
             return {
-                costUsd: totals._sum.costUsd ?? 0,
-                hasUnpricedTokens: totals._count._all > totals._count.costUsd,
+                costUsd: totals.costUsd,
+                hasUnpricedTokens: totals.unpricedCount > 0n,
             };
         },
+        readModelPriceHistory,
         /**
          * Saves each price in `prices` that changed since the last check and returns every model's
          * price history.
@@ -448,11 +479,15 @@ export function createUsageStore(prismaClient: PrismaClient) {
             /** Epoch milliseconds. */
             checkedAt: number;
         }>) {
+            const history = await readModelPriceHistory();
             const changes = findPriceChanges({
-                history: await readModelPriceHistory(),
+                history,
                 prices,
                 checkedAt,
             });
+            if (!changes.length) {
+                return history;
+            }
             await prismaClient.modelPriceChange.createMany({
                 data: changes.map((change) => {
                     return {
@@ -472,97 +507,96 @@ export function createUsageStore(prismaClient: PrismaClient) {
          */
         async recordOverageSpend({
             provider,
+            authMethodKey,
             spentUsd,
             recordedAt,
         }: Readonly<{
             provider: UsageProvider;
+            authMethodKey: string;
             spentUsd: number;
             /** Epoch milliseconds. */
             recordedAt: number;
         }>) {
-            const lastReading = await prismaClient.planOverageSpend.findUnique({
-                where: {
-                    provider,
-                },
-                select: {
-                    spentUsd: true,
-                    recordedAt: true,
-                },
-            });
-            await prismaClient.planOverageSpend.upsert({
-                where: {
-                    provider,
-                },
-                create: {
-                    provider,
-                    spentUsd,
-                    recordedAt,
-                },
-                update: {
-                    spentUsd,
-                    recordedAt,
-                },
-                select: {
-                    id: true,
-                },
-            });
-            if (!lastReading) {
-                return false;
-            }
-            /** Spending falls back when a new billing period starts it again from zero. */
-            const newSpentUsd =
-                spentUsd >= lastReading.spentUsd ? spentUsd - lastReading.spentUsd : spentUsd;
-            if (newSpentUsd <= 0) {
-                return false;
-            }
-            const coveredRecords = await prismaClient.usageRecord.findMany({
-                where: {
-                    authMethodKey: toLoginAuthMethodKey({
+            return await prismaClient.$transaction(async (transaction) => {
+                const lastReading = await transaction.planOverageSpend.findUnique({
+                    where: {
+                        authMethodKey,
+                    },
+                    select: {
+                        spentUsd: true,
+                        recordedAt: true,
+                    },
+                });
+                await transaction.planOverageSpend.upsert({
+                    where: {
+                        authMethodKey,
+                    },
+                    create: {
                         provider,
-                        authMethod: UsageAuthMethod.Plan,
-                    }),
-                    isPlanCovered: true,
-                    occurredAt: {
-                        gt: lastReading.recordedAt,
-                        lte: recordedAt,
+                        authMethodKey,
+                        spentUsd,
+                        recordedAt,
                     },
-                },
-                orderBy: {
-                    occurredAt: 'desc',
-                },
-                select: {
-                    id: true,
-                    costUsd: true,
-                },
-            });
-            const overage = coveredRecords.reduce(
-                (picked, record) => {
-                    return picked.costUsd >= newSpentUsd
-                        ? picked
-                        : {
-                              costUsd: picked.costUsd + (record.costUsd ?? 0),
-                              ids: [
-                                  ...picked.ids,
-                                  record.id,
-                              ],
-                          };
-                },
-                {
-                    costUsd: 0,
-                    ids: [] as string[],
-                },
-            );
-            await prismaClient.usageRecord.updateMany({
-                where: {
-                    id: {
-                        in: overage.ids,
+                    update: {
+                        spentUsd,
+                        recordedAt,
                     },
-                },
-                data: {
-                    isPlanCovered: false,
-                },
+                    select: {
+                        id: true,
+                    },
+                });
+                if (!lastReading) {
+                    return false;
+                }
+                /** Spending falls back when a new billing period starts it again from zero. */
+                const newSpentUsd =
+                    spentUsd >= lastReading.spentUsd ? spentUsd - lastReading.spentUsd : spentUsd;
+                if (newSpentUsd <= 0) {
+                    return false;
+                }
+                const coveredRecords = await transaction.usageRecord.findMany({
+                    where: {
+                        authMethodKey,
+                        isPlanCovered: true,
+                        occurredAt: {
+                            gt: lastReading.recordedAt,
+                            lte: recordedAt,
+                        },
+                    },
+                    orderBy: {
+                        occurredAt: 'desc',
+                    },
+                    select: {
+                        id: true,
+                        costUsd: true,
+                    },
+                });
+                const overage = coveredRecords.reduce(
+                    (picked, {costUsd}) => {
+                        return picked.costUsd >= newSpentUsd
+                            ? picked
+                            : {
+                                  costUsd: picked.costUsd + (costUsd ?? 0),
+                                  count: picked.count + 1,
+                              };
+                    },
+                    {
+                        costUsd: 0,
+                        count: 0,
+                    },
+                );
+                await transaction.usageRecord.updateMany({
+                    where: {
+                        id: {
+                            in: coveredRecords.slice(0, overage.count).map(({id}) => id),
+                        },
+                    },
+                    data: {
+                        isPlanCovered: false,
+                    },
+                });
+                return overage.count > 0;
             });
-            return overage.ids.length > 0;
         },
         /** Prices the records saved before a price for their model was known. */
         async estimateMissingCosts(history: Readonly<ModelPriceHistory>) {
@@ -583,6 +617,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         speed: assertWrap.isEnumValue(speed, UsageSpeed),
                     }),
                     async ({startsAt, endsAt, price, speedMultiplier}) => {
+                        /** Prisma can't set a column from an expression over other columns. */
                         await prismaClient.$executeRaw`
                             UPDATE "UsageRecord"
                             SET
@@ -626,6 +661,53 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 }),
             });
         },
+        /** Keeps the reset count from the plan's latest reading. */
+        async recordResetCredits({
+            provider,
+            authMethodKey,
+            availableCount,
+            recordedAt,
+        }: Readonly<{
+            provider: UsageProvider;
+            authMethodKey: string;
+            availableCount: number;
+            /** Epoch milliseconds. */
+            recordedAt: number;
+        }>) {
+            /**
+             * A Prisma upsert can't make its update conditional, and a reading older than the
+             * stored one must not overwrite it.
+             */
+            await prismaClient.$executeRaw`
+                INSERT INTO "PlanResetCredits" (
+                    "id", "authMethodKey", "provider", "availableCount", "recordedAt", "updatedAt"
+                ) VALUES (
+                    ${createCuid2()}, ${authMethodKey}, ${provider}, ${availableCount}, ${recordedAt},
+                    ${toUtcIsoString(getNowInUtcTimezone())}
+                )
+                ON CONFLICT ("authMethodKey") DO UPDATE SET
+                    "provider" = excluded."provider",
+                    "availableCount" = excluded."availableCount",
+                    "recordedAt" = excluded."recordedAt",
+                    "updatedAt" = excluded."updatedAt"
+                WHERE excluded."recordedAt" >= "PlanResetCredits"."recordedAt"
+            `;
+        },
+        /** Each auth method's saved count of free resets of its plan's limits, by auth method key. */
+        async readResetCredits() {
+            const rows = await prismaClient.planResetCredits.findMany({
+                select: {
+                    authMethodKey: true,
+                    availableCount: true,
+                },
+            });
+            return arrayToObject(rows, (row) => {
+                return {
+                    key: row.authMethodKey,
+                    value: row.availableCount,
+                };
+            });
+        },
         async deleteOldPlanLimits() {
             await prismaClient.planLimitSnapshot.deleteMany({
                 where: {
@@ -639,9 +721,15 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 },
             });
         },
-        async readPlanLimitHistory(since: number) {
+        /** Every plan's readings since `since`, or only `authMethodKey`'s plan's when it's set. */
+        async readPlanLimitHistory(since: number, authMethodKey?: string | undefined) {
             const rows = await prismaClient.planLimitSnapshot.findMany({
                 where: {
+                    ...(authMethodKey == undefined
+                        ? {}
+                        : {
+                              authMethodKey,
+                          }),
                     recordedAt: {
                         gte: since,
                     },
@@ -669,39 +757,27 @@ export function createUsageStore(prismaClient: PrismaClient) {
         },
         /** Each auth method's latest plan-limit reading, by auth method key. */
         async readLatestPlanLimits() {
-            const latest = await prismaClient.planLimitSnapshot.groupBy({
-                by: [
-                    'authMethodKey',
-                ],
-                _max: {
-                    recordedAt: true,
-                },
-            });
-            const rows = await prismaClient.planLimitSnapshot.findMany({
-                where: {
-                    OR: latest.map((row) => {
-                        return {
-                            authMethodKey: row.authMethodKey,
-                            recordedAt: row._max.recordedAt ?? 0,
-                        };
-                    }),
-                },
-                select: {
-                    provider: true,
-                    authMethodKey: true,
-                    windowId: true,
-                    label: true,
-                    usedPercent: true,
-                    resetsAt: true,
-                    recordedAt: true,
-                },
-            });
+            const rows = await prismaClient.$queryRaw`
+                WITH "latest" AS (
+                    SELECT "authMethodKey", MAX("recordedAt") AS "recordedAt"
+                    FROM "PlanLimitSnapshot"
+                    GROUP BY "authMethodKey"
+                )
+                SELECT
+                    "snapshot"."provider", "snapshot"."authMethodKey", "snapshot"."windowId",
+                    "snapshot"."label", "snapshot"."usedPercent", "snapshot"."resetsAt",
+                    "snapshot"."recordedAt"
+                FROM "latest"
+                JOIN "PlanLimitSnapshot" AS "snapshot" USING ("authMethodKey", "recordedAt")
+                ORDER BY "latest"."authMethodKey", "snapshot"."rowid"
+            `;
+            assertValidShape(rows, latestPlanLimitRowsShape);
             return mapObjectValues(
                 groupArrayBy(rows, (row) => row.authMethodKey),
                 (authMethodKey, keyRows) => {
                     const firstRow = assertWrap.isDefined(keyRows?.[0]);
                     return {
-                        provider: assertWrap.isEnumValue(firstRow.provider, UsageProvider),
+                        provider: firstRow.provider,
                         recordedAt: firstRow.recordedAt,
                         windows: (keyRows || []).map((row): PlanLimitWindow => {
                             return {
@@ -716,63 +792,73 @@ export function createUsageStore(prismaClient: PrismaClient) {
             );
         },
         async readUsage(sinceDay: string, history: Readonly<ModelPriceHistory>) {
-            const authMethods = await readAuthMethods();
-            const where = {
-                day: {
-                    gte: sinceDay,
+            const {authMethods, dailyRows, groupRows, modelRows} = await prismaClient.$transaction(
+                async (transaction) => {
+                    const authMethods = await readAuthMethods(transaction);
+                    const where = {
+                        day: {
+                            gte: sinceDay,
+                        },
+                        authMethodKey: {
+                            notIn: authMethods
+                                .filter((authMethod) => authMethod.isHidden)
+                                .map((authMethod) => authMethod.key),
+                        },
+                    };
+                    const [
+                        dailyRows,
+                        groupRows,
+                        modelRows,
+                    ] = await Promise.all([
+                        transaction.usageRecord.groupBy({
+                            by: [
+                                'day',
+                                'provider',
+                                'speed',
+                                'authMethodKey',
+                                'isCostEstimated',
+                                'isPlanCovered',
+                            ],
+                            where,
+                            ...summedFields,
+                        }),
+                        transaction.usageRecord.groupBy({
+                            by: [
+                                'source',
+                                'provider',
+                                'repoPath',
+                                'folder',
+                                'threadId',
+                                'prUrl',
+                                'speed',
+                                'isCostEstimated',
+                                'isPlanCovered',
+                            ],
+                            where,
+                            _max: {
+                                label: true,
+                            },
+                            ...summedFields,
+                        }),
+                        transaction.usageRecord.groupBy({
+                            by: [
+                                'provider',
+                                'model',
+                                'isCostEstimated',
+                                'isPlanCovered',
+                            ],
+                            where,
+                            ...summedFields,
+                        }),
+                    ]);
+                    return {
+                        authMethods,
+                        dailyRows,
+                        groupRows,
+                        modelRows,
+                    };
                 },
-                authMethodKey: {
-                    notIn: authMethods
-                        .filter((authMethod) => authMethod.isHidden)
-                        .map((authMethod) => authMethod.key),
-                },
-            };
-            const [
-                dailyRows,
-                groupRows,
-                modelRows,
-            ] = await Promise.all([
-                prismaClient.usageRecord.groupBy({
-                    by: [
-                        'day',
-                        'provider',
-                        'speed',
-                        'authMethodKey',
-                        'isCostEstimated',
-                        'isPlanCovered',
-                    ],
-                    where,
-                    ...summedFields,
-                }),
-                prismaClient.usageRecord.groupBy({
-                    by: [
-                        'source',
-                        'provider',
-                        'repoPath',
-                        'folder',
-                        'threadId',
-                        'prUrl',
-                        'speed',
-                        'isCostEstimated',
-                        'isPlanCovered',
-                    ],
-                    where,
-                    _max: {
-                        label: true,
-                    },
-                    ...summedFields,
-                }),
-                prismaClient.usageRecord.groupBy({
-                    by: [
-                        'provider',
-                        'model',
-                        'isCostEstimated',
-                        'isPlanCovered',
-                    ],
-                    where,
-                    ...summedFields,
-                }),
-            ]);
+            );
             function toGroupKey(row: (typeof groupRows)[number]) {
                 return {
                     source: row.source,
@@ -794,6 +880,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     ];
                 }),
             );
+            const modelPriceDays = new Map<number, ReturnType<typeof toLocalDay>>();
             return {
                 authMethods,
                 daily: mergeSummedRows(dailyRows, (row) => {
@@ -851,7 +938,11 @@ export function createUsageStore(prismaClient: PrismaClient) {
                                 ? {
                                       ...priceChange.price,
                                       sinceDay: priceChange.effectiveAt
-                                          ? toLocalDay(priceChange.effectiveAt)
+                                          ? getOrSetFromMap(
+                                                modelPriceDays,
+                                                priceChange.effectiveAt,
+                                                () => toLocalDay(priceChange.effectiveAt),
+                                            )
                                           : undefined,
                                   }
                                 : undefined,

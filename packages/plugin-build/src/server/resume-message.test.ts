@@ -34,6 +34,18 @@ describe(buildResumeMessage.name, () => {
         assert.strictEquals(buildResumeMessage([message]).split('\n').at(-1), `> ${message}`);
     });
 
+    it('keeps a pasted restart summary together with the instructions after it', () => {
+        const pasted = buildResumeMessage([
+            'Compare both drafts.',
+        ]);
+        const resumed = buildResumeMessage([
+            `${pasted}\n\nUse the second draft.`,
+        ]);
+
+        assert.isTrue(resumed.endsWith('> > Compare both drafts.\n> \n> Use the second draft.'));
+        assert.strictEquals(buildResumeMessage([resumed]), resumed);
+    });
+
     it('keeps all quoted text when a user message repeats the quote heading', () => {
         const quoteHeading = assertWrap.isDefined(buildResumeMessage(['Example']).split('\n\n')[1]);
         const resumed = buildResumeMessage([

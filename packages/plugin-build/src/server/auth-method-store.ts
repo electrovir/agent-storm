@@ -1,10 +1,18 @@
+// cspell:word securestorage
+import {AuthMethodColor} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
-import {createCuid2, extractErrorMessage, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    createCuid2,
+    extractErrorMessage,
+    getEnumValues,
+    PromiseQueue,
+    type PartialWithUndefined,
+} from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {defineShape, enumShape, nullableShape, parseJsonWithShape} from 'object-shape-tester';
-import {AiProvider, AuthMethodColor, AuthMethodKind} from '../build-api.js';
+import {AiProvider, AuthBilling, AuthMethodKind, authMethodKinds, AuthScope} from '../build-api.js';
 import {isPlanSpent} from '../util/auth-default-settings.js';
 
 /**
@@ -16,6 +24,7 @@ export const providerAuthEnvNames: Readonly<Record<AiProvider, ReadonlyArray<str
         'ANTHROPIC_API_KEY',
         'ANTHROPIC_AUTH_TOKEN',
         'CLAUDE_CODE_OAUTH_TOKEN',
+        'CLAUDE_SECURESTORAGE_CONFIG_DIR',
     ],
     [AiProvider.Codex]: [
         'CODEX_API_KEY',
@@ -32,6 +41,9 @@ const storedAuthMethodsShape = defineShape({
             secret: '',
             color: nullableShape(enumShape(AuthMethodColor)),
             fallbackAuthMethodId: nullableShape(''),
+            scopes: nullableShape([
+                enumShape(AuthScope),
+            ]),
             planLimitResetsAt: nullableShape(0),
         },
     ],
@@ -39,7 +51,7 @@ const storedAuthMethodsShape = defineShape({
 
 export type StoredAuthMethod = (typeof storedAuthMethodsShape.runtimeType)['authMethods'][number];
 
-/** Only a Claude plan token falls back, and only to another saved Claude plan token. */
+/** Only a method billing a Claude plan falls back, and only to another one. */
 function checkFallback({
     id,
     kind,
@@ -55,12 +67,25 @@ function checkFallback({
     }
     const fallback = authMethods.find((authMethod) => authMethod.id === fallbackAuthMethodId);
     if (
-        kind !== AuthMethodKind.ClaudeOauthToken ||
-        fallback?.kind !== AuthMethodKind.ClaudeOauthToken ||
+        authMethodKinds[kind].billing !== AuthBilling.ClaudePlan ||
+        !fallback ||
+        authMethodKinds[fallback.kind].billing !== AuthBilling.ClaudePlan ||
         fallback.id === id
     ) {
-        throw new Error('Pick a different saved Claude plan token to fall back to.');
+        throw new Error('Pick a different saved Claude plan login to fall back to.');
     }
+}
+
+/** Every tab saves as unset, so a tab added later allows the method too. */
+function toStoredScopes(scopes: ReadonlyArray<AuthScope> | null | undefined) {
+    if (scopes && !scopes.length) {
+        throw new Error('Pick at least one tab the auth method can be used in.');
+    }
+    return !scopes || getEnumValues(AuthScope).every((scope) => scopes.includes(scope))
+        ? undefined
+        : [
+              ...scopes,
+          ];
 }
 
 /**
@@ -69,10 +94,7 @@ function checkFallback({
  */
 export function openAuthMethodStore(dataDir: string) {
     const filePath = join(dataDir, 'auth-methods.json');
-    /** Mutated in place: chains each change after the previous one so none is lost. */
-    const pending = {
-        change: Promise.resolve(),
-    };
+    const pendingChanges = new PromiseQueue();
 
     async function readStored() {
         const contents = await readFile(filePath, 'utf8').catch((error: unknown) => {
@@ -98,19 +120,22 @@ export function openAuthMethodStore(dataDir: string) {
     }
 
     async function change(
-        update: (authMethods: ReadonlyArray<StoredAuthMethod>) => StoredAuthMethod[],
+        update: (authMethods: ReadonlyArray<StoredAuthMethod>) => StoredAuthMethod[] | undefined,
     ) {
-        const result = pending.change.then(async () => {
+        return await pendingChanges.add(async () => {
+            const authMethods = update(await readStored());
+            if (!authMethods) {
+                return false;
+            }
             await writeFileAtomically({
                 path: filePath,
                 contents: JSON.stringify({
-                    authMethods: update(await readStored()),
+                    authMethods,
                 } satisfies typeof storedAuthMethodsShape.runtimeType),
                 mode: 0o600,
             });
+            return true;
         });
-        pending.change = result.catch(() => undefined);
-        await result;
     }
 
     return {
@@ -123,6 +148,7 @@ export function openAuthMethodStore(dataDir: string) {
                     kind: authMethod.kind,
                     color: authMethod.color,
                     fallbackAuthMethodId: authMethod.fallbackAuthMethodId,
+                    scopes: authMethod.scopes,
                     planLimitResetsAt: isPlanSpent(authMethod)
                         ? authMethod.planLimitResetsAt
                         : undefined,
@@ -131,14 +157,20 @@ export function openAuthMethodStore(dataDir: string) {
         },
         /** With secrets, for starting a provider. */
         listWithSecrets: readStored,
+        /** With its secret, for starting a provider. */
+        async findWithSecret(id: string) {
+            return (await readStored()).find((authMethod) => authMethod.id === id);
+        },
         async add({
             name,
             kind,
             secret,
             color,
             fallbackAuthMethodId,
+            scopes,
         }: Readonly<Omit<StoredAuthMethod, 'id' | 'planLimitResetsAt'>>) {
             const id = createCuid2();
+            const storedScopes = toStoredScopes(scopes);
             await change((authMethods) => {
                 checkFallback({
                     id,
@@ -155,6 +187,7 @@ export function openAuthMethodStore(dataDir: string) {
                         secret,
                         color,
                         fallbackAuthMethodId,
+                        scopes: storedScopes,
                     },
                 ];
             });
@@ -164,6 +197,7 @@ export function openAuthMethodStore(dataDir: string) {
                 kind,
                 color,
                 fallbackAuthMethodId,
+                scopes: storedScopes,
             };
         },
         async update({
@@ -172,6 +206,7 @@ export function openAuthMethodStore(dataDir: string) {
             secret,
             color,
             fallbackAuthMethodId,
+            scopes,
         }: Readonly<
             {
                 id: string;
@@ -183,8 +218,11 @@ export function openAuthMethodStore(dataDir: string) {
                 color: AuthMethodColor;
                 /** Unset for none. */
                 fallbackAuthMethodId: string;
+                /** Unset for every tab. */
+                scopes: ReadonlyArray<AuthScope>;
             }>
         >) {
+            const storedScopes = toStoredScopes(scopes);
             await change((authMethods) => {
                 const updated = authMethods.find((authMethod) => authMethod.id === id);
                 if (!updated) {
@@ -204,6 +242,7 @@ export function openAuthMethodStore(dataDir: string) {
                               secret: secret || authMethod.secret,
                               color,
                               fallbackAuthMethodId,
+                              scopes: storedScopes,
                               /** A new token may be on another plan. */
                               planLimitResetsAt: secret ? undefined : authMethod.planLimitResetsAt,
                           }
@@ -211,20 +250,26 @@ export function openAuthMethodStore(dataDir: string) {
                 });
             });
         },
-        /**
-         * Marks the plan token's plan limit reached, so threads log in with its fallback until
-         * `resetsAt`, in epoch milliseconds.
-         */
-        async markPlanSpent({id, resetsAt}: Readonly<{id: string; resetsAt: number}>) {
-            await change((authMethods) => {
-                return authMethods.map((authMethod) => {
-                    return authMethod.id === id
-                        ? {
-                              ...authMethod,
-                              planLimitResetsAt: resetsAt,
-                          }
-                        : authMethod;
+        /** Returns whether the saved login still matches the one used for the plan request. */
+        async setPlanLimitResetsAt({
+            authMethod: {id, secret},
+            resetsAt,
+        }: Readonly<{
+            authMethod: Readonly<Pick<StoredAuthMethod, 'id' | 'secret'>>;
+            resetsAt: number | undefined;
+        }>) {
+            return await change((authMethods) => {
+                const index = authMethods.findIndex((authMethod) => {
+                    return authMethod.id === id && authMethod.secret === secret;
                 });
+                const authMethod = authMethods[index];
+                return (
+                    authMethod &&
+                    authMethods.with(index, {
+                        ...authMethod,
+                        planLimitResetsAt: resetsAt,
+                    })
+                );
             });
         },
         async remove(id: string) {

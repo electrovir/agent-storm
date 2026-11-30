@@ -1,23 +1,26 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
+import {AuthMethodColor} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     ViraButton,
+    viraColorPalette,
     ViraColorVariant,
+    ViraDropdown,
     ViraEmphasis,
     ViraInput,
     ViraLink,
-    ViraSize,
-    ViraTag,
     viraThemeByKeys,
     type ViraThemeColorName,
 } from 'vira';
 import {
-    AuthMethodColor,
-    AuthMethodKind,
+    AuthBilling,
     authMethodKinds,
+    AuthScope,
+    authScopeLabels,
     providerLabels,
     type AuthMethod,
+    type AuthMethodKind,
 } from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 
@@ -65,6 +68,42 @@ export const authMethodColors: Readonly<
     },
 };
 
+/** The CSS color an auth method's color shows as. */
+export function getAuthMethodColor(color: AuthMethodColor) {
+    return viraColorPalette[`vira-${authMethodColors[color].themeColor}-500`].value;
+}
+
+function renderColorDotLabel({
+    text,
+    color,
+}: Readonly<{
+    text: string;
+    color: AuthMethod['color'];
+}>) {
+    return color
+        ? html`
+              <span
+                  style=${css`
+                      display: inline-flex;
+                      align-items: center;
+                      gap: 6px;
+                  `}
+              >
+                  <span
+                      style=${css`
+                          flex-shrink: 0;
+                          width: 8px;
+                          height: 8px;
+                          border-radius: 50%;
+                          background-color: ${getAuthMethodColor(color)};
+                      `}
+                  ></span>
+                  ${text}
+              </span>
+          `
+        : undefined;
+}
+
 /**
  * Adds an auth method, or renames one, recolors it, and replaces its secret. Saves through the
  * server.
@@ -74,8 +113,10 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
     kinds: ReadonlyArray<AuthMethodKind>;
     /** Set to edit this method instead of adding one. */
     authMethod: Readonly<AuthMethod> | undefined;
-    /** Every saved method, for picking a plan token's fallback. */
+    /** Every saved method, for picking a plan login's fallback. */
     authMethods: ReadonlyArray<AuthMethod>;
+    /** Shows Cancel, which fires `cancel`. A running sign-in has its own Cancel either way. */
+    isCancelable: boolean;
 }>()({
     tagName: 'vir-ai-chat-auth-method-form',
     events: {
@@ -90,9 +131,10 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             secret: '',
             color: undefined as AuthMethodColor | undefined,
             fallbackAuthMethodId: undefined as string | undefined,
+            scopes: [] as ReadonlyArray<AuthScope>,
             isSaving: false,
             error: undefined as string | undefined,
-            /** A `claude setup-token` sign-in, running or holding a token to add. */
+            /** A sign-in, running or holding a secret to add. */
             signIn: undefined as
                 | Readonly<{
                       sessionId: string;
@@ -100,7 +142,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                       isSignedIn: boolean;
                   }>
                 | undefined,
-            /** The code the sign-in page showed, as the user pasted it. */
+            /** What the user pasted for a sign-in that can't finish on its own. */
             code: '',
             isCheckingCode: false,
             removers: [] as ReadonlyArray<() => void | Promise<void>>,
@@ -111,8 +153,9 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             name: inputs.authMethod?.name || '',
             color: inputs.authMethod?.color || undefined,
             fallbackAuthMethodId: inputs.authMethod?.fallbackAuthMethodId || undefined,
+            scopes: inputs.authMethod?.scopes || getEnumValues(AuthScope),
             removers: [
-                buildClient.listen('claudeSetupTokenDone', ({sessionId, errorMessage}) => {
+                buildClient.listen('planSignInDone', ({sessionId, errorMessage}) => {
                     const signIn = host.instanceState.signIn;
                     if (sessionId !== signIn?.sessionId) {
                         return;
@@ -134,7 +177,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
     },
     cleanup({state}) {
         if (state.signIn) {
-            void buildClient.call('cancelClaudeSetupToken', {
+            void buildClient.call('cancelPlanSignIn', {
                 sessionId: state.signIn.sessionId,
             });
         }
@@ -146,18 +189,6 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             flex-direction: column;
             gap: 10px;
             font-size: 14px;
-        }
-
-        .kinds {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 4px;
-        }
-
-        .choice {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
         }
 
         .start-sign-in {
@@ -200,25 +231,29 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
     `,
     render({inputs, state, updateState, dispatch, events}) {
         const kind = inputs.authMethod?.kind || state.kind || inputs.kinds[0];
+        const kindDetails = kind ? authMethodKinds[kind] : undefined;
         const isValid =
             !!state.name.trim() &&
+            !!state.scopes.length &&
             (!!inputs.authMethod ||
-                (state.signIn ? state.signIn.isSignedIn : !!state.secret.trim())) &&
+                (state.signIn
+                    ? state.signIn.isSignedIn
+                    : !!kindDetails?.secretHint && !!state.secret.trim())) &&
             !!kind;
-        const canSignIn = !inputs.authMethod && kind === AuthMethodKind.ClaudeOauthToken;
+        const canSignIn = !inputs.authMethod && !!kindDetails?.signIn;
         const isBusy = state.isSaving || !!state.signIn;
         const isOneProvider =
             new Set(inputs.kinds.map((option) => authMethodKinds[option].provider)).size < 2;
         const fallbackOptions =
-            kind === AuthMethodKind.ClaudeOauthToken
+            kindDetails?.billing === AuthBilling.ClaudePlan
                 ? inputs.authMethods.filter((authMethod) => {
                       return (
-                          authMethod.kind === AuthMethodKind.ClaudeOauthToken &&
+                          authMethodKinds[authMethod.kind].billing === AuthBilling.ClaudePlan &&
                           authMethod.id !== inputs.authMethod?.id
                       );
                   })
                 : [];
-        /** A fallback deleted since, or of a kind switched away from, is no fallback. */
+        /** A fallback deleted since is no fallback. */
         const fallbackAuthMethodId = fallbackOptions.find(
             ({id}) => id === state.fallbackAuthMethodId,
         )?.id;
@@ -236,9 +271,12 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                     await buildClient.call('updateAuthMethod', {
                         id: inputs.authMethod.id,
                         name: state.name,
-                        secret: state.secret || undefined,
+                        secret: (kindDetails?.secretHint && state.secret) || undefined,
                         color: state.color,
                         fallbackAuthMethodId,
+                        scopes: [
+                            ...state.scopes,
+                        ],
                     });
                     dispatch(
                         new events.saved({
@@ -247,16 +285,22 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                                 name: state.name.trim(),
                                 color: state.color,
                                 fallbackAuthMethodId,
+                                scopes: [
+                                    ...state.scopes,
+                                ],
                             },
                         }),
                     );
                 } else {
                     const {authMethod} = state.signIn
-                        ? await buildClient.call('addClaudeSetupToken', {
+                        ? await buildClient.call('addPlanSignIn', {
                               sessionId: state.signIn.sessionId,
                               name: state.name,
                               color: state.color,
                               fallbackAuthMethodId,
+                              scopes: [
+                                  ...state.scopes,
+                              ],
                           })
                         : await buildClient.call('addAuthMethod', {
                               name: state.name,
@@ -264,6 +308,9 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                               secret: state.secret,
                               color: state.color,
                               fallbackAuthMethodId,
+                              scopes: [
+                                  ...state.scopes,
+                              ],
                           });
                     /** The server dropped the sign-in once it saved the token. */
                     updateState({
@@ -294,7 +341,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
         }
 
         async function startSignIn() {
-            if (isBusy) {
+            if (isBusy || !kind || inputs.authMethod) {
                 return;
             }
             updateState({
@@ -304,7 +351,9 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             try {
                 updateState({
                     signIn: {
-                        ...(await buildClient.call('startClaudeSetupToken', {})),
+                        ...(await buildClient.call('startPlanSignIn', {
+                            kind,
+                        })),
                         isSignedIn: false,
                     },
                 });
@@ -328,7 +377,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                 error: undefined,
             });
             try {
-                await buildClient.call('sendClaudeSetupTokenCode', {
+                await buildClient.call('sendPlanSignInCode', {
                     sessionId: state.signIn.sessionId,
                     code: state.code,
                 });
@@ -351,7 +400,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                 isCheckingCode: false,
             });
             try {
-                await buildClient.call('cancelClaudeSetupToken', {
+                await buildClient.call('cancelPlanSignIn', {
                     sessionId,
                 });
             } catch (error) {
@@ -368,11 +417,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             : state.signIn
               ? html`
                     <div class="sign-in">
-                        <span class="hint">
-                            Approve the sign-in on the page that just opened in your browser, and
-                            this finishes on its own. No page opened, or you're on another device?
-                            Open the link below, approve, and paste the code Claude shows.
-                        </span>
+                        <span class="hint">${kindDetails?.signIn?.hint}</span>
                         <${ViraLink.assign({
                             link: {
                                 url: state.signIn.signInUrl,
@@ -383,7 +428,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                         </${ViraLink}>
                         <div class="code-row">
                             <${ViraInput.assign({
-                                label: 'Code from Claude',
+                                label: kindDetails?.signIn?.codeLabel || 'Code',
                                 value: state.code,
                                 disableBrowserHelps: true,
                                 disabled: state.isCheckingCode,
@@ -418,7 +463,9 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                     ${canSignIn
                         ? html`
                               <${ViraButton.assign({
-                                  text: state.isSaving ? 'Starting sign-in…' : 'Sign in to Claude',
+                                  text: state.isSaving
+                                      ? 'Starting sign-in…'
+                                      : kindDetails.signIn?.buttonText || 'Sign in',
                                   color: ViraColorVariant.Info,
                                   isDisabled: isBusy,
                               })}
@@ -432,27 +479,29 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                               ></${ViraButton}>
                           `
                         : nothing}
-                    <${ViraInput.assign({
-                        label: inputs.authMethod
-                            ? 'New secret'
-                            : kind
-                              ? authMethodKinds[kind].label
-                              : 'Secret',
-                        value: state.secret,
-                        placeholder: inputs.authMethod ? 'Blank keeps the current one' : '',
-                        disableBrowserHelps: true,
-                        disabled: isBusy,
-                    })}
-                        ${listen('keydown', saveOnEnter)}
-                        ${listen(ViraInput.events.valueChange, (event) => {
-                            updateState({
-                                secret: event.detail,
-                            });
-                        })}
-                    ></${ViraInput}>
-                    ${kind && !inputs.authMethod
+                    ${kindDetails?.secretHint
                         ? html`
-                              <span class="hint">${authMethodKinds[kind].secretHint}</span>
+                              <${ViraInput.assign({
+                                  label: inputs.authMethod ? 'New secret' : kindDetails.label,
+                                  value: state.secret,
+                                  placeholder: inputs.authMethod
+                                      ? 'Blank keeps the current one'
+                                      : '',
+                                  disableBrowserHelps: true,
+                                  disabled: isBusy,
+                              })}
+                                  ${listen('keydown', saveOnEnter)}
+                                  ${listen(ViraInput.events.valueChange, (event) => {
+                                      updateState({
+                                          secret: event.detail,
+                                      });
+                                  })}
+                              ></${ViraInput}>
+                              ${inputs.authMethod
+                                  ? nothing
+                                  : html`
+                                        <span class="hint">${kindDetails.secretHint}</span>
+                                    `}
                           `
                         : nothing}
                 `;
@@ -475,109 +524,121 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             ${inputs.authMethod || inputs.kinds.length < 2
                 ? nothing
                 : html`
-                      <div class="kinds" role="radiogroup" aria-label="Kind">
-                          ${inputs.kinds.map((option) => {
-                              return html`
-                                  <${ViraTag.assign({
-                                      text: isOneProvider
-                                          ? authMethodKinds[option].label
-                                          : `${providerLabels[authMethodKinds[option].provider]}: ${authMethodKinds[option].label}`,
-                                      isClickable: {
-                                          selected: option === kind,
-                                      },
-                                      color: ViraColorVariant.Info,
-                                      size: ViraSize.Small,
-                                      disabled: isBusy,
-                                  })}
-                                      role="radio"
-                                      aria-checked=${option === kind}
-                                      ${listen(ViraTag.events.toggle, () => {
-                                          if (isBusy) {
-                                              return;
-                                          }
-                                          updateState({
-                                              kind: option,
-                                          });
-                                      })}
-                                  ></${ViraTag}>
-                              `;
+                      <${ViraDropdown.assign({
+                          label: 'Type',
+                          options: inputs.kinds.map((option) => {
+                              return {
+                                  value: option,
+                                  label: isOneProvider
+                                      ? authMethodKinds[option].label
+                                      : `${providerLabels[authMethodKinds[option].provider]}: ${authMethodKinds[option].label}`,
+                              };
+                          }),
+                          selected: kind ? [kind] : [],
+                          isDisabled: isBusy,
+                      })}
+                          ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                              const pickedKind = inputs.kinds.find(
+                                  (option) => option === event.detail[0],
+                              );
+                              if (isBusy || !pickedKind) {
+                                  return;
+                              }
+                              updateState({
+                                  kind: pickedKind,
+                              });
                           })}
-                      </div>
+                      ></${ViraDropdown}>
                   `}
             ${signInSection}
-            <div class="choice">
-                <span class="hint" id="color-label">Color</span>
-                <div class="kinds" role="radiogroup" aria-labelledby="color-label">
-                    ${[
-                        undefined,
-                        ...getEnumValues(AuthMethodColor),
-                    ].map((color) => {
-                        return html`
-                            <${ViraTag.assign({
-                                text: color ? authMethodColors[color].label : 'None',
-                                isClickable: {
-                                    selected: color === state.color,
-                                },
-                                color: color
-                                    ? authMethodColors[color].themeColor
-                                    : ViraColorVariant.Neutral,
-                                size: ViraSize.Small,
-                                disabled: state.isSaving,
-                            })}
-                                role="radio"
-                                aria-checked=${color === state.color}
-                                ${listen(ViraTag.events.toggle, () => {
-                                    if (state.isSaving) {
-                                        return;
-                                    }
-                                    updateState({
-                                        color,
-                                    });
-                                })}
-                            ></${ViraTag}>
-                        `;
-                    })}
-                </div>
-            </div>
+            <${ViraDropdown.assign({
+                label: 'Color',
+                options: [
+                    {
+                        value: '',
+                        label: 'None',
+                    },
+                    ...getEnumValues(AuthMethodColor).map((color) => {
+                        return {
+                            value: color,
+                            label: authMethodColors[color].label,
+                            labelTemplate: renderColorDotLabel({
+                                text: authMethodColors[color].label,
+                                color,
+                            }),
+                        };
+                    }),
+                ],
+                selected: [state.color || ''],
+                isDisabled: state.isSaving,
+            })}
+                ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                    if (state.isSaving) {
+                        return;
+                    }
+                    updateState({
+                        color: getEnumValues(AuthMethodColor).find(
+                            (color) => color === event.detail[0],
+                        ),
+                    });
+                })}
+            ></${ViraDropdown}>
+            <${ViraDropdown.assign({
+                label: 'Used in',
+                options: getEnumValues(AuthScope).map((scope) => {
+                    return {
+                        value: scope,
+                        label: authScopeLabels[scope],
+                    };
+                }),
+                selected: state.scopes,
+                isMultiSelect: true,
+                placeholder: 'Pick at least one tab',
+                isDisabled: state.isSaving,
+            })}
+                ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                    if (state.isSaving) {
+                        return;
+                    }
+                    updateState({
+                        scopes: getEnumValues(AuthScope).filter((scope) => {
+                            return event.detail.includes(scope);
+                        }),
+                    });
+                })}
+            ></${ViraDropdown}>
             ${fallbackOptions.length
                 ? html`
-                      <div class="choice">
-                          <span class="hint" id="fallback-label">
-                              When this plan hits its limit, switch to
-                          </span>
-                          <div class="kinds" role="radiogroup" aria-labelledby="fallback-label">
-                              ${[
-                                  {
-                                      id: undefined,
-                                      name: 'No other plan',
-                                  },
-                                  ...fallbackOptions,
-                              ].map((option) => {
-                                  return html`
-                                      <${ViraTag.assign({
+                      <${ViraDropdown.assign({
+                          label: 'When this plan hits its limit, switch to',
+                          options: [
+                              {
+                                  value: '',
+                                  label: 'No other plan',
+                              },
+                              ...fallbackOptions.map((option) => {
+                                  return {
+                                      value: option.id,
+                                      label: option.name,
+                                      labelTemplate: renderColorDotLabel({
                                           text: option.name,
-                                          isClickable: {
-                                              selected: option.id === fallbackAuthMethodId,
-                                          },
-                                          color: ViraColorVariant.Info,
-                                          size: ViraSize.Small,
-                                          disabled: state.isSaving,
-                                      })}
-                                          role="radio"
-                                          aria-checked=${option.id === fallbackAuthMethodId}
-                                          ${listen(ViraTag.events.toggle, () => {
-                                              if (state.isSaving) {
-                                                  return;
-                                              }
-                                              updateState({
-                                                  fallbackAuthMethodId: option.id,
-                                              });
-                                          })}
-                                      ></${ViraTag}>
-                                  `;
-                              })}
-                          </div>
-                      </div>
+                                          color: option.color,
+                                      }),
+                                  };
+                              }),
+                          ],
+                          selected: [fallbackAuthMethodId || ''],
+                          isDisabled: state.isSaving,
+                      })}
+                          ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                              if (state.isSaving) {
+                                  return;
+                              }
+                              updateState({
+                                  fallbackAuthMethodId: event.detail[0] || undefined,
+                              });
+                          })}
+                      ></${ViraDropdown}>
                   `
                 : nothing}
             ${state.error
@@ -586,23 +647,27 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                   `
                 : nothing}
             <div class="buttons">
-                <${ViraButton.assign({
-                    text: 'Cancel',
-                    color: ViraColorVariant.Neutral,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                })}
-                    ${listen('click', async () => {
-                        if (state.signIn) {
-                            await cancelSignIn();
-                            return;
-                        }
-                        dispatch(
-                            new events.cancel({
-                                detail: undefined,
-                            }),
-                        );
-                    })}
-                ></${ViraButton}>
+                ${inputs.isCancelable || state.signIn
+                    ? html`
+                          <${ViraButton.assign({
+                              text: 'Cancel',
+                              color: ViraColorVariant.Neutral,
+                              buttonEmphasis: ViraEmphasis.Subtle,
+                          })}
+                              ${listen('click', async () => {
+                                  if (state.signIn) {
+                                      await cancelSignIn();
+                                      return;
+                                  }
+                                  dispatch(
+                                      new events.cancel({
+                                          detail: undefined,
+                                      }),
+                                  );
+                              })}
+                          ></${ViraButton}>
+                      `
+                    : nothing}
                 <${ViraButton.assign({
                     text: inputs.authMethod ? 'Save' : 'Add',
                     isDisabled: !isValid || state.isSaving,

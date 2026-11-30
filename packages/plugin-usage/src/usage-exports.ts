@@ -1,6 +1,8 @@
 import {definePluginServerExportsKey} from '@agent-storm/common';
 import {type PartialWithUndefined} from '@augment-vir/common';
 import {
+    type AuthMethodColor,
+    type PlanLimitPoint,
     type PlanLimits,
     type UsageAuthMethod,
     type UsageProvider,
@@ -56,8 +58,8 @@ export type UsageServerExports = Readonly<{
      */
     notifyRateLimitsChanged(provider: UsageProvider): void;
     /**
-     * Names Agent Storm's auth methods. A method missing from `authMethods` keeps its name for the
-     * usage it already spent, and its plan limits stop showing.
+     * Names and colors Agent Storm's auth methods. A method missing from `authMethods` keeps its
+     * name for the usage it already spent, and its plan limits stop showing.
      */
     syncSavedAuthMethods(
         authMethods: ReadonlyArray<
@@ -66,14 +68,20 @@ export type UsageServerExports = Readonly<{
                 name: string;
                 provider: UsageProvider;
                 authMethod: UsageAuthMethod;
+                color?: AuthMethodColor | undefined;
             }>
         >,
     ): Promise<void>;
-    /** Records a reading of an Agent Storm plan token's plan limits. */
+    /** Records a reading of an Agent Storm plan login's plan limits. */
     recordSavedPlanLimits(
         params: Readonly<{
             savedAuthMethodId: string;
             planLimits: Readonly<Omit<PlanLimits, 'authMethodKey'>>;
+            /**
+             * What the plan billed beyond its limits this billing period. Unset when the reading
+             * doesn't say.
+             */
+            overageSpentUsd?: number | undefined;
         }>,
     ): Promise<void>;
     /**
@@ -83,6 +91,10 @@ export type UsageServerExports = Readonly<{
     readThreadsCost(
         params: Readonly<{threadIds: ReadonlyArray<string>; since: number}>,
     ): Promise<{costUsd: number; hasUnpricedTokens: boolean}>;
+    /** One plan's limit readings since `since` (epoch milliseconds), oldest first. */
+    readPlanLimitHistory(
+        params: Readonly<{authMethodKey: string; since: number}>,
+    ): Promise<PlanLimitPoint[]>;
 }>;
 
 /**

@@ -1,4 +1,4 @@
-// cspell:words claudeai, unpushed
+// cspell:words securestorage claudeai unpushed
 import {
     AiProvider,
     buildPluginId,
@@ -10,7 +10,12 @@ import {
     ViewerFileStatus,
     ViewerFileType,
 } from '@agent-storm/common';
-import {planLimitsShape, UsageProvider} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {
+    AuthMethodColor,
+    planLimitPointShape,
+    planLimitsShape,
+    UsageProvider,
+} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
 
 export {
@@ -49,9 +54,14 @@ export const usageProviders: Readonly<Record<AiProvider, UsageProvider>> = {
 /** A kind of saved credential a provider logs in with. */
 export enum AuthMethodKind {
     ClaudeApiKey = 'claude-api-key',
-    /** A long-lived token from `claude setup-token`, which bills a Claude plan. */
-    ClaudeOauthToken = 'claude-oauth-token',
+    /**
+     * A Claude config folder of its own signed in to a Claude plan. Threads use only its keychain
+     * entry, keeping the rest of the user's Claude config.
+     */
+    ClaudePlan = 'claude-plan',
     CodexApiKey = 'codex-api-key',
+    /** A Codex folder of its own signed in to a ChatGPT plan, sharing the rest of `~/.codex`. */
+    CodexPlan = 'codex-plan',
 }
 
 /**
@@ -71,11 +81,23 @@ export const authMethodKinds: Readonly<
         {
             provider: AiProvider;
             label: string;
-            /** Where to get the secret, shown while adding one. */
-            secretHint: string;
+            /** Where to get the secret, shown while adding one. Unset for a kind only sign-in adds. */
+            secretHint: string | undefined;
+            /** Set for a kind Agent Storm can sign in for. */
+            signIn:
+                | {
+                      buttonText: string;
+                      /** Shown while signing in. */
+                      hint: string;
+                      /** What the user pastes when sign-in can't finish on its own. */
+                      codeLabel: string;
+                  }
+                | undefined;
             /** The provider's environment variable the secret goes in. */
             envName: string;
             billing: AuthBilling;
+            /** Whether the provider reports plan usage limits for this kind. */
+            hasPlanUsage: boolean;
         }
     >
 > = {
@@ -83,41 +105,99 @@ export const authMethodKinds: Readonly<
         provider: AiProvider.Claude,
         label: 'API key',
         secretHint: 'An API key from the Claude Console, billed per token.',
+        signIn: undefined,
         envName: 'ANTHROPIC_API_KEY',
         billing: AuthBilling.ClaudeApiKey,
+        hasPlanUsage: false,
     },
-    [AuthMethodKind.ClaudeOauthToken]: {
+    [AuthMethodKind.ClaudePlan]: {
         provider: AiProvider.Claude,
-        label: 'Plan token',
-        secretHint:
-            'Sign in to the plan to use, or run `claude setup-token` and paste the token it prints.',
-        envName: 'CLAUDE_CODE_OAUTH_TOKEN',
+        label: 'Plan login',
+        secretHint: undefined,
+        signIn: {
+            buttonText: 'Sign in to Claude',
+            hint: "Approve the sign-in on the page that just opened in your browser, and this finishes on its own. No page opened, or you're on another device? Open the link below, approve, and paste the code Claude shows.",
+            codeLabel: 'Code from Claude',
+        },
+        /**
+         * The secret is the path of the method's own Claude config folder, which names the keychain
+         * entry Claude keeps its login in. Agent Storm copies the user's MCP logins into that
+         * entry.
+         */
+        envName: 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
         billing: AuthBilling.ClaudePlan,
+        hasPlanUsage: true,
     },
     [AuthMethodKind.CodexApiKey]: {
         provider: AiProvider.Codex,
         label: 'API key',
         secretHint: 'An API key from the OpenAI platform, billed per token.',
+        signIn: undefined,
         /**
          * Codex reads `CODEX_API_KEY` first, so a thread's owner plugin that sets either variable
          * still outranks this.
          */
         envName: 'OPENAI_API_KEY',
         billing: AuthBilling.CodexApiKey,
+        hasPlanUsage: false,
+    },
+    [AuthMethodKind.CodexPlan]: {
+        provider: AiProvider.Codex,
+        label: 'Plan login',
+        secretHint: undefined,
+        signIn: {
+            buttonText: 'Sign in to ChatGPT',
+            hint: "Open the sign-in page and sign in to the plan's workspace. On this computer, sign-in finishes on its own. On another device, the last page won't load: paste its address here.",
+            codeLabel: 'Address of the last page',
+        },
+        /** The secret is the path of the method's own Codex folder. */
+        envName: 'CODEX_HOME',
+        billing: AuthBilling.CodexPlan,
+        hasPlanUsage: true,
     },
 };
 
-/** A color an auth method shows in, named as Vira's theme colors are. */
-export enum AuthMethodColor {
-    Red = 'red',
-    Yellow = 'yellow',
-    Green = 'green',
-    Teal = 'teal',
-    Blue = 'blue',
-    Purple = 'purple',
-    Pink = 'pink',
-    Tan = 'tan',
+/** The setup steps the plugin adds, named as its server and browser parts both key them. */
+export enum BuildOnboardingStep {
+    AuthMethods = 'auth-methods',
+    /** The model and auth method manual reviews and watch mode run on. */
+    BackgroundAuth = 'background-auth',
 }
+
+/** How using one of a plan's free resets of its limits went. */
+export enum PlanResetOutcome {
+    /** The plan's limits were reset. */
+    Reset = 'reset',
+    /** None of the plan's limits were used, so there was nothing to reset. */
+    NothingToReset = 'nothingToReset',
+    /** The plan doesn't have that reset. */
+    NoCredit = 'noCredit',
+    AlreadyRedeemed = 'alreadyRedeemed',
+}
+
+/** A sidebar tab whose threads an auth method can log in. */
+export enum AuthScope {
+    Build = 'build',
+    Review = 'review',
+    Bots = 'bots',
+}
+
+export const authScopeLabels: Readonly<Record<AuthScope, string>> = {
+    [AuthScope.Build]: 'Build',
+    [AuthScope.Review]: 'Review',
+    [AuthScope.Bots]: 'Bots',
+};
+
+/** Every AI Chat tab counts as Build's, whichever tab it's open in. */
+export const authScopesByOrigin: Readonly<Record<ThreadOrigin, AuthScope>> = {
+    [ThreadOrigin.User]: AuthScope.Build,
+    [ThreadOrigin.SideChat]: AuthScope.Build,
+    [ThreadOrigin.PaneChat]: AuthScope.Build,
+    [ThreadOrigin.SelfImprove]: AuthScope.Build,
+    [ThreadOrigin.Review]: AuthScope.Review,
+    [ThreadOrigin.Watch]: AuthScope.Review,
+    [ThreadOrigin.Bot]: AuthScope.Bots,
+};
 
 /** A saved credential, without its secret, which never leaves the server. */
 export const authMethodShape = defineShape({
@@ -127,24 +207,25 @@ export const authMethodShape = defineShape({
     /** Unset shows it in the usual text color. */
     color: nullableShape(enumShape(AuthMethodColor)),
     /**
-     * Another Claude plan token's id, which a thread logging in with this one switches to when this
+     * Another Claude plan login's id, which a thread logging in with this one switches to when this
      * plan's limit is reached, until the limit resets.
      */
     fallbackAuthMethodId: nullableShape(''),
     /**
-     * When this plan token's limit resets, in epoch milliseconds, while threads log in with its
+     * The tabs whose threads may log in with it. Unset for every tab. Elsewhere, it isn't offered,
+     * and a thread or default that picked it falls through to the next default.
+     */
+    scopes: nullableShape([
+        enumShape(AuthScope),
+    ]),
+    /**
+     * When this plan login's limit resets, in epoch milliseconds, while threads log in with its
      * fallback instead. Unset while its plan isn't spent.
      */
     planLimitResetsAt: nullableShape(0),
 });
 
 export type AuthMethod = typeof authMethodShape.runtimeType;
-
-/**
- * Stands for the login the provider's CLI already has, so a thread or folder can opt out of a
- * default auth method.
- */
-export const providerLoginAuthMethodId = 'provider-login';
 
 /** What one entry in a thread's timeline shows. */
 export enum ThreadItemKind {
@@ -160,6 +241,11 @@ export enum ThreadItemKind {
     Notice = 'notice',
     /** The user's answers to questions the agent asked, each under its question. */
     QuestionAnswer = 'questionAnswer',
+    /**
+     * A command the user ran with a `!` message: the command line as its title, the output as its
+     * text. The agent gets it with the thread's next message.
+     */
+    ShellCommand = 'shellCommand',
 }
 
 export enum ThreadItemStatus {
@@ -220,10 +306,7 @@ export const threadShape = defineShape({
     prUrl: nullableShape(''),
     /** The thread whose tabs hold a `SideChat` thread. */
     parentThreadId: nullableShape(''),
-    /**
-     * The auth method's id, or `providerLoginAuthMethodId`. Unset for the folder's default, then
-     * the global default.
-     */
+    /** Unset for the folder's default, then the global default. */
     authMethodId: nullableShape(''),
     /**
      * The Agent Storm account that started the thread, the only account besides an admin that sees
@@ -346,6 +429,35 @@ export const providerModelShape = defineShape({
 
 export type ProviderModel = typeof providerModelShape.runtimeType;
 
+/**
+ * A provider refused one of its faster speed tiers to an auth method, until `expiresAt`, when the
+ * next pick of that tier checks again.
+ */
+export const speedTierProblemShape = defineShape({
+    provider: enumShape(AiProvider),
+    authMethodId: '',
+    speedTier: '',
+    /** Why, worded for the user. */
+    problem: '',
+    /** In epoch milliseconds. */
+    expiresAt: 0,
+});
+
+export type SpeedTierProblem = typeof speedTierProblemShape.runtimeType;
+
+/** A provider's CLI has a newer version than the one Agent Storm runs. */
+export const cliUpdateShape = defineShape({
+    provider: enumShape(AiProvider),
+    installedVersion: '',
+    latestVersion: '',
+    /** Whether `latestVersion` is installing now, whichever window started it. */
+    isUpdating: false,
+    /** Why the last update failed. Empty when it didn't. */
+    errorMessage: '',
+});
+
+export type CliUpdate = typeof cliUpdateShape.runtimeType;
+
 /** What typing a composer command's name does. */
 export enum ComposerCommandKind {
     /** Runs as `/name` at the start of a message. */
@@ -440,6 +552,18 @@ const authMethodsResponseShape = defineShape({
     ],
 });
 
+const speedTierProblemsResponseShape = defineShape({
+    speedTierProblems: [
+        speedTierProblemShape,
+    ],
+});
+
+const cliUpdatesResponseShape = defineShape({
+    cliUpdates: [
+        cliUpdateShape,
+    ],
+});
+
 /** The Build plugin's calls into its server part, and the events it pushes back. */
 export const buildApi = definePluginApi({
     pluginId: buildPluginId,
@@ -496,6 +620,22 @@ export const buildApi = definePluginApi({
                     providerModelShape,
                 ],
             }),
+        },
+        /** The providers whose CLI has a newer version. */
+        listCliUpdates: {
+            requestShape: defineShape({}),
+            responseShape: cliUpdatesResponseShape,
+        },
+        /**
+         * Starts updating the provider's CLI and answers before it finishes. `cliUpdatesChanged`
+         * reports the update starting and ending, and `modelsChanged` the models the new CLI lists.
+         * Does nothing while that CLI is already updating.
+         */
+        runCliUpdate: {
+            requestShape: defineShape({
+                provider: enumShape(AiProvider),
+            }),
+            responseShape: okResponseShape,
         },
         /** The commands and skills a thread of `provider` running in `cwd` can use. */
         listCommands: {
@@ -643,6 +783,7 @@ export const buildApi = definePluginApi({
             requestShape: threadRequestShape,
             responseShape: defineShape({
                 thread: threadShape,
+                /** In ascending timeline order. */
                 items: [
                     threadItemShape,
                 ],
@@ -688,6 +829,18 @@ export const buildApi = definePluginApi({
             requestShape: defineShape({
                 threadId: '',
                 text: '',
+            }),
+            responseShape: okResponseShape,
+        },
+        /**
+         * Runs a shell command in the thread's folder, like a `!` line in Claude Code. Its output
+         * streams into the thread, and the agent gets it with the thread's next message. Resolves
+         * once the command starts.
+         */
+        runShellCommand: {
+            requestShape: defineShape({
+                threadId: '',
+                command: '',
             }),
             responseShape: okResponseShape,
         },
@@ -776,6 +929,31 @@ export const buildApi = definePluginApi({
             requestShape: defineShape({}),
             responseShape: authMethodsResponseShape,
         },
+        /** Leaves out the ones past their `expiresAt`. */
+        listSpeedTierProblems: {
+            requestShape: defineShape({}),
+            responseShape: speedTierProblemsResponseShape,
+        },
+        /**
+         * Asks the provider whether the auth method can use the model's faster speed tier, with a
+         * tiny turn that spends a fraction of a cent. Saves a refusal that lasts until the account
+         * changes, and forgets a saved one once the tier works. `problem` is empty when the tier
+         * works.
+         */
+        checkSpeedTier: {
+            requestShape: defineShape({
+                provider: enumShape(AiProvider),
+                authMethodId: '',
+                /** Empty for the provider's default model. */
+                model: '',
+                speedTier: '',
+                /** The thread whose chat history shows why the tier was refused or the check failed. */
+                threadId: nullableShape(''),
+            }),
+            responseShape: defineShape({
+                problem: '',
+            }),
+        },
         addAuthMethod: {
             requestShape: defineShape({
                 name: '',
@@ -785,14 +963,18 @@ export const buildApi = definePluginApi({
                 color: nullableShape(enumShape(AuthMethodColor)),
                 /** As on {@link authMethodShape}. */
                 fallbackAuthMethodId: nullableShape(''),
+                /** As on {@link authMethodShape}. Every tab saves as unset. */
+                scopes: nullableShape([
+                    enumShape(AuthScope),
+                ]),
             }),
             responseShape: defineShape({
                 authMethod: authMethodShape,
             }),
         },
         /**
-         * Renames an auth method and sets its color and fallback, unset for none, and replaces its
-         * secret when `secret` is set.
+         * Renames an auth method and sets its color, fallback, and scopes, unset for none (every
+         * tab for scopes), and replaces its secret when `secret` is set.
          */
         updateAuthMethod: {
             requestShape: defineShape({
@@ -803,18 +985,51 @@ export const buildApi = definePluginApi({
                 color: nullableShape(enumShape(AuthMethodColor)),
                 /** As on {@link authMethodShape}. */
                 fallbackAuthMethodId: nullableShape(''),
+                /** As on {@link authMethodShape}. Every tab saves as unset. */
+                scopes: nullableShape([
+                    enumShape(AuthScope),
+                ]),
             }),
             responseShape: okResponseShape,
         },
         /**
-         * A Claude plan token's plan usage. Answers from the latest reading while it is a few
-         * minutes old, and otherwise reads it again, which spends one token of the plan.
+         * A saved plan login's plan usage. Answers from the latest reading while it is a few
+         * minutes old, and otherwise reads it again.
          */
         readAuthPlanLimits: {
             requestShape: defineShape({
                 authMethodId: '',
             }),
             responseShape: planLimitsShape,
+        },
+        /**
+         * A saved plan login's plan usage readings since `since`, oldest first. Empty while the
+         * Usage plugin, which keeps them, is off.
+         */
+        readAuthPlanLimitHistory: {
+            requestShape: defineShape({
+                authMethodId: '',
+                /** Epoch milliseconds. */
+                since: 0,
+            }),
+            responseShape: defineShape({
+                points: [
+                    planLimitPointShape,
+                ],
+            }),
+        },
+        /**
+         * Uses one of a saved plan login's free resets of its plan limits, by the `id` its
+         * `resetCredits` list it under, then reads its plan usage again.
+         */
+        redeemAuthPlanResetCredit: {
+            requestShape: defineShape({
+                authMethodId: '',
+                creditId: '',
+            }),
+            responseShape: defineShape({
+                outcome: enumShape(PlanResetOutcome),
+            }),
         },
         /** Threads and defaults that used it fall back to the next default. */
         deleteAuthMethod: {
@@ -824,27 +1039,29 @@ export const buildApi = definePluginApi({
             responseShape: okResponseShape,
         },
         /**
-         * Runs `claude setup-token` for a new Claude plan token. The user signs in at `signInUrl`,
-         * `claudeSetupTokenDone` says how sign-in ended, and `addClaudeSetupToken` saves the token.
-         * The token never leaves the server.
+         * Signs in for a new auth method of a kind with `signIn` set. The user signs in at
+         * `signInUrl`, `planSignInDone` says how sign-in ended, and `addPlanSignIn` saves it. The
+         * secret never leaves the server.
          */
-        startClaudeSetupToken: {
-            requestShape: defineShape({}),
+        startPlanSignIn: {
+            requestShape: defineShape({
+                kind: enumShape(AuthMethodKind),
+            }),
             responseShape: defineShape({
                 sessionId: '',
                 signInUrl: '',
             }),
         },
-        /** Passes on the code the sign-in page shows when it can't finish sign-in on its own. */
-        sendClaudeSetupTokenCode: {
+        /** Passes on what the user pastes when sign-in can't finish on its own. */
+        sendPlanSignInCode: {
             requestShape: defineShape({
                 sessionId: '',
                 code: '',
             }),
             responseShape: okResponseShape,
         },
-        /** Saves a finished sign-in's token as a new auth method. */
-        addClaudeSetupToken: {
+        /** Saves a finished sign-in as a new auth method. */
+        addPlanSignIn: {
             requestShape: defineShape({
                 sessionId: '',
                 name: '',
@@ -852,16 +1069,17 @@ export const buildApi = definePluginApi({
                 color: nullableShape(enumShape(AuthMethodColor)),
                 /** As on {@link authMethodShape}. */
                 fallbackAuthMethodId: nullableShape(''),
+                /** As on {@link authMethodShape}. Every tab saves as unset. */
+                scopes: nullableShape([
+                    enumShape(AuthScope),
+                ]),
             }),
             responseShape: defineShape({
                 authMethod: authMethodShape,
             }),
         },
-        /**
-         * Stops a sign-in, or drops a finished one's unsaved token, without a
-         * `claudeSetupTokenDone`.
-         */
-        cancelClaudeSetupToken: {
+        /** Stops a sign-in, or drops a finished one's unsaved secret, without a `planSignInDone`. */
+        cancelPlanSignIn: {
             requestShape: defineShape({
                 sessionId: '',
             }),
@@ -1015,13 +1233,24 @@ export const buildApi = definePluginApi({
         }),
         /** An auth method was added, changed, or deleted. */
         authMethodsChanged: authMethodsResponseShape,
-        /** A Claude plan token's plan usage was read. */
+        /** A speed tier problem was saved or forgotten. */
+        speedTierProblemsChanged: speedTierProblemsResponseShape,
+        /** A CLI update started or ended. */
+        cliUpdatesChanged: cliUpdatesResponseShape,
+        /** A provider's models were listed again, as after its CLI updated. */
+        modelsChanged: defineShape({
+            provider: enumShape(AiProvider),
+            models: [
+                providerModelShape,
+            ],
+        }),
+        /** A saved plan login's plan usage was read. */
         authPlanLimitsChanged: defineShape({
             authMethodId: '',
             planLimits: planLimitsShape,
         }),
-        /** A `startClaudeSetupToken` sign-in finished, ready for `addClaudeSetupToken`, or failed. */
-        claudeSetupTokenDone: defineShape({
+        /** A `startPlanSignIn` sign-in finished, ready for `addPlanSignIn`, or failed. */
+        planSignInDone: defineShape({
             sessionId: '',
             /** Empty on success. */
             errorMessage: '',

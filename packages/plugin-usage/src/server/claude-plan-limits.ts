@@ -60,14 +60,35 @@ export function parseClaudePlanWindows(
 
 /**
  * Asks Claude Code for the plan's rate-limit usage, the way its `/usage` dialog does. Starts a
- * Claude process that never gets a prompt, so it spends no tokens.
+ * Claude process that never gets a prompt, so it spends no tokens. `env` replaces the process's
+ * whole environment, so it picks the login to read. Aborting `signal` stops the Claude process.
  */
-export async function readClaudePlanLimits(cwd: string) {
+export async function readClaudePlanLimits({
+    cwd,
+    env,
+    signal,
+}: Readonly<{
+    cwd: string;
+    env: Readonly<Record<string, string | undefined>>;
+    signal?: AbortSignal | undefined;
+}>) {
     const abortController = new AbortController();
+    signal?.addEventListener(
+        'abort',
+        () => {
+            abortController.abort();
+        },
+        {
+            once: true,
+        },
+    );
     const claudeQuery = query({
         prompt: createNeverEndingPrompt(abortController.signal),
         options: {
             cwd,
+            env: {
+                ...env,
+            },
             abortController,
             /**
              * Skips connecting MCP servers. This process closes right after reading the limits, and

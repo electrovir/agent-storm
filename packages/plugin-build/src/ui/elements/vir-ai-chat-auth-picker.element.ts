@@ -1,9 +1,5 @@
 import {defineAppElement, type HourCycle} from '@agent-storm/core/frontend';
-import {
-    extractErrorMessage,
-    getObjectTypedKeys,
-    type PartialWithUndefined,
-} from '@augment-vir/common';
+import {getObjectTypedKeys, type PartialWithUndefined} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -13,7 +9,6 @@ import {
     PopoverTrigger,
     tooltip,
     ViraButton,
-    viraColorPalette,
     ViraColorVariant,
     ViraEmphasis,
     viraFormCssVars,
@@ -26,32 +21,42 @@ import {
     type PopoverManager,
 } from 'vira';
 import {
-    AuthMethodKind,
     authMethodKinds,
     providerLabels,
-    providerLoginAuthMethodId,
     type AiProvider,
     type AuthMethod,
+    type AuthScope,
 } from '../../build-api.js';
-import {isPlanSpent, pickAuthMethodId, skipSpentPlans} from '../../util/auth-default-settings.js';
-import {buildClient} from '../../util/build-client.js';
-import {authMethodColors, VirAiChatAuthMethodForm} from './vir-ai-chat-auth-method-form.element.js';
+import {
+    filterUsableAuthMethods,
+    isPlanSpent,
+    pickAuthMethodId,
+    skipSpentPlans,
+} from '../../util/auth-default-settings.js';
+import {listenToAuthMethods} from '../../util/build-client.js';
+import {
+    getAuthMethodColor,
+    VirAiChatAuthMethodForm,
+} from './vir-ai-chat-auth-method-form.element.js';
 import {VirAiChatPlanUsage} from './vir-ai-chat-plan-usage.element.js';
 
 const keyIcon = createSizedIcon(LucideKeyRoundIcon, 14);
 
 /**
- * Picks the saved auth method a thread's provider logs in with, or the provider's own login, and
- * can add a new method. Keeps its own copy of the saved methods current from the server.
+ * Picks the saved auth method a thread's provider logs in with, and can add a new method. Keeps its
+ * own copy of the saved methods current from the server.
  */
 export const VirAiChatAuthPicker = defineAppElement<
     {
         provider: AiProvider;
         /**
-         * Tried in order: the first that names a saved method of `provider`, or
-         * `providerLoginAuthMethodId`, shows as picked. None picks the provider's own login.
+         * Tried in order: the first that names a saved method of `provider` shows as picked. None
+         * picks the provider's first saved method. With `unsetLabel`, only the first is the menu's
+         * pick and the rest are the defaults its option follows.
          */
         candidateIds: ReadonlyArray<string | undefined>;
+        /** Offers only the methods this tab's threads may use. Unset offers every method. */
+        authScope: AuthScope | undefined;
         isDisabled: boolean;
     } & PartialWithUndefined<{
         /**
@@ -70,7 +75,6 @@ export const VirAiChatAuthPicker = defineAppElement<
 >()({
     tagName: 'vir-ai-chat-auth-picker',
     events: {
-        /** An auth method's id, or `providerLoginAuthMethodId`. */
         authMethodChange: defineElementEvent<string>(),
         authMethodUnset: defineElementEvent<void>(),
     },
@@ -87,28 +91,20 @@ export const VirAiChatAuthPicker = defineAppElement<
         };
     },
     init({updateState}) {
-        async function load() {
-            try {
-                updateState({
-                    authMethods: (await buildClient.call('listAuthMethods', {})).authMethods,
-                    loadError: undefined,
-                });
-            } catch (error) {
-                updateState({
-                    loadError: extractErrorMessage(error),
-                });
-            }
-        }
-        void load();
         updateState({
             removers: [
-                buildClient.listen('authMethodsChanged', ({authMethods}) => {
-                    updateState({
-                        authMethods,
-                    });
-                }),
-                buildClient.listenToReconnect(() => {
-                    void load();
+                listenToAuthMethods({
+                    onList({authMethods}) {
+                        updateState({
+                            authMethods,
+                            loadError: undefined,
+                        });
+                    },
+                    onError(loadError) {
+                        updateState({
+                            loadError,
+                        });
+                    },
                 }),
             ],
         });
@@ -184,6 +180,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                 width: 288px;
                 max-width: calc(100vw - 32px);
                 max-height: 400px;
+                overflow-x: hidden;
                 overflow-y: auto;
                 box-sizing: border-box;
                 border-radius: 8px;
@@ -212,6 +209,13 @@ export const VirAiChatAuthPicker = defineAppElement<
 
                 & .kind {
                     margin-left: 6px;
+                    color: ${faintColor};
+                }
+
+                & .default-note {
+                    display: flex;
+                    align-items: center;
+                    font-size: 12px;
                     color: ${faintColor};
                 }
 
@@ -249,6 +253,8 @@ export const VirAiChatAuthPicker = defineAppElement<
                 /** The row behind it carries the highlight, so it spans the edit button too. */
                 & ${ViraMenuItem} {
                     flex-grow: 1;
+                    /** Vira's menu items don't shrink, which pushes the edit button out of view. */
+                    flex-shrink: 1;
                     min-width: 0;
                     background-color: transparent;
                 }
@@ -269,21 +275,40 @@ export const VirAiChatAuthPicker = defineAppElement<
         `;
     },
     render({inputs, state, updateState, dispatch, events}) {
-        const providerMethods = (state.authMethods || []).filter(
-            ({kind}) => authMethodKinds[kind].provider === inputs.provider,
-        );
-        const pickedId =
+        const providerMethods = filterUsableAuthMethods({
+            authMethods: state.authMethods || [],
+            provider: inputs.provider,
+            scope: inputs.authScope,
+        });
+        const availableIds = providerMethods.map(({id}) => id);
+        /** A lone candidate with `unsetLabel` follows defaults this can't see. */
+        const firstMethodId =
+            !inputs.unsetLabel || inputs.candidateIds.length > 1
+                ? providerMethods[0]?.id
+                : undefined;
+        const loggedInId =
             pickAuthMethodId({
                 candidateIds: inputs.candidateIds,
-                availableIds: [
-                    providerLoginAuthMethodId,
-                    ...providerMethods.map(({id}) => id),
-                ],
-            }) || (inputs.unsetLabel ? undefined : providerLoginAuthMethodId);
-        const providerLoginName = `${providerLabels[inputs.provider]} login`;
-        const pickedMethod = providerMethods.find(({id}) => id === pickedId);
-        const pickedName = pickedMethod?.name || (pickedId ? providerLoginName : inputs.unsetLabel);
-        /** What the picked plan token falls back to while its plan limit is reached. */
+                availableIds,
+            }) || firstMethodId;
+        /** The menu's checked option. Undefined checks `unsetLabel`'s option. */
+        const pickedId = inputs.unsetLabel
+            ? pickAuthMethodId({
+                  candidateIds: inputs.candidateIds.slice(0, 1),
+                  availableIds,
+              })
+            : loggedInId;
+        /** What `unsetLabel`'s option follows. */
+        const defaultId = inputs.unsetLabel
+            ? pickAuthMethodId({
+                  candidateIds: inputs.candidateIds.slice(1),
+                  availableIds,
+              }) || firstMethodId
+            : undefined;
+        const defaultMethod = providerMethods.find(({id}) => id === defaultId);
+        const pickedMethod = providerMethods.find(({id}) => id === loggedInId);
+        const pickedName = pickedMethod?.name || inputs.unsetLabel || 'none';
+        /** What the picked plan login falls back to while its plan limit is reached. */
         const fallbackMethod =
             pickedMethod && isPlanSpent(pickedMethod)
                 ? skipSpentPlans({
@@ -294,11 +319,10 @@ export const VirAiChatAuthPicker = defineAppElement<
         const authText = fallbackMethod
             ? `Auth: ${fallbackMethod.name}, since ${pickedName} hit its plan limit`
             : `Auth: ${pickedName}`;
-        /** Before the list loads, every thread would look like it uses the provider's login. */
         const isPlanUsageShown =
             !!inputs.showsPlanUsage &&
-            !!state.authMethods &&
-            (!pickedMethod || pickedMethod.kind === AuthMethodKind.ClaudeOauthToken);
+            !!pickedMethod &&
+            authMethodKinds[pickedMethod.kind].hasPlanUsage;
         const providerKinds = getObjectTypedKeys(authMethodKinds).filter(
             (kind) => authMethodKinds[kind].provider === inputs.provider,
         );
@@ -332,12 +356,6 @@ export const VirAiChatAuthPicker = defineAppElement<
                       },
                   ]
                 : []),
-            {
-                id: providerLoginAuthMethodId,
-                name: providerLoginName,
-                kindLabel: '',
-                authMethod: undefined,
-            },
             ...providerMethods.map((authMethod) => {
                 return {
                     id: authMethod.id,
@@ -372,6 +390,10 @@ export const VirAiChatAuthPicker = defineAppElement<
                     });
                 })}
                 ${listen(ViraPopoverTrigger.events.openChange, (event) => {
+                    /** The form's dropdowns open their own popovers, which fire this too. */
+                    if (event.target !== event.currentTarget) {
+                        return;
+                    }
                     updateState({
                         isOpen: event.detail,
                         editing: undefined,
@@ -382,9 +404,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                     class="chip ${state.isOpen ? 'open' : ''}"
                     style=${pickedMethod?.color
                         ? css`
-                              color: ${viraColorPalette[
-                                  `vira-${authMethodColors[pickedMethod.color].themeColor}-500`
-                              ].value};
+                              color: ${getAuthMethodColor(pickedMethod.color)};
                           `
                         : nothing}
                     slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
@@ -406,9 +426,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                                       class="label fallback"
                                       style=${fallbackMethod.color
                                           ? css`
-                                                color: ${viraColorPalette[
-                                                    `vira-${authMethodColors[fallbackMethod.color].themeColor}-500`
-                                                ].value};
+                                                color: ${getAuthMethodColor(fallbackMethod.color)};
                                             `
                                           : nothing}
                                   >
@@ -439,6 +457,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                                             kinds: providerKinds,
                                             authMethod: editedMethod,
                                             authMethods: state.authMethods || [],
+                                            isCancelable: true,
                                         })}
                                             ${listen(
                                                 VirAiChatAuthMethodForm.events.saved,
@@ -482,9 +501,10 @@ export const VirAiChatAuthPicker = defineAppElement<
                                                                   <span
                                                                       class="dot"
                                                                       style=${css`
-                                                                          background-color: ${viraColorPalette[
-                                                                              `vira-${authMethodColors[option.authMethod.color].themeColor}-500`
-                                                                          ].value};
+                                                                          background-color: ${getAuthMethodColor(
+                                                                              option.authMethod
+                                                                                  .color,
+                                                                          )};
                                                                       `}
                                                                   ></span>
                                                               `
@@ -492,6 +512,23 @@ export const VirAiChatAuthPicker = defineAppElement<
                                                             ? html`
                                                                   <span class="kind">
                                                                       ${option.kindLabel}
+                                                                  </span>
+                                                              `
+                                                            : nothing}${!option.id && defaultMethod
+                                                            ? html`
+                                                                  <span class="default-note">
+                                                                      ${defaultMethod.color
+                                                                          ? html`
+                                                                                <span
+                                                                                    class="dot"
+                                                                                    style=${css`
+                                                                                        background-color: ${getAuthMethodColor(
+                                                                                            defaultMethod.color,
+                                                                                        )};
+                                                                                    `}
+                                                                                ></span>
+                                                                            `
+                                                                          : nothing}${defaultMethod.name}
                                                                   </span>
                                                               `
                                                             : nothing}
@@ -542,11 +579,11 @@ export const VirAiChatAuthPicker = defineAppElement<
                       `
                     : nothing}
             </${ViraPopoverTrigger}>
-            ${isPlanUsageShown && pickedId
+            ${isPlanUsageShown && loggedInId
                 ? html`
                       <${VirAiChatPlanUsage.assign({
                           provider: inputs.provider,
-                          authMethodId: fallbackMethod?.id || pickedId,
+                          authMethodId: fallbackMethod?.id || loggedInId,
                           hourCycle: inputs.hourCycle,
                       })}></${VirAiChatPlanUsage}>
                   `

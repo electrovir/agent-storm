@@ -82,7 +82,11 @@ export const buildMemory = {
             ),
             runtimeMode: enumShape(RuntimeMode),
             isPriority: false,
-            /** An auth method's id, or `providerLoginAuthMethodId`. */
+            /**
+             * Never read or written, so a new chat always starts on the folder's default auth.
+             * Still in the shape because removing it would fail the shape check on maps saved with
+             * it and discard every folder's saved settings.
+             */
             authMethodId: nullableShape(''),
         }),
     }),

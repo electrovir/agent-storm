@@ -1,9 +1,11 @@
 // cspell:word ultrafast
 
 import {assert, assertWrap} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {createArray, getObjectTypedKeys, selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {startPerfTrace} from 'agent-storm-util';
 import {bundleSqliteWorker} from 'agent-storm-util/src/sqlite-worker.mock.js';
+import {createUtcFullDate, toJsDate} from 'date-vir';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -17,7 +19,12 @@ import {
     speedPriceChangesAt,
 } from './model-prices.js';
 import {openUsageDatabase} from './usage-database.js';
-import {createUsageStore} from './usage-store.js';
+import {createUsageStore, toLoginAuthMethodKey} from './usage-store.js';
+
+const codexLoginPlanKey = toLoginAuthMethodKey({
+    provider: UsageProvider.Codex,
+    authMethod: UsageAuthMethod.Plan,
+});
 
 /** When the test model's price doubles, after the speed price change. */
 const priceChangesAt = speedPriceChangesAt + 1000;
@@ -180,6 +187,45 @@ describe('readThreadsCost', () => {
             );
         });
     });
+    it('counts each matching thread once in a large list', async () => {
+        await withUsageStore(async ({store}) => {
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'first-thread',
+                        threadId: 'saved-0',
+                        costUsd: 1,
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'last-thread',
+                        threadId: 'saved-1099',
+                        costUsd: 4,
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'unpriced-usage',
+                        threadId: 'saved-1099',
+                    },
+                ],
+                {},
+            );
+            assert.deepEquals(
+                await store.readThreadsCost({
+                    threadIds: [
+                        ...createArray(1100, (index) => `saved-${index}`),
+                        'saved-0',
+                    ],
+                    since: speedPriceChangesAt,
+                }),
+                {
+                    costUsd: 5,
+                    hasUnpricedTokens: true,
+                },
+            );
+        });
+    });
 });
 
 describe('estimateMissingCosts', () => {
@@ -241,17 +287,28 @@ describe('recordModelPrices', () => {
                 cacheRead: 100,
                 cacheWrite: 1000,
             };
-            await store.recordModelPrices({
+            const history = await store.recordModelPrices({
                 prices: {
                     'test-model': price,
                 },
                 checkedAt: 1000,
             });
-            await store.recordModelPrices({
-                prices: {
-                    'test-model': price,
-                },
-                checkedAt: 2000,
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(
+                    await store.recordModelPrices({
+                        prices: {
+                            'test-model': price,
+                        },
+                        checkedAt: 2000,
+                    }),
+                    history,
+                );
+                assert.deepEquals(
+                    spans.map(({name}) => name),
+                    [
+                        'sqlite SELECT ModelPriceChange',
+                    ],
+                );
             });
             assert.deepEquals(
                 await store.recordModelPrices({
@@ -288,6 +345,7 @@ describe('recordOverageSpend', () => {
         await withUsageStore(async ({store, prismaClient}) => {
             await store.recordOverageSpend({
                 provider: UsageProvider.Codex,
+                authMethodKey: codexLoginPlanKey,
                 spentUsd: 10,
                 recordedAt: 1000,
             });
@@ -326,6 +384,7 @@ describe('recordOverageSpend', () => {
             assert.isTrue(
                 await store.recordOverageSpend({
                     provider: UsageProvider.Codex,
+                    authMethodKey: codexLoginPlanKey,
                     spentUsd: 15,
                     recordedAt: 2000,
                 }),
@@ -361,6 +420,69 @@ describe('recordOverageSpend', () => {
             );
         });
     });
+    it('only uncovers the usage of the plan whose spending grew', async () => {
+        await withUsageStore(async ({store, prismaClient}) => {
+            const reading = {
+                provider: UsageProvider.Codex,
+                authMethodKey: 'team-plan',
+            };
+            await store.recordOverageSpend({
+                ...reading,
+                spentUsd: 10,
+                recordedAt: 1000,
+            });
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'login',
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'team',
+                        savedAuthMethodId: 'team-plan',
+                    },
+                ].map((record) => {
+                    return {
+                        ...record,
+                        occurredAt: 1100,
+                        authMethod: UsageAuthMethod.Plan,
+                        costUsd: 3,
+                        isPlanCovered: true,
+                    };
+                }),
+                prices,
+            );
+            assert.isTrue(
+                await store.recordOverageSpend({
+                    ...reading,
+                    spentUsd: 13,
+                    recordedAt: 2000,
+                }),
+            );
+            assert.deepEquals(
+                await prismaClient.usageRecord.findMany({
+                    select: {
+                        dedupeKey: true,
+                        isPlanCovered: true,
+                    },
+                    orderBy: {
+                        dedupeKey: 'asc',
+                    },
+                }),
+                [
+                    {
+                        dedupeKey: 'login',
+                        isPlanCovered: true,
+                    },
+                    {
+                        dedupeKey: 'team',
+                        isPlanCovered: false,
+                    },
+                ],
+            );
+        });
+    });
     it('keeps a conversion to overage when the usage is recorded again', async () => {
         await withUsageStore(async ({store, prismaClient}) => {
             const record = {
@@ -373,12 +495,14 @@ describe('recordOverageSpend', () => {
             };
             await store.recordOverageSpend({
                 provider: UsageProvider.Codex,
+                authMethodKey: codexLoginPlanKey,
                 spentUsd: 10,
                 recordedAt: 1000,
             });
             await store.recordUsages([record], prices);
             await store.recordOverageSpend({
                 provider: UsageProvider.Codex,
+                authMethodKey: codexLoginPlanKey,
                 spentUsd: 13,
                 recordedAt: 2000,
             });
@@ -396,6 +520,211 @@ describe('recordOverageSpend', () => {
                         isPlanCovered: false,
                     },
                 ],
+            );
+        });
+    });
+
+    it('can retry the same reading after a coverage update fails', async () => {
+        await withUsageStore(async ({store, prismaClient}) => {
+            const reading = {
+                provider: UsageProvider.Codex,
+                authMethodKey: codexLoginPlanKey,
+                spentUsd: 13,
+                recordedAt: 2000,
+            };
+            await store.recordOverageSpend({
+                ...reading,
+                spentUsd: 10,
+                recordedAt: 1000,
+            });
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'covered',
+                        occurredAt: 1100,
+                        authMethod: UsageAuthMethod.Plan,
+                        costUsd: 3,
+                        isPlanCovered: true,
+                    },
+                ],
+                prices,
+            );
+            await prismaClient.$executeRaw`
+                CREATE TEMP TRIGGER "RejectCoverageUpdate"
+                BEFORE UPDATE OF "isPlanCovered" ON "UsageRecord"
+                BEGIN
+                    SELECT RAISE(ABORT, 'Coverage update failed.');
+                END
+            `;
+            await assert.throws(store.recordOverageSpend(reading));
+            await prismaClient.$executeRaw`DROP TRIGGER "RejectCoverageUpdate"`;
+
+            assert.isTrue(await store.recordOverageSpend(reading));
+            assert.deepEquals(
+                await prismaClient.usageRecord.findUnique({
+                    where: {
+                        dedupeKey: 'covered',
+                    },
+                    select: {
+                        isPlanCovered: true,
+                    },
+                }),
+                {
+                    isPlanCovered: false,
+                },
+            );
+        });
+    });
+});
+
+describe('recordResetCredits', () => {
+    it('keeps the latest count for each auth method when readings arrive out of order', async () => {
+        await withUsageStore(async ({store}) => {
+            const login = {
+                provider: UsageProvider.Codex,
+                authMethodKey: 'login:codex:plan',
+            };
+            await store.recordResetCredits({
+                ...login,
+                availableCount: 2,
+                recordedAt: 1000,
+            });
+            await store.recordResetCredits({
+                ...login,
+                availableCount: 1,
+                recordedAt: 2000,
+            });
+            await store.recordResetCredits({
+                ...login,
+                availableCount: 2,
+                recordedAt: 1500,
+            });
+            await store.recordResetCredits({
+                provider: UsageProvider.Codex,
+                authMethodKey: 'saved-codex-plan',
+                availableCount: 3,
+                recordedAt: 2000,
+            });
+            assert.deepEquals(await store.readResetCredits(), {
+                'login:codex:plan': 1,
+                'saved-codex-plan': 3,
+            });
+        });
+    });
+});
+
+describe('readLatestPlanLimits', () => {
+    it('restores the latest windows for a large set of saved plans', async () => {
+        await withUsageStore(async ({store, prismaClient}) => {
+            const planCount = 1100;
+            const previousWindow = {
+                windowId: 'primary',
+                label: 'Short window',
+                usedPercent: 25,
+                resetsAt: undefined,
+            };
+            const latestWindows = [
+                {
+                    ...previousWindow,
+                    usedPercent: 50,
+                },
+                {
+                    windowId: 'secondary',
+                    label: 'Long window',
+                    usedPercent: 10,
+                    resetsAt: 3000,
+                },
+            ];
+            await store.recordPlanLimits({
+                provider: UsageProvider.Codex,
+                authMethodKey: 'saved-0',
+                recordedAt: 2000,
+                windows: latestWindows,
+            });
+            await prismaClient.planLimitSnapshot.createMany({
+                data: createArray(planCount, (index) => {
+                    return {
+                        ...previousWindow,
+                        provider: UsageProvider.Codex,
+                        authMethodKey: `saved-${index}`,
+                        recordedAt: 1000,
+                        resetsAt: null,
+                    };
+                }),
+            });
+
+            const latest = await store.readLatestPlanLimits();
+            assert.isLengthExactly(getObjectTypedKeys(latest), planCount);
+            assert.deepEquals(
+                selectFrom(latest, {
+                    'saved-0': true,
+                    'saved-1': true,
+                }),
+                {
+                    'saved-0': {
+                        provider: UsageProvider.Codex,
+                        recordedAt: 2000,
+                        windows: latestWindows,
+                    },
+                    'saved-1': {
+                        provider: UsageProvider.Codex,
+                        recordedAt: 1000,
+                        windows: [previousWindow],
+                    },
+                },
+            );
+        });
+    });
+});
+
+describe('setHiddenAuthMethods', () => {
+    it('preserves auth method timestamps for an unchanged selection', async () => {
+        await withUsageStore(async ({store, prismaClient}) => {
+            const updatedAt = toJsDate(createUtcFullDate(0));
+            const authMethods = [
+                {
+                    key: 'personal-plan',
+                    isHidden: true,
+                    updatedAt,
+                },
+                {
+                    key: 'work-plan',
+                    isHidden: false,
+                    updatedAt,
+                },
+            ];
+            await prismaClient.knownAuthMethod.createMany({
+                data: authMethods.map((authMethod) => {
+                    return {
+                        ...authMethod,
+                        provider: UsageProvider.Codex,
+                        authMethod: UsageAuthMethod.Plan,
+                    };
+                }),
+            });
+            const changed = await store.setHiddenAuthMethods([
+                'personal-plan',
+            ]);
+            const savedMethods = await prismaClient.knownAuthMethod.findMany({
+                select: {
+                    key: true,
+                    isHidden: true,
+                    updatedAt: true,
+                },
+                orderBy: {
+                    key: 'asc',
+                },
+            });
+            assert.deepEquals(
+                {
+                    changed,
+                    savedMethods,
+                },
+                {
+                    changed: false,
+                    savedMethods: authMethods,
+                },
             );
         });
     });

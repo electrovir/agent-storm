@@ -1,10 +1,10 @@
-import {check} from '@augment-vir/assert';
-import {extractErrorMessage} from '@augment-vir/common';
+import {check, checkWrap} from '@augment-vir/assert';
+import {extractErrorMessage, pickObjectKeys} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {checkValidShape, defineShape, nullableShape, unknownShape} from 'object-shape-tester';
-import {type PlanLimitWindow} from '../usage-api.js';
+import {type PlanLimitWindow, type PlanResetCredit, PlanResetCreditStatus} from '../usage-api.js';
 
 const codexWindowShape = defineShape({
     usedPercent: 0,
@@ -19,6 +19,24 @@ const codexSnapshotShape = defineShape({
     secondary: nullableShape(codexWindowShape),
 });
 
+const codexResetCreditShape = defineShape({
+    id: '',
+    status: '',
+    /** Epoch seconds. */
+    grantedAt: 0,
+    /** Epoch seconds. */
+    expiresAt: nullableShape(0),
+    title: nullableShape(''),
+    description: nullableShape(''),
+});
+
+const codexResetCreditsShape = defineShape({
+    availableCount: 0,
+    credits: nullableShape([
+        codexResetCreditShape,
+    ]),
+});
+
 const codexResponseShape = defineShape({
     id: unknownShape(),
     result: unknownShape(),
@@ -28,6 +46,17 @@ const codexResponseShape = defineShape({
         }),
     ),
 });
+
+function toEpochMilliseconds(epochSeconds: number) {
+    return convertDuration(
+        {
+            seconds: epochSeconds,
+        },
+        {
+            milliseconds: true,
+        },
+    ).milliseconds;
+}
 
 function labelWindow(windowDurationMins: number | null | undefined) {
     if (windowDurationMins == undefined) {
@@ -42,8 +71,9 @@ function labelWindow(windowDurationMins: number | null | undefined) {
 }
 
 /**
- * The plan and windows in the result of `account/rateLimits/read`, or in the params of an
- * `account/rateLimits/updated` notification. Prefers the `codex` limit when the plan has several.
+ * The plan, windows, and free resets in the result of `account/rateLimits/read`, or in the params
+ * of an `account/rateLimits/updated` notification. Prefers the `codex` limit when the plan has
+ * several.
  */
 export function parseCodexRateLimits(payload: unknown) {
     const snapshot: unknown =
@@ -61,8 +91,33 @@ export function parseCodexRateLimits(payload: unknown) {
     ) {
         throw new Error('Codex answered with rate limits in an unknown format.');
     }
+    const resetCredits =
+        check.isObject(payload) &&
+        checkValidShape(payload.rateLimitResetCredits, codexResetCreditsShape, {
+            allowExtraKeys: true,
+        })
+            ? payload.rateLimitResetCredits
+            : undefined;
     return {
         planName: snapshot.planType || undefined,
+        resetCreditCount: resetCredits?.availableCount,
+        resetCredits: resetCredits?.credits?.map((credit): PlanResetCredit => {
+            return {
+                ...pickObjectKeys(credit, [
+                    'id',
+                    'title',
+                    'description',
+                ]),
+                status:
+                    checkWrap.isEnumValue(credit.status, PlanResetCreditStatus) ||
+                    PlanResetCreditStatus.Unknown,
+                grantedAt: toEpochMilliseconds(credit.grantedAt),
+                expiresAt:
+                    credit.expiresAt == undefined
+                        ? undefined
+                        : toEpochMilliseconds(credit.expiresAt),
+            };
+        }),
         windows: [
             snapshot.primary
                 ? {
@@ -86,14 +141,7 @@ export function parseCodexRateLimits(payload: unknown) {
                     resetsAt:
                         window.resetsAt == undefined
                             ? undefined
-                            : convertDuration(
-                                  {
-                                      seconds: window.resetsAt,
-                                  },
-                                  {
-                                      milliseconds: true,
-                                  },
-                              ).milliseconds,
+                            : toEpochMilliseconds(window.resetsAt),
                 };
             }),
     };

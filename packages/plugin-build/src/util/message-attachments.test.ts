@@ -47,4 +47,37 @@ describe(splitMessageAttachments.name, () => {
             attachments: [],
         });
     });
+
+    it('keeps the line breaks and upload paths inside the message text', () => {
+        const upload = `${uploadsDir}/1763500000000-a12345678901234567890123-a.png`;
+        const text = `\n${upload}\n\nKeep this line.\n`;
+
+        assert.deepEquals(
+            [
+                `${text}\n${upload}`,
+                upload,
+                `\n${upload}`,
+            ].map((message) => {
+                const parsed = splitMessageAttachments(message);
+                return {
+                    text: parsed.text,
+                    paths: parsed.attachments.map(({path}) => path),
+                };
+            }),
+            [
+                {
+                    text,
+                    paths: [upload],
+                },
+                {
+                    text: '',
+                    paths: [upload],
+                },
+                {
+                    text: '',
+                    paths: [upload],
+                },
+            ],
+        );
+    });
 });

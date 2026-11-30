@@ -1,5 +1,5 @@
 import {defineAppElement, spinAnimationCss, spinKeyframesCss} from '@agent-storm/core/frontend';
-import {css, html, type Observable} from 'element-vir';
+import {css, html} from 'element-vir';
 import {
     createSizedIcon,
     LucideLoaderIcon,
@@ -8,20 +8,19 @@ import {
     viraThemeByKeys,
     type ViraIconSvg,
 } from 'vira';
-import {type Thread} from '../../build-api.js';
+import {findActiveThread, type ActiveThreadLists} from '../../util/build-state.js';
 import {isThreadWorking} from '../../util/thread-activity.js';
 
 const workingIcon = createSizedIcon(LucideLoaderIcon, 14);
 const questionIcon = createSizedIcon(LucideMessageCircleQuestionMarkIcon, 14);
 
 /** An AI Chat tab's icon: its thread's spinner, question, or new-reply dot, else `icon`. */
-export const VirAiChatTabIcon = defineAppElement<{
-    threads: Readonly<Observable<ReadonlyArray<Readonly<Thread>> | undefined>>;
-    sideChats: Readonly<Observable<ReadonlyArray<Readonly<Thread>>>>;
-    paneThreads: Readonly<Observable<ReadonlyArray<Readonly<Thread>>>>;
-    threadId: string;
-    icon: ViraIconSvg;
-}>()({
+export const VirAiChatTabIcon = defineAppElement<
+    Readonly<ActiveThreadLists> & {
+        threadId: string;
+        icon: ViraIconSvg;
+    }
+>()({
     tagName: 'vir-ai-chat-tab-icon',
     styles: css`
         :host {
@@ -51,11 +50,7 @@ export const VirAiChatTabIcon = defineAppElement<{
         ${spinKeyframesCss}
     `,
     render({inputs}) {
-        const thread = [
-            ...(inputs.threads.value || []),
-            ...inputs.sideChats.value,
-            ...inputs.paneThreads.value,
-        ].find((entry) => entry.id === inputs.threadId);
+        const thread = findActiveThread(inputs, inputs.threadId);
 
         if (thread && isThreadWorking(thread)) {
             return html`

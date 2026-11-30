@@ -4,6 +4,10 @@ import {calculateRelativeDate, createUtcFullDate, getNowInUtcTimezone, isDateAft
 import {type Thread} from '../build-api.js';
 import {type ThreadRepoGroup} from './thread-timeline.js';
 
+const repoNameCollator = new Intl.Collator(undefined, {
+    sensitivity: 'base',
+});
+
 /**
  * Each sorting's key for the threads within a folder, largest first. Ties keep their order, and
  * `undefined` keeps every thread's order.
@@ -88,6 +92,7 @@ function filterByRecency(
     groups: ReadonlyArray<ThreadRepoGroup>,
     repos: ReadonlyArray<Readonly<SavedRepo>>,
 ) {
+    const reposByPath = Map.groupBy(repos, ({path}) => path);
     const cutoff = calculateRelativeDate(getNowInUtcTimezone(), {
         days: -7,
     });
@@ -96,9 +101,7 @@ function filterByRecency(
         if (group.threads.length) {
             return true;
         }
-        const lastInteractedAtMs = repos.find(
-            (repo) => repo.path === group.repo.path,
-        )?.lastInteractedAtMs;
+        const lastInteractedAtMs = reposByPath.get(group.repo.path)?.[0]?.lastInteractedAtMs;
         return (
             lastInteractedAtMs != undefined &&
             isDateAfter({
@@ -144,18 +147,18 @@ export function arrangeRepoGroups({
                 group: threadSortKey
                     ? {
                           ...group,
-                          threads: group.threads.toSorted((first, second) => {
-                              return (
-                                  threadSortKey({
-                                      thread: second,
-                                      folderInfo,
-                                  }) -
-                                  threadSortKey({
-                                      thread: first,
-                                      folderInfo,
-                                  })
-                              );
-                          }),
+                          threads: group.threads
+                              .map((thread) => {
+                                  return {
+                                      thread,
+                                      sortKey: threadSortKey({
+                                          thread,
+                                          folderInfo,
+                                      }),
+                                  };
+                              })
+                              .toSorted((first, second) => second.sortKey - first.sortKey)
+                              .map(({thread}) => thread),
                       }
                     : group,
                 sortKey: groupSortKeys[selectedSorting]({
@@ -168,9 +171,7 @@ export function arrangeRepoGroups({
         .toSorted((first, second) => {
             return (
                 second.sortKey - first.sortKey ||
-                first.group.repo.name.localeCompare(second.group.repo.name, undefined, {
-                    sensitivity: 'base',
-                })
+                repoNameCollator.compare(first.group.repo.name, second.group.repo.name)
             );
         })
         .map(({group}) => group);

@@ -1,29 +1,44 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {getEnumValues} from '@augment-vir/common';
+import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
+    LoaderAnimated24Icon,
+    LucideDownloadIcon,
     LucideSearchIcon,
     LucideZapIcon,
     PopoverAnchor,
     PopoverTrigger,
     tooltip,
+    ViraButton,
     viraFormCssVars,
     ViraIcon,
     ViraMenuItem,
     ViraPopoverTrigger,
     viraShadows,
+    ViraSize,
     viraThemeByKeys,
     type PopoverManager,
 } from 'vira';
 import {
     AiProvider,
     providerLabels,
+    type AuthMethod,
+    type AuthScope,
+    type CliUpdate,
     type ProviderModel,
     type ReasoningEffort,
+    type SpeedTierProblem,
 } from '../../build-api.js';
+import {filterUsableAuthMethods, findLoginAuthMethod} from '../../util/auth-default-settings.js';
+import {
+    buildClient,
+    listenToAuthMethods,
+    listenToCliUpdates,
+    listenToSpeedTierProblems,
+} from '../../util/build-client.js';
 import {readEffectiveEffort, reasoningEffortLabels} from '../../util/reasoning-effort.js';
 import {providerIcons, railProviderIcons} from './vir-ai-chat-model-picker-icons.js';
 
@@ -55,14 +70,18 @@ type PickerRow = Readonly<{
 
 const searchIcon = createSizedIcon(LucideSearchIcon, 16);
 const zapIcon = createSizedIcon(LucideZapIcon, 14);
+const downloadIcon = createSizedIcon(LucideDownloadIcon, 14);
+const loaderIcon = createSizedIcon(LoaderAnimated24Icon, 14);
 const providers = getEnumValues(AiProvider);
 
 /**
  * Picks the model and reasoning effort a thread uses, from a searchable list with a provider rail.
  * Picking another provider's model also picks that provider. The right-hand column lists the
  * selected model's efforts, when it has any. A Speed row under them sets that model's service tier
- * when it offers a faster one. Arrow Up and Down move through the models, Arrow Right moves into
- * the efforts, Arrow Left moves back, and Enter picks.
+ * when it offers a faster one, once the provider confirms the thread's auth method gets it. When
+ * the browsed provider's CLI has a newer version, a button under the search installs it. Arrow Up
+ * and Down move through the models, Arrow Right moves into the efforts, Arrow Left moves back, and
+ * Enter picks.
  */
 export const VirAiChatModelPicker = defineAppElement<{
     providerModels: Readonly<Partial<Record<AiProvider, ProviderModelList>>>;
@@ -73,6 +92,15 @@ export const VirAiChatModelPicker = defineAppElement<{
     effort: ReasoningEffort | undefined;
     /** Unset for standard speed. */
     speedTier: string | undefined;
+    /**
+     * The auth method ids the thread tries, as `listAuthMethodCandidates` lists them. Unset skips
+     * checking a faster speed tier, as for a default that no thread runs on yet.
+     */
+    authCandidateIds: ReadonlyArray<string | undefined> | undefined;
+    /** As the auth picker's. */
+    authScope: AuthScope | undefined;
+    /** The thread whose chat history shows why a speed tier check refused or failed. */
+    threadId: string | undefined;
     isDisabled: boolean;
 }>()({
     tagName: 'vir-ai-chat-model-picker',
@@ -89,7 +117,56 @@ export const VirAiChatModelPicker = defineAppElement<{
             /** The effort row the keyboard is on. Undefined while it is on the model rows. */
             effortIndex: undefined as number | undefined,
             popoverManager: undefined as PopoverManager | undefined,
+            /** Undefined until the list loads. */
+            authMethods: undefined as ReadonlyArray<AuthMethod> | undefined,
+            speedTierProblems: [] as ReadonlyArray<SpeedTierProblem>,
+            cliUpdates: [] as ReadonlyArray<CliUpdate>,
+            /** The speed tier being checked before it's picked. */
+            checkingSpeedTier: undefined as string | undefined,
+            /** Why the last check refused a tier, or why it failed, until the picker closes. */
+            checkProblem: undefined as
+                | Readonly<{
+                      speedTier: string;
+                      problem: string;
+                  }>
+                | undefined,
+            removers: [] as ReadonlyArray<() => void | Promise<void>>,
         };
+    },
+    init({inputs, updateState}) {
+        const removeCliUpdates = listenToCliUpdates({
+            onList({cliUpdates}) {
+                updateState({
+                    cliUpdates,
+                });
+            },
+        });
+        updateState({
+            removers: inputs.authCandidateIds
+                ? [
+                      removeCliUpdates,
+                      listenToAuthMethods({
+                          onList({authMethods}) {
+                              updateState({
+                                  authMethods,
+                              });
+                          },
+                      }),
+                      listenToSpeedTierProblems({
+                          onList({speedTierProblems}) {
+                              updateState({
+                                  speedTierProblems,
+                              });
+                          },
+                      }),
+                  ]
+                : [
+                      removeCliUpdates,
+                  ],
+        });
+    },
+    cleanup({state}) {
+        void Promise.all(state.removers.map(async (remove) => await remove()));
     },
     styles() {
         const textColor = viraThemeByKeys.grey.foreground.body.foreground.value;
@@ -149,6 +226,10 @@ export const VirAiChatModelPicker = defineAppElement<{
 
             .zap {
                 color: ${viraThemeByKeys.yellow.foreground.body.foreground.value};
+
+                &.unavailable {
+                    opacity: 0.4;
+                }
             }
 
             .popover {
@@ -346,6 +427,41 @@ export const VirAiChatModelPicker = defineAppElement<{
                         outline: 2px solid ${viraThemeByKeys.blue.foreground.body.foreground.value};
                         outline-offset: -2px;
                     }
+
+                    &[aria-disabled='true'] {
+                        cursor: default;
+                        color: ${faintColor};
+
+                        & .zap {
+                            opacity: 0.4;
+                        }
+                    }
+                }
+
+                & .speed-controls {
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                }
+
+                & .retry {
+                    color: ${viraThemeByKeys.blue.foreground.body.foreground.value};
+                }
+            }
+
+            .cli-update {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 8px 12px 0;
+
+                & .cli-update-error {
+                    min-width: 0;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                    white-space: nowrap;
+                    font-size: 12px;
+                    color: ${viraThemeByKeys.red.foreground.body.foreground.value};
                 }
             }
 
@@ -401,6 +517,42 @@ export const VirAiChatModelPicker = defineAppElement<{
         });
         const speedTiers = selectedRow?.model.speedTiers ?? [];
         const selectedSpeedTier = speedTiers.find((tier) => tier.id === inputs.speedTier);
+        /** Undefined while there's nothing to check against, or before the auth methods load. */
+        const checkedAuthMethodId =
+            inputs.authCandidateIds && state.authMethods
+                ? findLoginAuthMethod({
+                      candidateIds: inputs.authCandidateIds,
+                      authMethods: filterUsableAuthMethods({
+                          authMethods: state.authMethods,
+                          provider: inputs.provider,
+                          scope: inputs.authScope,
+                      }),
+                  })?.id
+                : undefined;
+        const isSpeedTierCheckPending = !!inputs.authCandidateIds && !state.authMethods;
+        const speedTierProblems = speedTiers.flatMap((tier) => {
+            const problem =
+                state.speedTierProblems.find((saved) => {
+                    return (
+                        saved.provider === inputs.provider &&
+                        saved.authMethodId === checkedAuthMethodId &&
+                        saved.speedTier === tier.id &&
+                        saved.expiresAt > Date.now()
+                    );
+                })?.problem ||
+                (state.checkProblem?.speedTier === tier.id ? state.checkProblem.problem : '');
+            return problem
+                ? [
+                      {
+                          tier,
+                          problem,
+                      },
+                  ]
+                : [];
+        });
+        const selectedSpeedTierProblem = speedTierProblems.find(
+            ({tier}) => tier.id === selectedSpeedTier?.id,
+        )?.problem;
         const activeList = inputs.providerModels[activeRailProvider];
         const emptyLabel = query
             ? 'No models found'
@@ -410,6 +562,9 @@ export const VirAiChatModelPicker = defineAppElement<{
                   : 'No models found'
               : 'Loading…';
         const modelName = selectedRow?.model.name || inputs.model || 'Default model';
+        const cliUpdate = query
+            ? undefined
+            : state.cliUpdates.find((update) => update.provider === activeRailProvider);
 
         function highlightRow(index: number) {
             if (index !== state.highlightedIndex) {
@@ -454,6 +609,73 @@ export const VirAiChatModelPicker = defineAppElement<{
                     },
                 }),
             );
+        }
+
+        /**
+         * Picks a faster tier only once the provider confirms the auth method gets it, since a
+         * refused one would quietly run at standard speed.
+         */
+        async function pickSpeedTier({
+            row,
+            speedTier,
+            isCheckSkipped,
+        }: Readonly<{
+            row: PickerRow;
+            /** Unset for standard speed. */
+            speedTier: string | undefined;
+            /** For a tier the thread already uses, which needs no check to keep. */
+            isCheckSkipped: boolean;
+        }>) {
+            if (state.checkingSpeedTier) {
+                return;
+            } else if (!speedTier || !inputs.authCandidateIds || isCheckSkipped) {
+                emitModelChange({
+                    row,
+                    effort: inputs.effort,
+                    speedTier,
+                });
+                return;
+            } else if (!checkedAuthMethodId) {
+                return;
+            }
+            updateState({
+                checkingSpeedTier: speedTier,
+                checkProblem: undefined,
+            });
+            try {
+                const {problem} = await buildClient.call('checkSpeedTier', {
+                    provider: row.provider,
+                    authMethodId: checkedAuthMethodId,
+                    model: row.model.id,
+                    speedTier,
+                    threadId: inputs.threadId,
+                });
+                if (problem) {
+                    updateState({
+                        checkProblem: {
+                            speedTier,
+                            problem,
+                        },
+                    });
+                } else {
+                    emitModelChange({
+                        row,
+                        effort: inputs.effort,
+                        speedTier,
+                    });
+                }
+            } catch (error) {
+                updateState({
+                    checkProblem: {
+                        speedTier,
+                        problem: `Checking failed: ${extractErrorMessage(error)}`,
+                    },
+                });
+            } finally {
+                updateState({
+                    checkingSpeedTier: undefined,
+                });
+            }
         }
 
         function pick({
@@ -605,6 +827,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                         highlightedIndex: 0,
                         showsOlderModels: !!selectedRow?.model.isLegacy,
                         effortIndex: undefined,
+                        checkProblem: undefined,
                     });
                     if (event.detail) {
                         focusSearch();
@@ -635,7 +858,10 @@ export const VirAiChatModelPicker = defineAppElement<{
                               <${ViraIcon.assign({
                                   icon: zapIcon,
                               })}
-                                  class="zap"
+                                  class=${selectedSpeedTierProblem ? 'zap unavailable' : 'zap'}
+                                  ${selectedSpeedTierProblem
+                                      ? tooltip(selectedSpeedTierProblem)
+                                      : nothing}
                               ></${ViraIcon}>
                           `
                         : nothing}
@@ -702,6 +928,44 @@ export const VirAiChatModelPicker = defineAppElement<{
                                               })}
                                           />
                                       </div>
+                                      ${cliUpdate
+                                          ? html`
+                                                <div class="cli-update">
+                                                    <${ViraButton.assign({
+                                                        text: cliUpdate.isUpdating
+                                                            ? `Updating ${providerLabels[cliUpdate.provider]}…`
+                                                            : `Update ${providerLabels[cliUpdate.provider]} to ${cliUpdate.latestVersion}`,
+                                                        icon: cliUpdate.isUpdating
+                                                            ? loaderIcon
+                                                            : downloadIcon,
+                                                        buttonSize: ViraSize.Small,
+                                                        isDisabled: cliUpdate.isUpdating,
+                                                    })}
+                                                        ${tooltip(
+                                                            `${cliUpdate.installedVersion} is installed.`,
+                                                        )}
+                                                        ${listen('click', async () => {
+                                                            if (cliUpdate.isUpdating) {
+                                                                return;
+                                                            }
+                                                            await buildClient.call('runCliUpdate', {
+                                                                provider: cliUpdate.provider,
+                                                            });
+                                                        })}
+                                                    ></${ViraButton}>
+                                                    ${cliUpdate.errorMessage
+                                                        ? html`
+                                                              <span
+                                                                  class="cli-update-error"
+                                                                  ${tooltip(cliUpdate.errorMessage)}
+                                                              >
+                                                                  Update failed
+                                                              </span>
+                                                          `
+                                                        : nothing}
+                                                </div>
+                                            `
+                                          : nothing}
                                       ${rows.length
                                           ? html`
                                                 <div class="list" role="listbox">
@@ -811,46 +1075,96 @@ export const VirAiChatModelPicker = defineAppElement<{
                                   ? html`
                                         <div class="speed">
                                             <span>Speed</span>
-                                            <div
-                                                class="segments"
-                                                role="radiogroup"
-                                                aria-label="Speed"
-                                            >
-                                                ${[
-                                                    {
-                                                        id: undefined,
-                                                        name: 'Standard',
-                                                    },
-                                                    ...speedTiers,
-                                                ].map((tier) => {
-                                                    return html`
-                                                        <button
-                                                            type="button"
-                                                            class="segment"
-                                                            role="radio"
-                                                            aria-checked=${tier.id ===
-                                                            selectedSpeedTier?.id}
-                                                            ${listen('click', () => {
-                                                                emitModelChange({
-                                                                    row: selectedRow,
-                                                                    effort: inputs.effort,
-                                                                    speedTier: tier.id,
-                                                                });
-                                                            })}
-                                                        >
-                                                            ${tier.id
-                                                                ? html`
-                                                                      <${ViraIcon.assign({
-                                                                          icon: zapIcon,
-                                                                      })}
-                                                                          class="zap"
-                                                                      ></${ViraIcon}>
-                                                                  `
-                                                                : nothing}
-                                                            ${tier.name}
-                                                        </button>
-                                                    `;
-                                                })}
+                                            <div class="speed-controls">
+                                                <div
+                                                    class="segments"
+                                                    role="radiogroup"
+                                                    aria-label="Speed"
+                                                >
+                                                    ${[
+                                                        {
+                                                            id: undefined,
+                                                            name: 'Standard',
+                                                        },
+                                                        ...speedTiers,
+                                                    ].map((tier) => {
+                                                        const problem = speedTierProblems.find(
+                                                            (unavailable) => {
+                                                                return (
+                                                                    unavailable.tier.id === tier.id
+                                                                );
+                                                            },
+                                                        )?.problem;
+                                                        const isBlocked =
+                                                            !!problem ||
+                                                            !!state.checkingSpeedTier ||
+                                                            (!!tier.id && isSpeedTierCheckPending);
+                                                        return html`
+                                                            <button
+                                                                type="button"
+                                                                class="segment"
+                                                                role="radio"
+                                                                aria-checked=${tier.id ===
+                                                                selectedSpeedTier?.id}
+                                                                aria-disabled=${isBlocked}
+                                                                ${problem
+                                                                    ? tooltip(problem)
+                                                                    : nothing}
+                                                                ${listen('click', async () => {
+                                                                    if (isBlocked) {
+                                                                        return;
+                                                                    }
+                                                                    await pickSpeedTier({
+                                                                        row: selectedRow,
+                                                                        speedTier: tier.id,
+                                                                        isCheckSkipped:
+                                                                            tier.id ===
+                                                                            selectedSpeedTier?.id,
+                                                                    });
+                                                                })}
+                                                            >
+                                                                ${tier.id
+                                                                    ? html`
+                                                                          <${ViraIcon.assign({
+                                                                              icon: zapIcon,
+                                                                          })}
+                                                                              class="zap"
+                                                                          ></${ViraIcon}>
+                                                                      `
+                                                                    : nothing}
+                                                                ${tier.id &&
+                                                                state.checkingSpeedTier === tier.id
+                                                                    ? 'Checking…'
+                                                                    : tier.name}
+                                                            </button>
+                                                        `;
+                                                    })}
+                                                </div>
+                                                ${speedTierProblems
+                                                    .filter(({tier}) => {
+                                                        return (
+                                                            state.checkProblem?.speedTier !==
+                                                            tier.id
+                                                        );
+                                                    })
+                                                    .map(({tier}) => {
+                                                        return html`
+                                                            <button
+                                                                type="button"
+                                                                class="retry"
+                                                                ?disabled=${!!state.checkingSpeedTier}
+                                                                ${listen('click', async () => {
+                                                                    await pickSpeedTier({
+                                                                        row: selectedRow,
+                                                                        speedTier: tier.id,
+                                                                        isCheckSkipped: false,
+                                                                    });
+                                                                })}
+                                                            >
+                                                                Try again
+                                                            </button>
+                                                        `;
+                                                    })}
                                             </div>
                                         </div>
                                     `

@@ -11,7 +11,13 @@ import {defineShape} from 'object-shape-tester';
 import {createSizedIcon, LucideMessageSquareIcon, ViraIcon} from 'vira';
 import {aiChatPaneId, aiChatTabLabel} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
-import {findBuildState, newThreadScope, removeThread, storeThread} from '../../util/build-state.js';
+import {
+    findActiveThread,
+    findBuildState,
+    newThreadScope,
+    removeThread,
+    storeThread,
+} from '../../util/build-state.js';
 import {VirAiChatTabIcon} from './vir-ai-chat-tab-icon.element.js';
 import {VirAiChatTabTitle} from './vir-ai-chat-tab-title.element.js';
 import {VirAiChat} from './vir-ai-chat.element.js';
@@ -122,13 +128,7 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
     },
     findAttention({tabState, context}) {
         const state = findBuildState(context);
-        const thread = state
-            ? [
-                  ...(state.threads.value || []),
-                  ...state.sideChats.value,
-                  ...state.paneThreads.value,
-              ].find((entry) => entry.id === tabState.threadId)
-            : undefined;
+        const thread = state && findActiveThread(state, tabState.threadId);
         return thread?.isAskingQuestion
             ? PaneAttention.Question
             : thread?.hasUnreadReply

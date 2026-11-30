@@ -1,6 +1,6 @@
 // cspell:word cwds
 import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
-import {awaitedForEach, wrapInTry} from '@augment-vir/common';
+import {awaitedForEach, removeDuplicates, wrapInTry} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {sep} from 'node:path';
@@ -26,6 +26,7 @@ import {parseReasoningEffort, parseReasoningEfforts} from '../../util/reasoning-
 import {agentStormSkillsDir, claudePluginName} from '../agent-storm-skills.js';
 import {agentToolServerName, agentToolTimeout} from '../agent-tool-server.js';
 import {syncedSkillsFolder} from './claude-commands.js';
+import {codexCliUpdater} from './codex-cli-updater.js';
 import {codexDecisions, describeCodexItem, readCodexTokenUsage} from './codex-items.js';
 import {findLegacyCodexModelIds} from './codex-models.js';
 import {startCodexRpc, type CodexRpc} from './codex-rpc.js';
@@ -307,6 +308,7 @@ const codexLoginStatusBillings = [
  * asks, from the next turn on.
  */
 export const codexProvider: ProviderAdapter = {
+    cliUpdater: codexCliUpdater,
     async listModels({cwd}) {
         const rpc = await startCodexRpc({
             cwd,
@@ -363,38 +365,31 @@ export const codexProvider: ProviderAdapter = {
                 ],
             });
             assertValidShape(response, skillListResponseShape, extraKeys);
-            return (
-                response.data
-                    .flatMap((entry) => entry.skills)
-                    /** Codex lists a skill once per folder it finds a copy in. */
-                    .filter((skill, index, skills) => {
-                        return (
-                            skill.enabled &&
-                            skills.findIndex((other) => other.name === skill.name) === index
-                        );
-                    })
-                    .map((skill) => {
-                        return {
-                            name: skill.name,
-                            description: skill.shortDescription || skill.description,
-                            argumentHint: '',
-                            kind: ComposerCommandKind.Skill,
-                            /**
-                             * Codex qualifies Agent Storm's skills with the name in the
-                             * `plugin.json` beside their folder, and lists them with the user's.
-                             */
-                            source: skill.name.startsWith(`${claudePluginName}:`)
-                                ? ComposerCommandSource.AgentStorm
-                                : skill.pluginId
-                                  ? ComposerCommandSource.Plugin
-                                  : skill.path.includes(
-                                          `${sep}skills${sep}${syncedSkillsFolder}${sep}`,
-                                      )
-                                    ? ComposerCommandSource.Synced
-                                    : codexSkillSources[skill.scope] || ComposerCommandSource.Other,
-                        };
-                    })
-            );
+            /** Codex lists a skill once per folder it finds a copy in. */
+            return removeDuplicates(
+                response.data.flatMap(({skills}) => skills),
+                ({name}) => name,
+            )
+                .filter(({enabled}) => enabled)
+                .map((skill) => {
+                    return {
+                        name: skill.name,
+                        description: skill.shortDescription || skill.description,
+                        argumentHint: '',
+                        kind: ComposerCommandKind.Skill,
+                        /**
+                         * Codex qualifies Agent Storm's skills with the name in the `plugin.json`
+                         * beside their folder, and lists them with the user's.
+                         */
+                        source: skill.name.startsWith(`${claudePluginName}:`)
+                            ? ComposerCommandSource.AgentStorm
+                            : skill.pluginId
+                              ? ComposerCommandSource.Plugin
+                              : skill.path.includes(`${sep}skills${sep}${syncedSkillsFolder}${sep}`)
+                                ? ComposerCommandSource.Synced
+                                : codexSkillSources[skill.scope] || ComposerCommandSource.Other,
+                    };
+                });
         } finally {
             rpc.stop();
         }
@@ -557,7 +552,9 @@ export const codexProvider: ProviderAdapter = {
                 }
                 state.turnId = undefined;
                 if (params.turn.status === 'failed') {
-                    await sink.addNotice(params.turn.error?.message || 'Codex failed the turn.');
+                    await sink.addErrorNotice(
+                        params.turn.error?.message || 'Codex failed the turn.',
+                    );
                     await sink.setStatus(ThreadStatus.Failed);
                 } else {
                     await sink.setStatus(ThreadStatus.Idle);
@@ -568,7 +565,7 @@ export const codexProvider: ProviderAdapter = {
                     checkValidShape(params, errorNotificationShape, extraKeys) &&
                     !params.willRetry
                 ) {
-                    await sink.addNotice(params.error.message);
+                    await sink.addErrorNotice(params.error.message);
                 }
             },
             async 'thread/tokenUsage/updated'(params) {
@@ -611,7 +608,7 @@ export const codexProvider: ProviderAdapter = {
         }
 
         async function reportExit(reason: string) {
-            await sink.addNotice(reason);
+            await sink.addErrorNotice(reason);
             await sink.setStatus(ThreadStatus.Failed);
         }
 

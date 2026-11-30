@@ -49,6 +49,22 @@ export function detectComposerTrigger({
     }
 }
 
+/**
+ * The command of a message starting with `!`, which runs in the thread's shell instead of going to
+ * the agent. Undefined for any other message, including a bare `!`.
+ */
+export function parseShellCommand(text: string) {
+    return /^\s*!(.*)$/s.exec(text)?.[1]?.trim() || undefined;
+}
+
+/**
+ * The length of a shell command's leading `!` and any whitespace before it, or `0` for any other
+ * message. Unlike {@link parseShellCommand}, counts a bare `!`, since typing it starts a command.
+ */
+export function measureShellCommandPrefix(text: string) {
+    return /^\s*!/.exec(text)?.[0].length || 0;
+}
+
 function scoreMatch({
     value,
     query,
@@ -263,26 +279,26 @@ export function splitComposerCommandMentions({
      * across many text nodes measures slightly wider than the box's single run. That wraps the
      * highlights a word early and gives them a scrollbar before the box itself wraps.
      */
-    return parts.flatMap((part, index) => {
-        if (part.command) {
-            return [
-                part,
-            ];
-        } else if (index && !parts[index - 1]?.command) {
-            return [];
-        }
-        const runEnd = parts.findIndex((laterPart, laterIndex) => {
-            return laterIndex > index && laterPart.command;
-        });
-        return [
-            {
-                text: parts
-                    .slice(index, runEnd === -1 ? parts.length : runEnd)
-                    .map((runPart) => runPart.text)
-                    .join(''),
-                command: undefined,
-            },
-        ];
+    const runStarts = parts.flatMap((part, index) => {
+        return !index || part.command || parts[index - 1]?.command
+            ? [
+                  {
+                      part,
+                      index,
+                  },
+              ]
+            : [];
+    });
+    return runStarts.map(({part, index}, runIndex) => {
+        return part.command
+            ? part
+            : {
+                  text: parts
+                      .slice(index, runStarts[runIndex + 1]?.index ?? parts.length)
+                      .map((runPart) => runPart.text)
+                      .join(''),
+                  command: undefined,
+              };
     });
 }
 

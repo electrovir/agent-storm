@@ -122,14 +122,18 @@ export const authMethodColors: ReadonlyArray<
     },
 ];
 
-/** The `dayCount` local days ending with `today`, oldest first, as YYYY-MM-DD. */
-export function listRecentDays(
+export function findFirstRecentDay(
     dayCount: number,
     today: Readonly<FullDate> = getNowInUserTimezone(),
 ) {
-    const firstDay = calculateRelativeDate(today, {
+    return calculateRelativeDate(today, {
         days: 1 - dayCount,
     });
+}
+
+/** The `dayCount` local days ending with `today`, oldest first, as YYYY-MM-DD. */
+export function listRecentDays(dayCount: number, today?: Readonly<FullDate> | undefined) {
+    const firstDay = findFirstRecentDay(dayCount, today);
     return createArray(dayCount, (index) => {
         return toSimpleDatePartString(
             calculateRelativeDate(firstDay, {
@@ -215,10 +219,16 @@ function sumDailyValues({
     days: ReadonlyArray<string>;
     measure: UsageMeasure;
 }>) {
+    if (!days.length) {
+        return [];
+    }
+    const usageByDay = Map.groupBy(daily, ({day}) => day);
     return days.map((day) => {
-        return daily
-            .filter((entry) => entry.day === day)
-            .reduce((sum, entry) => sum + usageMeasureReaders[measure](entry.totals), 0);
+        return (
+            usageByDay
+                .get(day)
+                ?.reduce((sum, entry) => sum + usageMeasureReaders[measure](entry.totals), 0) ?? 0
+        );
     });
 }
 
@@ -249,14 +259,16 @@ export function formatTokenCount(value: number) {
     }).format(value);
 }
 
+const dayFormatter = new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    /** `Date.parse` reads a bare date as UTC midnight, so formatting in UTC keeps its day. */
+    timeZone: 'UTC',
+});
+
 /** A YYYY-MM-DD day as the user's locale writes a short date, such as `Nov 19`. */
 export function formatDay(day: string) {
-    return new Intl.DateTimeFormat(undefined, {
-        month: 'short',
-        day: 'numeric',
-        /** `Date.parse` reads a bare date as UTC midnight, so formatting in UTC keeps its day. */
-        timeZone: 'UTC',
-    }).format(Date.parse(day));
+    return dayFormatter.format(Date.parse(day));
 }
 
 /** The last segment of `path`. */

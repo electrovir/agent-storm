@@ -14,26 +14,39 @@ const imageReuseDuration = {
 } as const satisfies AnyDuration;
 
 const recentImages = new Map<string, Readonly<{imageUrl: string; loadedAt: number}>>();
+const pendingImageLoads = new Map<string, Promise<string>>();
 
 function isRecent(loadedAt: number) {
     return Date.now() - loadedAt < imageReuseDuration.milliseconds;
 }
 
-async function loadImageUrl(path: string) {
-    const {mimeType, dataBase64} = await buildClient.call('readImage', {
-        path,
-    });
-    const imageUrl = `data:${mimeType};base64,${dataBase64}`;
-    recentImages.forEach(({loadedAt}, recentPath) => {
-        if (!isRecent(loadedAt)) {
-            recentImages.delete(recentPath);
-        }
-    });
-    recentImages.set(path, {
-        imageUrl,
-        loadedAt: Date.now(),
-    });
-    return imageUrl;
+function loadImageUrl(path: string) {
+    const pending = pendingImageLoads.get(path);
+    if (pending) {
+        return pending;
+    }
+    const loading = buildClient
+        .call('readImage', {
+            path,
+        })
+        .then(({mimeType, dataBase64}) => {
+            const imageUrl = `data:${mimeType};base64,${dataBase64}`;
+            recentImages.forEach(({loadedAt}, recentPath) => {
+                if (!isRecent(loadedAt)) {
+                    recentImages.delete(recentPath);
+                }
+            });
+            recentImages.set(path, {
+                imageUrl,
+                loadedAt: Date.now(),
+            });
+            return imageUrl;
+        })
+        .finally(() => {
+            pendingImageLoads.delete(path);
+        });
+    pendingImageLoads.set(path, loading);
+    return loading;
 }
 
 /**

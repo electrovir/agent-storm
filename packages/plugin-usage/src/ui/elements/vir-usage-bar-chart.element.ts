@@ -49,6 +49,9 @@ function createStripePattern({
     return pattern;
 }
 
+/** Height of the bars' area alone, the same in every bar chart however tall its legend wraps. */
+const plotHeight = 200;
+
 /**
  * Stacked bars, one column per label, with a tooltip listing each series' value in the hovered
  * column. Series stack bottom to top in their given order.
@@ -71,7 +74,7 @@ export const VirUsageBarChart = defineAppElement<{
     cleanup({host}) {
         destroyChart(host);
     },
-    render({inputs}) {
+    render({inputs, host}) {
         return html`
             <canvas
                 ${onDomRendered((element) => {
@@ -255,6 +258,21 @@ export const VirUsageBarChart = defineAppElement<{
                                 },
                             },
                         },
+                        plugins: [
+                            {
+                                id: 'fixedPlotHeight',
+                                /**
+                                 * The legend draws inside the canvas, so the host grows by whatever
+                                 * the legend and axes take to keep the bars at `plotHeight`.
+                                 */
+                                afterLayout(chart) {
+                                    const height = `${plotHeight + chart.height - chart.chartArea.height}px`;
+                                    if (host.style.height !== height) {
+                                        host.style.height = height;
+                                    }
+                                },
+                            },
+                        ],
                     });
                 })}
             ></canvas>

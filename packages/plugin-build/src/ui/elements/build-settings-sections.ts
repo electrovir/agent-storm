@@ -6,12 +6,10 @@ import {
 import {getObjectTypedKeys} from '@augment-vir/common';
 import {html, listen, nothing} from 'element-vir';
 import {buildPluginId} from '../../build-api.js';
+import {pluginThreadModelLabels} from '../../util/model-default-settings.js';
 import {VirAiChatAuthDefaults} from './vir-ai-chat-auth-defaults.element.js';
 import {VirAiChatAuthMethods} from './vir-ai-chat-auth-methods.element.js';
-import {
-    pluginThreadModelLabels,
-    VirAiChatModelDefaults,
-} from './vir-ai-chat-model-defaults.element.js';
+import {VirAiChatModelDefaults} from './vir-ai-chat-model-defaults.element.js';
 
 const searchTerms = [
     'model',

@@ -123,7 +123,8 @@ export type ProviderSink = Readonly<{
         >,
         signal?: AbortSignal | undefined,
     ): Promise<string[] | undefined>;
-    addNotice(text: string): MaybePromise<void>;
+    /** Shows the user, in red in the chat, why something the provider did failed. */
+    addErrorNotice(text: string): MaybePromise<void>;
     /** Logs a model response's tokens in the Usage plugin, when it runs. Never throws. */
     recordUsage(usage: ProviderUsage & Pick<UsageRecordInput, 'authMethod'>): MaybePromise<void>;
     /** The provider says its plan's rate limits changed, so Usage reads them again. */
@@ -137,6 +138,17 @@ export type ProviderSink = Readonly<{
             isOnExtraUsage: boolean;
         }>,
     ): void;
+    /**
+     * The reply that just ended said whether the session's faster speed tier worked, which the
+     * session reports only while it asks for one.
+     */
+    reportSpeedTierCheck(
+        params: Readonly<
+            SpeedTierCheck & {
+                speedTier: string;
+            }
+        >,
+    ): MaybePromise<void>;
     /** The provider's process ended, so the next message must start a new session. */
     endSession(): void;
     /**
@@ -144,6 +156,17 @@ export type ProviderSink = Readonly<{
      * one.
      */
     releaseSession(): void;
+}>;
+
+/** Whether a provider lets an auth method use a faster speed tier. */
+export type SpeedTierCheck = Readonly<{
+    /** Why it can't, worded for the user. Unset when it can. */
+    problem: string | undefined;
+    /**
+     * Whether `problem` holds until the account itself changes, such as a plan without the tier,
+     * rather than clearing on its own, such as a rate limit.
+     */
+    isLasting: boolean;
 }>;
 
 export type SessionModelSettings = Readonly<{
@@ -230,6 +253,19 @@ export type ProviderAdapter = Readonly<{
         }>,
     ): Promise<ProviderModel[]>;
     /**
+     * Finds and installs a newer version of the provider's CLI. Unset for a provider that doesn't
+     * run the user's installed CLI, as Claude runs the one bundled with its SDK.
+     */
+    cliUpdater?:
+        | Readonly<{
+              /** Undefined when the installed CLI is the newest. */
+              findUpdate(): Promise<
+                  Readonly<{installedVersion: string; latestVersion: string}> | undefined
+              >;
+              update(): Promise<void>;
+          }>
+        | undefined;
+    /**
      * Starts the provider's CLI in `cwd` to manage its MCP servers without a thread's session,
      * until `close`. Unset for a provider whose MCP servers Agent Storm can't manage.
      */
@@ -260,6 +296,21 @@ export type ProviderAdapter = Readonly<{
             prompt: string;
         }>,
     ): Promise<string>;
+    /**
+     * Runs one tiny turn on `model` at `speedTier` to see whether a session started with `env` gets
+     * it. Unset for a provider whose speed tiers always work.
+     */
+    checkSpeedTier?:
+        | ((
+              params: Readonly<{
+                  /** Empty for the provider's default model. */
+                  model: string;
+                  speedTier: string;
+                  /** Replaces the environment the provider runs with. Unset inherits the server's. */
+                  env: Record<string, string> | undefined;
+              }>,
+          ) => Promise<SpeedTierCheck>)
+        | undefined;
     /**
      * Asks the provider's CLI in `cwd` whether a session started with `env` and `ownerEnv`, as
      * `start` takes them, would bill a plan or an API key. Unset when it can't tell.

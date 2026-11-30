@@ -5,11 +5,13 @@ import {
     spinKeyframesCss,
     type HourCycle,
 } from '@agent-storm/core/frontend';
-import {convertDuration, formatDuration, type AnyDuration} from 'date-vir';
+import {getOrSetFromMap} from '@augment-vir/common';
+import {convertDuration, formatDuration} from 'date-vir';
 import {
     classMap,
     css,
     defineElementEvent,
+    guard,
     html,
     listen,
     nothing,
@@ -17,15 +19,10 @@ import {
     type TemplateResult,
 } from 'element-vir';
 import {
-    createSizedIcon,
     LucideChevronRightIcon,
     LucideCircleAlertIcon,
-    LucideQuoteIcon,
     tooltip,
-    ViraButton,
-    ViraColorVariant,
     ViraIcon,
-    ViraSize,
     viraThemeByKeys,
     type ViraIconSvg,
 } from 'vira';
@@ -47,10 +44,24 @@ import {
 } from '../../util/thread-timeline.js';
 import {countDiffLines, diffLineStyles, renderDiffLines} from './diff-lines.js';
 import {chatMarkdownStyles, renderChatImages, renderChatMarkdown} from './markdown-styles.js';
+import {
+    listenToQuoteSelection,
+    quotePopoverStyles,
+    renderQuotePopover,
+    type QuoteSelection,
+} from './quote-selection.js';
 import {workingIcon, workItemDisplays} from './thread-display.js';
 import {findCommandMentionColor} from './vir-ai-chat-command-menu.element.js';
 import {VirAiChatLocalImage} from './vir-ai-chat-local-image.element.js';
 import {VirAiChatSentAttachment} from './vir-ai-chat-sent-attachment.element.js';
+
+const timelineDataByItems = new WeakMap<
+    Parameters<typeof buildTimeline>[0],
+    {
+        timeline: ReturnType<typeof buildTimeline>;
+        timingsByTurnState: Map<boolean, ReturnType<typeof findTurnTimings>>;
+    }
+>();
 
 function isFailedStatus(status: ThreadItemStatus) {
     return status === ThreadItemStatus.Failed || status === ThreadItemStatus.Declined;
@@ -129,28 +140,37 @@ function renderTurnTiming(
     if (!timing) {
         return nothing;
     }
-    /** Rounding to whole seconds first keeps 59.7 seconds from showing as "60 sec". */
-    const duration = formatDuration(
-        convertDuration(
-            {
-                seconds: Math.round((timing.endedAt - timing.startedAt) / 1000),
-            },
-            {
-                hours: true,
-                minutes: true,
-                seconds: true,
-            },
-        ),
-        {
-            abbreviate: true,
+    return guard(
+        [
+            timing.startedAt,
+            timing.endedAt,
+            hourCycle,
+        ],
+        () => {
+            /** Rounding to whole seconds first keeps 59.7 seconds from showing as "60 sec". */
+            const duration = formatDuration(
+                convertDuration(
+                    {
+                        seconds: Math.round((timing.endedAt - timing.startedAt) / 1000),
+                    },
+                    {
+                        hours: true,
+                        minutes: true,
+                        seconds: true,
+                    },
+                ),
+                {
+                    abbreviate: true,
+                },
+            );
+
+            return html`
+                <div class="turn-timing">
+                    ${formatChatTime(timing.endedAt, hourCycle)} · ${duration || '0 sec'}
+                </div>
+            `;
         },
     );
-
-    return html`
-        <div class="turn-timing">
-            ${formatChatTime(timing.endedAt, hourCycle)} · ${duration || '0 sec'}
-        </div>
-    `;
 }
 
 function formatChatTime(epochMilliseconds: number, hourCycle: HourCycle | undefined) {
@@ -164,130 +184,21 @@ function formatChatTime(epochMilliseconds: number, hourCycle: HourCycle | undefi
 }
 
 function renderSentTime(item: Readonly<ThreadItem>, hourCycle: HourCycle | undefined) {
-    return html`
-        <div class="sent-time">${formatChatTime(item.createdAt, hourCycle)}</div>
-    `;
+    return guard(
+        [
+            item.createdAt,
+            hourCycle,
+        ],
+        () => {
+            return html`
+                <div class="sent-time">${formatChatTime(item.createdAt, hourCycle)}</div>
+            `;
+        },
+    );
 }
 
 function stopPropagation(event: Event) {
     event.stopPropagation();
-}
-
-const quoteIcon = createSizedIcon(LucideQuoteIcon, 14);
-
-const quotePopoverDelay = {
-    milliseconds: 300,
-} as const satisfies AnyDuration;
-
-/** How close the quote button's center may get to the timeline's sides, so it stays in view. */
-const quotePopoverEdgeInset = 48;
-
-/** Where the quote button sits, relative to the timeline, and the text it quotes. */
-type QuoteSelection = Readonly<{
-    text: string;
-    top: number;
-    left: number;
-}>;
-
-function isInAssistantMessage(node: Readonly<Node>, shadowRoot: Readonly<ShadowRoot>) {
-    const element = node instanceof Element ? node : node.parentElement;
-    return !!element && shadowRoot.contains(element) && !!element.closest('.assistant-entry');
-}
-
-/** Annotated because the recursion keeps TypeScript from inferring it. */
-function findPreviousText(walker: Readonly<TreeWalker>): Node | undefined {
-    const previous = walker.previousNode();
-    if (!previous) {
-        return undefined;
-    }
-    return previous.textContent?.trim() ? previous : findPreviousText(walker);
-}
-
-/**
- * Triple-clicking a paragraph ends the range at offset 0 of the next block, which is often a work
- * log outside the message, so that end is pulled back to the last text the selection covers.
- */
-function readSelectionEnd(range: Readonly<StaticRange>, shadowRoot: ShadowRoot) {
-    if (range.endOffset || isInAssistantMessage(range.endContainer, shadowRoot)) {
-        return {
-            node: range.endContainer,
-            offset: range.endOffset,
-        };
-    }
-    const walker = document.createTreeWalker(shadowRoot, NodeFilter.SHOW_TEXT);
-    walker.currentNode = range.endContainer;
-    const previousText = findPreviousText(walker);
-    return previousText
-        ? {
-              node: previousText,
-              offset: previousText.textContent?.length ?? 0,
-          }
-        : {
-              node: range.endContainer,
-              offset: range.endOffset,
-          };
-}
-
-/**
- * Same as `Selection.getComposedRanges`, but also works in Safari 17 through 18.1, which only takes
- * the shadow roots as separate arguments and throws a `TypeError` on the options object.
- */
-function readComposedRanges(selection: Readonly<Selection>, shadowRoot: ShadowRoot) {
-    try {
-        return selection.getComposedRanges({
-            shadowRoots: [
-                shadowRoot,
-            ],
-        });
-    } catch {
-        return (
-            selection.getComposedRanges satisfies (...args: never[]) => StaticRange[] as (
-                ...shadowRoots: ShadowRoot[]
-            ) => StaticRange[]
-        ).call(selection, shadowRoot);
-    }
-}
-
-/** The page's selection when both of its ends are inside assistant messages of this timeline. */
-function readQuoteSelection(
-    host: Readonly<HTMLElement> & {
-        shadowRoot: ShadowRoot;
-    },
-) {
-    const selection = getSelection();
-    /**
-     * `getRangeAt` and `isCollapsed` don't see into shadow roots (WebKit reports a selection made
-     * inside one as collapsed), so only the composed range knows where the selection is.
-     */
-    const composedRange = selection?.rangeCount
-        ? readComposedRanges(selection, host.shadowRoot)[0]
-        : undefined;
-    if (!selection || !composedRange || composedRange.collapsed) {
-        return undefined;
-    }
-    const end = readSelectionEnd(composedRange, host.shadowRoot);
-    const isInAssistantMessages = [
-        composedRange.startContainer,
-        end.node,
-    ].every((node) => isInAssistantMessage(node, host.shadowRoot));
-    const text = selection.toString().trim();
-    if (!isInAssistantMessages || !text) {
-        return undefined;
-    }
-    const range = document.createRange();
-    range.setStart(composedRange.startContainer, composedRange.startOffset);
-    range.setEnd(end.node, end.offset);
-    const rangeRect = range.getBoundingClientRect();
-    const hostRect = host.getBoundingClientRect();
-    return {
-        text,
-        /** Below the selection, where it doesn't cover the iOS selection menu. */
-        top: rangeRect.bottom - hostRect.top,
-        left: Math.min(
-            Math.max(rangeRect.left + rangeRect.width / 2 - hostRect.left, quotePopoverEdgeInset),
-            hostRect.width - quotePopoverEdgeInset,
-        ),
-    };
 }
 
 /**
@@ -319,54 +230,16 @@ export const VirAiChatTimeline = defineAppElement<{
         };
     },
     init({host, updateState}) {
-        /**
-         * Waits for the selection to stop changing and the pointer to come up, so the button
-         * doesn't chase a drag.
-         */
-        let pendingShow: ReturnType<typeof setTimeout> | undefined;
-        let isPointerHeld = false;
-        function scheduleShow() {
-            clearTimeout(pendingShow);
-            if (isPointerHeld) {
-                return;
-            }
-            pendingShow = setTimeout(() => {
-                const quoteSelection = readQuoteSelection(host);
-                if (quoteSelection) {
+        updateState({
+            removeSelectionListener: listenToQuoteSelection({
+                host,
+                quotableSelector: '.assistant-entry',
+                onChange(quoteSelection) {
                     updateState({
                         quoteSelection,
                     });
-                }
-            }, quotePopoverDelay.milliseconds);
-        }
-        function trackSelection() {
-            if (host.instanceState.quoteSelection) {
-                updateState({
-                    quoteSelection: undefined,
-                });
-            }
-            scheduleShow();
-        }
-        function holdPointer() {
-            isPointerHeld = true;
-            clearTimeout(pendingShow);
-        }
-        function releasePointer() {
-            isPointerHeld = false;
-            scheduleShow();
-        }
-        document.addEventListener('selectionchange', trackSelection);
-        document.addEventListener('pointerdown', holdPointer, true);
-        document.addEventListener('pointerup', releasePointer, true);
-        document.addEventListener('pointercancel', releasePointer, true);
-        updateState({
-            removeSelectionListener() {
-                clearTimeout(pendingShow);
-                document.removeEventListener('selectionchange', trackSelection);
-                document.removeEventListener('pointerdown', holdPointer, true);
-                document.removeEventListener('pointerup', releasePointer, true);
-                document.removeEventListener('pointercancel', releasePointer, true);
-            },
+                },
+            }),
         });
     },
     cleanup({state}) {
@@ -383,12 +256,7 @@ export const VirAiChatTimeline = defineAppElement<{
             color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
         }
 
-        .quote-popover {
-            position: absolute;
-            z-index: 20;
-            margin-top: 6px;
-            transform: translateX(-50%);
-        }
+        ${quotePopoverStyles}
 
         ${spinKeyframesCss}
 
@@ -446,6 +314,12 @@ export const VirAiChatTimeline = defineAppElement<{
                 border-radius: 16px;
                 background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
                     .value};
+
+                &.shell-command {
+                    font-family: monospace;
+                    white-space: pre-wrap;
+                    word-break: break-word;
+                }
             }
         }
 
@@ -701,7 +575,7 @@ export const VirAiChatTimeline = defineAppElement<{
             padding-bottom: 8px;
 
             & .line-label {
-                font-weight: 500;
+                font-weight: bold;
                 color: ${viraThemeByKeys.red.foreground.body.foreground.value};
             }
 
@@ -767,10 +641,21 @@ export const VirAiChatTimeline = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
-        const timeline = buildTimeline(inputs.items);
-        const turnTimings = findTurnTimings({
-            items: inputs.items,
-            isLatestTurnOpen: inputs.isTurnOpen,
+        const {timeline, timingsByTurnState} = getOrSetFromMap(
+            timelineDataByItems,
+            inputs.items,
+            () => {
+                return {
+                    timeline: buildTimeline(inputs.items),
+                    timingsByTurnState: new Map(),
+                };
+            },
+        );
+        const turnTimings = getOrSetFromMap(timingsByTurnState, inputs.isTurnOpen, () => {
+            return findTurnTimings({
+                items: inputs.items,
+                isLatestTurnOpen: inputs.isTurnOpen,
+            });
         });
         const lastEntry = timeline.at(-1);
         /**
@@ -852,7 +737,8 @@ export const VirAiChatTimeline = defineAppElement<{
             const isReasoning = item.kind === ThreadItemKind.Reasoning;
             const isFailed = isFailedStatus(item.status);
             const canExpand = !!item.text.trim();
-            const isOpen = canExpand && isExpanded(item.id, false);
+            /** The user ran a shell command to see its output. */
+            const isOpen = canExpand && isExpanded(item.id, display.isOpenByDefault);
             const label =
                 isReasoning && !isOpen
                     ? item.text.trim().split('\n')[0] || display.describe(item)
@@ -1041,42 +927,53 @@ export const VirAiChatTimeline = defineAppElement<{
                 : nothing;
         }
 
+        function renderUserMessageBody(textWithAttachments: string) {
+            const message = splitMessageAttachments(textWithAttachments);
+            return html`
+                ${renderSentAttachments(message.attachments)}
+                ${message.text
+                    ? html`
+                          <div class="user-bubble">
+                              ${renderChatMarkdown({
+                                  text: message.text,
+                                  hasLineBreaks: true,
+                                  marks: splitComposerCommandMentions({
+                                      text: message.text,
+                                      commands: inputs.commands || [],
+                                  }).flatMap((part) => {
+                                      return part.command
+                                          ? [
+                                                {
+                                                    text: part.text,
+                                                    color: findCommandMentionColor(part.command)
+                                                        .cssText,
+                                                },
+                                            ]
+                                          : [];
+                                  }),
+                              })}
+                          </div>
+                      `
+                    : nothing}
+            `;
+        }
+
         const entryRenderers: Record<
             TimelineEntryKind,
             (entry: Readonly<TimelineEntry>) => HtmlInterpolation
         > = {
             [TimelineEntryKind.UserMessage](entry) {
                 return entry.items.map((item) => {
-                    const message = splitMessageAttachments(item.text);
                     return html`
                         <div class="user-entry" data-turn-id=${item.id}>
                             <h3 hidden>You</h3>
-                            ${renderSentAttachments(message.attachments)}
-                            ${message.text
-                                ? html`
-                                      <div class="user-bubble">
-                                          ${renderChatMarkdown({
-                                              text: message.text,
-                                              hasLineBreaks: true,
-                                              marks: splitComposerCommandMentions({
-                                                  text: message.text,
-                                                  commands: inputs.commands || [],
-                                              }).flatMap((part) => {
-                                                  return part.command
-                                                      ? [
-                                                            {
-                                                                text: part.text,
-                                                                color: findCommandMentionColor(
-                                                                    part.command,
-                                                                ).cssText,
-                                                            },
-                                                        ]
-                                                      : [];
-                                              }),
-                                          })}
-                                      </div>
-                                  `
-                                : nothing}
+                            ${guard(
+                                [
+                                    item.text,
+                                    inputs.commands,
+                                ],
+                                () => renderUserMessageBody(item.text),
+                            )}
                             ${renderSentTime(item, inputs.hourCycle)}
                         </div>
                     `;
@@ -1098,19 +995,35 @@ export const VirAiChatTimeline = defineAppElement<{
             },
             [TimelineEntryKind.QuestionAnswer](entry) {
                 return entry.items.map((item) => {
-                    const answer = splitMessageAttachments(item.text);
                     return html`
                         <div class="user-entry">
                             <h3 hidden>You</h3>
-                            ${renderSentAttachments(answer.attachments)}
-                            <div class="user-bubble">
-                                ${renderChatMarkdown({
-                                    text: answer.text,
-                                    hasLineBreaks: true,
-                                })}
-                            </div>
+                            ${guard([item.text], () => {
+                                const answer = splitMessageAttachments(item.text);
+                                return html`
+                                    ${renderSentAttachments(answer.attachments)}
+                                    <div class="user-bubble">
+                                        ${renderChatMarkdown({
+                                            text: answer.text,
+                                            hasLineBreaks: true,
+                                        })}
+                                    </div>
+                                `;
+                            })}
                             ${renderSentTime(item, inputs.hourCycle)}
                         </div>
+                    `;
+                });
+            },
+            [TimelineEntryKind.ShellCommand](entry) {
+                return entry.items.map((item) => {
+                    return html`
+                        <div class="user-entry">
+                            <h3 hidden>You</h3>
+                            <div class="user-bubble shell-command">!&nbsp;${item.title}</div>
+                            ${renderSentTime(item, inputs.hourCycle)}
+                        </div>
+                        ${renderWorkItem(item)}
                     `;
                 });
             },
@@ -1144,7 +1057,11 @@ export const VirAiChatTimeline = defineAppElement<{
                               </div>
                           `
                         : html`
-                              <div class="notice-separator" role="separator" ${tooltip(item.text)}>
+                              <div
+                                  class="notice-separator"
+                                  role="separator"
+                                  ${detail ? tooltip(detail) : nothing}
+                              >
                                   <span class="rule"></span>
                                   <span class="notice-text">${message}</span>
                                   <span class="rule"></span>
@@ -1195,40 +1112,16 @@ export const VirAiChatTimeline = defineAppElement<{
                     : nothing}
             </div>
             ${state.quoteSelection
-                ? html`
-                      <div
-                          class="quote-popover"
-                          style=${css`
-                              top: ${state.quoteSelection.top}px;
-                              left: ${state.quoteSelection.left}px;
-                          `}
-                      >
-                          <${ViraButton.assign({
-                              text: 'Quote',
-                              icon: quoteIcon,
-                              buttonSize: ViraSize.Small,
-                              color: ViraColorVariant.Neutral,
-                          })}
-                              ${listen('pointerdown', (event) => {
-                                  /**
-                                   * Acts on press: a tap on iOS clears the selection before
-                                   * `click`, which removes this button first.
-                                   */
-                                  event.preventDefault();
-                                  const text = state.quoteSelection?.text;
-                                  if (!text) {
-                                      return;
-                                  }
-                                  getSelection()?.removeAllRanges();
-                                  dispatch(
-                                      new events.quoteRequested({
-                                          detail: text,
-                                      }),
-                                  );
-                              })}
-                          ></${ViraButton}>
-                      </div>
-                  `
+                ? renderQuotePopover({
+                      quoteSelection: state.quoteSelection,
+                      onQuote(text) {
+                          dispatch(
+                              new events.quoteRequested({
+                                  detail: text,
+                              }),
+                          );
+                      },
+                  })
                 : nothing}
         `;
     },

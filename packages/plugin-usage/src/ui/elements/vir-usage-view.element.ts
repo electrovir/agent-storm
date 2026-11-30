@@ -8,7 +8,7 @@ import {
 } from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
 import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
-import {convertDuration} from 'date-vir';
+import {convertDuration, toSimpleDatePartString} from 'date-vir';
 import {css, html, listen, nothing} from 'element-vir';
 import {
     LucideRefreshCwIcon,
@@ -33,6 +33,7 @@ import {
 } from '../../usage-api.js';
 import {
     authMethodColors,
+    findFirstRecentDay,
     formatDay,
     formatPricePerMillionTokens,
     formatTokenCount,
@@ -46,7 +47,7 @@ import {
 } from '../../util/usage-chart.js';
 import {usageClient} from '../../util/usage-client.js';
 import {VirUsageBarChart} from './vir-usage-bar-chart.element.js';
-import {renderCost, VirUsageBreakdown} from './vir-usage-breakdown.element.js';
+import {renderCost, toGroupBreakdownRow, VirUsageBreakdown} from './vir-usage-breakdown.element.js';
 import {VirUsagePlanLimits} from './vir-usage-plan-limits.element.js';
 
 const dayCountOptions = [
@@ -100,6 +101,35 @@ function renderFastCost(fastDaily: ReadonlyArray<Readonly<DailyUsage>>) {
           `;
 }
 
+/** Each visible auth method's usage in `daily`, highest real cost first. */
+function toAuthMethodBreakdownRows({
+    authMethods,
+    daily,
+}: Readonly<{
+    authMethods: ReadonlyArray<Readonly<AuthMethodInfo>>;
+    daily: ReadonlyArray<Readonly<DailyUsage>>;
+}>) {
+    return authMethods
+        .filter((authMethod) => !authMethod.isHidden)
+        .map((authMethod) => {
+            const entries = daily.filter((entry) => entry.authMethodKey === authMethod.key);
+            const fastEntries = entries.filter((entry) => entry.speed !== UsageSpeed.Standard);
+            return {
+                name: authMethod.label,
+                color: authMethod.color || undefined,
+                provider: authMethod.provider,
+                totals: sumTotals(entries),
+                fastTotals: fastEntries.length ? sumTotals(fastEntries) : undefined,
+            };
+        })
+        .toSorted((first, second) => {
+            return (
+                second.totals.realCostUsd - first.totals.realCostUsd ||
+                second.totals.costUsd - first.totals.costUsd
+            );
+        });
+}
+
 function createUsageViewState() {
     return {
         dayCount: 30,
@@ -114,13 +144,32 @@ function createUsageViewState() {
         planLimits: [] as ReadonlyArray<Readonly<PlanLimits>>,
         history: [] as ReadonlyArray<Readonly<PlanLimitPoint>>,
         loadError: undefined as string | undefined,
+        planHistoryError: undefined as string | undefined,
+        authFilterSaveError: undefined as string | undefined,
         isRefreshing: false,
         isDark: isDarkMode(),
+        usageReadLifecycle: new AbortController(),
         stopListening: undefined as (() => void) | undefined,
     };
 }
 
 type UsageViewState = ReturnType<typeof createUsageViewState>;
+
+type UsageRangeLoad = Readonly<{
+    state: Readonly<Pick<UsageViewState, 'dayCount' | 'usageReadLifecycle'>>;
+    updateState: (newState: Partial<UsageViewState>) => void;
+}>;
+
+const latestUsageReads = new WeakMap<AbortSignal, object>();
+const latestPlanLimitReads = new WeakMap<AbortSignal, object>();
+const latestPlanHistoryReads = new WeakMap<AbortSignal, object>();
+const latestAuthFilterSaves = new WeakMap<AbortSignal, object>();
+
+function startLatestRequest(signal: AbortSignal, requests: WeakMap<AbortSignal, object>) {
+    const request = {};
+    requests.set(signal, request);
+    return () => !signal.aborted && requests.get(signal) === request;
+}
 
 /** Epoch milliseconds `dayCount` days ago. */
 function findRangeStart(dayCount: number) {
@@ -137,43 +186,129 @@ function findRangeStart(dayCount: number) {
     );
 }
 
-/** Loads the usage and plan-limit history of the view's selected range. */
-async function loadUsage({
+async function loadRange<Result>({
     state,
     updateState,
-}: Readonly<{
-    state: Readonly<Pick<UsageViewState, 'dayCount'>>;
-    updateState: (newState: Partial<UsageViewState>) => void;
-}>) {
+    latestReads,
+    read,
+    toLoadedState,
+    toErrorState,
+}: UsageRangeLoad &
+    Readonly<{
+        latestReads: WeakMap<AbortSignal, object>;
+        read: (dayCount: number) => Promise<Result>;
+        toLoadedState: (result: Result) => Partial<UsageViewState>;
+        toErrorState: (message: string) => Partial<UsageViewState>;
+    }>) {
+    const signal = state.usageReadLifecycle.signal;
+    if (signal.aborted) {
+        return;
+    }
     const dayCount = state.dayCount;
+    const isLatestRead = startLatestRequest(signal, latestReads);
+    /** A range picked while this loaded has its own load, which this mustn't undo. */
+    function isCurrent() {
+        return isLatestRead() && state.dayCount === dayCount;
+    }
     try {
-        const [
-            usage,
-            {points},
-        ] = await Promise.all([
-            usageClient.call('readUsage', {
-                sinceDay: assertWrap.isDefined(listRecentDays(dayCount)[0]),
-            }),
-            usageClient.call('readPlanLimitHistory', {
-                since: findRangeStart(dayCount),
-            }),
-        ]);
-        /** A range picked while this loaded has its own load, which this mustn't undo. */
-        if (state.dayCount === dayCount) {
-            updateState({
-                usage,
-                history: points,
-                loadError: undefined,
-            });
+        const result = await read(dayCount);
+        if (isCurrent()) {
+            updateState(toLoadedState(result));
         }
     } catch (error) {
-        updateState({
-            loadError: extractErrorMessage(error),
-        });
+        if (isCurrent()) {
+            updateState(toErrorState(extractErrorMessage(error)));
+        }
     }
 }
 
-/** Plan limits, daily cost and tokens, and where the tokens went. */
+function loadUsage(params: UsageRangeLoad) {
+    return loadRange({
+        ...params,
+        latestReads: latestUsageReads,
+        async read(dayCount) {
+            return await usageClient.call('readUsage', {
+                sinceDay: toSimpleDatePartString(findFirstRecentDay(dayCount)),
+            });
+        },
+        toLoadedState(usage) {
+            return {
+                usage,
+                loadError: undefined,
+            };
+        },
+        toErrorState(message) {
+            return {
+                loadError: message,
+            };
+        },
+    });
+}
+
+function loadPlanLimitHistory(params: UsageRangeLoad) {
+    return loadRange({
+        ...params,
+        latestReads: latestPlanHistoryReads,
+        async read(dayCount) {
+            return await usageClient.call('readPlanLimitHistory', {
+                since: findRangeStart(dayCount),
+            });
+        },
+        toLoadedState({points}) {
+            return {
+                history: points,
+                planHistoryError: undefined,
+            };
+        },
+        toErrorState(message) {
+            return {
+                planHistoryError: message,
+            };
+        },
+    });
+}
+
+/** Loads the usage and plan-limit history of the view's selected range. */
+function loadUsageRange(params: UsageRangeLoad) {
+    return Promise.all([
+        loadUsage(params),
+        loadPlanLimitHistory(params),
+    ]);
+}
+
+async function loadPlanLimits({
+    signal,
+    updateState,
+    shouldRefresh,
+}: Readonly<{
+    signal: AbortSignal;
+    updateState: (newState: Partial<UsageViewState>) => void;
+    shouldRefresh?: boolean | undefined;
+}>) {
+    if (signal.aborted) {
+        return;
+    }
+    const isCurrent = startLatestRequest(signal, latestPlanLimitReads);
+    try {
+        const {planLimits} = await usageClient.call(
+            shouldRefresh ? 'refreshPlanLimits' : 'readPlanLimits',
+            {},
+        );
+        if (isCurrent()) {
+            updateState({
+                planLimits,
+            });
+        }
+    } catch (error) {
+        if (isCurrent()) {
+            updateState({
+                loadError: extractErrorMessage(error),
+            });
+        }
+    }
+}
+
+/** Plan limits, daily cost and tokens, and where the tokens went by auth method and by thread. */
 export const VirUsageView = defineAppElement<{
     hourCycle: HourCycle | undefined;
 }>()({
@@ -243,7 +378,7 @@ export const VirUsageView = defineAppElement<{
 
         .charts {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+            grid-template-columns: 1fr;
             gap: 24px;
         }
 
@@ -287,24 +422,15 @@ export const VirUsageView = defineAppElement<{
     `,
     state: createUsageViewState,
     init({state, updateState}) {
-        async function loadPlanLimits() {
-            try {
-                const {planLimits} = await usageClient.call('readPlanLimits', {});
-                updateState({
-                    planLimits,
-                });
-            } catch (error) {
-                updateState({
-                    loadError: extractErrorMessage(error),
-                });
-            }
-        }
-
-        void loadUsage({
+        const signal = state.usageReadLifecycle.signal;
+        void loadUsageRange({
             state,
             updateState,
         });
-        void loadPlanLimits();
+        void loadPlanLimits({
+            signal,
+            updateState,
+        });
         const removers = [
             usageClient.listen('authMethodsChanged', async () => {
                 await loadUsage({
@@ -319,10 +445,18 @@ export const VirUsageView = defineAppElement<{
                 });
             }),
             usageClient.listen('planLimitsChanged', async ({planLimits}) => {
+                if (signal.aborted) {
+                    return;
+                }
+                /**
+                 * Pushed limits are newer than any read still in flight, which must not replace
+                 * them.
+                 */
+                latestPlanLimitReads.delete(signal);
                 updateState({
                     planLimits,
                 });
-                await loadUsage({
+                await loadUsageRange({
                     state,
                     updateState,
                 });
@@ -330,11 +464,14 @@ export const VirUsageView = defineAppElement<{
         ];
         const stopReconnectListener = usageClient.listenToReconnect(async () => {
             await Promise.all([
-                loadUsage({
+                loadUsageRange({
                     state,
                     updateState,
                 }),
-                loadPlanLimits(),
+                loadPlanLimits({
+                    signal,
+                    updateState,
+                }),
             ]);
         });
         const stopThemeListener = listenToDarkMode((isDark) => {
@@ -352,10 +489,12 @@ export const VirUsageView = defineAppElement<{
         });
     },
     cleanup({state}) {
+        state.usageReadLifecycle.abort();
         state.stopListening?.();
     },
     render({inputs, state, updateState}) {
         const days = listRecentDays(state.dayCount);
+        const columnLabels = days.map(formatDay);
         const daily = state.usage?.daily || [];
         const totals = sumTotals(daily);
         const authMethods = state.usage?.authMethods || [];
@@ -435,7 +574,7 @@ export const VirUsageView = defineAppElement<{
                                     updateState({
                                         dayCount,
                                     });
-                                    await loadUsage({
+                                    await loadUsageRange({
                                         state,
                                         updateState,
                                     });
@@ -451,28 +590,25 @@ export const VirUsageView = defineAppElement<{
                         isDisabled: state.isRefreshing,
                     })}
                         ${listen('click', async () => {
-                            if (state.isRefreshing) {
+                            const signal = state.usageReadLifecycle.signal;
+                            if (state.isRefreshing || signal.aborted) {
                                 return;
                             }
                             updateState({
                                 isRefreshing: true,
                             });
                             try {
-                                const {planLimits} = await usageClient.call(
-                                    'refreshPlanLimits',
-                                    {},
-                                );
-                                updateState({
-                                    planLimits,
-                                });
-                            } catch (error) {
-                                updateState({
-                                    loadError: extractErrorMessage(error),
+                                await loadPlanLimits({
+                                    signal,
+                                    updateState,
+                                    shouldRefresh: true,
                                 });
                             } finally {
-                                updateState({
-                                    isRefreshing: false,
-                                });
+                                if (!state.usageReadLifecycle.signal.aborted) {
+                                    updateState({
+                                        isRefreshing: false,
+                                    });
+                                }
                             }
                         })}
                     ></${ViraButton}>
@@ -484,6 +620,11 @@ export const VirUsageView = defineAppElement<{
                     : nothing}
                 <section>
                     <h2>Plan limits</h2>
+                    ${state.planHistoryError
+                        ? html`
+                              <span class="error">${state.planHistoryError}</span>
+                          `
+                        : nothing}
                     ${readPlanLimits.length
                         ? nothing
                         : html`
@@ -514,13 +655,16 @@ export const VirUsageView = defineAppElement<{
                         selectionPrefix: 'Auth:',
                     })}
                         ${listen(ViraDropdown.events.selectedValuesChange, async (event) => {
-                            if (!state.usage) {
+                            const signal = state.usageReadLifecycle.signal;
+                            if (!state.usage || signal.aborted) {
                                 return;
                             }
+                            const isCurrent = startLatestRequest(signal, latestAuthFilterSaves);
                             const hiddenKeys = authMethods
                                 .filter((authMethod) => !event.detail.includes(authMethod.key))
                                 .map((authMethod) => authMethod.key);
                             updateState({
+                                authFilterSaveError: undefined,
                                 usage: {
                                     ...state.usage,
                                     authMethods: authMethods.map((authMethod) => {
@@ -536,17 +680,26 @@ export const VirUsageView = defineAppElement<{
                                     authMethodKeys: hiddenKeys,
                                 });
                             } catch (error) {
-                                updateState({
-                                    loadError: extractErrorMessage(error),
+                                if (isCurrent()) {
+                                    updateState({
+                                        authFilterSaveError: extractErrorMessage(error),
+                                    });
+                                }
+                            }
+                            if (!state.usageReadLifecycle.signal.aborted) {
+                                await loadUsage({
+                                    state,
+                                    updateState,
                                 });
                             }
-                            await loadUsage({
-                                state,
-                                updateState,
-                            });
                         })}
                     ></${ViraDropdown}>
                 </div>
+                ${state.authFilterSaveError
+                    ? html`
+                          <span class="error">${state.authFilterSaveError}</span>
+                      `
+                    : nothing}
                 <section>
                     <h2>Spending in the last ${state.dayCount} days</h2>
                     <div class="tiles">
@@ -573,7 +726,7 @@ export const VirUsageView = defineAppElement<{
                         <section>
                             <h2>Daily cost</h2>
                             <${VirUsageBarChart.assign({
-                                columnLabels: days.map(formatDay),
+                                columnLabels,
                                 series: createSeries(
                                     UsageMeasure.RealCost,
                                     UsageMeasure.PlanCoveredCost,
@@ -585,7 +738,7 @@ export const VirUsageView = defineAppElement<{
                         <section>
                             <h2>Daily cost by auth method</h2>
                             <${VirUsageBarChart.assign({
-                                columnLabels: days.map(formatDay),
+                                columnLabels,
                                 series: chartedAuthMethods.map((authMethod, index) => {
                                     const isPlan = authMethod.authMethod === UsageAuthMethod.Plan;
                                     /**
@@ -622,7 +775,7 @@ export const VirUsageView = defineAppElement<{
                         <section>
                             <h2>Daily tokens</h2>
                             <${VirUsageBarChart.assign({
-                                columnLabels: days.map(formatDay),
+                                columnLabels,
                                 series: createSeries(UsageMeasure.Tokens),
                                 formatValue: measureFormatters[UsageMeasure.Tokens],
                             })}></${VirUsageBarChart}>
@@ -787,9 +940,21 @@ export const VirUsageView = defineAppElement<{
                     </div>
                 </section>
                 <section>
-                    <h2>Where it went</h2>
+                    <h2>Auth methods</h2>
                     <${VirUsageBreakdown.assign({
-                        groups: state.usage?.groups || [],
+                        nameHeader: 'Auth method',
+                        hasColorDots: true,
+                        rows: toAuthMethodBreakdownRows({
+                            authMethods,
+                            daily,
+                        }),
+                    })}></${VirUsageBreakdown}>
+                </section>
+                <section>
+                    <h2>Threads</h2>
+                    <${VirUsageBreakdown.assign({
+                        nameHeader: 'Where',
+                        rows: (state.usage?.groups || []).map(toGroupBreakdownRow),
                     })}></${VirUsageBreakdown}>
                 </section>
             </div>

@@ -16,7 +16,7 @@ function parseCodexModelId(id: string) {
 }
 
 /** Whether `version` is newer than `than`. A missing part counts as `0`. */
-function isNewerVersion({
+export function isNewerVersion({
     version,
     than,
 }: Readonly<{

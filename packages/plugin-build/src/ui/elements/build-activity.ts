@@ -36,6 +36,7 @@ import {buildMemory} from '../../util/build-memory.js';
 import {
     buildActivityId,
     createBuildState,
+    findBuildRedirect,
     findStateThread,
     newThreadScope,
     newThreadSubPath,
@@ -475,20 +476,7 @@ export const buildActivity = defineActivity({
               ]
             : undefined;
     },
-    findRedirect({subPaths, state}) {
-        const [firstSubPath] = subPaths;
-        /** An archived thread leaves the list, so its route would otherwise ask for it and fail. */
-        const isUnknownThread =
-            !!firstSubPath &&
-            firstSubPath !== newThreadSubPath &&
-            !!state.threads.value &&
-            !findStateThread(state, firstSubPath);
-        return subPaths.length > 1 ||
-            (firstSubPath === newThreadSubPath && !state.draftRepoPath.value) ||
-            isUnknownThread
-            ? []
-            : undefined;
-    },
+    findRedirect: findBuildRedirect,
     startWithApp({state, services}) {
         const stopThreadSync = startThreadSync(state);
         const removeViewerListener = buildClient.listen('showViewerFile', ({threadId, path}) => {

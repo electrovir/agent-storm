@@ -1,4 +1,4 @@
-import {ThreadOrigin, type Settings} from '@agent-storm/common';
+import {type Settings} from '@agent-storm/common';
 import {
     defineAppElement,
     settingsCardCss,
@@ -6,32 +6,28 @@ import {
     type AppContext,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
-import {extractErrorMessage, getEnumValues, omitObjectKeys} from '@augment-vir/common';
+import {omitObjectKeys} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {ViraDropdown} from 'vira';
-import {AiProvider} from '../../build-api.js';
-import {buildClient} from '../../util/build-client.js';
+import {AiProvider, authScopesByOrigin} from '../../build-api.js';
+import {readAuthDefaults, writeAuthDefaults} from '../../util/auth-default-settings.js';
 import {findThreadRepos} from '../../util/build-state.js';
 import {
+    pluginThreadModelLabels,
     readModelDefaults,
     writeModelDefaults,
     type ModelDefault,
     type ModelDefaults,
 } from '../../util/model-default-settings.js';
+import {loadProviderModels} from '../../util/provider-models.js';
 import {findPathName} from '../../util/thread-timeline.js';
+import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
 import {VirAiChatModelPicker, type ProviderModelList} from './vir-ai-chat-model-picker.element.js';
-
-/** The background threads whose model the Settings modal can set. */
-export const pluginThreadModelLabels: Readonly<
-    Record<ThreadOrigin.Review | ThreadOrigin.Watch, string>
-> = {
-    [ThreadOrigin.Review]: 'Manual review model',
-    [ThreadOrigin.Watch]: 'Watch mode model',
-};
 
 /**
  * The Settings modal's editor for the model and effort new AI chats start with: the global default,
- * with `folderPicker` set a folder's, or with `origin` set the model a plugin's threads run on.
+ * with `folderPicker` set a folder's, or with `origin` set the model and auth method a plugin's
+ * threads run on.
  */
 export const VirAiChatModelDefaults = defineAppElement<{
     context: AppContext;
@@ -54,35 +50,23 @@ export const VirAiChatModelDefaults = defineAppElement<{
     state() {
         return {
             providerModels: {} as Readonly<Partial<Record<AiProvider, ProviderModelList>>>,
+            removeModelsListener: undefined as ReturnType<typeof loadProviderModels> | undefined,
         };
     },
     init({updateState, host}) {
-        getEnumValues(AiProvider).forEach((provider) => {
-            buildClient
-                .call('listModels', {
-                    provider,
-                })
-                .then(({models}) => {
-                    updateState({
-                        providerModels: {
-                            ...host.instanceState.providerModels,
-                            [provider]: {
-                                models,
-                            },
-                        },
-                    });
-                })
-                .catch((error: unknown) => {
-                    updateState({
-                        providerModels: {
-                            ...host.instanceState.providerModels,
-                            [provider]: {
-                                errorMessage: extractErrorMessage(error),
-                            },
-                        },
-                    });
+        updateState({
+            removeModelsListener: loadProviderModels(({provider, list}) => {
+                updateState({
+                    providerModels: {
+                        ...host.instanceState.providerModels,
+                        [provider]: list,
+                    },
                 });
+            }),
         });
+    },
+    cleanup({state}) {
+        void state.removeModelsListener?.();
     },
     styles: css`
         ${settingsCardCss}
@@ -207,6 +191,94 @@ export const VirAiChatModelDefaults = defineAppElement<{
 
         /** An unset default shows what it falls back to. */
         const shown = value || defaults.global;
+        const shownProvider = shown?.provider || AiProvider.Claude;
+        const originAuthMethodId = origin
+            ? readAuthDefaults(inputs.settings).origins?.[origin]?.[shownProvider]
+            : undefined;
+
+        function changeOriginAuth(authMethodId: string | undefined) {
+            if (!origin) {
+                return;
+            }
+            dispatch(
+                new events.settingsChange({
+                    detail(current) {
+                        const currentModels = readModelDefaults(current);
+                        const currentAuth = readAuthDefaults(current);
+                        /** The auth method only counts for the model it was picked beside. */
+                        const pinnedModels: ModelDefaults =
+                            authMethodId && !currentModels.origins?.[origin]
+                                ? {
+                                      ...currentModels,
+                                      origins: {
+                                          ...currentModels.origins,
+                                          [origin]: shown || {
+                                              provider: shownProvider,
+                                              model: '',
+                                              effort: undefined,
+                                              speedTier: undefined,
+                                          },
+                                      },
+                                  }
+                                : currentModels;
+                        const originAuth = {
+                            ...currentAuth.origins?.[origin],
+                            [shownProvider]: authMethodId,
+                        };
+                        return writeAuthDefaults({
+                            settings: writeModelDefaults({
+                                settings: current,
+                                defaults: pinnedModels,
+                            }),
+                            defaults: {
+                                ...currentAuth,
+                                origins: {
+                                    ...currentAuth.origins,
+                                    [origin]: authMethodId
+                                        ? originAuth
+                                        : omitObjectKeys(originAuth, [
+                                              shownProvider,
+                                          ]),
+                                },
+                            },
+                        });
+                    },
+                }),
+            );
+        }
+
+        const authRow = origin
+            ? html`
+                  <${VirSettingsRow.assign({
+                      rowTitle: 'Auth',
+                      description: originAuthMethodId
+                          ? 'What these threads log in with, including ones already started.'
+                          : 'Required. Pick what these threads log in with.',
+                      isModified: !!originAuthMethodId,
+                  })}
+                      ${listen(VirSettingsRow.events.reset, () => {
+                          changeOriginAuth(undefined);
+                      })}
+                  >
+                      <${VirAiChatAuthPicker.assign({
+                          provider: shownProvider,
+                          candidateIds: [
+                              originAuthMethodId,
+                          ],
+                          authScope: authScopesByOrigin[origin],
+                          isDisabled: false,
+                          unsetLabel: 'Not set',
+                      })}
+                          ${listen(VirAiChatAuthPicker.events.authMethodChange, (event) => {
+                              changeOriginAuth(event.detail);
+                          })}
+                          ${listen(VirAiChatAuthPicker.events.authMethodUnset, () => {
+                              changeOriginAuth(undefined);
+                          })}
+                      ></${VirAiChatAuthPicker}>
+                  </${VirSettingsRow}>
+              `
+            : nothing;
         const modelRows =
             inputs.folderPicker && !folder
                 ? nothing
@@ -226,10 +298,13 @@ export const VirAiChatModelDefaults = defineAppElement<{
                       >
                           <${VirAiChatModelPicker.assign({
                               providerModels: state.providerModels,
-                              provider: shown?.provider || AiProvider.Claude,
+                              provider: shownProvider,
                               model: shown?.model || '',
                               effort: shown?.effort || undefined,
                               speedTier: shown?.speedTier || undefined,
+                              authCandidateIds: undefined,
+                              authScope: undefined,
+                              threadId: undefined,
                               isDisabled: false,
                           })}
                               ${listen(VirAiChatModelPicker.events.modelChange, (event) => {
@@ -237,6 +312,7 @@ export const VirAiChatModelDefaults = defineAppElement<{
                               })}
                           ></${VirAiChatModelPicker}>
                       </${VirSettingsRow}>
+                      ${authRow}
                   `;
 
         return html`

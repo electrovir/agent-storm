@@ -30,6 +30,8 @@ enum ThreadItemKind {
   notice
   /// The user's answers to questions the agent asked.
   questionAnswer
+  /// A command the user ran with a `!` message.
+  shellCommand
 }
 
 enum ThreadItemStatus {

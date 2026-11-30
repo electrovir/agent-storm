@@ -71,10 +71,13 @@ export const VirBuildThreadRow = defineAppElement<{
     isMarkedUnread: boolean;
     /** Shows the row dimmed, with Unarchive in its menu instead of Rename and Archive. */
     isArchived: boolean;
+    isArchiving: boolean;
     /** The thread's side chats, whose spinner and new-reply dot the row shows too. */
     sideChats: ReadonlyArray<Readonly<Thread>>;
     /** The AI Review and AI Watch threads in the thread's folder, whose spinner the row shows too. */
     paneThreads: ReadonlyArray<Readonly<Thread>>;
+    /** Sizes the row for fingers, inside the mobile drawer. */
+    mobileModal: boolean;
 }>()({
     tagName: 'vir-build-thread-row',
     events: {
@@ -94,193 +97,231 @@ export const VirBuildThreadRow = defineAppElement<{
             isMenuOpen: false,
         };
     },
-    styles: css`
-        ${sidebarFolderMenuStyles}
+    hostClasses: {
+        'vir-build-thread-row-mobile'({inputs}) {
+            return inputs.mobileModal;
+        },
+    },
+    styles({hostClasses}) {
+        return css`
+            ${sidebarFolderMenuStyles}
 
-        :host {
-            display: block;
-            min-height: 0;
-        }
-
-        /* A menu trigger is inline by default, which would shrink the row to its content. */
-        ${ViraMenuTrigger} {
-            display: flex;
-        }
-
-        .row {
-            position: relative;
-            display: flex;
-            box-sizing: border-box;
-            width: 100%;
-            min-height: 22px;
-            align-items: center;
-            padding: 1px 5px 1px 20px;
-            overflow: hidden;
-            cursor: pointer;
-            user-select: none;
-            -webkit-user-select: none;
-            outline: none;
-            text-align: left;
-            color: ${viraThemeByKeys.grey.foreground['small-body'].foreground.value};
-
-            &:hover,
-            &.menu-open {
-                background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
-                    .value};
+            :host {
+                display: block;
+                min-height: 0;
             }
 
-            &:focus-visible {
-                outline: 2px solid ${viraThemeByKeys.blue.foreground.body.foreground.value};
-                outline-offset: -2px;
+            /* A menu trigger is inline by default, which would shrink the row to its content. */
+            ${ViraMenuTrigger} {
+                display: flex;
             }
 
-            &.active {
-                background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
-                    .value};
+            .row {
+                position: relative;
+                display: flex;
+                box-sizing: border-box;
+                width: 100%;
+                min-height: 22px;
+                align-items: center;
+                padding: 1px 5px 1px 20px;
+                overflow: hidden;
+                cursor: pointer;
+                user-select: none;
+                -webkit-user-select: none;
+                outline: none;
+                text-align: left;
+                color: ${viraThemeByKeys.grey.foreground['small-body'].foreground.value};
+
+                &:hover,
+                &.menu-open {
+                    background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
+                        .value};
+                }
+
+                &:focus-visible {
+                    outline: 2px solid ${viraThemeByKeys.blue.foreground.body.foreground.value};
+                    outline-offset: -2px;
+                }
+
+                &.active {
+                    background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
+                        .value};
+                }
+
+                &.dim-while-running {
+                    opacity: 0.7;
+                    transition: opacity 120ms;
+
+                    &:hover,
+                    &:focus-within {
+                        opacity: 1;
+                    }
+                }
+
+                &.archived {
+                    opacity: 0.5;
+
+                    &:hover,
+                    &:focus-visible {
+                        opacity: 1;
+                    }
+                }
             }
 
-            &.dim-while-running {
-                opacity: 0.7;
+            .top {
+                display: flex;
+                flex-grow: 1;
+                min-width: 0;
+                min-height: 20px;
+                align-items: center;
+                gap: 10px;
+            }
+
+            .title {
+                flex-grow: 1;
+                min-width: 0;
+                padding: 2px 0;
+                overflow-wrap: anywhere;
+                font-size: 13px;
+                font-weight: 400;
                 transition: opacity 120ms;
 
-                &:hover,
-                &:focus-within {
-                    opacity: 1;
+                &.receded {
+                    opacity: 0.75;
                 }
             }
 
-            &.archived {
-                opacity: 0.5;
-
-                &:hover,
-                &:focus-visible {
-                    opacity: 1;
-                }
+            .row:hover .title.receded,
+            .row:focus-visible .title.receded {
+                opacity: 1;
             }
-        }
 
-        .top {
-            display: flex;
-            flex-grow: 1;
-            min-width: 0;
-            min-height: 20px;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .title {
-            flex-grow: 1;
-            min-width: 0;
-            padding: 2px 0;
-            overflow-wrap: anywhere;
-            font-size: 13px;
-            font-weight: 400;
-            transition: opacity 120ms;
-
-            &.receded {
-                opacity: 0.75;
-            }
-        }
-
-        .row:hover .title.receded,
-        .row:focus-visible .title.receded {
-            opacity: 1;
-        }
-
-        .rename-input {
-            flex-grow: 1;
-            min-width: 0;
-            box-sizing: border-box;
-            padding: 0 4px;
-            border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
-            border-radius: 4px;
-            outline: none;
-            font: inherit;
-            font-size: 13px;
-            font-weight: 500;
-            /** The sidebar turns off text selection, which Safari also applies to typing. */
-            user-select: text;
-            -webkit-user-select: text;
-            background-color: ${viraThemeByKeys.grey['behind-bg'].body.foreground.value};
-            color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
-
-            &:focus {
-                border-color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
-            }
-        }
-
-        .trailing {
-            position: relative;
-            display: flex;
-            flex-shrink: 0;
-            min-width: 32px;
-            height: 20px;
-            align-items: center;
-            justify-content: flex-end;
-            gap: 6px;
-        }
-
-        .status {
-            display: inline-flex;
-            align-items: center;
-            justify-content: flex-end;
-            gap: 4px;
-            font-size: 11px;
-            font-variant-numeric: tabular-nums;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
-
-            &.has-status {
+            .rename-input {
+                flex-grow: 1;
+                min-width: 0;
+                box-sizing: border-box;
+                padding: 0 4px;
+                border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
+                border-radius: 4px;
+                outline: none;
+                font: inherit;
+                font-size: 13px;
                 font-weight: 500;
+                /** The sidebar turns off text selection, which Safari also applies to typing. */
+                user-select: text;
+                -webkit-user-select: text;
+                background-color: ${viraThemeByKeys.grey['behind-bg'].body.foreground.value};
+                color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+
+                &:focus {
+                    border-color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+                }
             }
-        }
 
-        .leading {
-            position: absolute;
-            top: 0;
-            bottom: 0;
-            left: 4px;
-            display: flex;
-            width: 12px;
-            align-items: center;
-            justify-content: center;
-        }
+            .trailing {
+                position: relative;
+                display: flex;
+                flex-shrink: 0;
+                min-width: 32px;
+                height: 20px;
+                align-items: center;
+                justify-content: flex-end;
+                gap: 6px;
+            }
 
-        .spinner ${ViraIcon} {
-            ${spinAnimationCss}
-        }
+            .status {
+                display: inline-flex;
+                align-items: center;
+                justify-content: flex-end;
+                gap: 4px;
+                font-size: 11px;
+                font-variant-numeric: tabular-nums;
+                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
 
-        .folder-status,
-        .watch-status,
-        .priority-status {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            width: 16px;
-            height: 16px;
-            flex-shrink: 0;
-        }
+                &.has-status {
+                    font-weight: 500;
+                }
+            }
 
-        .priority-status {
-            height: 20px;
-            margin-right: -6px;
-        }
+            .leading {
+                position: absolute;
+                top: 0;
+                bottom: 0;
+                left: 4px;
+                display: flex;
+                width: 12px;
+                align-items: center;
+                justify-content: center;
+            }
 
-        .message-count {
-            flex-shrink: 0;
-            font-size: 11px;
-            font-variant-numeric: tabular-nums;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
-        }
+            .spinner ${ViraIcon} {
+                ${spinAnimationCss}
+            }
 
-        .unread-dot {
-            width: 8px;
-            height: 8px;
-            border-radius: 50%;
-            background-color: ${viraThemeByKeys.blue.foreground.body.foreground.value};
-        }
+            .folder-status,
+            .watch-status,
+            .priority-status {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 16px;
+                height: 16px;
+                flex-shrink: 0;
+            }
 
-        ${spinKeyframesCss}
-    `,
+            .priority-status {
+                height: 20px;
+                margin-right: -6px;
+            }
+
+            .message-count {
+                flex-shrink: 0;
+                font-size: 11px;
+                font-variant-numeric: tabular-nums;
+                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+            }
+
+            .unread-dot {
+                width: 8px;
+                height: 8px;
+                border-radius: 50%;
+                background-color: ${viraThemeByKeys.blue.foreground.body.foreground.value};
+            }
+
+            ${hostClasses['vir-build-thread-row-mobile'].selector} {
+                & .row {
+                    min-height: 48px;
+                    padding: 6px 16px 6px 32px;
+                }
+
+                & .top {
+                    gap: 12px;
+                }
+
+                /* 16px also keeps iOS from zooming in when the rename input is focused. */
+                & .title,
+                & .rename-input {
+                    font-size: 16px;
+                }
+
+                & .status,
+                & .message-count {
+                    font-size: 13px;
+                }
+
+                & .leading {
+                    left: 10px;
+                    width: 16px;
+                }
+
+                & .trailing {
+                    height: 24px;
+                }
+            }
+
+            ${spinKeyframesCss}
+        `;
+    },
     render({inputs, state, updateState, dispatch, events}) {
         const display = inputs.thread.isAskingQuestion
             ? questionSidebarStatusDisplay
@@ -645,6 +686,7 @@ export const VirBuildThreadRow = defineAppElement<{
                                   },
                               },
                               {
+                                  disabled: inputs.isArchiving,
                                   content: 'Archive',
                                   onClick: archive,
                               },

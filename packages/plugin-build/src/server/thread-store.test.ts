@@ -14,6 +14,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {
     AiProvider,
+    ApprovalKind,
     RuntimeMode,
     ThreadItemKind,
     ThreadItemStatus,
@@ -135,6 +136,261 @@ describe(createThreadStore.name, () => {
         });
     });
 
+    it('reads recent active sidebar folders without loading the thread details', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const folders = [
+                {
+                    id: 'older',
+                    cwd: '/repo/older',
+                    updatedAt: '1970-01-01T00:00:00.001Z',
+                },
+                {
+                    id: 'second',
+                    cwd: '/repo/second',
+                    origin: ThreadOrigin.SelfImprove,
+                    updatedAt: '1970-01-01T00:00:00.002Z',
+                },
+                {
+                    id: 'earlier-worktree-thread',
+                    cwd: '/repo/worktree',
+                    updatedAt: '1970-01-01T00:00:00.003Z',
+                },
+                {
+                    id: 'latest-worktree-thread',
+                    cwd: '/repo/worktree',
+                    updatedAt: '1970-01-01T00:00:00.004Z',
+                },
+                {
+                    id: 'review',
+                    cwd: '/repo/review',
+                    origin: ThreadOrigin.Review,
+                    updatedAt: '1970-01-01T00:00:00.005Z',
+                },
+                {
+                    id: 'archived',
+                    cwd: '/repo/archived',
+                    deactivatedAt: '1970-01-01T00:00:00.006Z',
+                    updatedAt: '1970-01-01T00:00:00.006Z',
+                },
+            ];
+            await prismaClient.thread.createMany({
+                data: folders.map((folder) => {
+                    return {
+                        ...testThread,
+                        status: ThreadStatus.Idle,
+                        ...folder,
+                    };
+                }),
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(
+                    {
+                        folders: await store.listRecentSidebarThreadFolders(2),
+                        queries: spans.map(({name}) => name),
+                    },
+                    {
+                        folders: [
+                            '/repo/worktree',
+                            '/repo/second',
+                        ],
+                        queries: [
+                            'sqlite SELECT Thread',
+                        ],
+                    },
+                );
+            });
+        });
+    });
+
+    it('uses only user messages for listed and opened thread statistics', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const thread = await store.createThread(testThread);
+            const empty = await store.createThread({
+                ...testThread,
+                id: 'empty-thread',
+            });
+            const latest = {
+                threadId: thread.id,
+                turnId: 'first-turn',
+                kind: ThreadItemKind.UserMessage,
+                status: ThreadItemStatus.Completed,
+                title: '',
+                text: 'Test message',
+                order: 1,
+                createdAt: '1970-01-01T00:00:02.000Z',
+            };
+            await prismaClient.threadItem.createMany({
+                data: [
+                    latest,
+                    {
+                        ...latest,
+                        order: 2,
+                        createdAt: '1970-01-01T00:00:01.000Z',
+                    },
+                    {
+                        ...latest,
+                        order: 3,
+                        kind: ThreadItemKind.AssistantMessage,
+                        createdAt: '1970-01-01T00:00:03.000Z',
+                    },
+                ],
+            });
+            const {threads} = await store.listActiveThreadGroups();
+            const statsSelection = {
+                id: true,
+                userMessageCount: true,
+                lastUserMessageAt: true,
+            } as const;
+            const expectedStats = [
+                {
+                    id: empty.id,
+                    userMessageCount: 0,
+                    lastUserMessageAt: empty.createdAt,
+                },
+                {
+                    id: thread.id,
+                    userMessageCount: 2,
+                    lastUserMessageAt: Date.parse(latest.createdAt),
+                },
+            ];
+            await startPerfTrace(async ({spans}) => {
+                const opened = await Promise.all([
+                    store.readThread(empty.id),
+                    store.readThread(thread.id),
+                ]);
+                assert.deepEquals(
+                    {
+                        listed: threads
+                            .map((thread) => selectFrom(thread, statsSelection))
+                            .toSorted((first, second) => first.id.localeCompare(second.id)),
+                        opened: opened.map(({thread}) => selectFrom(thread, statsSelection)),
+                        timelineReads: spans.filter(({name}) => name === 'sqlite SELECT ThreadItem')
+                            .length,
+                    },
+                    {
+                        listed: expectedStats,
+                        opened: expectedStats,
+                        timelineReads: 2,
+                    },
+                );
+            });
+        });
+    });
+
+    it('reads pending questions for notifications without reading thread items', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const thread = await store.createThread(testThread);
+            await prismaClient.approvalRequest.create({
+                data: {
+                    threadId: thread.id,
+                    kind: ApprovalKind.Question,
+                    title: 'Question',
+                    detail: '',
+                    reason: '',
+                },
+                select: {
+                    id: true,
+                },
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                const threads = await store.listNotificationThreads();
+                assert.deepEquals(
+                    threads.map((thread) => {
+                        return selectFrom(thread, {
+                            id: true,
+                            isAskingQuestion: true,
+                        });
+                    }),
+                    [
+                        {
+                            id: thread.id,
+                            isAskingQuestion: true,
+                        },
+                    ],
+                );
+                assert.deepEquals(
+                    spans
+                        .filter(({name}) => name.startsWith('sqlite SELECT'))
+                        .map(({name}) => name),
+                    [
+                        'sqlite SELECT Thread',
+                        'sqlite SELECT ApprovalRequest',
+                    ],
+                );
+            });
+        });
+    });
+
+    it('uses one pending request read for the opened thread and its questions', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const thread = await store.createThread(testThread);
+            const question = await store.addRequest({
+                threadId: thread.id,
+                kind: ApprovalKind.Question,
+                title: 'Question',
+                detail: '',
+                reason: '',
+                questions: [
+                    {
+                        header: 'File name',
+                        question: 'What should I name the new file?',
+                        isMultiSelect: false,
+                        options: [],
+                    },
+                ],
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                const {thread: openedThread, requests} = await store.readThread(thread.id);
+                assert.deepEquals(
+                    {
+                        isAskingQuestion: openedThread.isAskingQuestion,
+                        requests,
+                        reads: spans.filter(({name}) => name === 'sqlite SELECT ApprovalRequest')
+                            .length,
+                    },
+                    {
+                        isAskingQuestion: true,
+                        requests: [
+                            question,
+                        ],
+                        reads: 1,
+                    },
+                );
+            });
+        });
+    });
+
     it('keeps overlapping messages in order for the conversation handoff', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({
@@ -187,6 +443,66 @@ describe(createThreadStore.name, () => {
                     ],
                     earlierMessages: ['First message'],
                 },
+            );
+        });
+    });
+
+    it('reads only the shell commands run since the last message', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const thread = await store.createThread(testThread);
+            const message = {
+                threadId: thread.id,
+                turnId: '',
+                kind: ThreadItemKind.UserMessage,
+                status: ThreadItemStatus.Completed,
+                title: '',
+                text: 'Message',
+            };
+            const shellCommand = {
+                ...message,
+                kind: ThreadItemKind.ShellCommand,
+                text: 'output',
+            };
+            await store.putItem({
+                ...shellCommand,
+                title: 'ls',
+            });
+            await store.putItem(message);
+            await store.putItem({
+                ...shellCommand,
+                title: 'git status',
+            });
+            await store.putItem({
+                ...shellCommand,
+                title: 'npm test',
+                status: ThreadItemStatus.Failed,
+            });
+            const nextMessage = await store.putItem(message);
+
+            assert.deepEquals(
+                await store.readUnsentShellCommands({
+                    threadId: thread.id,
+                    beforeOrder: nextMessage.order,
+                }),
+                [
+                    {
+                        title: 'git status',
+                        text: 'output',
+                        status: ThreadItemStatus.Completed,
+                    },
+                    {
+                        title: 'npm test',
+                        text: 'output',
+                        status: ThreadItemStatus.Failed,
+                    },
+                ],
             );
         });
     });
@@ -277,6 +593,249 @@ describe(createThreadStore.name, () => {
                     queries: [
                         'sqlite UPDATE Thread',
                     ],
+                },
+            );
+        });
+    });
+
+    it('clears saved background work for threads whose provider processes stopped', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const idleThread = {
+                ...testThread,
+                cwd: '/repo',
+                status: ThreadStatus.Idle,
+                backgroundTaskCount: 2,
+                updatedAt: '1970-01-01T00:00:00.000Z',
+            };
+            const liveThreadId = 'live-thread';
+            await prismaClient.thread.createMany({
+                data: [
+                    idleThread,
+                    {
+                        ...idleThread,
+                        id: liveThreadId,
+                    },
+                ],
+            });
+            const query = {
+                orderBy: {
+                    id: 'asc',
+                },
+                select: {
+                    id: true,
+                    backgroundTaskCount: true,
+                    updatedAt: true,
+                },
+            } as const;
+            const original = await prismaClient.thread.findMany(query);
+
+            await store.settleInterruptedWork({
+                liveThreadIds: undefined,
+            });
+            const unavailable = await prismaClient.thread.findMany(query);
+            await store.settleInterruptedWork({
+                liveThreadIds: [liveThreadId],
+            });
+            const oneLive = await prismaClient.thread.findMany(query);
+            await store.settleInterruptedWork({
+                liveThreadIds: [],
+            });
+            assert.deepEquals(
+                {
+                    unavailable,
+                    oneLive,
+                    noneLive: await prismaClient.thread.findMany(query),
+                },
+                {
+                    unavailable: original,
+                    oneLive: original.map((thread) => {
+                        return {
+                            ...thread,
+                            backgroundTaskCount: thread.id === liveThreadId ? 2 : 0,
+                        };
+                    }),
+                    noneLive: original.map((thread) => {
+                        return {
+                            ...thread,
+                            backgroundTaskCount: 0,
+                        };
+                    }),
+                },
+            );
+        });
+    });
+
+    it('recovers only the latest turn messages for each busy thread in order', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const turns = [
+                {
+                    threadId: testThread.id,
+                    turnId: 'first-turn',
+                    earlierTurnId: 'second-turn',
+                },
+                {
+                    threadId: 'thread-2',
+                    turnId: 'second-turn',
+                    earlierTurnId: 'first-turn',
+                },
+            ];
+            await prismaClient.thread.createMany({
+                data: turns.map(({threadId}) => {
+                    return {
+                        ...testThread,
+                        id: threadId,
+                        cwd: '/repo',
+                        status: ThreadStatus.Running,
+                    };
+                }),
+            });
+            await prismaClient.threadItem.createMany({
+                data: turns.flatMap(({threadId, turnId, earlierTurnId}) => {
+                    const item = {
+                        threadId,
+                        turnId,
+                        kind: ThreadItemKind.UserMessage,
+                        status: ThreadItemStatus.Completed,
+                        title: '',
+                    };
+                    return [
+                        {
+                            ...item,
+                            order: 2,
+                            text: `Second message in ${threadId}`,
+                        },
+                        {
+                            ...item,
+                            order: 1,
+                            text: `First message in ${threadId}`,
+                        },
+                        {
+                            ...item,
+                            order: 0,
+                            turnId: earlierTurnId,
+                            text: 'Earlier turn',
+                        },
+                        {
+                            ...item,
+                            order: 3,
+                            kind: ThreadItemKind.AssistantMessage,
+                            text: 'Assistant reply',
+                        },
+                    ];
+                }),
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                const recovered = await store.settleInterruptedWork({
+                    liveThreadIds: turns.map(({threadId}) => threadId),
+                });
+                assert.deepEquals(
+                    {
+                        queries: spans.filter(({name}) => name.startsWith('sqlite SELECT')).length,
+                        recovered: recovered.toSorted((first, second) => {
+                            return first.threadId.localeCompare(second.threadId);
+                        }),
+                    },
+                    {
+                        queries: 2,
+                        recovered: turns.map(({threadId, turnId}) => {
+                            return {
+                                threadId,
+                                turnId,
+                                isLive: true,
+                                turnMessages: [
+                                    `First message in ${threadId}`,
+                                    `Second message in ${threadId}`,
+                                ],
+                            };
+                        }),
+                    },
+                );
+            });
+        });
+    });
+
+    it('keeps provider approvals pending until a process list is available', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const thread = await store.createThread(testThread);
+            await store.updateThread(thread.id, {
+                status: ThreadStatus.NeedsApproval,
+            });
+            const request = {
+                threadId: thread.id,
+                kind: ApprovalKind.Permission,
+                title: 'Permission',
+                detail: '',
+                reason: '',
+                questions: [],
+            };
+            await store.addRequest(request);
+            const {id: providerApprovalId} = await store.addRequest({
+                ...request,
+                providerRequestId: 'provider-approval',
+            });
+            await store.putItem({
+                threadId: thread.id,
+                turnId: 'first-turn',
+                kind: ThreadItemKind.AssistantMessage,
+                status: ThreadItemStatus.InProgress,
+                title: '',
+                text: 'Partial reply',
+            });
+
+            const deferred = await store.settleInterruptedWork({
+                liveThreadIds: undefined,
+            });
+            const waiting = await store.readThread(thread.id);
+            const recovered = await store.settleInterruptedWork({
+                liveThreadIds: [],
+            });
+            const settled = await store.readThread(thread.id);
+
+            assert.deepEquals(
+                {
+                    deferred,
+                    waitingStatus: waiting.thread.status,
+                    waitingItems: waiting.items.map(({status}) => status),
+                    pending: waiting.requests.map(({id}) => id),
+                    recovered: recovered.map(({isLive}) => isLive),
+                    settledStatus: settled.thread.status,
+                    settledItems: settled.items.map(({status}) => status),
+                    settledRequests: settled.requests,
+                },
+                {
+                    deferred: [],
+                    waitingStatus: ThreadStatus.NeedsApproval,
+                    waitingItems: [ThreadItemStatus.InProgress],
+                    pending: [providerApprovalId],
+                    recovered: [false],
+                    settledStatus: ThreadStatus.Idle,
+                    settledItems: [
+                        ThreadItemStatus.Failed,
+                        ThreadItemStatus.Completed,
+                    ],
+                    settledRequests: [],
                 },
             );
         });
@@ -374,7 +933,7 @@ describe(createThreadStore.name, () => {
 
             async function listThreadIds(user: typeof viewer.user) {
                 viewer.user = user;
-                return (await store.listThreads()).map(({id}) => id).toSorted();
+                return (await store.listActiveThreadGroups()).threads.map(({id}) => id).toSorted();
             }
 
             assert.deepEquals(
@@ -402,6 +961,56 @@ describe(createThreadStore.name, () => {
             await assert.throws(store.readThread('unowned'), {
                 matchMessage: 'That thread belongs to another account.',
             });
+        });
+    });
+
+    it('records one activity timestamp for a blank repo path', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const admin = {
+                id: 'admin-1' satisfies string as PublicUser['id'],
+                role: UserRole.Admin,
+            };
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return admin;
+                },
+                emit() {},
+            });
+            const thread = {
+                ...testThread,
+                repoPath: '',
+                cwd: testThread.repoPath,
+                status: ThreadStatus.Idle,
+            };
+            await prismaClient.thread.createMany({
+                data: [
+                    {
+                        ...thread,
+                        updatedAt: '1970-01-01T00:00:00.001Z',
+                    },
+                    {
+                        ...thread,
+                        id: 'archived',
+                        ownerUserId: admin.id,
+                        updatedAt: '1970-01-01T00:00:00.002Z',
+                        deactivatedAt: '1970-01-01T00:00:00.003Z',
+                    },
+                    {
+                        ...thread,
+                        id: 'other',
+                        ownerUserId: 'member-1',
+                        updatedAt: '1970-01-01T00:00:00.004Z',
+                    },
+                ],
+            });
+
+            assert.deepEquals(await store.listRepoActivity(), [
+                {
+                    repoPath: '',
+                    updatedAt: 2,
+                },
+            ]);
         });
     });
 

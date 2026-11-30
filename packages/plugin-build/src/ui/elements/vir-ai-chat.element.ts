@@ -1,21 +1,38 @@
-import {findNewThreadOrigin} from '@agent-storm/common';
-import {defineAppElement, type AppContext} from '@agent-storm/core/frontend';
+import {
+    findNewThreadOrigin,
+    folderSettingsEndpoint,
+    folderSettingsOpenEndpoint,
+} from '@agent-storm/common';
+import {defineAppElement, fetchApi, ScreenSize, type AppContext} from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
 import {
     createCuid2,
     extractErrorMessage,
-    getEnumValues,
+    getOrSetFromMap,
     mapObjectValues,
     wait,
     wrapInTry,
 } from '@augment-vir/common';
-import {classMap, css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
+import {HttpMethod} from '@rest-vir/api';
+import {
+    asyncProp,
+    classMap,
+    css,
+    defineElementEvent,
+    html,
+    listen,
+    nothing,
+    onDomCreated,
+} from 'element-vir';
 import {
     createSizedIcon,
     LucideCircleAlertIcon,
+    LucideFileCogIcon,
     LucideGitBranchIcon,
     tooltip,
     ViraButton,
     ViraColorVariant,
+    ViraEmphasis,
     ViraIcon,
     ViraInput,
     ViraSize,
@@ -26,6 +43,7 @@ import {
     AiProvider,
     ApprovalDecision,
     ApprovalKind,
+    authScopesByOrigin,
     busyThreadStatuses,
     mcpControlProviders,
     RuntimeMode,
@@ -42,6 +60,7 @@ import {buildClient} from '../../util/build-client.js';
 import {buildMemory, toComposerDraftKey} from '../../util/build-memory.js';
 import {confirmThreadArchive, findBuildState, storeThread} from '../../util/build-state.js';
 import {buildMinimapTurns} from '../../util/chat-minimap.js';
+import {parseShellCommand} from '../../util/composer-commands.js';
 import {composerShortcutActions} from '../../util/composer-shortcuts.js';
 import {collectDroppedFiles, fileToBase64, toImageThumbnailUrl} from '../../util/file-drop.js';
 import {appendMarkdownQuote} from '../../util/markdown-quote.js';
@@ -59,6 +78,7 @@ import {
     resolveModelDefault,
     saveFolderModelDefault,
 } from '../../util/model-defaults.js';
+import {loadProviderModels} from '../../util/provider-models.js';
 import {stickToBottom} from '../../util/stick-to-bottom.js';
 import {applyItemDelta, findPathName, upsertItems} from '../../util/thread-timeline.js';
 import {questionStatusDisplay, threadStatusDisplays} from './thread-display.js';
@@ -81,40 +101,81 @@ import {VirAiChatTimeline} from './vir-ai-chat-timeline.element.js';
  * them, so reading one waits for its creation first.
  */
 const pendingThreadCreations = new Map<string, Promise<unknown>>();
+const composerHistoryByItems = new WeakMap<
+    ReadonlyArray<Readonly<ThreadItem>>,
+    ReadonlyArray<string>
+>();
+const minimapTurnsByItems = new WeakMap<
+    Parameters<typeof buildMinimapTurns>[0],
+    ReturnType<typeof buildMinimapTurns>
+>();
 
 function toCommandListKey({provider, cwd}: Readonly<{provider: AiProvider; cwd: string}>) {
     return `${provider}:${cwd}`;
 }
 
+type ComposerCommandList = ReadonlyArray<Readonly<ComposerCommand>>;
+
+type ComposerCommandsState = {
+    composerCommands: ReadonlyMap<
+        string,
+        Readonly<{
+            commands: ComposerCommandList | undefined;
+            reading: Promise<ComposerCommandList> | undefined;
+        }>
+    >;
+};
+
 /** Reads the commands and skills for the composer's menu and the timeline's highlights. */
 async function loadComposerCommands({
     provider,
     cwd,
-}: Readonly<{provider: AiProvider; cwd: string}>) {
-    return {
-        listKey: toCommandListKey({
-            provider,
-            cwd,
+    host,
+    updateState,
+}: Readonly<{
+    provider: AiProvider;
+    cwd: string;
+    host: Readonly<{instanceState: Readonly<ComposerCommandsState>}>;
+    updateState: (update: Readonly<ComposerCommandsState>) => void;
+}>) {
+    const listKey = toCommandListKey({
+        provider,
+        cwd,
+    });
+    const reading = wrapInTry(
+        async () => {
+            return (
+                await buildClient.call('listCommands', {
+                    provider,
+                    cwd,
+                })
+            ).commands;
+        },
+        {
+            fallbackValue: [],
+        },
+    );
+    updateState({
+        composerCommands: new Map(host.instanceState.composerCommands).set(listKey, {
+            commands: host.instanceState.composerCommands.get(listKey)?.commands,
+            reading,
         }),
-        commands: await wrapInTry(
-            async () => {
-                return (
-                    await buildClient.call('listCommands', {
-                        provider,
-                        cwd,
-                    })
-                ).commands;
-            },
-            {
-                fallbackValue: [],
-            },
-        ),
-    };
+    });
+    const commands = await reading;
+    if (host.instanceState.composerCommands.get(listKey)?.reading === reading) {
+        updateState({
+            composerCommands: new Map(host.instanceState.composerCommands).set(listKey, {
+                commands,
+                reading: undefined,
+            }),
+        });
+    }
 }
 
 const branchIcon = createSizedIcon(LucideGitBranchIcon, 12);
 const worktreeIcon = createSizedIcon(LucideGitBranchIcon, 14);
 const errorIcon = createSizedIcon(LucideCircleAlertIcon, 16);
+const settingsFileIcon = createSizedIcon(LucideFileCogIcon, 14);
 
 // cspell:word contenteditable
 /** Elements whose own click behavior a click on the chat must not override by focusing the composer. */
@@ -154,11 +215,13 @@ export const VirAiChat = defineAppElement<{
         threadArchived: defineElementEvent<void>(),
     },
     state() {
+        const composerCommands: ComposerCommandsState['composerCommands'] = new Map();
         return {
             thread: undefined as Readonly<Thread> | undefined,
             items: [] as ReadonlyArray<Readonly<ThreadItem>>,
             requests: [] as ReadonlyArray<Readonly<ApprovalRequest>>,
             threadRead: undefined as Promise<unknown> | undefined,
+            threadReadError: undefined as string | undefined,
             isLoading: false,
             error: undefined as string | undefined,
             isErrorExpanded: false,
@@ -172,18 +235,13 @@ export const VirAiChat = defineAppElement<{
             /** Whether a new thread starts as a priority. */
             isPriority: false,
             /**
-             * The auth method a new thread starts with, or `providerLoginAuthMethodId`. Unset to
-             * use the folder's or global default.
+             * The auth method a new thread starts with. Unset to use the folder's or global
+             * default.
              */
             authMethodId: undefined as string | undefined,
             providerModels: {} as Readonly<Partial<Record<AiProvider, ProviderModelList>>>,
-            /** The composer's `/` and `$` menu, for the provider and folder `listKey` names. */
-            composerCommands: undefined as
-                | Readonly<{
-                      listKey: string;
-                      commands: ReadonlyArray<Readonly<ComposerCommand>>;
-                  }>
-                | undefined,
+            /** The composer's `/` and `$` menu lists, by provider and folder. */
+            composerCommands,
             isSending: false,
             /**
              * Files attached to the unsent message. Their upload paths are appended to the message
@@ -201,10 +259,23 @@ export const VirAiChat = defineAppElement<{
              */
             questionDraft: undefined as QuestionDraft | undefined,
             isMoving: false,
+            /** The Agent Storm settings files that apply to the thread's folder, nearest first. */
+            settingsFiles: asyncProp({
+                async updateCallback({folder}: Readonly<{folder: string}>) {
+                    return (
+                        await fetchApi(folderSettingsEndpoint, HttpMethod.Post, {
+                            requestData: {
+                                folder,
+                            },
+                        })
+                    ).files.filter((file) => file.contentHash);
+                },
+            }),
             removers: [] as ReadonlyArray<() => Promise<void>>,
             removeReconnectListener: (() => {}) as () => void,
             removeSeenWatchers: (() => {}) as () => void,
             removeStickToBottom: (() => {}) as () => void,
+            removeModelsListener: undefined as ReturnType<typeof loadProviderModels> | undefined,
         };
     },
     init({inputs, updateState, host}) {
@@ -221,7 +292,6 @@ export const VirAiChat = defineAppElement<{
                     : undefined,
                 runtimeMode: savedSettings.runtimeMode,
                 isPriority: savedSettings.isPriority,
-                authMethodId: savedSettings.authMethodId || undefined,
             });
         }
         updateState({
@@ -237,31 +307,15 @@ export const VirAiChat = defineAppElement<{
                 };
             }),
         });
-        getEnumValues(AiProvider).forEach((provider) => {
-            buildClient
-                .call('listModels', {
-                    provider,
-                })
-                .then(({models}) => {
-                    updateState({
-                        providerModels: {
-                            ...host.instanceState.providerModels,
-                            [provider]: {
-                                models,
-                            },
-                        },
-                    });
-                })
-                .catch((error: unknown) => {
-                    updateState({
-                        providerModels: {
-                            ...host.instanceState.providerModels,
-                            [provider]: {
-                                errorMessage: extractErrorMessage(error),
-                            },
-                        },
-                    });
+        updateState({
+            removeModelsListener: loadProviderModels(({provider, list}) => {
+                updateState({
+                    providerModels: {
+                        ...host.instanceState.providerModels,
+                        [provider]: list,
+                    },
                 });
+            }),
         });
         const threadId = inputs.threadId;
         if (!threadId) {
@@ -330,38 +384,45 @@ export const VirAiChat = defineAppElement<{
                     host.instanceState.thread && host.instanceState.thread !== threadBeforeRead
                         ? host.instanceState.thread
                         : loaded.thread;
-                const previousItems = new Set(itemsBeforeRead);
+                const previousItems =
+                    host.instanceState.items === itemsBeforeRead
+                        ? undefined
+                        : new Set(itemsBeforeRead);
                 updateState({
                     thread,
                     /** Items an event delivered while the read was in flight are newer. */
-                    items: upsertItems({
-                        items: loaded.items,
-                        changedItems: host.instanceState.items.filter(
-                            (item) => !previousItems.has(item),
-                        ),
-                    }),
+                    items: previousItems
+                        ? upsertItems({
+                              items: loaded.items,
+                              changedItems: host.instanceState.items.filter(
+                                  (item) => !previousItems.has(item),
+                              ),
+                          })
+                        : loaded.items,
                     requests:
                         host.instanceState.requests === requestsBeforeRead
                             ? loaded.requests
                             : host.instanceState.requests,
+                    threadReadError: undefined,
                     isLoading: false,
                 });
                 markReadIfSeen(threadId);
                 /** The timeline highlights the commands its messages mention. */
-                const composerCommands = await loadComposerCommands({
+                await loadComposerCommands({
                     provider: thread.provider,
                     cwd: thread.cwd || inputs.repoPath,
+                    host,
+                    updateState,
                 });
                 if (host.instanceState.threadRead === reading) {
                     updateState({
-                        composerCommands,
                         threadRead: undefined,
                     });
                 }
             } catch (error) {
                 if (host.instanceState.threadRead === reading) {
                     updateState({
-                        error: extractErrorMessage(error),
+                        threadReadError: extractErrorMessage(error),
                         isLoading: false,
                         threadRead: undefined,
                     });
@@ -421,6 +482,7 @@ export const VirAiChat = defineAppElement<{
         state.removeReconnectListener();
         state.removeSeenWatchers();
         state.removeStickToBottom();
+        void state.removeModelsListener?.();
         void Promise.all(state.removers.map(async (remove) => await remove()));
     },
     styles: css`
@@ -491,12 +553,12 @@ export const VirAiChat = defineAppElement<{
 
                 &.title {
                     flex-grow: 1;
+                    gap: 4px;
                     min-width: 40px;
                 }
             }
 
             & h2 {
-                flex-grow: 1;
                 min-width: 0;
                 margin: 0;
                 font-size: inherit;
@@ -526,11 +588,6 @@ export const VirAiChat = defineAppElement<{
                 display: inline-flex;
                 align-items: center;
                 gap: 4px;
-                height: 20px;
-                box-sizing: border-box;
-                padding: 0 6px;
-                border-radius: 4px;
-                border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
                 font-size: 11px;
                 font-weight: 500;
                 white-space: nowrap;
@@ -580,37 +637,18 @@ export const VirAiChat = defineAppElement<{
             margin-right: auto;
         }
 
-        .banner-lane {
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            z-index: 30;
-            display: flex;
-            justify-content: center;
-            pointer-events: none;
-        }
-
         .error-banner {
             display: flex;
+            align-self: stretch;
             align-items: flex-start;
-            gap: 8px;
-            box-sizing: border-box;
-            width: fit-content;
-            max-width: min(48rem, calc(100% - 32px));
-            margin-top: 12px;
-            padding: 12px 14px;
-            border-radius: 12px;
-            border: 1px solid ${viraThemeByKeys.red.foreground.decoration.foreground.value};
-            background-color: ${viraThemeByKeys.red['behind-bg']['lowest-contrast'].background
-                .value};
-            color: ${viraThemeByKeys.red.foreground['highest-contrast'].foreground.value};
-            pointer-events: auto;
+            gap: 6px;
+            min-width: 0;
+            padding: 2px;
+            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
 
             & vira-icon {
                 flex-shrink: 0;
-                margin-top: 2px;
-                color: ${viraThemeByKeys.red.foreground.body.foreground.value};
+                padding: 4px;
             }
 
             & .error-body {
@@ -619,10 +657,12 @@ export const VirAiChat = defineAppElement<{
                 align-items: flex-start;
                 gap: 4px;
                 min-width: 0;
+                padding-top: 2px;
             }
 
             & .error-text {
                 overflow-wrap: anywhere;
+                font-weight: bold;
 
                 & span {
                     white-space: pre-wrap;
@@ -680,8 +720,23 @@ export const VirAiChat = defineAppElement<{
 
         .composer-lane {
             flex-shrink: 0;
-            padding-top: 8px;
-            padding-bottom: 12px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+
+            @media (min-width: 640px) {
+                padding-top: 8px;
+                padding-bottom: 12px;
+            }
+
+            /*
+             * An installed iOS app draws under the home indicator, and without viewport-fit=cover
+             * env(safe-area-inset-bottom) reads 0, so this clears it by hand. The keyboard covers
+             * the indicator, and opening it shrinks the visual viewport height below 100lvh, which
+             * drops this back to the plain padding.
+             */
+            @media (display-mode: standalone) and (pointer: coarse) {
+                padding-bottom: max(6px, calc(34px + var(--app-viewport-height, 100lvh) - 100lvh));
+            }
 
             & .lane-content {
                 display: flex;
@@ -746,6 +801,7 @@ export const VirAiChat = defineAppElement<{
         const canMoveToWorktree =
             !!state.thread && !state.thread.worktreeBranch && !cwdFolderInfo?.parentRepoPath;
         const request = state.requests[0];
+        const isResolvingRequest = !!request && state.busyRequestId === request.id;
         const questionRequest = request?.kind === ApprovalKind.Question ? request : undefined;
         const questionDraft = questionRequest
             ? state.questionDraft?.requestId === questionRequest.id
@@ -780,6 +836,7 @@ export const VirAiChat = defineAppElement<{
             threadAuthMethodId: state.thread
                 ? state.thread.authMethodId || undefined
                 : state.authMethodId,
+            origin: state.thread?.origin,
         });
 
         async function runAction(action: () => Promise<void>) {
@@ -788,10 +845,12 @@ export const VirAiChat = defineAppElement<{
                     error: undefined,
                 });
                 await action();
+                return true;
             } catch (error) {
                 updateState({
                     error: extractErrorMessage(error),
                 });
+                return false;
             }
         }
 
@@ -850,8 +909,7 @@ export const VirAiChat = defineAppElement<{
                 !host.instanceState.threadTitle &&
                 !host.instanceState.modelSelection &&
                 host.instanceState.runtimeMode === RuntimeMode.FullAccess &&
-                !host.instanceState.isPriority &&
-                !host.instanceState.authMethodId;
+                !host.instanceState.isPriority;
             buildMemory.newThreadSettings.writeFolder({
                 folder: toComposerDraftKey(inputs),
                 value: isDefault
@@ -861,7 +919,6 @@ export const VirAiChat = defineAppElement<{
                           modelSelection: host.instanceState.modelSelection,
                           runtimeMode: host.instanceState.runtimeMode,
                           isPriority: host.instanceState.isPriority,
-                          authMethodId: host.instanceState.authMethodId,
                       },
             });
         }
@@ -887,9 +944,13 @@ export const VirAiChat = defineAppElement<{
             });
         }
 
+        function isThreadActionBusy() {
+            return host.instanceState.isSending || host.instanceState.isMoving;
+        }
+
         function isSendBusy() {
             return (
-                host.instanceState.isSending ||
+                isThreadActionBusy() ||
                 host.instanceState.attachments.some((attachment) => !attachment.path)
             );
         }
@@ -902,6 +963,32 @@ export const VirAiChat = defineAppElement<{
             isInWorktree: boolean;
         }>) {
             if (isSendBusy()) {
+                return;
+            }
+            /** Narrowed for the awaited call below. */
+            const threadId = inputs.threadId;
+            const shellCommand = parseShellCommand(text);
+            if (threadId && shellCommand) {
+                updateState({
+                    isSending: true,
+                });
+                setComposerText('');
+                await runAction(async () => {
+                    try {
+                        await buildClient.call('runShellCommand', {
+                            threadId,
+                            command: shellCommand,
+                        });
+                    } catch (error) {
+                        if (!host.instanceState.composerText) {
+                            setComposerText(text);
+                        }
+                        throw error;
+                    }
+                });
+                updateState({
+                    isSending: false,
+                });
                 return;
             }
             updateState({
@@ -921,6 +1008,7 @@ export const VirAiChat = defineAppElement<{
             const threadTitle = host.instanceState.threadTitle.trim();
             const isPriority = host.instanceState.isPriority;
             const sentModelSelection = host.instanceState.modelSelection;
+            const sentAuthMethodId = host.instanceState.authMethodId;
             setComposerText('');
             setNewThreadSettings({
                 threadTitle: '',
@@ -929,6 +1017,7 @@ export const VirAiChat = defineAppElement<{
                     ...sentModelSelection,
                     speedTier: undefined,
                 },
+                authMethodId: undefined,
             });
             setAttachments(
                 host.instanceState.attachments.filter(
@@ -948,6 +1037,11 @@ export const VirAiChat = defineAppElement<{
                 if (isPriority) {
                     setNewThreadSettings({
                         isPriority,
+                    });
+                }
+                if (sentAuthMethodId && !host.instanceState.authMethodId) {
+                    setNewThreadSettings({
+                        authMethodId: sentAuthMethodId,
                     });
                 }
                 const currentModelSelection = host.instanceState.modelSelection;
@@ -1008,7 +1102,7 @@ export const VirAiChat = defineAppElement<{
                             parentThreadId: inputs.parentThreadId,
                             isSidebarThread: inputs.isSidebarThread,
                             isPriority,
-                            authMethodId: state.authMethodId,
+                            authMethodId: sentAuthMethodId,
                         });
                         pendingThreadCreations.set(id, creation);
                         /** Shown before the server replies, which then replaces it in the list. */
@@ -1033,7 +1127,7 @@ export const VirAiChat = defineAppElement<{
                                         origin: findNewThreadOrigin(inputs),
                                         prUrl: undefined,
                                         parentThreadId: inputs.parentThreadId,
-                                        authMethodId: state.authMethodId,
+                                        authMethodId: sentAuthMethodId,
                                         userMessageCount: 1,
                                         lastUserMessageAt: now,
                                         createdAt: now,
@@ -1069,6 +1163,9 @@ export const VirAiChat = defineAppElement<{
             textPreview: string | undefined;
         }>) {
             const id = createCuid2();
+            function isStillAttached() {
+                return host.instanceState.attachments.some((attachment) => attachment.id === id);
+            }
             /** No await between reading and writing the list, so concurrent drops all land. */
             updateState({
                 attachments: [
@@ -1093,7 +1190,7 @@ export const VirAiChat = defineAppElement<{
                           return `data:${file.type};base64,${dataBase64}`;
                       })
                     : undefined;
-                if (!host.instanceState.attachments.some((attachment) => attachment.id === id)) {
+                if (!isStillAttached()) {
                     return;
                 } else if (imageUrl) {
                     updateState({
@@ -1111,6 +1208,9 @@ export const VirAiChat = defineAppElement<{
                     filename: file.name,
                     dataBase64,
                 });
+                if (!isStillAttached()) {
+                    return;
+                }
                 setAttachments(
                     host.instanceState.attachments.map((attachment) => {
                         return attachment.id === id
@@ -1122,6 +1222,9 @@ export const VirAiChat = defineAppElement<{
                     }),
                 );
             } catch (error) {
+                if (!isStillAttached()) {
+                    return;
+                }
                 setAttachments(
                     host.instanceState.attachments.filter((attachment) => attachment.id !== id),
                 );
@@ -1143,7 +1246,11 @@ export const VirAiChat = defineAppElement<{
         }
 
         async function moveToWorktree() {
-            if (!state.thread) {
+            if (
+                !state.thread ||
+                state.thread.status === ThreadStatus.Running ||
+                isThreadActionBusy()
+            ) {
                 return;
             }
             const threadId = state.thread.id;
@@ -1168,6 +1275,12 @@ export const VirAiChat = defineAppElement<{
             decision: ApprovalDecision,
             answers: ReadonlyArray<string> = [],
         ) {
+            if (
+                host.instanceState.requests[0]?.id !== requestId ||
+                host.instanceState.busyRequestId === requestId
+            ) {
+                return false;
+            }
             const answeredDraft =
                 questionDraft?.requestId === requestId
                     ? host.instanceState.questionDraft
@@ -1175,7 +1288,7 @@ export const VirAiChat = defineAppElement<{
             updateState({
                 busyRequestId: requestId,
             });
-            await runAction(async () => {
+            const didResolve = await runAction(async () => {
                 await buildClient.call('resolveRequest', {
                     requestId,
                     decision,
@@ -1192,9 +1305,12 @@ export const VirAiChat = defineAppElement<{
                     setQuestionDraft(undefined);
                 }
             });
-            updateState({
-                busyRequestId: undefined,
-            });
+            if (host.instanceState.busyRequestId === requestId) {
+                updateState({
+                    busyRequestId: undefined,
+                });
+            }
+            return didResolve;
         }
 
         function withActiveAnswer(draft: QuestionDraft, answer: QuestionAnswerDraft) {
@@ -1221,10 +1337,9 @@ export const VirAiChat = defineAppElement<{
                     questionIndex: draft.questionIndex + 1,
                 });
             } else if (!isSendBusy()) {
-                const requestId = questionRequest.id;
                 const sentAttachments = host.instanceState.attachments;
-                await decide(
-                    requestId,
+                const didResolve = await decide(
+                    questionRequest.id,
                     ApprovalDecision.Approve,
                     draft.answers.map((answer, index) => {
                         const text = resolveQuestionAnswer(answer);
@@ -1238,7 +1353,7 @@ export const VirAiChat = defineAppElement<{
                             : text;
                     }),
                 );
-                if (!host.instanceState.requests.some((existing) => existing.id === requestId)) {
+                if (didResolve) {
                     setAttachments(
                         host.instanceState.attachments.filter(
                             (attachment) => !sentAttachments.includes(attachment),
@@ -1309,31 +1424,55 @@ export const VirAiChat = defineAppElement<{
                 ?.shadowRoot?.querySelector('textarea');
         }
 
+        function quoteIntoComposer(quote: string) {
+            const text = appendMarkdownQuote({
+                message: activeAnswer ? activeAnswer.customAnswer : state.composerText,
+                quote,
+            });
+            changeComposerText(text);
+            /** Waits for the box to render the new text. */
+            requestAnimationFrame(() => {
+                const textarea = findComposerTextarea();
+                textarea?.focus();
+                textarea?.setSelectionRange(text.length, text.length);
+            });
+        }
+
         const commandProvider = state.thread?.provider || draftSelection.provider;
         const commandListKey = toCommandListKey({
             provider: commandProvider,
             cwd,
         });
         /** A list for another provider or folder stays out, and the menu shows it loading. */
-        const commands =
-            state.composerCommands?.listKey === commandListKey
-                ? state.composerCommands.commands
-                : undefined;
+        const commands = state.composerCommands.get(commandListKey)?.commands;
 
         const composer = html`
             <${VirAiChatComposer.assign({
+                canRunShell: !!inputs.threadId,
                 hourCycle: inputs.context.hourCycle,
                 text: activeAnswer ? activeAnswer.customAnswer : state.composerText,
-                history: state.items
-                    .filter((item) => item.kind === ThreadItemKind.UserMessage)
-                    .flatMap((item) => {
-                        const {text} = splitMessageAttachments(item.text);
-                        return text
-                            ? [
-                                  text,
-                              ]
-                            : [];
-                    }),
+                history: getOrSetFromMap(composerHistoryByItems, state.items, () => {
+                    return state.items
+                        .filter((item) => {
+                            return (
+                                item.kind === ThreadItemKind.UserMessage ||
+                                item.kind === ThreadItemKind.ShellCommand
+                            );
+                        })
+                        .flatMap((item) => {
+                            if (item.kind === ThreadItemKind.ShellCommand) {
+                                return [
+                                    `!${item.title}`,
+                                ];
+                            }
+                            const {text} = splitMessageAttachments(item.text);
+                            return text
+                                ? [
+                                      text,
+                                  ]
+                                : [];
+                        });
+                }),
                 placeholder: activeAnswer
                     ? 'Type your own answer, or leave this blank to use the selected option'
                     : isDraft
@@ -1355,6 +1494,8 @@ export const VirAiChat = defineAppElement<{
                     : draftSelection.speedTier,
                 runtimeMode: state.thread?.runtimeMode || state.runtimeMode,
                 authCandidateIds,
+                authScope: authScopesByOrigin[state.thread?.origin || findNewThreadOrigin(inputs)],
+                threadId: state.thread?.id,
                 isPriority: isDraft ? state.isPriority : undefined,
                 mcpThreadId:
                     state.thread && mcpControlProviders[state.thread.provider]
@@ -1368,16 +1509,16 @@ export const VirAiChat = defineAppElement<{
                 questionAction:
                     questionRequest && questionDraft
                         ? {
-                              label:
-                                  state.busyRequestId === questionRequest.id
-                                      ? 'Submitting…'
-                                      : questionDraft.questionIndex <
-                                          questionRequest.questions.length - 1
-                                        ? 'Next question'
-                                        : questionRequest.questions.length > 1
-                                          ? 'Submit answers'
-                                          : 'Submit answer',
-                              isEnabled: !!resolveQuestionAnswer(activeAnswer),
+                              label: isResolvingRequest
+                                  ? 'Submitting…'
+                                  : questionDraft.questionIndex <
+                                      questionRequest.questions.length - 1
+                                    ? 'Next question'
+                                    : questionRequest.questions.length > 1
+                                      ? 'Submit answers'
+                                      : 'Submit answer',
+                              isEnabled:
+                                  !isResolvingRequest && !!resolveQuestionAnswer(activeAnswer),
                           }
                         : undefined,
             })}
@@ -1385,11 +1526,11 @@ export const VirAiChat = defineAppElement<{
                     changeComposerText(event.detail);
                 })}
                 ${listen(VirAiChatComposer.events.commandsRequested, async () => {
-                    updateState({
-                        composerCommands: await loadComposerCommands({
-                            provider: commandProvider,
-                            cwd,
-                        }),
+                    await loadComposerCommands({
+                        provider: commandProvider,
+                        cwd,
+                        host,
+                        updateState,
                     });
                 })}
                 ${listen(VirAiChatComposer.events.modelChange, async (event) => {
@@ -1505,7 +1646,7 @@ export const VirAiChat = defineAppElement<{
                 })}
                 ${listen(VirAiChatComposer.events.stopRequested, async () => {
                     const threadId = inputs.threadId;
-                    if (!threadId) {
+                    if (!threadId || isSendBusy()) {
                         return;
                     }
                     updateState({
@@ -1522,42 +1663,67 @@ export const VirAiChat = defineAppElement<{
                 })}
                 ${listen(VirAiChatComposer.events.archiveRequested, async () => {
                     const threadId = inputs.threadId;
-                    if (
-                        !threadId ||
-                        (state.thread &&
+                    if (!threadId || isSendBusy()) {
+                        return;
+                    }
+                    updateState({
+                        isSending: true,
+                    });
+                    try {
+                        if (
+                            state.thread &&
                             !(await confirmThreadArchive({
                                 context: inputs.context,
                                 thread: state.thread,
-                            })))
-                    ) {
-                        return;
-                    }
-                    await runAction(async () => {
-                        await buildClient.call('archiveThread', {
-                            threadId,
-                            deleteWorktree: true,
+                            }))
+                        ) {
+                            return;
+                        }
+                        await runAction(async () => {
+                            await buildClient.call('archiveThread', {
+                                threadId,
+                                deleteWorktree: true,
+                            });
+                            dispatch(
+                                new events.threadArchived({
+                                    detail: undefined,
+                                }),
+                            );
                         });
-                        dispatch(
-                            new events.threadArchived({
-                                detail: undefined,
-                            }),
-                        );
-                    });
+                    } finally {
+                        updateState({
+                            isSending: false,
+                        });
+                    }
                 })}
             ></${VirAiChatComposer}>
         `;
 
+        state.settingsFiles.update({
+            folder: cwd,
+        });
+        const settingsFiles = check.isArray(state.settingsFiles.value)
+            ? state.settingsFiles.value
+            : [];
+
         const projectPath = state.thread?.repoPath || inputs.repoPath;
         const projectName = projectPath ? findPathName(projectPath) : '';
+        const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
 
         const header = html`
             <header data-chat-header>
                 <nav aria-label="Thread breadcrumb">
                     <ol>
-                        <li class="project">
-                            <span class="crumb project-name" ${tooltip(cwd)}>${projectName}</span>
-                        </li>
-                        <li class="separator" aria-hidden="true">/</li>
+                        ${isMobile
+                            ? nothing
+                            : html`
+                                  <li class="project">
+                                      <span class="crumb project-name" ${tooltip(cwd)}>
+                                          ${projectName}
+                                      </span>
+                                  </li>
+                                  <li class="separator" aria-hidden="true">/</li>
+                              `}
                         <li class="title" aria-current="page">
                             <h2
                                 aria-label=${state.thread?.title || 'New thread'}
@@ -1565,6 +1731,51 @@ export const VirAiChat = defineAppElement<{
                             >
                                 <span class="crumb">${state.thread?.title || 'New thread'}</span>
                             </h2>
+                            ${settingsFiles.length
+                                ? html`
+                                      <${ViraButton.assign({
+                                          icon: settingsFileIcon,
+                                          buttonSize: ViraSize.Small,
+                                          buttonEmphasis: ViraEmphasis.Subtle,
+                                          color: ViraColorVariant.Neutral,
+                                      })}
+                                          aria-label="Open Agent Storm settings file in VS Code"
+                                          ${tooltip(html`
+                                              <div>
+                                                  Agent Storm settings file found for this folder.
+                                                  Click to open it in VS Code.
+                                              </div>
+                                              ${settingsFiles.map((file) => {
+                                                  return html`
+                                                      <div>${file.path}</div>
+                                                      ${file.problem
+                                                          ? html`
+                                                                <div>${file.problem}</div>
+                                                            `
+                                                          : nothing}
+                                                  `;
+                                              })}
+                                          `)}
+                                          ${listen('click', async () => {
+                                              await runAction(async () => {
+                                                  await Promise.all(
+                                                      settingsFiles.map(async (file) => {
+                                                          await fetchApi(
+                                                              folderSettingsOpenEndpoint,
+                                                              HttpMethod.Post,
+                                                              {
+                                                                  requestData: {
+                                                                      path: file.path,
+                                                                  },
+                                                              },
+                                                          );
+                                                      }),
+                                                  );
+                                              });
+                                          })}
+                                      ></${ViraButton}>
+                                  `
+                                : nothing}
                         </li>
                     </ol>
                 </nav>
@@ -1591,19 +1802,14 @@ export const VirAiChat = defineAppElement<{
                     ${canMoveToWorktree
                         ? html`
                               <${ViraButton.assign({
-                                  text: 'Move to worktree',
+                                  text: isMobile ? undefined : 'Move to worktree',
                                   icon: worktreeIcon,
                                   buttonSize: ViraSize.Small,
                                   color: ViraColorVariant.Neutral,
-                                  isDisabled: isRunning || state.isMoving,
+                                  isDisabled: isRunning || isThreadActionBusy(),
                               })}
                                   ${tooltip('Continue this thread in a new worktree of its own')}
-                                  ${listen('click', async () => {
-                                      if (isRunning || state.isMoving) {
-                                          return;
-                                      }
-                                      await moveToWorktree();
-                                  })}
+                                  ${listen('click', moveToWorktree)}
                               ></${ViraButton}>
                           `
                         : nothing}
@@ -1611,44 +1817,41 @@ export const VirAiChat = defineAppElement<{
             </header>
         `;
 
+        const errorMessage = state.error || state.threadReadError;
         const canExpandError =
-            !!state.error && (state.error.length > 180 || state.error.includes('\n'));
-        const errorBanner = state.error
+            !!errorMessage && (errorMessage.length > 180 || errorMessage.includes('\n'));
+        const errorBanner = errorMessage
             ? html`
-                  <div class="banner-lane">
-                      <div class="error-banner" role="alert">
-                          <${ViraIcon.assign({
-                              icon: errorIcon,
-                          })}></${ViraIcon}>
-                          <div class="error-body">
-                              <div
-                                  id="error-text"
-                                  class=${classMap({
-                                      'error-text': true,
-                                      clamped: !state.isErrorExpanded && canExpandError,
-                                  })}
-                              >
-                                  <span>${state.error}</span>
-                              </div>
-                              ${canExpandError
-                                  ? html`
-                                        <button
-                                            type="button"
-                                            aria-expanded=${state.isErrorExpanded}
-                                            aria-controls="error-text"
-                                            ${listen('click', () => {
-                                                updateState({
-                                                    isErrorExpanded: !state.isErrorExpanded,
-                                                });
-                                            })}
-                                        >
-                                            ${state.isErrorExpanded
-                                                ? 'Show less'
-                                                : 'Show full error'}
-                                        </button>
-                                    `
-                                  : nothing}
+                  <div class="error-banner" role="alert">
+                      <${ViraIcon.assign({
+                          icon: errorIcon,
+                      })}></${ViraIcon}>
+                      <div class="error-body">
+                          <div
+                              id="error-text"
+                              class=${classMap({
+                                  'error-text': true,
+                                  clamped: !state.isErrorExpanded && canExpandError,
+                              })}
+                          >
+                              <span>${errorMessage}</span>
                           </div>
+                          ${canExpandError
+                              ? html`
+                                    <button
+                                        type="button"
+                                        aria-expanded=${state.isErrorExpanded}
+                                        aria-controls="error-text"
+                                        ${listen('click', () => {
+                                            updateState({
+                                                isErrorExpanded: !state.isErrorExpanded,
+                                            });
+                                        })}
+                                    >
+                                        ${state.isErrorExpanded ? 'Show less' : 'Show full error'}
+                                    </button>
+                                `
+                              : nothing}
                       </div>
                   </div>
               `
@@ -1660,7 +1863,7 @@ export const VirAiChat = defineAppElement<{
                       <${VirAiChatApproval.assign({
                           request,
                           requestCount: state.requests.length,
-                          isBusy: state.busyRequestId === request.id || state.isMoving,
+                          isBusy: isResolvingRequest || state.isMoving,
                       })}
                           ${listen(VirAiChatApproval.events.decided, async (event) => {
                               await decide(request.id, event.detail);
@@ -1669,9 +1872,38 @@ export const VirAiChat = defineAppElement<{
                   `
                 : nothing;
 
+        const question =
+            questionRequest && questionDraft
+                ? html`
+                      <${VirAiChatQuestion.assign({
+                          request: questionRequest,
+                          draft: questionDraft,
+                          isBusy: isResolvingRequest,
+                      })}
+                          ${listen(VirAiChatQuestion.events.optionToggled, async (event) => {
+                              await toggleQuestionOption(event.detail);
+                          })}
+                          ${listen(VirAiChatQuestion.events.previousRequested, () => {
+                              setQuestionDraft({
+                                  ...questionDraft,
+                                  questionIndex: Math.max(0, questionDraft.questionIndex - 1),
+                              });
+                          })}
+                          ${listen(VirAiChatQuestion.events.dismissed, async () => {
+                              await decide(questionRequest.id, ApprovalDecision.Decline);
+                          })}
+                          ${listen(VirAiChatQuestion.events.quoteRequested, (event) => {
+                              quoteIntoComposer(event.detail);
+                          })}
+                      ></${VirAiChatQuestion}>
+                  `
+                : nothing;
+
         const scroller = html`
             <${VirAiChatMinimap.assign({
-                turns: buildMinimapTurns(state.items),
+                turns: getOrSetFromMap(minimapTurnsByItems, state.items, () => {
+                    return buildMinimapTurns(state.items);
+                }),
             })}>
                 <div
                     class="scroller"
@@ -1713,63 +1945,18 @@ export const VirAiChat = defineAppElement<{
                                           ${listen(
                                               VirAiChatTimeline.events.quoteRequested,
                                               (event) => {
-                                                  const text = appendMarkdownQuote({
-                                                      message: activeAnswer
-                                                          ? activeAnswer.customAnswer
-                                                          : state.composerText,
-                                                      quote: event.detail,
-                                                  });
-                                                  changeComposerText(text);
-                                                  /** Waits for the box to render the new text. */
-                                                  requestAnimationFrame(() => {
-                                                      const textarea = findComposerTextarea();
-                                                      textarea?.focus();
-                                                      textarea?.setSelectionRange(
-                                                          text.length,
-                                                          text.length,
-                                                      );
-                                                  });
+                                                  quoteIntoComposer(event.detail);
                                               },
                                           )}
                                       ></${VirAiChatTimeline}>
                                   `}
-                            ${approval}
+                            ${approval} ${question}
                         </div>
                     </div>
                 </div>
             </${VirAiChatMinimap}>
             <div class="lane composer-lane">
-                <div class="lane-content">
-                    ${questionRequest && questionDraft
-                        ? html`
-                              <${VirAiChatQuestion.assign({
-                                  request: questionRequest,
-                                  draft: questionDraft,
-                                  isBusy: state.busyRequestId === questionRequest.id,
-                              })}
-                                  ${listen(
-                                      VirAiChatQuestion.events.optionToggled,
-                                      async (event) => {
-                                          await toggleQuestionOption(event.detail);
-                                      },
-                                  )}
-                                  ${listen(VirAiChatQuestion.events.previousRequested, () => {
-                                      setQuestionDraft({
-                                          ...questionDraft,
-                                          questionIndex: Math.max(
-                                              0,
-                                              questionDraft.questionIndex - 1,
-                                          ),
-                                      });
-                                  })}
-                                  ${listen(VirAiChatQuestion.events.dismissed, async () => {
-                                      await decide(questionRequest.id, ApprovalDecision.Decline);
-                                  })}
-                              ></${VirAiChatQuestion}>
-                          `
-                        : nothing}
-                    ${composer}
-                </div>
+                <div class="lane-content">${errorBanner} ${composer}</div>
             </div>
         `;
 
@@ -1794,6 +1981,7 @@ export const VirAiChat = defineAppElement<{
                                       })}
                                   ></${ViraInput}>
                               `}
+                        ${errorBanner}
                     </div>
                     ${composer}
                 </div>
@@ -1827,7 +2015,7 @@ export const VirAiChat = defineAppElement<{
                         }
                     })}
                 >
-                    ${errorBanner} ${isDraft ? draftHero : scroller}
+                    ${isDraft ? draftHero : scroller}
                     ${state.isDraggingFiles
                         ? html`
                               <div

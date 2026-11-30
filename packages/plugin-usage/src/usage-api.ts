@@ -33,6 +33,18 @@ export enum UsageAuthMethod {
     ApiKey = 'apiKey',
 }
 
+/** A color an auth method shows in, named as Vira's theme colors are. */
+export enum AuthMethodColor {
+    Red = 'red',
+    Yellow = 'yellow',
+    Green = 'green',
+    Teal = 'teal',
+    Blue = 'blue',
+    Purple = 'purple',
+    Pink = 'pink',
+    Tan = 'tan',
+}
+
 /** A login that spent tokens or has plan limits. */
 export const authMethodInfoShape = defineShape({
     /** An Agent Storm auth method's id, or a key standing for a provider's own login. */
@@ -40,6 +52,8 @@ export const authMethodInfoShape = defineShape({
     label: '',
     provider: enumShape(UsageProvider),
     authMethod: enumShape(UsageAuthMethod),
+    /** Unset when the user picked none, and for a provider's own login. */
+    color: nullableShape(enumShape(AuthMethodColor)),
     /** The user left it out of the Usage page. */
     isHidden: false,
 });
@@ -72,6 +86,32 @@ export const planLimitWindowShape = defineShape({
 
 export type PlanLimitWindow = typeof planLimitWindowShape.runtimeType;
 
+/** How far along a free reset of a plan's limits is. */
+export enum PlanResetCreditStatus {
+    Available = 'available',
+    /** Being used right now. */
+    Redeeming = 'redeeming',
+    Redeemed = 'redeemed',
+    /** A status Agent Storm doesn't know. */
+    Unknown = 'unknown',
+}
+
+/** A free reset of a plan's limits. */
+export const planResetCreditShape = defineShape({
+    /** The provider's id for it, which using it takes. */
+    id: '',
+    /** The provider's name for it, such as `Full reset (Weekly + 5 hr)`. */
+    title: nullableShape(''),
+    description: nullableShape(''),
+    status: enumShape(PlanResetCreditStatus),
+    /** Epoch milliseconds. */
+    grantedAt: 0,
+    /** Epoch milliseconds. Unset when it never expires. */
+    expiresAt: nullableShape(0),
+});
+
+export type PlanResetCredit = typeof planResetCreditShape.runtimeType;
+
 export const planLimitsShape = defineShape({
     provider: enumShape(UsageProvider),
     /** The `AuthMethodInfo` whose plan this is. */
@@ -81,6 +121,15 @@ export const planLimitsShape = defineShape({
     windows: [
         planLimitWindowShape,
     ],
+    /** Free resets of the plan's limits it has left. Unset when the provider doesn't say. */
+    resetCreditCount: nullableShape(0),
+    /**
+     * The plan's free resets, which may be fewer than `resetCreditCount` since the provider can cap
+     * the list. Unset when the provider doesn't list them.
+     */
+    resetCredits: nullableShape([
+        planResetCreditShape,
+    ]),
     /** Why the latest reading failed. The windows are then the last successful reading's. */
     problem: nullableShape(''),
     /** Epoch milliseconds of the latest reading attempt. Zero before the first. */
