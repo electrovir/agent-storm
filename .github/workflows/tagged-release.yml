@@ -28,6 +28,7 @@ jobs:
             - name: build
               run: |
                   npm ci
+                  npm run init
                   npm run build:release
             - uses: actions/upload-artifact@v4
               with:

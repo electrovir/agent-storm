@@ -3,7 +3,6 @@ import {pluginManifestFileName, pluginManifestShape} from '@agent-storm/common';
 import {createPluginEsbuildPlugin} from '@agent-storm/core/build';
 import {monorepoRoot} from '@agent-storm/server/src/file-paths.js';
 import {typedObjectFromEntries} from '@augment-vir/common';
-import {runShellCommand} from '@augment-vir/node';
 import {builtInPlugins} from 'agent-storm';
 import {sqliteWorkerFileName} from 'agent-storm-util';
 import {
@@ -16,16 +15,13 @@ import {watch} from 'node:fs';
 import {copyFile, cp, mkdir, readdir, readFile, rm, stat} from 'node:fs/promises';
 import {resolve, sep} from 'node:path';
 import {assertValidShape} from 'object-shape-tester';
+import {findPluginPackageDir, generatePrismaClient} from './prisma-clients.js';
 
 /**
  * The folder, beside a server part's sources and its bundle, that holds a Claude Code plugin: a
  * `.claude-plugin/plugin.json` and its `skills`.
  */
 const claudePluginFolderName = 'claude-plugin';
-
-function findPluginPackageDir(pluginId: string) {
-    return resolve(monorepoRoot, 'packages', `plugin-${pluginId}`);
-}
 
 /** The source of the worker every SQLite database runs its queries in. */
 export const sqliteWorkerSourcePath = resolve(
@@ -35,28 +31,6 @@ export const sqliteWorkerSourcePath = resolve(
     'src',
     'sqlite-worker.ts',
 );
-
-/**
- * Generates the Prisma client of a package with a `prisma/schema.prisma`, which its server code
- * imports. The generated client isn't committed.
- */
-export async function generatePrismaClient(packageDir: string) {
-    if (await stat(resolve(packageDir, 'prisma', 'schema.prisma')).catch(() => undefined)) {
-        await runShellCommand('npx prisma generate --config configs/prisma.config.ts', {
-            cwd: packageDir,
-            rejectOnError: true,
-        });
-    }
-}
-
-/** Generates the Prisma client of every built-in plugin that has a Prisma schema. */
-export async function generateBuiltInPluginPrismaClients() {
-    await Promise.all(
-        builtInPlugins.map(async (plugin) => {
-            await generatePrismaClient(findPluginPackageDir(plugin.id));
-        }),
-    );
-}
 
 /** Bundles the worker the server's users database runs its queries in to `outfile`. */
 export async function buildServerSqliteWorker(outfile: string) {
