@@ -74,8 +74,8 @@ describe(createSqliteWorkerAdapter.name, () => {
     it('keeps a committed transaction and drops a rolled back one', async () => {
         await withAdapter(async (adapter) => {
             /**
-             * Like Prisma's engine, these send the `COMMIT` and `ROLLBACK` themselves: the
-             * adapter's `commit` and `rollback` only release its transaction lock.
+             * Prisma's engine sends the `COMMIT` or `ROLLBACK` statement before closing a
+             * transaction normally.
              */
             const committed = await adapter.startTransaction();
             await committed.executeRaw(toQuery('INSERT INTO "Item" ("label") VALUES (\'kept\')'));
@@ -89,6 +89,66 @@ describe(createSqliteWorkerAdapter.name, () => {
             await rolledBack.executeRaw(toQuery('ROLLBACK'));
             await rolledBack.rollback();
 
+            assert.deepEquals(await readLabels(adapter), [
+                'kept',
+            ]);
+        });
+    });
+
+    it('keeps standalone queries outside a rolling-back transaction', async () => {
+        await withAdapter(async (adapter) => {
+            const transaction = await adapter.startTransaction();
+            await transaction.executeRaw(
+                toQuery('INSERT INTO "Item" ("label") VALUES (\'rolled back\')'),
+            );
+
+            const inserted = adapter.executeRaw(
+                toQuery('INSERT INTO "Item" ("label") VALUES (\'kept\')'),
+            );
+            const labels = readLabels(adapter);
+            const executed = adapter.executeScript(
+                'INSERT INTO "Item" ("label") VALUES (\'script\')',
+            );
+            await transaction.executeRaw(toQuery('ROLLBACK'));
+            await transaction.rollback();
+
+            await Promise.all([
+                inserted,
+                executed,
+            ]);
+            assert.deepEquals(await labels, [
+                'kept',
+            ]);
+            assert.deepEquals(await readLabels(adapter), [
+                'kept',
+                'script',
+            ]);
+        });
+    });
+
+    it('rolls back a failed commit before reusing the connection', async () => {
+        await withAdapter(async (adapter) => {
+            await adapter.executeScript(`
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE "LinkedItem" (
+                    "label" TEXT NOT NULL REFERENCES "Item" ("label") DEFERRABLE INITIALLY DEFERRED
+                );
+            `);
+            const failed = await adapter.startTransaction();
+            await failed.executeRaw(toQuery('INSERT INTO "Item" ("label") VALUES (\'aborted\')'));
+            await failed.executeRaw(
+                toQuery('INSERT INTO "LinkedItem" ("label") VALUES (\'missing\')'),
+            );
+            await assert.throws(failed.executeRaw(toQuery('COMMIT')), {
+                matchConstructor: DriverAdapterError,
+            });
+            await failed.rollback();
+
+            assert.deepEquals(await readLabels(adapter), []);
+            const next = await adapter.startTransaction();
+            await next.executeRaw(toQuery('INSERT INTO "Item" ("label") VALUES (\'kept\')'));
+            await next.executeRaw(toQuery('COMMIT'));
+            await next.commit();
             assert.deepEquals(await readLabels(adapter), [
                 'kept',
             ]);

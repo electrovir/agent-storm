@@ -1,6 +1,8 @@
+import {ensureError} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {execFile, type ExecFileOptions} from 'node:child_process';
 import {basename} from 'node:path';
+import {finished} from 'node:stream/promises';
 import {promisify} from 'node:util';
 import {tracePerfSpan} from './perf-trace.js';
 
@@ -66,9 +68,24 @@ async function runCommandUntraced({
         encoding: 'utf8',
         timeout: timeoutMilliseconds,
     });
-    if (stdin != undefined) {
-        pending.child.stdin?.end(stdin);
-    }
+    const input = stdin == undefined ? undefined : pending.child.stdin;
+    /** An early exit can raise `EPIPE` during the write. A failed command still carries stderr. */
+    const inputError = input
+        ? finished(input, {
+              cleanup: true,
+              readable: false,
+          }).catch((error: unknown) => ensureError(error))
+        : undefined;
+    input?.end(stdin);
+    const completion = inputError
+        ? pending.then(async (result) => {
+              const error = await inputError;
+              if (error) {
+                  throw error;
+              }
+              return result;
+          })
+        : pending;
     /**
      * `execFile` only settles once the killed child exits. A child that ignores the kill, or one
      * macOS leaves stuck mid-exit (`E` in `ps`), never does, and that held the folder sweep for
@@ -93,7 +110,7 @@ async function runCommandUntraced({
     );
     try {
         return await Promise.race([
-            pending,
+            completion,
             deadline.promise,
         ]);
     } finally {
