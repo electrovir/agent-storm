@@ -17,7 +17,7 @@ import {
 import {HttpMethod} from '@rest-vir/api';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
-import {logDebug} from './debug-log.js';
+import {isDebugLogEnabled, logDebug} from './debug-log.js';
 import {type FolderDataObservable} from './folder-data.js';
 import {localStorageClient, type RememberedSelection} from './local-storage-client.js';
 import {joinTabLayout, showTabKind, splitTabLayout, type TabLayout} from './tab-layout.js';
@@ -52,7 +52,11 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
     /** Saves go one at a time, so the server can't store an older layout after a newer one. */
     const writeQueue = new PromiseQueue();
     const tracking: {
-        fetchedRevision: number | undefined;
+        lastLoadRequest:
+            | Readonly<{
+                  revision: number;
+              }>
+            | undefined;
         pendingWrites: number;
         writeGeneration: number;
         /**
@@ -63,7 +67,7 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
         /** Selections read from local storage, so rendering doesn't parse it again each time. */
         storedSelections: Readonly<Record<string, Readonly<TabSelection> | undefined>>;
     } = {
-        fetchedRevision: undefined,
+        lastLoadRequest: undefined,
         pendingWrites: 0,
         writeGeneration: 0,
         showRequests: {},
@@ -103,10 +107,12 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
 
     function setLayout(layout: Readonly<UiLayout>, source: string) {
         if (!check.deepEquals(observable.value.layout, layout)) {
-            logDebug('uiLayout.setLayout', {
-                source,
-                changedFolders: describeChangedFolders(observable.value.layout, layout),
-            });
+            if (isDebugLogEnabled()) {
+                logDebug('uiLayout.setLayout', {
+                    source,
+                    changedFolders: describeChangedFolders(observable.value.layout, layout),
+                });
+            }
             observable.setValue({
                 ...observable.value,
                 layout,
@@ -129,12 +135,18 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
     }
 
     async function load(revision: number) {
-        tracking.fetchedRevision = revision;
+        const request = {
+            revision,
+        };
+        tracking.lastLoadRequest = request;
         const generation = tracking.writeGeneration;
         try {
             const layout = await fetchApi(uiLayoutEndpoint, HttpMethod.Get);
             /** A save started since this load asked is newer than its answer. */
-            const isApplied = generation === tracking.writeGeneration && !tracking.pendingWrites;
+            const isApplied =
+                tracking.lastLoadRequest === request &&
+                generation === tracking.writeGeneration &&
+                !tracking.pendingWrites;
             logDebug('uiLayout.load', {
                 revision,
                 isApplied,
@@ -149,7 +161,10 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                 revision,
                 error: String(error),
             });
-            tracking.fetchedRevision = undefined;
+            if (tracking.lastLoadRequest !== request) {
+                return;
+            }
+            tracking.lastLoadRequest = undefined;
             if (!observable.value.layout) {
                 /** Leaves the panes usable with default layouts while the server can't answer. */
                 setLayout(
@@ -185,13 +200,17 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
             });
             tracking.pendingWrites--;
             /** Reloads on the next poll, putting back whatever the server kept. */
-            tracking.fetchedRevision = undefined;
+            tracking.lastLoadRequest = undefined;
         }
     }
 
     const removeListener = folderData.listen(true, ({live}) => {
         const revision = live?.listing.uiLayoutRevision;
-        if (revision != undefined && revision !== tracking.fetchedRevision) {
+        if (
+            revision != undefined &&
+            !tracking.pendingWrites &&
+            revision !== tracking.lastLoadRequest?.revision
+        ) {
             void load(revision);
         }
     });
@@ -221,34 +240,36 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
         const existing = getTabLayout(folder);
         const updated = current && update(existing);
         if (!current || !updated) {
-            logDebug('uiLayout.updateTabLayout skipped', {
-                folder,
-                hasLayout: !!current,
-                caller: new Error('caller').stack?.split('\n').slice(2, 6),
-            });
+            if (isDebugLogEnabled()) {
+                logDebug('uiLayout.updateTabLayout skipped', {
+                    folder,
+                    hasLayout: !!current,
+                    caller: new Error('caller').stack?.split('\n').slice(2, 6),
+                });
+            }
             return;
         }
         const {shared, selection} = splitTabLayout(updated);
         const isSharedChanged = !check.deepEquals(current.tabLayouts[folder], shared);
+        const existingSelection = existing && splitTabLayout(existing).selection;
         /**
          * Compared with what's shown rather than with this window's own selection, so a window
          * following the folder's latest selection keeps following it through layout changes.
          */
-        const isSelectionChanged = !check.deepEquals(
-            existing && splitTabLayout(existing).selection,
-            selection,
-        );
+        const isSelectionChanged = !check.deepEquals(existingSelection, selection);
         if (!isSharedChanged && !isSelectionChanged) {
             return;
         }
-        logDebug('uiLayout.updateTabLayout', {
-            folder,
-            isSharedChanged,
-            isSelectionChanged,
-            existingSelection: existing && splitTabLayout(existing).selection,
-            selection,
-            caller: new Error('caller').stack?.split('\n').slice(2, 6),
-        });
+        if (isDebugLogEnabled()) {
+            logDebug('uiLayout.updateTabLayout', {
+                folder,
+                isSharedChanged,
+                isSelectionChanged,
+                existingSelection,
+                selection,
+                caller: new Error('caller').stack?.split('\n').slice(2, 6),
+            });
+        }
         if (isSelectionChanged) {
             localStorageClient.tabSelectionByFolder.writeFolder({
                 folder,
@@ -276,15 +297,17 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                   }
                 : observable.value.selections,
         });
-        const joinedAfter = getTabLayout(folder);
-        logDebug('uiLayout.updateTabLayout applied', {
-            folder,
-            windowSelection: observable.value.selections[folder],
-            serverSelection: observable.value.layout?.tabSelections[folder],
-            joinedSelection: joinedAfter && splitTabLayout(joinedAfter).selection,
-            sharedGroups: observable.value.layout?.tabLayouts[folder]?.groups,
-            sharedRootId: observable.value.layout?.tabLayouts[folder]?.rootId,
-        });
+        if (isDebugLogEnabled()) {
+            const joinedAfter = getTabLayout(folder);
+            logDebug('uiLayout.updateTabLayout applied', {
+                folder,
+                windowSelection: observable.value.selections[folder],
+                serverSelection: observable.value.layout?.tabSelections[folder],
+                joinedSelection: joinedAfter && splitTabLayout(joinedAfter).selection,
+                sharedGroups: observable.value.layout?.tabLayouts[folder]?.groups,
+                sharedRootId: observable.value.layout?.tabLayouts[folder]?.rootId,
+            });
+        }
         void save(() => {
             return fetchApi(tabLayoutSaveEndpoint, HttpMethod.Put, {
                 requestData: {

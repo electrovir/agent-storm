@@ -7,7 +7,7 @@ import {
     sessionListEndpoint,
     sessionRenameEndpoint,
 } from '@agent-storm/common';
-import {extractErrorMessage, mapEnumToObject} from '@augment-vir/common';
+import {extractErrorMessage, mapEnumToObject, PromiseQueue} from '@augment-vir/common';
 import {type EndpointRequestType, HttpMethod} from '@rest-vir/api';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
@@ -36,7 +36,7 @@ export function createFolderSessions({
          */
         sessions: FolderSessions | undefined;
         error: string | undefined;
-        /** Live sessions the list was already reloaded for, so a missing one reloads it once. */
+        /** Live sessions already checked or waiting for a reload to finish. */
         reloadedSessionIds: ReadonlyArray<string>;
     }>({
         defaultValue: {
@@ -45,16 +45,27 @@ export function createFolderSessions({
             reloadedSessionIds: [],
         },
     });
+    const writeQueue = new PromiseQueue();
 
     /** Every pane group's sessions, so another group's live ones don't read as missing here. */
     const folderWide: {
-        sessions: FolderSessions | undefined;
-        mutationCount: number;
+        sessions:
+            | {
+                  all: FolderSessions;
+                  idsByKind: Readonly<Record<PaneKind, ReadonlySet<string>>>;
+              }
+            | undefined;
+        updateOrder: number;
+        lastAppliedOrder: number;
+        /** Pane group renders reuse each folder poll's status array. */
+        lastDiscoveryStatuses: ReadonlyArray<Readonly<PaneSessionStatus>> | undefined;
         /** Watch mode's tab, which every pane group of the folder lists whatever its scope. */
         watchSessionId: string;
     } = {
         sessions: undefined,
-        mutationCount: 0,
+        updateOrder: 0,
+        lastAppliedOrder: 0,
+        lastDiscoveryStatuses: undefined,
         watchSessionId: '',
     };
 
@@ -82,26 +93,27 @@ export function createFolderSessions({
         });
     }
 
-    async function applySessions(request: Promise<FolderSessions>, mutationCountAtReload?: number) {
+    async function applySessions(request: Promise<FolderSessions>, reloadOrder?: number) {
         try {
             const allSessions = await request;
             const sessions = filterToScope(allSessions);
-            if (mutationCountAtReload == undefined) {
-                folderWide.mutationCount++;
-            } else if (mutationCountAtReload !== folderWide.mutationCount) {
+            if (reloadOrder != undefined && reloadOrder < folderWide.lastAppliedOrder) {
                 return sessions;
             }
-            folderWide.sessions = allSessions;
+            folderWide.lastAppliedOrder = reloadOrder ?? ++folderWide.updateOrder;
+            folderWide.sessions = {
+                all: allSessions,
+                idsByKind: mapEnumToObject(PaneKind, (kind) => {
+                    return new Set(allSessions[kind].map(({id}) => id));
+                }),
+            };
             update({
                 sessions,
                 error: undefined,
             });
             return sessions;
         } catch (error) {
-            if (
-                mutationCountAtReload == undefined ||
-                mutationCountAtReload === folderWide.mutationCount
-            ) {
+            if (reloadOrder == undefined || reloadOrder >= folderWide.lastAppliedOrder) {
                 reportError(error);
             }
             return undefined;
@@ -109,13 +121,14 @@ export function createFolderSessions({
     }
 
     function reload() {
+        const reloadOrder = ++folderWide.updateOrder;
         return applySessions(
             fetchApi(sessionListEndpoint, HttpMethod.Post, {
                 requestData: {
                     folder,
                 },
             }),
-            folderWide.mutationCount,
+            reloadOrder,
         );
     }
 
@@ -138,75 +151,91 @@ export function createFolderSessions({
                 folderWide.watchSessionId = watchSessionId;
                 if (sessions) {
                     update({
-                        sessions: filterToScope(sessions),
+                        sessions: filterToScope(sessions.all),
                     });
                 }
+            }
+            if (!sessions || folderWide.lastDiscoveryStatuses === sessionStatuses) {
+                return;
             }
             const {reloadedSessionIds} = observable.value;
             /**
              * A tab the server opened on its own, like watch mode's, appears as a live session
              * first.
              */
-            const unlistedSessionIds = sessions
-                ? sessionStatuses
-                      .filter(({kind, sessionId}) => {
-                          return (
-                              !!sessionId &&
-                              !reloadedSessionIds.includes(sessionId) &&
-                              !sessions[kind].some((session) => session.id === sessionId)
-                          );
-                      })
-                      .map(({sessionId}) => sessionId)
-                : [];
+            const unlistedSessionIds = sessionStatuses
+                .filter(({kind, sessionId}) => {
+                    return (
+                        !!sessionId &&
+                        !sessions.idsByKind[kind].has(sessionId) &&
+                        !reloadedSessionIds.includes(sessionId)
+                    );
+                })
+                .map(({sessionId}) => sessionId);
             if (!unlistedSessionIds.length) {
                 return;
             }
+            folderWide.lastDiscoveryStatuses = sessionStatuses;
             update({
                 reloadedSessionIds: [
                     ...reloadedSessionIds,
                     ...unlistedSessionIds,
                 ],
             });
-            void reload();
+            void reload().then((updatedSessions) => {
+                if (!updatedSessions) {
+                    update({
+                        reloadedSessionIds: observable.value.reloadedSessionIds.filter(
+                            (sessionId) => !unlistedSessionIds.includes(sessionId),
+                        ),
+                    });
+                }
+            });
         },
         create(kind: PaneKind) {
-            return applySessions(
-                fetchApi(sessionCreateEndpoint, HttpMethod.Post, {
-                    requestData: {
-                        folder,
-                        kind,
-                        scope,
-                    },
-                }),
-            );
+            return writeQueue.add(() => {
+                return applySessions(
+                    fetchApi(sessionCreateEndpoint, HttpMethod.Post, {
+                        requestData: {
+                            folder,
+                            kind,
+                            scope,
+                        },
+                    }),
+                );
+            });
         },
         rename(
             params: SessionRequest<
                 EndpointRequestType<typeof sessionRenameEndpoint, typeof HttpMethod.Post>
             >,
         ) {
-            return applySessions(
-                fetchApi(sessionRenameEndpoint, HttpMethod.Post, {
-                    requestData: {
-                        ...params,
-                        folder,
-                    },
-                }),
-            );
+            return writeQueue.add(() => {
+                return applySessions(
+                    fetchApi(sessionRenameEndpoint, HttpMethod.Post, {
+                        requestData: {
+                            ...params,
+                            folder,
+                        },
+                    }),
+                );
+            });
         },
         close(
             params: SessionRequest<
                 EndpointRequestType<typeof sessionCloseEndpoint, typeof HttpMethod.Post>
             >,
         ) {
-            return applySessions(
-                fetchApi(sessionCloseEndpoint, HttpMethod.Post, {
-                    requestData: {
-                        ...params,
-                        folder,
-                    },
-                }),
-            );
+            return writeQueue.add(() => {
+                return applySessions(
+                    fetchApi(sessionCloseEndpoint, HttpMethod.Post, {
+                        requestData: {
+                            ...params,
+                            folder,
+                        },
+                    }),
+                );
+            });
         },
     });
 }

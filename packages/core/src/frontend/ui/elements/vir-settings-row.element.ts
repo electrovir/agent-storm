@@ -50,6 +50,7 @@ export const VirSettingsRow = defineAppElement<
     } & PartialWithUndefined<{
         description: string;
         isModified: boolean;
+        isResetDisabled: boolean;
         errorMessage: string;
     }>
 >()({
@@ -115,8 +116,12 @@ export const VirSettingsRow = defineAppElement<
                                       buttonSize: ViraSize.Small,
                                       buttonEmphasis: ViraEmphasis.Subtle,
                                       color: ViraColorVariant.Neutral,
+                                      isDisabled: !!inputs.isResetDisabled,
                                   })}
                                       ${listen('click', () => {
+                                          if (inputs.isResetDisabled) {
+                                              return;
+                                          }
                                           dispatch(
                                               new events.reset({
                                                   detail: undefined,

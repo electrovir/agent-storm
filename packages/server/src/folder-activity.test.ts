@@ -6,9 +6,9 @@ import {join, resolve} from 'node:path';
 import {
     ActivityKind,
     forgetActivity,
+    getActivityLookup,
     mergeUnownedActivity,
     parseActivityStore,
-    readActivityAtMs,
     recordActivity,
 } from './folder-activity.js';
 
@@ -25,21 +25,9 @@ const member: PublicUser = {
 
 function readEach(path: string) {
     return {
-        admin: readActivityAtMs({
-            kind: ActivityKind.Folder,
-            path,
-            user: admin,
-        }),
-        member: readActivityAtMs({
-            kind: ActivityKind.Folder,
-            path,
-            user: member,
-        }),
-        server: readActivityAtMs({
-            kind: ActivityKind.Folder,
-            path,
-            user: undefined,
-        }),
+        admin: getActivityLookup(admin)(ActivityKind.Folder, path),
+        member: getActivityLookup(member)(ActivityKind.Folder, path),
+        server: getActivityLookup(undefined)(ActivityKind.Folder, path),
     };
 }
 
@@ -143,11 +131,7 @@ describe(forgetActivity.name, () => {
             path: folder,
             user: admin,
         });
-        const afterAdminForgets = !!readActivityAtMs({
-            kind: ActivityKind.Repo,
-            path: folder,
-            user: member,
-        });
+        const afterAdminForgets = !!getActivityLookup(member)(ActivityKind.Repo, folder);
         forgetActivity({
             kind: ActivityKind.Repo,
             path: folder,
@@ -157,11 +141,7 @@ describe(forgetActivity.name, () => {
         assert.deepEquals(
             {
                 afterAdminForgets,
-                afterServerForgets: readActivityAtMs({
-                    kind: ActivityKind.Repo,
-                    path: folder,
-                    user: undefined,
-                }),
+                afterServerForgets: getActivityLookup(undefined)(ActivityKind.Repo, folder),
             },
             {
                 afterAdminForgets: true,

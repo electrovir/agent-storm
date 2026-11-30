@@ -332,18 +332,14 @@ export function recordActivity({
     schedulePersist();
 }
 
-/** The newest stamp of `path` that `user` sees, or 0 for none. */
-export function readActivityAtMs({
-    kind,
-    path,
-    user,
-}: Readonly<{
-    kind: ActivityKind;
-    path: string;
-    user: Readonly<PublicUser> | undefined;
-}>): number {
-    const folder = normalizePath(path);
-    return Math.max(0, ...listVisibleActivity(user).map((activity) => activity[kind][folder] || 0));
+export function getActivityLookup(user: Readonly<PublicUser> | undefined) {
+    const visibleActivity = listVisibleActivity(user);
+    return (kind: ActivityKind, path: string) => {
+        const folder = normalizePath(path);
+        return visibleActivity.reduce((latest, activity) => {
+            return Math.max(latest, activity[kind][folder] || 0);
+        }, 0);
+    };
 }
 
 /**
@@ -382,31 +378,6 @@ export function forgetActivity({
     persistStore();
 }
 
-/**
- * A folder's `lastActivityAtMs` for `user`: its last keystroke, else, for a saved repo's own
- * folder, when they last opened or added the repo, so a freshly added repo sorts at the top.
- */
-export function readFolderLastActivityAtMs({
-    folder,
-    user,
-}: Readonly<{
-    folder: string;
-    user: Readonly<PublicUser> | undefined;
-}>) {
-    return (
-        readActivityAtMs({
-            kind: ActivityKind.Folder,
-            path: folder,
-            user,
-        }) ||
-        readActivityAtMs({
-            kind: ActivityKind.Repo,
-            path: folder,
-            user,
-        })
-    );
-}
-
 /** The saved repos, each with when `user` last opened it or one of its worktrees. */
 export function addRepoActivity({
     repos,
@@ -415,15 +386,11 @@ export function addRepoActivity({
     repos: ReadonlyArray<Readonly<Pick<SavedRepo, 'path'>>>;
     user: Readonly<PublicUser> | undefined;
 }>): SavedRepo[] {
+    const activityLookup = getActivityLookup(user);
     return repos.map((repo) => {
         return {
             path: repo.path,
-            lastInteractedAtMs:
-                readActivityAtMs({
-                    kind: ActivityKind.Repo,
-                    path: repo.path,
-                    user,
-                }) || undefined,
+            lastInteractedAtMs: activityLookup(ActivityKind.Repo, repo.path) || undefined,
         };
     });
 }

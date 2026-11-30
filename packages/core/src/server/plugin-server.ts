@@ -55,6 +55,21 @@ export type RunningPluginServer<Api extends AnyPluginApiDefinition> = Readonly<{
     calls: PluginCallHandlers<Api>;
     folderHooks?: PluginFolderHooks | undefined;
     /**
+     * Setup steps the plugin adds, keyed by the `name` its browser part's `defineOnboardingStep`
+     * gives each. Setup lists a step while its plugin runs, until it's done or the user moves past
+     * it.
+     */
+    onboardingSteps?:
+        | Readonly<
+              Record<
+                  string,
+                  Readonly<{
+                      isDone(): MaybePromise<boolean>;
+                  }>
+              >
+          >
+        | undefined;
+    /**
      * What the plugins that depend on this one get from `waitForPlugin`. Type it with `satisfies`
      * against the type its {@link PluginServerExportsKey} carries.
      */

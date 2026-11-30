@@ -113,7 +113,10 @@ function startRefresh() {
  */
 async function ensureFresh(): Promise<void> {
     if (!cacheState.lastFetchAt) {
-        await startRefresh();
+        /** The cache can be invalidated after a refresh fills it and before this read resumes. */
+        do {
+            await startRefresh();
+        } while (!cacheState.lastFetchAt);
     } else if (
         Date.now() - cacheState.lastFetchAt >
         convertDuration(cacheTtl, {

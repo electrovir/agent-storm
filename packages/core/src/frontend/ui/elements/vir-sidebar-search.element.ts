@@ -1,4 +1,4 @@
-import {wait} from '@augment-vir/common';
+import {DeferredPromise, wait} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen} from 'element-vir';
 import {ViraInput} from 'vira';
 import {defineAppElement} from '../define-app-element.js';
@@ -12,38 +12,47 @@ import {defineAppElement} from '../define-app-element.js';
  * just before the tap's click, and blurs it with no press at all when the keyboard's Done button is
  * tapped.
  */
-const pointerState = {
-    isDown: false,
+const pointerState: {
+    pressedPointerId: PointerEvent['pointerId'] | undefined;
+    isTouch: boolean;
+} = {
+    pressedPointerId: undefined,
     isTouch: false,
 };
+const captureOptions = {
+    capture: true,
+};
+
+function clearPress({pointerId}: Readonly<PointerEvent>) {
+    if (pointerState.pressedPointerId === pointerId) {
+        pointerState.pressedPointerId = undefined;
+    }
+}
+
 globalThis.addEventListener(
     'pointerdown',
-    (event) => {
-        pointerState.isDown = true;
-        pointerState.isTouch = event.pointerType === 'touch';
+    ({pointerId, pointerType}) => {
+        pointerState.pressedPointerId = pointerId;
+        pointerState.isTouch = pointerType === 'touch';
     },
-    {
-        capture: true,
-    },
+    captureOptions,
 );
-globalThis.addEventListener(
-    'pointerup',
-    () => {
-        pointerState.isDown = false;
-    },
-    {
-        capture: true,
-    },
-);
-globalThis.addEventListener(
-    'pointercancel',
-    () => {
-        pointerState.isDown = false;
-    },
-    {
-        capture: true,
-    },
-);
+globalThis.addEventListener('pointerup', clearPress, captureOptions);
+globalThis.addEventListener('pointercancel', clearPress, captureOptions);
+
+function waitForPointerEnd(pointerId: PointerEvent['pointerId']) {
+    const end = new DeferredPromise<Readonly<PointerEvent>>();
+    function finish(event: Readonly<PointerEvent>) {
+        if (event.pointerId === pointerId) {
+            globalThis.removeEventListener('pointerup', finish, captureOptions);
+            globalThis.removeEventListener('pointercancel', finish, captureOptions);
+            end.resolve(event);
+        }
+    }
+    globalThis.addEventListener('pointerup', finish, captureOptions);
+    globalThis.addEventListener('pointercancel', finish, captureOptions);
+    return end.promise;
+}
 
 /**
  * A sidebar header's search input, stretching across the header's free space. Leaving the input
@@ -123,7 +132,8 @@ export const VirSidebarSearch = defineAppElement<{
                     }
                 })}
                 ${listen('focusout', async () => {
-                    if (!pointerState.isDown && !pointerState.isTouch) {
+                    const {pressedPointerId, isTouch} = pointerState;
+                    if (pressedPointerId == undefined && !isTouch) {
                         clearSearch();
                         return;
                     }
@@ -140,37 +150,30 @@ export const VirSidebarSearch = defineAppElement<{
                             );
                         });
                     }
-                    globalThis.addEventListener('click', checkClick, {
-                        capture: true,
-                    });
-                    if (pointerState.isDown) {
+                    globalThis.addEventListener('click', checkClick, captureOptions);
+                    const pointerEnd =
+                        pressedPointerId == undefined
+                            ? undefined
+                            : await waitForPointerEnd(pressedPointerId);
+                    if (pointerEnd?.type === 'pointerup') {
                         /**
                          * A click fires right after the release, in the same task, so a timer
                          * started on release runs after the click has been seen.
                          */
-                        await new Promise<void>((resolve) => {
-                            globalThis.addEventListener(
-                                'pointerup',
-                                () => {
-                                    setTimeout(resolve);
-                                },
-                                {
-                                    once: true,
-                                },
-                            );
+                        await wait({
+                            milliseconds: 0,
                         });
-                    } else {
+                    } else if (!pointerEnd) {
                         /** A tap's click follows the blur shortly. Done is never followed by one. */
                         await wait({
                             milliseconds: 300,
                         });
                     }
-                    globalThis.removeEventListener('click', checkClick, {
-                        capture: true,
-                    });
-                    const shouldClear = pointerState.isTouch
-                        ? clickState.wasSeen && !clickState.isOnResult
-                        : !clickState.isOnResult;
+                    globalThis.removeEventListener('click', checkClick, captureOptions);
+                    const shouldClear =
+                        pointerEnd?.type !== 'pointercancel' &&
+                        !clickState.isOnResult &&
+                        (!isTouch || clickState.wasSeen);
                     if (shouldClear) {
                         clearSearch();
                     }

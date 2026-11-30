@@ -12,7 +12,7 @@ import {updateAppState} from './app-state.js';
 import {pluginDataDir} from './file-paths.js';
 import {renameSessionScopes} from './sessions.js';
 import {updateSettings} from './settings.js';
-import {changeAppLayout, loadUiLayout, renameFolderStateScopes} from './ui-layout.js';
+import {changeAppLayout, readAppLayout, renameFolderStateScopes} from './ui-layout.js';
 
 /** The Build plugin's id from before it replaced the first Build plugin, which had the id `build`. */
 const legacyBuildPluginId = 'build-v2';
@@ -145,9 +145,9 @@ export async function migrateBuildPluginId() {
               }
             : undefined;
     });
-    const uiLayout = await loadUiLayout();
+    const appLayout = await readAppLayout();
     const mainTabOrder = replaceLegacyEntries({
-        entries: uiLayout.mainTabOrder,
+        entries: appLayout.mainTabOrder,
         readId(id) {
             return id;
         },
@@ -155,8 +155,8 @@ export async function migrateBuildPluginId() {
             return newId;
         },
     });
-    const enabledActivities = replaceLegacyKeys(uiLayout.enabledActivities);
-    const rememberedSelections = replaceLegacyKeys(uiLayout.rememberedSelections);
+    const enabledActivities = replaceLegacyKeys(appLayout.enabledActivities);
+    const rememberedSelections = replaceLegacyKeys(appLayout.rememberedSelections);
     if (mainTabOrder || enabledActivities || rememberedSelections) {
         await changeAppLayout((existing) => {
             return {

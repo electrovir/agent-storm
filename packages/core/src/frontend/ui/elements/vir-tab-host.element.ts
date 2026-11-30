@@ -303,6 +303,15 @@ export const VirTabHost = defineAppElement<{
                 ${viraTheme.colors['vira-grey-foreground-decoration'].foreground.value};
         }
 
+        /*
+         * vir-mobile-sidebar's hamburger and gear sit absolutely positioned over the strip's left
+         * end (6px inset on two 24px buttons 16px apart). The height centers the tabs on them.
+         */
+        .mobile > .strip {
+            min-height: 30px;
+            padding-left: 74px;
+        }
+
         .strip-tabs {
             flex-grow: 1;
             flex-shrink: 1;
@@ -1011,7 +1020,7 @@ export const VirTabHost = defineAppElement<{
             ${inputs.isMobile
                 ? html`
                       <div
-                          class="node group root"
+                          class="node group root mobile"
                           style=${css`
                               flex-grow: 1;
                           `}

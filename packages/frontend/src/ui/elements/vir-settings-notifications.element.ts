@@ -68,6 +68,37 @@ const pushStatusLabels: Readonly<Record<PushStatus, string>> = {
     [PushStatus.Off]: 'Off on this device.',
     [PushStatus.On]: 'On for this device.',
 };
+const pushStatusActions: Readonly<
+    Record<
+        PushStatus,
+        {
+            run: typeof readPushStatus;
+            text: string;
+        }
+    >
+> = {
+    [PushStatus.Insecure]: {
+        run: readPushStatus,
+        text: 'Retry',
+    },
+    [PushStatus.Unsupported]: {
+        run: readPushStatus,
+        text: 'Retry',
+    },
+    [PushStatus.Denied]: {
+        run: readPushStatus,
+        text: 'Retry',
+    },
+    [PushStatus.Off]: {
+        run: enablePush,
+        text: 'Turn on',
+    },
+    [PushStatus.On]: {
+        run: disablePush,
+        text: 'Turn off',
+    },
+};
+const pushRequestFailure = 'The push notification request failed.';
 
 /** A folder cell's choice: its own on or off, or whatever applies without it. */
 enum FolderChoice {
@@ -190,11 +221,18 @@ export const VirSettingsNotifications = defineAppElement<{
         }
     `,
     init({updateState}) {
-        void readPushStatus().then((pushStatus) => {
-            updateState({
-                pushStatus,
-            });
-        });
+        void readPushStatus().then(
+            (pushStatus) => {
+                updateState({
+                    pushStatus,
+                });
+            },
+            (error: unknown) => {
+                updateState({
+                    pushMessage: extractErrorMessage(error) || pushRequestFailure,
+                });
+            },
+        );
     },
     render({inputs, state, dispatch, events, updateState}) {
         function changeSettings(update: ValueUpdate<Settings>) {
@@ -226,7 +264,7 @@ export const VirSettingsNotifications = defineAppElement<{
                 updateState(await action());
             } catch (error) {
                 updateState({
-                    pushMessage: extractErrorMessage(error),
+                    pushMessage: extractErrorMessage(error) || pushRequestFailure,
                 });
             } finally {
                 updateState({
@@ -457,6 +495,9 @@ export const VirSettingsNotifications = defineAppElement<{
 
         const pushStatus = state.pushStatus;
         const canTogglePush = pushStatus === PushStatus.On || pushStatus === PushStatus.Off;
+        const canRetryPushStatus =
+            pushStatus == undefined && (!!state.pushMessage || state.isPushBusy);
+        const pushStatusAction = pushStatus ? pushStatusActions[pushStatus] : undefined;
 
         return html`
             <div class="card">
@@ -513,21 +554,19 @@ export const VirSettingsNotifications = defineAppElement<{
                                       ></${ViraButton}>
                                   `
                                 : nothing}
-                            ${canTogglePush
+                            ${canTogglePush || canRetryPushStatus
                                 ? html`
                                       <${ViraButton.assign({
-                                          text:
-                                              pushStatus === PushStatus.On ? 'Turn off' : 'Turn on',
+                                          text: pushStatusAction?.text || 'Retry',
                                           buttonSize: ViraSize.Small,
                                           isDisabled: state.isPushBusy,
                                       })}
                                           ${listen('click', async () => {
                                               await runPushAction(async () => {
                                                   return {
-                                                      pushStatus:
-                                                          pushStatus === PushStatus.On
-                                                              ? await disablePush()
-                                                              : await enablePush(),
+                                                      pushStatus: await (
+                                                          pushStatusAction?.run || readPushStatus
+                                                      )(),
                                                   };
                                               });
                                           })}

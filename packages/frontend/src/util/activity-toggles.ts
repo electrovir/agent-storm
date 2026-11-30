@@ -39,10 +39,19 @@ export function setActivityEnabled({
     activity,
     isEnabled,
 }: Readonly<{
-    context: Pick<AppContext, 'uiLayout'>;
+    context: Pick<AppContext, 'uiLayout' | 'plugins'>;
     activity: Readonly<Pick<AnyActivityDefinition, 'id'>>;
     isEnabled: boolean;
 }>) {
+    if (
+        !isEnabled &&
+        listActivityToggles({
+            context,
+            activities: context.plugins.value.contributions.activities,
+        }).some((toggle) => toggle.isLastEnabled && toggle.activity.id === activity.id)
+    ) {
+        return;
+    }
     context.uiLayout.setActivityBar({
         enabledActivities: {
             ...context.uiLayout.value.layout?.enabledActivities,

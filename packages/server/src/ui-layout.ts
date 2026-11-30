@@ -10,6 +10,7 @@ import {type PaneGroupState} from '@agent-storm/core/server';
 import {
     omitObjectKeys,
     PromiseQueue,
+    removeDuplicates,
     typedObjectFromEntries,
     wrapInTry,
     type PartialWithUndefined,
@@ -121,17 +122,26 @@ async function readFolderStates() {
     return states.filter((state) => state != undefined);
 }
 
+export async function readAppLayout() {
+    const contents = await readFileIfExists(uiLayoutPath);
+    const appLayout =
+        contents == undefined ? undefined : parseJsonWithShape(contents, appLayoutShape);
+    return {
+        mainTabOrder: appLayout?.mainTabOrder || [],
+        enabledActivities: appLayout?.enabledActivities || {},
+        rememberedSelections: appLayout?.rememberedSelections || {},
+    };
+}
+
 /** A missing app layout file is the default layout. A malformed one throws. */
 export async function loadUiLayout(): Promise<UiLayout> {
     const [
-        appContents,
+        appLayout,
         folderStates,
     ] = await Promise.all([
-        readFileIfExists(uiLayoutPath),
+        readAppLayout(),
         readFolderStates(),
     ]);
-    const appLayout =
-        appContents == undefined ? undefined : parseJsonWithShape(appContents, appLayoutShape);
     return {
         tabLayouts: typedObjectFromEntries(
             folderStates.map((state) => {
@@ -153,9 +163,7 @@ export async function loadUiLayout(): Promise<UiLayout> {
                     : [];
             }),
         ),
-        mainTabOrder: appLayout?.mainTabOrder || [],
-        enabledActivities: appLayout?.enabledActivities || {},
-        rememberedSelections: appLayout?.rememberedSelections || {},
+        ...appLayout,
     };
 }
 
@@ -211,18 +219,17 @@ export async function saveTabLayout({
 
 /** Rewrites the app layout file with `change`'s fields replacing the stored ones. */
 export async function changeAppLayout(
-    change: (existing: Readonly<UiLayout>) => Partial<typeof appLayoutShape.runtimeType>,
+    change: (
+        existing: Readonly<Awaited<ReturnType<typeof readAppLayout>>>,
+    ) => Partial<typeof appLayoutShape.runtimeType>,
 ) {
     await changeUiLayout(async () => {
-        const existing = await loadUiLayout();
+        const existing = await readAppLayout();
         await writeFileAtomically({
             path: uiLayoutPath,
             contents: JSON.stringify(
                 {
-                    ...omitObjectKeys(existing, [
-                        'tabLayouts',
-                        'tabSelections',
-                    ]),
+                    ...existing,
                     ...change(existing),
                 } satisfies typeof appLayoutShape.runtimeType,
                 undefined,
@@ -301,11 +308,11 @@ export async function deleteFolderState(folder: string) {
 
 /** Deletes the state of folders that are gone, such as ones deleted while the server was down. */
 export async function pruneFolderStates() {
-    const states = await readFolderStates();
+    const states = removeDuplicates(await readFolderStates(), ({folder}) => folder);
     await Promise.all(
-        states.map(async (state) => {
-            if (!(await doesPathExist(state.folder))) {
-                await deleteFolderState(state.folder);
+        states.map(async ({folder}) => {
+            if (!(await doesPathExist(folder))) {
+                await deleteFolderState(folder);
             }
         }),
     );

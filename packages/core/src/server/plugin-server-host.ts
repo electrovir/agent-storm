@@ -13,7 +13,7 @@ import {
     type TabSelection,
 } from '@agent-storm/common';
 import {type AgentStormConfig} from '@agent-storm/config';
-import {type MaybePromise} from '@augment-vir/common';
+import {type MaybePromise, type PartialWithUndefined} from '@augment-vir/common';
 
 /** A GitHub repo, as a checkout's `origin` remote names it. */
 export type RepoSlug = {
@@ -25,8 +25,10 @@ export type RepoSlug = {
 export type BranchPrInfo = {
     url: string;
     status: PrStatus;
-    baseBranch?: string | undefined;
-};
+} & PartialWithUndefined<{
+    baseBranch: string;
+    awaitedReviewerCount: number;
+}>;
 
 /** A checkout's git state as the app last read it. */
 export type FolderGitInfo = {
@@ -76,11 +78,24 @@ export type PaneGroupState = {
  * plugin must call from its `stop`.
  */
 export type PluginServerHost = Readonly<{
+    /**
+     * The git checkout Agent Storm runs from. Undefined when it runs from a release, such as
+     * through `npx agent-storm`.
+     */
+    readAgentStormCheckoutPath(): string | undefined;
     loadSettings(): Promise<Settings>;
     /** The folder's settings files, nearest first. Only the ones the user approved. */
     loadFolderSettings(folder: string): Promise<AgentStormConfig[]>;
     /** The sidebar's folders. */
     listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
+    /** Cached PR states for the sidebar's discovered folders. */
+    listFolderPrStatuses(): ReadonlyArray<
+        Readonly<Pick<FolderInfo, 'path' | 'prUrl' | 'prStatus'>>
+    >;
+    /** The repo a discovered folder belongs to. Undefined for an unlisted folder. */
+    findFolderRepoPath(folder: string): string | undefined;
+    /** A worktree root's newest discovered checkout, or the normalized input folder. */
+    resolveCheckoutPath(folder: string): string;
     /**
      * Calls `listener` when a sweep finds a PR on a folder whose previous sweep found none. A
      * folder's first sweep never counts.
@@ -103,13 +118,13 @@ export type PluginServerHost = Readonly<{
             prInfo: Readonly<BranchPrInfo>;
         }>,
     ): Promise<void>;
-    /** Undefined unless the app's PR polling saw a PR at `url` on the branch. */
+    /** Reads the status of the recorded PR at `url` when the supplied fields match. */
     readBranchPrStatus(
         params: Readonly<
-            RepoSlug & {
-                branchName: string;
-                url: string;
-            }
+            RepoSlug &
+                Pick<BranchPrInfo, 'url' | 'baseBranch' | 'awaitedReviewerCount'> & {
+                    branchName: string;
+                }
         >,
     ): PrStatus | undefined;
     /**

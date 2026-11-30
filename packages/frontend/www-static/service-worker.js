@@ -42,10 +42,14 @@ async function openApp(paths) {
     });
     const existing = windows.find((client) => client.focused) || windows[0];
     if (existing) {
-        await existing.focus();
         existing.postMessage({
             paths,
         });
+        /**
+         * `focus` rejects when the browser won't or can't raise the window, which must not lose the
+         * route.
+         */
+        await existing.focus().catch(() => {});
         return;
     }
     await self.clients.openWindow(`/${paths.map(encodeURIComponent).join('/')}`);

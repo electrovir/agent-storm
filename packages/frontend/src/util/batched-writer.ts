@@ -1,4 +1,5 @@
 import {type ValueUpdate} from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
 import {type MaybePromise} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 
@@ -18,7 +19,10 @@ export function createBatchedWriter<Value>({
     read: () => Promise<Value>;
     /** Resolves to the value as stored, which may differ from what was sent. */
     write: (value: Value) => Promise<Value>;
-    /** `pending` holds the edits that arrived while this write was in flight. */
+    /**
+     * When the edits match the stored value, `saved` is the value from `read`. `pending` holds the
+     * edits that arrived while the batch ran.
+     */
     onSaved: (
         params: Readonly<{
             previous: Value;
@@ -46,9 +50,8 @@ export function createBatchedWriter<Value>({
         }
         try {
             const previous = await read();
-            const saved = await write(
-                updates.reduce((value: Value, update) => update(value), previous),
-            );
+            const updated = updates.reduce((value: Value, update) => update(value), previous);
+            const saved = check.deepEquals(updated, previous) ? previous : await write(updated);
             await onSaved({
                 previous,
                 saved,

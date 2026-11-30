@@ -17,6 +17,8 @@ import {
     omitObjectKeys,
     typedObjectFromEntries,
     wrapInTry,
+    type MaybePromise,
+    type PartialWithUndefined,
 } from '@augment-vir/common';
 import {normalizePath, writeFileAtomically} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
@@ -462,25 +464,42 @@ export async function renameSessionScopes(renameScope: (scope: string) => string
  */
 export async function reconcileFolderSessions({
     folder: folderPath,
-    liveSessionIds,
+    readLiveSessionIds,
 }: Readonly<{
     folder: string;
-    liveSessionIds: Readonly<Record<PaneKind, ReadonlyArray<string>>>;
+    readLiveSessionIds: () => MaybePromise<Readonly<Record<PaneKind, ReadonlyArray<string>>>>;
 }>): Promise<FolderSessions> {
     const folder = normalizePath(folderPath);
     await loadStore();
-    const stored = getOrCreateFolderSessions(folder);
-    const merged = mapEnumToObject(PaneKind, (kind) => {
-        const knownIds = stored[kind].map((session) => session.id);
-        return [
-            ...stored[kind],
-            ...liveSessionIds[kind].filter((id) => !knownIds.includes(id)).map(createSessionMeta),
-        ];
-    });
-    if (getEnumValues(PaneKind).some((kind) => merged[kind].length !== stored[kind].length)) {
-        writeFolder(folder, merged);
+    /** Repeats until a daemon read finishes with the folder's stored tabs unchanged. */
+    for (;;) {
+        const storedBeforeRead = storeState.sessions[folder];
+        const liveSessionIds = await readLiveSessionIds();
+        /** A close can remove a tab while this request still holds an older daemon snapshot. */
+        if (storeState.sessions[folder] !== storedBeforeRead) {
+            continue;
+        }
+        const stored = getOrCreateFolderSessions(folder);
+        const merged = mapEnumToObject(PaneKind, (kind) => {
+            if (!liveSessionIds[kind].length) {
+                return stored[kind];
+            }
+            const knownIds = new Set(stored[kind].map(({id}) => id));
+            const addedSessions = liveSessionIds[kind]
+                .filter((id) => !knownIds.has(id))
+                .map(createSessionMeta);
+            return addedSessions.length
+                ? [
+                      ...stored[kind],
+                      ...addedSessions,
+                  ]
+                : stored[kind];
+        });
+        if (getEnumValues(PaneKind).some((kind) => merged[kind].length !== stored[kind].length)) {
+            writeFolder(folder, merged);
+        }
+        return filterForRequestUser(merged);
     }
-    return filterForRequestUser(merged);
 }
 
 /**
@@ -508,33 +527,40 @@ export async function findOrCreateFirstSession({
 }
 
 /**
- * Resolve a client-supplied session id to one that actually exists, falling back to the folder's
- * first session. Keeps a stale client (or a hand-edited URL) from spawning a PTY under an id no tab
- * references.
+ * Resolve a client-supplied session id to a visible tab, falling back to the folder's first
+ * session. With `requireRequestedSession`, a supplied id must match a visible tab.
  */
 export async function resolveSessionId({
     folder,
     kind,
     sessionId,
-}: Readonly<{
-    folder: string;
-    kind: PaneKind;
-    sessionId?: string | undefined;
-}>): Promise<string> {
+    requireRequestedSession,
+}: Readonly<
+    {
+        folder: string;
+        kind: PaneKind;
+    } & PartialWithUndefined<{
+        sessionId: string;
+        requireRequestedSession: boolean;
+    }>
+>): Promise<string> {
     const sessions = await getFolderSessions(folder);
     const known = sessions[kind];
     if (sessionId && known.some((session) => session.id === sessionId)) {
         return sessionId;
+    } else if (sessionId && requireRequestedSession) {
+        throw new Error('That terminal tab is no longer available.');
+    } else {
+        return (
+            known[0]?.id ||
+            (isVisibleToRequestUser(createSessionMeta(defaultSessionId))
+                ? defaultSessionId
+                : await findOrCreateFirstSession({
+                      folder,
+                      kind,
+                  }))
+        );
     }
-    return (
-        known[0]?.id ||
-        (isVisibleToRequestUser(createSessionMeta(defaultSessionId))
-            ? defaultSessionId
-            : await findOrCreateFirstSession({
-                  folder,
-                  kind,
-              }))
-    );
 }
 
 /** Gives `userId` every tab that has no owner. Exported for tests. */

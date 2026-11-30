@@ -1,5 +1,6 @@
 // cspell:words forgejo, gitea, numstat, unstages
 
+import {getObjectTypedKeys} from '@augment-vir/common';
 import {defineApi, defineEndpoint, defineWebSocket, HttpMethod, HttpStatus} from '@rest-vir/api';
 import {
     defineShape,
@@ -7,6 +8,8 @@ import {
     exactShape,
     nullableShape,
     optionalShape,
+    partialShape,
+    pickShape,
     recordShape,
     unionShape,
     unknownShape,
@@ -50,6 +53,7 @@ import {
 } from './enums.js';
 import {UserIdShape} from './generated/shapes.gen.js';
 import {notificationShape} from './notifications.js';
+import {definePluginApi} from './plugin-api-definition.js';
 import {
     FolderSettingsApproval,
     PluginDecision,
@@ -645,6 +649,18 @@ export const settingsJsonSchema = {
 
 export const settingsShape = mapSchemaToShape(settingsJsonSchema);
 
+const settingsPatchSelection = {
+    diffLayout: true,
+    diffHideWhitespace: true,
+    diffCollapseUnchanged: true,
+    diffSoftWrap: true,
+    diffHideAiExplanations: true,
+    sidebarSorting: true,
+    onlyShowRecent: true,
+} as const;
+
+export const settingsPatchKeys = getObjectTypedKeys(settingsPatchSelection);
+
 /** Setting keys that a settings section's own element renders instead of a generic schema row. */
 export const customSettingKeys = [
     'folderPostWorktreeCmds',
@@ -1232,6 +1248,14 @@ export const settingsEndpoint = defineEndpoint({
                 },
             },
         },
+        [HttpMethod.Patch]: {
+            requestData: partialShape(pickShape(settingsShape, settingsPatchSelection)),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: settingsShape,
+                },
+            },
+        },
     },
 });
 
@@ -1283,6 +1307,26 @@ export const folderSettingsApprovalEndpoint = defineEndpoint({
                     responseData: defineShape({
                         ok: true,
                     }),
+                },
+            },
+        },
+    },
+});
+
+/**
+ * Opens a folder settings file in VS Code on the machine running the server. Only opens files named
+ * like a settings file, so it can't open arbitrary paths.
+ */
+export const folderSettingsOpenEndpoint = defineEndpoint({
+    path: '/settings/folder/open',
+    requests: {
+        [HttpMethod.Post]: {
+            requestData: defineShape({
+                path: '',
+            }),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: okResponseShape,
                 },
             },
         },
@@ -1405,6 +1449,23 @@ export const pluginEventsHeartbeatInterval = {
     milliseconds: 15_000,
 } as const;
 
+/**
+ * Events the server itself sends on {@link pluginEventsWebSocket}, under the same empty `pluginId`
+ * as {@link pluginEventsHeartbeatEvent}.
+ */
+export const coreEventsApi = definePluginApi({
+    pluginId: '',
+    calls: {},
+    events: {
+        /** A window closed setup with Done or Skip setup, finishing these steps. */
+        onboardingFinished: defineShape({
+            steps: [
+                '',
+            ],
+        }),
+    },
+});
+
 /** Whether the user is looking at a window, and the route it shows. */
 export const notificationWindowStateShape = defineShape({
     isActive: false,
@@ -1414,7 +1475,7 @@ export const notificationWindowStateShape = defineShape({
     ],
 });
 
-/** The toasts the user dismissed in one window, which every other window drops too. */
+/** Dismissed toast IDs, sent to open windows including the one that reported them. */
 const dismissedNotificationsShape = defineShape({
     dismissedIds: [
         '',
@@ -1424,8 +1485,7 @@ const dismissedNotificationsShape = defineShape({
 /**
  * Carries notifications to each open window, which shows them as toasts. A window tells the server
  * whether the user is looking at it, so a device that just showed a toast isn't also pushed to. A
- * window also reports the toasts its user dismissed, which the server passes on to every other
- * window.
+ * window also reports the toasts its user dismissed and receives the server's confirmation.
  */
 export const notificationsWebSocket = defineWebSocket({
     path: '/notifications',
@@ -1865,10 +1925,30 @@ export const switchUpdateEndpoint = defineEndpoint({
     },
 });
 
-/** The first-run setup's steps, and which of them are already done. */
+/**
+ * A plugin's setup step's id. The plugin's id prefix keeps it apart from other plugins' steps and
+ * from core's `OnboardingStep` values.
+ */
+export function buildPluginOnboardingStepId({
+    pluginId,
+    name,
+}: Readonly<{
+    pluginId: string;
+    name: string;
+}>) {
+    return `${pluginId}:${name}`;
+}
+
+/** The first-run setup's steps that are still to do, and what the steps check. */
 const onboardingStatusShape = defineShape({
-    /** Setup was never finished or skipped, and no folder is saved yet. */
-    shouldShowOnboarding: false,
+    /**
+     * The steps that apply here, aren't done, and were never finished or skipped, in order: core's
+     * `OnboardingStep` values, then running plugins' step ids. Setup opens on its own while there
+     * are any.
+     */
+    pendingSteps: [
+        '',
+    ],
     /** `gh auth status` succeeds. */
     isGitHubConnected: false,
     /** Only a release started by `npx agent-storm`, on macOS or Linux, can start at login. */
@@ -1886,8 +1966,13 @@ export const onboardingEndpoint = defineEndpoint({
                 },
             },
         },
-        /** Records that setup was finished or skipped, so it never opens on its own again. */
+        /** Records steps as finished or skipped, so they never open setup again. */
         [HttpMethod.Post]: {
+            requestData: defineShape({
+                steps: [
+                    '',
+                ],
+            }),
             responses: {
                 [HttpStatus.Ok]: {
                     responseData: onboardingStatusShape,
@@ -1908,6 +1993,40 @@ export const startAtLoginEndpoint = defineEndpoint({
             responses: {
                 [HttpStatus.Ok]: {
                     responseData: onboardingStatusShape,
+                },
+            },
+        },
+    },
+});
+
+/**
+ * A `gh auth login` for the GitHub setup step. The user enters `userCode` at `verificationUrl`, on
+ * any device, and gh finishes on its own once GitHub approves it.
+ */
+const githubLoginShape = defineShape({
+    userCode: '',
+    verificationUrl: '',
+    isConnected: false,
+    /** Why the login stopped without logging in. Empty while it runs and once it succeeded. */
+    errorMessage: '',
+});
+
+export const githubLoginEndpoint = defineEndpoint({
+    path: '/github-login',
+    requests: {
+        /** Polled while the user enters the code. */
+        [HttpMethod.Get]: {
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: githubLoginShape,
+                },
+            },
+        },
+        /** Starts a login, or joins the one already running, and answers once gh has a code. */
+        [HttpMethod.Post]: {
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: githubLoginShape,
                 },
             },
         },
@@ -2369,6 +2488,7 @@ export const agentStormService = defineApi({
         settingsEndpoint,
         folderSettingsEndpoint,
         folderSettingsApprovalEndpoint,
+        folderSettingsOpenEndpoint,
         pluginsEndpoint,
         pluginDecisionEndpoint,
         pluginCodeEndpoint,
@@ -2383,6 +2503,7 @@ export const agentStormService = defineApi({
         switchUpdateEndpoint,
         onboardingEndpoint,
         startAtLoginEndpoint,
+        githubLoginEndpoint,
         restartPaneEndpoint,
         paneInputEndpoint,
         sessionListEndpoint,
@@ -2439,6 +2560,7 @@ export type FolderInfo = typeof folderInfoShape.runtimeType;
 export type PaneSessionStatus = typeof paneSessionStatusShape.runtimeType;
 export type UpdateStatus = typeof updateStatusResponseShape.runtimeType;
 export type OnboardingStatus = typeof onboardingStatusShape.runtimeType;
+export type GitHubLogin = typeof githubLoginShape.runtimeType;
 export type SessionMeta = typeof sessionMetaShape.runtimeType;
 export type FolderSessions = typeof folderSessionsShape.runtimeType;
 export type PaneStatuses = typeof paneStatusesShape.runtimeType;

@@ -10,10 +10,14 @@ import {
     killHostedProcess,
     listHostedProcessIds,
 } from './daemon/daemon-client.js';
+import {monorepoRoot} from './file-paths.js';
 import {ActivityKind, forgetActivity} from './folder-activity.js';
 import {
+    findFolderRepoPath,
+    findParentRepoPath,
     getCachedFolders,
     holdFolderPrStatus,
+    listFolderPrStatuses,
     listenToFolderPrChanges,
     listenToNewFolderPrs,
     pauseGitHubForRateLimit,
@@ -21,6 +25,7 @@ import {
     recordFolderPrStatus,
     recordFoldersBranchPr,
     refreshFolderInfoNow,
+    resolveCheckoutPath,
 } from './folder-info.js';
 import {loadFolderSettings} from './folder-settings.js';
 import {
@@ -42,6 +47,7 @@ import {
 } from './pane-launch.js';
 import {isFolderBusyInPlugins} from './plugin-folder-hooks.js';
 import {getLivePaneSessionIds, getPaneSessionStatusLookup} from './pty.js';
+import {releaseBuild} from './release-build.js';
 import {findRequestUser} from './request-user.js';
 import {
     createFolderSession,
@@ -57,9 +63,15 @@ import {listenToUserInput, readLastUserInputAt} from './user-input.js';
 
 /** What every plugin's server part reaches the app's own state through. */
 export const pluginServerHost: PluginServerHost = {
+    readAgentStormCheckoutPath() {
+        return releaseBuild ? undefined : monorepoRoot;
+    },
     loadSettings,
     loadFolderSettings,
     listFolders: getCachedFolders,
+    listFolderPrStatuses,
+    findFolderRepoPath,
+    resolveCheckoutPath,
     listenToNewFolderPrs,
     listenToFolderPrChanges,
     recordFolderPrStatus,
@@ -105,8 +117,7 @@ export const pluginServerHost: PluginServerHost = {
         const isRoot = await isWorktreeRoot(normalizedFolder);
         const repoPath = isRoot
             ? normalizedFolder
-            : (await getCachedFolders()).find((info) => info.path === normalizedFolder)
-                  ?.parentRepoPath || dirname(normalizedFolder);
+            : findParentRepoPath(normalizedFolder) || dirname(normalizedFolder);
         const {worktreePath} = await addWorktree({
             repoPath,
             name,

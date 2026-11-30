@@ -54,6 +54,36 @@ describe(listSettingsSections.name, () => {
             ],
         );
     });
+    it('lists the Bots section only while a plugin section shows in it', () => {
+        const botsSection = defineSettingsSection({
+            ...pluginSection,
+            name: 'bots',
+            coreSection: SettingsSection.Bots,
+        });
+        assert.deepEquals(
+            listSettingsSections(
+                [
+                    botsSection,
+                ],
+                UserRole.Restricted,
+            )
+                .map((section) => section.id)
+                .filter((id) => {
+                    return [
+                        SettingsSection.Notifications,
+                        SettingsSection.Bots,
+                        botsSection.id,
+                        SettingsSection.Forges,
+                    ].includes(id);
+                }),
+            [
+                SettingsSection.Notifications,
+                SettingsSection.Bots,
+                botsSection.id,
+                SettingsSection.Forges,
+            ],
+        );
+    });
     it('leaves out the Users section for a member', () => {
         assert.deepEquals(
             listSettingsSections([], UserRole.Restricted).map((section) => section.id),

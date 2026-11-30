@@ -1,7 +1,11 @@
-import {notificationsWebSocket, type AppNotification} from '@agent-storm/common';
+import {
+    notificationsWebSocket,
+    type AppNotification,
+    type notificationWindowStateShape,
+} from '@agent-storm/common';
 import {client, ensureLoggedIn} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, log, wait} from '@augment-vir/common';
+import {extractErrorMessage, log, removeDuplicates, wait} from '@augment-vir/common';
 import {type ClientWebSocket} from '@rest-vir/api';
 import {router} from './router.js';
 
@@ -21,45 +25,74 @@ export function startInAppNotifications({
     onRouteSeen,
 }: Readonly<{
     onNotification: (notification: AppNotification) => void;
-    /** Gets the toasts the user dismissed in another window. */
+    /** Gets dismissals from other windows and confirmations of this window's dismissals. */
     onDismissed: (dismissedIds: ReadonlyArray<string>) => void;
     onRouteSeen: (paths: ReadonlyArray<string>) => void;
 }>) {
     const connection: {
         socket: ClientWebSocket<typeof notificationsWebSocket> | undefined;
+        lastReportedState: Readonly<typeof notificationWindowStateShape.runtimeType> | undefined;
+        pendingDismissedIds: ReadonlyArray<string>;
         isStopped: boolean;
         isReconnecting: boolean;
     } = {
         socket: undefined,
+        lastReportedState: undefined,
+        pendingDismissedIds: [],
         isStopped: false,
         isReconnecting: false,
     };
 
     function sendWindowState() {
-        const isActive = isWindowActive();
-        const paths = [
-            ...router.readCurrentRoute().paths,
-        ];
-        connection.socket?.send({
-            isActive,
-            paths,
-        });
-        if (isActive) {
-            onRouteSeen(paths);
+        const windowState = {
+            isActive: isWindowActive(),
+            paths: [
+                ...router.readCurrentRoute().paths,
+            ],
+        };
+        if (connection.socket && !check.deepEquals(connection.lastReportedState, windowState)) {
+            connection.socket.send(windowState);
+            connection.lastReportedState = windowState;
+        }
+        if (windowState.isActive) {
+            onRouteSeen(windowState.paths);
         }
     }
 
     async function connect() {
         try {
-            connection.socket = await client.connectWebSocket(notificationsWebSocket, {
+            const csrfToken = await ensureLoggedIn();
+            if (!needsConnection()) {
+                return;
+            }
+            const socket = await client.connectWebSocket(notificationsWebSocket, {
                 protocols: [
-                    await ensureLoggedIn(),
+                    csrfToken,
                 ],
                 listeners: {
-                    message({message}) {
-                        if ('dismissedIds' in message) {
-                            onDismissed(message.dismissedIds);
+                    async open({webSocket}) {
+                        if (connection.isStopped) {
+                            await webSocket.close();
                         } else {
+                            /** Saved toasts can arrive before `connectWebSocket` resolves. */
+                            connection.socket = webSocket;
+                            connection.lastReportedState = undefined;
+                            if (connection.pendingDismissedIds.length) {
+                                webSocket.send({
+                                    dismissedIds: [...connection.pendingDismissedIds],
+                                });
+                            }
+                        }
+                    },
+                    message({message}) {
+                        if (connection.isStopped) {
+                            return;
+                        } else if ('dismissedIds' in message) {
+                            connection.pendingDismissedIds = connection.pendingDismissedIds.filter(
+                                (id) => !message.dismissedIds.includes(id),
+                            );
+                            onDismissed(message.dismissedIds);
+                        } else if (!connection.pendingDismissedIds.includes(message.id)) {
                             onNotification(message);
                             /**
                              * The server skips a new notification for the route the user is looking
@@ -78,15 +111,20 @@ export function startInAppNotifications({
                     },
                 },
             });
+            if (!connection.isStopped && connection.socket === socket) {
+                sendWindowState();
+            }
+        } catch (error) {
             if (connection.isStopped) {
-                await connection.socket.close();
                 return;
             }
-            sendWindowState();
-        } catch (error) {
             log.warning(`Can't open the notifications socket: ${extractErrorMessage(error)}`);
             await reconnect();
         }
+    }
+
+    function needsConnection() {
+        return !connection.isStopped && !connection.socket;
     }
 
     async function reconnect() {
@@ -95,7 +133,7 @@ export function startInAppNotifications({
          * this. Without the guard every failure doubles the retry loops, and each loop opens its
          * own socket once the server is back, so every notification shows once per socket.
          */
-        if (connection.isReconnecting) {
+        if (connection.isReconnecting || !needsConnection()) {
             return;
         }
         connection.isReconnecting = true;
@@ -103,7 +141,7 @@ export function startInAppNotifications({
             seconds: 2,
         });
         connection.isReconnecting = false;
-        if (!connection.isStopped && !connection.socket) {
+        if (needsConnection()) {
             await connect();
         }
     }
@@ -117,15 +155,20 @@ export function startInAppNotifications({
     return {
         stop() {
             connection.isStopped = true;
+            connection.pendingDismissedIds = [];
             document.removeEventListener('visibilitychange', sendWindowState);
             globalThis.removeEventListener('focus', sendWindowState);
             globalThis.removeEventListener('blur', sendWindowState);
             stopRouteListener();
             void connection.socket?.close();
         },
-        /** Tells every other window to drop the toasts with `dismissedIds`. */
+        /** Reports these dismissals when connected and keeps them until the server replies. */
         sendDismissed(dismissedIds: ReadonlyArray<string>) {
-            if (dismissedIds.length) {
+            if (!connection.isStopped && dismissedIds.length) {
+                connection.pendingDismissedIds = removeDuplicates([
+                    ...connection.pendingDismissedIds,
+                    ...dismissedIds,
+                ]);
                 connection.socket?.send({
                     dismissedIds: [...dismissedIds],
                 });

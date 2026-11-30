@@ -1,4 +1,4 @@
-import {PaneStatus, type SavedRepo} from '@agent-storm/common';
+import {PaneStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {
@@ -19,6 +19,10 @@ const worktreePath = '/repos/root/branch-a';
 /** No pane anywhere, which is the interesting case: every decision falls to config. */
 function noLivePanes() {
     return PaneStatus.None;
+}
+
+function noRepoActivity() {
+    return 0;
 }
 
 const noPrHistory: ReadonlySet<string> = new Set();
@@ -49,15 +53,12 @@ function worktreeTargets() {
     ];
 }
 
-function repoConfig(lastInteractedAtMs: number): SavedRepo {
-    return {
-        path: repoPath,
-        lastInteractedAtMs,
-    };
+function repoActivityAt(lastInteractedAtMs: number) {
+    return (path: string) => (path === repoPath ? lastInteractedAtMs : 0);
 }
 
 /** Untouched for two months — inactive by every measure. */
-const staleRepoConfig = repoConfig(nowMs - 60 * dayMs);
+const staleRepoActivity = repoActivityAt(nowMs - 60 * dayMs);
 
 describe(isFolderRefreshDue.name, () => {
     it('skips an idle folder that was read recently', () => {
@@ -65,7 +66,7 @@ describe(isFolderRefreshDue.name, () => {
             isFolderRefreshDue({
                 target: soloRepoTarget(),
                 statusLookup: noLivePanes,
-                repos: [staleRepoConfig],
+                repoActivityLookup: staleRepoActivity,
                 folderActivityAtMs: 0,
                 lastRefreshedAtMs: nowMs - 10 * 1000,
                 nowMs,
@@ -80,7 +81,7 @@ describe(isFolderRefreshDue.name, () => {
                 statusLookup() {
                     return PaneStatus.Idle;
                 },
-                repos: [staleRepoConfig],
+                repoActivityLookup: staleRepoActivity,
                 folderActivityAtMs: 0,
                 lastRefreshedAtMs: nowMs - 10 * 1000,
                 nowMs,
@@ -94,7 +95,7 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
         const ttlByRepo = computeRepoPrRefreshTtlByRepo({
             targets: [soloRepoTarget()],
             statusLookup: noLivePanes,
-            repos: [staleRepoConfig],
+            repoActivityLookup: staleRepoActivity,
             onlyShowRecent: false,
             everHadPrPaths: noPrHistory,
             nowMs,
@@ -106,7 +107,7 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
         const ttlByRepo = computeRepoPrRefreshTtlByRepo({
             targets: [soloRepoTarget()],
             statusLookup: noLivePanes,
-            repos: [staleRepoConfig],
+            repoActivityLookup: staleRepoActivity,
             onlyShowRecent: false,
             everHadPrPaths: new Set([repoPath]),
             nowMs,
@@ -120,7 +121,7 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
             statusLookup(folder) {
                 return folder === repoPath ? PaneStatus.Idle : PaneStatus.None;
             },
-            repos: [staleRepoConfig],
+            repoActivityLookup: staleRepoActivity,
             onlyShowRecent: false,
             everHadPrPaths: noPrHistory,
             nowMs,
@@ -132,7 +133,7 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
         const ttlByRepo = computeRepoPrRefreshTtlByRepo({
             targets: [soloRepoTarget()],
             statusLookup: noLivePanes,
-            repos: [repoConfig(nowMs - 2 * minuteMs)],
+            repoActivityLookup: repoActivityAt(nowMs - 2 * minuteMs),
             onlyShowRecent: false,
             everHadPrPaths: noPrHistory,
             nowMs,
@@ -144,7 +145,7 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
         const ttlByRepo = computeRepoPrRefreshTtlByRepo({
             targets: worktreeTargets(),
             statusLookup: noLivePanes,
-            repos: [],
+            repoActivityLookup: noRepoActivity,
             onlyShowRecent: true,
             everHadPrPaths: noPrHistory,
             nowMs,
@@ -163,7 +164,7 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
             statusLookup(folder) {
                 return folder === worktreePath ? PaneStatus.Busy : PaneStatus.None;
             },
-            repos: [],
+            repoActivityLookup: noRepoActivity,
             onlyShowRecent: false,
             everHadPrPaths: noPrHistory,
             nowMs,
@@ -175,7 +176,7 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
         const ttlByRepo = computeRepoPrRefreshTtlByRepo({
             targets: [soloRepoTarget()],
             statusLookup: noLivePanes,
-            repos: [staleRepoConfig],
+            repoActivityLookup: staleRepoActivity,
             onlyShowRecent: true,
             everHadPrPaths: new Set([repoPath]),
             nowMs,

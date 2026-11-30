@@ -9,7 +9,6 @@ import {
     settingsEndpoint,
     settingsJsonSchema,
     startAtLoginEndpoint,
-    type OnboardingStatus,
     type Settings,
 } from '@agent-storm/common';
 import {
@@ -34,6 +33,7 @@ import {
 import {assertWrap, check, checkWrap} from '@augment-vir/assert';
 import {
     extractErrorMessage,
+    filterMap,
     getEnumValues,
     getObjectTypedEntries,
     pickObjectKeys,
@@ -43,6 +43,7 @@ import {
 import {extractEventTarget} from '@augment-vir/web';
 import {HttpMethod} from '@rest-vir/api';
 import {
+    asyncProp,
     css,
     html,
     listen,
@@ -263,6 +264,7 @@ export const VirSettingsModal = defineAppElement<{
     state() {
         return {
             settings: undefined as Settings | undefined,
+            settingsLoad: undefined satisfies undefined as Promise<Settings> | undefined,
             writers: undefined as
                 | Readonly<{
                       settings: ReturnType<typeof createBatchedWriter<Settings>>;
@@ -283,9 +285,16 @@ export const VirSettingsModal = defineAppElement<{
             scrollbackDraft: undefined as string | undefined,
             isRestartingDaemon: false,
             daemonRestartError: '',
-            /** Undefined until loaded, and when it fails to load, which hides the rows it drives. */
-            onboardingStatus: undefined as OnboardingStatus | undefined,
+            onboardingStatus: asyncProp({
+                defaultParams: undefined,
+                async updateCallback() {
+                    return await fetchApi(onboardingEndpoint, HttpMethod.Get).catch(
+                        () => undefined,
+                    );
+                },
+            }),
             startAtLoginError: '',
+            isSavingStartAtLogin: false,
         };
     },
     styles: css`
@@ -413,7 +422,8 @@ export const VirSettingsModal = defineAppElement<{
                 wasOpen: isOpen,
             });
             if (isOpen) {
-                void load();
+                void loadSettings();
+                state.onboardingStatus.forceUpdate();
                 if (target === state.closedTarget) {
                     requestAnimationFrame(() => {
                         if (host.instanceState.contentElement) {
@@ -486,30 +496,32 @@ export const VirSettingsModal = defineAppElement<{
             };
         }
 
-        async function load() {
+        async function loadSettings() {
             const writers = host.instanceState.writers || createWriters();
+            /** Edits from the last time the modal was open land before the fresh read. */
+            const settingsLoad = writers.settings
+                .flush()
+                .then(() => fetchApi(settingsEndpoint, HttpMethod.Get));
             updateState({
                 writers,
+                settingsLoad,
                 loadError: '',
             });
             try {
-                /** Edits from the last time the modal was open land before the fresh read. */
-                await writers.settings.flush();
-                const [
-                    settings,
-                    onboardingStatus,
-                ] = await Promise.all([
-                    fetchApi(settingsEndpoint, HttpMethod.Get),
-                    fetchApi(onboardingEndpoint, HttpMethod.Get).catch(() => undefined),
-                ]);
-                updateState({
-                    settings,
-                    onboardingStatus,
-                });
+                const settings = await settingsLoad;
+                if (state.settingsLoad === settingsLoad) {
+                    updateState({
+                        settings,
+                        settingsLoad: undefined,
+                    });
+                }
             } catch (error: unknown) {
-                updateState({
-                    loadError: extractErrorMessage(error),
-                });
+                if (state.settingsLoad === settingsLoad) {
+                    updateState({
+                        loadError: extractErrorMessage(error),
+                        settingsLoad: undefined,
+                    });
+                }
             }
         }
 
@@ -520,6 +532,7 @@ export const VirSettingsModal = defineAppElement<{
             }
             updateState({
                 settings: update(settings),
+                settingsLoad: undefined,
             });
             state.writers.settings.add(update);
         }
@@ -561,18 +574,28 @@ export const VirSettingsModal = defineAppElement<{
         }
 
         async function setStartAtLogin(isEnabled: boolean) {
+            if (state.isSavingStartAtLogin) {
+                return;
+            }
+            updateState({
+                isSavingStartAtLogin: true,
+                startAtLoginError: '',
+            });
             try {
-                updateState({
-                    onboardingStatus: await fetchApi(startAtLoginEndpoint, HttpMethod.Post, {
+                state.onboardingStatus.setValue(
+                    await fetchApi(startAtLoginEndpoint, HttpMethod.Post, {
                         requestData: {
                             isEnabled,
                         },
                     }),
-                    startAtLoginError: '',
-                });
+                );
             } catch (error: unknown) {
                 updateState({
                     startAtLoginError: extractErrorMessage(error),
+                });
+            } finally {
+                updateState({
+                    isSavingStartAtLogin: false,
                 });
             }
         }
@@ -620,6 +643,7 @@ export const VirSettingsModal = defineAppElement<{
 
         /** Every row the modal renders itself, so search can show each one outside its section. */
         function buildEntries(settings: Readonly<Settings>): ReadonlyArray<SettingsEntry> {
+            const onboardingStatus = state.onboardingStatus.lastResolvedValue;
             const isScrollbackDraftValid =
                 state.scrollbackDraft == undefined ||
                 Number(state.scrollbackDraft) === state.scrollbackLimit;
@@ -742,6 +766,7 @@ export const VirSettingsModal = defineAppElement<{
                                 rowTitle,
                                 description: '',
                                 isModified: isEnabled !== activity.isEnabledByDefault,
+                                isResetDisabled: isLastEnabled,
                             })}
                                 ${listen(VirSettingsRow.events.reset, () => {
                                     setActivityEnabled({
@@ -837,7 +862,7 @@ export const VirSettingsModal = defineAppElement<{
                         },
                     );
                 }),
-                ...(state.onboardingStatus?.canStartAtLogin
+                ...(onboardingStatus?.canStartAtLogin
                     ? [
                           {
                               section: SettingsSection.General,
@@ -853,7 +878,8 @@ export const VirSettingsModal = defineAppElement<{
                                       errorMessage: state.startAtLoginError,
                                   })}>
                                       <${ViraCheckbox.assign({
-                                          value: state.onboardingStatus.isStartAtLoginEnabled,
+                                          value: onboardingStatus.isStartAtLoginEnabled,
+                                          isDisabled: state.isSavingStartAtLogin,
                                       })}
                                           ${listen(
                                               ViraCheckbox.events.valueChange,
@@ -896,48 +922,28 @@ export const VirSettingsModal = defineAppElement<{
 
         /** Puts consecutive entries that share a card title into one card. */
         function renderEntries(entries: ReadonlyArray<SettingsEntry>) {
-            return entries
-                .reduce<
-                    ReadonlyArray<
-                        Readonly<{title: string | undefined; entries: ReadonlyArray<SettingsEntry>}>
-                    >
-                >((cards, entry) => {
-                    const lastCard = cards.at(-1);
-                    return lastCard && lastCard.title === entry.cardTitle
-                        ? [
-                              ...cards.slice(0, -1),
-                              {
-                                  title: lastCard.title,
-                                  entries: [
-                                      ...lastCard.entries,
-                                      entry,
-                                  ],
-                              },
-                          ]
-                        : [
-                              ...cards,
-                              {
-                                  title: entry.cardTitle,
-                                  entries: [
-                                      entry,
-                                  ],
-                              },
-                          ];
-                }, [])
-                .map((card) => {
-                    return html`
-                        ${card.title
-                            ? html`
-                                  <span class="card-title">${card.title}</span>
-                              `
-                            : nothing}
-                        <div class="card">
-                            ${card.entries.map((entry) => {
-                                return entry.template;
-                            })}
-                        </div>
-                    `;
-                });
+            const cardStarts = filterMap(
+                entries,
+                (_entry, index) => index,
+                (index, entry) => {
+                    return index === 0 || entries[index - 1]?.cardTitle !== entry.cardTitle;
+                },
+            );
+            return cardStarts.map((start, index) => {
+                const title = entries[start]?.cardTitle;
+                return html`
+                    ${title
+                        ? html`
+                              <span class="card-title">${title}</span>
+                          `
+                        : nothing}
+                    <div class="card">
+                        ${entries
+                            .slice(start, cardStarts[index + 1])
+                            .map((entry) => entry.template)}
+                    </div>
+                `;
+            });
         }
 
         const sectionContent: Readonly<
@@ -1039,6 +1045,9 @@ export const VirSettingsModal = defineAppElement<{
                     ></${VirSettingsNotifications}>
                     ${hosted}
                 `;
+            },
+            [SettingsSection.Bots]({hosted}) {
+                return hosted;
             },
             [SettingsSection.Forges]({entries, hosted}) {
                 return html`
@@ -1201,7 +1210,10 @@ export const VirSettingsModal = defineAppElement<{
                                     ? hosted.render({
                                           context: inputs.context,
                                           settings,
-                                          details: undefined,
+                                          details:
+                                              hosted.id === target.section
+                                                  ? target.details
+                                                  : undefined,
                                           changeSettings,
                                       })
                                     : renderEntries(

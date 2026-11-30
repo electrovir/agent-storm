@@ -385,21 +385,28 @@ export function listenToPluginChanges(listener: () => void) {
 
 async function readPluginsCached() {
     if (!pluginsCache.read) {
-        pluginsCache.read = readPluginsNow().then((read) => {
-            syncWatchers(read);
+        const reading = readPluginsNow().then((read) => {
             const revision = createHash('sha256')
                 .update(JSON.stringify(read.response))
                 .digest('hex');
-            if (revision !== pluginChanges.revision) {
-                pluginChanges.revision = revision;
-                pluginChanges.listeners.forEach((listener) => listener());
+            if (pluginsCache.read === reading) {
+                syncWatchers(read);
+                if (revision !== pluginChanges.revision) {
+                    pluginChanges.revision = revision;
+                    pluginChanges.listeners.forEach((listener) => listener());
+                }
             }
             return {
                 ...read,
                 revision,
             };
         });
-        pluginsCache.read.catch(forgetPlugins);
+        pluginsCache.read = reading;
+        reading.catch(() => {
+            if (pluginsCache.read === reading) {
+                forgetPlugins();
+            }
+        });
     }
     return await pluginsCache.read;
 }

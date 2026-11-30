@@ -8,7 +8,7 @@ import {
     type TabSelection,
     type TabState,
 } from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     clamp,
     getEnumValues,
@@ -94,31 +94,50 @@ export function extractSessionId(tab: Readonly<PaneTab>) {
     return findSessionPaneKind(tab.kind) ? tab.id.slice(tab.kind.length + 1) : undefined;
 }
 
-/**
- * Group ids under `nodeId`, in reading order. Recursive, so its return type can't be inferred.
- * `depth` stops a stored layout whose splits loop back on themselves from recursing forever.
- */
-function collectGroupIds(
-    layout: Readonly<SharedTabLayout>,
-    nodeId: string,
-    depth: number,
-): string[] {
-    const split = layout.splits[nodeId];
-    if (!split) {
-        return layout.groups[nodeId]
-            ? [
-                  nodeId,
-              ]
-            : [];
+function collectLayoutGroups(layout: Readonly<SharedTabLayout>, rootId: string) {
+    const visited = new Set<string>();
+    const groupIds: string[] = [];
+    const pending = [
+        rootId,
+    ];
+    while (pending.length) {
+        const nodeId = assertWrap.isDefined(pending.pop());
+        if (visited.has(nodeId)) {
+            return undefined;
+        }
+        visited.add(nodeId);
+        /**
+         * Node ids come from stored layouts, so a plain lookup could resolve inherited keys like
+         * `constructor`.
+         */
+        const split = Object.hasOwn(layout.splits, nodeId) ? layout.splits[nodeId] : undefined;
+        const isGroup = Object.hasOwn(layout.groups, nodeId);
+        if (split) {
+            if (
+                isGroup ||
+                split.childIds.length < 2 ||
+                split.sizes.length !== split.childIds.length
+            ) {
+                return undefined;
+            }
+            split.childIds.toReversed().forEach((childId) => {
+                pending.push(childId);
+            });
+        } else if (isGroup) {
+            groupIds.push(nodeId);
+        } else {
+            return undefined;
+        }
     }
-    return depth > getObjectTypedKeys(layout.splits).length
-        ? []
-        : split.childIds.flatMap((childId) => collectGroupIds(layout, childId, depth + 1));
+    return {
+        groupIds,
+        splitCount: visited.size - groupIds.length,
+    };
 }
 
-/** Every group in the layout, in reading order. */
+/** Every group in the layout, in reading order. Empty when the tree cannot be traversed. */
 export function listGroupIds(layout: Readonly<SharedTabLayout>) {
-    return collectGroupIds(layout, layout.rootId, 0);
+    return collectLayoutGroups(layout, layout.rootId)?.groupIds || [];
 }
 
 /** Every tab in the layout, group by group. This is the order mobile's single tab strip shows. */
@@ -225,7 +244,7 @@ function removeGroup(layout: Readonly<TabLayout>, groupId: string): TabLayout {
         ...collapsed,
         activeGroupId:
             layout.activeGroupId === groupId
-                ? collectGroupIds(collapsed, neighborId, 0)[0] || collapsed.rootId
+                ? collectLayoutGroups(collapsed, neighborId)?.groupIds[0] || collapsed.rootId
                 : layout.activeGroupId,
     };
 }
@@ -733,10 +752,11 @@ export function syncSessionTabs(
             sessionId,
         });
     });
+    const incomingIdSet = new Set(incomingIds);
     /** Found before pruning, so a session replacing the kind's last tab still lands there. */
     const kindGroupId = findKindGroupId(layout, kind);
     const pruned = getObjectTypedValues(layout.tabs)
-        .filter((tab) => tab.kind === kind && !incomingIds.includes(tab.id))
+        .filter((tab) => tab.kind === kind && !incomingIdSet.has(tab.id))
         .reduce((current: Readonly<TabLayout>, tab) => closeTab(current, tab.id), layout);
     return incomingIds.reduce((current: Readonly<TabLayout>, tabId) => {
         if (current.tabs[tabId]) {
@@ -901,23 +921,27 @@ export function listDisplayedTabIds({
 }
 
 /**
- * Whether a stored layout is a tree the reducers can work on: every group reachable once, every tab
+ * Whether a stored layout is a tree the reducers can work on: every node reachable once, every tab
  * in exactly one group, and every split with at least two sized children. A shape check alone can't
  * see any of that.
  */
 export function isTabLayoutConsistent(layout: Readonly<SharedTabLayout>) {
-    const groupIds = listGroupIds(layout);
-    const groupedTabIds = listTabIds(layout);
+    const collected = collectLayoutGroups(layout, layout.rootId);
+    if (
+        !collected ||
+        collected.groupIds.length !== getObjectTypedKeys(layout.groups).length ||
+        collected.splitCount !== getObjectTypedKeys(layout.splits).length
+    ) {
+        return false;
+    }
+    const groupedTabIds = collected.groupIds.flatMap(
+        (groupId) => layout.groups[groupId]?.tabIds || [],
+    );
     const tabIds = getObjectTypedKeys(layout.tabs);
     return (
-        groupIds.length === getObjectTypedKeys(layout.groups).length &&
-        new Set(groupIds).size === groupIds.length &&
         groupedTabIds.length === tabIds.length &&
         new Set(groupedTabIds).size === groupedTabIds.length &&
-        groupedTabIds.every((tabId) => layout.tabs[tabId]?.id === tabId) &&
-        getObjectTypedValues(layout.splits).every((split) => {
-            return split.childIds.length >= 2 && split.sizes.length === split.childIds.length;
-        })
+        groupedTabIds.every((tabId) => layout.tabs[tabId]?.id === tabId)
     );
 }
 

@@ -235,8 +235,10 @@ describe(reconcileFolderSessions.name, () => {
         await withTempFolder(async (folder) => {
             const reconciled = await reconcileFolderSessions({
                 folder,
-                liveSessionIds: {
-                    [PaneKind.Shell]: ['orphaned-pty'],
+                readLiveSessionIds() {
+                    return {
+                        [PaneKind.Shell]: ['orphaned-pty'],
+                    };
                 },
             });
 
@@ -247,9 +249,94 @@ describe(reconcileFolderSessions.name, () => {
             assert.isTrue(reconciled.shell.some((session) => session.id === 'orphaned-pty'));
         });
     });
+
+    it('re-reads live sessions when a tab closes during reconciliation', async () => {
+        await withTempFolder(async (folder) => {
+            const kind = PaneKind.Shell;
+            const initial = await getFolderSessions(folder);
+            const sessionId = assertWrap.isDefined(initial[kind][0]).id;
+            const started = Promise.withResolvers<void>();
+            const oldIds = Promise.withResolvers<ReadonlyArray<string>>();
+            const currentIds = ['orphaned-pty'];
+            const replies = [
+                oldIds.promise,
+                currentIds,
+            ].values();
+
+            const reconciled = reconcileFolderSessions({
+                folder,
+                async readLiveSessionIds() {
+                    started.resolve();
+                    return {
+                        [kind]: await assertWrap.isDefined(replies.next().value),
+                    };
+                },
+            });
+            await started.promise;
+            const {removed} = await removeFolderSession({
+                folder,
+                kind,
+                sessionId,
+            });
+            oldIds.resolve([
+                sessionId,
+                ...currentIds,
+            ]);
+
+            assert.deepEquals(
+                {
+                    removed,
+                    returnedIds: (await reconciled)[kind].map(({id}) => id),
+                    storedIds: (await getFolderSessions(folder))[kind].map(({id}) => id),
+                },
+                {
+                    removed: true,
+                    returnedIds: currentIds,
+                    storedIds: currentIds,
+                },
+            );
+        });
+    });
 });
 
 describe(resolveSessionId.name, () => {
+    it('rejects a closed tab when the supplied session is required', async () => {
+        await withTempFolder(async (folder) => {
+            const kind = PaneKind.Shell;
+            const created = await createFolderSession({
+                folder,
+                kind,
+            });
+            const sessionId = assertWrap.isDefined(created[kind].at(-1)).id;
+            await removeFolderSession({
+                folder,
+                kind,
+                sessionId,
+            });
+
+            await assert.throws(
+                resolveSessionId({
+                    folder,
+                    kind,
+                    sessionId,
+                    requireRequestedSession: true,
+                }),
+                {
+                    matchMessage: 'That terminal tab is no longer available.',
+                },
+            );
+            assert.strictEquals(
+                await resolveSessionId({
+                    folder,
+                    kind,
+                    sessionId: undefined,
+                    requireRequestedSession: true,
+                }),
+                assertWrap.isDefined(created[kind][0]).id,
+            );
+        });
+    });
+
     it('falls back to the first session for unknown or missing ids', async () => {
         await withTempFolder(async (folder) => {
             const initial = await getFolderSessions(folder);

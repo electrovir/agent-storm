@@ -146,6 +146,16 @@ const coreSettingsSections: Readonly<
         schemaCardTitle: undefined,
         schemaKeys: [],
     },
+    [SettingsSection.Bots]: {
+        label: 'Bots',
+        group: 'Agents',
+        searchTerms: [
+            'bot',
+            'schedule',
+        ],
+        schemaCardTitle: undefined,
+        schemaKeys: [],
+    },
     [SettingsSection.Forges]: {
         label: 'Git forges',
         group: 'Git',
@@ -213,14 +223,19 @@ export const coreSettingsSectionPages: ReadonlyArray<CoreSettingsSectionPage> = 
  * Every section in the order search lists them: core's in their own order, each followed by the
  * plugin sections it shows, with every other plugin section after the Plugins section, in the order
  * the plugins were registered. Only an admin gets the Users section, since only an admin can manage
- * accounts.
+ * accounts. The Bots section has nothing of its own, so it's left out until a plugin's section
+ * shows in it.
  */
 export function listSettingsSections(
     pluginSections: ReadonlyArray<AnySettingsSectionContribution>,
     role: UserRole | undefined,
 ): ReadonlyArray<SettingsSectionPage> {
     return coreSettingsSectionPages.flatMap((page) => {
-        if (page.id === SettingsSection.Users && role !== UserRole.Admin) {
+        if (
+            (page.id === SettingsSection.Users && role !== UserRole.Admin) ||
+            (page.id === SettingsSection.Bots &&
+                !pluginSections.some((section) => section.coreSection === SettingsSection.Bots))
+        ) {
             return [];
         }
         return [

@@ -1,4 +1,6 @@
 import {PrStatus} from '@agent-storm/common';
+import {type PluginServerHost} from '@agent-storm/core/server';
+import {check} from '@augment-vir/assert';
 import {filterObject} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {type PrInfo, type RepoSlug} from './git.js';
@@ -9,16 +11,15 @@ type RepoPrCacheEntry = {
 };
 
 /**
- * Every PR the server knows about, by repo and then head branch. Folders' per-repo lookups and the
- * Review tab's queues both write here and both read from here, so both always show whichever GitHub
- * answer landed last.
+ * Every PR the server knows about, by repo and then head branch. Both the folder sweeps and the
+ * Review tab's queues keep their PRs here.
  *
- * Key: `${owner}/${name}`. See {@link repoCacheKey}.
+ * Key: lowercase `${owner}/${name}`. See {@link repoCacheKey}.
  */
 export const repoPrCache = new Map<string, RepoPrCacheEntry>();
 
-export function repoCacheKey(slug: Readonly<RepoSlug>) {
-    return `${slug.owner}/${slug.name}`;
+export function repoCacheKey(repo: Readonly<RepoSlug> | string) {
+    return (check.isString(repo) ? repo : `${repo.owner}/${repo.name}`).toLowerCase();
 }
 
 /**
@@ -136,35 +137,38 @@ export function recordBranchPr({
         owner,
         name,
     });
-    const recorded = repoPrCache.get(key)?.prsByBranch.get(branchName);
+    const cached = repoPrCache.get(key);
+    const recorded = cached?.prsByBranch.get(branchName);
+    const updated = {
+        ...prInfo,
+        ...(recorded?.url === prInfo.url ? recorded : undefined),
+        ...filterObject(prInfo, (_key, value) => value !== undefined),
+    };
+    if (check.deepEquals(recorded, updated)) {
+        return updated;
+    }
     repoPrCache.set(key, {
-        fetchedAt: repoPrCache.get(key)?.fetchedAt || 0,
+        fetchedAt: cached?.fetchedAt || 0,
         prsByBranch: new Map([
-            ...(repoPrCache.get(key)?.prsByBranch || []),
+            ...(cached?.prsByBranch || []),
             [
                 branchName,
-                {
-                    ...prInfo,
-                    ...(recorded?.url === prInfo.url ? recorded : undefined),
-                    ...filterObject(prInfo, (_key, value) => value !== undefined),
-                },
+                updated,
             ],
         ]),
     });
+    return updated;
 }
 
-/** Undefined when the branch's recorded PR isn't the PR at `url`. */
+/** Includes a held verdict when the recorded PR matches the lookup. */
 export function readBranchPrStatus({
     owner,
     name,
     branchName,
     url,
-}: Readonly<
-    RepoSlug & {
-        branchName: string;
-        url: string;
-    }
->) {
+    baseBranch,
+    awaitedReviewerCount,
+}: Parameters<PluginServerHost['readBranchPrStatus']>[0]) {
     const prInfo = repoPrCache
         .get(
             repoCacheKey({
@@ -173,5 +177,9 @@ export function readBranchPrStatus({
             }),
         )
         ?.prsByBranch.get(branchName);
-    return prInfo?.url === url ? applyHeldPrStatus(prInfo).status : undefined;
+    return prInfo?.url === url &&
+        (baseBranch == undefined || prInfo.baseBranch === baseBranch) &&
+        (awaitedReviewerCount == undefined || prInfo.awaitedReviewerCount === awaitedReviewerCount)
+        ? applyHeldPrStatus(prInfo).status
+        : undefined;
 }

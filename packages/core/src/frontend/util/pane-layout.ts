@@ -1,6 +1,8 @@
 import {type TabState} from '@agent-storm/common';
-import {getObjectTypedEntries, typedObjectFromEntries} from '@augment-vir/common';
+import {getObjectTypedEntries, getOrSetFromMap, typedObjectFromEntries} from '@augment-vir/common';
 import {checkValidShape, partialShape, type Shape} from 'object-shape-tester';
+
+const partialTabStateShapes = new WeakMap<Shape, Shape>();
 
 /**
  * A tab's stored state read through its pane's shape. Each key the tab hasn't set, or set to a
@@ -13,7 +15,10 @@ export function resolveTabState<const TabStateShape extends Shape>({
     tabStateShape: TabStateShape;
     tabState: Readonly<TabState> | undefined;
 }>) {
-    const ownValueShape = partialShape(tabStateShape);
+    /** `checkValidShape` keeps the compiled checker on the partial shape. */
+    const ownValueShape = getOrSetFromMap(partialTabStateShapes, tabStateShape, () => {
+        return partialShape(tabStateShape);
+    });
     const defaults: Readonly<TabState> = tabStateShape.default;
     return typedObjectFromEntries(
         getObjectTypedEntries(defaults).map(

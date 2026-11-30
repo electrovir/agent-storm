@@ -18,15 +18,21 @@ import {getBackendBaseUrl} from './service-origin.js';
 
 /**
  * Sends the login's CSRF token on every request, beside the login cookie the browser sends itself.
- * Requests wait until someone is logged in.
+ * Requests wait until someone is logged in. The watchdog sees the HTTP response before rest-vir
+ * validates its body.
  */
 const authFetch: ClientFetch = async (url, requestInit) => {
     const headers = new Headers(requestInit.headers);
     headers.set(csrfHeaderName, await ensureLoggedIn());
-    return await fetch(url, {
+    const response = await fetch(url, {
         ...requestInit,
         headers,
+    }).catch((error: unknown) => {
+        notifyBackendFailure();
+        throw error;
     });
+    notifyBackendSuccess();
+    return response;
 };
 
 /**
@@ -36,16 +42,7 @@ const authFetch: ClientFetch = async (url, requestInit) => {
  */
 export const client = new RestVirClient(agentStormService, getBackendBaseUrl(), authFetch);
 
-/**
- * Same as `client.fetch(endpoint)[method](params)`, but returns the `Ok` response data or throws,
- * and keeps the backend watchdog informed:
- *
- * - A thrown error means the fetch itself rejected (DNS / connection refused / abort — the backend
- *   process is gone). Count it toward the watchdog's recovery threshold and rethrow.
- * - Anything other than `Ok` means the server answered with an error (every endpoint declares only
- *   `Ok`, so a non-200 surfaces as `unexpectedError`): the backend is alive (notify success), a
- *   `401` checks the login again, and the thrown error names the method and path.
- */
+/** Unwraps the `Ok` response data and starts a fresh login check on `401`. */
 export async function fetchApi<
     const Endpoint extends EndpointDefinition & {
         path: keyof (typeof agentStormService)['endpoints'];
@@ -66,32 +63,26 @@ export async function fetchApi<
         Promise<unknown>
     > as (...fetchParams: typeof params) => Promise<EndpointFetchOutput<any, any, true>>;
     const startedAt = performance.now();
-    const result = await runFetch(...params)
-        .catch((error: unknown) => {
-            notifyBackendFailure();
-            throw error;
-        })
-        .finally(() => {
-            recordPerf({
-                category: PerfCategory.Request,
-                name: `${method} ${endpoint.path}`,
-                milliseconds: performance.now() - startedAt,
-            });
-            /**
-             * Plugin calls are logged by their call's name instead. Logging the debug log's own
-             * sends would log a send for every send.
-             */
-            if (
-                endpoint.path !== pluginCallEndpoint.path &&
-                endpoint.path !== clientDebugLogEndpoint.path
-            ) {
-                logRequestTiming({
-                    name: `${method} ${endpoint.path}`,
-                    startedAt,
-                });
-            }
+    const result = await runFetch(...params).finally(() => {
+        recordPerf({
+            category: PerfCategory.Request,
+            name: `${method} ${endpoint.path}`,
+            milliseconds: performance.now() - startedAt,
         });
-    notifyBackendSuccess();
+        /**
+         * Plugin calls are logged by their call's name instead. Logging the debug log's own sends
+         * would log a send for every send.
+         */
+        if (
+            endpoint.path !== pluginCallEndpoint.path &&
+            endpoint.path !== clientDebugLogEndpoint.path
+        ) {
+            logRequestTiming({
+                name: `${method} ${endpoint.path}`,
+                startedAt,
+            });
+        }
+    });
     if (result.Ok) {
         return result.Ok.responseData;
     }

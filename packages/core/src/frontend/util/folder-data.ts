@@ -58,9 +58,9 @@ const updateCheckInterval: AnyDuration = {
 /**
  * Polls the server's folder list, settings, and update status for the whole app, so every sidebar
  * and `vir-app` share one set of requests. The settings are only fetched again when the folder list
- * reports a new revision, and the update status on its own slower schedule. Every poll notifies
- * listeners, even when nothing changed, which is what clears a sidebar's action error on the next
- * poll.
+ * reports a new revision, and the update status on its own slower schedule. Published results
+ * notify listeners even when the data matches, so polling clears sidebar action errors. A later
+ * result supersedes any pending results from earlier requests.
  */
 export function createFolderData() {
     const observable = new Observable<FolderData>({
@@ -82,33 +82,60 @@ export function createFolderData() {
         updateStatus: undefined,
         updateCheckedAtMs: 0,
     };
+    let startedRefreshCount = 0;
+    let lastHandledRefresh = 0;
+    let isDestroyed = false;
 
-    async function fetchUpdateStatus() {
+    async function refreshUpdateStatus() {
+        const checkedAtMs = Date.now();
         if (
-            Date.now() - fetched.updateCheckedAtMs <
+            checkedAtMs - fetched.updateCheckedAtMs <
             convertDuration(updateCheckInterval, {
                 milliseconds: true,
             }).milliseconds
         ) {
-            return fetched.updateStatus;
+            return;
         }
-        fetched.updateCheckedAtMs = Date.now();
-        fetched.updateStatus = await fetchApi(updateCheckEndpoint, HttpMethod.Get).catch(
+        fetched.updateCheckedAtMs = checkedAtMs;
+        const updateStatus = await fetchApi(updateCheckEndpoint, HttpMethod.Get).catch(
             () => undefined,
         );
-        return fetched.updateStatus;
+        if (checkedAtMs !== fetched.updateCheckedAtMs || isDestroyed) {
+            return;
+        }
+        fetched.updateStatus = updateStatus;
+        const {live} = observable.value;
+        if (live && !check.deepEquals(live.updateStatus, updateStatus)) {
+            observable.setValue({
+                ...observable.value,
+                live: {
+                    ...live,
+                    updateStatus,
+                },
+            });
+        }
+    }
+
+    function isStale(refreshNumber: number) {
+        return isDestroyed || refreshNumber < lastHandledRefresh;
     }
 
     async function refresh() {
+        if (isDestroyed) {
+            return;
+        }
+        const refreshNumber = ++startedRefreshCount;
         try {
-            const [
-                listing,
-                updateStatus,
-            ] = await Promise.all([
-                fetchApi(foldersEndpoint, HttpMethod.Get),
-                fetchUpdateStatus(),
-            ]);
-            if (listing.frontendBuildId && listing.frontendBuildId !== readOwnFrontendBuildId()) {
+            const listingRead = fetchApi(foldersEndpoint, HttpMethod.Get);
+            void refreshUpdateStatus();
+            const listing = await listingRead;
+            if (isStale(refreshNumber)) {
+                return;
+            } else if (
+                listing.frontendBuildId &&
+                listing.frontendBuildId !== readOwnFrontendBuildId()
+            ) {
+                lastHandledRefresh = refreshNumber;
                 reloadOnce();
                 return;
             }
@@ -120,6 +147,10 @@ export function createFolderData() {
                 fetched.settings && fetched.settingsRevision === listing.settingsRevision
                     ? fetched.settings
                     : await fetchApi(settingsEndpoint, HttpMethod.Get);
+            if (isStale(refreshNumber)) {
+                return;
+            }
+            lastHandledRefresh = refreshNumber;
             fetched.settings = settings;
             fetched.settingsRevision = listing.settingsRevision;
             setDebugLogEnabled(!!settings.enableDebugLogs);
@@ -128,26 +159,35 @@ export function createFolderData() {
                 repos: listing.repos,
                 settings,
             };
-            if (!check.deepEquals(observable.value.snapshot, snapshot)) {
+            const isSnapshotUnchanged = check.deepEquals(observable.value.snapshot, snapshot);
+            if (!isSnapshotUnchanged) {
                 localStorageClient.sidebarSnapshot.write(snapshot);
             }
             observable.setValue({
                 live: {
                     listing,
                     settings,
-                    updateStatus,
+                    updateStatus: fetched.updateStatus,
                 },
                 snapshot,
-                folderInfo: new Map(
-                    listing.folders.map((folder) => {
-                        return [
-                            folder.path,
-                            folder,
-                        ];
-                    }),
-                ),
+                folderInfo:
+                    isSnapshotUnchanged &&
+                    observable.value.folderInfo.size === listing.folders.length
+                        ? observable.value.folderInfo
+                        : new Map(
+                              listing.folders.map((folder) => {
+                                  return [
+                                      folder.path,
+                                      folder,
+                                  ];
+                              }),
+                          ),
             });
         } catch (error) {
+            if (isStale(refreshNumber)) {
+                return;
+            }
+            lastHandledRefresh = refreshNumber;
             observable.setValue({
                 ...observable.value,
                 loadError: extractErrorMessage(error),
@@ -184,6 +224,8 @@ export function createFolderData() {
             });
         },
         destroy() {
+            /** A refresh can finish after its timer is cleared. */
+            isDestroyed = true;
             clearInterval(pollHandle);
             destroyObservable();
         },

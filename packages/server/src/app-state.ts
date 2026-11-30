@@ -37,10 +37,18 @@ const appStateShape = defineShape({
         }),
     ],
     githubPollingAutoDisable: githubPollingAutoDisableShape,
-    /** Set once first-run setup is finished or skipped. */
-    isOnboardingDone: optionalShape(false, {
-        alsoUndefined: true,
-    }),
+    /**
+     * Setup steps the user finished or skipped, or that were found already done. Missing only from
+     * state saved before steps were tracked one by one, until `migrateOnboardingState` runs.
+     */
+    finishedOnboardingSteps: optionalShape(
+        [
+            '',
+        ],
+        {
+            alsoUndefined: true,
+        },
+    ),
     /** What the user chose for each plugin, built-in plugins' included. */
     pluginDecisions: optionalShape([pluginDecisionRecordShape], {
         alsoUndefined: true,
@@ -69,6 +77,7 @@ export async function loadAppState(): Promise<AppState> {
         ? {
               repos: [],
               githubPollingAutoDisable: null,
+              finishedOnboardingSteps: [],
           }
         : parseJsonWithShape(contents, appStateShape);
 }

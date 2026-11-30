@@ -122,6 +122,16 @@ async function isBackendReachable(): Promise<boolean> {
         const response = await fetch(`${getBackendBaseUrl()}${authStatusEndpoint.path}`, {
             method: 'GET',
             cache: 'no-store',
+            signal: AbortSignal.timeout(
+                convertDuration(
+                    {
+                        seconds: 5,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds,
+            ),
         });
         return response.status > 0;
     } catch {

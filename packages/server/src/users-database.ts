@@ -240,23 +240,15 @@ export function createUserStore(database: Readonly<PrismaClient>) {
         },
         /** Whether there are accounts and every one of them hides inactive repos. */
         async doAllActiveUsersOnlyShowRecent() {
-            const [
-                activeCount,
-                showingAllCount,
-            ] = await Promise.all([
-                database.user.count({
-                    where: {
-                        deactivatedAt: null,
-                    },
-                }),
-                database.user.count({
-                    where: {
-                        deactivatedAt: null,
-                        onlyShowRecent: false,
-                    },
-                }),
-            ]);
-            return activeCount > 0 && !showingAllCount;
+            const {_min} = await database.user.aggregate({
+                where: {
+                    deactivatedAt: null,
+                },
+                _min: {
+                    onlyShowRecent: true,
+                },
+            });
+            return _min.onlyShowRecent ?? false;
         },
         /** The active user a login belongs to, unless their password changed after it started. */
         async findSessionUser({

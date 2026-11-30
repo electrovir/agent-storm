@@ -29,24 +29,31 @@ export async function restartFolderPanes({
             },
         });
         await awaitedForEach(getObjectTypedValues(PaneKind), async (kind) => {
-            /**
-             * Serial rather than parallel: each restart spawns a shell that sources the user's
-             * profile, and a folder with several tabs per kind would otherwise fire all of them at
-             * once.
-             */
-            await awaitedForEach(sessions[kind], async (session) => {
-                await fetchApi(restartPaneEndpoint, HttpMethod.Post, {
-                    requestData: {
+            let shouldRemount = !sessions[kind].length;
+            try {
+                /**
+                 * Serial rather than parallel: each restart spawns a shell that sources the user's
+                 * profile, and a folder with several tabs per kind would otherwise fire all of them
+                 * at once.
+                 */
+                await awaitedForEach(sessions[kind], async (session) => {
+                    await fetchApi(restartPaneEndpoint, HttpMethod.Post, {
+                        requestData: {
+                            folder,
+                            kind,
+                            sessionId: session.id,
+                        },
+                    });
+                    shouldRemount = true;
+                });
+            } finally {
+                if (shouldRemount) {
+                    emitPaneRestarted({
                         folder,
                         kind,
-                        sessionId: session.id,
-                    },
-                });
-            });
-            emitPaneRestarted({
-                folder,
-                kind,
-            });
+                    });
+                }
+            }
         });
     } catch (error: unknown) {
         onError(error);

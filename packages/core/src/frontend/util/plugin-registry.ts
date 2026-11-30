@@ -58,6 +58,7 @@ export type PluginContributions = Readonly<{
         | 'panes'
         | 'paneGroupExtensions'
         | 'settingsSections'
+        | 'onboardingSteps'
         | 'shortcutActions'
         | 'notificationTypes']-?: NonNullable<PluginDefinition[Key]>;
 }>;
@@ -555,6 +556,7 @@ export function createPluginRegistry({
                 panes: hostPanes,
                 paneGroupExtensions: [],
                 settingsSections: [],
+                onboardingSteps: [],
                 shortcutActions: [],
                 notificationTypes: [],
             },
@@ -566,11 +568,16 @@ export function createPluginRegistry({
     });
     const destroyObservable = observable.destroy.bind(observable);
     const tracking: {
-        fetchedRevision: string | undefined;
+        lastLoadRequest:
+            | Readonly<{
+                  revision: string | undefined;
+                  isPending: boolean;
+              }>
+            | undefined;
         /** The latest response applied, to apply again when a plugin is requested. */
         response: Readonly<PluginsResponse> | undefined;
-        /** Drops a response a newer one overtook while its plugins loaded. */
-        applyCount: number;
+        /** Drops a response a newer one overtook while its plugins loaded. Undefined after cleanup. */
+        applyCount: number | undefined;
         requestedPluginIds: ReadonlyArray<string>;
         isAllRequested: boolean;
         loads: Readonly<Record<string, PluginLoad>>;
@@ -580,7 +587,7 @@ export function createPluginRegistry({
         activityStates: Readonly<Record<string, unknown>>;
         stateListenerRemovers: ReadonlyArray<() => void>;
     } = {
-        fetchedRevision: undefined,
+        lastLoadRequest: undefined,
         response: undefined,
         applyCount: 0,
         requestedPluginIds: [],
@@ -784,6 +791,9 @@ export function createPluginRegistry({
     }
 
     async function applyResponse(response: Readonly<PluginsResponse> | undefined) {
+        if (tracking.applyCount == undefined) {
+            return;
+        }
         const applyCount = ++tracking.applyCount;
         tracking.response = response;
         const activePlugins = (response?.plugins || []).filter((plugin) => {
@@ -934,6 +944,7 @@ export function createPluginRegistry({
                         ...(plugin.settings ? [createPluginSettingsSection(plugin)] : []),
                     ];
                 }),
+                onboardingSteps: runningPlugins.flatMap((plugin) => plugin.onboardingSteps || []),
                 shortcutActions: runningPlugins.flatMap((plugin) => plugin.shortcutActions || []),
                 notificationTypes: runningPlugins.flatMap(
                     (plugin) => plugin.notificationTypes || [],
@@ -984,14 +995,31 @@ export function createPluginRegistry({
     }
 
     async function load(revision: string | undefined) {
-        tracking.fetchedRevision = revision;
+        const request = {
+            revision,
+            isPending: true,
+        };
+        tracking.lastLoadRequest = request;
         try {
-            await applyResponse(await fetchPlugins());
+            const response = await fetchPlugins();
+            if (tracking.lastLoadRequest === request) {
+                await applyResponse(response);
+            }
         } catch {
-            tracking.fetchedRevision = undefined;
+            if (tracking.lastLoadRequest !== request) {
+                return;
+            }
+            tracking.lastLoadRequest = undefined;
             /** Stops loading while the server can't answer, retrying on the next poll. */
             if (!observable.value.response) {
                 await applyResponse(undefined);
+            }
+        } finally {
+            if (tracking.lastLoadRequest === request) {
+                tracking.lastLoadRequest = {
+                    ...request,
+                    isPending: false,
+                };
             }
         }
     }
@@ -999,7 +1027,7 @@ export function createPluginRegistry({
     void load(undefined);
     const removeListener = services.folderData.listen(true, ({live}) => {
         const revision = live?.listing.pluginsRevision;
-        if (revision && revision !== tracking.fetchedRevision) {
+        if (revision && revision !== tracking.lastLoadRequest?.revision) {
             void load(revision);
         }
     });
@@ -1037,16 +1065,20 @@ export function createPluginRegistry({
                 contentHash: string;
             }>,
         ) {
-            await applyResponse(
-                await fetchApi(pluginDecisionEndpoint, HttpMethod.Put, {
-                    requestData: {
-                        ...requestData,
-                        decision: requestData.decision || null,
-                    },
-                }),
-            );
+            const response = await fetchApi(pluginDecisionEndpoint, HttpMethod.Put, {
+                requestData: {
+                    ...requestData,
+                    decision: requestData.decision || null,
+                },
+            });
+            if (tracking.lastLoadRequest?.isPending) {
+                tracking.lastLoadRequest = undefined;
+            }
+            await applyResponse(response);
         },
         destroy() {
+            tracking.applyCount = undefined;
+            tracking.lastLoadRequest = undefined;
             removeListener();
             tracking.stateListenerRemovers.forEach((remove) => remove());
             getObjectTypedValues(tracking.stops).forEach((stops) => {

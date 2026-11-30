@@ -1,21 +1,80 @@
 import {type AppContext, defineAppElement} from '@agent-storm/core/frontend';
-import {css, html, listen, nothing} from 'element-vir';
+import {assertWrap} from '@augment-vir/assert';
+import {colorCss} from '@electrovir/color';
+import {type AnyDuration} from 'date-vir';
+import {css, html, listen, nothing, onDomCreated} from 'element-vir';
+import {themeDefaultKey} from 'theme-vir';
 import {
+    createSizedIcon,
     LucideMenuIcon,
     LucideSettingsIcon,
+    LucideXIcon,
     tooltip,
     ViraButton,
     ViraColorVariant,
     ViraEmphasis,
-    ViraModal,
+    viraShadows,
     ViraSize,
+    ViraTabs,
+    viraTheme,
 } from 'vira';
+import {listenToDrawerSwipes} from '../../util/drawer-swipes.js';
 import {VirMainTabs} from './vir-main-tabs.element.js';
+
+const slideDuration = {
+    milliseconds: 250,
+} as const satisfies AnyDuration;
+const closedTransform = 'translateX(-100%)';
+/** Paired with `ViraSize.Large` so the tap target lands near Apple's recommended 44px. */
+const closeIcon = createSizedIcon(LucideXIcon, 24);
+const settingsIcon = createSizedIcon(LucideSettingsIcon, 24);
+
+function findPanel(dialog: Readonly<HTMLDialogElement>) {
+    return assertWrap.instanceOf(dialog.firstElementChild, HTMLElement);
+}
+
+/** Pins the drawer with `visibleWidth` pixels on screen, following a finger instead of animating. */
+function holdDrawer({
+    dialog,
+    visibleWidth,
+}: Readonly<{dialog: HTMLDialogElement; visibleWidth: number}>) {
+    const panel = findPanel(dialog);
+    panel.style.transition = 'none';
+    panel.style.transform = `translateX(calc(${visibleWidth}px - 100%))`;
+    if (!dialog.open) {
+        dialog.showModal();
+    }
+}
+
+/** Slides the drawer fully open or closed from wherever it sits now. */
+function slideDrawer({dialog, isOpen}: Readonly<{dialog: HTMLDialogElement; isOpen: boolean}>) {
+    const panel = findPanel(dialog);
+    if (isOpen && !dialog.open) {
+        holdDrawer({
+            dialog,
+            visibleWidth: 0,
+        });
+        /** Forces a layout so the drawer slides in from off screen instead of appearing in place. */
+        panel.getBoundingClientRect();
+    }
+    panel.style.transition = '';
+    panel.style.transform = isOpen ? '' : closedTransform;
+    if (!isOpen) {
+        setTimeout(() => {
+            /** A tap or swipe may have pulled it back out mid-slide. */
+            if (panel.style.transform === closedTransform) {
+                dialog.close();
+            }
+        }, slideDuration.milliseconds);
+    }
+}
 
 /**
  * Mobile's stand-in for the docked tab strip and sidebar: a hamburger button that opens them in a
- * modal, beside a gear button that opens Settings. Picking a folder or pull request, or opening
- * Settings, closes the modal.
+ * full-screen drawer, beside a gear button that opens Settings. The drawer also follows a swipe in
+ * from the screen's left edge, and a leftward swipe closes it. Picking a folder or pull request, or
+ * opening Settings, closes the drawer. While the route selects nothing in an activity with a
+ * sidebar, the drawer's contents fill the screen in place of the stage, with no way to close them.
  */
 export const VirMobileSidebar = defineAppElement<{
     context: AppContext;
@@ -27,10 +86,14 @@ export const VirMobileSidebar = defineAppElement<{
     tagName: 'vir-mobile-sidebar',
     state() {
         return {
-            isOpen: false,
+            dialogElement: undefined as HTMLDialogElement | undefined,
+            removeSwipeListeners: undefined as (() => void) | undefined,
             /** Activities shown so far, so each sidebar only loads once it's needed. */
             shownActivityIds: [] as ReadonlyArray<string>,
         };
+    },
+    cleanup({state}) {
+        state.removeSwipeListeners?.();
     },
     styles: css`
         :host {
@@ -42,17 +105,71 @@ export const VirMobileSidebar = defineAppElement<{
             z-index: 2;
         }
 
-        /*
-         * ViraModal's body slot is content-sized (no defined height), so we hand it explicit
-         * dimensions here. Height clamps to a viewport-fraction so the sidebar's flex children
-         * (header + scrollable list) have something to grow into instead of collapsing to 0.
-         */
-        .content {
+        /* The same box as vir-app's, so the drawer covers exactly the keyboard-free app area. */
+        dialog {
+            position: fixed;
+            top: var(--app-viewport-offset-top, 0px);
+            right: auto;
+            bottom: auto;
+            left: 0;
+            box-sizing: border-box;
             width: 100%;
-            height: 70dvh;
-            max-height: 600px;
+            max-width: none;
+            height: var(--app-viewport-height, 100dvh);
+            max-height: none;
+            margin: 0;
+            padding: 0;
+            border: none;
+            overflow: hidden;
+            background: transparent;
+            color: inherit;
+            /* Safari focuses the dialog itself when it opens. */
+            outline: none;
+
+            &[open],
+            &[data-inline] {
+                display: flex;
+            }
+
+            /* Closing the drawer leaves its off-screen transform inline on the panel. */
+            &[data-inline] > .panel {
+                transform: none !important;
+                transition: none;
+            }
+
+            &::backdrop {
+                background: transparent;
+            }
+        }
+
+        .panel {
             display: flex;
             flex-direction: column;
+            flex-grow: 1;
+            min-width: 0;
+            min-height: 0;
+            ${colorCss(viraTheme.colors[themeDefaultKey])}
+            ${viraShadows.modal}
+            transition: transform ${slideDuration.milliseconds}ms cubic-bezier(0.2, 0, 0, 1);
+        }
+
+        .header {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            padding: 8px 8px 8px 16px;
+
+            & h1 {
+                margin: 0;
+                font-size: 20px;
+            }
+        }
+
+        ${VirMainTabs} {
+            ${ViraTabs.cssVars['vira-tabs-font-size'].name}: 15px;
+            ${ViraTabs.cssVars['vira-tabs-tab-padding-block'].name}: 12px;
         }
 
         .sidebar {
@@ -83,63 +200,133 @@ export const VirMobileSidebar = defineAppElement<{
                 ],
             });
         }
-        const title =
-            inputs.context.activities.find((activity) => activity.id === activityId)
-                ?.mobileMenuTitle || '';
+        const currentActivity = inputs.context.activities.find(
+            (activity) => activity.id === activityId,
+        );
+        const title = currentActivity?.mobileMenuTitle || '';
+        /** The stage would only show a placeholder asking for a pick from this sidebar. */
+        const isInline = !!currentActivity?.sidebar && !inputs.subPaths.length;
 
-        function close() {
-            updateState({
-                isOpen: false,
-            });
+        function setOpen(isOpen: boolean) {
+            if (state.dialogElement) {
+                slideDrawer({
+                    dialog: state.dialogElement,
+                    isOpen,
+                });
+            }
         }
 
-        /** Selecting anything in the modal, or opening Settings from it, closes it. */
+        /** Selecting anything in the drawer, or opening Settings from it, closes it. */
         const context: AppContext = {
             ...inputs.context,
             navigate(paths) {
-                close();
+                setOpen(false);
                 inputs.context.navigate(paths);
             },
             openSettings(target) {
-                close();
+                setOpen(false);
                 inputs.context.openSettings(target);
             },
         };
 
         return html`
-            <${ViraButton.assign({
-                icon: LucideMenuIcon,
-                buttonSize: ViraSize.Small,
-                buttonEmphasis: ViraEmphasis.Subtle,
-                color: ViraColorVariant.Neutral,
-            })}
-                ${tooltip(`Open ${title.toLowerCase()}`)}
-                ${listen('click', () => {
+            ${isInline
+                ? nothing
+                : html`
+                      <${ViraButton.assign({
+                          icon: LucideMenuIcon,
+                          buttonSize: ViraSize.Small,
+                          buttonEmphasis: ViraEmphasis.Subtle,
+                          color: ViraColorVariant.Neutral,
+                      })}
+                          ${tooltip(`Open ${title.toLowerCase()}`)}
+                          ${listen('click', () => {
+                              setOpen(true);
+                          })}
+                      ></${ViraButton}>
+                      <${ViraButton.assign({
+                          icon: LucideSettingsIcon,
+                          buttonSize: ViraSize.Small,
+                          buttonEmphasis: ViraEmphasis.Subtle,
+                          color: ViraColorVariant.Neutral,
+                      })}
+                          ${tooltip('Open settings')}
+                          ${listen('click', () => {
+                              inputs.context.openSettings(undefined);
+                          })}
+                      ></${ViraButton}>
+                  `}
+            <dialog
+                ?data-inline=${isInline}
+                ${onDomCreated((element) => {
+                    const dialog = assertWrap.instanceOf(element, HTMLDialogElement);
                     updateState({
-                        isOpen: true,
+                        dialogElement: dialog,
+                        removeSwipeListeners: listenToDrawerSwipes({
+                            isOpen() {
+                                return (
+                                    dialog.open &&
+                                    findPanel(dialog).style.transform !== closedTransform
+                                );
+                            },
+                            onDragMove(visibleWidth) {
+                                if (dialog.hasAttribute('data-inline')) {
+                                    return;
+                                }
+                                holdDrawer({
+                                    dialog,
+                                    visibleWidth,
+                                });
+                            },
+                            onDragEnd(isOpen) {
+                                if (dialog.hasAttribute('data-inline')) {
+                                    return;
+                                }
+                                slideDrawer({
+                                    dialog,
+                                    isOpen,
+                                });
+                            },
+                        }),
                     });
                 })}
-            ></${ViraButton}>
-            <${ViraButton.assign({
-                icon: LucideSettingsIcon,
-                buttonSize: ViraSize.Small,
-                buttonEmphasis: ViraEmphasis.Subtle,
-                color: ViraColorVariant.Neutral,
-            })}
-                ${tooltip('Open settings')}
-                ${listen('click', () => {
-                    inputs.context.openSettings(undefined);
+                ${listen('cancel', (event) => {
+                    /** Escape slides the drawer out instead of making it vanish. */
+                    event.preventDefault();
+                    setOpen(false);
                 })}
-            ></${ViraButton}>
-            <${ViraModal.assign({
-                open: state.isOpen,
-                modalTitle: title,
-                isMobileSize: true,
-                noContentPadding: true,
-            })}
-                ${listen(ViraModal.events.modalClose, close)}
             >
-                <div class="content">
+                <div class="panel">
+                    <div class="header">
+                        <h1>${title}</h1>
+                        ${isInline
+                            ? html`
+                                  <${ViraButton.assign({
+                                      icon: settingsIcon,
+                                      buttonSize: ViraSize.Large,
+                                      buttonEmphasis: ViraEmphasis.Subtle,
+                                      color: ViraColorVariant.Neutral,
+                                  })}
+                                      aria-label="Open settings"
+                                      ${listen('click', () => {
+                                          inputs.context.openSettings(undefined);
+                                      })}
+                                  ></${ViraButton}>
+                              `
+                            : html`
+                                  <${ViraButton.assign({
+                                      icon: closeIcon,
+                                      buttonSize: ViraSize.Large,
+                                      buttonEmphasis: ViraEmphasis.Subtle,
+                                      color: ViraColorVariant.Neutral,
+                                  })}
+                                      aria-label="Close"
+                                      ${listen('click', () => {
+                                          setOpen(false);
+                                      })}
+                                  ></${ViraButton}>
+                              `}
+                    </div>
                     <${VirMainTabs.assign({
                         context,
                         activityId,
@@ -172,7 +359,7 @@ export const VirMobileSidebar = defineAppElement<{
                         `;
                     })}
                 </div>
-            </${ViraModal}>
+            </dialog>
         `;
     },
 });

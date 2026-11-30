@@ -1,5 +1,6 @@
 import {
     type AnyPluginApiDefinition,
+    buildPluginOnboardingStepId,
     type pluginEventsWebSocket,
     type PublicUser,
 } from '@agent-storm/common';
@@ -10,7 +11,13 @@ import {
     type RunningPluginServer,
 } from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, log, mapObjectValues, type MaybePromise} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getObjectTypedEntries,
+    log,
+    mapObjectValues,
+    type MaybePromise,
+} from '@augment-vir/common';
 import {type WebSocketHostMessageType} from '@rest-vir/api';
 import {tracePerfSpan} from 'agent-storm-util';
 import {mkdir} from 'node:fs/promises';
@@ -362,6 +369,37 @@ export async function startPluginServers(sendEvent: SendPluginEvent) {
         void queuePluginServerSync();
     });
     await queuePluginServerSync();
+}
+
+/** Every running plugin's setup steps, once each active plugin has finished starting. */
+export async function readPluginOnboardingSteps() {
+    await pluginServers.sync;
+    const stepsByPlugin = await Promise.all(
+        getObjectTypedEntries(pluginServers.starts).map(
+            async ([
+                pluginId,
+                start,
+            ]) => {
+                return getObjectTypedEntries(
+                    (await start.running).server?.onboardingSteps || {},
+                ).map(
+                    ([
+                        name,
+                        step,
+                    ]) => {
+                        return {
+                            id: buildPluginOnboardingStepId({
+                                pluginId,
+                                name,
+                            }),
+                            isDone: step.isDone,
+                        };
+                    },
+                );
+            },
+        ),
+    );
+    return stepsByPlugin.flat();
 }
 
 /** Stops every plugin's server part, for the app shutting down. */

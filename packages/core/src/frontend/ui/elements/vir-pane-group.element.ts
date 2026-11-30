@@ -203,33 +203,6 @@ export const VirPaneGroup = defineAppElement<{
             height: 100%;
         }
 
-        /*
-         * Mobile-only strip naming the active folder. It has to fully contain
-         * vir-mobile-sidebar's absolutely-positioned hamburger and gear (6px inset on two 24px buttons
-         * 16px apart), so the tab strip below it stays clear of them. The symmetric horizontal padding
-         * keeps the name centered while clearing them.
-         */
-        .folder-name-bar {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            box-sizing: border-box;
-            min-height: 32px;
-            padding: 0 74px;
-            border-bottom: 1px solid
-                ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
-        }
-
-        .folder-name-label {
-            min-width: 0;
-            overflow: hidden;
-            white-space: nowrap;
-            text-overflow: ellipsis;
-            font-size: 12px;
-            font-weight: 600;
-            color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
-        }
-
         .session-error {
             padding: 2px 6px;
             color: ${viraThemeByKeys.red.foreground.body.foreground.value};
@@ -267,15 +240,6 @@ export const VirPaneGroup = defineAppElement<{
             watchSessionId: info?.watchMode.sessionId || '',
         });
 
-        const folderNameBar = isMobile
-            ? html`
-                  <div class="folder-name-bar" ${tooltip(inputs.folder)}>
-                      <span class="folder-name-label">
-                          ${inputs.folder.split('/').findLast(Boolean) || inputs.folder}
-                      </span>
-                  </div>
-              `
-            : nothing;
         const errorLine = sessionError
             ? html`
                   <div class="session-error" role="alert">${sessionError}</div>
@@ -289,7 +253,7 @@ export const VirPaneGroup = defineAppElement<{
         const sharedLayout = uiLayout.value.layout?.tabLayouts[layoutKey];
         if (!sessions || !uiLayout.value.layout) {
             return html`
-                ${folderNameBar} ${errorLine}
+                ${errorLine}
             `;
         }
 
@@ -324,7 +288,7 @@ export const VirPaneGroup = defineAppElement<{
         if (!baseLayout && unloadedPaneIds.length) {
             inputs.context.plugins.requestContributions(unloadedPaneIds);
             return html`
-                ${folderNameBar} ${errorLine}
+                ${errorLine}
             `;
         }
         const initialLayout =
@@ -838,7 +802,7 @@ export const VirPaneGroup = defineAppElement<{
             });
 
         return html`
-            ${folderNameBar} ${errorLine}
+            ${errorLine}
             <${VirTabHost.assign({
                 layout,
                 tabs: typedObjectFromEntries(

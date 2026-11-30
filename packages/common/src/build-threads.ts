@@ -206,6 +206,9 @@ export type BuildServerExports = Readonly<{
                 /** Generated from `text` when unset. */
                 title: string;
                 effort: ReasoningEffort;
+                speedTier: string;
+                /** Unset for the folder's default, then the global default. */
+                authMethodId: string;
                 /** Runs the thread in this folder while it stays grouped under `cwd`. */
                 workingDirectory: string;
                 /**
@@ -218,8 +221,9 @@ export type BuildServerExports = Readonly<{
     ): Promise<PluginThread>;
     /**
      * Sends `text` to a thread `startPluginThread` started, first moving it onto `model`, `effort`,
-     * and `runtimeMode` on its provider when they changed. Its folder and `env` stay as they were
-     * when it started. Undefined, without sending, for a thread that is archived or never existed.
+     * `speedTier`, `authMethodId`, and `runtimeMode` on its provider when they changed. Its folder
+     * and `env` stay as they were when it started. Undefined, without sending, for a thread that is
+     * archived or never existed.
      */
     continuePluginThread(
         params: Readonly<
@@ -232,6 +236,9 @@ export type BuildServerExports = Readonly<{
                 isUnattended: boolean;
             } & PartialWithUndefined<{
                 effort: ReasoningEffort;
+                speedTier: string;
+                /** Unset for the folder's default, then the global default. */
+                authMethodId: string;
             }>
         >,
     ): Promise<PluginThread | undefined>;

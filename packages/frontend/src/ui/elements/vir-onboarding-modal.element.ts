@@ -1,12 +1,22 @@
 import {
     addRepoEndpoint,
     checkPathEndpoint,
+    coreEventsApi,
+    type GitHubLogin,
+    githubLoginEndpoint,
     onboardingEndpoint,
     type OnboardingStatus,
+    OnboardingStep,
     startAtLoginEndpoint,
 } from '@agent-storm/common';
-import {type AppContext, defineAppElement, fetchApi} from '@agent-storm/core/frontend';
-import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
+import {
+    type AppContext,
+    createPluginApiClient,
+    defineAppElement,
+    fetchApi,
+} from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
+import {extractErrorMessage, wait} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, type HtmlInterpolation, listen, nothing} from 'element-vir';
 import {
@@ -14,64 +24,14 @@ import {
     ViraColorVariant,
     ViraEmphasis,
     ViraInput,
+    ViraLink,
     ViraModal,
     viraThemeByKeys,
 } from 'vira';
 
-enum OnboardingStep {
-    Folders = 'folders',
-    GitHub = 'github',
-    StartAtLogin = 'start-at-login',
-}
-
-type StepParams = Readonly<{
-    status: Readonly<OnboardingStatus>;
-    repoPaths: ReadonlyArray<string>;
-}>;
-
-/** The screens, in order. A screen that isn't available here is left out. */
-const onboardingSteps: Readonly<
-    Record<
-        OnboardingStep,
-        Readonly<{
-            title: string;
-            isAvailable(status: Readonly<OnboardingStatus>): boolean;
-            isDone(params: StepParams): boolean;
-        }>
-    >
-> = {
-    [OnboardingStep.Folders]: {
-        title: 'Add your repos',
-        isAvailable() {
-            return true;
-        },
-        isDone({repoPaths}) {
-            return !!repoPaths.length;
-        },
-    },
-    [OnboardingStep.GitHub]: {
-        title: 'Connect GitHub',
-        isAvailable() {
-            return true;
-        },
-        isDone({status}) {
-            return status.isGitHubConnected;
-        },
-    },
-    [OnboardingStep.StartAtLogin]: {
-        title: 'Start at login',
-        isAvailable(status) {
-            return status.canStartAtLogin;
-        },
-        isDone({status}) {
-            return status.isStartAtLoginEnabled;
-        },
-    },
-};
-
 /**
- * First-run setup, one screen per step. It opens on its own only until it's finished or skipped,
- * and only while no repo is saved, so existing setups never see it.
+ * First-run setup, one screen per step. It opens on its own with the steps the server lists as
+ * pending, so a step added later opens it with just that step for installs that finished the rest.
  */
 export const VirOnboardingModal = defineAppElement<{
     context: AppContext;
@@ -80,12 +40,20 @@ export const VirOnboardingModal = defineAppElement<{
     state() {
         return {
             status: undefined as OnboardingStatus | undefined,
+            /**
+             * The pending steps when setup opened. Finishing a step drops it from the server's
+             * list, and the screens stay put.
+             */
+            steps: [] as string[],
             isOpen: false,
             stepIndex: 0,
             repoPaths: [] as ReadonlyArray<string>,
             folderPath: '',
+            /** The running `gh auth login`, while the user enters its code. */
+            githubLogin: undefined as GitHubLogin | undefined,
             isBusy: false,
             error: '',
+            removeFinishedListener: undefined as (() => Promise<void>) | undefined,
         };
     },
     styles: css`
@@ -139,6 +107,13 @@ export const VirOnboardingModal = defineAppElement<{
             word-break: break-all;
         }
 
+        .device-code {
+            font-family: monospace;
+            font-size: 24px;
+            letter-spacing: 2px;
+            user-select: all;
+        }
+
         .footer {
             display: flex;
             align-items: center;
@@ -149,34 +124,52 @@ export const VirOnboardingModal = defineAppElement<{
             }
         }
     `,
-    init({updateState}) {
+    init({state, updateState}) {
         async function loadStatus() {
             try {
                 const status = await fetchApi(onboardingEndpoint, HttpMethod.Get);
                 updateState({
                     status,
-                    isOpen: status.shouldShowOnboarding,
+                    steps: status.pendingSteps,
+                    isOpen: !!status.pendingSteps.length,
                 });
             } catch {
                 /** Without its status, setup just doesn't open. Settings still offers each step. */
             }
         }
         void loadStatus();
+        updateState({
+            /** So setup closed in one window doesn't stay open, asking again, in the others. */
+            removeFinishedListener: createPluginApiClient(coreEventsApi).listen(
+                'onboardingFinished',
+                async ({steps}) => {
+                    if (!state.isOpen) {
+                        return;
+                    } else if (state.steps.every((step) => steps.includes(step))) {
+                        updateState({
+                            isOpen: false,
+                        });
+                        return;
+                    }
+                    try {
+                        updateState({
+                            status: await fetchApi(onboardingEndpoint, HttpMethod.Get),
+                        });
+                    } catch {
+                        /** The steps finished elsewhere just keep their Skip until the next load. */
+                    }
+                },
+            ),
+        });
+    },
+    cleanup({state}) {
+        void state.removeFinishedListener?.();
     },
     render({inputs, state, updateState}) {
         const status = state.status;
         if (!status) {
             return nothing;
         }
-        const steps = getEnumValues(OnboardingStep).filter((step) => {
-            return onboardingSteps[step].isAvailable(status);
-        });
-        const step = steps[state.stepIndex] ?? OnboardingStep.Folders;
-        const isLastStep = state.stepIndex >= steps.length - 1;
-        const isStepDone = onboardingSteps[step].isDone({
-            status,
-            repoPaths: state.repoPaths,
-        });
 
         async function runAction(action: () => Promise<OnboardingStatus | undefined>) {
             if (state.isBusy) {
@@ -204,14 +197,8 @@ export const VirOnboardingModal = defineAppElement<{
             }
         }
 
-        async function finish() {
-            await runAction(async () => {
-                const updatedStatus = await fetchApi(onboardingEndpoint, HttpMethod.Post);
-                updateState({
-                    isOpen: false,
-                });
-                return updatedStatus;
-            });
+        async function refreshStatus() {
+            await runAction(async () => await fetchApi(onboardingEndpoint, HttpMethod.Get));
         }
 
         async function addFolder() {
@@ -238,20 +225,54 @@ export const VirOnboardingModal = defineAppElement<{
                     folderPath: '',
                 });
                 await inputs.context.folderData.refresh();
-                return undefined;
+                return await fetchApi(onboardingEndpoint, HttpMethod.Get);
+            });
+        }
+
+        /**
+         * Polls the login until gh stops, then reads the status again, so a login that finished
+         * while the server restarted still counts. A failed poll, such as during a restart, is
+         * retried.
+         */
+        async function waitForGitHubLogin() {
+            await wait({
+                seconds: 2,
+            });
+            const githubLogin = await fetchApi(githubLoginEndpoint, HttpMethod.Get).catch(
+                () => undefined,
+            );
+            if (!githubLogin || (!githubLogin.isConnected && !githubLogin.errorMessage)) {
+                if (state.isOpen) {
+                    await waitForGitHubLogin();
+                }
+                return;
+            }
+            const updatedStatus = await fetchApi(onboardingEndpoint, HttpMethod.Get).catch(
+                () => undefined,
+            );
+            updateState({
+                githubLogin: undefined,
+                ...(updatedStatus
+                    ? {
+                          status: updatedStatus,
+                      }
+                    : {}),
+                error: updatedStatus?.isGitHubConnected ? '' : githubLogin.errorMessage,
             });
         }
 
         function renderActionButton({
+            isDone,
             text,
             doneText,
             action,
         }: Readonly<{
+            isDone: boolean;
             text: string;
             doneText: string;
             action: () => Promise<OnboardingStatus | undefined>;
         }>) {
-            return isStepDone
+            return isDone
                 ? html`
                       <span class="muted">${doneText}</span>
                   `
@@ -270,91 +291,194 @@ export const VirOnboardingModal = defineAppElement<{
                   `;
         }
 
-        const stepContent: Readonly<Record<OnboardingStep, () => HtmlInterpolation>> = {
-            [OnboardingStep.Folders]() {
-                return html`
-                    <p>
-                        Add the git repos you work in. Each one gets its own terminals in the
-                        sidebar, where you can add more later.
-                    </p>
-                    ${state.repoPaths.length
-                        ? html`
-                              <ul>
-                                  ${state.repoPaths.map((repoPath) => {
-                                      return html`
-                                          <li>${repoPath}</li>
-                                      `;
-                                  })}
-                              </ul>
-                          `
-                        : nothing}
-                    <div class="row">
-                        <${ViraInput.assign({
-                            value: state.folderPath,
-                            placeholder: '~/repos/my-project',
-                        })}
-                            ${listen(ViraInput.events.valueChange, (event) => {
-                                updateState({
-                                    folderPath: event.detail,
+        const coreSteps: Readonly<
+            Record<
+                OnboardingStep,
+                Readonly<{
+                    title: string;
+                    render(isDone: boolean): HtmlInterpolation;
+                }>
+            >
+        > = {
+            [OnboardingStep.Folders]: {
+                title: 'Add your repos',
+                render() {
+                    return html`
+                        <p>
+                            Add the git repos you work in. Each one gets its own terminals in the
+                            sidebar, where you can add more later.
+                        </p>
+                        ${state.repoPaths.length
+                            ? html`
+                                  <ul>
+                                      ${state.repoPaths.map((repoPath) => {
+                                          return html`
+                                              <li>${repoPath}</li>
+                                          `;
+                                      })}
+                                  </ul>
+                              `
+                            : nothing}
+                        <div class="row">
+                            <${ViraInput.assign({
+                                value: state.folderPath,
+                                placeholder: '~/repos/my-project',
+                            })}
+                                ${listen(ViraInput.events.valueChange, (event) => {
+                                    updateState({
+                                        folderPath: event.detail,
+                                    });
+                                })}
+                                ${listen('keydown', async (event) => {
+                                    if (event.key === 'Enter') {
+                                        await addFolder();
+                                    }
+                                })}
+                            ></${ViraInput}>
+                            <${ViraButton.assign({
+                                text: 'Add',
+                                color: ViraColorVariant.Brand,
+                                isDisabled: state.isBusy || !state.folderPath.trim(),
+                            })}
+                                ${listen('click', addFolder)}
+                            ></${ViraButton}>
+                        </div>
+                    `;
+                },
+            },
+            [OnboardingStep.GitHub]: {
+                title: 'Connect GitHub',
+                render(isDone) {
+                    return html`
+                        <p>Agent Storm shows pull requests and reviews through the GitHub CLI.</p>
+                        ${state.githubLogin && !isDone
+                            ? html`
+                                  <p>
+                                      Open GitHub on any device and enter this code. Setup continues
+                                      once GitHub approves it.
+                                  </p>
+                                  <span class="device-code">${state.githubLogin.userCode}</span>
+                                  <div>
+                                      <${ViraLink.assign({
+                                          link: {
+                                              url: state.githubLogin.verificationUrl,
+                                              newTab: true,
+                                          },
+                                      })}>
+                                          Open GitHub
+                                      </${ViraLink}>
+                                  </div>
+                              `
+                            : renderActionButton({
+                                  isDone,
+                                  text: 'Log in to GitHub',
+                                  doneText: 'GitHub is connected.',
+                                  async action() {
+                                      const githubLogin = await fetchApi(
+                                          githubLoginEndpoint,
+                                          HttpMethod.Post,
+                                      );
+                                      if (githubLogin.errorMessage) {
+                                          throw new Error(githubLogin.errorMessage);
+                                      } else if (githubLogin.isConnected) {
+                                          return await fetchApi(onboardingEndpoint, HttpMethod.Get);
+                                      }
+                                      updateState({
+                                          githubLogin,
+                                      });
+                                      /** Not awaited, so the rest of setup stays usable meanwhile. */
+                                      void waitForGitHubLogin();
+                                      return undefined;
+                                  },
+                              })}
+                    `;
+                },
+            },
+            [OnboardingStep.StartAtLogin]: {
+                title: 'Start at login',
+                render(isDone) {
+                    return html`
+                        <p>
+                            Start Agent Storm in the background when you log in, so it's already
+                            running when you open it. You can turn this off in Settings.
+                        </p>
+                        ${renderActionButton({
+                            isDone,
+                            text: 'Turn on',
+                            doneText: 'Agent Storm starts at login.',
+                            async action() {
+                                return await fetchApi(startAtLoginEndpoint, HttpMethod.Post, {
+                                    requestData: {
+                                        isEnabled: true,
+                                    },
                                 });
-                            })}
-                            ${listen('keydown', async (event) => {
-                                if (event.key === 'Enter') {
-                                    await addFolder();
-                                }
-                            })}
-                        ></${ViraInput}>
-                        <${ViraButton.assign({
-                            text: 'Add',
-                            color: ViraColorVariant.Brand,
-                            isDisabled: state.isBusy || !state.folderPath.trim(),
+                            },
                         })}
-                            ${listen('click', addFolder)}
-                        ></${ViraButton}>
-                    </div>
-                `;
-            },
-            [OnboardingStep.GitHub]() {
-                return html`
-                    <p>Agent Storm shows pull requests and reviews through the GitHub CLI.</p>
-                    ${status.isGitHubConnected
-                        ? nothing
-                        : html`
-                              <p>
-                                  Run
-                                  <code>gh auth login</code>
-                                  in a terminal, then check again.
-                              </p>
-                          `}
-                    ${renderActionButton({
-                        text: 'Check again',
-                        doneText: 'GitHub is connected.',
-                        async action() {
-                            return await fetchApi(onboardingEndpoint, HttpMethod.Get);
-                        },
-                    })}
-                `;
-            },
-            [OnboardingStep.StartAtLogin]() {
-                return html`
-                    <p>
-                        Start Agent Storm in the background when you log in, so it's already running
-                        when you open it. You can turn this off in Settings.
-                    </p>
-                    ${renderActionButton({
-                        text: 'Turn on',
-                        doneText: 'Agent Storm starts at login.',
-                        async action() {
-                            return await fetchApi(startAtLoginEndpoint, HttpMethod.Post, {
-                                requestData: {
-                                    isEnabled: true,
-                                },
-                            });
-                        },
-                    })}
-                `;
+                    `;
+                },
             },
         };
+
+        /**
+         * A plugin's step waits for its plugin's browser part to load, and is left for next time if
+         * it never does. The server lists plugin steps after core's, so one showing up late doesn't
+         * move the current screen.
+         */
+        const steps = state.steps.flatMap((stepId) => {
+            if (check.isEnumValue(stepId, OnboardingStep)) {
+                return [
+                    {
+                        id: stepId,
+                        ...coreSteps[stepId],
+                    },
+                ];
+            }
+            const pluginStep = inputs.context.onboardingSteps.find((step) => step.id === stepId);
+            return pluginStep
+                ? [
+                      {
+                          id: stepId,
+                          title: pluginStep.title,
+                          render(isDone: boolean): HtmlInterpolation {
+                              return html`
+                                  ${isDone && !pluginStep.showsScreenWhenDone
+                                      ? nothing
+                                      : pluginStep.render({
+                                            context: inputs.context,
+                                            refreshStatus,
+                                        })}
+                                  ${isDone
+                                      ? html`
+                                            <span class="muted">${pluginStep.doneText}</span>
+                                        `
+                                      : nothing}
+                              `;
+                          },
+                      },
+                  ]
+                : [];
+        });
+        const step = steps[state.stepIndex];
+        if (!step) {
+            return nothing;
+        }
+        const isLastStep = state.stepIndex >= steps.length - 1;
+        /** Finishing a step drops it from the server's list, which turns its Skip into Next. */
+        const isStepDone = !status.pendingSteps.includes(step.id);
+
+        async function finish() {
+            await runAction(async () => {
+                const updatedStatus = await fetchApi(onboardingEndpoint, HttpMethod.Post, {
+                    requestData: {
+                        steps: steps.map((shownStep) => shownStep.id),
+                    },
+                });
+                updateState({
+                    isOpen: false,
+                });
+                return updatedStatus;
+            });
+        }
 
         return html`
             <${ViraModal.assign({
@@ -375,8 +499,8 @@ export const VirOnboardingModal = defineAppElement<{
             >
                 <div class="body">
                     <span class="step-count">Step ${state.stepIndex + 1} of ${steps.length}</span>
-                    <h3>${onboardingSteps[step].title}</h3>
-                    ${stepContent[step]()}
+                    <h3>${step.title}</h3>
+                    ${step.render(isStepDone)}
                     ${state.error
                         ? html`
                               <span class="error">${state.error}</span>

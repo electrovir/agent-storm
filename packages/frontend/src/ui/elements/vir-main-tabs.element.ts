@@ -10,9 +10,15 @@ import {
     resolveTabState,
     sidebarContextMenuOffset,
     trackPointerDrag,
+    type AnyPaneDefinition,
     type AppContext,
 } from '@agent-storm/core/frontend';
-import {getEnumValues, getObjectTypedEntries, getObjectTypedValues} from '@augment-vir/common';
+import {
+    getEnumValues,
+    getObjectTypedEntries,
+    getObjectTypedValues,
+    getOrSetFromMap,
+} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {type FullSpaRoute} from 'spa-router-vir';
 import {
@@ -55,6 +61,7 @@ const attentionIcons: Record<PaneAttention, ViraIconSvg> = {
 
 /** What each saved pane group tab waits on the user for, with its group's scope. */
 function listPaneAttentions(context: AppContext) {
+    const panesByKind = new Map<string, AnyPaneDefinition | undefined>();
     return getObjectTypedEntries(context.uiLayout.value.layout?.tabLayouts || {}).flatMap(
         ([
             key,
@@ -62,7 +69,9 @@ function listPaneAttentions(context: AppContext) {
         ]) => {
             const {scope} = parsePaneGroupKey(key);
             return getObjectTypedValues(layout.tabs).map((paneTab) => {
-                const pane = context.panes.find((entry) => entry.id === paneTab.kind);
+                const pane = getOrSetFromMap(panesByKind, paneTab.kind, () => {
+                    return context.panes.find((entry) => entry.id === paneTab.kind);
+                });
                 return {
                     scope,
                     attention: pane?.findAttention?.({
@@ -115,6 +124,14 @@ export const VirMainTabs = defineAppElement<{
 
         :host(:not([data-horizontal])) {
             flex-direction: column;
+        }
+
+        :host([data-horizontal]) {
+            /**
+             * ViraTabs measures its tabs with a hidden, absolutely positioned copy of the full row,
+             * which otherwise widens the mobile modal's scrolling body.
+             */
+            overflow-x: clip;
         }
 
         .tabs {

@@ -6,7 +6,8 @@ import {
 } from '@agent-storm/config';
 import {assertWrap, check} from '@augment-vir/assert';
 import {extractErrorMessage, omitObjectKeys} from '@augment-vir/common';
-import {normalizePath} from 'agent-storm-util';
+import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
+import {normalizePath, runCommand} from 'agent-storm-util';
 import {
     ConfigFileType,
     deduceFileType,
@@ -19,7 +20,7 @@ import {convertDuration, type AnyDuration} from 'date-vir';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {dirname} from 'node:path';
+import {dirname, extname, isAbsolute, join} from 'node:path';
 import {assertValidShape} from 'object-shape-tester';
 import {loadAppState, updateAppState} from './app-state.js';
 
@@ -246,7 +247,14 @@ export async function loadFolderSettings(folder: string): Promise<AgentStormConf
         readAtMs: Date.now(),
         folderLayers,
     });
-    return await folderLayers;
+    try {
+        return await folderLayers;
+    } catch (error) {
+        if (folderSettingsCache.get(key)?.folderLayers === folderLayers) {
+            folderSettingsCache.delete(key);
+        }
+        throw error;
+    }
 }
 
 /**
@@ -285,4 +293,56 @@ export async function saveFolderSettingsApproval({
         };
     });
     folderSettingsCache.clear();
+}
+
+/** `code` isn't on the PATH of every Mac install, so macOS opens VS Code by its bundle id. */
+const editorOpenCommands: Readonly<
+    Record<
+        OperatingSystem,
+        [
+            string,
+            ...string[],
+        ]
+    >
+> = {
+    [OperatingSystem.Mac]: [
+        'open',
+        '-b',
+        'com.microsoft.VSCode',
+    ],
+    [OperatingSystem.Linux]: [
+        'code',
+    ],
+    [OperatingSystem.Windows]: [
+        'cmd',
+        '/c',
+        'code',
+    ],
+};
+
+/** Opens the settings file at `path` in VS Code. Rejects any path not named like a settings file. */
+export async function openFolderSettingsFile(path: string) {
+    if (
+        !isAbsolute(path) ||
+        !deduceFileType(path) ||
+        path !== join(dirname(dirname(path)), agentStormConfigBaseName) + extname(path)
+    ) {
+        throw new Error(`'${path}' is not an Agent Storm settings file.`);
+    }
+    const [
+        command,
+        ...args
+    ] = editorOpenCommands[currentOperatingSystem];
+    await runCommand(
+        command,
+        [
+            ...args,
+            path,
+        ],
+        {
+            timeout: {
+                seconds: 30,
+            },
+        },
+    );
 }

@@ -60,9 +60,16 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
         return connection === pluginEvents.connectionCount;
     }
     try {
+        const csrfToken = await ensureLoggedIn();
+        if (!isCurrent()) {
+            return undefined;
+        } else if (!pluginEvents.listeners.length) {
+            pluginEvents.socket = undefined;
+            return undefined;
+        }
         const socket = await client.connectWebSocket(pluginEventsWebSocket, {
             protocols: [
-                await ensureLoggedIn(),
+                csrfToken,
             ],
             listeners: {
                 message({message}) {

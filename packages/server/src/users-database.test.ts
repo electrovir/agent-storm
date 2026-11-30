@@ -163,13 +163,20 @@ describe(createUserStore.name, () => {
                 userId: member.id,
                 onlyShowRecent: true,
             });
+            const allOnlyShowRecent = await store.doAllActiveUsersOnlyShowRecent();
+            await store.setOnlyShowRecent({
+                userId: member.id,
+                onlyShowRecent: false,
+            });
+            await store.deactivateUser(member.id);
 
             assert.deepEquals(
                 {
                     noAccounts,
                     oldestAdmin: await store.findOldestActiveAdmin(),
                     adminOnly,
-                    allOnlyShowRecent: await store.doAllActiveUsersOnlyShowRecent(),
+                    allOnlyShowRecent,
+                    onlyShowRecentAfterDeactivation: await store.doAllActiveUsersOnlyShowRecent(),
                 },
                 {
                     noAccounts: {
@@ -183,6 +190,7 @@ describe(createUserStore.name, () => {
                         allOnlyShowRecent: false,
                     },
                     allOnlyShowRecent: true,
+                    onlyShowRecentAfterDeactivation: true,
                 },
             );
         });

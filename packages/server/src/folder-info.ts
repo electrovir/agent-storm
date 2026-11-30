@@ -18,8 +18,10 @@ import {
     extractErrorMessage,
     filterMap,
     getEnumValues,
+    getObjectTypedEntries,
     log,
     mapEnumToObject,
+    pickObjectKeys,
     PromiseQueue,
     removeDuplicates,
     wait,
@@ -47,12 +49,7 @@ import {
     repoPrCache,
 } from './branch-prs.js';
 import {folderInfoCachePath, githubCachePath} from './file-paths.js';
-import {
-    ActivityKind,
-    addRepoActivity,
-    readActivityAtMs,
-    readFolderLastActivityAtMs,
-} from './folder-activity.js';
+import {ActivityKind, addRepoActivity, getActivityLookup} from './folder-activity.js';
 import {
     fetchRateLimitResumeAtMs,
     fetchRepoPrs,
@@ -73,6 +70,7 @@ import {loadSettings} from './settings.js';
 import {getUserStore} from './users-database.js';
 
 type PaneStatusLookup = (folder: string, kind: PaneKind) => PaneStatus;
+type RepoActivityLookup = (repoPath: string) => number;
 
 const offWatchMode: FolderInfo['watchMode'] = {
     status: WatchModeStatus.Off,
@@ -178,8 +176,10 @@ const githubPollingState: {
               disabledUntilMs: number;
           }
         | undefined;
+    rateLimitPauseInFlight: Promise<void> | undefined;
 } = {
     autoDisable: undefined,
+    rateLimitPauseInFlight: undefined,
 };
 
 function isAutoDisabled(): boolean {
@@ -199,9 +199,13 @@ async function clearExpiredAutoDisable(): Promise<void> {
 
 async function persistAutoDisable(): Promise<void> {
     await updateAppState((state) => {
+        const githubPollingAutoDisable = githubPollingState.autoDisable ?? null;
+        if (check.deepEquals(state.githubPollingAutoDisable ?? null, githubPollingAutoDisable)) {
+            return undefined;
+        }
         return {
             ...state,
-            githubPollingAutoDisable: githubPollingState.autoDisable || null,
+            githubPollingAutoDisable,
         };
     }).catch((error: unknown) => {
         log.warning(`Failed to save GitHub polling auto-disable: ${extractErrorMessage(error)}`);
@@ -299,11 +303,18 @@ export function readGitHubPause() {
 
 /** Pauses GitHub polling until the rate limit a GitHub call outside it hit resets. */
 export async function pauseGitHubForRateLimit(message: string) {
-    markAutoDisabled({
-        reason: GitHubPollingDisableReason.RateLimited,
-        message,
-        resumeAtMs: await fetchRateLimitResumeAtMs(),
-    });
+    githubPollingState.rateLimitPauseInFlight ||= fetchRateLimitResumeAtMs()
+        .then((resumeAtMs) => {
+            markAutoDisabled({
+                reason: GitHubPollingDisableReason.RateLimited,
+                message,
+                resumeAtMs,
+            });
+        })
+        .finally(() => {
+            githubPollingState.rateLimitPauseInFlight = undefined;
+        });
+    await githubPollingState.rateLimitPauseInFlight;
 }
 
 /**
@@ -356,20 +367,41 @@ const repoPrFetchesInFlight = new Map<string, Promise<void>>();
 
 /**
  * Fetches the repos' PR maps into the cache together, so GitHub answers them in as few calls as fit
- * in a point each. A repo GitHub doesn't answer keeps its cached map.
+ * in a point each. A repo GitHub doesn't answer keeps its cached map. Branch updates received while
+ * the batch is in flight take precedence over the batch's answers for those branches.
  */
 function refreshRepoPrMaps(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
+    const prsByRepoAtStart = new Map(
+        slugs.map((slug) => {
+            const key = repoCacheKey(slug);
+            return [
+                key,
+                repoPrCache.get(key)?.prsByBranch,
+            ] as const;
+        }),
+    );
     const fetching = fetchRepoPrs(slugs)
         .then(
             (answers) => {
-                slugs.forEach((slug) => {
-                    const key = repoCacheKey(slug);
+                prsByRepoAtStart.forEach((before, key) => {
+                    const fetched = answers.get(key)?.prsByBranch;
+                    const current = repoPrCache.get(key)?.prsByBranch;
                     repoPrCache.set(key, {
                         fetchedAt: Date.now(),
                         prsByBranch:
-                            answers.get(key)?.prsByBranch ||
-                            repoPrCache.get(key)?.prsByBranch ||
-                            new Map<string, PrInfo>(),
+                            fetched && current && current !== before
+                                ? new Map([
+                                      ...fetched,
+                                      ...Array.from(current).filter(
+                                          ([
+                                              branchName,
+                                              pr,
+                                          ]) => {
+                                              return pr !== before?.get(branchName);
+                                          },
+                                      ),
+                                  ])
+                                : fetched || current || new Map<string, PrInfo>(),
                     });
                 });
                 persistGithubCache();
@@ -386,9 +418,9 @@ function refreshRepoPrMaps(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
             },
         )
         .finally(() => {
-            slugs.forEach((slug) => repoPrFetchesInFlight.delete(repoCacheKey(slug)));
+            prsByRepoAtStart.forEach((_before, key) => repoPrFetchesInFlight.delete(key));
         });
-    slugs.forEach((slug) => repoPrFetchesInFlight.set(repoCacheKey(slug), fetching));
+    prsByRepoAtStart.forEach((_before, key) => repoPrFetchesInFlight.set(key, fetching));
     return fetching;
 }
 
@@ -523,6 +555,15 @@ async function enumerateTargets({
     return perRepo.flat();
 }
 
+function toFolderPrFields(pr: Readonly<PrInfo> | null) {
+    return {
+        prUrl: pr?.url || null,
+        prBaseBranch: pr?.baseBranch || null,
+        prStatus: pr?.status || PrStatus.None,
+        prAwaitedReviewerCount: pr?.awaitedReviewerCount,
+    };
+}
+
 async function buildFolderInfo({
     target,
     statusLookup,
@@ -549,10 +590,7 @@ async function buildFolderInfo({
                 dirty: git.dirty,
                 notPushed: git.notPushed,
             },
-            prUrl: pr?.url || null,
-            prBaseBranch: pr?.baseBranch || null,
-            prStatus: pr?.status || PrStatus.None,
-            prAwaitedReviewerCount: pr?.awaitedReviewerCount,
+            ...toFolderPrFields(pr),
             panes: mapEnumToObject(PaneKind, (kind) => statusLookup(target.folder, kind)),
         } satisfies FolderInfo,
     };
@@ -625,16 +663,58 @@ function placeholderFolderInfo(target: RefreshTarget): FolderInfo {
     };
 }
 
+function findFolderTarget(normalizedFolder: string) {
+    return refreshState.targets.find((target) => target.folder === normalizedFolder);
+}
+
 /**
  * The repo `folder` is a worktree of, per the last sweep. Undefined for a repo or an unknown
  * folder.
  */
 export function findParentRepoPath(folder: string) {
+    return findFolderTarget(normalizePath(folder))?.parentRepoPath || undefined;
+}
+
+export function findFolderRepoPath(folder: string) {
+    const target = findFolderTarget(normalizePath(folder));
+    return target?.parentRepoPath ? normalizePath(target.parentRepoPath) : target?.folder;
+}
+
+export function resolveCheckoutPath(folder: string) {
     const normalizedFolder = normalizePath(folder);
-    return (
-        refreshState.targets.find((target) => target.folder === normalizedFolder)?.parentRepoPath ||
-        undefined
+    if (!findFolderTarget(normalizedFolder)?.isWorktreeRoot) {
+        return normalizedFolder;
+    }
+    const newestWorktree = refreshState.targets.reduce<RefreshTarget | undefined>(
+        (newest, target) => {
+            if (
+                !target.parentRepoPath ||
+                normalizePath(target.parentRepoPath) !== normalizedFolder
+            ) {
+                return newest;
+            }
+            return !newest || target.createdAtMs > newest.createdAtMs ? target : newest;
+        },
+        undefined,
     );
+    return newestWorktree?.folder || normalizedFolder;
+}
+
+export function listFolderPrStatuses() {
+    return refreshState.targets.map(({folder}) => {
+        const info = cache.get(folder);
+        return info
+            ? pickObjectKeys(info, [
+                  'path',
+                  'prUrl',
+                  'prStatus',
+              ])
+            : {
+                  path: folder,
+                  prUrl: null,
+                  prStatus: PrStatus.None,
+              };
+    });
 }
 
 /**
@@ -645,9 +725,9 @@ export function findParentRepoPath(folder: string) {
  * new status into the cache.
  */
 export async function getCachedFolders(): Promise<FolderInfo[]> {
-    const user = findRequestUser();
     const statusLookup = await getPaneStatusLookup();
     const sessionStatusLookup = await getPaneSessionStatusLookup();
+    const activityLookup = getActivityLookup(findRequestUser());
     return refreshState.targets.map((target) => {
         const base = cache.get(target.folder) || placeholderFolderInfo(target);
         return {
@@ -659,10 +739,9 @@ export async function getCachedFolders(): Promise<FolderInfo[]> {
              * has to move the sidebar's activity sort within a poll, not within a sweep. Each
              * account sees its own.
              */
-            lastActivityAtMs: readFolderLastActivityAtMs({
-                folder: target.folder,
-                user,
-            }),
+            lastActivityAtMs:
+                activityLookup(ActivityKind.Folder, target.folder) ||
+                activityLookup(ActivityKind.Repo, target.folder),
         };
     });
 }
@@ -795,9 +874,14 @@ async function loadPersistedGithubCache(): Promise<void> {
     }
     persisted.repos.forEach(
         ([
-            key,
+            savedKey,
             entry,
         ]) => {
+            const key = repoCacheKey(savedKey);
+            const previous = repoPrCache.get(key);
+            if (previous && previous.fetchedAt > entry.fetchedAt) {
+                return;
+            }
             /**
              * Age is deliberately not checked. `fetchedAt` is carried through as-is so the TTL
              * tiers schedule a refresh, and until that refresh lands the sidebar shows last
@@ -805,8 +889,9 @@ async function loadPersistedGithubCache(): Promise<void> {
              */
             repoPrCache.set(key, {
                 fetchedAt: entry.fetchedAt,
-                prsByBranch: new Map(
-                    entry.prs.filter(
+                prsByBranch: new Map([
+                    ...(previous?.fetchedAt === entry.fetchedAt ? previous.prsByBranch : []),
+                    ...entry.prs.filter(
                         (
                             prEntry,
                         ): prEntry is [
@@ -814,7 +899,7 @@ async function loadPersistedGithubCache(): Promise<void> {
                             PrInfo,
                         ] => checkValidShape(prEntry[1], prInfoShape),
                     ),
-                ),
+                ]),
             });
         },
     );
@@ -858,14 +943,14 @@ const idleFolderRefreshInterval: AnyDuration = {
 export function isFolderRefreshDue({
     target,
     statusLookup,
-    repos,
+    repoActivityLookup,
     folderActivityAtMs,
     lastRefreshedAtMs,
     nowMs,
 }: Readonly<{
     target: RefreshTarget;
     statusLookup: PaneStatusLookup;
-    repos: ReadonlyArray<SavedRepo>;
+    repoActivityLookup: RepoActivityLookup;
     folderActivityAtMs: number;
     lastRefreshedAtMs: number | undefined;
     nowMs: number;
@@ -876,8 +961,7 @@ export function isFolderRefreshDue({
     const hasLivePane = getEnumValues(PaneKind).some(
         (kind) => livePaneStatuses[statusLookup(target.folder, kind)],
     );
-    const lastInteractedAtMs =
-        repos.find((repo) => repo.path === repoActivityKey(target))?.lastInteractedAtMs || 0;
+    const lastInteractedAtMs = repoActivityLookup(repoActivityKey(target));
     return (
         hasLivePane ||
         nowMs - Math.max(folderActivityAtMs, lastInteractedAtMs) <
@@ -1052,9 +1136,9 @@ export async function holdFolderPrStatus(
 
 /**
  * Records a branch's PR found outside its repo's own lookup, like by the Review tab's PR lists, and
- * rebuilds every sidebar folder on that branch that doesn't show the PR or its status yet. Without
- * the rebuild, an idle worktree's sidebar entry, and the {@link listenToNewFolderPrs} listeners
- * watch mode starts from, wait for the sweep's next read of that folder.
+ * rebuilds every sidebar folder on that branch with stale PR fields. Without the rebuild, an idle
+ * worktree's sidebar entry, and the {@link listenToNewFolderPrs} listeners watch mode starts from,
+ * wait for the sweep's next read of that folder.
  */
 export async function recordFoldersBranchPr(
     params: Readonly<
@@ -1064,17 +1148,25 @@ export async function recordFoldersBranchPr(
         }
     >,
 ) {
-    recordBranchPr(params);
+    const key = repoCacheKey(params);
+    const prFields = getObjectTypedEntries(
+        toFolderPrFields(applyHeldPrStatus(recordBranchPr(params))),
+    );
     const folders = await awaitedFilter(
         Array.from(cache.values()).filter((info) => {
             return (
                 info.branch === params.branchName &&
-                (info.prUrl !== params.prInfo.url || info.prStatus !== params.prInfo.status)
+                prFields.some(
+                    ([
+                        field,
+                        value,
+                    ]) => info[field] !== value,
+                )
             );
         }),
         async (info) => {
             const slug = await getRepoSlug(info.path);
-            return slug?.owner === params.owner && slug.name === params.name;
+            return !!slug && repoCacheKey(slug) === key;
         },
     );
     await Promise.all(folders.map((info) => refreshCachedFolderInfo(normalizePath(info.path))));
@@ -1116,20 +1208,19 @@ function repoActivityKey(target: RefreshTarget): string {
 export function computeRepoPrRefreshTtlByRepo({
     targets,
     statusLookup,
-    repos,
+    repoActivityLookup,
     onlyShowRecent,
     everHadPrPaths,
     nowMs,
 }: Readonly<{
     targets: ReadonlyArray<RefreshTarget>;
     statusLookup: PaneStatusLookup;
-    repos: ReadonlyArray<SavedRepo>;
+    repoActivityLookup: RepoActivityLookup;
     /** Whether every account hides inactive repos. */
     onlyShowRecent: boolean;
     everHadPrPaths: ReadonlySet<string>;
     nowMs: number;
 }>): Map<string, AnyDuration | undefined> {
-    const reposByPath = Map.groupBy(repos, ({path}) => path);
     return new Map(
         Array.from(
             Map.groupBy(targets, repoActivityKey),
@@ -1145,8 +1236,7 @@ export function computeRepoPrRefreshTtlByRepo({
                 const isWorktreeGroup = groupTargets.some(
                     (target) => target.isWorktreeRoot || !!target.parentRepoPath,
                 );
-                const msSinceInteraction =
-                    nowMs - (reposByPath.get(key)?.[0]?.lastInteractedAtMs || 0);
+                const msSinceInteraction = nowMs - repoActivityLookup(key);
                 const isActive =
                     hasLivePane ||
                     msSinceInteraction <
@@ -1239,6 +1329,10 @@ async function refreshSweepFolders({
     await clearExpiredAutoDisable();
     const statusLookup = await getPaneStatusLookup();
     const disabledGitHubPolling = isGitHubPollingDisabled(settings);
+    const reposByPath = Map.groupBy(repos, ({path}) => path);
+    function repoActivityLookup(repoPath: string) {
+        return reposByPath.get(repoPath)?.[0]?.lastInteractedAtMs || 0;
+    }
     /**
      * Snapshot each repo's PR refresh interval at sweep start. Whatever is already cached is served
      * regardless; this only decides which repos spend a GraphQL call this time around.
@@ -1246,21 +1340,18 @@ async function refreshSweepFolders({
     const prRefreshTtlByRepo = computeRepoPrRefreshTtlByRepo({
         targets,
         statusLookup,
-        repos,
+        repoActivityLookup,
         onlyShowRecent,
         everHadPrPaths: everHadPrRepoPaths,
         nowMs: Date.now(),
     });
+    const activityLookup = getActivityLookup(undefined);
     const dueTargets = targets.filter((target) => {
         return isFolderRefreshDue({
             target,
             statusLookup,
-            repos,
-            folderActivityAtMs: readActivityAtMs({
-                kind: ActivityKind.Folder,
-                path: target.folder,
-                user: undefined,
-            }),
+            repoActivityLookup,
+            folderActivityAtMs: activityLookup(ActivityKind.Folder, target.folder),
             lastRefreshedAtMs: lastRefreshedAtMsByFolder.get(target.folder),
             nowMs: Date.now(),
         });

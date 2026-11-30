@@ -625,15 +625,26 @@ function startPty({
     }
 }
 
-function limitScrollbackLines(scrollback: string, scrollbackLimit: number | undefined): string {
+function limitScrollbackLines(chunks: ReadonlyArray<string>, scrollbackLimit: number | undefined) {
     if (!scrollbackLimit || scrollbackLimit < 1) {
-        return scrollback;
+        return chunks.join('');
     }
-    const lines = scrollback.split('\n');
-    if (lines.length <= scrollbackLimit) {
-        return scrollback;
+    let remainingLines = Math.floor(scrollbackLimit);
+    for (let chunkIndex = chunks.length - 1; chunkIndex >= 0; chunkIndex--) {
+        const chunk = chunks[chunkIndex] || '';
+        let newlineIndex = chunk.length;
+        while (newlineIndex > 0) {
+            newlineIndex = chunk.lastIndexOf('\n', newlineIndex - 1);
+            if (newlineIndex < 0) {
+                break;
+            }
+            remainingLines--;
+            if (!remainingLines) {
+                return `${chunk.slice(newlineIndex + 1)}${chunks.slice(chunkIndex + 1).join('')}`;
+            }
+        }
     }
-    return lines.slice(-scrollbackLimit).join('\n');
+    return chunks.join('');
 }
 
 export function attachPane({
@@ -696,13 +707,10 @@ export function attachPane({
      * parses, including stale ones in the replay. Those answers reach the pty as typed input, and
      * an idle shell prints them at the prompt as `1;2c`.
      */
-    const scrollback = limitScrollbackLines(
-        entry.scrollbackChunks.join('').replaceAll(
-            // eslint-disable-next-line no-control-regex
-            /\x1b\[[>=]?0?c/g,
-            '',
-        ),
-        scrollbackLimit,
+    const scrollback = limitScrollbackLines(entry.scrollbackChunks, scrollbackLimit).replaceAll(
+        // eslint-disable-next-line no-control-regex
+        /\x1b\[[>=]?0?c/g,
+        '',
     );
     return {
         isNew,

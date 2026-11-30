@@ -61,24 +61,39 @@ const cleanGitInfo: GitInfo = {
     notPushed: false,
 };
 
+const pendingBranchReads = new Map<string, Promise<string | null>>();
+
 /**
  * The folder's checked-out branch, or null when it isn't a git checkout or is on a detached HEAD
  * (which has no branch name to match a PR against).
  */
 export async function getCurrentBranch(folder: string): Promise<string | null> {
+    const key = normalizePath(folder);
+    const pending = pendingBranchReads.get(key);
+    if (pending) {
+        return await pending;
+    }
     /**
      * Not from {@link getGitInfo}: its `git status` scans the whole working tree, which takes
      * seconds in a big checkout, and this is polled for every open review pane. `--abbrev-ref`
      * prints `HEAD` when detached and fails on a branch with no commits, both null there too.
      */
-    const branch = (
-        await tryGit(folder, [
-            'rev-parse',
-            '--abbrev-ref',
-            'HEAD',
-        ])
-    )?.trim();
-    return branch && branch !== 'HEAD' ? branch : null;
+    const reading = tryGit(key, [
+        'rev-parse',
+        '--abbrev-ref',
+        'HEAD',
+    ]).then((stdout) => {
+        const branch = stdout?.trim();
+        return branch && branch !== 'HEAD' ? branch : null;
+    });
+    pendingBranchReads.set(key, reading);
+    try {
+        return await reading;
+    } finally {
+        if (pendingBranchReads.get(key) === reading) {
+            pendingBranchReads.delete(key);
+        }
+    }
 }
 
 /**
@@ -121,6 +136,7 @@ export function forgetGitInfo(folder: string) {
     const key = normalizePath(folder);
     gitInfoStore.delete(key);
     pendingGitInfoReads.delete(key);
+    pendingBranchReads.delete(key);
     repoSlugStore.delete(key);
     pendingRepoSlugReads.delete(key);
 }
@@ -502,27 +518,28 @@ async function runRemoveWorktree({
 }
 
 /** Only a positive answer is kept, so running `gh auth login` after startup is noticed. */
-const ghAvailability: {isAvailable: boolean} = {
-    isAvailable: false,
+const ghAvailability: {statusCheck: Promise<boolean> | undefined} = {
+    statusCheck: undefined,
 };
 
 export async function isGhAvailable(): Promise<boolean> {
-    if (!ghAvailability.isAvailable) {
-        ghAvailability.isAvailable = await runCommand(
-            'gh',
-            [
-                'auth',
-                'status',
-            ],
-            {
-                timeout: ghTimeout,
-            },
-        ).then(
-            () => true,
-            () => false,
-        );
-    }
-    return ghAvailability.isAvailable;
+    ghAvailability.statusCheck ||= runCommand(
+        'gh',
+        [
+            'auth',
+            'status',
+        ],
+        {
+            timeout: ghTimeout,
+        },
+    ).then(
+        () => true,
+        () => {
+            ghAvailability.statusCheck = undefined;
+            return false;
+        },
+    );
+    return await ghAvailability.statusCheck;
 }
 
 export const prInfoShape = defineShape({
@@ -917,23 +934,25 @@ export async function fetchRepoPrs(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
         };
     });
     const trimmedAnswers = await fetchRepoPrGroups(requests);
-    const fullAnswers = await fetchRepoPrGroups(
-        requests
-            .filter((request) => {
-                return (
-                    request.openPrLimit < openPrsBatchSize &&
-                    trimmedAnswers.get(repoCacheKey(request.slug))?.hasMoreOpenPrs
-                );
-            })
-            .map((request) => {
-                return {
-                    ...request,
-                    openPrLimit: openPrsBatchSize,
-                };
-            }),
+    const fullRequests = requests
+        .filter((request) => {
+            return (
+                request.openPrLimit < openPrsBatchSize &&
+                trimmedAnswers.get(repoCacheKey(request.slug))?.hasMoreOpenPrs
+            );
+        })
+        .map((request) => {
+            return {
+                ...request,
+                openPrLimit: openPrsBatchSize,
+            };
+        });
+    const fullAnswers = await fetchRepoPrGroups(fullRequests);
+    const incompleteRepoKeys = new Set(
+        fullRequests.map(({slug}) => repoCacheKey(slug)).filter((key) => !fullAnswers.has(key)),
     );
     const answers = new Map([
-        ...trimmedAnswers,
+        ...Array.from(trimmedAnswers).filter(([key]) => !incompleteRepoKeys.has(key)),
         ...fullAnswers,
     ]);
     answers.forEach((answer, key) => {

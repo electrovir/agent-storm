@@ -114,8 +114,20 @@ export function drawChart<const Type extends ChartType>(
         | Chart<Type>
         | undefined;
     if (chart) {
+        const hiddenLabels = chart.data.datasets
+            .filter((dataset, index) => !chart.isDatasetVisible(index))
+            .map((dataset) => dataset.label);
         chart.data = config.data;
         chart.options = config.options;
+        /**
+         * Chart.js keeps legend toggles on each dataset object's meta, so new dataset objects would
+         * show every dataset again.
+         */
+        chart.data.datasets.forEach((dataset, index) => {
+            if (dataset.label && hiddenLabels.includes(dataset.label)) {
+                chart.setDatasetVisibility(index, false);
+            }
+        });
         chart.update();
         return chart;
     }

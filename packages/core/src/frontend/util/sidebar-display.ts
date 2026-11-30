@@ -88,15 +88,16 @@ export const prStatusTooltips: Record<PrStatus, string> = {
     [PrStatus.Closed]: 'PR was closed without merging.',
 };
 
+function hasLocalPrChanges({prUrl, prStatus, git}: Readonly<FolderInfo>) {
+    return !!prUrl && !finishedPrStatuses[prStatus] && (git.dirty || git.notPushed);
+}
+
 /**
  * The PR status ring a folder's sidebar row shows. While an open PR's checkout has changes the PR
  * doesn't have yet, that's the local-changes ring instead, with both tooltips.
  */
 export function getPrRingDisplay(folder: Readonly<FolderInfo>) {
-    const showsLocalChanges =
-        !!folder.prUrl &&
-        !finishedPrStatuses[folder.prStatus] &&
-        (folder.git.dirty || folder.git.notPushed);
+    const showsLocalChanges = hasLocalPrChanges(folder);
     const statusTooltip =
         folder.prStatus === PrStatus.AwaitingOtherReviews && folder.prAwaitedReviewerCount
             ? `PR is waiting on ${folder.prAwaitedReviewerCount} other ${folder.prAwaitedReviewerCount === 1 ? 'reviewer' : 'reviewers'}.`
@@ -140,7 +141,7 @@ export const prRingRanks: Readonly<Record<PrStatus, number>> = {
 
 /** The folder's {@link prRingRanks} entry, or 0 while it shows the local-changes ring. */
 export function getPrRingRank(folder: Readonly<FolderInfo>) {
-    return getPrRingDisplay(folder).showsLocalChanges ? 0 : prRingRanks[folder.prStatus];
+    return hasLocalPrChanges(folder) ? 0 : prRingRanks[folder.prStatus];
 }
 
 /** In the order the sidebar menus list them. */

@@ -20,7 +20,7 @@ export function createQueuedFile<T>({
      * `undefined` or when the file can't be read, so a transient read failure never resets it.
      */
     async function update(change: (current: Readonly<T>) => T | undefined) {
-        await queue.add(async () => {
+        return await queue.add(async () => {
             const current = await load().catch((error: unknown) => {
                 log.warning(
                     `Not updating ${description}, it can't be read: ${extractErrorMessage(error)}`,
@@ -30,7 +30,9 @@ export function createQueuedFile<T>({
             const updated = current && change(current);
             if (updated) {
                 await write(updated);
+                return updated;
             }
+            return current;
         });
     }
     /** Replaces the file. Runs after any queued {@link update} calls finish. */

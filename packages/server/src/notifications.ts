@@ -9,7 +9,11 @@ import {
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, HttpStatus, log, mapEnumToObject} from '@augment-vir/common';
 import {readFileIfExists} from '@augment-vir/node';
-import {type WebSocketHostMessageType} from '@rest-vir/api';
+import {
+    CommonWebSocketState,
+    type CommonWebSocket,
+    type WebSocketHostMessageType,
+} from '@rest-vir/api';
 import {normalizePath, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {randomUUID} from 'node:crypto';
@@ -29,9 +33,16 @@ type PushSubscriptionData = NonNullable<
     Awaited<ReturnType<typeof loadAppState>>['pushSubscriptions']
 >[number];
 
+type NotificationMessage = WebSocketHostMessageType<typeof notificationsWebSocket>;
+
 type NotificationSocket = Readonly<{
-    send(message: WebSocketHostMessageType<typeof notificationsWebSocket>): void;
+    readyState: CommonWebSocket['readyState'];
+    send(message: NotificationMessage): void;
 }>;
+
+const pendingReplayMessages = new WeakMap<NotificationSocket, ReadonlyArray<NotificationMessage>>();
+/** Dismissals a replay should skip while they are being saved. */
+const pendingDismissals = new Set<ReadonlySet<string>>();
 
 const notificationState: {
     vapidKeys: Promise<typeof vapidKeysShape.runtimeType> | undefined;
@@ -82,42 +93,79 @@ export function setNotificationSocket(
     ]);
 }
 
+function sendSocketMessage(socket: NotificationSocket, message: Readonly<NotificationMessage>) {
+    const pending = pendingReplayMessages.get(socket);
+    if (pending) {
+        pendingReplayMessages.set(socket, [
+            ...pending,
+            message,
+        ]);
+    } else {
+        socket.send(message);
+    }
+}
+
 /** Shows the saved persistent toasts in the window that just connected with `socket`. */
 export async function sendSavedNotifications(socket: NotificationSocket) {
-    (await loadAppState()).notifications?.forEach((notification) => socket.send(notification));
+    pendingReplayMessages.set(socket, []);
+    try {
+        const {notifications} = await loadAppState();
+        const pending = pendingReplayMessages.get(socket);
+        if (!pending) {
+            return;
+        }
+        const dismissals = [...pendingDismissals];
+        notifications?.forEach((notification) => {
+            const hasPendingUpdate =
+                dismissals.some((ids) => ids.has(notification.id)) ||
+                pending.some((message) => {
+                    return 'id' in message
+                        ? message.id === notification.id ||
+                              check.jsonEquals(message.paths, notification.paths)
+                        : message.dismissedIds.includes(notification.id);
+                });
+            if (!hasPendingUpdate) {
+                socket.send(notification);
+            }
+        });
+    } finally {
+        const pending = pendingReplayMessages.get(socket);
+        pendingReplayMessages.delete(socket);
+        pending?.forEach((message) => socket.send(message));
+    }
 }
 
 /**
- * Tells every window but `socket`'s to drop the toasts the user dismissed in `socket`'s window, and
- * forgets them so they don't come back after a restart.
+ * Confirms a dismissal to open windows once the saved list reflects it. The originating window uses
+ * the confirmation to clear dismissals it was holding through a reconnect.
  */
-export async function sendDismissedNotifications({
-    socket,
-    dismissedIds,
-}: Readonly<{
-    socket: NotificationSocket;
-    dismissedIds: ReadonlyArray<string>;
-}>) {
-    [...notificationState.sockets.keys()]
-        .filter((entry) => entry !== socket)
-        .forEach((entry) => {
-            entry.send({
-                dismissedIds: [...dismissedIds],
-            });
+export async function sendDismissedNotifications(dismissedIds: ReadonlyArray<string>) {
+    const ids = new Set(dismissedIds);
+    pendingDismissals.add(ids);
+    try {
+        await updateAppState((state) => {
+            return state.notifications?.some((notification) => ids.has(notification.id))
+                ? {
+                      ...state,
+                      notifications: state.notifications.filter((notification) => {
+                          return !ids.has(notification.id);
+                      }),
+                  }
+                : undefined;
         });
-    await updateAppState((state) => {
-        return state.notifications?.some((notification) => dismissedIds.includes(notification.id))
-            ? {
-                  ...state,
-                  notifications: state.notifications.filter((notification) => {
-                      return !dismissedIds.includes(notification.id);
-                  }),
-              }
-            : undefined;
-    });
+        const message = {
+            dismissedIds: [...ids],
+        };
+        notificationState.sockets.forEach((_windowState, socket) => {
+            sendSocketMessage(socket, message);
+        });
+    } finally {
+        pendingDismissals.delete(ids);
+    }
 }
 
 export function removeNotificationSocket(socket: NotificationSocket) {
+    pendingReplayMessages.delete(socket);
     notificationState.sockets = new Map(
         [...notificationState.sockets].filter(([entry]) => entry !== socket),
     );
@@ -126,10 +174,15 @@ export function removeNotificationSocket(socket: NotificationSocket) {
 /** Saves `subscription`, replacing an earlier one with the same endpoint. */
 export async function addPushSubscription(subscription: Readonly<PushSubscriptionData>) {
     await updateAppState((state) => {
+        const subscriptions = state.pushSubscriptions || [];
+        const matching = subscriptions.filter((entry) => entry.endpoint === subscription.endpoint);
+        if (check.isLengthExactly(matching, 1) && check.deepEquals(matching[0], subscription)) {
+            return undefined;
+        }
         return {
             ...state,
             pushSubscriptions: [
-                ...(state.pushSubscriptions || []).filter((entry) => {
+                ...subscriptions.filter((entry) => {
                     return entry.endpoint !== subscription.endpoint;
                 }),
                 subscription,
@@ -138,16 +191,19 @@ export async function addPushSubscription(subscription: Readonly<PushSubscriptio
     });
 }
 
-export async function removePushSubscriptions(endpoints: ReadonlyArray<string>) {
-    if (!endpoints.length) {
-        return;
-    }
+export async function removePushSubscriptions(
+    shouldRemove: (subscription: Readonly<PushSubscriptionData>) => boolean,
+) {
     await updateAppState((state) => {
+        const pushSubscriptions = (state.pushSubscriptions || []).filter((entry) => {
+            return !shouldRemove(entry);
+        });
+        if (pushSubscriptions.length === (state.pushSubscriptions?.length ?? 0)) {
+            return undefined;
+        }
         return {
             ...state,
-            pushSubscriptions: (state.pushSubscriptions || []).filter((entry) => {
-                return !endpoints.includes(entry.endpoint);
-            }),
+            pushSubscriptions,
         };
     });
 }
@@ -198,9 +254,7 @@ async function pushToSubscription({
             error instanceof WebPushError &&
             (error.statusCode === HttpStatus.NotFound || error.statusCode === HttpStatus.Gone)
         ) {
-            await removePushSubscriptions([
-                subscription.endpoint,
-            ]);
+            await removePushSubscriptions((entry) => check.deepEquals(entry, subscription));
             return 'This device is no longer subscribed. Turn push notifications on again.';
         }
         return extractErrorMessage(error);
@@ -244,15 +298,19 @@ function findOverrideFolders(folder: string) {
 
 /**
  * Shows a notification by each delivery the user's settings turn on for its type and folder. A push
- * is skipped while the user is looking at a window that shows it as a toast. Nothing is shown while
- * the user is looking at a window already on the notification's route.
+ * is skipped if an active window is among the toast recipients. Nothing is shown while the user is
+ * looking at a window already on the notification's route.
  */
 export async function sendNotification({type, folder, title, body, paths}: NotifyParams) {
     const settings = await loadSettings();
-    const isRouteInView = [
-        ...notificationState.sockets.values(),
-    ].some(
-        (windowState) => windowState.isActive && check.jsonEquals(windowState.paths, [...paths]),
+    const openSockets = Array.from(notificationState.sockets).filter(([socket]) => {
+        return socket.readyState === CommonWebSocketState.Open;
+    });
+    const isRouteInView = openSockets.some(
+        ([
+            ,
+            windowState,
+        ]) => windowState.isActive && check.jsonEquals(windowState.paths, [...paths]),
     );
     if (settings.muteNotifications || isRouteInView) {
         return;
@@ -274,8 +332,18 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
         paths: [...paths],
         isPersistent: isEnabled[NotificationDelivery.Persistent],
     };
+    const isSeenInApp =
+        isEnabled[NotificationDelivery.InApp] &&
+        openSockets.some(
+            ([
+                ,
+                windowState,
+            ]) => windowState.isActive,
+        );
     if (isEnabled[NotificationDelivery.InApp]) {
-        [...notificationState.sockets.keys()].forEach((socket) => socket.send(notification));
+        openSockets.forEach(([socket]) => {
+            sendSocketMessage(socket, notification);
+        });
         /** Mirrors the toasts' own rule: a new toast replaces any toast for the same route. */
         await updateAppState((state) => {
             const retained = (state.notifications || [])
@@ -298,9 +366,6 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
             };
         });
     }
-    const isSeenInApp =
-        isEnabled[NotificationDelivery.InApp] &&
-        [...notificationState.sockets.values()].some((windowState) => windowState.isActive);
     if (!isEnabled[NotificationDelivery.Push] || isSeenInApp) {
         return;
     }

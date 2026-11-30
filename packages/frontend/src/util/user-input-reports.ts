@@ -20,19 +20,30 @@ const userInputEvents = [
  * away.
  */
 export function startUserInputReports() {
-    const reports = {
-        lastAt: 0,
+    const reports: {
+        latest: {startedAt: number} | undefined;
+    } = {
+        latest: undefined,
     };
     async function report(event: Event) {
         /** Untrusted events come from scripts, not the user. */
-        if (!event.isTrusted || Date.now() - reports.lastAt < reportInterval.milliseconds) {
+        if (!event.isTrusted) {
             return;
         }
-        reports.lastAt = Date.now();
+        const startedAt = Date.now();
+        if (reports.latest && startedAt - reports.latest.startedAt < reportInterval.milliseconds) {
+            return;
+        }
+        const attempt = {
+            startedAt,
+        };
+        reports.latest = attempt;
         try {
             await fetchApi(userInputEndpoint, HttpMethod.Post);
         } catch {
-            reports.lastAt = 0;
+            if (reports.latest === attempt) {
+                reports.latest = undefined;
+            }
         }
     }
     userInputEvents.forEach((eventName) => {

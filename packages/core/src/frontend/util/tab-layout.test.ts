@@ -716,6 +716,53 @@ describe(listDisplayedTabIds.name, () => {
 });
 
 describe(isTabLayoutConsistent.name, () => {
+    it('rejects missing or cyclic split children', () => {
+        const start = createTabLayout([
+            [
+                createTab('chat'),
+            ],
+        ]);
+        const layout = {
+            ...start,
+            rootId: 'row',
+            splits: {
+                row: {
+                    direction: SplitDirection.Row,
+                    childIds: [
+                        start.rootId,
+                        'other',
+                    ],
+                    sizes: [
+                        0.5,
+                        0.5,
+                    ],
+                },
+            },
+        };
+        assert.deepEquals(
+            [
+                isTabLayoutConsistent(layout),
+                isTabLayoutConsistent({
+                    ...layout,
+                    splits: {
+                        ...layout.splits,
+                        other: {
+                            ...layout.splits.row,
+                            childIds: [
+                                'other',
+                                'other',
+                            ],
+                        },
+                    },
+                }),
+            ],
+            [
+                false,
+                false,
+            ],
+        );
+    });
+
     it('rejects a tab listed in two groups', () => {
         const start = createTwoGroups();
         const secondGroupId = assertWrap.isDefined(listGroupIds(start)[1]);

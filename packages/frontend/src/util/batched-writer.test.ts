@@ -1,5 +1,5 @@
 import {assert} from '@augment-vir/assert';
-import {wait} from '@augment-vir/common';
+import {selectFrom, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {createBatchedWriter} from './batched-writer.js';
 
@@ -9,10 +9,16 @@ type Stored = {
 };
 
 function createStore(initial: Readonly<Stored>) {
-    const store = {
+    const store: {
+        value: Stored;
+        writes: ReadonlyArray<Stored>;
+        reportedSaves: ReadonlyArray<Stored>;
+        errors: ReadonlyArray<unknown>;
+    } = {
         value: initial,
-        writes: [] as ReadonlyArray<Stored>,
-        errors: [] as ReadonlyArray<unknown>,
+        writes: [],
+        reportedSaves: [],
+        errors: [],
     };
     const writer = createBatchedWriter<Stored>({
         delay: {
@@ -29,7 +35,12 @@ function createStore(initial: Readonly<Stored>) {
             ];
             return Promise.resolve(value);
         },
-        onSaved() {},
+        onSaved({saved}) {
+            store.reportedSaves = [
+                ...store.reportedSaves,
+                saved,
+            ];
+        },
         onError(error) {
             store.errors = [
                 ...store.errors,
@@ -102,5 +113,46 @@ describe(createBatchedWriter.name, () => {
         });
         await writer.flush();
         assert.isLengthExactly(store.writes, 0);
+    });
+
+    it('reports the latest stored value when queued edits cancel out', async () => {
+        const {store, writer} = createStore({
+            count: 0,
+            name: 'a',
+        });
+        writer.add((current) => {
+            return {
+                ...current,
+                count: current.count + 1,
+            };
+        });
+        writer.add((current) => {
+            return {
+                ...current,
+                count: current.count - 1,
+            };
+        });
+        const latestValue = {
+            ...store.value,
+            name: 'b',
+        };
+        store.value = latestValue;
+
+        await writer.flush();
+
+        assert.deepEquals(
+            selectFrom(store, {
+                writes: true,
+                reportedSaves: true,
+                errors: true,
+            }),
+            {
+                writes: [],
+                reportedSaves: [
+                    latestValue,
+                ],
+                errors: [],
+            },
+        );
     });
 });

@@ -15,12 +15,15 @@ import {
     clientErrorEndpoint,
     clientFreezeEndpoint,
     clientPerfEndpoint,
+    coreEventsApi,
     createPathEndpoint,
     createUserEndpoint,
     deleteUserEndpoint,
     foldersEndpoint,
     folderSettingsApprovalEndpoint,
     folderSettingsEndpoint,
+    folderSettingsOpenEndpoint,
+    githubLoginEndpoint,
     hideRepoEndpoint,
     installUpdateEndpoint,
     isOwnedByUser,
@@ -118,16 +121,22 @@ import {
     addRepoActivity,
     forgetActivity,
     loadFolderActivity,
-    readFolderLastActivityAtMs,
     recordActivity,
 } from './folder-activity.js';
-import {getCachedFolders, refreshFolderInfoNow, startFolderInfoRefreshLoop} from './folder-info.js';
+import {
+    findParentRepoPath,
+    getCachedFolders,
+    refreshFolderInfoNow,
+    startFolderInfoRefreshLoop,
+} from './folder-info.js';
 import {
     loadFolderSettingsApprovals,
+    openFolderSettingsFile,
     readFolderSettingsFiles,
     saveFolderSettingsApproval,
 } from './folder-settings.js';
 import {readFrontendBuildId} from './frontend-build-id.js';
+import {readGitHubLogin, startGitHubLogin} from './github-login.js';
 import {startLivePaneTracking} from './live-panes.js';
 import {createLoginThrottle} from './login-throttle.js';
 import {migrateBuildPluginId} from './migrate-build-plugin-id.js';
@@ -142,7 +151,12 @@ import {
     sendTestPush,
     setNotificationSocket,
 } from './notifications.js';
-import {finishOnboarding, readOnboardingStatus, setStartAtLogin} from './onboarding.js';
+import {
+    finishOnboardingSteps,
+    migrateOnboardingState,
+    refreshOnboardingStatus,
+    setStartAtLogin,
+} from './onboarding.js';
 import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
@@ -169,7 +183,12 @@ import {
     resolveSessionId,
 } from './sessions.js';
 import {migrateLegacyConfigFiles} from './settings-migration.js';
-import {loadUserSettings, readUserSettingsRevision, saveUserSettings} from './settings.js';
+import {
+    loadUserSettings,
+    patchUserSettings,
+    readUserSettingsRevision,
+    saveUserSettings,
+} from './settings.js';
 import {readTlsOptions} from './tls-options.js';
 import {
     loadUiLayout,
@@ -266,6 +285,7 @@ await migrateReviewFolders({
 /** Before anything saves the app state, which drops the repo activity this migrates. */
 await loadFolderActivity();
 await migrateBuildPluginId();
+await updateAppState(migrateOnboardingState);
 void pruneFolderStates();
 
 await ensureDaemon();
@@ -580,6 +600,18 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
             },
         };
     },
+    async [HttpMethod.Patch]({requestData, context}) {
+        const settings = await patchUserSettings({
+            userId: assertWrap.isDefined(context.user).id,
+            patch: requestData,
+        });
+        await refreshFolderInfoNow();
+        return {
+            [HttpStatus.Ok]: {
+                responseData: settings,
+            },
+        };
+    },
 });
 
 const folderSettingsImplementation = implementor.implementEndpoint(folderSettingsEndpoint, {
@@ -623,6 +655,19 @@ const folderSettingsApprovalImplementation = implementor.implementEndpoint(
         },
     },
 );
+
+const folderSettingsOpenImplementation = implementor.implementEndpoint(folderSettingsOpenEndpoint, {
+    async [HttpMethod.Post]({requestData}) {
+        await openFolderSettingsFile(requestData.path);
+        return {
+            [HttpStatus.Ok]: {
+                responseData: {
+                    ok: true,
+                },
+            },
+        };
+    },
+});
 
 const pluginsImplementation = implementor.implementEndpoint(pluginsEndpoint, {
     async [HttpMethod.Get]() {
@@ -715,10 +760,7 @@ const notificationsImplementation = implementor.implementWebSocket(notifications
     },
     async message({webSocket, message}) {
         if ('dismissedIds' in message) {
-            await sendDismissedNotifications({
-                socket: webSocket,
-                dismissedIds: message.dismissedIds,
-            });
+            await sendDismissedNotifications(message.dismissedIds);
         } else {
             setNotificationSocket(webSocket, message);
         }
@@ -755,9 +797,7 @@ const pushSubscribeImplementation = implementor.implementEndpoint(pushSubscribeE
 
 const pushUnsubscribeImplementation = implementor.implementEndpoint(pushUnsubscribeEndpoint, {
     async [HttpMethod.Post]({requestData}) {
-        await removePushSubscriptions([
-            requestData.endpoint,
-        ]);
+        await removePushSubscriptions(({endpoint}) => endpoint === requestData.endpoint);
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -866,30 +906,39 @@ const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
 
 const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
     async [HttpMethod.Get]({context}) {
+        const [
+            folders,
+            settingsRevision,
+            {repos},
+            pluginsRevision,
+            frontendBuildId,
+        ] = await Promise.all([
+            runAsUser(context.user, getCachedFolders),
+            readUserSettingsRevision(context.user?.id),
+            loadAppState(),
+            readPluginsRevision(),
+            readFrontendBuildId(),
+        ]);
         return {
             [HttpStatus.Ok]: {
                 responseData: {
-                    folders: (await getCachedFolders()).map((folder) => {
+                    folders: folders.map((folder) => {
                         return {
                             ...folder,
                             watchMode: readPluginWatchMode({
                                 folder: folder.path,
                                 fallback: folder.watchMode,
                             }),
-                            lastActivityAtMs: readFolderLastActivityAtMs({
-                                folder: folder.path,
-                                user: context.user,
-                            }),
                         };
                     }),
-                    settingsRevision: await readUserSettingsRevision(context.user?.id),
+                    settingsRevision,
                     repos: addRepoActivity({
-                        repos: (await loadAppState()).repos,
+                        repos,
                         user: context.user,
                     }),
                     uiLayoutRevision: readUiLayoutRevision(),
-                    pluginsRevision: await readPluginsRevision(),
-                    frontendBuildId: await readFrontendBuildId(),
+                    pluginsRevision,
+                    frontendBuildId,
                 },
             },
         };
@@ -936,15 +985,41 @@ const onboardingImplementation = implementor.implementEndpoint(onboardingEndpoin
     async [HttpMethod.Get]() {
         return {
             [HttpStatus.Ok]: {
-                responseData: await readOnboardingStatus(),
+                responseData: await refreshOnboardingStatus(),
+            },
+        };
+    },
+    async [HttpMethod.Post]({requestData}) {
+        const finishedSteps = await finishOnboardingSteps(requestData.steps);
+        pluginEventSockets.forEach((user, socket) => {
+            socket.send({
+                pluginId: coreEventsApi.pluginId,
+                event: 'onboardingFinished' satisfies keyof typeof coreEventsApi.events,
+                data: {
+                    steps: finishedSteps,
+                } satisfies typeof coreEventsApi.events.onboardingFinished.runtimeType,
+            });
+        });
+        return {
+            [HttpStatus.Ok]: {
+                responseData: await refreshOnboardingStatus(),
+            },
+        };
+    },
+});
+
+const githubLoginImplementation = implementor.implementEndpoint(githubLoginEndpoint, {
+    [HttpMethod.Get]() {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: readGitHubLogin(),
             },
         };
     },
     async [HttpMethod.Post]() {
-        await finishOnboarding();
         return {
             [HttpStatus.Ok]: {
-                responseData: await readOnboardingStatus(),
+                responseData: await startGitHubLogin(),
             },
         };
     },
@@ -955,7 +1030,7 @@ const startAtLoginImplementation = implementor.implementEndpoint(startAtLoginEnd
         await setStartAtLogin(requestData.isEnabled);
         return {
             [HttpStatus.Ok]: {
-                responseData: await readOnboardingStatus(),
+                responseData: await refreshOnboardingStatus(),
             },
         };
     },
@@ -974,9 +1049,11 @@ const sessionListImplementation = implementor.implementEndpoint(sessionListEndpo
                 responseData: await runAsUser(context.user, async () => {
                     return await reconcileFolderSessions({
                         folder,
-                        liveSessionIds: await mapEnumToObject(PaneKind, (kind) => {
-                            return getLivePaneSessionIds(folder, kind);
-                        }),
+                        readLiveSessionIds() {
+                            return mapEnumToObject(PaneKind, (kind) => {
+                                return getLivePaneSessionIds(folder, kind);
+                            });
+                        },
                     });
                 }),
             },
@@ -1096,6 +1173,7 @@ const restartPaneImplementation = implementor.implementEndpoint(restartPaneEndpo
                     folder,
                     kind: requestData.kind,
                     sessionId: requestData.sessionId ?? undefined,
+                    requireRequestedSession: true,
                 }),
             });
         });
@@ -1256,9 +1334,7 @@ const restartDaemonImplementation = implementor.implementEndpoint(restartDaemonE
  * folder-info refresh) and an unreadable state, since callers only record best-effort metadata.
  */
 async function findOwningRepo(folder: string) {
-    const target = normalizePath(folder);
-    const cached = (await getCachedFolders()).find((entry) => entry.path === target);
-    const repoPath = cached?.parentRepoPath ?? cached?.path ?? target;
+    const repoPath = findParentRepoPath(folder) || normalizePath(folder);
     const state = await loadAppState().catch(() => undefined);
     return state?.repos.some((repo) => repo.path === repoPath) ? repoPath : undefined;
 }
@@ -1513,6 +1589,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         settingsImplementation,
         folderSettingsImplementation,
         folderSettingsApprovalImplementation,
+        folderSettingsOpenImplementation,
         pluginsImplementation,
         pluginDecisionImplementation,
         pluginCodeImplementation,
@@ -1528,6 +1605,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         switchUpdateImplementation,
         onboardingImplementation,
         startAtLoginImplementation,
+        githubLoginImplementation,
         restartPaneImplementation,
         paneInputImplementation,
         sessionListImplementation,

@@ -339,3 +339,14 @@ export enum ManualReviewVerdict {
     RequestChanges = 'request-changes',
     Comment = 'comment',
 }
+
+/**
+ * The first-run setup's screens, in the order they show. Each is recorded as finished on its own,
+ * so a step added in a later release opens setup with just that step on installs that finished the
+ * others.
+ */
+export enum OnboardingStep {
+    Folders = 'folders',
+    GitHub = 'github',
+    StartAtLogin = 'start-at-login',
+}

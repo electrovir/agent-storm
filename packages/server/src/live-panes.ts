@@ -3,7 +3,7 @@ import {check} from '@augment-vir/assert';
 import {
     awaitedForEach,
     extractErrorMessage,
-    groupArrayBy,
+    getObjectTypedKeys,
     log,
     wait,
     wrapInTry,
@@ -22,18 +22,18 @@ import {hasFolderSession} from './sessions.js';
  * `kind` is any string because a file saved by an earlier version can name a pane kind that no
  * longer exists, and one such pane failing the shape would drop every pane in the file.
  */
-const recordedPanesShape = defineShape({
-    panes: [
-        {
-            folder: '',
-            kind: '',
-            sessionId: '',
-        },
-    ],
+const recordedPaneShape = defineShape({
+    folder: '',
+    kind: '',
+    sessionId: '',
 });
+const recordedPanesShape = defineShape({
+    panes: [recordedPaneShape],
+});
+const recordedPaneKeys = getObjectTypedKeys(recordedPaneShape.default);
 
 export type LivePane = Overwrite<
-    (typeof recordedPanesShape.runtimeType)['panes'][number],
+    typeof recordedPaneShape.runtimeType,
     {
         kind: PaneKind;
     }
@@ -80,6 +80,13 @@ function paneKey({folder, kind, sessionId}: Readonly<PaneId>) {
     ]);
 }
 
+function withPaneKey<Pane extends Readonly<PaneId>>(pane: Pane) {
+    return {
+        pane,
+        key: paneKey(pane),
+    };
+}
+
 /**
  * The next list of panes to restore: every running pane, plus each tracked pane that hasn't been
  * gone for the whole grace period.
@@ -93,11 +100,12 @@ export function trackLivePanes({
     live: ReadonlyArray<Readonly<LivePane>>;
     nowMs: number;
 }>): TrackedPane[] {
-    const livePanesByKey = groupArrayBy(live, paneKey);
-    const trackedKeys = new Set(tracked.map(paneKey));
-    const kept = tracked.flatMap((pane): TrackedPane[] => {
-        const livePane = livePanesByKey[paneKey(pane)]?.[0];
-        const goneSinceMs = livePane ? undefined : (pane.goneSinceMs ?? nowMs);
+    const livePanes = live.map(withPaneKey);
+    const trackedPanes = tracked.map(withPaneKey);
+    const liveKeys = new Set(livePanes.map(({key}) => key));
+    const trackedKeys = new Set(trackedPanes.map(({key}) => key));
+    const kept = trackedPanes.flatMap(({pane, key}): TrackedPane[] => {
+        const goneSinceMs = liveKeys.has(key) ? undefined : (pane.goneSinceMs ?? nowMs);
         if (
             goneSinceMs != undefined &&
             !isWithinGracePeriod({
@@ -114,13 +122,13 @@ export function trackLivePanes({
             },
         ];
     });
-    const added = live
-        .filter((livePane) => !trackedKeys.has(paneKey(livePane)))
-        .map((livePane): TrackedPane => {
+    const added = livePanes
+        .filter(({key}) => !trackedKeys.has(key))
+        .map(({pane}): TrackedPane => {
             return {
-                folder: livePane.folder,
-                kind: livePane.kind,
-                sessionId: livePane.sessionId,
+                folder: pane.folder,
+                kind: pane.kind,
+                sessionId: pane.sessionId,
                 goneSinceMs: undefined,
             };
         });
@@ -219,10 +227,10 @@ async function restorePanes({
 export async function startLivePaneTracking() {
     const state: {
         tracked: TrackedPane[] | undefined;
-        written: string;
+        written: ReadonlyArray<Readonly<LivePane>> | undefined;
     } = {
         tracked: undefined,
-        written: '',
+        written: undefined,
     };
     async function runPass(live: ReadonlyArray<Readonly<LivePane>>) {
         if (!state.tracked) {
@@ -239,25 +247,36 @@ export async function startLivePaneTracking() {
             });
             return;
         }
-        state.tracked = trackLivePanes({
+        const tracked = trackLivePanes({
             tracked: state.tracked,
             live,
             nowMs: Date.now(),
         });
-        const serialized = JSON.stringify(
-            {
-                panes: toRecordedPanes(state.tracked),
-            } satisfies typeof recordedPanesShape.runtimeType,
-            undefined,
-            4,
-        );
-        if (serialized !== state.written) {
-            await writeFileAtomically({
-                path: livePanesPath,
-                contents: serialized,
-            });
-            state.written = serialized;
+        state.tracked = tracked;
+        if (
+            state.written?.length === tracked.length &&
+            state.written.every((pane, index) => {
+                const current = tracked[index];
+                return (
+                    check.isDefined(current) &&
+                    recordedPaneKeys.every((key) => pane[key] === current[key])
+                );
+            })
+        ) {
+            return;
         }
+        const panes = toRecordedPanes(tracked);
+        await writeFileAtomically({
+            path: livePanesPath,
+            contents: JSON.stringify(
+                {
+                    panes,
+                } satisfies typeof recordedPanesShape.runtimeType,
+                undefined,
+                4,
+            ),
+        });
+        state.written = panes;
     }
     function scheduleNextPass() {
         setTimeout(

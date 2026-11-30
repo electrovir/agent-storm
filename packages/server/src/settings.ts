@@ -1,9 +1,11 @@
 import {
     defaultSettings,
+    settingsPatchKeys,
     settingsShape,
     terminalPluginId,
     type PublicUser,
     type Settings,
+    type settingsEndpoint,
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
@@ -13,9 +15,11 @@ import {
     log,
     mapObjectValues,
     omitObjectKeys,
+    pickObjectKeys,
     typedObjectFromEntries,
     type UnknownObject,
 } from '@augment-vir/common';
+import {type EndpointRequestType, type HttpMethod} from '@rest-vir/api';
 import {normalizePath, userDataDir, writeFileAtomically} from 'agent-storm-util';
 import {findConfigFile, parseConfigContents} from 'config-vir';
 import {mkdir, rename, stat} from 'node:fs/promises';
@@ -305,8 +309,46 @@ export async function saveUserSettings({
  * the account's other windows fetch them again.
  */
 export async function readUserSettingsRevision(userId: PublicUser['id'] | undefined) {
-    return Math.max(
-        await readSettingsRevision(),
-        userId ? (await (await getUserStore()).readOnlyShowRecent(userId)).updatedAtMs : 0,
-    );
+    const [
+        settingsRevision,
+        account,
+    ] = await Promise.all([
+        readSettingsRevision(),
+        userId
+            ? getUserStore().then((userStore) => userStore.readOnlyShowRecent(userId))
+            : undefined,
+    ]);
+    return Math.max(settingsRevision, account?.updatedAtMs ?? 0);
+}
+
+export async function patchUserSettings({
+    userId,
+    patch,
+}: Readonly<{
+    userId: PublicUser['id'];
+    patch: Readonly<EndpointRequestType<typeof settingsEndpoint, typeof HttpMethod.Patch>>;
+}>) {
+    const {onlyShowRecent, ...settingsChanges} = pickObjectKeys(patch, settingsPatchKeys);
+    const settings = getObjectTypedKeys(settingsChanges).length
+        ? await updateSettings((current) => {
+              return {
+                  ...current,
+                  ...settingsChanges,
+              };
+          })
+        : await loadSettings();
+    if (!settings) {
+        throw new Error('Could not read settings to apply the changes.');
+    }
+    const userStore = await getUserStore();
+    if (onlyShowRecent != undefined) {
+        await userStore.setOnlyShowRecent({
+            userId,
+            onlyShowRecent,
+        });
+    }
+    return {
+        ...settings,
+        onlyShowRecent: (await userStore.readOnlyShowRecent(userId)).onlyShowRecent,
+    };
 }

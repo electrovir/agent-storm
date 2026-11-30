@@ -140,12 +140,13 @@ export async function closePushNotifications(paths: ReadonlyArray<string>) {
 /**
  * Hands this device's subscription to the server again, which forgets one the push service
  * rejected, and opens the app at the route a clicked notification asks for. Returns a function that
- * stops listening for those clicks.
+ * stops listening for those clicks and discards the result of a pending subscription lookup.
  */
 export function startPushNotifications(navigate: (paths: ReadonlyArray<string>) => void) {
     if (!globalThis.isSecureContext || !hasPushApis()) {
         return () => {};
     }
+    const lifecycle = new AbortController();
     function navigateOnClick(event: MessageEvent<unknown>) {
         const data: unknown = event.data;
         if (
@@ -157,14 +158,14 @@ export function startPushNotifications(navigate: (paths: ReadonlyArray<string>) 
             navigate(data.paths);
         }
     }
-    navigator.serviceWorker.addEventListener('message', navigateOnClick);
+    navigator.serviceWorker.addEventListener('message', navigateOnClick, {
+        signal: lifecycle.signal,
+    });
     navigator.serviceWorker.startMessages();
     void readSubscription().then(async (subscription) => {
-        if (subscription && Notification.permission === 'granted') {
+        if (!lifecycle.signal.aborted && subscription && Notification.permission === 'granted') {
             await saveSubscription(subscription);
         }
     });
-    return () => {
-        navigator.serviceWorker.removeEventListener('message', navigateOnClick);
-    };
+    return () => lifecycle.abort();
 }

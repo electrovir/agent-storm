@@ -1,4 +1,5 @@
 import {
+    buildPluginOnboardingStepId,
     type NotificationType,
     type PaneKind,
     type SchemaSettingKey,
@@ -41,6 +42,8 @@ export enum SettingsSection {
     Ai = 'ai',
     Folders = 'folders',
     Notifications = 'notifications',
+    /** Shown only while a plugin's section shows in it. */
+    Bots = 'bots',
     Forges = 'forges',
     Maintenance = 'maintenance',
     Account = 'account',
@@ -108,6 +111,47 @@ export function defineSettingsSection<Details = undefined>({
 }
 
 /**
+ * A screen a plugin adds to first-run setup. Setup shows it while the plugin's server part lists
+ * the step with the same `name` in its `onboardingSteps` and that step isn't done.
+ */
+export type OnboardingStepContribution = Readonly<{
+    /** Prefixed by the owning plugin's id, like a settings section's. */
+    id: string;
+    title: string;
+    /** Shown in place of `render` once the step is done, or under it with `showsScreenWhenDone`. */
+    doneText: string;
+    /** Keeps the screen once the step is done, for a screen that shows what the user picked. */
+    showsScreenWhenDone?: boolean | undefined;
+    render(
+        params: Readonly<{
+            context: AppContext;
+            /** Reads the steps again, such as after the screen saves what makes its step done. */
+            refreshStatus(): Promise<void>;
+        }>,
+    ): HtmlInterpolation;
+}>;
+
+/** Types a plugin's setup screen and prefixes its id with the plugin's. */
+export function defineOnboardingStep({
+    pluginId,
+    name,
+    ...step
+}: Readonly<
+    Omit<OnboardingStepContribution, 'id'> & {
+        pluginId: string;
+        name: string;
+    }
+>) {
+    return {
+        ...step,
+        id: buildPluginOnboardingStepId({
+            pluginId,
+            name,
+        }),
+    } satisfies OnboardingStepContribution;
+}
+
+/**
  * Where the Settings modal is open: a core {@link SettingsSection}, or a plugin's section by its id.
  * An id with no section, like one from a plugin since turned off, opens the General section.
  */
@@ -162,6 +206,8 @@ export type AppContext = Readonly<{
     paneGroupExtensions: ReadonlyArray<AnyPaneGroupExtension>;
     /** Every plugin's page of the Settings modal. */
     settingsSections: ReadonlyArray<AnySettingsSectionContribution>;
+    /** Every plugin's first-run setup screens. */
+    onboardingSteps: ReadonlyArray<OnboardingStepContribution>;
     /** Every plugin's keyboard shortcut actions, listed in the Keyboard shortcuts section. */
     shortcutActions: ReadonlyArray<ShortcutAction>;
     /** Every plugin's notification types, listed in the Notifications section. */
@@ -569,6 +615,8 @@ export type PluginDefinition<Fields extends PluginSettingFields = PluginSettingF
         panes: ReadonlyArray<AnyPaneDefinition>;
         paneGroupExtensions: ReadonlyArray<AnyPaneGroupExtension>;
         settingsSections: ReadonlyArray<AnySettingsSectionContribution>;
+        /** Screens the plugin adds to first-run setup, each paired with a server part step. */
+        onboardingSteps: ReadonlyArray<OnboardingStepContribution>;
         /**
          * What the plugin lets the user trigger from the keyboard. The Keyboard shortcuts section
          * of the Settings modal lists them. Read their current shortcuts with the context's
