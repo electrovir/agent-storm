@@ -1,7 +1,6 @@
-import {Chunk} from '@codemirror/merge';
-import {Text} from '@codemirror/state';
-import {type EditorView} from '@codemirror/view';
-import {diffConfig} from '../../util/vscode-diff.js';
+import type {Chunk} from '@codemirror/merge';
+import type {Text} from '@codemirror/state';
+import type {EditorView} from '@codemirror/view';
 
 /**
  * What a menu entry or confirmation will act on, so the scope is visible before the click. Counted
@@ -32,10 +31,9 @@ export function stageScopeLabel(selections: ReadonlyArray<SelectedChunk>): {
 }
 
 /**
- * Convert a chunk's character offsets into a 0-based, half-open line range. `to` equals `from` for
- * a chunk that covers no lines on that side (a pure insertion has an empty range in A), and a chunk
- * ending at the last line reports an offset past the end of the document, which is why the upper
- * bound is clamped to the line count rather than looked up.
+ * Convert a chunk's character offsets into a 0-based, half-open file line range. CodeMirror can
+ * report an end offset past the document and counts a final empty editor line in an empty document
+ * or after a trailing newline.
  */
 export function toLineRange({text, from, to}: Readonly<{text: Text; from: number; to: number}>) {
     const fromLine = text.lineAt(Math.min(from, text.length)).number - 1;
@@ -47,7 +45,10 @@ export function toLineRange({text, from, to}: Readonly<{text: Text; from: number
     }
     return {
         from: fromLine,
-        to: to > text.length ? text.lines : text.lineAt(to).number - 1,
+        to:
+            to > text.length
+                ? text.lines - (text.line(text.lines).length === 0 ? 1 : 0)
+                : text.lineAt(to).number - 1,
     };
 }
 
@@ -98,18 +99,20 @@ export type SelectedChunk = {
  */
 function selectedChunksInRange({
     chunks,
-    text,
+    oldText,
+    newText,
     from,
     to,
 }: Readonly<{
     chunks: ReadonlyArray<Chunk>;
+    oldText: Text;
     /** The new document, which both the offsets and the narrowed line range are against. */
-    text: Text;
+    newText: Text;
     from: number;
     to: number;
 }>) {
     const selectedLines = selectionLineRange({
-        text,
+        text: newText,
         from,
         to,
     });
@@ -124,9 +127,14 @@ function selectedChunksInRange({
         })
         .map((chunk) => {
             const chunkLines = toLineRange({
-                text,
+                text: newText,
                 from: chunk.fromB,
                 to: chunk.toB,
+            });
+            const oldLines = toLineRange({
+                text: oldText,
+                from: chunk.fromA,
+                to: chunk.toA,
             });
             const narrowed = {
                 from: Math.max(chunkLines.from, selectedLines.from),
@@ -136,7 +144,7 @@ function selectedChunksInRange({
              * An empty range is a right-click with nothing selected, which acts on the chunk under
              * the pointer as a whole — the same thing the hover button does.
              */
-            const isNarrowable = from !== to && chunk.fromA === chunk.toA;
+            const isNarrowable = from !== to && oldLines.from === oldLines.to;
             return {
                 chunk,
                 newLines: isNarrowable && narrowed.to > narrowed.from ? narrowed : undefined,
@@ -155,10 +163,12 @@ export function chunkSelectionsAtPointer({
     view,
     chunks,
     event,
+    oldText,
 }: Readonly<{
-    view: EditorView;
+    view: Pick<EditorView, 'state' | 'posAtCoords'>;
     chunks: ReadonlyArray<Chunk>;
-    event: MouseEvent;
+    event: Pick<MouseEvent, 'clientX' | 'clientY'>;
+    oldText: Text;
 }>) {
     const selection = view.state.selection.main;
     const pointerPosition = view.posAtCoords({
@@ -167,7 +177,8 @@ export function chunkSelectionsAtPointer({
     });
     return selectedChunksInRange({
         chunks,
-        text: view.state.doc,
+        oldText,
+        newText: view.state.doc,
         ...(pointerPosition != undefined &&
         (selection.empty || pointerPosition < selection.from || pointerPosition > selection.to)
             ? {
@@ -179,54 +190,4 @@ export function chunkSelectionsAtPointer({
                   to: selection.to,
               }),
     });
-}
-
-/**
- * The whole chunk holding one changed line of a diff drawn without CodeMirror, plus the texts its
- * offsets index into. The chunks are built the same way the CodeMirror view builds its own, since
- * that is what staging reads. Undefined when no chunk holds the line: the drawing's own diff can
- * group changes differently.
- */
-export function chunkSelectionAtLine({
-    oldContent,
-    newContent,
-    lineNumber,
-    isRemovedLine,
-}: Readonly<{
-    /** As displayed, so with whitespace-only changes already hidden when that setting is on. */
-    oldContent: string;
-    newContent: string;
-    /** 1-based, in the old file when `isRemovedLine` and in the new file otherwise. */
-    lineNumber: number;
-    isRemovedLine: boolean;
-}>) {
-    const oldText = Text.of(oldContent.split('\n'));
-    const newText = Text.of(newContent.split('\n'));
-    const chunk = Chunk.build(oldText, newText, diffConfig).find((chunk) => {
-        const lines = isRemovedLine
-            ? toLineRange({
-                  text: oldText,
-                  from: chunk.fromA,
-                  to: chunk.toA,
-              })
-            : toLineRange({
-                  text: newText,
-                  from: chunk.fromB,
-                  to: chunk.toB,
-              });
-        return lines.from < lineNumber && lineNumber <= lines.to;
-    });
-    if (!chunk) {
-        return undefined;
-    }
-    return {
-        selections: [
-            {
-                chunk,
-                newLines: undefined,
-            },
-        ],
-        oldText,
-        newText,
-    };
 }

@@ -1,14 +1,21 @@
-import {settingsEndpoint, type DiffLayout, type GitDiffSide} from '@agent-storm/common';
+import {settingsEndpoint, type GitDiffSide} from '@agent-storm/common';
 import {createPluginApiClient, fetchApi} from '@agent-storm/core/frontend';
 import {reviewClient} from '@agent-storm/plugin-review';
-import {awaitedForEach, extractErrorMessage} from '@augment-vir/common';
+import {
+    awaitedForEach,
+    extractErrorMessage,
+    PromiseQueue,
+    removeNullishValues,
+} from '@augment-vir/common';
 import {type Text} from '@codemirror/state';
 import {HttpMethod} from '@rest-vir/api';
 import {diffApi} from '../../diff-api.js';
 import {type SelectedFile} from '../../util/diff-status.js';
 import {toLineRange, type SelectedChunk} from './diff-selection.js';
+import {type DiffSettings} from './vir-diff-toolbar.element.js';
 
 const diffClient = createPluginApiClient(diffApi);
+const diffSettingsWrites = new PromiseQueue();
 
 /**
  * An open right-click menu: where the pointer was, in viewport coordinates, what the selection
@@ -113,26 +120,18 @@ export async function readDiffFile({
     }
 }
 
-/** Writes the toolbar choices into the user's settings, leaving every other setting as it is. */
-export async function writeDiffSettings(
-    settings: Readonly<{
-        diffLayout: DiffLayout;
-        hideWhitespace: boolean;
-        collapseUnchanged: boolean;
-        softWrap: boolean | undefined;
-        hideAiExplanations: boolean;
-    }>,
-) {
-    const currentSettings = await fetchApi(settingsEndpoint, HttpMethod.Get);
-    await fetchApi(settingsEndpoint, HttpMethod.Put, {
-        requestData: {
-            ...currentSettings,
-            diffLayout: settings.diffLayout,
-            diffHideWhitespace: settings.hideWhitespace,
-            diffCollapseUnchanged: settings.collapseUnchanged,
-            diffSoftWrap: settings.softWrap,
-            diffHideAiExplanations: settings.hideAiExplanations,
-        },
+/** Saves toolbar edits in click order, including edits made from different Diff panes. */
+export async function writeDiffSettings(settings: Readonly<Partial<DiffSettings>>) {
+    await diffSettingsWrites.add(async () => {
+        await fetchApi(settingsEndpoint, HttpMethod.Patch, {
+            requestData: removeNullishValues({
+                diffLayout: settings.diffLayout,
+                diffHideWhitespace: settings.hideWhitespace,
+                diffCollapseUnchanged: settings.collapseUnchanged,
+                diffSoftWrap: settings.softWrap,
+                diffHideAiExplanations: settings.hideAiExplanations,
+            }),
+        });
     });
 }
 

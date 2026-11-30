@@ -81,6 +81,7 @@ export const VirPaneDiff = defineAppElement<{
         const reviewCopyFolder = inputs.paneReview.value.reviewCopyFolder;
         const isSourceShown = inputs.isShown && inputs.diffView === DiffView.Source;
         const isManualReviewChosen = inputs.isShown && inputs.diffView === DiffView.ManualReview;
+        const isReviewCopyShown = isManualReviewChosen && inputs.isReviewCopyReady;
         const isPullRequestShown = inputs.isShown && inputs.diffView === DiffView.PullRequest;
         const verdictButtons = [
             {
@@ -171,13 +172,10 @@ export const VirPaneDiff = defineAppElement<{
                 : nothing}
             ${reviewCopyFolder
                 ? html`
-                      <div
-                          class="diff-pane"
-                          ?data-hidden=${!isManualReviewChosen || !inputs.isReviewCopyReady}
-                      >
+                      <div class="diff-pane" ?data-hidden=${!isReviewCopyShown}>
                           <${VirDiffPane.assign({
                               folder: reviewCopyFolder,
-                              active: isManualReviewChosen,
+                              active: isReviewCopyShown,
                               screenSize: inputs.screenSize,
                               renderCodeView: inputs.renderCodeView,
                               sidebarHeader: verdictButtons,
@@ -199,7 +197,7 @@ export const VirPaneDiff = defineAppElement<{
                       </div>
                   `
                 : nothing}
-            ${isManualReviewChosen && !inputs.isReviewCopyReady
+            ${isManualReviewChosen && !isReviewCopyShown
                 ? html`
                       <div class="starting-message">
                           ${inputs.sourcePicker}

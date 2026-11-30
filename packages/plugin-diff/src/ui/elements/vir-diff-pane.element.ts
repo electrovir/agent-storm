@@ -27,7 +27,7 @@ import {toDisplayedOldContent} from './diff-editor.js';
 import {createDiffPaneComments} from './diff-pane-comments.js';
 import {createDiffPaneController, createDiffPaneState} from './diff-pane-controller.js';
 import {stageSide, writeDiffSettings} from './diff-pane-requests.js';
-import {chunkSelectionAtLine} from './diff-selection.js';
+import {chunkSelectionAtLine} from './diff-selection-at-line.js';
 import {VirDiffCodeView} from './vir-diff-code-view.element.js';
 import {VirDiffCommentComposer} from './vir-diff-comment-composer.element.js';
 import {VirDiffCommentList} from './vir-diff-comment-list.element.js';
@@ -164,6 +164,15 @@ export const VirDiffPane = defineAppElement<{
 
         ${diffPlaceholderStyles}
 
+        .index-write-error {
+            flex-shrink: 0;
+            max-height: 8em;
+            overflow: auto;
+            overflow-wrap: anywhere;
+            padding: 6px 12px;
+            white-space: pre-wrap;
+        }
+
         .error {
             color: ${viraThemeByKeys.red.foreground.body.foreground.value};
         }
@@ -220,12 +229,12 @@ export const VirDiffPane = defineAppElement<{
          */
         async function saveDiffSettings(nextSettings: Readonly<Partial<DiffSettings>>) {
             const settings = {
-                ...diffSettings,
+                ...(state.diffSettings.isResolved() ? state.diffSettings.value : diffSettings),
                 ...nextSettings,
             };
             state.diffSettings.setValue(settings);
             try {
-                await writeDiffSettings(settings);
+                await writeDiffSettings(nextSettings);
             } catch (error) {
                 updateState({
                     statusError: extractErrorMessage(error),
@@ -591,9 +600,9 @@ export const VirDiffPane = defineAppElement<{
                           })}
                           ${listen(VirDiffFileSection.events.sideStage, async (event) => {
                               const side = event.detail;
-                              await controller.runIndexWrite(async () => {
+                              await controller.runIndexWrite(async (folder) => {
                                   await stageSide({
-                                      folder: inputs.folder,
+                                      folder,
                                       side,
                                   });
                               });
@@ -635,6 +644,13 @@ export const VirDiffPane = defineAppElement<{
 
         return html`
             ${toolbarTemplate}
+            ${state.indexWriteError?.folder === inputs.folder
+                ? html`
+                      <div class="index-write-error error" role="alert">
+                          ${state.indexWriteError.message}
+                      </div>
+                  `
+                : nothing}
             <div class="body">
                 <div class="main-column">
                     ${selected && !state.reviewSide

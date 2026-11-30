@@ -1,4 +1,4 @@
-// cspell:words numstat objectname unstaging pathspecs nowarn unidiff apng docx dylib flac heic heif mkv odp ods odt pptx pyc sqlite tgz tiff ttf woff xlsx
+// cspell:words numstat objectname unstaging pathspec pathspecs nowarn unidiff apng docx dylib filemode flac heic heif mkv odp ods odt pptx pyc sqlite tgz tiff ttf woff xlsx
 
 import {
     GitDiffSide,
@@ -11,6 +11,7 @@ import {
 import {check} from '@augment-vir/assert';
 import {
     awaitedForEach,
+    ensureError,
     extractErrorMessage,
     extractExtension,
     filterMap,
@@ -27,16 +28,17 @@ import {
 } from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {execFile} from 'node:child_process';
-import {lstat, readFile, rm} from 'node:fs/promises';
+import {createReadStream} from 'node:fs';
+import {constants as fileSystemConstants, lstat, readFile, rm} from 'node:fs/promises';
 import {dirname, isAbsolute, relative, resolve} from 'node:path';
+import {buffer as readStreamBuffer} from 'node:stream/consumers';
 import {promisify} from 'node:util';
 import {type diffApi, type GitDiffStatus} from '../diff-api.js';
 
 /**
  * Buffer ceiling for these git calls. `git show` of a single blob is bounded by
- * {@link maxDiffFileBytes}; the status and numstat calls are bounded by how many files changed,
- * which for a pathological repo is still large. Node's 1 MB default throws `ENOBUFS`, which would
- * silently blank the pane, so both get a generous cap.
+ * {@link maxDiffFileBytes}. The status and numstat calls grow with the number of changed files and
+ * can exceed Node's default buffer.
  */
 const gitMaxBuffer = maxDiffFileBytes * 4;
 const gitCommitPattern = /^[0-9a-f]+$/;
@@ -202,14 +204,33 @@ async function readStatusEntries(folder: string, side?: IndexSide) {
         '-z',
         side === GitDiffSide.Staged ? '--untracked-files=no' : '--untracked-files=all',
     ]);
-    return status == undefined ? undefined : parseStatus(status);
+    if (status == undefined) {
+        throw new Error('Could not read Git status. Check that the checkout is available.');
+    }
+    return parseStatus(status);
+}
+
+async function hasUnbornHead(folder: string) {
+    /** A malformed branch ref can also make Git report `(initial)`. */
+    const headRef = await runGitText(folder, [
+        'symbolic-ref',
+        '--quiet',
+        'HEAD',
+    ]);
+    const status = headRef
+        ? await runGitText(folder, [
+              'status',
+              '--porcelain=v2',
+              '--branch',
+              '--untracked-files=no',
+          ])
+        : undefined;
+    return status?.split(/\r?\n/, 1)[0] === '# branch.oid (initial)';
 }
 
 async function readChangedEntries({folder, side}: Readonly<{folder: string; side: IndexSide}>) {
-    return (
-        (await readStatusEntries(folder, side))?.filter(
-            (entry) => entry[statusChangeKeys[side]] && entry.path,
-        ) || []
+    return (await readStatusEntries(folder, side)).filter(
+        (entry) => entry[statusChangeKeys[side]] && entry.path,
     );
 }
 
@@ -250,7 +271,7 @@ function parseNumstat(
 }
 
 export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
-    const entries = (await readStatusEntries(folder)) || [];
+    const entries = await readStatusEntries(folder);
     if (!entries.length) {
         return {
             staged: [],
@@ -258,7 +279,6 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
             pullRequest: [],
         };
     }
-
     function needsNumstat(side: IndexSide) {
         return entries.some((entry) => {
             const change = entry[statusChangeKeys[side]];
@@ -303,7 +323,7 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
                 return {
                     path: entry.path,
                     change,
-                    oldPath: entry.oldPath,
+                    oldPath: side === GitDiffSide.Staged ? entry.oldPath : undefined,
                     insertions: counts[entry.path]?.insertions ?? 0,
                     deletions: counts[entry.path]?.deletions ?? 0,
                 };
@@ -367,7 +387,7 @@ const pullRequestStatuses = new Map<
     Readonly<{
         headCommit: string;
         baseCommit: string;
-        status: Promise<GitDiffStatus>;
+        comparison: ReturnType<typeof diffCommits>;
     }>
 >();
 
@@ -416,18 +436,18 @@ export async function getPullRequestStatus({
         throw new Error(`This branch shares no history with '${baseBranch}'.`);
     }
     /**
-     * The status only depends on the two commits, and the diff pane polls it, so the `merge-base`
-     * and diffs (seconds in a big repo) only run again once either commit moves.
+     * A complete comparison only depends on the two commits, so the diff pane can poll it without
+     * re-running `merge-base` and diff (seconds in a big repo).
      */
     const key = `${folder}\0${baseBranch}`;
     const cached = pullRequestStatuses.get(key);
     if (cached?.headCommit === headCommit && cached.baseCommit === baseCommit) {
-        return await cached.status;
+        return (await cached.comparison).status;
     }
     const entry = {
         headCommit,
         baseCommit,
-        status: diffCommits({
+        comparison: diffCommits({
             folder,
             baseBranch,
             baseCommit,
@@ -435,12 +455,17 @@ export async function getPullRequestStatus({
         }),
     };
     pullRequestStatuses.set(key, entry);
-    entry.status.catch(() => {
+    function discardEntry() {
         if (pullRequestStatuses.get(key) === entry) {
             pullRequestStatuses.delete(key);
         }
-    });
-    return await entry.status;
+    }
+    void entry.comparison.then(({hasLineCounts}) => {
+        if (!hasLineCounts) {
+            discardEntry();
+        }
+    }, discardEntry);
+    return (await entry.comparison).status;
 }
 
 async function diffCommits({
@@ -459,23 +484,26 @@ async function diffCommits({
     if (!mergeBase) {
         throw new Error(`This branch shares no history with '${baseBranch}'.`);
     }
-    const rawDiff = await readCommitDiffOutput(folder, [
+    const diff = await readCommitDiffOutput(folder, [
         '-z',
         '--find-renames',
         mergeBase,
         headCommit,
         '--',
     ]);
-    if (rawDiff == undefined) {
+    if (diff == undefined) {
         throw new Error(`Failed to diff this branch against '${baseBranch}'.`);
     }
     return {
-        staged: [],
-        unstaged: [],
-        pullRequest: parsePullRequestDiff(rawDiff),
-        pullRequestBase: mergeBase,
-        pullRequestHead: headCommit,
-    } satisfies GitDiffStatus;
+        status: {
+            staged: [],
+            unstaged: [],
+            pullRequest: parsePullRequestDiff(diff.raw),
+            pullRequestBase: mergeBase,
+            pullRequestHead: headCommit,
+        } satisfies GitDiffStatus,
+        hasLineCounts: diff.hasLineCounts,
+    };
 }
 
 async function readCommitDiffOutput(folder: string, args: ReadonlyArray<string>) {
@@ -486,7 +514,10 @@ async function readCommitDiffOutput(folder: string, args: ReadonlyArray<string>)
         ...args,
     ]);
     if (combined != undefined) {
-        return combined;
+        return {
+            raw: combined,
+            hasLineCounts: true,
+        };
     }
 
     /** A missing blob can break numstat even though Git can still list the changed paths. */
@@ -505,7 +536,12 @@ async function readCommitDiffOutput(folder: string, args: ReadonlyArray<string>)
             ...args,
         ]),
     ]);
-    return nameStatus == undefined ? undefined : nameStatus + (numstat || '');
+    return nameStatus == undefined
+        ? undefined
+        : {
+              raw: nameStatus + (numstat || ''),
+              hasLineCounts: numstat != undefined,
+          };
 }
 
 /**
@@ -516,7 +552,7 @@ function resolveRepoPath({
     folder,
     repoRelativePath,
 }: Readonly<{folder: string; repoRelativePath: string}>): string | undefined {
-    if (!repoRelativePath || isAbsolute(repoRelativePath)) {
+    if (!repoRelativePath || repoRelativePath.includes('\0') || isAbsolute(repoRelativePath)) {
         return undefined;
     }
     const resolved = resolve(folder, repoRelativePath);
@@ -532,14 +568,26 @@ function looksBinary(contents: Readonly<Buffer>): boolean {
     return contents.subarray(0, binarySniffBytes).includes(0);
 }
 
-/** Read a blob by git revision spec (`HEAD:path`, `:path`). Empty when the blob doesn't exist. */
-async function readBlob({folder, spec}: Readonly<{folder: string; spec: string}>): Promise<Buffer> {
+class GitBlobReadLimitError extends Error {
+    public override readonly name = 'GitBlobReadLimitError';
+
+    constructor() {
+        super("Git output exceeded the Diff pane's size limit.");
+    }
+}
+
+/**
+ * Reads a blob by Git revision spec (`HEAD:path`, `:path`). Oversized output throws
+ * {@link GitBlobReadLimitError}. Other read failures return `undefined`.
+ */
+async function readBlob({folder, spec}: Readonly<{folder: string; spec: string}>) {
     /** Not {@link runCommand}, which decodes output as text and would mangle a binary blob. */
     const result = await promisify(execFile)(
         'git',
         [
             'show',
             spec,
+            '--',
         ],
         {
             cwd: folder,
@@ -551,11 +599,11 @@ async function readBlob({folder, spec}: Readonly<{folder: string; spec: string}>
         },
     ).catch((error: unknown) => {
         if (hasErrorCode(error, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) {
-            throw new Error("Git output exceeded the Diff pane's size limit.");
+            throw new GitBlobReadLimitError();
         }
         return undefined;
     });
-    return result?.stdout ?? Buffer.alloc(0);
+    return result?.stdout;
 }
 
 /** Whether a blob exists at the given revision spec, distinguishing "empty" from "absent". */
@@ -578,6 +626,9 @@ async function blobExists({
         .then(() => true)
         .catch(() => false);
 }
+
+/** Git reads a leading `0:` after `:` as the index stage. */
+const indexSpecPrefix = ':0:';
 
 type SidePaths = {
     /** Revision spec for the diff's old side, or undefined when that side is the working tree. */
@@ -609,12 +660,12 @@ function specsForSide({
         [GitDiffSide.Staged]() {
             return {
                 oldSpec: `HEAD:${oldPath || path}`,
-                newSpec: `:${path}`,
+                newSpec: `${indexSpecPrefix}${path}`,
             };
         },
         [GitDiffSide.Unstaged]() {
             return {
-                oldSpec: `:${path}`,
+                oldSpec: `${indexSpecPrefix}${path}`,
                 newSpec: undefined,
             };
         },
@@ -644,7 +695,7 @@ function assertIndexSide(side: GitDiffSide): asserts side is IndexSide {
     }
 }
 
-async function readSideBuffers({
+function resolveDiffReadPaths({
     folder,
     path,
     oldPath,
@@ -658,7 +709,7 @@ async function readSideBuffers({
     side: GitDiffSide;
     baseCommit: string | undefined;
     headCommit?: string | undefined;
-}>): Promise<{oldBuffer: Buffer; newBuffer: Buffer}> {
+}>) {
     const workingPath = resolveRepoPath({
         folder,
         repoRelativePath: path,
@@ -680,6 +731,48 @@ async function readSideBuffers({
         baseCommit,
         headCommit,
     });
+    return {
+        folder,
+        specs,
+        workingPath,
+    };
+}
+
+async function readWorkingBuffer({
+    path,
+    byteLimit,
+}: Readonly<{path: string; byteLimit: number | undefined}>) {
+    try {
+        if (byteLimit == undefined) {
+            return await readFile(path);
+        }
+        /** The stream includes its end offset, giving us one byte to detect an oversized file. */
+        return await readStreamBuffer(
+            createReadStream(path, {
+                end: byteLimit,
+            }),
+        );
+    } catch (error) {
+        /** Git reports a tracked file replaced by a directory as deleted. */
+        if (
+            hasErrorCode(error, 'ENOENT') ||
+            hasErrorCode(error, 'ENOTDIR') ||
+            hasErrorCode(error, 'EISDIR')
+        ) {
+            return undefined;
+        }
+        throw ensureError(error);
+    }
+}
+
+async function readSideBuffers({
+    folder,
+    specs,
+    workingPath,
+    workingFileByteLimit,
+}: Readonly<
+    ReturnType<typeof resolveDiffReadPaths> & {workingFileByteLimit?: number | undefined}
+>) {
     const [
         oldBuffer,
         newBuffer,
@@ -689,8 +782,10 @@ async function readSideBuffers({
             spec: specs.oldSpec,
         }),
         specs.newSpec == undefined
-            ? /** Missing means the file was deleted from the working tree — an empty new side. */
-              readFile(workingPath).catch(() => Buffer.alloc(0))
+            ? readWorkingBuffer({
+                  path: workingPath,
+                  byteLimit: workingFileByteLimit,
+              })
             : readBlob({
                   folder,
                   spec: specs.newSpec,
@@ -808,7 +903,7 @@ function toImageDataUrl({
 export async function getDiffFileContents(
     params: Readonly<PluginCallRequest<typeof diffApi, 'readFile'>>,
 ) {
-    const {oldBuffer, newBuffer} = await readSideBuffers({
+    const readPaths = resolveDiffReadPaths({
         ...params,
         oldPath: params.oldPath || undefined,
         baseCommit: params.baseCommit || undefined,
@@ -817,6 +912,31 @@ export async function getDiffFileContents(
 
     const extension = extractExtension(params.path).extension.toLowerCase();
     const imageMimeType = imageMimeTypes[extension];
+    const binaryByExtension = binaryExtensions.includes(extension);
+    const buffers =
+        binaryByExtension && !imageMimeType
+            ? undefined
+            : await readSideBuffers({
+                  ...readPaths,
+                  workingFileByteLimit: params.allowLarge
+                      ? undefined
+                      : Math.max(maxDiffFileBytes, imageMimeType ? maxDiffImageBytes : 0),
+              }).catch((error: unknown) => {
+                  if (error instanceof GitBlobReadLimitError && !params.allowLarge) {
+                      return undefined;
+                  }
+                  throw ensureError(error);
+              });
+    if (buffers == undefined) {
+        return {
+            oldContent: '',
+            newContent: '',
+            isImage: false,
+            tooLargeOrBinary: true,
+            canShowAnyway: false,
+        };
+    }
+    const {oldBuffer = Buffer.alloc(0), newBuffer = Buffer.alloc(0)} = buffers;
     if (
         imageMimeType &&
         oldBuffer.byteLength <= maxDiffImageBytes &&
@@ -840,8 +960,7 @@ export async function getDiffFileContents(
         };
     }
 
-    const binary =
-        binaryExtensions.includes(extension) || looksBinary(oldBuffer) || looksBinary(newBuffer);
+    const binary = binaryByExtension || looksBinary(oldBuffer) || looksBinary(newBuffer);
     const withheld =
         binary ||
         (!params.allowLarge &&
@@ -859,50 +978,69 @@ export async function getDiffFileContents(
     };
 }
 
+const pathspecInputArgs = [
+    '--pathspec-from-file=-',
+    '--pathspec-file-nul',
+];
+
 /** Moves a change across the index, including both paths of a rename. */
 const movePathsFromSide: Readonly<
-    Record<
-        IndexSide,
-        (params: Readonly<{folder: string; paths: ReadonlyArray<string>}>) => Promise<void>
-    >
+    Record<IndexSide, (params: Readonly<{folder: string; pathspecInput: string}>) => Promise<void>>
 > = {
-    async [GitDiffSide.Unstaged]({folder, paths}) {
+    async [GitDiffSide.Unstaged]({folder, pathspecInput}) {
         /** `-A` is what makes this also stage a deletion rather than only content changes. */
-        await runGitOrThrow(folder, [
-            '--literal-pathspecs',
-            'add',
-            '-A',
-            '--',
-            ...paths,
-        ]);
+        await runGitOrThrow(
+            folder,
+            [
+                '--literal-pathspecs',
+                'add',
+                '-A',
+                ...pathspecInputArgs,
+            ],
+            pathspecInput,
+        );
     },
-    async [GitDiffSide.Staged]({folder, paths}) {
-        const restore = runGitOrThrow(folder, [
+    async [GitDiffSide.Staged]({folder, pathspecInput}) {
+        const restoreArgs = [
             '--literal-pathspecs',
             'restore',
             '--staged',
-            '--',
-            ...paths,
-        ]);
-        /** A rename has a HEAD entry for its original path. */
-        if (paths.length > 1) {
-            await restore;
-            return;
-        }
+            ...pathspecInputArgs,
+        ];
         /**
          * `restore --staged` needs a HEAD to restore the index entry from. In a repo with no
          * commits yet there is none, and dropping the index entry entirely is the equivalent
          * operation.
          */
-        await restore.catch(async () => {
-            await runGitOrThrow(folder, [
-                '--literal-pathspecs',
-                'rm',
-                '--cached',
-                '--force',
-                '--',
-                ...paths,
-            ]);
+        await runGitOrThrow(folder, restoreArgs, pathspecInput).catch(async (error: unknown) => {
+            if (!(await hasUnbornHead(folder))) {
+                throw ensureError(error);
+            }
+            const emptyTree = (
+                await runGitText(
+                    folder,
+                    [
+                        'hash-object',
+                        '-t',
+                        'tree',
+                        '--stdin',
+                    ],
+                    {
+                        stdin: '',
+                    },
+                )
+            )?.trim();
+            if (!emptyTree) {
+                throw ensureError(error);
+            }
+            await runGitOrThrow(
+                folder,
+                [
+                    ...restoreArgs,
+                    `--source=${emptyTree}`,
+                ],
+                pathspecInput,
+            );
         });
     },
 };
@@ -920,9 +1058,6 @@ function pathsForChange(entry: Readonly<StatusEntry>, side: IndexSide) {
 
 async function readFileRestorePaths({folder, path}: Readonly<{folder: string; path: string}>) {
     const entries = await readStatusEntries(folder, GitDiffSide.Staged);
-    if (!entries) {
-        throw new Error('Could not read Git status before restoring file changes.');
-    }
     const entry = entries.find(({path: changedPath, stagedChange}) => {
         return stagedChange && resolve(folder, changedPath) === resolve(folder, path);
     });
@@ -934,7 +1069,9 @@ async function moveIndexPaths({
     paths,
     side,
 }: Readonly<{folder: string; paths: ReadonlyArray<string>; side: IndexSide}>) {
-    if (
+    if (!paths.length) {
+        return;
+    } else if (
         paths.some((path) => {
             return !resolveRepoPath({
                 folder,
@@ -942,11 +1079,11 @@ async function moveIndexPaths({
             });
         })
     ) {
-        throw new Error('Refusing to stage a path outside the repo.');
+        throw new Error('Refusing to stage an invalid repo path.');
     }
     await movePathsFromSide[side]({
         folder,
-        paths,
+        pathspecInput: `${paths.join('\0')}\0`,
     });
 }
 
@@ -1028,6 +1165,53 @@ async function checkRenameSource({
     }
 }
 
+const discardSources = {
+    [GitDiffSide.Staged]: {
+        specPrefix: 'HEAD:',
+        entryArgs: [
+            'ls-tree',
+            '-z',
+            'HEAD',
+        ],
+    },
+    [GitDiffSide.Unstaged]: {
+        specPrefix: indexSpecPrefix,
+        entryArgs: [
+            'ls-files',
+            '-z',
+        ],
+    },
+} satisfies Record<IndexSide, Readonly<{specPrefix: string; entryArgs: ReadonlyArray<string>}>>;
+
+async function hasDiscardSource({
+    folder,
+    path,
+    side,
+}: Readonly<{folder: string; path: string; side: IndexSide}>) {
+    if (
+        await blobExists({
+            folder,
+            spec: `${discardSources[side].specPrefix}${path}`,
+        })
+    ) {
+        return true;
+    }
+    /** Git can still list a tracked path when its blob is missing. */
+    const entries = await runGitText(folder, [
+        '--literal-pathspecs',
+        ...discardSources[side].entryArgs,
+        '--',
+        path,
+    ]);
+    if (
+        entries === '' ||
+        (entries == undefined && side === GitDiffSide.Staged && (await hasUnbornHead(folder)))
+    ) {
+        return false;
+    }
+    throw new Error(`Could not read the Git version of ${path}.`);
+}
+
 /**
  * Throw away one file's changes on both sides of the index at once. Restores both paths of a staged
  * rename if its original location is clear.
@@ -1064,9 +1248,10 @@ export async function discardFileChanges({
             : undefined;
     if (
         originalPath ||
-        (await blobExists({
+        (await hasDiscardSource({
             folder,
-            spec: `HEAD:${path}`,
+            path,
+            side: GitDiffSide.Staged,
         }))
     ) {
         await runGitOrThrow(folder, [
@@ -1091,9 +1276,10 @@ export async function discardFileChanges({
         return;
     }
     if (
-        await blobExists({
+        await hasDiscardSource({
             folder,
-            spec: `:${path}`,
+            path,
+            side: GitDiffSide.Unstaged,
         })
     ) {
         await runGitOrThrow(folder, [
@@ -1111,10 +1297,7 @@ export async function discardFileChanges({
     });
 }
 
-/**
- * {@link setFileStaged} for every file currently on one side. Sequential because each git call takes
- * `index.lock` and parallel ones would fail on the contention.
- */
+/** {@link setFileStaged} for every file on one side of the current Git status. */
 export async function setSideStaged({
     folder,
     side,
@@ -1124,12 +1307,10 @@ export async function setSideStaged({
         folder,
         side,
     });
-    await awaitedForEach(entries, async (entry) => {
-        await moveIndexPaths({
-            folder,
-            paths: pathsForChange(entry, side),
-            side,
-        });
+    await moveIndexPaths({
+        folder,
+        paths: entries.flatMap((entry) => pathsForChange(entry, side)),
+        side,
     });
 }
 
@@ -1149,12 +1330,14 @@ async function discardUnstagedFileChanges({
     if (!absolutePath) {
         throw new Error('Refusing to discard a path outside the repo.');
     } else if (
-        await blobExists({
+        await hasDiscardSource({
             folder,
-            spec: `:${path}`,
+            path,
+            side: GitDiffSide.Unstaged,
         })
     ) {
         await runGitOrThrow(folder, [
+            '--literal-pathspecs',
             'restore',
             '--worktree',
             '--',
@@ -1169,8 +1352,8 @@ async function discardUnstagedFileChanges({
 }
 
 /**
- * {@link discardUnstagedFileChanges} for every file `git status` reports as unstaged. Sequential for
- * the same `index.lock` reason {@link setSideStaged} is.
+ * {@link discardUnstagedFileChanges} for every file `git status` reports as unstaged. Each restore
+ * can take `index.lock`.
  */
 export async function discardUnstagedChanges(folder: string): Promise<void> {
     const entries = await readChangedEntries({
@@ -1207,6 +1390,24 @@ function toLines(content: string): {lines: string[]; endsWithNewline: boolean} {
 
 const noNewlineMarker = String.raw`\ No newline at end of file`;
 
+function quoteGitPatchPath(path: string) {
+    /** Git's octal escapes represent individual bytes of the path. */
+    const escaped = Array.from(Buffer.from(path, 'utf8'), (byte) => {
+        const character = String.fromCodePoint(byte);
+        return character >= ' ' && character <= '~' && character !== '"' && character !== '\\'
+            ? character
+            : `\\${byte.toString(8).padStart(3, '0')}`;
+    }).join('');
+    return `"${escaped}"`;
+}
+
+type HunkPatchSide = Readonly<{
+    content: string;
+    fromLine: number;
+    toLine: number;
+    exists: boolean;
+}>;
+
 /**
  * Build a one-hunk unified diff for the given line ranges. The ranges address the same two
  * documents the client is displaying, so the patch describes exactly the change the user clicked on
@@ -1214,53 +1415,38 @@ const noNewlineMarker = String.raw`\ No newline at end of file`;
  */
 function buildHunkPatch({
     path,
-    oldContent,
-    newContent,
-    fromOldLine,
-    toOldLine,
-    fromNewLine,
-    toNewLine,
+    oldSide,
+    newSide,
     mode,
-    oldSideExists,
-    newSideExists,
     contextLines,
 }: Readonly<{
     path: string;
-    oldContent: string;
-    newContent: string;
-    fromOldLine: number;
-    toOldLine: number;
-    fromNewLine: number;
-    toNewLine: number;
+    oldSide: HunkPatchSide;
+    newSide: HunkPatchSide;
     mode: string;
-    oldSideExists: boolean;
-    newSideExists: boolean;
     contextLines: number;
 }>): string {
-    const old = toLines(oldContent);
-    const fresh = toLines(newContent);
+    const old = toLines(oldSide.content);
+    const fresh = toLines(newSide.content);
 
-    const contextStartOld = Math.max(0, fromOldLine - contextLines);
-    const contextEndOld = Math.min(old.lines.length, toOldLine + contextLines);
-    /** Context lines are shared, so the new side's window shifts by the same amounts. */
-    const contextStartNew = fromNewLine - (fromOldLine - contextStartOld);
-    const contextEndNew = toNewLine + (contextEndOld - toOldLine);
+    const contextStart = Math.max(0, oldSide.fromLine - contextLines);
+    const contextEnd = Math.min(old.lines.length, oldSide.toLine + contextLines);
+    const oldCount = contextEnd - contextStart;
+    const newCount =
+        oldCount - (oldSide.toLine - oldSide.fromLine) + (newSide.toLine - newSide.fromLine);
 
-    const oldCount = contextEndOld - contextStartOld;
-    const newCount = contextEndNew - contextStartNew;
-
-    const leadingContext = old.lines.slice(contextStartOld, fromOldLine);
-    const removed = old.lines.slice(fromOldLine, toOldLine);
-    const added = fresh.lines.slice(fromNewLine, toNewLine);
-    const trailingContext = old.lines.slice(toOldLine, contextEndOld);
+    const leadingContext = old.lines.slice(contextStart, oldSide.fromLine);
+    const removed = old.lines.slice(oldSide.fromLine, oldSide.toLine);
+    const added = fresh.lines.slice(newSide.fromLine, newSide.toLine);
+    const trailingContext = old.lines.slice(oldSide.toLine, contextEnd);
 
     /**
      * A missing trailing newline has to be marked against whichever side's final line lands in the
      * hunk. When the last emitted line is shared context both sides agree by definition — a line
      * that differs only in its trailing newline can't be context.
      */
-    const oldEndsInHunk = contextEndOld === old.lines.length && !old.endsWithNewline;
-    const newEndsInHunk = contextEndNew === fresh.lines.length && !fresh.endsWithNewline;
+    const oldEndsInHunk = contextEnd === old.lines.length && !old.endsWithNewline;
+    const newEndsInHunk = newSide.toLine === fresh.lines.length && !fresh.endsWithNewline;
     const markAfterTrailingContext = trailingContext.length > 0 && oldEndsInHunk;
 
     const body = [
@@ -1278,16 +1464,19 @@ function buildHunkPatch({
     ];
 
     /** Unified diffs address an empty range by its preceding line, so a 0-count start isn't +1'd. */
-    const oldStart = oldCount === 0 ? contextStartOld : contextStartOld + 1;
-    const newStart = newCount === 0 ? contextStartNew : contextStartNew + 1;
+    const oldStart = oldCount === 0 ? contextStart : contextStart + 1;
+    const newStart = newCount === 0 ? contextStart : contextStart + 1;
 
-    const oldHeaderPath = oldSideExists ? `a/${path}` : '/dev/null';
-    const newHeaderPath = newSideExists ? `b/${path}` : '/dev/null';
+    const quotedOldPath = quoteGitPatchPath(`a/${path}`);
+    const quotedNewPath = quoteGitPatchPath(`b/${path}`);
+    const newFileExists = newSide.exists || removed.length < old.lines.length || added.length > 0;
+    const oldHeaderPath = oldSide.exists ? quotedOldPath : '/dev/null';
+    const newHeaderPath = newFileExists ? quotedNewPath : '/dev/null';
 
     return [
-        `diff --git a/${path} b/${path}`,
-        ...(oldSideExists ? [] : [`new file mode ${mode}`]),
-        ...(newSideExists ? [] : [`deleted file mode ${mode}`]),
+        `diff --git ${quotedOldPath} ${quotedNewPath}`,
+        ...(oldSide.exists ? [] : [`new file mode ${mode}`]),
+        ...(newFileExists ? [] : [`deleted file mode ${mode}`]),
         `--- ${oldHeaderPath}`,
         `+++ ${newHeaderPath}`,
         `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
@@ -1296,18 +1485,56 @@ function buildHunkPatch({
     ].join('\n');
 }
 
-/** File mode recorded in the index, falling back to a plain non-executable file. */
-async function indexFileMode({
+/** Use the committed mode when a staged deletion has removed the index entry. */
+async function readHunkFileMode({
     folder,
     path,
-}: Readonly<{folder: string; path: string}>): Promise<string> {
-    const raw = await runGitText(folder, [
+    committedPath,
+    newFilePath,
+}: Readonly<{
+    folder: string;
+    path: string;
+    committedPath: string | undefined;
+    newFilePath: string | undefined;
+}>) {
+    const indexEntry = await runGitText(folder, [
+        '--literal-pathspecs',
         'ls-files',
         '--stage',
         '--',
         path,
     ]);
-    return raw?.trim().split(' ')[0] || defaultFileMode;
+    const entry =
+        indexEntry ||
+        (committedPath &&
+            (await runGitText(folder, [
+                '--literal-pathspecs',
+                'ls-tree',
+                'HEAD',
+                '--',
+                committedPath,
+            ])));
+    const mode = entry?.trim().split(' ')[0];
+    if (mode || !newFilePath) {
+        return mode || defaultFileMode;
+    }
+
+    const fileStats = await lstat(newFilePath);
+    if (!fileStats.isFile() || !(fileStats.mode & fileSystemConstants.S_IXUSR)) {
+        return defaultFileMode;
+    }
+    const fileModeSetting = await runGitText(folder, [
+        'config',
+        '--bool',
+        '--default',
+        'true',
+        '--get',
+        'core.filemode',
+    ]);
+    if (fileModeSetting == undefined) {
+        throw new Error('Could not read Git file mode setting.');
+    }
+    return fileModeSetting.trim() === 'true' ? '100755' : defaultFileMode;
 }
 
 /**
@@ -1325,16 +1552,6 @@ const discardApplyArgsBySide: Readonly<Record<IndexSide, ReadonlyArray<string>>>
     [GitDiffSide.Staged]: ['--index'],
 };
 
-/**
- * `git apply --cached` args that move a hunk off the given side. Staging takes the index→worktree
- * patch forward; unstaging takes the HEAD→index patch backward, which reverts just that hunk in the
- * index and leaves the working tree alone either way.
- */
-const moveApplyArgsBySide: Readonly<Record<IndexSide, ReadonlyArray<string>>> = {
-    [GitDiffSide.Unstaged]: [],
-    [GitDiffSide.Staged]: ['--reverse'],
-};
-
 type HunkRequest = Readonly<PluginCallRequest<typeof diffApi, 'stageHunk'>>;
 
 /** The two sides' current contents turned into a one-hunk patch describing just the given range. */
@@ -1348,56 +1565,64 @@ async function buildSideHunkPatch({
     fromNewLine,
     toNewLine,
     contextLines,
-}: HunkRequest & Readonly<{contextLines: number}>): Promise<string> {
-    const {oldBuffer, newBuffer} = await readSideBuffers({
+    reverse,
+}: HunkRequest & Readonly<{contextLines: number; reverse: boolean}>): Promise<string> {
+    const readPaths = resolveDiffReadPaths({
         folder,
         path,
         oldPath: oldPath || undefined,
         side,
         baseCommit: undefined,
     });
-    if (looksBinary(oldBuffer) || looksBinary(newBuffer)) {
+    const {oldBuffer, newBuffer} = await readSideBuffers(readPaths);
+    if ((oldBuffer && looksBinary(oldBuffer)) || (newBuffer && looksBinary(newBuffer))) {
         throw new Error('Cannot change part of a binary file.');
     }
 
-    const specs = specsForSide({
-        path,
-        oldPath: oldPath || undefined,
-        side,
-        baseCommit: undefined,
-    });
     const [
         oldSideExists,
         newSideExists,
         mode,
     ] = await Promise.all([
-        blobExists({
-            folder,
-            spec: specs.oldSpec,
-        }),
-        specs.newSpec == undefined
-            ? Promise.resolve(newBuffer.byteLength > 0)
-            : blobExists({
+        oldBuffer != undefined ||
+            blobExists({
+                folder,
+                spec: readPaths.specs.oldSpec,
+            }),
+        newBuffer != undefined ||
+            (readPaths.specs.newSpec != undefined &&
+                blobExists({
+                    folder,
+                    spec: readPaths.specs.newSpec,
+                })),
+        oldBuffer == undefined || newBuffer == undefined
+            ? readHunkFileMode({
                   folder,
-                  spec: specs.newSpec,
-              }),
-        indexFileMode({
-            folder,
-            path,
-        }),
+                  path,
+                  committedPath: side === GitDiffSide.Staged ? oldPath || path : undefined,
+                  newFilePath:
+                      reverse || newBuffer == undefined ? undefined : readPaths.workingPath,
+              })
+            : defaultFileMode,
     ]);
 
+    const oldSide = {
+        content: oldBuffer?.toString('utf8') || '',
+        fromLine: fromOldLine,
+        toLine: toOldLine,
+        exists: oldSideExists,
+    };
+    const newSide = {
+        content: newBuffer?.toString('utf8') || '',
+        fromLine: fromNewLine,
+        toLine: toNewLine,
+        exists: newSideExists,
+    };
     return buildHunkPatch({
         path,
-        oldContent: oldBuffer.toString('utf8'),
-        newContent: newBuffer.toString('utf8'),
-        fromOldLine,
-        toOldLine,
-        fromNewLine,
-        toNewLine,
+        oldSide: reverse ? newSide : oldSide,
+        newSide: reverse ? oldSide : newSide,
         mode,
-        oldSideExists,
-        newSideExists,
         contextLines,
     });
 }
@@ -1408,6 +1633,7 @@ export async function moveHunkAcrossIndex(request: HunkRequest): Promise<void> {
     const patch = await buildSideHunkPatch({
         ...request,
         contextLines: hunkContextLines,
+        reverse: side === GitDiffSide.Staged,
     });
     await runGitOrThrow(
         request.folder,
@@ -1415,29 +1641,20 @@ export async function moveHunkAcrossIndex(request: HunkRequest): Promise<void> {
             'apply',
             '--cached',
             '--whitespace=nowarn',
-            ...moveApplyArgsBySide[side],
             '-',
         ],
         patch,
     );
 }
 
-/**
- * Throw away one hunk's change instead of moving it. See {@link discardApplyArgsBySide} for which
- * trees that touches.
- *
- * The patch carries no context lines, unlike a staged one. Context is taken from the old side, and
- * a discard applies against the new side — so a second change within three lines of this one would
- * put its old text in the context and fail the apply. Zero context needs `--unidiff-zero`, which
- * turns off the same safety check that context would have provided; the line numbers come from the
- * diff the user is looking at, and a stale one still fails on the `-` lines not matching.
- */
+/** Throw away one hunk's change. See {@link discardApplyArgsBySide} for which trees it touches. */
 export async function discardHunkChanges(request: HunkRequest): Promise<void> {
     const side = request.side;
     assertIndexSide(side);
     const patch = await buildSideHunkPatch({
         ...request,
         contextLines: 0,
+        reverse: true,
     });
     await runGitOrThrow(
         request.folder,
@@ -1445,7 +1662,6 @@ export async function discardHunkChanges(request: HunkRequest): Promise<void> {
             'apply',
             '--whitespace=nowarn',
             '--unidiff-zero',
-            '--reverse',
             ...discardApplyArgsBySide[side],
             '-',
         ],

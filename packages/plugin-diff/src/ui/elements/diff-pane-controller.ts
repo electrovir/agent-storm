@@ -67,6 +67,7 @@ export function createDiffPaneState() {
          */
         allowLargeValues: [] as ReadonlyArray<string>,
         diffError: undefined as string | undefined,
+        indexWriteError: undefined as Readonly<{folder: string; message: string}> | undefined,
         /** Mirrors {@link isDarkMode} so the editors can be rebuilt in the other palette. */
         isDark: isDarkMode(),
         stopThemeListener: undefined as (() => void) | undefined,
@@ -128,11 +129,13 @@ export function createDiffPaneState() {
          * error.
          */
         indexWriteQueue: new PromiseQueue(),
-        /**
-         * Whole-file stage clicks still waiting on git. Every status read is shown with these
-         * already applied, so a read that lands mid-write can't put a file back.
-         */
-        pendingMoves: [] as ReadonlyArray<SelectedFile>,
+        /** Whole-file stage clicks waiting on git, applied to status reads for that checkout. */
+        pendingMoves: [] as ReadonlyArray<
+            Readonly<{
+                folder: string;
+                targets: ReadonlyArray<SelectedFile>;
+            }>
+        >,
         /**
          * File list sections the user collapsed. Kept here rather than left to each section so the
          * choice survives a section emptying out and coming back.
@@ -248,79 +251,102 @@ export function createDiffPaneController({
                 readNumber < state.firstCurrentRead
             );
         }
-        const [
-            statusRead,
-            reviewComments,
-            fileExplanations,
-        ] = await Promise.all([
-            readStatus({
-                folder,
-                pullRequestBaseBranch,
-            }),
-            inputs.enableComments ? readReviewComments(folder) : undefined,
-            inputs.enableComments ? readReviewExplanations(folder) : undefined,
-        ]);
-        if (isOutdated()) {
-            return;
-        }
-        updateState({
-            firstCurrentRead: readNumber,
-            ...(reviewComments
-                ? {
-                      reviewComments,
-                  }
-                : {}),
-            ...(fileExplanations
-                ? {
-                      fileExplanations,
-                  }
-                : {}),
-        });
-        if ('error' in statusRead) {
-            updateState({
-                statusError: statusRead.error,
-            });
-            return;
-        }
-        const shownStatus = withFilesMoved(statusRead.status, state.pendingMoves);
-        const selectedValue = showStatus({
-            status: shownStatus,
+        const statusReading = readStatus({
             folder,
+            pullRequestBaseBranch,
         });
 
-        function isSelectionCurrent() {
-            return !state.reviewSide && state.selectedValue === selectedValue;
-        }
-        if (!isSelectionCurrent()) {
-            return;
-        }
-        const nextSelected = findSelected(shownStatus, selectedValue);
-        if (!nextSelected) {
+        async function refreshFiles() {
+            const statusRead = await statusReading;
+            if (isOutdated()) {
+                return;
+            }
             updateState({
-                diffContent: undefined,
+                firstCurrentRead: readNumber,
             });
-            return;
+            if ('error' in statusRead) {
+                updateState({
+                    statusError: statusRead.error,
+                });
+                return;
+            }
+            const shownStatus = withFilesMoved(
+                statusRead.status,
+                state.pendingMoves.flatMap((move) => (move.folder === folder ? move.targets : [])),
+            );
+            const selectedValue = showStatus({
+                status: shownStatus,
+                folder,
+            });
+
+            function isSelectionCurrent() {
+                return !state.reviewSide && state.selectedValue === selectedValue;
+            }
+            if (!isSelectionCurrent()) {
+                return;
+            }
+            const nextSelected = findSelected(shownStatus, selectedValue);
+            if (!nextSelected) {
+                updateState({
+                    diffContent: undefined,
+                });
+                return;
+            }
+            const diffRead = await readDiffFile({
+                folder,
+                selected: nextSelected,
+                baseCommit: shownStatus.pullRequestBase ?? undefined,
+                headCommit: shownStatus.pullRequestHead ?? undefined,
+                allowLarge: state.allowLargeValues.includes(selectedValue ?? ''),
+            });
+            if (isOutdated() || !isSelectionCurrent()) {
+                return;
+            }
+            updateState(
+                'error' in diffRead
+                    ? {
+                          diffError: diffRead.error,
+                      }
+                    : {
+                          diffContent: diffRead.diffContent,
+                          diffError: undefined,
+                      },
+            );
         }
-        const diffRead = await readDiffFile({
-            folder,
-            selected: nextSelected,
-            baseCommit: shownStatus.pullRequestBase ?? undefined,
-            headCommit: shownStatus.pullRequestHead ?? undefined,
-            allowLarge: state.allowLargeValues.includes(selectedValue ?? ''),
-        });
-        if (isOutdated() || !isSelectionCurrent()) {
-            return;
+
+        async function refreshReviewDetails() {
+            if (!inputs.enableComments) {
+                return;
+            }
+            const [
+                reviewComments,
+                fileExplanations,
+            ] = await Promise.all([
+                readReviewComments(folder),
+                readReviewExplanations(folder),
+                statusReading,
+            ]);
+            if (isOutdated()) {
+                return;
+            }
+            updateState({
+                ...(reviewComments
+                    ? {
+                          reviewComments,
+                      }
+                    : {}),
+                ...(fileExplanations
+                    ? {
+                          fileExplanations,
+                      }
+                    : {}),
+            });
         }
-        updateState(
-            'error' in diffRead
-                ? {
-                      diffError: diffRead.error,
-                  }
-                : {
-                      diffContent: diffRead.diffContent,
-                      diffError: undefined,
-                  },
-        );
+
+        await Promise.all([
+            refreshFiles(),
+            refreshReviewDetails(),
+        ]);
     }
 
     /**
@@ -497,20 +523,50 @@ export function createDiffPaneController({
     }
 
     /**
-     * Queue an index write, then re-read once the queue drains so the pane reflects every write
-     * without waiting on the poll. The re-read is queued too, so a write clicked during it waits
-     * rather than racing git's own status refresh for the lock.
+     * Queue an index write for the current checkout, then re-read once the queue drains. The
+     * re-read is queued too, so a write clicked during it waits rather than racing git's own status
+     * refresh for the lock. An in-flight status read can still describe the index before the write,
+     * so settling the write invalidates those reads before clearing its pending move.
      */
-    async function runIndexWrite(write: () => Promise<void>) {
+    async function runIndexWrite(
+        write: (folder: string) => Promise<void>,
+        move?: DiffPaneState['pendingMoves'][number] | undefined,
+    ) {
+        const folder = move?.folder ?? inputs.folder;
         updateState({
             busy: true,
+            indexWriteError: undefined,
         });
         try {
-            await state.indexWriteQueue.add(write);
-        } catch (error: unknown) {
-            updateState({
-                diffError: extractErrorMessage(error),
+            await state.indexWriteQueue.add(async () => {
+                try {
+                    await write(folder);
+                } finally {
+                    updateState({
+                        ...(inputs.folder === folder
+                            ? {
+                                  firstCurrentRead: state.readsStarted + 1,
+                              }
+                            : {}),
+                        ...(move
+                            ? {
+                                  pendingMoves: state.pendingMoves.filter(
+                                      (pending) => pending !== move,
+                                  ),
+                              }
+                            : {}),
+                    });
+                }
             });
+        } catch (error: unknown) {
+            if (inputs.folder === folder) {
+                updateState({
+                    indexWriteError: {
+                        folder,
+                        message: extractErrorMessage(error),
+                    },
+                });
+            }
         }
         if (!state.indexWriteQueue.size) {
             await state.indexWriteQueue.add(refresh).catch(() => undefined);
@@ -528,30 +584,23 @@ export function createDiffPaneController({
      * file back.
      */
     async function onStageWholeFiles(targets: ReadonlyArray<SelectedFile>) {
+        const move = {
+            folder: inputs.folder,
+            targets,
+        };
         updateState({
             pendingMoves: [
                 ...state.pendingMoves,
-                ...targets,
+                move,
             ],
         });
         if (state.status) {
             showStatus({
                 status: withFilesMoved(state.status, targets),
-                folder: inputs.folder,
+                folder: move.folder,
             });
         }
-        await runIndexWrite(async () => {
-            try {
-                await stageFiles({
-                    folder: inputs.folder,
-                    targets,
-                });
-            } finally {
-                updateState({
-                    pendingMoves: state.pendingMoves.filter((move) => !targets.includes(move)),
-                });
-            }
-        });
+        await runIndexWrite(() => stageFiles(move), move);
     }
 
     /**
@@ -578,9 +627,7 @@ export function createDiffPaneController({
         if (!window.confirm(discardUnstagedPrompt)) {
             return;
         }
-        await runIndexWrite(async () => {
-            await discardUnstaged(inputs.folder);
-        });
+        await runIndexWrite(discardUnstaged);
     }
 
     /**
@@ -594,9 +641,9 @@ export function createDiffPaneController({
         if (!check.isLengthAtLeast(paths, 1) || !window.confirm(toDiscardFilesPrompt(paths))) {
             return;
         }
-        await runIndexWrite(async () => {
+        await runIndexWrite(async (folder) => {
             await discardFiles({
-                folder: inputs.folder,
+                folder,
                 paths,
             });
         });
@@ -610,15 +657,17 @@ export function createDiffPaneController({
         if (!requests.length) {
             return;
         }
-        await runIndexWrite(async () => {
+        await runIndexWrite(async (folder) => {
             await writeHunks({
                 requests,
                 shouldDiscard: false,
             });
             /** Landing back on the first chunk avoids pointing at a chunk that just moved. */
-            updateState({
-                activeChunkIndex: 0,
-            });
+            if (inputs.folder === folder) {
+                updateState({
+                    activeChunkIndex: 0,
+                });
+            }
         });
     }
 
@@ -640,14 +689,16 @@ export function createDiffPaneController({
         ) {
             return;
         }
-        await runIndexWrite(async () => {
+        await runIndexWrite(async (folder) => {
             await writeHunks({
                 requests,
                 shouldDiscard: true,
             });
-            updateState({
-                activeChunkIndex: 0,
-            });
+            if (inputs.folder === folder) {
+                updateState({
+                    activeChunkIndex: 0,
+                });
+            }
         });
     }
 

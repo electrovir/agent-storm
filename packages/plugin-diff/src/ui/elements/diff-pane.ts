@@ -1,5 +1,12 @@
-import {diffPaneId, diffTabStateShape, DiffView, type DiffTabState} from '@agent-storm/common';
 import {
+    diffPaneId,
+    diffTabStateShape,
+    DiffView,
+    PaneKind,
+    type DiffTabState,
+} from '@agent-storm/common';
+import {
+    DefaultTabPosition,
     findExtensionRun,
     PaneMounting,
     resolveTabState,
@@ -13,7 +20,6 @@ import {getEnumValues} from '@augment-vir/common';
 import {html, listen} from 'element-vir';
 import {createSizedIcon, LucideFileDiffIcon, ViraDropdown} from 'vira';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
-import {findDiffPlacement} from '../../util/diff-placement.js';
 import {resolveDiffView} from '../../util/diff-view.js';
 import {VirPaneDiff} from './vir-pane-diff.element.js';
 
@@ -163,5 +169,10 @@ export function defineDiffPane({
 export const diffPane = defineDiffPane({
     id: diffPaneId,
     label: 'Diff',
-    defaultPlacement: findDiffPlacement,
+    defaultPlacement() {
+        return {
+            group: PaneKind.Shell,
+            position: DefaultTabPosition.End,
+        };
+    },
 });

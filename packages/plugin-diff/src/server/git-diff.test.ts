@@ -1,4 +1,4 @@
-// cspell:words unstages, endobj
+// cspell:words unstages, endobj, filemode
 
 import {GitDiffSide, GitFileChange, maxDiffFileBytes, maxDiffFileLines} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
@@ -6,7 +6,16 @@ import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {startPerfTrace} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
-import {mkdtemp, readdir, readFile, rename, rm, writeFile} from 'node:fs/promises';
+import {
+    appendFile,
+    chmod,
+    mkdtemp,
+    readdir,
+    readFile,
+    rename,
+    rm,
+    writeFile,
+} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {basename, join} from 'node:path';
 import {promisify} from 'node:util';
@@ -17,6 +26,7 @@ import {
     getDiffFileContents,
     getDiffStatus,
     getPullRequestStatus,
+    moveHunkAcrossIndex,
     setFileStaged,
     setSideStaged,
 } from './git-diff.js';
@@ -42,7 +52,10 @@ async function createEmptyRepo() {
 }
 
 /** A repo whose only file is {@link committedLines}, committed, plus that file's absolute path. */
-async function createRepo(path = 'file.txt') {
+async function createRepo(
+    path = 'file.txt',
+    {executable = false}: Readonly<{executable?: boolean | undefined}> = {},
+) {
     const folder = await createEmptyRepo();
     const filePath = join(folder, path);
     await exec('git', [
@@ -72,6 +85,7 @@ async function createRepo(path = 'file.txt') {
         '-C',
         folder,
         'add',
+        ...(executable ? ['--chmod=+x'] : []),
         '.',
     ]);
     await exec('git', [
@@ -138,6 +152,49 @@ async function writeEditAndUntracked({
 }
 
 describe(getDiffStatus.name, () => {
+    it('reports failed status reads from the file list and bulk actions', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            /**
+             * Restoring the index can hide edits that match the cached file size and modification
+             * time.
+             */
+            await appendFile(filePath, 'another line\n');
+            const before = await getDiffStatus(folder);
+            assert.isLengthExactly(before.unstaged, 1);
+            const indexPath = join(folder, '.git', 'index');
+            const originalIndex = await readFile(indexPath);
+            await writeFile(indexPath, 'Incomplete index\n');
+
+            await Promise.all(
+                [
+                    getDiffStatus(folder),
+                    setSideStaged({
+                        folder,
+                        side: GitDiffSide.Unstaged,
+                    }),
+                    setSideStaged({
+                        folder,
+                        side: GitDiffSide.Staged,
+                    }),
+                    discardUnstagedChanges(folder),
+                ].map((operation) => {
+                    return assert.throws(operation, {
+                        matchMessage: /Could not read Git status/,
+                    });
+                }),
+            );
+
+            await writeFile(indexPath, originalIndex);
+            assert.deepEquals(await getDiffStatus(folder), before);
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('lists untracked files with just a status read', async () => {
         const folder = await createEmptyRepo();
         try {
@@ -198,6 +255,55 @@ describe(getDiffStatus.name, () => {
                     deletions: 0,
                 },
             ]);
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('keeps an unstaged edit stable when its staged rename is committed', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            const originalPath = basename(filePath);
+            const renamedPath = 'renamed.txt';
+            await stageRename({
+                folder,
+                originalPath,
+                renamedPath,
+            });
+            await writeTwoEdits(join(folder, renamedPath));
+            const beforeCommit = await getDiffStatus(folder);
+            await exec('git', [
+                '-C',
+                folder,
+                'commit',
+                '-m',
+                'Rename file',
+            ]);
+            const afterCommit = await getDiffStatus(folder);
+            const unstaged = [
+                {
+                    path: renamedPath,
+                    change: GitFileChange.Modified,
+                    oldPath: undefined,
+                    insertions: 2,
+                    deletions: 2,
+                },
+            ];
+            assert.deepEquals(
+                {
+                    stagedOriginalPaths: beforeCommit.staged.map(({oldPath}) => oldPath),
+                    before: beforeCommit.unstaged,
+                    after: afterCommit.unstaged,
+                },
+                {
+                    stagedOriginalPaths: [originalPath],
+                    before: unstaged,
+                    after: unstaged,
+                },
+            );
         } finally {
             await rm(folder, {
                 force: true,
@@ -302,16 +408,22 @@ describe(getDiffStatus.name, () => {
 });
 
 describe(setSideStaged.name, () => {
-    it('stages every unstaged file, including untracked ones', async () => {
-        const {folder, filePath} = await createRepo();
+    it('stages tracked edits and untracked files in one Git write', async () => {
+        const {folder, filePath} = await createRepo('file [draft].txt');
         try {
             await writeEditAndUntracked({
                 folder,
                 filePath,
             });
-            await setSideStaged({
-                folder,
-                side: GitDiffSide.Unstaged,
+            await startPerfTrace(async ({spans}) => {
+                await setSideStaged({
+                    folder,
+                    side: GitDiffSide.Unstaged,
+                });
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name.startsWith('git add')),
+                    1,
+                );
             });
             const status = await getDiffStatus(folder);
             assert.deepEquals(
@@ -321,7 +433,7 @@ describe(setSideStaged.name, () => {
                 },
                 {
                     staged: [
-                        'file.txt',
+                        basename(filePath),
                         'new.txt',
                     ],
                     unstaged: [],
@@ -335,7 +447,7 @@ describe(setSideStaged.name, () => {
         }
     });
 
-    it('unstages every staged file', async () => {
+    it('unstages every staged file in one Git restore', async () => {
         const {folder, filePath} = await createRepo();
         try {
             await writeEditAndUntracked({
@@ -346,9 +458,15 @@ describe(setSideStaged.name, () => {
                 folder,
                 side: GitDiffSide.Unstaged,
             });
-            await setSideStaged({
-                folder,
-                side: GitDiffSide.Staged,
+            await startPerfTrace(async ({spans}) => {
+                await setSideStaged({
+                    folder,
+                    side: GitDiffSide.Staged,
+                });
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name.startsWith('git restore')),
+                    1,
+                );
             });
             const status = await getDiffStatus(folder);
             assert.deepEquals(
@@ -362,6 +480,51 @@ describe(setSideStaged.name, () => {
                         'file.txt',
                         'new.txt',
                     ],
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('unstages before the first commit and preserves working edits', async () => {
+        const folder = await createEmptyRepo();
+        try {
+            const path = 'file.txt';
+            const secondPath = 'new [draft].txt';
+            const filePath = join(folder, path);
+            await Promise.all([
+                writeFile(filePath, 'initial staged version\n'),
+                writeFile(join(folder, secondPath), 'initial new file\n'),
+            ]);
+            await setSideStaged({
+                folder,
+                side: GitDiffSide.Unstaged,
+            });
+            const contents = 'working version\n';
+            await writeFile(filePath, contents);
+
+            await setSideStaged({
+                folder,
+                side: GitDiffSide.Staged,
+            });
+            const status = await getDiffStatus(folder);
+            assert.deepEquals(
+                {
+                    staged: status.staged,
+                    unstaged: status.unstaged.map((file) => file.path),
+                    contents: await readFile(filePath, 'utf8'),
+                },
+                {
+                    staged: [],
+                    unstaged: [
+                        path,
+                        secondPath,
+                    ],
+                    contents,
                 },
             );
         } finally {
@@ -520,6 +683,43 @@ describe(discardFileChanges.name, () => {
 });
 
 describe(discardUnstagedChanges.name, () => {
+    it('preserves working edits when the tracked blob is missing', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            const path = basename(filePath);
+            const objectId = (
+                await exec('git', [
+                    '-C',
+                    folder,
+                    'rev-parse',
+                    `:${path}`,
+                ])
+            ).stdout.trim();
+            await rm(join(folder, '.git', 'objects', objectId.slice(0, 2), objectId.slice(2)));
+            const contents = 'working edit\n';
+            await writeFile(filePath, contents);
+
+            await assert.throws(
+                discardFileChanges({
+                    folder,
+                    path,
+                }),
+                {
+                    matchMessage: /Could not read the Git version/,
+                },
+            );
+            await assert.throws(discardUnstagedChanges(folder), {
+                matchMessage: /Could not read the Git version/,
+            });
+            assert.strictEquals(await readFile(filePath, 'utf8'), contents);
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('restores the working tree from the index and deletes untracked files', async () => {
         const {folder, filePath} = await createRepo();
         try {
@@ -581,7 +781,266 @@ describe(discardUnstagedChanges.name, () => {
     });
 });
 
+describe(moveHunkAcrossIndex.name, () => {
+    (process.platform === 'win32' ? it.skip : it)(
+        'stages selected lines from a new executable with its file mode',
+        async () => {
+            const folder = await createEmptyRepo();
+            try {
+                const path = 'example.sh';
+                const filePath = join(folder, path);
+                const contents = '#!/bin/sh\nprintf hello\nprintf done\n';
+                await writeFile(filePath, contents);
+                await chmod(filePath, 0o755);
+                await exec('git', [
+                    '-C',
+                    folder,
+                    'config',
+                    'core.filemode',
+                    'true',
+                ]);
+
+                await moveHunkAcrossIndex({
+                    folder,
+                    path,
+                    oldPath: undefined,
+                    side: GitDiffSide.Unstaged,
+                    fromOldLine: 0,
+                    toOldLine: 0,
+                    fromNewLine: 0,
+                    toNewLine: 2,
+                });
+                const [
+                    {stdout: indexEntry},
+                    {stdout: stagedContents},
+                ] = await Promise.all([
+                    exec('git', [
+                        '-C',
+                        folder,
+                        'ls-files',
+                        '--stage',
+                    ]),
+                    exec('git', [
+                        '-C',
+                        folder,
+                        'show',
+                        `:${path}`,
+                    ]),
+                ]);
+                assert.deepEquals(
+                    {
+                        mode: indexEntry.split(' ')[0],
+                        staged: stagedContents,
+                        working: await readFile(filePath, 'utf8'),
+                    },
+                    {
+                        mode: '100755',
+                        staged: '#!/bin/sh\nprintf hello\n',
+                        working: contents,
+                    },
+                );
+            } finally {
+                await rm(folder, {
+                    force: true,
+                    recursive: true,
+                });
+            }
+        },
+    );
+
+    it('unstages a deletion with the committed executable mode', async () => {
+        const {folder, filePath} = await createRepo('check [draft].txt', {
+            executable: true,
+        });
+        try {
+            const path = basename(filePath);
+            await rm(filePath);
+            await setFileStaged({
+                folder,
+                path,
+                side: GitDiffSide.Unstaged,
+            });
+            await moveHunkAcrossIndex({
+                folder,
+                path,
+                oldPath: undefined,
+                side: GitDiffSide.Staged,
+                fromOldLine: 0,
+                toOldLine: committedLines.length,
+                fromNewLine: 0,
+                toNewLine: 0,
+            });
+            const {stdout} = await exec('git', [
+                '-C',
+                folder,
+                'ls-files',
+                '--stage',
+            ]);
+            assert.strictEquals(stdout.split(' ')[0], '100755');
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('unstages selected lines from a new file', async () => {
+        const folder = await createEmptyRepo();
+        try {
+            const path = 'file.txt';
+            const filePath = join(folder, path);
+            const contents = 'first line\nselected line\nremaining line\n';
+            await writeFile(filePath, contents);
+            await setFileStaged({
+                folder,
+                path,
+                side: GitDiffSide.Unstaged,
+            });
+            await moveHunkAcrossIndex({
+                folder,
+                path,
+                oldPath: undefined,
+                side: GitDiffSide.Staged,
+                fromOldLine: 0,
+                toOldLine: 0,
+                fromNewLine: 1,
+                toNewLine: 2,
+            });
+            const {stdout} = await exec('git', [
+                '-C',
+                folder,
+                'show',
+                `:${path}`,
+            ]);
+            assert.deepEquals(
+                {
+                    staged: stdout,
+                    working: await readFile(filePath, 'utf8'),
+                },
+                {
+                    staged: 'first line\nremaining line\n',
+                    working: contents,
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('unstages a hunk beside another staged edit', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            const path = basename(filePath);
+            await writeTwoEdits(filePath);
+            await setFileStaged({
+                folder,
+                path,
+                side: GitDiffSide.Unstaged,
+            });
+            const workingContents = await readFile(filePath, 'utf8');
+            await startPerfTrace(async ({spans}) => {
+                await moveHunkAcrossIndex({
+                    folder,
+                    path,
+                    oldPath: undefined,
+                    side: GitDiffSide.Staged,
+                    fromOldLine: 1,
+                    toOldLine: 2,
+                    fromNewLine: 1,
+                    toNewLine: 2,
+                });
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name === 'git cat-file' || name === 'git ls-files'),
+                    0,
+                );
+            });
+            const {stdout} = await exec('git', [
+                '-C',
+                folder,
+                'show',
+                `:${path}`,
+            ]);
+            assert.deepEquals(
+                {
+                    staged: stdout,
+                    working: await readFile(filePath, 'utf8'),
+                },
+                {
+                    staged: `${committedLines.toSpliced(3, 1, 'FOUR').join('\n')}\n`,
+                    working: workingContents,
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('stages an empty file as an edit', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            const path = basename(filePath);
+            await writeFile(filePath, '');
+            await moveHunkAcrossIndex({
+                folder,
+                path,
+                oldPath: undefined,
+                side: GitDiffSide.Unstaged,
+                fromOldLine: 0,
+                toOldLine: committedLines.length,
+                fromNewLine: 0,
+                toNewLine: 0,
+            });
+            const {stdout} = await exec('git', [
+                '-C',
+                folder,
+                'show',
+                `:${path}`,
+            ]);
+            assert.strictEquals(stdout, '');
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+});
+
 describe(discardHunkChanges.name, () => {
+    it('discards a hunk in a file with a literal name', async () => {
+        const path = process.platform === 'win32' ? 'café notes.txt' : '0:café notes\tpart two.txt';
+        const {folder, filePath} = await createRepo(path);
+        try {
+            await writeTwoEdits(filePath);
+            await discardHunkChanges({
+                folder,
+                path,
+                oldPath: undefined,
+                side: GitDiffSide.Unstaged,
+                fromOldLine: 1,
+                toOldLine: 2,
+                fromNewLine: 1,
+                toNewLine: 2,
+            });
+            assert.strictEquals(
+                await readFile(filePath, 'utf8'),
+                `${committedLines.toSpliced(3, 1, 'FOUR').join('\n')}\n`,
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('reverts one unstaged hunk and leaves the other alone', async () => {
         const {folder, filePath} = await createRepo();
         try {
@@ -675,6 +1134,61 @@ const redPngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
 
 describe(getDiffFileContents.name, () => {
+    it('detects a working file one byte above the preview limit and can read it in full', async () => {
+        const folder = await createEmptyRepo();
+        try {
+            const request = {
+                folder,
+                path: 'large.txt',
+                side: GitDiffSide.Unstaged,
+                allowLarge: false,
+            };
+            const path = join(folder, request.path);
+            await writeFile(path, 'x'.repeat(maxDiffFileBytes));
+            const atLimit = await getDiffFileContents(request);
+            await appendFile(path, 'y');
+            const withheld = await getDiffFileContents(request);
+            const shown = await getDiffFileContents({
+                ...request,
+                allowLarge: true,
+            });
+
+            assert.deepEquals(
+                selectFrom(
+                    {
+                        atLimitLength: atLimit.newContent.length,
+                        withheld,
+                        shownLength: shown.newContent.length,
+                        lastCharacter: shown.newContent.at(-1),
+                    },
+                    {
+                        atLimitLength: true,
+                        withheld: {
+                            newContent: true,
+                            canShowAnyway: true,
+                        },
+                        shownLength: true,
+                        lastCharacter: true,
+                    },
+                ),
+                {
+                    atLimitLength: maxDiffFileBytes,
+                    withheld: {
+                        newContent: '',
+                        canShowAnyway: true,
+                    },
+                    shownLength: maxDiffFileBytes + 1,
+                    lastCharacter: 'y',
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('counts the empty line after a final newline toward the line limit', async () => {
         const folder = await createEmptyRepo();
         try {
@@ -724,7 +1238,7 @@ describe(getDiffFileContents.name, () => {
         }
     });
 
-    it('reports an error when a staged file exceeds the Git read limit', async () => {
+    it('shows a placeholder when a staged file exceeds the Git read limit', async () => {
         const folder = await createEmptyRepo();
         const path = 'oversized.txt';
         try {
@@ -736,15 +1250,66 @@ describe(getDiffFileContents.name, () => {
                 path,
             ]);
 
+            const request = {
+                folder,
+                path,
+                side: GitDiffSide.Staged,
+            };
+            assert.deepEquals(
+                await getDiffFileContents({
+                    ...request,
+                    allowLarge: false,
+                }),
+                {
+                    oldContent: '',
+                    newContent: '',
+                    isImage: false,
+                    tooLargeOrBinary: true,
+                    canShowAnyway: false,
+                },
+            );
             await assert.throws(
                 getDiffFileContents({
+                    ...request,
+                    allowLarge: true,
+                }),
+                {
+                    matchMessage: "Git output exceeded the Diff pane's size limit.",
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('withholds a staged binary beyond the Git read limit', async () => {
+        const folder = await createEmptyRepo();
+        const path = 'oversized.bin';
+        try {
+            await writeFile(join(folder, path), Buffer.alloc(maxDiffFileBytes * 5));
+            await exec('git', [
+                '-C',
+                folder,
+                'add',
+                path,
+            ]);
+
+            assert.deepEquals(
+                await getDiffFileContents({
                     folder,
                     path,
                     side: GitDiffSide.Staged,
                     allowLarge: true,
                 }),
                 {
-                    matchMessage: "Git output exceeded the Diff pane's size limit.",
+                    oldContent: '',
+                    newContent: '',
+                    isImage: false,
+                    tooLargeOrBinary: true,
+                    canShowAnyway: false,
                 },
             );
         } finally {
@@ -998,6 +1563,95 @@ describe(getPullRequestStatus.name, () => {
                     deletions: 1,
                 },
             ]);
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('recovers PR line counts when a missing blob becomes available', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            await exec('git', [
+                '-C',
+                folder,
+                'switch',
+                '--create',
+                'feature',
+            ]);
+            await appendFile(filePath, 'six\n');
+            await exec('git', [
+                '-C',
+                folder,
+                'commit',
+                '--all',
+                '-m',
+                'add a line',
+            ]);
+            const path = basename(filePath);
+            const objectId = (
+                await exec('git', [
+                    '-C',
+                    folder,
+                    'rev-parse',
+                    `HEAD:${path}`,
+                ])
+            ).stdout.trim();
+            const objectPath = join(
+                folder,
+                '.git',
+                'objects',
+                objectId.slice(0, 2),
+                objectId.slice(2),
+            );
+            const objectBytes = await readFile(objectPath);
+            await rm(objectPath);
+            const comparison = {
+                folder,
+                baseBranch: 'main',
+            };
+            const incomplete = await getPullRequestStatus(comparison);
+            await writeFile(objectPath, objectBytes);
+            const complete = await getPullRequestStatus(comparison);
+            const changedFile = {
+                path,
+                oldPath: undefined,
+                change: GitFileChange.Modified,
+                deletions: 0,
+            };
+            assert.deepEquals(
+                {
+                    incomplete: incomplete.pullRequest,
+                    complete: complete.pullRequest,
+                    sameCommits:
+                        incomplete.pullRequestBase === complete.pullRequestBase &&
+                        incomplete.pullRequestHead === complete.pullRequestHead,
+                },
+                {
+                    incomplete: [
+                        {
+                            ...changedFile,
+                            insertions: 0,
+                        },
+                    ],
+                    complete: [
+                        {
+                            ...changedFile,
+                            insertions: 1,
+                        },
+                    ],
+                    sameCommits: true,
+                },
+            );
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(await getPullRequestStatus(comparison), complete);
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name.startsWith('git diff')),
+                    0,
+                );
+            });
         } finally {
             await rm(folder, {
                 force: true,

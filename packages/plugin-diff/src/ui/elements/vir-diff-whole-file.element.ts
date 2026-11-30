@@ -1,4 +1,4 @@
-import {maxDiffFileLines, type ReviewComment} from '@agent-storm/common';
+import {type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {ViraButton, ViraColorVariant, ViraSize, viraThemeByKeys} from 'vira';
@@ -73,7 +73,7 @@ export const VirDiffWholeFile = defineAppElement<{
             ${commentsTemplate}
             <div class="placeholder">
                 ${inputs.content.canShowAnyway
-                    ? `Over ${maxDiffFileLines} lines — diffing it can lock the page up for a while.`
+                    ? 'This file exceeds the preview limit. Showing the diff may slow down the page.'
                     : 'Binary or oversized file — no diff shown.'}
                 ${inputs.content.canShowAnyway
                     ? html`

@@ -14,11 +14,8 @@ import {
     toDisplayedOldContent,
     type RenderedDiff,
 } from './diff-editor.js';
-import {
-    chunkSelectionAtLine,
-    chunkSelectionsAtPointer,
-    type SelectedChunk,
-} from './diff-selection.js';
+import {chunkSelectionAtLine} from './diff-selection-at-line.js';
+import {chunkSelectionsAtPointer, type SelectedChunk} from './diff-selection.js';
 import {VirDiffExplanation} from './vir-diff-explanation.element.js';
 import {stageActionLabels, VirDiffFileHeader} from './vir-diff-file-header.element.js';
 import {VirFileComments} from './vir-file-comments.element.js';
@@ -430,7 +427,7 @@ export const VirDiffReviewFile = defineAppElement<{
                     <div class="note">
                         ${content.canShowAnyway
                             ? 'Too large to diff here — open the file to see it.'
-                            : 'Binary file — no diff shown.'}
+                            : 'Binary or oversized file — no diff shown.'}
                     </div>
                 `;
             } else if (drawnChunkCount) {
@@ -534,6 +531,7 @@ export const VirDiffReviewFile = defineAppElement<{
                                       view,
                                       chunks: rendered.chunks,
                                       event,
+                                      oldText: rendered.oldText,
                                   });
                                   if (!selections.length) {
                                       return;

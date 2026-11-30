@@ -389,6 +389,7 @@ export const VirDiffCodeView = defineAppElement<{
                 view,
                 chunks: rendered.chunks,
                 event,
+                oldText: rendered.oldText,
             });
             if (!selections.length) {
                 return;
