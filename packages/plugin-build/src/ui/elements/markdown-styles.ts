@@ -71,6 +71,17 @@ function markWords({
         .join('');
 }
 
+/**
+ * Opens every link except in-page `#` ones (footnotes) in a new tab, so following one doesn't
+ * navigate the app away. `micromark` escapes raw HTML, so every `<a` here is one it generated.
+ */
+function openLinksInNewTabs(markupHtml: string) {
+    return markupHtml.replaceAll(
+        /<a href="(?!#)/g,
+        '<a target="_blank" rel="noopener noreferrer" href="',
+    );
+}
+
 function wrapCodeBlocks(markupHtml: string) {
     return markupHtml.replaceAll(codeBlockPattern, (_match, language = 'text', code) => {
         return [
@@ -371,7 +382,9 @@ export function renderChatMarkdown({
         const renderedHtml = wrapCodeBlocks(
             micromark(hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText, markdownOptions),
         );
-        const markupHtml = hasLocalImages ? replaceLocalImages(renderedHtml) : renderedHtml;
+        const markupHtml = openLinksInNewTabs(
+            hasLocalImages ? replaceLocalImages(renderedHtml) : renderedHtml,
+        );
         return unsafeHTML(
             marks?.length
                 ? markWords({
