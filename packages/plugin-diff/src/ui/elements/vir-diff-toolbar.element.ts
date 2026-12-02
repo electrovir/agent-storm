@@ -4,12 +4,12 @@ import {DiffLayout, type GitDiffSide} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
 import {
+    LucideArrowsToAxisDashedHorizontalIcon,
     LucideChevronDownIcon,
     LucideChevronLeftIcon,
     LucideChevronRightIcon,
     LucideChevronUpIcon,
     LucideColumns2Icon,
-    LucideFoldVerticalIcon,
     LucidePilcrowIcon,
     LucideRows2Icon,
     LucideSparklesIcon,
@@ -23,14 +23,14 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {type GitDiffStatus} from '../../diff-api.js';
-import {allSelectValues} from '../../util/diff-status.js';
+import {toMenuGroups} from '../../util/diff-status.js';
 import {VirDiffFileMenu} from './vir-diff-file-menu.element.js';
 
 /** Toolbar toggles read as settings rather than actions, so they sit a size below the nav arrows. */
 const splitLayoutIcon = createSizedIcon(LucideColumns2Icon, 12);
 const inlineLayoutIcon = createSizedIcon(LucideRows2Icon, 12);
 const whitespaceIcon = createSizedIcon(LucidePilcrowIcon, 12);
-const collapseUnchangedIcon = createSizedIcon(LucideFoldVerticalIcon, 12);
+const collapseUnchangedIcon = createSizedIcon(LucideArrowsToAxisDashedHorizontalIcon, 12);
 const softWrapIcon = createSizedIcon(LucideTextWrapIcon, 12);
 const aiExplanationsIcon = createSizedIcon(LucideSparklesIcon, 12);
 
@@ -142,7 +142,7 @@ export const VirDiffToolbar = defineAppElement<{
         `;
     },
     render({inputs, dispatch, events}) {
-        const hasFiles = allSelectValues(inputs.status).length > 0;
+        const hasFiles = toMenuGroups(inputs.status).length > 0;
         /** Touch targets need the room; a mouse pointer does not. */
         const buttonSize = inputs.isMobile ? ViraSize.Large : ViraSize.Small;
 

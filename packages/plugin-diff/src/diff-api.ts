@@ -104,14 +104,23 @@ const gitFileRequestShape = defineShape({
     path: '',
 });
 
-const gitStageFileRequestShape = defineShape({
-    folder: '',
+const gitStageTargetFields = {
     path: '',
     /**
      * Which direction to move the whole file. `Unstaged` means "this file is currently on the
      * unstaged side", so the operation stages it; `Staged` unstages it.
      */
     side: enumShape(GitDiffSide),
+};
+
+const gitStageFileRequestShape = defineShape({
+    folder: '',
+    ...gitStageTargetFields,
+});
+
+const gitStageFilesRequestShape = defineShape({
+    folder: '',
+    targets: [gitStageTargetFields],
 });
 
 const gitStageAllRequestShape = defineShape({
@@ -157,6 +166,10 @@ export const diffApi = definePluginApi({
         },
         stageFile: {
             requestShape: gitStageFileRequestShape,
+            responseShape: okResponseShape,
+        },
+        stageFiles: {
+            requestShape: gitStageFilesRequestShape,
             responseShape: okResponseShape,
         },
         /**

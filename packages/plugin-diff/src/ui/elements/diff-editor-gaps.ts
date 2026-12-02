@@ -4,9 +4,9 @@ import {getChunks, mergeViewSiblings} from '@codemirror/merge';
 import {StateEffect, StateField, type EditorState} from '@codemirror/state';
 import {Decoration, EditorView, WidgetType, type DecorationSet} from '@codemirror/view';
 import {
+    LucideArrowsFromAxisDashedHorizontalIcon,
     LucideChevronDownIcon,
     LucideChevronUpIcon,
-    LucideUnfoldVerticalIcon,
     ViraColorVariant,
     createSizedIcon,
     type ViraIconSvg,
@@ -25,7 +25,7 @@ const collapseMinLines = 4;
 
 const expandDownIcon = createSizedIcon(LucideChevronDownIcon, 12);
 const expandUpIcon = createSizedIcon(LucideChevronUpIcon, 12);
-const expandAllIcon = createSizedIcon(LucideUnfoldVerticalIcon, 12);
+const expandAllIcon = createSizedIcon(LucideArrowsFromAxisDashedHorizontalIcon, 12);
 
 /**
  * Lines revealed so far at each end of one unchanged run between changes. Runs are keyed by their

@@ -8,7 +8,7 @@ import {
     maxDiffImageBytes,
     type PluginCallRequest,
 } from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     awaitedForEach,
     ensureError,
@@ -119,7 +119,7 @@ async function runGitOrThrow(
  * Map one column of `git status --porcelain`'s two-letter code to a change kind. Each column
  * describes a single tree comparison, so unlike the two-letter code there is nothing to collapse.
  */
-function changeFromStatusLetter(letter: string): GitFileChange {
+export function changeFromStatusLetter(letter: string): GitFileChange {
     const byLetter: Readonly<Record<string, GitFileChange>> = {
         A: GitFileChange.Added,
         C: GitFileChange.Added,
@@ -270,6 +270,43 @@ function parseNumstat(
     );
 }
 
+async function readStagedNumstat({
+    folder,
+    entries,
+}: Readonly<{folder: string; entries: ReadonlyArray<StatusEntry>}>) {
+    const pairedEntries = entries.filter(({oldPath}) => oldPath != undefined);
+    const renameMode = pairedEntries.length
+        ? pairedEntries.some(({stagedChange}) => stagedChange === GitFileChange.Added)
+            ? '--find-copies'
+            : '--find-renames'
+        : '--no-renames';
+    /** Status can override the rename limit that diff would otherwise use. */
+    const renameLimit = pairedEntries.length
+        ? (
+              await runGitText(folder, [
+                  'config',
+                  '--type=int',
+                  '--get',
+                  'status.renameLimit',
+              ])
+          )?.trim()
+        : undefined;
+    return await runGitText(folder, [
+        ...(renameLimit
+            ? [
+                  '-c',
+                  `diff.renameLimit=${renameLimit}`,
+              ]
+            : []),
+        'diff',
+        '--numstat',
+        '-z',
+        renameMode,
+        '--cached',
+        '--',
+    ]);
+}
+
 export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
     const entries = await readStatusEntries(folder);
     if (!entries.length) {
@@ -292,14 +329,10 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
     ] = await Promise.all([
         /** Git compares against an empty tree before the first commit when no commit is supplied. */
         needsNumstat(GitDiffSide.Staged)
-            ? runGitText(folder, [
-                  'diff',
-                  '--numstat',
-                  '-z',
-                  '--no-renames',
-                  '--cached',
-                  '--',
-              ])
+            ? readStagedNumstat({
+                  folder,
+                  entries,
+              })
             : undefined,
         needsNumstat(GitDiffSide.Unstaged)
             ? runGitText(folder, [
@@ -1103,6 +1136,46 @@ export async function setFileStaged({
                   })
                 : [path],
         side,
+    });
+}
+
+export async function setFilesStaged({
+    folder,
+    targets,
+}: Readonly<PluginCallRequest<typeof diffApi, 'stageFiles'>>) {
+    const batchStarts = targets.flatMap(({side}, index) => {
+        return index === 0 || targets[index - 1]?.side !== side ? [index] : [];
+    });
+    await awaitedForEach(batchStarts, async (start, batchIndex) => {
+        const target = assertWrap.isDefined(targets[start]);
+        const end = batchStarts[batchIndex + 1] ?? targets.length;
+        if (end - start === 1) {
+            await setFileStaged({
+                ...target,
+                folder,
+            });
+            return;
+        }
+        const {side} = target;
+        assertIndexSide(side);
+        const stagedByPath =
+            side === GitDiffSide.Staged
+                ? Map.groupBy(
+                      await readChangedEntries({
+                          folder,
+                          side,
+                      }),
+                      ({path}) => resolve(folder, path),
+                  )
+                : undefined;
+        await moveIndexPaths({
+            folder,
+            side,
+            paths: targets.slice(start, end).flatMap(({path}) => {
+                const staged = stagedByPath?.get(resolve(folder, path))?.[0];
+                return staged ? pathsForChange(staged, side) : [path];
+            }),
+        });
     });
 }
 

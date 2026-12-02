@@ -12,12 +12,7 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {type GitDiffStatus} from '../../diff-api.js';
-import {
-    allSelectValues,
-    findSelected,
-    toMenuGroups,
-    toSelectValue,
-} from '../../util/diff-status.js';
+import {findSelected, toMenuGroups, toSelectValue} from '../../util/diff-status.js';
 import {toFileIconUrl} from '../../util/file-icon.js';
 import {
     basename,
@@ -128,7 +123,8 @@ export const VirDiffFileMenu = defineAppElement<{
     `,
     render({inputs, dispatch, events}) {
         const selected = findSelected(inputs.status, inputs.selectedValue);
-        const hasFiles = allSelectValues(inputs.status).length > 0;
+        const groups = toMenuGroups(inputs.status);
+        const hasFiles = groups.length > 0;
 
         const triggerTemplate = html`
             <button
@@ -164,7 +160,7 @@ export const VirDiffFileMenu = defineAppElement<{
             </button>
         `;
 
-        const groupsTemplate = toMenuGroups(inputs.status).map((group) => {
+        const groupsTemplate = groups.map((group) => {
             return html`
                 <div class="menu-group-header">
                     ${sideLabels[group.side]} (${group.files.length})

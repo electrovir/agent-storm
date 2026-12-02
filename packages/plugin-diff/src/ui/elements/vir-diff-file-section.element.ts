@@ -241,17 +241,6 @@ export const VirDiffFileSection = defineAppElement<{
         const files = inputs.status?.[statusFilesKeys[inputs.side]] ?? [];
 
         /**
-         * Files a row's action button applies to: the whole marked set when that row is part of it,
-         * and otherwise just that row. Clicking a button on an unmarked row is how the user acts on
-         * one file without having to clear the marks first.
-         */
-        function actionTargets(value: string) {
-            return (inputs.markedValues.includes(value) ? inputs.markedValues : [value])
-                .map((target) => findSelected(inputs.status, target))
-                .filter(check.isTruthy);
-        }
-
-        /**
          * Bulk buttons in the header. `stopPropagation` keeps the click from reaching the
          * collapsible's header, which would otherwise fold the section the button just emptied. The
          * staged side gets no discard-all: unstaging is the way back out of the index, and it loses
@@ -326,9 +315,25 @@ export const VirDiffFileSection = defineAppElement<{
         };
 
         const stageIcon = stageActionIcons[inputs.side];
+        const markedValues = new Set(inputs.markedValues);
+        const markedTargets =
+            stageIcon && markedValues.size
+                ? inputs.markedValues
+                      .map((value) => findSelected(inputs.status, value))
+                      .filter(check.isTruthy)
+                : [];
         const rowsTemplate = files.map((file) => {
             const value = toSelectValue(inputs.side, file.path);
-            const rowTargets = actionTargets(value);
+            const isMarked = markedValues.has(value);
+            /**
+             * Files a row's action button applies to: the whole marked set when that row is part of
+             * it, and otherwise just that row. Clicking a button on an unmarked row is how the user
+             * acts on one file without having to clear the marks first.
+             */
+            const rowTargets =
+                isMarked || !stageIcon
+                    ? markedTargets
+                    : [findSelected(inputs.status, value)].filter(check.isTruthy);
             /** The badge sits after the row actions, outside the open button, so it opens too. */
             function onOpenClick(event: MouseEvent) {
                 dispatch(
@@ -345,7 +350,7 @@ export const VirDiffFileSection = defineAppElement<{
                 <div
                     class="sidebar-row"
                     ?data-selected=${value === inputs.selectedValue}
-                    ?data-marked=${inputs.markedValues.includes(value)}
+                    ?data-marked=${isMarked}
                 >
                     <button
                         type="button"

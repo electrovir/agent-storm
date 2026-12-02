@@ -1,7 +1,6 @@
-// cspell:words keymap menlo
+// cspell:words keymap
 
-import {FontRole, type ReviewComment} from '@agent-storm/common';
-import {fontFamilyVar, fontSizeVar} from '@agent-storm/core/frontend';
+import {type ReviewComment} from '@agent-storm/common';
 import {assertWrap} from '@augment-vir/assert';
 import {createArray, getObjectTypedKeys} from '@augment-vir/common';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
@@ -20,7 +19,7 @@ import {
 import {colorsFor} from '../../util/diff-colors.js';
 import {foldWhitespaceOnlyChanges} from '../../util/diff-whitespace.js';
 import {diffConfig} from '../../util/vscode-diff.js';
-import {editorSurfaceColors} from './diff-editor-colors.js';
+import {editorSurfaceTheme} from './diff-editor-colors.js';
 import {
     commentingLineField,
     reviewCommentExtension,
@@ -54,40 +53,9 @@ function baseExtensions({isDark, softWrap}: Readonly<{isDark: boolean; softWrap:
         ]),
         ...(softWrap ? [EditorView.lineWrapping] : []),
         EditorState.readOnly.of(true),
-        /*
-         * The `dark` flag is what switches CodeMirror's own base theme — gutter background, active
-         * line, fold markers — between its light and dark rules. It keys off a class the editor
-         * only gets when a registered theme declares itself dark, so without this the gutters stay
-         * the light theme's near-white no matter what the rest of the app is doing.
-         */
         EditorView.theme(
             {
-                /* Font and colors are the user's VS Code editor settings + Vir Colors theme. */
-                '&': {
-                    height: '100%',
-                    fontSize: fontSizeVar({
-                        role: FontRole.Code,
-                        fallback: '10px',
-                    }).cssText,
-                    backgroundColor: editorSurfaceColors(isDark).background,
-                    color: editorSurfaceColors(isDark).foreground,
-                },
-                '.cm-scroller': {
-                    fontFamily: fontFamilyVar({
-                        role: FontRole.Code,
-                        fallback: 'Menlo, monospace',
-                    }).cssText,
-                },
-                /*
-                 * VS Code draws line numbers straight onto the editor background with no divider,
-                 * where CodeMirror's light base theme gives the gutter its own grey fill and a
-                 * border.
-                 */
-                '.cm-gutters': {
-                    backgroundColor: editorSurfaceColors(isDark).background,
-                    color: editorSurfaceColors(isDark).lineNumber,
-                    border: 'none',
-                },
+                ...editorSurfaceTheme(isDark),
                 /*
                  * The chunk's own 6px of left padding is dropped because a normal line's text
                  * starts flush against the content edge, and 6px is enough to read as a stray extra

@@ -27,6 +27,7 @@ import {
     getDiffStatus,
     getPullRequestStatus,
     moveHunkAcrossIndex,
+    setFilesStaged,
     setFileStaged,
     setSideStaged,
 } from './git-diff.js';
@@ -263,6 +264,68 @@ describe(getDiffStatus.name, () => {
         }
     });
 
+    it('counts staged rename edits against the original file', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            const originalPath = basename(filePath);
+            const renamedPath = 'renamed [draft].txt';
+            await exec('git', [
+                '-C',
+                folder,
+                'config',
+                'diff.renames',
+                'false',
+            ]);
+            await stageRename({
+                folder,
+                originalPath,
+                renamedPath,
+            });
+            const beforeEdit = await getDiffStatus(folder);
+            await writeTwoEdits(join(folder, renamedPath));
+            await exec('git', [
+                '-C',
+                folder,
+                'add',
+                '--',
+                renamedPath,
+            ]);
+            const afterEdit = await getDiffStatus(folder);
+            const renamedFile = {
+                path: renamedPath,
+                change: GitFileChange.Renamed,
+                oldPath: originalPath,
+            };
+            assert.deepEquals(
+                [
+                    beforeEdit.staged,
+                    afterEdit.staged,
+                ],
+                [
+                    [
+                        {
+                            ...renamedFile,
+                            insertions: 0,
+                            deletions: 0,
+                        },
+                    ],
+                    [
+                        {
+                            ...renamedFile,
+                            insertions: 2,
+                            deletions: 2,
+                        },
+                    ],
+                ],
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('keeps an unstaged edit stable when its staged rename is committed', async () => {
         const {folder, filePath} = await createRepo();
         try {
@@ -396,6 +459,82 @@ describe(getDiffStatus.name, () => {
                             deletions: 0,
                         },
                     ],
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+});
+
+describe(setFilesStaged.name, () => {
+    it('unstages a rename and another file together, then stages the requested file again', async () => {
+        const {folder, filePath} = await createRepo('original.txt');
+        const renamedPath = join(folder, 'renamed.txt');
+        try {
+            await rename(filePath, renamedPath);
+            await Promise.all([
+                writeFile(join(folder, 'again.txt'), 'stage this again\n'),
+                writeFile(join(folder, 'keep.txt'), 'keep this staged\n'),
+            ]);
+            await setSideStaged({
+                folder,
+                side: GitDiffSide.Unstaged,
+            });
+            await appendFile(renamedPath, 'working edit\n');
+
+            await startPerfTrace(async ({spans}) => {
+                await setFilesStaged({
+                    folder,
+                    targets: [
+                        {
+                            side: GitDiffSide.Staged,
+                            path: 'renamed.txt',
+                        },
+                        {
+                            side: GitDiffSide.Staged,
+                            path: 'again.txt',
+                        },
+                        {
+                            side: GitDiffSide.Unstaged,
+                            path: 'again.txt',
+                        },
+                    ],
+                });
+                assert.deepEquals(
+                    spans
+                        .map(({name}) => name)
+                        .filter((name) => {
+                            return name.startsWith('git restore') || name.startsWith('git add');
+                        })
+                        .map((name) => name.split(' ').slice(0, 2).join(' ')),
+                    [
+                        'git restore',
+                        'git add',
+                    ],
+                );
+            });
+            const {stdout} = await exec('git', [
+                '-C',
+                folder,
+                'ls-files',
+                '-z',
+            ]);
+            assert.deepEquals(
+                {
+                    indexPaths: stdout.split('\0').filter(Boolean),
+                    workingContents: await readFile(renamedPath, 'utf8'),
+                },
+                {
+                    indexPaths: [
+                        'again.txt',
+                        'keep.txt',
+                        'original.txt',
+                    ],
+                    workingContents: `${committedLines.join('\n')}\nworking edit\n`,
                 },
             );
         } finally {

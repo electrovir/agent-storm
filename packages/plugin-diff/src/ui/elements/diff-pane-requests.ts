@@ -143,13 +143,17 @@ export async function stageFiles({
     folder: string;
     targets: ReadonlyArray<SelectedFile>;
 }>) {
-    /** Sequential because git takes `index.lock` for each write. */
-    await awaitedForEach(targets, async (target) => {
-        await diffClient.call('stageFile', {
-            folder,
-            path: target.file.path,
-            side: target.side,
-        });
+    if (!targets.length) {
+        return;
+    }
+    await diffClient.call('stageFiles', {
+        folder,
+        targets: targets.map(({file, side}) => {
+            return {
+                path: file.path,
+                side,
+            };
+        }),
     });
 }
 

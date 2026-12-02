@@ -22,7 +22,7 @@ import {
 } from 'element-vir';
 import {LucideLoaderIcon, ViraIcon, createSizedIcon, viraThemeByKeys} from 'vira';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
-import {allSelectValues, findSelected, statusFilesKeys} from '../../util/diff-status.js';
+import {findSelected, statusFilesKeys, toMenuGroups} from '../../util/diff-status.js';
 import {toDisplayedOldContent} from './diff-editor.js';
 import {createDiffPaneComments} from './diff-pane-comments.js';
 import {createDiffPaneController, createDiffPaneState} from './diff-pane-controller.js';
@@ -263,7 +263,7 @@ export const VirDiffPane = defineAppElement<{
 
         const content = state.diffContent;
         const selectedPath = selected?.file.path;
-        const hasFiles = allSelectValues(state.status).length > 0;
+        const hasFiles = toMenuGroups(state.status).length > 0;
         const hasAiExplanations =
             !!inputs.enableComments && getObjectTypedKeys(state.fileExplanations).length > 0;
         const shownExplanations =

@@ -10,6 +10,7 @@ import {
     getPullRequestStatus,
     moveHunkAcrossIndex,
     setFileStaged,
+    setFilesStaged,
     setSideStaged,
 } from './git-diff.js';
 
@@ -39,6 +40,13 @@ export default definePluginServer({
                 },
                 async stageFile(request) {
                     await setFileStaged({
+                        ...request,
+                        folder: normalizePath(request.folder),
+                    });
+                    return ok;
+                },
+                async stageFiles(request) {
+                    await setFilesStaged({
                         ...request,
                         folder: normalizePath(request.folder),
                     });

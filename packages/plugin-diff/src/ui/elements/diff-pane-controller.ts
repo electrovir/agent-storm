@@ -201,6 +201,7 @@ export function createDiffPaneController({
     function showStatus({status, folder}: {status: Readonly<GitDiffStatus>; folder: string}) {
         const values = allSelectValues(status);
         const selectedValue = reselectValue(state.selectedValue, values);
+        const availableValues = state.markedValues.length > 1 ? new Set(values) : undefined;
         updateState({
             status,
             statusError: undefined,
@@ -210,7 +211,9 @@ export function createDiffPaneController({
              * under its old value, and keeping it marked would aim the next bulk click at a file
              * the user can no longer see.
              */
-            markedValues: state.markedValues.filter((value) => values.includes(value)),
+            markedValues: state.markedValues.filter((value) => {
+                return availableValues?.has(value) ?? values.includes(value);
+            }),
         });
         /**
          * Every path to a new selection ends here, so this one write covers them all — including
