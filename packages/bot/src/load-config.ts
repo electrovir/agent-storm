@@ -13,9 +13,11 @@ import {
 import {findConfigFile, parseConfigContents} from 'config-vir';
 import {dirname, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {assertValidShape, nullableShape} from 'object-shape-tester';
+import {assertValidShape, checkValidShape, defineShape, nullableShape} from 'object-shape-tester';
 import {assertBotDefinition, type AnyBotDefinition} from './bot-definition.js';
 import {standalonePolicyShape, type StandalonePolicy} from './standalone-policy.js';
+
+const objectShape = defineShape({});
 
 const botNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9-]*$/;
 
@@ -24,7 +26,9 @@ const botNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9-]*$/;
  * `export default` one `default` deeper than an ES module's.
  */
 function unwrapDefaultExport(value: unknown) {
-    return check.isObject(value) && check.hasKey(value, 'default') ? value.default : value;
+    return checkValidShape(value, objectShape) && check.hasKey(value, 'default')
+        ? value.default
+        : value;
 }
 
 /**

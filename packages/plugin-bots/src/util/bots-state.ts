@@ -42,6 +42,11 @@ export function findBotsState({activityStates}: Readonly<Pick<AppContext, 'activ
     ) satisfies unknown as BotsActivityState;
 }
 
+/** The repos with Allow Bots on, the only ones the Bots activity shows. */
+export function filterApprovedRepos(repos: ReadonlyArray<Readonly<BotRepo>>) {
+    return repos.filter((repo) => repo.approval === BotConfigApproval.Approved);
+}
+
 /** What one bots pane group shows: a bot, or a repo's config before it has a bot to show. */
 export type BotsTarget = Readonly<{
     repo: Readonly<BotRepo>;
@@ -58,8 +63,8 @@ function toBotTarget(repo: Readonly<BotRepo>, bot: Readonly<BotInfo>): BotsTarge
 }
 
 /**
- * The target of the Bots activity's route segment, a bot id or a repo id. An approved repo opens on
- * its first bot, so approving a config moves its view onto the repo's bots.
+ * The target of the Bots activity's route segment, a bot id or a repo id. A repo id opens on the
+ * repo's first bot once its bots list.
  */
 export function findSelectedBotsTarget({
     repos,
@@ -68,23 +73,29 @@ export function findSelectedBotsTarget({
     repos: ReadonlyArray<Readonly<BotRepo>>;
     selectedId: string | undefined;
 }>) {
-    const botTarget = repos
-        .flatMap((repo) => repo.bots.map((bot) => toBotTarget(repo, bot)))
-        .find((target) => target.bot?.botId === selectedId);
-    const repo = repos.find((candidate) => candidate.repoId === selectedId);
-    const firstBot =
-        repo?.approval === BotConfigApproval.Approved && !repo.listError ? repo.bots[0] : undefined;
-    if (botTarget || !repo) {
-        return botTarget;
-    } else if (firstBot) {
-        return toBotTarget(repo, firstBot);
-    } else {
-        return {
-            repo,
-            bot: undefined,
-            scope: toBotsConfigScope(repo.repoId),
-        } satisfies BotsTarget;
+    if (selectedId == undefined) {
+        return undefined;
     }
+    const approvedRepos = filterApprovedRepos(repos);
+    for (const repo of approvedRepos) {
+        const bot = repo.bots.find((bot) => bot.botId === selectedId);
+        if (bot) {
+            return toBotTarget(repo, bot);
+        }
+    }
+    const repo = approvedRepos.find((candidate) => candidate.repoId === selectedId);
+    if (!repo) {
+        return undefined;
+    }
+    const firstBot = repo.listError ? undefined : repo.bots[0];
+    if (firstBot) {
+        return toBotTarget(repo, firstBot);
+    }
+    return {
+        repo,
+        bot: undefined,
+        scope: toBotsConfigScope(repo.repoId),
+    } satisfies BotsTarget;
 }
 
 /** The target whose pane group has `scope`. */
@@ -95,32 +106,23 @@ export function findBotsTargetByScope({
     repos: ReadonlyArray<Readonly<BotRepo>>;
     scope: string | undefined;
 }>) {
-    return repos
-        .flatMap((repo): ReadonlyArray<BotsTarget> => {
-            return [
-                {
-                    repo,
-                    bot: undefined,
-                    scope: toBotsConfigScope(repo.repoId),
-                },
-                ...repo.bots.map((bot) => toBotTarget(repo, bot)),
-            ];
-        })
-        .find((target) => target.scope === scope);
-}
-
-async function loadSnapshot(snapshot: BotsActivityState['snapshot']) {
-    try {
-        snapshot.setValue({
-            state: await botsClient.call('readState', {}),
-            loadError: undefined,
-        });
-    } catch (error) {
-        snapshot.setValue({
-            ...snapshot.value,
-            loadError: extractErrorMessage(error),
-        });
+    if (scope == undefined) {
+        return undefined;
     }
+    for (const repo of filterApprovedRepos(repos)) {
+        const matchesConfig = toBotsConfigScope(repo.repoId) === scope;
+        const bot = matchesConfig
+            ? undefined
+            : repo.bots.find((bot) => toBotScope(bot.botId) === scope);
+        if (matchesConfig || bot) {
+            return {
+                repo,
+                bot,
+                scope,
+            } satisfies BotsTarget;
+        }
+    }
+    return undefined;
 }
 
 /**
@@ -134,6 +136,36 @@ export function startBotsState({
     state: BotsActivityState;
     services: Pick<AppServices, 'uiLayout'>;
 }>) {
+    const refreshes = {
+        started: 0,
+        lastHandled: 0,
+        isStopped: false,
+    };
+
+    async function loadSnapshot() {
+        if (refreshes.isStopped) {
+            return;
+        }
+        const refreshNumber = ++refreshes.started;
+        function publishSnapshot(snapshot: BotsSnapshot) {
+            if (!refreshes.isStopped && refreshNumber >= refreshes.lastHandled) {
+                refreshes.lastHandled = refreshNumber;
+                state.snapshot.setValue(snapshot);
+            }
+        }
+        try {
+            publishSnapshot({
+                state: await botsClient.call('readState', {}),
+                loadError: undefined,
+            });
+        } catch (error) {
+            publishSnapshot({
+                ...state.snapshot.value,
+                loadError: extractErrorMessage(error),
+            });
+        }
+    }
+
     /**
      * Each bot's thread that last had a tab, by bot id, so a tab the user closes stays closed until
      * the bot moves to another thread. Starts with the threads from before the window opened, which
@@ -184,17 +216,14 @@ export function startBotsState({
     }
 
     const removers = [
-        botsClient.listen('stateChanged', async () => {
-            await loadSnapshot(state.snapshot);
-        }),
-        botsClient.listenToReconnect(async () => {
-            await loadSnapshot(state.snapshot);
-        }),
+        botsClient.listen('stateChanged', loadSnapshot),
+        botsClient.listenToReconnect(loadSnapshot),
         state.snapshot.listen(false, addBotTabs),
     ];
-    void loadSnapshot(state.snapshot);
+    void loadSnapshot();
 
     return () => {
+        refreshes.isStopped = true;
         removers.forEach((remove) => {
             remove();
         });

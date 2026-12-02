@@ -56,12 +56,12 @@ export const runStatusTags: Readonly<Record<BotRunStatus, TagDisplay>> = {
 
 export const approvalTags: Readonly<Record<BotConfigApproval, TagDisplay>> = {
     [BotConfigApproval.Approved]: {
-        text: 'Approved',
+        text: 'Allowed',
         color: ViraColorVariant.Positive,
     },
     [BotConfigApproval.Unapproved]: {
-        text: 'Needs approval',
-        color: ViraColorVariant.Warning,
+        text: 'Not allowed',
+        color: ViraColorVariant.Muted,
     },
 };
 

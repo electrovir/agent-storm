@@ -8,12 +8,19 @@ import {
 } from '@agent-storm/core/frontend';
 import {css, html, listen, nothing} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
-import {BotConfigApproval, BotState} from '../../bots-api.js';
-import {findSelectedBotsTarget, type BotsSnapshot} from '../../util/bots-state.js';
-import {approvalTags, botStateTags, listErrorTag, renderTag} from './bots-display.js';
+import {BotState} from '../../bots-api.js';
+import {
+    filterApprovedRepos,
+    findSelectedBotsTarget,
+    type BotsSnapshot,
+} from '../../util/bots-state.js';
+import {botStateTags, listErrorTag, renderTag} from './bots-display.js';
 import {VirBotsTimeUntil} from './vir-bots-time-until.element.js';
 
-/** The Bots tab's sidebar: each repo with bots in its `.agent-storm/agent-storm.config` file. */
+/**
+ * The Bots tab's sidebar: each repo with Allow Bots on and bots in its
+ * `.agent-storm/agent-storm.config` file.
+ */
 export const VirBotsSidebar = defineAppElement<{
     context: AppContext;
     snapshot: BotsSnapshot;
@@ -143,7 +150,8 @@ export const VirBotsSidebar = defineAppElement<{
         `;
     },
     render({inputs, state, updateState}) {
-        const repos = inputs.snapshot.state?.repos || [];
+        const allRepos = inputs.snapshot.state?.repos || [];
+        const repos = filterApprovedRepos(allRepos);
         const target = findSelectedBotsTarget({
             repos,
             selectedId: inputs.route.subPaths[0],
@@ -155,18 +163,12 @@ export const VirBotsSidebar = defineAppElement<{
             return !query || texts.some((text) => text.toLowerCase().includes(query));
         }
 
+        const configRowName = 'agent-storm.config';
         const shownRepos = repos
             .map((repo) => {
-                const configRowName =
-                    repo.approval === BotConfigApproval.Approved
-                        ? 'agent-storm.config'
-                        : 'Review agent-storm.config';
                 return {
                     repo,
-                    configRowName,
-                    hasConfigRow:
-                        (repo.approval !== BotConfigApproval.Approved || !!repo.listError) &&
-                        isMatch(repo.name, configRowName),
+                    hasConfigRow: !!repo.listError && isMatch(repo.name, configRowName),
                     bots: repo.bots.filter((bot) => isMatch(repo.name, bot.name)),
                 };
             })
@@ -191,14 +193,21 @@ export const VirBotsSidebar = defineAppElement<{
                     : html`
                           <div class="note">Loading…</div>
                       `;
-            } else if (!repos.length) {
+            } else if (!allRepos.length) {
                 return html`
                     <div class="note">
                         No repo in the sidebar lists bots in a .agent-storm/agent-storm.config file.
                     </div>
                 `;
+            } else if (!repos.length) {
+                return html`
+                    <div class="note">
+                        No repo allows bots. Right-click a repo's folder in the Build sidebar and
+                        pick Allow Bots.
+                    </div>
+                `;
             } else if (shownRepos.length) {
-                return shownRepos.map(({repo, configRowName, hasConfigRow, bots}) => {
+                return shownRepos.map(({repo, hasConfigRow, bots}) => {
                     return html`
                         <div class="repo">
                             <div class="repo-name">${repo.name}</div>
@@ -215,11 +224,7 @@ export const VirBotsSidebar = defineAppElement<{
                                           })}
                                       >
                                           <span class="row-name">${configRowName}</span>
-                                          ${renderTag(
-                                              repo.listError
-                                                  ? listErrorTag
-                                                  : approvalTags[repo.approval],
-                                          )}
+                                          ${renderTag(listErrorTag)}
                                       </div>
                                   `
                                 : nothing}

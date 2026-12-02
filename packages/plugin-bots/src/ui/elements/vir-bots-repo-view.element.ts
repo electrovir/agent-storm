@@ -2,15 +2,15 @@ import {defineAppElement, type AppContext} from '@agent-storm/core/frontend';
 import {extractErrorMessage} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {ViraButton, ViraEmphasis, ViraSize} from 'vira';
-import {BotConfigApproval, botsPluginId, type BotRepo} from '../../bots-api.js';
+import {botsPluginId, type BotRepo} from '../../bots-api.js';
 import {botsClient} from '../../util/bots-client.js';
 import {createBusyAction} from '../../util/busy-action.js';
-import {approvalTags, renderTag} from './bots-display.js';
+import {listErrorTag, renderTag} from './bots-display.js';
 import {botViewStyles} from './bots-styles.js';
 
 /**
- * A repo's `.agent-storm/agent-storm.config` file, for the user to read before allowing its bots to
- * run.
+ * An enabled repo's `.agent-storm/agent-storm.config` file, while the repo has no bot to show, such
+ * as when its bots couldn't be listed.
  */
 export const VirBotsRepoView = defineAppElement<{
     context: AppContext;
@@ -19,7 +19,7 @@ export const VirBotsRepoView = defineAppElement<{
     tagName: 'vir-bots-repo-view',
     state() {
         return {
-            config: undefined as Readonly<{contents: string; hash: string}> | undefined,
+            config: undefined as Readonly<{contents: string}> | undefined,
             error: undefined as string | undefined,
             isBusy: false,
         };
@@ -53,80 +53,47 @@ export const VirBotsRepoView = defineAppElement<{
             updateState,
         });
 
-        const isApproved = inputs.repo.approval === BotConfigApproval.Approved;
-
         return html`
             <div class="view">
                 <div class="header">
                     <h2>${inputs.repo.name}</h2>
-                    ${renderTag(approvalTags[inputs.repo.approval])}
+                    ${inputs.repo.listError ? renderTag(listErrorTag) : nothing}
                 </div>
                 <div class="faint">${inputs.repo.configPath}</div>
-                <div>
-                    Approving lets Agent Storm run this file, everything it imports, and the bots it
-                    lists, with your access, on each bot's schedule once you turn the bot on. Only
-                    this file shows here, so read the bot files it names too. Approval lasts for
-                    this repo: later edits to any of these files run without asking again.
-                </div>
                 ${state.error
                     ? html`
                           <div class="error">${state.error}</div>
                       `
                     : nothing}
-                ${isApproved && inputs.repo.listError
+                ${inputs.repo.listError
                     ? html`
                           <div class="error">${inputs.repo.listError}</div>
                       `
-                    : nothing}
-                ${isApproved && !inputs.repo.listError
-                    ? inputs.repo.bots.length
-                        ? html`
-                              <div class="actions">
-                                  ${inputs.repo.bots.map((bot) => {
-                                      return html`
-                                          <${ViraButton.assign({
-                                              text: bot.name,
-                                              buttonSize: ViraSize.Small,
-                                              buttonEmphasis: ViraEmphasis.Subtle,
-                                          })}
-                                              ${listen('click', () => {
-                                                  host.instanceInputs.context.navigate([
-                                                      botsPluginId,
-                                                      bot.botId,
-                                                  ]);
-                                              })}
-                                          ></${ViraButton}>
-                                      `;
-                                  })}
-                              </div>
-                          `
-                        : html`
-                              <div class="faint">The config lists no bots.</div>
-                          `
-                    : nothing}
+                    : inputs.repo.bots.length
+                      ? html`
+                            <div class="actions">
+                                ${inputs.repo.bots.map((bot) => {
+                                    return html`
+                                        <${ViraButton.assign({
+                                            text: bot.name,
+                                            buttonSize: ViraSize.Small,
+                                            buttonEmphasis: ViraEmphasis.Subtle,
+                                        })}
+                                            ${listen('click', () => {
+                                                host.instanceInputs.context.navigate([
+                                                    botsPluginId,
+                                                    bot.botId,
+                                                ]);
+                                            })}
+                                        ></${ViraButton}>
+                                    `;
+                                })}
+                            </div>
+                        `
+                      : html`
+                            <div class="faint">The config lists no bots.</div>
+                        `}
                 <div class="actions">
-                    ${state.config && !isApproved
-                        ? html`
-                              <${ViraButton.assign({
-                                  text: 'Approve',
-                                  buttonSize: ViraSize.Small,
-                                  isDisabled: state.isBusy,
-                              })}
-                                  ${listen('click', async () => {
-                                      const config = host.instanceState.config;
-                                      if (host.instanceState.isBusy || !config) {
-                                          return;
-                                      }
-                                      await act(async () => {
-                                          await botsClient.call('approveConfig', {
-                                              repoPath: host.instanceInputs.repo.repoPath,
-                                              hash: config.hash,
-                                          });
-                                      });
-                                  })}
-                              ></${ViraButton}>
-                          `
-                        : nothing}
                     <${ViraButton.assign({
                         text: 'Refresh',
                         buttonSize: ViraSize.Small,
@@ -134,6 +101,9 @@ export const VirBotsRepoView = defineAppElement<{
                         isDisabled: state.isBusy,
                     })}
                         ${listen('click', async () => {
+                            if (host.instanceState.isBusy) {
+                                return;
+                            }
                             await act(async () => {
                                 const [config] = await Promise.all([
                                     botsClient.call('readConfigFile', {

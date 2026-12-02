@@ -29,7 +29,7 @@ export function isBotsScope(scope: string | undefined) {
     );
 }
 
-/** The kind of a bots pane group's Bot tab: a bot's controls and history, or a config to approve. */
+/** The kind of a bots pane group's Bot tab: a bot's controls and history, or its repo's config. */
 export const botPaneId = 'bot';
 
 /** What started a bot run. */
@@ -49,7 +49,10 @@ export enum BotRunStatus {
     Interrupted = 'interrupted',
 }
 
-/** Whether the user has allowed Agent Storm to run a repo's config file. */
+/**
+ * Whether the user has allowed Agent Storm to run a repo's config file, with Allow Bots in the
+ * repo's folder menu in the Build sidebar.
+ */
 export enum BotConfigApproval {
     Approved = 'approved',
     Unapproved = 'unapproved',
@@ -142,6 +145,13 @@ export const botRepoShape = defineShape({
     name: '',
     configPath: '',
     approval: enumShape(BotConfigApproval),
+    /**
+     * The bot names the config file lists, read without running it. Empty for a TS or JS config,
+     * whose bots only show in `bots` once approved.
+     */
+    configBotNames: [
+        '',
+    ],
     /** Why the repo's bots couldn't be listed, such as `@agent-storm/bot` not being installed. */
     listError: nullableShape(''),
     /** Empty until the config is approved. */
@@ -185,21 +195,19 @@ export const botsApi = definePluginApi({
             requestShape: defineShape({}),
             responseShape: botsStateShape,
         },
-        /** The repo's config file as it is now, for the user to read before approving it. */
+        /** The repo's config file as it is now. */
         readConfigFile: {
             requestShape: defineShape({
                 repoPath: '',
             }),
             responseShape: defineShape({
                 contents: '',
-                hash: '',
             }),
         },
-        /** Fails when the file changed since `readConfigFile` gave `hash`. */
-        approveConfig: {
+        setConfigApproval: {
             requestShape: defineShape({
                 repoPath: '',
-                hash: '',
+                approval: enumShape(BotConfigApproval),
             }),
             responseShape: defineShape({}),
         },

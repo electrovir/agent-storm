@@ -5,7 +5,7 @@ import {findBotsTargetByScope, type BotsSnapshot} from '../../util/bots-state.js
 import {VirBotsBotView} from './vir-bots-bot-view.element.js';
 import {VirBotsRepoView} from './vir-bots-repo-view.element.js';
 
-/** A Bot tab's content: its pane group's bot, or the repo config waiting on approval. */
+/** A Bot tab's content: its pane group's bot, or its repo's config while it has no bot to show. */
 export const VirBotsPane = defineAppElement<{
     context: AppContext;
     /** The pane group's scope. */

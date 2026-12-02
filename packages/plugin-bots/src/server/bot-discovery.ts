@@ -5,13 +5,19 @@ import {
 } from '@agent-storm/bot/src/protocol.js';
 import {agentStormConfigBaseName} from '@agent-storm/config';
 import {assert, assertWrap, check} from '@augment-vir/assert';
-import {getObjectTypedValues} from '@augment-vir/common';
+import {getObjectTypedKeys, getObjectTypedValues} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {deduceFileType, findConfigFile, rawFileContentParsers} from 'config-vir';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
-import {assertValidShape} from 'object-shape-tester';
+import {assertValidShape, checkValidShape, defineShape, unknownShape} from 'object-shape-tester';
+
+const repoConfigShape = defineShape({
+    bots: unknownShape(),
+});
+
+const listedBotsShape = defineShape({});
 
 function hashText(text: string) {
     return createHash('sha256').update(text).digest('hex');
@@ -35,7 +41,8 @@ export function createRepoId(repoPath: string) {
 
 /**
  * Undefined when the repo has no `.agent-storm/agent-storm.config` file with bots. `hash` covers
- * the config and the bot files it names by path, but not what those import.
+ * the config and the bot files it names by path, but not what those import. `botNames` is empty for
+ * a TS or JS config.
  */
 export async function readRepoConfig(repoPath: string) {
     const configPath = await findConfigFile({
@@ -54,26 +61,33 @@ export async function readRepoConfig(repoPath: string) {
     const data: unknown = parseData?.({
         rawContents: contents,
     });
-    if (parseData && !(check.isObject(data) && check.hasKey(data, 'bots'))) {
+    if (parseData && !checkValidShape(data, repoConfigShape)) {
         return undefined;
     }
+    const listedBots =
+        checkValidShape(data, repoConfigShape) && checkValidShape(data.bots, listedBotsShape)
+            ? data.bots
+            : {};
+    const botFileReads = new Map<string, Promise<string | undefined>>();
     /** Resolved the way `@agent-storm/bot`'s `loadBot` imports them. */
     const botFiles = await Promise.all(
-        (check.isObject(data) && check.hasKey(data, 'bots') && check.isObject(data.bots)
-            ? getObjectTypedValues(data.bots).filter(check.isString)
-            : []
-        ).map(async (botPath) => {
-            return {
-                botPath,
-                contents: await readFile(resolve(dirname(configPath), botPath), 'utf8').catch(
-                    () => undefined,
-                ),
-            };
-        }),
+        getObjectTypedValues(listedBots)
+            .filter(check.isString)
+            .map(async (botPath) => {
+                const path = resolve(dirname(configPath), botPath);
+                const read =
+                    botFileReads.get(path) ?? readFile(path, 'utf8').catch(() => undefined);
+                botFileReads.set(path, read);
+                return {
+                    botPath,
+                    contents: await read,
+                };
+            }),
     );
     return {
         configPath,
         contents,
+        botNames: getObjectTypedKeys(listedBots),
         hash: hashText(
             JSON.stringify({
                 contents,

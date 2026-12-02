@@ -517,7 +517,14 @@ export function createStandaloneHost({
             };
         },
         notify({title, body}) {
-            log.info(`${title}: ${body}`);
+            log.info(
+                [
+                    title,
+                    body,
+                ]
+                    .filter(Boolean)
+                    .join(': '),
+            );
             return Promise.resolve();
         },
         readLastUserInputAt() {

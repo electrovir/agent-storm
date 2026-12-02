@@ -15,7 +15,6 @@ import {
     type ProviderModelList,
 } from '@agent-storm/plugin-build';
 import {AuthScope} from '@agent-storm/plugin-build/src/build-api.js';
-import {assertWrap} from '@augment-vir/assert';
 import {extractErrorMessage, omitObjectKeys} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {
@@ -57,6 +56,31 @@ function isQuietRun(run: Readonly<BotRun>) {
     return !run.error && !run.reports.length && !run.startedThreadIds.length;
 }
 
+function* groupRuns(runs: ReadonlyArray<Readonly<BotRun>>) {
+    let firstRun: Readonly<BotRun> | undefined;
+    let count = 0;
+    for (const run of runs) {
+        if (firstRun?.status === run.status && isQuietRun(firstRun) && isQuietRun(run)) {
+            count++;
+            continue;
+        }
+        if (firstRun) {
+            yield {
+                run: firstRun,
+                count,
+            };
+        }
+        firstRun = run;
+        count = 1;
+    }
+    if (firstRun) {
+        yield {
+            run: firstRun,
+            count,
+        };
+    }
+}
+
 /** One bot's Bot tab: its controls, model and auth, questions, and run history. */
 export const VirBotsBotView = defineAppElement<{
     context: AppContext;
@@ -74,7 +98,7 @@ export const VirBotsBotView = defineAppElement<{
             answers: {} as Readonly<Record<string, string>>,
             error: undefined as string | undefined,
             isBusy: false,
-            removeRunsListener: undefined as (() => void) | undefined,
+            stopReadingRuns: undefined as (() => void) | undefined,
             removeModelsListener: undefined as ReturnType<typeof loadProviderModels> | undefined,
         };
     },
@@ -141,31 +165,54 @@ export const VirBotsBotView = defineAppElement<{
             }),
         });
 
-        function loadRuns() {
-            botsClient
+        const subscription: {
+            active:
+                | {
+                      revision: number;
+                      appliedRevision: number;
+                  }
+                | undefined;
+        } = {
+            active: {
+                revision: 0,
+                appliedRevision: 0,
+            },
+        };
+        async function loadRuns() {
+            const active = subscription.active;
+            if (!active) {
+                return;
+            }
+            const revision = ++active.revision;
+            const result = await botsClient
                 .call('readRuns', {
                     botId: host.instanceInputs.bot.botId,
                 })
-                .then(({runs}) => {
-                    updateState({
-                        runs,
-                    });
-                })
                 .catch((error: unknown) => {
-                    updateState({
+                    return {
                         error: extractErrorMessage(error),
-                    });
+                    };
                 });
+            if (subscription.active === active && revision > active.appliedRevision) {
+                active.appliedRevision = revision;
+                updateState(result);
+            }
         }
 
-        updateState({
-            removeRunsListener: botsClient.listen('runsChanged', ({botId}) => {
-                if (botId === host.instanceInputs.bot.botId) {
-                    loadRuns();
-                }
-            }),
+        const removeChanges = botsClient.listen('runsChanged', async ({botId}) => {
+            if (botId === host.instanceInputs.bot.botId) {
+                await loadRuns();
+            }
         });
-        loadRuns();
+        const removeReconnect = botsClient.listenToReconnect(loadRuns);
+        updateState({
+            stopReadingRuns() {
+                subscription.active = undefined;
+                removeReconnect();
+                void removeChanges();
+            },
+        });
+        void loadRuns();
         /** The shell tab joins the bot's tabs once its session exists. */
         botsClient
             .call('ensureBotShell', {
@@ -178,7 +225,7 @@ export const VirBotsBotView = defineAppElement<{
             });
     },
     cleanup({state}) {
-        state.removeRunsListener?.();
+        state.stopReadingRuns?.();
         void state.removeModelsListener?.();
     },
     render({inputs, state, updateState, host}) {
@@ -465,81 +512,55 @@ export const VirBotsBotView = defineAppElement<{
                 <h3>Runs</h3>
                 <div class="runs">
                     ${state.runs.length
-                        ? state.runs
-                              .reduce(
-                                  (groups: ReadonlyArray<ReadonlyArray<Readonly<BotRun>>>, run) => {
-                                      const lastGroup = groups.at(-1);
-                                      return lastGroup?.[0] &&
-                                          lastGroup[0].status === run.status &&
-                                          isQuietRun(lastGroup[0]) &&
-                                          isQuietRun(run)
-                                          ? [
-                                                ...groups.slice(0, -1),
-                                                [
-                                                    ...lastGroup,
-                                                    run,
-                                                ],
-                                            ]
-                                          : [
-                                                ...groups,
-                                                [
-                                                    run,
-                                                ],
-                                            ];
-                                  },
-                                  [],
-                              )
-                              .map((group) => {
-                                  const run = assertWrap.isDefined(group[0]);
-                                  return html`
-                                      <div class="run">
-                                          <div class="header">
-                                              ${renderTag(runStatusTags[run.status])}
-                                              ${group.length > 1
-                                                  ? html`
-                                                        <span>×${group.length}</span>
-                                                    `
-                                                  : nothing}
-                                              <span class="faint">
-                                                  ${formatLocalTime(run.startedAt, {
-                                                      month: 'short',
-                                                      day: 'numeric',
-                                                      hour: 'numeric',
-                                                      minute: '2-digit',
-                                                      hourCycle: inputs.context.hourCycle,
-                                                  })}
-                                              </span>
-                                          </div>
-                                          ${run.error
+                        ? Array.from(groupRuns(state.runs), ({run, count}) => {
+                              return html`
+                                  <div class="run">
+                                      <div class="header">
+                                          ${renderTag(runStatusTags[run.status])}
+                                          ${count > 1
                                               ? html`
-                                                    <div class="error">${run.error}</div>
+                                                    <span>×${count}</span>
                                                 `
                                               : nothing}
-                                          ${run.reports.length
-                                              ? html`
-                                                    <ul>
-                                                        ${run.reports.map((line) => {
-                                                            return html`
-                                                                <li>${line}</li>
-                                                            `;
-                                                        })}
-                                                    </ul>
-                                                `
-                                              : nothing}
-                                          ${run.startedThreadIds.length
-                                              ? html`
-                                                    <div class="faint">
-                                                        Started ${run.startedThreadIds.length}
-                                                        sidebar
-                                                        thread${run.startedThreadIds.length > 1
-                                                            ? 's'
-                                                            : ''}.
-                                                    </div>
-                                                `
-                                              : nothing}
+                                          <span class="faint">
+                                              ${formatLocalTime(run.startedAt, {
+                                                  month: 'short',
+                                                  day: 'numeric',
+                                                  hour: 'numeric',
+                                                  minute: '2-digit',
+                                                  hourCycle: inputs.context.hourCycle,
+                                              })}
+                                          </span>
                                       </div>
-                                  `;
-                              })
+                                      ${run.error
+                                          ? html`
+                                                <div class="error">${run.error}</div>
+                                            `
+                                          : nothing}
+                                      ${run.reports.length
+                                          ? html`
+                                                <ul>
+                                                    ${run.reports.map((line) => {
+                                                        return html`
+                                                            <li>${line}</li>
+                                                        `;
+                                                    })}
+                                                </ul>
+                                            `
+                                          : nothing}
+                                      ${run.startedThreadIds.length
+                                          ? html`
+                                                <div class="faint">
+                                                    Started ${run.startedThreadIds.length} sidebar
+                                                    thread${run.startedThreadIds.length > 1
+                                                        ? 's'
+                                                        : ''}.
+                                                </div>
+                                            `
+                                          : nothing}
+                                  </div>
+                              `;
+                          })
                         : html`
                               <div class="faint">No runs yet.</div>
                           `}

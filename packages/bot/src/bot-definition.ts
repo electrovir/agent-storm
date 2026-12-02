@@ -6,7 +6,13 @@ import {
 } from '@augment-vir/common';
 import {type ArgDefinitions, type ParsedArgs} from 'cli-vir';
 import {type AnyDuration, anyDurationShape, convertDuration} from 'date-vir';
-import {assertValidShape, defineShape} from 'object-shape-tester';
+import {
+    assertValidShape,
+    checkValidShape,
+    defineShape,
+    optionalShape,
+    unknownShape,
+} from 'object-shape-tester';
 import {type AgentStormClient} from './agent-storm-client.js';
 import {type BotAi, botAiShape} from './bot-ai.js';
 import {type BotLimits, botLimitsShape} from './bot-limits.js';
@@ -160,6 +166,15 @@ const botDefinitionShape = defineShape({
     ai: botAiShape,
 });
 
+const executeObjectShape = defineShape({
+    prompt: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    skill: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
 /**
  * Throws when `bot` isn't a bot definition, such as a module whose default export is something
  * else.
@@ -167,9 +182,7 @@ const botDefinitionShape = defineShape({
  * @category Internal
  */
 export function assertBotDefinition(bot: unknown): asserts bot is AnyBotDefinition {
-    assertValidShape(bot, botDefinitionShape, {
-        allowExtraKeys: true,
-    });
+    assertValidShape(bot, botDefinitionShape);
     assert.isObject(bot);
     if (check.hasKey(bot, 'standalone') && bot.standalone != undefined) {
         assertValidShape(bot.standalone, standalonePolicyShape);
@@ -180,7 +193,7 @@ export function assertBotDefinition(bot: unknown): asserts bot is AnyBotDefiniti
     assert.isTrue(
         check.hasKey(bot, 'execute') &&
             (check.isFunction(bot.execute) ||
-                (check.isObject(bot.execute) &&
+                (checkValidShape(bot.execute, executeObjectShape) &&
                     (check.isString(bot.execute.prompt) || check.isString(bot.execute.skill)))),
         'A bot needs an `execute` function, or an `execute` object with a `prompt` or a `skill`.',
     );
