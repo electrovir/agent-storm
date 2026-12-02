@@ -221,13 +221,15 @@ async function findUnreadOutdatedReviewFolder(pullRequest: Readonly<ReviewQueueP
     ) {
         return undefined;
     }
-    /** Undefined when git fails, such as for a folder that's gone. */
-    const stagedFiles = await tryGit(review.folder, [
-        'diff',
-        '--cached',
-        '--name-only',
-    ]);
-    return stagedFiles == undefined || stagedFiles.trim() ? undefined : review.folder;
+    /** `--quiet` exits with status 1 when there are staged changes. */
+    const isIndexClean =
+        (await tryGit(review.folder, [
+            'diff',
+            '--cached',
+            '--quiet',
+            '--no-ext-diff',
+        ])) != undefined;
+    return isIndexClean ? review.folder : undefined;
 }
 
 /** Starts an unread review over on the PR's new head commit, once per head commit. */

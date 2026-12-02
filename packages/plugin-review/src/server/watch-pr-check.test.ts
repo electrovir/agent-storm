@@ -862,6 +862,33 @@ describe(hasNewPrWork.name, () => {
 });
 
 describe(classifyThread.name, () => {
+    it('matches the full assignee login in hand-off mentions', () => {
+        assert.deepEquals(
+            [
+                'AI: @assignee2 could you take a look?',
+                'AI: @assignee-helper could you take a look?',
+                'AI: @assignee/team could you take a look?',
+                'AI: @assignee[bot] could you take a look?',
+                'AI: Please check with @assignee-helper first, then (@ASSIGNEE).',
+            ].map((body) => {
+                return classify([
+                    copilotComment,
+                    {
+                        login: 'viewer',
+                        body,
+                    },
+                ]);
+            }),
+            [
+                ThreadStatus.Actionable,
+                ThreadStatus.Actionable,
+                ThreadStatus.Actionable,
+                ThreadStatus.Actionable,
+                ThreadStatus.AwaitingHuman,
+            ],
+        );
+    });
+
     it('waits on a human after a hand-off until a collaborator replies', () => {
         assert.deepEquals(
             [

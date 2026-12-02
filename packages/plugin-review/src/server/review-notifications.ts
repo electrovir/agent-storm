@@ -19,8 +19,8 @@ async function readRepoFolders(
 }
 
 /**
- * Notifies of each PR that joins the Reviewer list. The list's first update after start only sets
- * what counts as already seen.
+ * Notifies of each PR that starts waiting on the viewer's review. The list's first update after
+ * start only sets what counts as already seen.
  */
 export function startReviewNotifications(host: Readonly<PluginServerHost>) {
     const notifierState: {

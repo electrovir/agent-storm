@@ -58,6 +58,8 @@ import {
     enumShape,
     nullableShape,
     parseJsonWithShape,
+    recordShape,
+    unknownShape,
 } from 'object-shape-tester';
 import {isSafeBranchName} from './branch-name.js';
 import {listenToAssigneeQueue} from './github-review-queue.js';
@@ -118,6 +120,13 @@ const needTasks: Record<PrNeed, WatchTask | undefined> = {
 const watchPassResultShape = defineShape({
     isExited: false,
 });
+
+const watchStateShape = defineShape(
+    recordShape({
+        keys: '',
+        values: unknownShape(),
+    }),
+);
 
 const watchEntryShape = defineShape({
     isEnabled: false,
@@ -2205,7 +2214,7 @@ async function loadEntries() {
     }
     try {
         const stored: unknown = JSON.parse(contents);
-        return check.isObject(stored)
+        return checkValidShape(stored, watchStateShape)
             ? typedObjectFromEntries(
                   getObjectTypedEntries(stored).flatMap(
                       ([
@@ -2213,7 +2222,7 @@ async function loadEntries() {
                           entry,
                       ]) => {
                           /** Entries saved before a field existed get its default. */
-                          const withDefaults = check.isObject(entry)
+                          const withDefaults = checkValidShape(entry, watchStateShape)
                               ? {
                                     ...defaultEntry,
                                     /** Passes ran in an AI tab whose id the shape no longer has. */
@@ -2225,7 +2234,7 @@ async function loadEntries() {
                           return checkValidShape(withDefaults, watchEntryShape)
                               ? [
                                     [
-                                        String(folder),
+                                        folder,
                                         withDefaults,
                                     ] as const,
                                 ]

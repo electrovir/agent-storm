@@ -18,7 +18,13 @@ import {
     runningCheckStatuses,
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {omitObjectKeys, removeDuplicates, typedObjectFromEntries, wait} from '@augment-vir/common';
+import {
+    fromAsyncIterable,
+    omitObjectKeys,
+    removeDuplicates,
+    typedObjectFromEntries,
+    wait,
+} from '@augment-vir/common';
 import {runGhCommand} from 'agent-storm-util';
 import {type AnyDuration, convertDuration, getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import {createHash} from 'node:crypto';
@@ -200,7 +206,7 @@ const rawCheckContextPageShape = defineShape({
     ],
 });
 
-const rawWatchedPrShape = defineShape({
+const rawWatchedPrFields = {
     /**
      * `statusCheckRollup` is never filled here. The rollup is read from `commits` instead.
      * `baseRefOid` is read from `baseRef` instead.
@@ -256,7 +262,7 @@ const rawWatchedPrShape = defineShape({
             rawReviewThreadShape,
         ],
     },
-});
+};
 
 const watchedPrResponseShape = defineShape({
     viewer: {
@@ -265,12 +271,18 @@ const watchedPrResponseShape = defineShape({
     repository: nullableShape({
         open: {
             nodes: [
-                rawWatchedPrShape,
+                rawWatchedPrFields,
             ],
         },
         closed: {
             nodes: [
-                rawWatchedPrShape,
+                {
+                    ...omitObjectKeys(rawWatchedPrFields, [
+                        'commits',
+                        'reviewThreads',
+                    ]),
+                    state: unionShape(exactShape(RawPrState.Merged), exactShape(RawPrState.Closed)),
+                },
             ],
         },
     }),
@@ -655,10 +667,11 @@ export function classifyPrCheck({
     const requestedReviewers = pr.reviewRequests
         .map((request) => request.login || request.name || request.slug || '')
         .filter(check.isTruthy);
+    const requestedReviewerNames = new Set(requestedReviewers);
     const collaboratorReviews = pr.latestReviews.filter((review) => {
         return collaboratorAssociations[review.authorAssociation];
     });
-    const openThreadAuthors = unresolvedThreads.map((thread) => thread.openedBy);
+    const openThreadAuthors = new Set(unresolvedThreads.map((thread) => thread.openedBy));
     /**
      * A changes-requested review whose threads are all resolved has been answered, so it belongs
      * back in the reviewer's queue whether or not a pass pushed anything for it.
@@ -683,7 +696,7 @@ export function classifyPrCheck({
     const changesRequestedBy = [...changeRequestsByLogin.keys()].filter((login) => {
         return changeRequestsByLogin.get(login);
     });
-    const collaboratorLogins = collaboratorReviews.map((review) => toLogin(review.author));
+    const collaboratorLogins = new Set(collaboratorReviews.map((review) => toLogin(review.author)));
     /**
      * From `reviews` rather than `latestReviews`, where a later comment hides the change request,
      * such as a pass's reply posted from the viewer's account. The viewer is left out: GitHub drops
@@ -692,9 +705,9 @@ export function classifyPrCheck({
      */
     const reReviewLogins = changesRequestedBy.filter((login) => {
         return (
-            collaboratorLogins.includes(login) &&
-            !openThreadAuthors.includes(login) &&
-            !requestedReviewers.includes(login) &&
+            collaboratorLogins.has(login) &&
+            !openThreadAuthors.has(login) &&
+            !requestedReviewerNames.has(login) &&
             login !== authorLogin &&
             login !== viewerLogin
         );
@@ -780,7 +793,7 @@ export function classifyPrCheck({
         isReadyToMerge: isNothingOpen && mergeableMergeStates[mergeState],
         isAwaitingRequestedReview,
         isAwaitingViewerReview:
-            isAwaitingRequestedReview && requestedReviewers.includes(viewerLogin),
+            isAwaitingRequestedReview && requestedReviewerNames.has(viewerLogin),
         /** ISO time of the viewer's latest approval or change request, empty when there is none. */
         viewerVerdictAt: viewerVerdict?.submittedAt || '',
         /** The commit the viewer's latest approval or change request was on. */
@@ -791,8 +804,8 @@ export function classifyPrCheck({
          * it.
          */
         isViewerReReviewDue:
-            changesRequestedBy.includes(viewerLogin) &&
-            !openThreadAuthors.includes(viewerLogin) &&
+            changeRequestsByLogin.get(viewerLogin) === true &&
+            !openThreadAuthors.has(viewerLogin) &&
             viewerVerdict?.commit?.oid !== pr.headRefOid,
         /**
          * A pass answered a thread the viewer opened and handed it back to them, and the viewer
@@ -866,13 +879,14 @@ const checkContextFields = [
 
 /**
  * Everything one watch mode check reads about the branch's PR, in one request. Each connection
- * holds at most one page, so a PR past that many reviews or threads is read only in part.
+ * holds at most one page, so a PR past that many reviews or threads is read only in part. Watch
+ * loads check history and review threads only for open PRs.
  */
 const watchedPrQuery = [
     'query($owner: String!, $repo: String!, $branch: String!) {',
     '  viewer { login }',
     '  repository(owner: $owner, name: $repo) {',
-    '    open: pullRequests(headRefName: $branch, states: [OPEN], first: 3, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...WatchedPr } }',
+    '    open: pullRequests(headRefName: $branch, states: [OPEN], first: 3, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...WatchedPr ...WatchedOpenPr } }',
     '    closed: pullRequests(headRefName: $branch, states: [MERGED, CLOSED], first: 3, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...WatchedPr } }',
     '  }',
     '}',
@@ -885,6 +899,8 @@ const watchedPrQuery = [
     '  latestReviews(first: 100) { nodes { author { login } authorAssociation state submittedAt } }',
     '  reviews(last: 100) { nodes { author { login } state submittedAt commit { oid } } }',
     '  reviewRequests(first: 100) { totalCount nodes { requestedReviewer { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { name slug } } } }',
+    '}',
+    'fragment WatchedOpenPr on PullRequest {',
     `  commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { ${checkContextFields} } } } } }`,
     '  reviewThreads(first: 100) {',
     '    nodes {',
@@ -904,70 +920,59 @@ const moreCheckContextsQuery = [
 ].join('\n');
 
 /**
- * Every rollup entry from `page` on. A rerun adds entries rather than replacing them, so a busy PR
+ * The rollup's pages from `page` on. A rerun adds entries rather than replacing them, so a busy PR
  * can pass one page, and a check missing from the rollup would read as not failing.
- *
- * Annotated because it recurses.
  */
-async function fetchCheckContexts({
+async function* fetchCheckContextPages({
     owner,
     repoName,
     sha,
     page,
-    seenCursors = [],
 }: Readonly<{
     owner: string;
     repoName: string;
     sha: string;
     page: Readonly<typeof rawCheckContextPageShape.runtimeType>;
-    seenCursors?: ReadonlyArray<string> | undefined;
-}>): Promise<Array<typeof rawCheckContextShape.runtimeType>> {
-    if (!page.pageInfo.hasNextPage) {
-        return [
-            ...page.nodes,
-        ];
+}>) {
+    const seenCursors = new Set<string>();
+    let pageInfo = page.pageInfo;
+    yield page.nodes;
+    while (pageInfo.hasNextPage) {
+        const cursor = pageInfo.endCursor;
+        if (!cursor || seenCursors.has(cursor)) {
+            throw new Error(
+                'The GitHub cursor for the next page of PR checks is missing or repeated.',
+            );
+        }
+        const nextPage = assertWrapValidShape(
+            await runGraphql(moreCheckContextsQuery, {
+                owner,
+                repo: repoName,
+                sha,
+                after: cursor,
+            }),
+            moreCheckContextsResponseShape,
+        ).repository?.object?.statusCheckRollup?.contexts;
+        if (!nextPage) {
+            throw new Error('GitHub response is missing the next page of PR checks.');
+        }
+        seenCursors.add(cursor);
+        pageInfo = nextPage.pageInfo;
+        yield nextPage.nodes;
     }
-    const cursor = page.pageInfo.endCursor;
-    if (!cursor || seenCursors.includes(cursor)) {
-        throw new Error('The GitHub cursor for the next page of PR checks is missing or repeated.');
-    }
-    const nextPage = assertWrapValidShape(
-        await runGraphql(moreCheckContextsQuery, {
-            owner,
-            repo: repoName,
-            sha,
-            after: cursor,
-        }),
-        moreCheckContextsResponseShape,
-    ).repository?.object?.statusCheckRollup?.contexts;
-    if (!nextPage) {
-        throw new Error('GitHub response is missing the next page of PR checks.');
-    }
-    return [
-        ...page.nodes,
-        ...(await fetchCheckContexts({
-            owner,
-            repoName,
-            sha,
-            page: nextPage,
-            seenCursors: [
-                ...seenCursors,
-                cursor,
-            ],
-        })),
-    ];
 }
 
-const pendingCheckContextReads = new Map<string, ReturnType<typeof fetchCheckContexts>>();
+const pendingCheckContextReads = new Map<
+    string,
+    Promise<Array<typeof rawCheckContextShape.runtimeType>>
+>();
 
 async function readCheckContexts({
     state,
     ...params
-}: Readonly<
-    Omit<Parameters<typeof fetchCheckContexts>[0], 'seenCursors'> & {state: RawCheckResult}
->) {
+}: Readonly<Parameters<typeof fetchCheckContextPages>[0] & {state: RawCheckResult}>) {
     if (!params.page.pageInfo.hasNextPage) {
-        return await fetchCheckContexts(params);
+        return params.page.nodes;
     }
     const key = createHash('sha256')
         .update(
@@ -983,7 +988,9 @@ async function readCheckContexts({
     if (pending) {
         return await pending;
     }
-    const fetching = fetchCheckContexts(params);
+    const fetching = fromAsyncIterable(fetchCheckContextPages(params)).then((pages) => {
+        return pages.flat();
+    });
     pendingCheckContextReads.set(key, fetching);
     try {
         return await fetching;
@@ -1289,9 +1296,19 @@ export async function fetchPrCheck({
     }
     const fullRepoName = `${owner}/${repoName}`;
     /** A branch reused for a new PR keeps its closed ones, so the open one wins. */
+    const openPr = findOwnPr(repository?.open.nodes || [], fullRepoName);
+    const closedPr = openPr ? undefined : findOwnPr(repository?.closed.nodes || [], fullRepoName);
     const pr =
-        findOwnPr(repository?.open.nodes || [], fullRepoName) ||
-        findOwnPr(repository?.closed.nodes || [], fullRepoName);
+        openPr ||
+        (closedPr && {
+            ...closedPr,
+            commits: {
+                nodes: [],
+            },
+            reviewThreads: {
+                nodes: [],
+            },
+        });
     if (!pr) {
         return {
             viewerLogin: viewer.login,
@@ -1343,6 +1360,13 @@ export async function fetchPrCheck({
                 }),
         });
     }
+    const [
+        settings,
+        folderSettings,
+    ] = await Promise.all([
+        readReviewHost().loadSettings(),
+        readReviewHost().loadFolderSettings(folder),
+    ]);
     const prCheck = classifyPrCheck({
         pr: {
             ...pr,
@@ -1381,9 +1405,9 @@ export async function fetchPrCheck({
         viewerLogin: viewer.login,
         checkedAt,
         trustedBotLogins: [
-            ...(await readReviewHost().loadSettings()).forges[ForgeType.Github].trustedBotLogins,
-            ...(await readReviewHost().loadFolderSettings(folder)).flatMap((folderSettings) => {
-                return folderSettings.forges?.[ForgeType.Github]?.trustedBotLogins || [];
+            ...settings.forges[ForgeType.Github].trustedBotLogins,
+            ...folderSettings.flatMap(({forges}) => {
+                return forges?.[ForgeType.Github]?.trustedBotLogins || [];
             }),
         ],
     });

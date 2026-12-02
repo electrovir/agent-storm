@@ -27,9 +27,9 @@ import {VirReviewSidebarHeader} from './vir-review-sidebar-header.element.js';
 import {VirReviewSidebarRow} from './vir-review-sidebar-row.element.js';
 
 /**
- * The Review tab's sidebar: every open PR waiting on the `gh` account's review, or on the Local tab
- * every open PR assigned to it that the Build tab has checked out, grouped under its repo. The
- * viewer's own PRs open on GitHub; every other PR can be selected.
+ * The Review tab's sidebar: on the Remote tab every open PR waiting on the `gh` account's review,
+ * assigned to it, or opened by it that the Build tab hasn't checked out, or on the Local tab the
+ * assigned and opened ones it has, grouped under its repo.
  */
 export const VirReviewSidebar = defineAppElement<{
     /** {@link pullRequestRouteKey} of the selected PR. */
@@ -221,7 +221,7 @@ export const VirReviewSidebar = defineAppElement<{
                             mobileModal: inputs.mobileModal,
                             menuEntries: [
                                 {
-                                    content: 'Settings',
+                                    content: 'Settings…',
                                     onClick() {
                                         openInitCmdSettings(group);
                                     },

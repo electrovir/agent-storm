@@ -12,9 +12,11 @@ import {
     type FolderSessionsObservable,
     type UiLayoutObservable,
 } from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
 import {extractErrorMessage, mapObjectValues, pickObjectKeys, wait} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {Observable} from 'element-vir';
+import {type ManualReviewTarget} from '../review-api.js';
 import {createPollResponseOrder} from './poll-response-order.js';
 import {reviewPrKey, type PrReviewsObservable, type ReviewVerdict} from './pr-reviews.js';
 import {reviewClient} from './review-client.js';
@@ -93,6 +95,11 @@ type PaneReviewState = {
         | undefined;
     /** Whether the Review pane was showing in the active folder as of the last sync. */
     wasReviewPaneOpen: boolean;
+    /**
+     * The PR whose manual review and review copy are polled. A Build folder's comes from the folder
+     * list's PR until `buildPr` loads, so its manual review shows without waiting on GitHub.
+     */
+    reviewTarget: ManualReviewTarget | undefined;
     /** Where the manual-review skill says this review stands. Only polled while active. */
     review: ManualReviewState | undefined;
     reviewPollHandle: ReturnType<typeof setInterval> | undefined;
@@ -127,12 +134,17 @@ type PaneReviewState = {
     isManualReviewStarting: boolean;
 };
 
-/** Whether Approve and Request Changes can be clicked. */
+/**
+ * Whether Approve and Request Changes can be clicked. A Build folder's review can show before its
+ * PR loads, and a verdict needs the PR.
+ */
 export function canPostVerdict({
     review,
     verdictSentAt,
-}: Readonly<Pick<PaneReviewState, 'review' | 'verdictSentAt'>>) {
+    pullRequest,
+}: Readonly<Pick<PaneReviewState, 'review' | 'verdictSentAt' | 'pullRequest'>>) {
     return (
+        !!pullRequest &&
         !!review &&
         canPostVerdictByStatus[review.status] &&
         !review.isPending &&
@@ -174,6 +186,7 @@ export function createPaneReview({
             isBuildPrMissing: false,
             buildPrLookup: undefined,
             wasReviewPaneOpen: false,
+            reviewTarget: undefined,
             review: undefined,
             reviewPollHandle: undefined,
             diffJumpAfter: undefined,
@@ -269,19 +282,13 @@ export function createPaneReview({
     }
 
     async function loadReview() {
-        const {pullRequest, reviewPollHandle} = observable.value;
-        if (!pullRequest || !reviewPollHandle) {
+        const {reviewTarget, reviewPollHandle} = observable.value;
+        if (!reviewTarget || !reviewPollHandle) {
             return;
         }
         const requestNumber = reviewPollOrder.startRequest();
         try {
-            const {review} = await reviewClient.call('readManualReviewState', {
-                owner: pullRequest.owner,
-                repoName: pullRequest.repoName,
-                branchName: pullRequest.branchName,
-                number: pullRequest.number,
-                url: pullRequest.url,
-            });
+            const {review} = await reviewClient.call('readManualReviewState', reviewTarget);
             if (
                 observable.value.reviewPollHandle === reviewPollHandle &&
                 reviewPollOrder.acceptResponse(requestNumber)
@@ -296,15 +303,15 @@ export function createPaneReview({
     }
 
     async function loadReviewCopy() {
-        const {pullRequest, reviewCopyPollHandle} = observable.value;
-        if (!pullRequest || !reviewCopyPollHandle) {
+        const {reviewTarget, reviewCopyPollHandle} = observable.value;
+        if (!reviewTarget || !reviewCopyPollHandle) {
             return;
         }
         const requestNumber = reviewCopyPollOrder.startRequest();
         try {
             const response = await reviewClient.call('findManualReviewCopy', {
                 folder,
-                number: pullRequest.number,
+                number: reviewTarget.number,
             });
             if (
                 observable.value.reviewCopyPollHandle === reviewCopyPollHandle &&
@@ -439,6 +446,7 @@ export function createPaneReview({
         sync({
             active,
             prUrl,
+            branchName,
             isPrNeeded,
             isReviewPaneOpen,
             isDiffDisplayed,
@@ -446,6 +454,8 @@ export function createPaneReview({
         }: Readonly<{
             active: boolean;
             prUrl: string | undefined;
+            /** The folder's checked-out branch. */
+            branchName: string | undefined;
             /** Whether a tab that acts on a Build folder's PR is showing. */
             isPrNeeded: boolean;
             /** Whether the Review pane is showing in the active folder. */
@@ -487,12 +497,33 @@ export function createPaneReview({
                 }
             }
 
-            const polledPullRequest = reviewPullRequest || observable.value.buildPr;
-            const hasReviewPrChanged = polledPullRequest?.url !== observable.value.pullRequest?.url;
-            if (polledPullRequest !== observable.value.pullRequest) {
+            const pullRequest: ReviewPanePr | undefined =
+                reviewPullRequest || observable.value.buildPr;
+            if (pullRequest !== observable.value.pullRequest) {
                 update({
-                    pullRequest: polledPullRequest,
-                    ...(hasReviewPrChanged && observable.value.pullRequest
+                    pullRequest,
+                });
+            }
+            const reviewTarget = pullRequest
+                ? pickObjectKeys(pullRequest, [
+                      'owner',
+                      'repoName',
+                      'branchName',
+                      'number',
+                      'url',
+                  ])
+                : parsePrUrlTarget({
+                      prUrl,
+                      branchName,
+                  });
+            const hasReviewTargetChanged = reviewTarget?.url !== observable.value.reviewTarget?.url;
+            if (
+                hasReviewTargetChanged ||
+                reviewTarget?.branchName !== observable.value.reviewTarget?.branchName
+            ) {
+                update({
+                    reviewTarget,
+                    ...(hasReviewTargetChanged && observable.value.reviewTarget
                         ? {
                               review: undefined,
                               reviewCopyFolder: undefined,
@@ -510,9 +541,9 @@ export function createPaneReview({
                 });
                 if (
                     observable.value.review?.status === ManualReviewStatus.PostFailed &&
-                    polledPullRequest
+                    pullRequest
                 ) {
-                    prReviews.clearVerdict(polledPullRequest.url);
+                    prReviews.clearVerdict(pullRequest.url);
                 }
             }
             if (hasReviewUpdatedSince(observable.value.diffJumpAfter)) {
@@ -552,13 +583,13 @@ export function createPaneReview({
                         .catch(folderSessions.reportError);
                 }
             }
-            if ((!active || hasReviewPrChanged) && observable.value.reviewPollHandle) {
+            if ((!active || hasReviewTargetChanged) && observable.value.reviewPollHandle) {
                 clearInterval(observable.value.reviewPollHandle);
                 update({
                     reviewPollHandle: undefined,
                 });
             }
-            if (polledPullRequest && active && !observable.value.reviewPollHandle) {
+            if (reviewTarget && active && !observable.value.reviewPollHandle) {
                 update({
                     reviewPollHandle: setInterval(
                         () => {
@@ -604,9 +635,9 @@ export function createPaneReview({
             }
 
             const shouldPollReviewCopy =
-                isDiffDisplayed && !reviewPullRequest && active && !!polledPullRequest;
+                isDiffDisplayed && !reviewPullRequest && active && !!reviewTarget;
             if (
-                (!shouldPollReviewCopy || hasReviewPrChanged) &&
+                (!shouldPollReviewCopy || hasReviewTargetChanged) &&
                 observable.value.reviewCopyPollHandle
             ) {
                 clearInterval(observable.value.reviewCopyPollHandle);
@@ -713,6 +744,26 @@ export function createPaneReview({
             destroyObservable();
         },
     });
+}
+
+/** The PR a github.com PR URL names, on the folder's branch. */
+function parsePrUrlTarget({
+    prUrl,
+    branchName,
+}: Readonly<{
+    prUrl: string | undefined;
+    branchName: string | undefined;
+}>) {
+    const match = prUrl?.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/);
+    return branchName && match && check.isLengthExactly(match, 4)
+        ? {
+              owner: match[1],
+              repoName: match[2],
+              branchName,
+              number: Number(match[3]),
+              url: match[0],
+          }
+        : undefined;
 }
 
 async function refreshStaleReviewPr({

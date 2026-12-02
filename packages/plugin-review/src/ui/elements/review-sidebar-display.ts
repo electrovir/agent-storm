@@ -54,7 +54,7 @@ const assigneePrStatusTooltips: Record<PrStatus, string> = {
     [PrStatus.Closed]: 'Closed without merging.',
 };
 
-/** The Reviewer tab only marks where the viewer's own review stands. */
+/** The Remote tab only marks where the viewer's own review stands. */
 const reviewerPrStatuses: ReadonlyArray<PrStatus> = [
     PrStatus.AwaitingReview,
     PrStatus.ReReviewRequested,
@@ -89,10 +89,10 @@ export const prQueueTabs: Record<
     }
 > = {
     [PrQueueKind.Review]: {
-        label: 'Reviewer',
+        label: 'Remote',
         tooltip:
-            "PRs waiting on your review, plus PRs assigned to you that aren't checked out in this Agent Storm instance's Build tab.",
-        emptyMessage: 'No pull requests are waiting on your review.',
+            "PRs waiting on your review, assigned to you, or opened by you that aren't checked out in this Agent Storm instance's Build tab.",
+        emptyMessage: 'No pull requests involving you are outside the Build tab.',
     },
     [PrQueueKind.Local]: {
         label: 'Local',

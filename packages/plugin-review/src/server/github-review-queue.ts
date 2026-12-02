@@ -35,6 +35,8 @@ import {
     awaitedBlockingMap,
     DeferredPromise,
     extractErrorMessage,
+    fromAsyncIterable,
+    getOrSetFromMap,
     groupArrayBy,
     log,
     removeDuplicates,
@@ -706,7 +708,7 @@ const queueHooks: {
 };
 
 /**
- * Calls `listener` after every update of the Reviewer list, alongside any earlier listeners.
+ * Calls `listener` after every update of the review-request list, alongside any earlier listeners.
  * Returns a function that removes it.
  */
 export function listenToReviewQueue(
@@ -836,7 +838,7 @@ async function resolvePrQueue({
     reviewer,
 }: Readonly<{
     queue: Readonly<PrQueueSnapshot>;
-    /** Only the Reviewer list has these, which it shows alongside `queue`. */
+    /** Only the Remote list has these, which it shows alongside `queue`. */
     reviewer?:
         | Readonly<{
               reviewed: Readonly<PrQueueSnapshot>;
@@ -911,8 +913,7 @@ async function resolvePrQueue({
 
 /**
  * Splits the Assignee list by whether a Build tab folder has the PR's branch checked out. The Local
- * list shows the checked-out ones. The Reviewer list shows the rest, except the viewer's own, which
- * can't get a review folder.
+ * list shows the checked-out ones. The Remote list shows the rest.
  */
 async function splitAssignedPrs(assigned: Readonly<PrQueueSnapshot>) {
     const checkouts = await findReviewedCheckouts({
@@ -924,11 +925,9 @@ async function splitAssignedPrs(assigned: Readonly<PrQueueSnapshot>) {
             ...assigned,
             pullRequests: assigned.pullRequests.filter((_pr, index) => !!checkouts[index]),
         },
-        reviewable: {
+        remote: {
             ...assigned,
-            pullRequests: assigned.pullRequests.filter((pr, index) => {
-                return !checkouts[index] && !pr.isViewerAuthor;
-            }),
+            pullRequests: assigned.pullRequests.filter((_pr, index) => !checkouts[index]),
         },
     };
 }
@@ -938,7 +937,7 @@ export async function readReviewQueue() {
         queue: reviewQueue.read(),
         reviewer: {
             reviewed: reviewedQueue.read(),
-            assigned: (await splitAssignedPrs(assigneeQueue.read())).reviewable,
+            assigned: (await splitAssignedPrs(assigneeQueue.read())).remote,
         },
     });
 }
@@ -957,7 +956,7 @@ export async function refreshReviewQueue() {
         queue,
         reviewer: {
             reviewed,
-            assigned: (await splitAssignedPrs(assigned)).reviewable,
+            assigned: (await splitAssignedPrs(assigned)).remote,
         },
     });
 }
@@ -1146,12 +1145,14 @@ async function deleteFinishedReviewFolders({
     }
     reviewFolderCleanup.lastRunAt = now;
     try {
+        const reviewFolders = await listReviewFolders();
+        if (!reviewFolders.length) {
+            return;
+        }
         const [
-            reviewFolders,
             entries,
             paneFolders,
         ] = await Promise.all([
-            listReviewFolders(),
             readManualReviewFile(manualReviewStatePath)
                 .then((file) => {
                     return listManualReviewEntries({
@@ -1163,9 +1164,7 @@ async function deleteFinishedReviewFolders({
             /** Undefined when the daemon can't answer, which keeps every posted review's folder. */
             readPaneFolderSet(),
         ]);
-        const hasPostedReview = createPostedReviewLookup(
-            paneFolders && reviewFolders.length ? entries : [],
-        );
+        const hasPostedReview = createPostedReviewLookup(paneFolders ? entries : []);
         /** One PR at a time, so a big backlog doesn't spend the rate limit in a burst. */
         const candidates = (
             await awaitedBlockingMap(reviewFolders, async (reviewFolder) => {
@@ -1579,58 +1578,47 @@ const olderReviewsPageShape = defineShape({
 });
 
 /**
- * Every review from `page` back to the PR's first, oldest first. Each inline comment posted on its
- * own is a review, so a long-running PR passes one page.
- *
- * Annotated because it recurses.
+ * Review pages from newest to oldest, with each page's reviews in chronological order. Each inline
+ * comment posted on its own is a review, so a long-running PR passes one page.
  */
-async function fetchAllReviews({
+async function* fetchReviewPages({
     owner,
     repoName,
     number,
     page,
-    seenCursors = [],
 }: Readonly<
     PullRequestRef & {
         page: Readonly<typeof rawReviewPageShape.runtimeType>;
-        seenCursors?: ReadonlyArray<string> | undefined;
     }
->): Promise<Array<typeof rawReviewShape.runtimeType>> {
-    if (!page.pageInfo.hasPreviousPage) {
-        return [
-            ...page.nodes,
+>) {
+    let pageInfo = page.pageInfo;
+    let seenCursors: ReadonlyArray<string> = [];
+    yield page.nodes;
+    while (pageInfo.hasPreviousPage) {
+        const cursor = pageInfo.startCursor;
+        if (!cursor || seenCursors.includes(cursor)) {
+            throw new Error(
+                'The GitHub cursor for the previous page of PR reviews is missing or repeated.',
+            );
+        }
+        const previousPage = assertWrapValidShape(
+            await runGraphql(createOlderReviewsGraphql(number), {
+                owner,
+                name: repoName,
+                before: cursor,
+            }),
+            olderReviewsPageShape,
+        ).repository?.pullRequest?.reviews;
+        if (!previousPage) {
+            throw new Error(`GitHub has no ${owner}/${repoName}#${number}.`);
+        }
+        seenCursors = [
+            ...seenCursors,
+            cursor,
         ];
+        pageInfo = previousPage.pageInfo;
+        yield previousPage.nodes;
     }
-    const cursor = page.pageInfo.startCursor;
-    if (!cursor || seenCursors.includes(cursor)) {
-        throw new Error(
-            'The GitHub cursor for the previous page of PR reviews is missing or repeated.',
-        );
-    }
-    const previousPage = assertWrapValidShape(
-        await runGraphql(createOlderReviewsGraphql(number), {
-            owner,
-            name: repoName,
-            before: cursor,
-        }),
-        olderReviewsPageShape,
-    ).repository?.pullRequest?.reviews;
-    if (!previousPage) {
-        throw new Error(`GitHub has no ${owner}/${repoName}#${number}.`);
-    }
-    return [
-        ...(await fetchAllReviews({
-            owner,
-            repoName,
-            number,
-            page: previousPage,
-            seenCursors: [
-                ...seenCursors,
-                cursor,
-            ],
-        })),
-        ...page.nodes,
-    ];
 }
 
 const rawReviewRequestedEventShape = defineShape({
@@ -1757,8 +1745,9 @@ export function toReviewers({
             state: GitHubReviewState.Pending,
         };
     });
+    const requestedLogins = new Set(requested.map(({login}) => login));
     const reviewed = verdicts
-        .filter((verdict) => !requested.some((request) => request.login === verdict.author))
+        .filter((verdict) => !requestedLogins.has(verdict.author))
         .map((verdict) => {
             return {
                 login: verdict.author,
@@ -1864,13 +1853,17 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
                     : thread;
             }),
             reviews: (
-                await fetchAllReviews({
-                    owner,
-                    repoName,
-                    number,
-                    page: pullRequest.reviews,
-                })
+                await fromAsyncIterable(
+                    fetchReviewPages({
+                        owner,
+                        repoName,
+                        number,
+                        page: pullRequest.reviews,
+                    }),
+                )
             )
+                .toReversed()
+                .flat()
                 .filter((rawReview) => {
                     return (
                         rawReview.author?.login === page.viewer.login ||
@@ -2104,12 +2097,13 @@ export function organizeReviewQueue({
     login: string;
     trustedBotLogins: ReadonlyArray<string>;
 }>) {
+    const sortNumbersByPr = new Map<Readonly<RawReviewPr>, number>();
     return organizePrs({
         prs,
         login,
         trustedBotLogins,
         sortNumber(pr) {
-            return reviewerSortNumber(pr, login);
+            return getOrSetFromMap(sortNumbersByPr, pr, () => reviewerSortNumber(pr, login));
         },
     });
 }

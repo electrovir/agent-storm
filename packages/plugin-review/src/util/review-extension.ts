@@ -26,7 +26,7 @@ export const reviewExtension: PaneGroupExtension<ReviewExtensionInputs, PaneRevi
             folderData: context.folderData,
         });
     },
-    sync({run, inputs, view, displayedTabIds, prUrl}) {
+    sync({run, inputs, view, displayedTabIds, prUrl, branchName}) {
         const isDiffDisplayed = hasTabOfKind(view.layout, {
             tabIds: displayedTabIds,
             kind: diffPaneId,
@@ -38,6 +38,7 @@ export const reviewExtension: PaneGroupExtension<ReviewExtensionInputs, PaneRevi
         run.sync({
             active: view.isActive,
             prUrl,
+            branchName,
             isPrNeeded: isDiffDisplayed || isReviewDisplayed,
             isReviewPaneOpen: isReviewDisplayed && view.isActive,
             isDiffDisplayed,

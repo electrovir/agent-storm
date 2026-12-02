@@ -82,9 +82,8 @@ export type PrQueuesObservable = ReturnType<typeof createPrQueues>;
 
 /**
  * Each queue as it should be shown: this page load's copy, else the cached one, with each PR's
- * status replaced by a just-sent verdict's. A Reviewer list PR with a just-sent verdict moves to
- * its already-reviewed list, since GitHub keeps the review request until the skill posts the
- * review.
+ * status replaced by a just-sent verdict's. A Remote list PR with a just-sent verdict moves to its
+ * already-reviewed list, since GitHub keeps the review request until the skill posts the review.
  */
 export function getShownPrQueues({
     prQueues,

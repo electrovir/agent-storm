@@ -24,7 +24,7 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {sanitizeGitHubHtml} from '../../util/github-markdown.js';
-import {type PrQueueKind} from '../../util/pr-queues.js';
+import {PrQueueKind} from '../../util/pr-queues.js';
 import {queuePrStatusDisplays} from './review-sidebar-display.js';
 
 /** One pull request in the Review sidebar, with its pane chips, assignees, status, and menu. */
@@ -172,7 +172,12 @@ export const VirReviewSidebarRow = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
-        const statusDisplay = queuePrStatusDisplays[inputs.queueKind];
+        /**
+         * The viewer's own PR has no review of theirs to mark, so it shows what the Local tab
+         * would.
+         */
+        const statusDisplay =
+            queuePrStatusDisplays[inputs.pr.isViewerAuthor ? PrQueueKind.Local : inputs.queueKind];
         const statusIcon = statusDisplay.shownStatuses.includes(inputs.pr.prStatus)
             ? prStatusIcons[inputs.pr.prStatus]
             : undefined;

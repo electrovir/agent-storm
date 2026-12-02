@@ -13,10 +13,18 @@ import {
     type ManualReviewFile,
 } from 'agent-storm-util';
 import {randomUUID} from 'node:crypto';
-import {checkValidShape} from 'object-shape-tester';
+import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
 import {isSafeBranchName} from './branch-name.js';
 import {manualReviewEntryShape} from './manual-review-state.js';
 import {readReviewHost} from './review-host.js';
+
+const stateEntryShape = defineShape({});
+
+const stateEntryWithCommentsShape = defineShape({
+    comments: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
 
 function getEntry({
     state,
@@ -28,7 +36,7 @@ function getEntry({
     branch: string;
 }>) {
     const entry = state[repo]?.[branch];
-    return check.isObject(entry) ? entry : undefined;
+    return checkValidShape(entry, stateEntryShape) ? entry : undefined;
 }
 
 function getEntryComments(entry: unknown) {
@@ -147,7 +155,9 @@ export async function readReviewComments({
     const hasSavedComments = getObjectTypedValues(state).some((branches) => {
         return getObjectTypedValues(branches).some((entry) => {
             return (
-                check.isObject(entry) && check.isArray(entry.comments) && !!entry.comments.length
+                checkValidShape(entry, stateEntryWithCommentsShape) &&
+                check.isArray(entry.comments) &&
+                !!entry.comments.length
             );
         });
     });

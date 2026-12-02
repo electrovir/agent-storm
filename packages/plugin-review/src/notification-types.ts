@@ -11,6 +11,6 @@ export const reviewNotificationTypes: Readonly<Record<ReviewNotificationName, No
         name: ReviewNotificationName.NewReviewRequest,
         pluginId: reviewActivityId,
         label: 'New PR to review',
-        description: "A PR joins the Review tab's Reviewer list.",
+        description: 'A PR starts waiting on your review.',
     }),
 };

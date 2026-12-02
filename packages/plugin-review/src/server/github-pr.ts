@@ -658,8 +658,16 @@ export function mentionsAny({
     body,
     logins,
 }: Readonly<{body: string; logins: ReadonlyArray<string>}>) {
-    const lowerBody = body.toLowerCase();
-    return logins.some((login) => lowerBody.includes(`@${login.toLowerCase()}`));
+    if (!logins.length) {
+        return false;
+    }
+    const normalizedLogins = new Set(logins.map((login) => login.toLowerCase()));
+    for (const [mention] of body.matchAll(/@[\w-]+(?:\/[\w-]+|\[bot\])?/gi)) {
+        if (normalizedLogins.has(mention.slice(1).toLowerCase())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 export function toThread(raw: Readonly<typeof rawThreadShape.runtimeType>) {
@@ -791,7 +799,8 @@ export function toPr(raw: Readonly<typeof rawPrShape.runtimeType>) {
 
 /**
  * How long a fetched PR is served back without asking GitHub again, so re-opening the tab or
- * switching folders back and forth costs nothing.
+ * switching folders back and forth costs nothing. Past this, a read still answers from the cache at
+ * once while a fresh fetch runs for the reads after it.
  */
 const prCacheTtl: AnyDuration = {
     minutes: 5,
@@ -866,14 +875,34 @@ export async function fetchFolderPr({
 }>): ReturnType<typeof queryFolderPr> {
     const cacheKey = normalizePath(folder);
     const cached = prCacheByFolder.get(cacheKey);
+    const isCacheFresh =
+        !!cached &&
+        Date.now() - cached.startedAt <
+            convertDuration(prCacheTtl, {
+                milliseconds: true,
+            }).milliseconds;
+    if (
+        cached &&
+        !forceRefresh &&
+        !isCacheFresh &&
+        cached.fetching.isSettled &&
+        !cached.hasFailed
+    ) {
+        /**
+         * Nothing awaits this fetch, so its rejection needs a handler. A failed fetch puts `cached`
+         * back for the next read.
+         */
+        startFolderPrFetch({
+            cacheKey,
+            folder,
+        }).fetching.promise.catch(() => undefined);
+        return await cached.fetching.promise;
+    }
     if (
         cached &&
         (forceRefresh
             ? canReuseForForcedRefresh(cached.startedAt, !cached.fetching.isSettled)
-            : Date.now() - cached.startedAt <
-              convertDuration(prCacheTtl, {
-                  milliseconds: true,
-              }).milliseconds)
+            : isCacheFresh)
     ) {
         const pr = await cached.fetching.promise;
         const current = prCacheByFolder.get(cacheKey);
@@ -891,6 +920,26 @@ export async function fetchFolderPr({
             });
         }
     }
+    const entry = startFolderPrFetch({
+        cacheKey,
+        folder,
+    });
+    const pr = await entry.fetching.promise;
+    return prCacheByFolder.get(cacheKey) === entry
+        ? pr
+        : await fetchFolderPr({
+              folder,
+          });
+}
+
+/** Makes a new fetch the folder's cache entry, falling back to the previous entry if it fails. */
+function startFolderPrFetch({
+    cacheKey,
+    folder,
+}: Readonly<{
+    cacheKey: string;
+    folder: string;
+}>) {
     const previous = prCacheByFolder.get(cacheKey);
     const entry = {
         fetching: new DeferredPromise<FolderPrResult>(),
@@ -909,12 +958,7 @@ export async function fetchFolderPr({
         }
         entry.fetching.reject(error);
     });
-    const pr = await entry.fetching.promise;
-    return prCacheByFolder.get(cacheKey) === entry
-        ? pr
-        : await fetchFolderPr({
-              folder,
-          });
+    return entry;
 }
 
 /**
@@ -1117,9 +1161,6 @@ export async function setThreadResolved({
             threadId,
         }),
         threadMutationResponseShape,
-        {
-            allowExtraKeys: true,
-        },
     );
     gitHubWriteState.lastWriteAt = Date.now();
     const pr = response.result.thread.pullRequest;

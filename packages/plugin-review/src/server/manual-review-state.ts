@@ -15,6 +15,7 @@ import {
     filterMap,
     getObjectTypedKeys,
     log,
+    removeDuplicates,
     typedObjectFromEntries,
     type MaybePromise,
     type UnknownObject,
@@ -38,7 +39,9 @@ import {
     defineShape,
     enumShape,
     intersectShape,
+    optionalShape,
     partialShape,
+    unknownShape,
 } from 'object-shape-tester';
 import {type ManualReviewTarget} from '../review-api.js';
 
@@ -59,6 +62,12 @@ export const postedVerdictStatuses: Readonly<Record<ManualReviewStatus, boolean>
     [ManualReviewStatus.PostFailed]: false,
     [ManualReviewStatus.Started]: false,
 };
+
+const storedEntryShape = defineShape({
+    lastUpdatedAt: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
 
 /**
  * One review as the skill records it. Every field is optional because agent-storm stores a
@@ -249,10 +258,6 @@ const pendingStatusCleanups: Readonly<
     [ManualReviewStatus.PostFailed]: undefined,
 };
 
-function runsCleanupScript(status: ManualReviewStatus, command: string) {
-    return !!pendingStatusCleanups[status]?.scripts.some((script) => command.includes(script));
-}
-
 /** Each process's working directory, by pid. A pid whose directory can't be read is left out. */
 async function readProcessFolders(processIds: ReadonlyArray<string>) {
     if (!processIds.length) {
@@ -345,32 +350,59 @@ async function updateUnchangedEntries({
         statePath: manualReviewStatePath,
         async callback() {
             const file = await readManualReviewFile(manualReviewStatePath);
-            const updated = entries.reduce((current, listed) => {
-                const repoKey = [
-                    listed.owner,
-                    listed.repoName,
-                ].join('/');
-                const stored = current[repoKey]?.[listed.branchName];
-                const updatedEntry =
-                    check.isObject(stored) && stored.lastUpdatedAt === listed.entry.lastUpdatedAt
-                        ? update(stored, listed)
-                        : undefined;
-                return updatedEntry
-                    ? {
-                          ...current,
-                          [repoKey]: {
-                              ...current[repoKey],
-                              [listed.branchName]: updatedEntry,
-                          },
-                      }
-                    : current;
-            }, file);
-            if (updated !== file) {
-                await writeFileAtomically({
-                    path: manualReviewStatePath,
-                    contents: `${JSON.stringify(updated, undefined, 4)}\n`,
-                });
+            const changes = filterMap(
+                entries,
+                (listed) => {
+                    const repoKey = `${listed.owner}/${listed.repoName}`;
+                    const stored = file[repoKey]?.[listed.branchName];
+                    const updatedEntry =
+                        checkValidShape(stored, storedEntryShape) &&
+                        stored.lastUpdatedAt === listed.entry.lastUpdatedAt
+                            ? update(stored, listed)
+                            : undefined;
+                    return (
+                        updatedEntry && {
+                            repoKey,
+                            branchUpdate: [
+                                listed.branchName,
+                                updatedEntry,
+                            ] satisfies [
+                                string,
+                                UnknownObject,
+                            ],
+                        }
+                    );
+                },
+                check.isDefined,
+            );
+            if (!changes.length) {
+                return;
             }
+            const updated = {
+                ...file,
+                ...typedObjectFromEntries(
+                    [...Map.groupBy(changes, ({repoKey}) => repoKey)].map(
+                        ([
+                            repoKey,
+                            repoChanges,
+                        ]) => {
+                            return [
+                                repoKey,
+                                {
+                                    ...file[repoKey],
+                                    ...typedObjectFromEntries(
+                                        repoChanges.map(({branchUpdate}) => branchUpdate),
+                                    ),
+                                },
+                            ];
+                        },
+                    ),
+                ),
+            };
+            await writeFileAtomically({
+                path: manualReviewStatePath,
+                contents: `${JSON.stringify(updated, undefined, 4)}\n`,
+            });
         },
     });
 }
@@ -392,6 +424,9 @@ async function clearOrphanedPendingEntries(entries: ReadonlyArray<ListedManualRe
     if (!candidates.length) {
         return;
     }
+    const candidateStatuses = removeDuplicates(
+        filterMap(candidates, ({entry}) => entry.status, check.isDefined),
+    );
     const {stdout: processList} = await runCommand(
         'ps',
         [
@@ -404,23 +439,26 @@ async function clearOrphanedPendingEntries(entries: ReadonlyArray<ListedManualRe
             },
         },
     );
-    const scriptProcesses = processList
-        .split('\n')
-        .map((line) => {
-            const [
-                pid = '',
-                ...command
-            ] = line.trim().split(/\s+/);
-            return {
-                pid,
-                command: command.join(' '),
-            };
-        })
-        .filter(({command}) => {
-            return candidates.some((listed) => {
-                return !!listed.entry.status && runsCleanupScript(listed.entry.status, command);
+    const scriptProcesses = processList.split('\n').flatMap((line) => {
+        const [
+            pid = '',
+            ...command
+        ] = line.trim().split(/\s+/);
+        const commandText = command.join(' ');
+        const statuses = candidateStatuses.filter((status) => {
+            return pendingStatusCleanups[status]?.scripts.some((script) => {
+                return commandText.includes(script);
             });
         });
+        return statuses.length
+            ? [
+                  {
+                      pid,
+                      statuses,
+                  },
+              ]
+            : [];
+    });
     const folderByPid = await readProcessFolders(scriptProcesses.map(({pid}) => pid));
     /**
      * Several reviews often run at once, so a script only keeps an entry pending while it runs in
@@ -431,10 +469,10 @@ async function clearOrphanedPendingEntries(entries: ReadonlyArray<ListedManualRe
         const folder = listed.entry.folder;
         return (
             !!status &&
-            !scriptProcesses.some(({pid, command}) => {
+            !scriptProcesses.some(({pid, statuses}) => {
                 const cwd = folderByPid[pid];
                 return (
-                    runsCleanupScript(status, command) &&
+                    statuses.includes(status) &&
                     (!folder ||
                         !cwd ||
                         isInReviewFolder({
