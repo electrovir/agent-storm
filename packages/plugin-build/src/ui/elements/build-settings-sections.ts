@@ -137,6 +137,22 @@ export const authDefaultsSettingsSection = defineSettingsSection({
     },
 });
 
+/** How the message box finds what `@` lists, which render as plain rows. */
+export const messageBoxSettingsSection = defineSettingsSection({
+    pluginId: buildPluginId,
+    name: 'message-box',
+    label: 'Message box',
+    coreSection: SettingsSection.Ai,
+    searchTerms: [
+        'file',
+        'path',
+    ],
+    schemaCardTitle: 'Message box',
+    schemaKeys: [
+        'composerPathRoot',
+    ],
+});
+
 /** The models manual reviews and watch mode run on, which override the AI chat defaults. */
 export const reviewModelSettingsSection = defineSettingsSection({
     pluginId: buildPluginId,

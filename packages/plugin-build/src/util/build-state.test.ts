@@ -8,14 +8,13 @@ import {
 import {assert} from '@augment-vir/assert';
 import {removeNullishValues} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {ThreadOrigin, threadShape, type buildApi} from '../build-api.js';
+import {threadShape, type buildApi} from '../build-api.js';
 import {
     createBuildState,
     describeArchiveLoss,
     findBuildRedirect,
-    loadArchivedThreads,
     loadThreads,
-    markThreadArchived,
+    removeThread,
     storeThread,
 } from './build-state.js';
 
@@ -34,7 +33,7 @@ async function withThreadListResponse({
     response,
     test,
 }: Readonly<{
-    response: PluginCallResponse<typeof buildApi, 'listThreads' | 'listArchivedThreads'> | Error;
+    response: PluginCallResponse<typeof buildApi, 'listThreads'> | Error;
     test: () => Promise<void>;
 }>) {
     const originalFetch = globalThis.fetch;
@@ -121,7 +120,7 @@ describe(loadThreads.name, () => {
             async test() {
                 const loading = loadThreads(state);
                 storeThread(state, updated);
-                markThreadArchived(state, archived.id);
+                removeThread(state, archived.id);
                 const redirectWhileLoading = findBuildRedirect({
                     state,
                     subPaths: [
@@ -160,84 +159,6 @@ describe(loadThreads.name, () => {
                     state.repoActivityAtMs.value.get(thread.repoPath),
                     updated.updatedAt,
                 );
-            },
-        });
-    });
-});
-
-describe(loadArchivedThreads.name, () => {
-    it('clears the archive load error on retry while keeping the active thread load error', async () => {
-        const state = createBuildState();
-        const activeError = 'The active thread list is unavailable.';
-        const archiveError = 'The archived thread list is unavailable.';
-        state.loadError.setValue(activeError);
-        state.archivedThreads.setValue([]);
-
-        await withThreadListResponse({
-            response: new Error(archiveError),
-            async test() {
-                await loadArchivedThreads(state);
-            },
-        });
-        const firstArchiveError = state.archivedLoadError.value;
-        await withThreadListResponse({
-            response: {
-                threads: [],
-            },
-            async test() {
-                await loadArchivedThreads(state);
-            },
-        });
-
-        assert.deepEquals(
-            {
-                firstArchiveError,
-                archiveErrorAfterRetry: state.archivedLoadError.value,
-                activeErrorAfterRetry: state.loadError.value,
-            },
-            {
-                firstArchiveError: archiveError,
-                archiveErrorAfterRetry: undefined,
-                activeErrorAfterRetry: activeError,
-            },
-        );
-    });
-
-    it('keeps archive and restore changes received during a list request', async () => {
-        const state = createBuildState();
-        const archived = {
-            ...baseThread,
-            id: 'archived-chat',
-            origin: ThreadOrigin.SideChat,
-        };
-        const restored = {
-            ...baseThread,
-            id: 'restored-chat',
-            origin: ThreadOrigin.PaneChat,
-        };
-        const unchanged = {
-            ...baseThread,
-            id: 'unchanged-thread',
-        };
-        state.archivedThreads.setValue([]);
-        storeThread(state, archived);
-        await withThreadListResponse({
-            response: {
-                threads: [
-                    restored,
-                    unchanged,
-                ],
-            },
-            async test() {
-                const loading = loadArchivedThreads(state);
-                storeThread(state, restored);
-                markThreadArchived(state, archived.id);
-                await loading;
-
-                assert.deepEquals(state.archivedThreads.value, [
-                    archived,
-                    unchanged,
-                ]);
             },
         });
     });

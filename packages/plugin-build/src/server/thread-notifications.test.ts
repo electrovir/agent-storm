@@ -100,7 +100,7 @@ describe(findThreadNotification.name, () => {
                 {
                     type: buildNotificationTypes[BuildNotificationName.NeedsAttention],
                     title: 'Fix the build',
-                    body: 'Asked you a question.',
+                    reason: 'Asked you a question',
                     paths: [
                         'review',
                         'example',
@@ -228,6 +228,62 @@ describe(createThreadNotifier.name, () => {
                 types: [
                     buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
                     buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
+                ],
+            },
+        );
+    });
+
+    it('holds Finished while a companion waits for an answer', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier((params) => sent.push(params));
+        const companion = {
+            ...runningThread,
+            id: 'companion',
+            origin: ThreadOrigin.Watch,
+        };
+        notifier.seed({
+            threads: [
+                runningThread,
+                companion,
+            ],
+            folders: [
+                reviewFolder,
+            ],
+        });
+        notifier.observeThread(userThread);
+        notifier.observeThread({
+            ...companion,
+            status: ThreadStatus.NeedsApproval,
+            isAskingQuestion: true,
+        });
+        const whileQuestionOpen = sent.map(({type}) => type.id);
+
+        notifier.observeThread(runningThread);
+        notifier.observeThread(userThread);
+        const afterAnotherFinish = sent.length;
+        notifier.observeThread(companion);
+        const afterAnswer = sent.length;
+        notifier.observeThread({
+            ...companion,
+            status: ThreadStatus.Idle,
+        });
+        assert.deepEquals(
+            {
+                whileQuestionOpen,
+                afterAnotherFinish,
+                afterAnswer,
+                allTypes: sent.map(({type}) => type.id),
+            },
+            {
+                whileQuestionOpen: [
+                    buildNotificationTypes[BuildNotificationName.NeedsAttention].id,
+                ],
+                afterAnotherFinish: 1,
+                afterAnswer: 1,
+                allTypes: [
+                    buildNotificationTypes[BuildNotificationName.NeedsAttention].id,
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
+                    buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview].id,
                 ],
             },
         );

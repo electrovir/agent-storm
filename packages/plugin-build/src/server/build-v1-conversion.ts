@@ -25,7 +25,14 @@ import {randomUUID} from 'node:crypto';
 import {readdir, readFile, realpath, stat, writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {basename, join} from 'node:path';
-import {assertValidShape, defineShape, nullableShape, unknownShape} from 'object-shape-tester';
+import {
+    assertValidShape,
+    checkValidShape,
+    defineShape,
+    nullableShape,
+    optionalShape,
+    unknownShape,
+} from 'object-shape-tester';
 import {
     aiChatPaneId,
     AiProvider,
@@ -101,14 +108,82 @@ const codexThreadReadShape = defineShape({
     },
 });
 
-type ContentBlock = Readonly<Record<PropertyKey, unknown>>;
+const messageShape = defineShape({
+    id: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    content: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
+const contentBlockShape = defineShape({
+    type: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    tool_use_id: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    text: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    thinking: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    id: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    name: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    input: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    content: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    is_error: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
+const toolInputShape = defineShape({});
+
+const transcriptEntryShape = defineShape({
+    type: unknownShape(),
+});
+
+const codexItemShape = defineShape({
+    type: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    content: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    startedAtMs: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
+const codexInputShape = defineShape({
+    type: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    text: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
+type ContentBlock = typeof contentBlockShape.runtimeType;
 
 function readMessage(entry: Readonly<SessionStoreEntry>) {
-    return check.isObject(entry.message) ? entry.message : {};
+    return checkValidShape(entry.message, messageShape) ? entry.message : {};
 }
 
 function readBlocks(content: unknown): ContentBlock[] {
-    return check.isArray(content) ? content.filter(check.isObject) : [];
+    return check.isArray(content)
+        ? content.filter((value) => checkValidShape(value, contentBlockShape))
+        : [];
 }
 
 /** Claude Code saves a slash command as tags around its name and arguments. */
@@ -187,7 +262,7 @@ export function buildItems(entries: ReadonlyArray<Readonly<SessionStoreEntry>>) 
             }
             const tool = describeClaudeToolUse({
                 name: block.name,
-                input: check.isObject(block.input) ? block.input : {},
+                input: checkValidShape(block.input, toolInputShape) ? block.input : {},
             });
             const result = toolResults.get(block.id);
             return {
@@ -301,7 +376,7 @@ async function readTranscript(path: string) {
         }
         try {
             const parsed: unknown = JSON.parse(line);
-            return check.isObject(parsed) && check.isString(parsed.type)
+            return checkValidShape(parsed, transcriptEntryShape) && check.isString(parsed.type)
                 ? [
                       {
                           ...parsed,
@@ -333,11 +408,15 @@ async function readClaimedSessionIds() {
 
 /** The text of a Codex user message item, or undefined for any other item. */
 function readCodexUserText(item: unknown) {
-    if (!check.isObject(item) || item.type !== 'userMessage' || !check.isArray(item.content)) {
+    if (
+        !checkValidShape(item, codexItemShape) ||
+        item.type !== 'userMessage' ||
+        !check.isArray(item.content)
+    ) {
         return undefined;
     }
     return item.content
-        .filter(check.isObject)
+        .filter((input) => checkValidShape(input, codexInputShape))
         .filter((input) => input.type === 'text')
         .map((input) => input.text)
         .filter(check.isString)
@@ -358,9 +437,7 @@ async function listCodexThreads({
         cwd,
         cursor,
     });
-    assertValidShape(response, codexThreadListShape, {
-        allowExtraKeys: true,
-    });
+    assertValidShape(response, codexThreadListShape);
     return [
         ...response.data,
         ...(response.nextCursor
@@ -404,9 +481,7 @@ async function readCodexSessions({
             threadId: thread.id,
             includeTurns: true,
         });
-        assertValidShape(response, codexThreadReadShape, {
-            allowExtraKeys: true,
-        });
+        assertValidShape(response, codexThreadReadShape);
         return {
             provider: AiProvider.Codex,
             sessionId: thread.id,
@@ -435,7 +510,8 @@ async function readCodexSessions({
                                   turnId: turn.id,
                                   createdAt: toJsDate(
                                       createUtcFullDate(
-                                          check.isObject(item) && check.isNumber(item.startedAtMs)
+                                          checkValidShape(item, codexItemShape) &&
+                                              check.isNumber(item.startedAtMs)
                                               ? item.startedAtMs
                                               : (turn.startedAt ?? thread.createdAt) * 1000,
                                       ),

@@ -53,14 +53,11 @@ export function createBuildState() {
         repoActivityAtMs: new Observable<ReadonlyMap<string, number>>({
             defaultValue: new Map(),
         }),
-        /** Every archived thread while the sidebar shows them. Undefined while it doesn't. */
-        archivedThreads: new Observable<ReadonlyArray<Readonly<Thread>> | undefined>({
-            defaultValue: undefined,
+        /** Whether the sidebar shows the folders the user hid. */
+        showHiddenRepos: new Observable<boolean>({
+            defaultValue: false,
         }),
         loadError: new Observable<string | undefined>({
-            defaultValue: undefined,
-        }),
-        archivedLoadError: new Observable<string | undefined>({
             defaultValue: undefined,
         }),
         /** The checkout the new-thread composer starts its thread in. */
@@ -171,7 +168,6 @@ export async function confirmThreadArchive({
 }
 
 const pendingThreadLoads = new WeakMap<Readonly<BuildState>, Set<string>>();
-const pendingArchivedThreadLoads = new WeakMap<Readonly<BuildState>, Set<string>>();
 
 function mergeThreadChanges({
     snapshot,
@@ -278,44 +274,9 @@ export async function loadThreads(state: Readonly<BuildState>) {
     }
 }
 
-/** Keeps archive and restore changes received while loading the sidebar's archived threads. */
-export async function loadArchivedThreads(state: Readonly<BuildState>) {
-    const changedThreadIds = new Set<string>();
-    pendingArchivedThreadLoads.set(state, changedThreadIds);
-    try {
-        const {threads} = await buildClient.call('listArchivedThreads', {});
-        const current = state.archivedThreads.value;
-        if (current && pendingArchivedThreadLoads.get(state) === changedThreadIds) {
-            state.archivedThreads.setValue(
-                mergeThreadChanges({
-                    snapshot: threads,
-                    current,
-                    changedThreadIds,
-                }),
-            );
-            state.archivedLoadError.setValue(undefined);
-        }
-    } catch (error) {
-        if (
-            state.archivedThreads.value &&
-            pendingArchivedThreadLoads.get(state) === changedThreadIds
-        ) {
-            state.archivedLoadError.setValue(extractErrorMessage(error));
-        }
-    } finally {
-        if (pendingArchivedThreadLoads.get(state) === changedThreadIds) {
-            pendingArchivedThreadLoads.delete(state);
-        }
-    }
-}
-
-/**
- * Adds or replaces one thread in the state's list, such as one a call just returned, and drops it
- * from the archived list, since the server only sends changes to threads that aren't archived.
- */
+/** Adds or replaces one thread in the state's list, such as one a call just returned. */
 export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread>) {
     pendingThreadLoads.get(state)?.add(thread.id);
-    pendingArchivedThreadLoads.get(state)?.add(thread.id);
     const threadGroup =
         thread.origin === ThreadOrigin.SideChat
             ? state.sideChats
@@ -323,11 +284,6 @@ export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread
               ? state.threads
               : state.paneThreads;
     threadGroup.setValue(upsertThread(threadGroup.value || [], thread));
-    if (state.archivedThreads.value?.some((archived) => archived.id === thread.id)) {
-        state.archivedThreads.setValue(
-            state.archivedThreads.value.filter((archived) => archived.id !== thread.id),
-        );
-    }
     if (
         threadGroup === state.threads &&
         thread.updatedAt > (state.repoActivityAtMs.value.get(thread.repoPath) || 0)
@@ -344,14 +300,8 @@ export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread
     }
 }
 
-/** Finds a thread in the state's list or, while the sidebar shows them, among archived threads. */
 export function findStateThread(state: Readonly<BuildState>, threadId: string) {
-    function matchesThread(thread: Readonly<Thread>) {
-        return thread.id === threadId;
-    }
-    return (
-        state.threads.value?.find(matchesThread) || state.archivedThreads.value?.find(matchesThread)
-    );
+    return state.threads.value?.find((thread) => thread.id === threadId);
 }
 
 export function findBuildRedirect({
@@ -401,22 +351,6 @@ export function removeThread(state: Readonly<BuildState>, threadId: string) {
     }
 }
 
-/** Moves one thread from the state's list to the archived list, when the sidebar shows that list. */
-export function markThreadArchived(state: Readonly<BuildState>, threadId: string) {
-    function matchesThread(thread: Readonly<Thread>) {
-        return thread.id === threadId;
-    }
-    const thread =
-        state.threads.value?.find(matchesThread) ||
-        state.sideChats.value.find(matchesThread) ||
-        state.paneThreads.value.find(matchesThread);
-    removeThread(state, threadId);
-    if (thread && state.archivedThreads.value) {
-        pendingArchivedThreadLoads.get(state)?.add(threadId);
-        state.archivedThreads.setValue(upsertThread(state.archivedThreads.value, thread));
-    }
-}
-
 /** Loads the thread list and keeps it current from the server's events. Returns the remover. */
 export function startThreadSync(state: Readonly<BuildState>) {
     void loadThreads(state);
@@ -425,18 +359,14 @@ export function startThreadSync(state: Readonly<BuildState>) {
             storeThread(state, thread);
         }),
         buildClient.listen('threadArchived', ({threadId}) => {
-            markThreadArchived(state, threadId);
+            removeThread(state, threadId);
         }),
     ];
     const removeReconnectListener = buildClient.listenToReconnect(() => {
         void loadThreads(state);
-        if (state.archivedThreads.value) {
-            void loadArchivedThreads(state);
-        }
     });
     return () => {
         pendingThreadLoads.delete(state);
-        pendingArchivedThreadLoads.delete(state);
         removeReconnectListener();
         void Promise.all(removers.map(async (remove) => await remove()));
     };

@@ -1,6 +1,7 @@
 // cspell:word streamable
+import {AiProvider} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, log} from '@augment-vir/common';
+import {extractErrorMessage, log, mapEnumToObject} from '@augment-vir/common';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {CallToolRequestSchema, ListToolsRequestSchema} from '@modelcontextprotocol/sdk/types.js';
@@ -88,6 +89,23 @@ export async function startAgentToolServer({
     const savedServerPath = join(dataDir, 'agent-tool-server.json');
     const savedServer = await readSavedServer(savedServerPath);
     const secret = savedServer?.secret || randomBytes(32).toString('hex');
+    const toolLists = mapEnumToObject(AiProvider, (provider) => {
+        return {
+            tools: tools
+                .filter((tool) => !tool.providers || tool.providers.includes(provider))
+                .map((tool) => {
+                    return {
+                        name: tool.name,
+                        description: tool.description,
+                        inputSchema: tool.inputSchema,
+                        /** Codex asks the user before any tool without this hint. */
+                        annotations: {
+                            readOnlyHint: tool.isReadOnly || !!tool.asksForApproval,
+                        },
+                    };
+                }),
+        };
+    });
 
     function signThreadId(threadId: string) {
         return createHmac('sha256', secret).update(threadId).digest('hex');
@@ -122,21 +140,7 @@ export async function startAgentToolServer({
         /** The low-level handlers take JSON Schema, where `registerTool` takes zod schemas. */
         mcpServer.server.setRequestHandler(ListToolsRequestSchema, async () => {
             const {provider} = await context.findThread(callerId);
-            return {
-                tools: tools
-                    .filter((tool) => !tool.providers || tool.providers.includes(provider))
-                    .map((tool) => {
-                        return {
-                            name: tool.name,
-                            description: tool.description,
-                            inputSchema: tool.inputSchema,
-                            /** Codex asks the user before any tool without this hint. */
-                            annotations: {
-                                readOnlyHint: tool.isReadOnly || !!tool.asksForApproval,
-                            },
-                        };
-                    }),
-            };
+            return toolLists[provider];
         });
         mcpServer.server.setRequestHandler(CallToolRequestSchema, async (request, {signal}) => {
             const tool = tools.find((entry) => entry.name === request.params.name);

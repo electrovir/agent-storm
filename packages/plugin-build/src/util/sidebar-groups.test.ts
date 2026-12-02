@@ -88,7 +88,6 @@ describe(arrangeRepoGroups.name, () => {
         assert.deepEquals(
             arrangedNames({
                 folderInfo: new Map(),
-                archivedThreadIds: new Set(),
                 repos: [
                     {
                         path: '/repos/alpha',
@@ -108,6 +107,7 @@ describe(arrangeRepoGroups.name, () => {
                 ],
                 sorting: SidebarSorting.Name,
                 onlyShowRecent: true,
+                showHidden: false,
                 searchQuery: '',
             }),
             [
@@ -118,14 +118,65 @@ describe(arrangeRepoGroups.name, () => {
             ],
         );
     });
+    it('shows folders the user hid only while hidden folders are shown, or in a search', () => {
+        const repos = [
+            {
+                path: '/repos/alpha',
+                hiddenAtMs: Date.now(),
+            },
+            {
+                path: '/repos/echo',
+                hiddenAtMs: Date.now(),
+            },
+        ];
+        const params = {
+            folderInfo: new Map(),
+            repos,
+            sorting: SidebarSorting.Name,
+            onlyShowRecent: true,
+            searchQuery: '',
+        };
+        assert.deepEquals(
+            {
+                hidden: arrangedNames({
+                    ...params,
+                    showHidden: false,
+                }),
+                shown: arrangedNames({
+                    ...params,
+                    showHidden: true,
+                }),
+                searched: arrangedNames({
+                    ...params,
+                    showHidden: false,
+                    searchQuery: 'echo',
+                }),
+            },
+            {
+                hidden: [
+                    'beta',
+                    'gamma',
+                ],
+                shown: [
+                    'alpha',
+                    'beta',
+                    'echo',
+                    'gamma',
+                ],
+                searched: [
+                    'echo',
+                ],
+            },
+        );
+    });
     it('searches hidden folders by folder name or thread title', () => {
         assert.deepEquals(
             arrangedNames({
                 folderInfo: new Map(),
-                archivedThreadIds: new Set(),
                 repos: [],
                 sorting: SidebarSorting.Activity,
                 onlyShowRecent: true,
+                showHidden: false,
                 searchQuery: ' A ',
             }),
             [
@@ -137,10 +188,10 @@ describe(arrangeRepoGroups.name, () => {
         assert.deepEquals(
             arrangedNames({
                 folderInfo: new Map(),
-                archivedThreadIds: new Set(),
                 repos: [],
                 sorting: SidebarSorting.Activity,
                 onlyShowRecent: false,
+                showHidden: false,
                 searchQuery: 'login',
             }),
             [
@@ -148,22 +199,20 @@ describe(arrangeRepoGroups.name, () => {
             ],
         );
     });
-    it('sorts folders by name with folders lacking active threads last', () => {
+    it('sorts folders by name with folders lacking threads last', () => {
         assert.deepEquals(
             arrangedNames({
                 folderInfo: new Map(),
-                archivedThreadIds: new Set([
-                    'beta',
-                ]),
                 repos: [],
                 sorting: SidebarSorting.Activity,
                 onlyShowRecent: false,
+                showHidden: false,
                 searchQuery: '',
             }),
             [
                 'alpha',
-                'gamma',
                 'beta',
+                'gamma',
                 'echo',
                 'hotel',
             ],
@@ -209,12 +258,10 @@ describe(arrangeRepoGroups.name, () => {
                     ];
                 }),
             ),
-            archivedThreadIds: new Set([
-                'beta',
-            ]),
             repos: [],
             sorting: SidebarSorting.Status,
             onlyShowRecent: false,
+            showHidden: false,
             searchQuery: '',
         });
         assert.deepEquals(
@@ -234,15 +281,15 @@ describe(arrangeRepoGroups.name, () => {
                     ],
                 },
                 {
-                    name: 'gamma',
-                    threadIds: [
-                        'gamma',
-                    ],
-                },
-                {
                     name: 'beta',
                     threadIds: [
                         'beta',
+                    ],
+                },
+                {
+                    name: 'gamma',
+                    threadIds: [
+                        'gamma',
                     ],
                 },
                 {

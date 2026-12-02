@@ -37,17 +37,17 @@ export type NotifierThread = Readonly<
 /** The parts of a folder its review notification depends on. */
 export type NotifierFolder = ReturnType<PluginServerHost['listFolderPrStatuses']>[number];
 
-/** What a thread entering each status says, for the statuses that need the user. */
-const attentionBodies: Readonly<
+/** What a thread entering each status did, for the statuses that need the user. */
+const attentionReasons: Readonly<
     Record<ThreadStatus, ((thread: NotifierThread) => string) | undefined>
 > = {
     [ThreadStatus.Idle]: undefined,
     [ThreadStatus.Running]: undefined,
     [ThreadStatus.NeedsApproval](thread) {
-        return thread.isAskingQuestion ? 'Asked you a question.' : 'Waits on your approval.';
+        return thread.isAskingQuestion ? 'Asked you a question' : 'Waits on your approval';
     },
     [ThreadStatus.Failed]() {
-        return 'Failed.';
+        return 'Failed';
     },
 };
 
@@ -177,15 +177,15 @@ export function findThreadNotification({
     thread: NotifierThread;
     threads: Iterable<NotifierThread>;
 }>) {
-    const attentionBody =
-        previous?.status === thread.status ? undefined : attentionBodies[thread.status]?.(thread);
+    const attentionReason =
+        previous?.status === thread.status ? undefined : attentionReasons[thread.status]?.(thread);
     const isFinished =
         !!previous &&
         notifiesOnFinish[thread.origin] &&
         thread.status === ThreadStatus.Idle &&
         isThreadWorking(previous) &&
         !isThreadWorking(thread);
-    const type = attentionBody
+    const type = attentionReason
         ? buildNotificationTypes[BuildNotificationName.NeedsAttention]
         : isFinished
           ? buildNotificationTypes[
@@ -198,7 +198,7 @@ export function findThreadNotification({
         ? {
               type,
               title: thread.title || 'Untitled thread',
-              body: attentionBody || 'Finished.',
+              reason: attentionReason || 'Finished',
               paths: threadPathFinders[thread.origin]({
                   thread,
                   threads,
@@ -251,8 +251,16 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
         );
     }
 
+    function hasUnfinishedWork(thread: NotifierThread) {
+        return (
+            busyThreadStatuses[thread.status] ||
+            isThreadWorking(thread) ||
+            heldThreads.has(thread.id)
+        );
+    }
+
     /** A companion can report idle while after-turn actions or session recovery still run. */
-    function hasWorkingCompanion(thread: NotifierThread) {
+    function hasUnfinishedCompanionWork(thread: NotifierThread) {
         if (!sidebarThreadOrigins.includes(thread.origin)) {
             return false;
         }
@@ -262,7 +270,7 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
                     thread,
                     companion: other,
                 }) &&
-                (isThreadWorking(other) || heldThreads.has(other.id))
+                hasUnfinishedWork(other)
             ) {
                 return true;
             }
@@ -273,19 +281,26 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
     function sendFinish({
         workingThread,
         thread,
-    }: Readonly<{workingThread: NotifierThread; thread: NotifierThread}>) {
-        if (hasWorkingCompanion(thread)) {
+        notification,
+    }: Readonly<{
+        workingThread: NotifierThread;
+        thread: NotifierThread;
+        notification?: NotifyParams | undefined;
+    }>) {
+        if (hasUnfinishedCompanionWork(thread)) {
             waitingFinishes.set(thread.id, workingThread);
             return;
         }
         waitingFinishes.delete(thread.id);
-        const notification = findThreadNotification({
-            previous: workingThread,
-            thread,
-            threads: threads.values(),
-        });
-        if (notification) {
-            notify(notification);
+        const resolvedNotification =
+            notification ??
+            findThreadNotification({
+                previous: workingThread,
+                thread,
+                threads: threads.values(),
+            });
+        if (resolvedNotification) {
+            notify(resolvedNotification);
         }
     }
 
@@ -349,11 +364,7 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
         for (const thread of folderThreads) {
             if (!threadsByFolder && thread.cwd !== path) {
                 continue;
-            } else if (
-                busyThreadStatuses[thread.status] ||
-                isThreadWorking(thread) ||
-                heldThreads.has(thread.id)
-            ) {
+            } else if (hasUnfinishedWork(thread)) {
                 return;
             } else if (thread.origin === ThreadOrigin.User) {
                 userThread ??= thread;
@@ -365,7 +376,7 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
                 notify({
                     type: buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview],
                     title: userThread.title || 'Untitled thread',
-                    body: 'Ready for your review.',
+                    reason: 'Ready for your review',
                     paths: [
                         buildPluginId,
                         userThread.id,
@@ -437,6 +448,7 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
                 sendFinish({
                     workingThread: previous,
                     thread,
+                    notification,
                 });
             } else if (notification) {
                 notify(notification);

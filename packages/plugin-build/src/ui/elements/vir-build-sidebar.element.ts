@@ -1,9 +1,11 @@
-// cspell:words unarchive unarchived unarchives unarchiving
+// cspell:words unarchived
 import {
     hideRepoEndpoint,
     removeRepoEndpoint,
     settingsEndpoint,
     touchRepoEndpoint,
+    unhideRepoEndpoint,
+    type FolderInfo,
 } from '@agent-storm/common';
 import {
     createSettingsTarget,
@@ -19,6 +21,7 @@ import {
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {reviewClient} from '@agent-storm/plugin-review';
+import {check} from '@augment-vir/assert';
 import {arrayToObject, extractErrorMessage} from '@augment-vir/common';
 import {HttpMethod, type EndpointRequestType} from '@rest-vir/api';
 import {classMap, css, html, listen, nothing} from 'element-vir';
@@ -34,6 +37,7 @@ import {
     ViraIcon,
     ViraMenuTrigger,
     viraThemeByKeys,
+    type ViraMenuItemEntry,
 } from 'vira';
 import {type Thread} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
@@ -42,10 +46,9 @@ import {buildMemory} from '../../util/build-memory.js';
 import {
     confirmThreadArchive,
     findThreadRepos,
-    loadArchivedThreads,
     loadThreads,
-    markThreadArchived,
     newThreadSubPath,
+    removeThread,
     storeThread,
     type BuildState,
 } from '../../util/build-state.js';
@@ -54,11 +57,36 @@ import {createThreadLookup, groupThreadsByRepo} from '../../util/thread-timeline
 import {folderSettingsSection} from './build-settings-sections.js';
 import {sidebarStatusDisplays} from './thread-display.js';
 import {VirBuildAddFolderModal} from './vir-build-add-folder-modal.element.js';
+import {VirBuildArchivedThreadsModal} from './vir-build-archived-threads-modal.element.js';
 import {VirBuildSidebarHeader} from './vir-build-sidebar-header.element.js';
 import {VirBuildThreadRow} from './vir-build-thread-row.element.js';
+import {VirFolderSettingsModal} from './vir-folder-settings-modal.element.js';
 
 const chevronIcon = createSizedIcon(LucideChevronDownIcon, 10);
 const newThreadIcon = createSizedIcon(LucideSquarePenIcon, 12);
+
+/** Why plugins flag `thread` as a priority, from its title and its folder's name and branch. */
+function findPriorityReasons({
+    thread,
+    folderInfo,
+    context,
+}: Readonly<{
+    thread: Readonly<Thread>;
+    folderInfo: Readonly<FolderInfo> | undefined;
+    context: AppContext;
+}>) {
+    const names = [
+        thread.title,
+        folderInfo?.name,
+        folderInfo?.branch,
+    ].filter(check.isTruthy);
+    return context.priorityReasonSources.flatMap((source) => {
+        return source.findReasons({
+            names,
+            context,
+        });
+    });
+}
 
 /** The Build tab's sidebar: every thread, grouped under its repo, with a new-thread button each. */
 export const VirBuildSidebar = defineAppElement<{
@@ -75,8 +103,14 @@ export const VirBuildSidebar = defineAppElement<{
             },
             isAddFolderModalOpen: false,
             archivingThreadIds: [] satisfies ReadonlyArray<string> as ReadonlyArray<string>,
-            /** The title of the thread being unarchived, which can take a while to check out. */
-            unarchivingTitle: undefined as string | undefined,
+            /** Undefined while the archived threads modal is closed. */
+            archivedThreadsModal: undefined as
+                | {
+                      repoPath: string | undefined;
+                  }
+                | undefined,
+            /** The folder whose settings files the approval modal shows. Undefined while closed. */
+            settingsModalFolder: undefined as string | undefined,
         };
     },
     hostClasses: {
@@ -216,6 +250,10 @@ export const VirBuildSidebar = defineAppElement<{
                 text-overflow: ellipsis;
                 font-size: 13px;
                 font-weight: 500;
+
+                &.hidden-folder {
+                    color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+                }
             }
 
             .folder-dot {
@@ -337,8 +375,6 @@ export const VirBuildSidebar = defineAppElement<{
     render({inputs, state, updateState}) {
         const search = state.search;
         const threads = inputs.buildState.threads.value;
-        const archivedThreads = inputs.buildState.archivedThreads.value;
-        const archivedThreadIds = new Set(archivedThreads?.map((thread) => thread.id));
         const findSideChats = createThreadLookup(
             inputs.buildState.sideChats.value,
             (sideChat) => sideChat.parentThreadId,
@@ -348,25 +384,25 @@ export const VirBuildSidebar = defineAppElement<{
             (paneThread) => paneThread.cwd,
         );
         const loadError = inputs.buildState.loadError.value;
-        const archivedLoadError = inputs.buildState.archivedLoadError.value;
         const draftRepoPath = inputs.buildState.draftRepoPath.value;
         const activeThreadId =
             inputs.route.subPaths[0] === newThreadSubPath ? undefined : inputs.route.subPaths[0];
         const allGroups = groupThreadsByRepo({
             repos: findThreadRepos(inputs.context),
-            threads: [
-                ...(threads || []),
-                ...(archivedThreads || []),
-            ],
+            threads: threads || [],
         });
         const snapshot = inputs.context.folderData.value.snapshot;
+        const showHidden = inputs.buildState.showHiddenRepos.value;
+        const hiddenRepoPaths = (snapshot?.repos || [])
+            .filter((repo) => repo.hiddenAtMs)
+            .map((repo) => repo.path);
         const groups = arrangeRepoGroups({
             groups: allGroups,
             folderInfo: inputs.context.folderData.value.folderInfo,
-            archivedThreadIds,
             repos: snapshot?.repos || [],
             sorting: snapshot?.settings.sidebarSorting,
             onlyShowRecent: snapshot?.settings.onlyShowRecent,
+            showHidden,
             searchQuery: search.query,
         });
         const allThreadsByRepo = arrayToObject(allGroups, ({repo, threads: repoThreads}) => {
@@ -390,7 +426,7 @@ export const VirBuildSidebar = defineAppElement<{
             }
         }
 
-        /** Counts as use of the folder for the "Hide Inactive" filter, which both sidebars share. */
+        /** Counts as use of the folder for the "Hide Inactive" filter, and clears its hidden mark. */
         function touchFolder(folder: string) {
             return fetchApi(touchRepoEndpoint, HttpMethod.Post, {
                 requestData: {
@@ -417,8 +453,8 @@ export const VirBuildSidebar = defineAppElement<{
         }
 
         /**
-         * Leaves the search only once the folder data holds the touch, so a folder hidden as
-         * inactive doesn't drop out of the sidebar in between.
+         * Leaves the search only once the folder data holds the touch, so a hidden or inactive
+         * folder doesn't drop out of the sidebar in between.
          */
         async function startDraft(repoPath: string) {
             inputs.buildState.draftRepoPath.setValue(repoPath);
@@ -483,7 +519,7 @@ export const VirBuildSidebar = defineAppElement<{
                         threadId: thread.id,
                         deleteWorktree: true,
                     });
-                    markThreadArchived(inputs.buildState, thread.id);
+                    removeThread(inputs.buildState, thread.id);
                     if (thread.id === inputs.route.subPaths[0]) {
                         inputs.route.navigate([]);
                     }
@@ -495,26 +531,6 @@ export const VirBuildSidebar = defineAppElement<{
             }
         }
 
-        async function unarchiveThread(thread: Readonly<Thread>) {
-            /** A second click would recreate the same missing worktree again. */
-            if (state.unarchivingTitle) {
-                return;
-            }
-            updateState({
-                unarchivingTitle: thread.title || 'New thread',
-            });
-            await runAction(async () => {
-                const unarchived = await buildClient.call('unarchiveThread', {
-                    threadId: thread.id,
-                });
-                storeThread(inputs.buildState, unarchived.thread);
-                await selectThread(unarchived.thread);
-            });
-            updateState({
-                unarchivingTitle: undefined,
-            });
-        }
-
         return html`
             <${VirBuildSidebarHeader.assign({
                 mobileModal: inputs.context.screenSize === ScreenSize.Mobile,
@@ -522,7 +538,7 @@ export const VirBuildSidebar = defineAppElement<{
                 hasSearchResult: isSearching && !!groups.length,
                 sidebarSorting: snapshot?.settings.sidebarSorting,
                 onlyShowRecent: snapshot?.settings.onlyShowRecent,
-                showArchived: !!archivedThreads,
+                showHidden,
                 themeClient: inputs.context.themeClient,
             })}
                 ${listen(VirSidebarSearch.events.searchQueryChange, (event) => {
@@ -556,14 +572,15 @@ export const VirBuildSidebar = defineAppElement<{
                         onlyShowRecent: event.detail,
                     });
                 })}
-                ${listen(VirBuildSidebarHeader.events.showArchivedChange, async (event) => {
-                    if (event.detail) {
-                        inputs.buildState.archivedThreads.setValue([]);
-                        await loadArchivedThreads(inputs.buildState);
-                    } else {
-                        inputs.buildState.archivedThreads.setValue(undefined);
-                        inputs.buildState.archivedLoadError.setValue(undefined);
-                    }
+                ${listen(VirBuildSidebarHeader.events.showHiddenChange, (event) => {
+                    inputs.buildState.showHiddenRepos.setValue(event.detail);
+                })}
+                ${listen(VirBuildSidebarHeader.events.archivedThreadsRequest, () => {
+                    updateState({
+                        archivedThreadsModal: {
+                            repoPath: undefined,
+                        },
+                    });
                 })}
                 ${listen(VirSidebarOptionsMenu.events.settingsRequest, () => {
                     inputs.context.openSettings({
@@ -572,20 +589,15 @@ export const VirBuildSidebar = defineAppElement<{
                 })}
             ></${VirBuildSidebarHeader}>
             <div class="sidebar">
-                ${loadError || archivedLoadError
+                ${loadError
                     ? html`
                           <div class="message error">
-                              ${loadError
-                                  ? "Couldn't load threads."
-                                  : "Couldn't load archived threads."}
-                              ${loadError || archivedLoadError}
+                              Couldn't load threads. ${loadError}
                               <button
                                   type="button"
                                   class="retry"
                                   ${listen('click', async () => {
-                                      await (loadError ? loadThreads : loadArchivedThreads)(
-                                          inputs.buildState,
-                                      );
+                                      await loadThreads(inputs.buildState);
                                   })}
                               >
                                   Retry
@@ -596,11 +608,6 @@ export const VirBuildSidebar = defineAppElement<{
                 ${state.actionError
                     ? html`
                           <div class="message error">${state.actionError}</div>
-                      `
-                    : nothing}
-                ${state.unarchivingTitle
-                    ? html`
-                          <div class="message">Unarchiving "${state.unarchivingTitle}"…</div>
                       `
                     : nothing}
                 ${threads || loadError
@@ -621,7 +628,7 @@ export const VirBuildSidebar = defineAppElement<{
                           <div class="message">
                               ${isSearching
                                   ? 'No matching folders or threads.'
-                                  : 'No recently active folders. Toggle Hide Inactive to show all.'}
+                                  : 'No folders to show. Toggle Hide Inactive or Show Hidden to show more.'}
                           </div>
                       `}
                 <ul>
@@ -641,6 +648,7 @@ export const VirBuildSidebar = defineAppElement<{
                         const allThreads = allThreadsByRepo[group.repo.path] ?? group.threads;
                         /** Counted before search filtering. */
                         const threadCount = allThreads.length;
+                        const isHidden = hiddenRepoPaths.includes(group.repo.path);
                         return html`
                             <li class="project">
                                 <${ViraCollapsibleWrapper.assign({
@@ -703,7 +711,12 @@ export const VirBuildSidebar = defineAppElement<{
                                             ]}
                                         >
                                             <span class="project-label">
-                                                <span class="project-name">
+                                                <span
+                                                    class=${classMap({
+                                                        'project-name': true,
+                                                        'hidden-folder': isHidden,
+                                                    })}
+                                                >
                                                     ${group.repo.name}${isRepoDirty(group.repo.path)
                                                         ? '*'
                                                         : ''}
@@ -755,7 +768,7 @@ export const VirBuildSidebar = defineAppElement<{
                                                 },
                                             },
                                             {
-                                                content: 'Settings',
+                                                content: 'Settings…',
                                                 onClick() {
                                                     inputs.context.openSettings(
                                                         createSettingsTarget({
@@ -768,11 +781,23 @@ export const VirBuildSidebar = defineAppElement<{
                                                 },
                                             },
                                             {
-                                                content: 'Hide folder',
+                                                content: 'Archived threads…',
+                                                onClick() {
+                                                    updateState({
+                                                        archivedThreadsModal: {
+                                                            repoPath: group.repo.path,
+                                                        },
+                                                    });
+                                                },
+                                            },
+                                            {
+                                                content: isHidden ? 'Unhide folder' : 'Hide folder',
                                                 async onClick() {
                                                     await runAction(async () => {
                                                         await fetchApi(
-                                                            hideRepoEndpoint,
+                                                            isHidden
+                                                                ? unhideRepoEndpoint
+                                                                : hideRepoEndpoint,
                                                             HttpMethod.Post,
                                                             {
                                                                 requestData: {
@@ -784,29 +809,35 @@ export const VirBuildSidebar = defineAppElement<{
                                                     });
                                                 },
                                             },
+                                            ...inputs.context.folderMenuSources
+                                                .flatMap((source) => {
+                                                    return source.findEntries({
+                                                        folder: group.repo.path,
+                                                        context: inputs.context,
+                                                    });
+                                                })
+                                                .map((entry): ViraMenuItemEntry => {
+                                                    return {
+                                                        ...entry,
+                                                        async onClick(params) {
+                                                            await runAction(async () => {
+                                                                await entry.onClick?.(params);
+                                                            });
+                                                        },
+                                                    };
+                                                }),
                                             {
                                                 content: 'Remove folder',
                                                 async onClick() {
-                                                    /**
-                                                     * A search may have filtered out some of the
-                                                     * folder's threads.
-                                                     */
-                                                    const activeThreads = allThreads.filter(
-                                                        (thread) => {
-                                                            return !archivedThreadIds.has(
-                                                                thread.id,
-                                                            );
-                                                        },
-                                                    );
                                                     if (
                                                         !globalThis.confirm(
                                                             [
                                                                 `Remove ${group.repo.name} from Agent Storm?`,
-                                                                ...(activeThreads.length
+                                                                ...(allThreads.length
                                                                     ? [
-                                                                          activeThreads.length === 1
+                                                                          allThreads.length === 1
                                                                               ? 'Its thread will be stopped and archived.'
-                                                                              : `Its ${activeThreads.length} threads will be stopped and archived.`,
+                                                                              : `Its ${allThreads.length} threads will be stopped and archived.`,
                                                                       ]
                                                                     : []),
                                                                 'Nothing is deleted from disk.',
@@ -817,14 +848,14 @@ export const VirBuildSidebar = defineAppElement<{
                                                     }
                                                     await runAction(async () => {
                                                         await Promise.all(
-                                                            activeThreads.map(async (thread) => {
+                                                            allThreads.map(async (thread) => {
                                                                 await buildClient.call(
                                                                     'archiveThread',
                                                                     {
                                                                         threadId: thread.id,
                                                                     },
                                                                 );
-                                                                markThreadArchived(
+                                                                removeThread(
                                                                     inputs.buildState,
                                                                     thread.id,
                                                                 );
@@ -841,7 +872,7 @@ export const VirBuildSidebar = defineAppElement<{
                                                         );
                                                         await inputs.context.folderData.refresh();
                                                         if (
-                                                            activeThreads.some((thread) => {
+                                                            allThreads.some((thread) => {
                                                                 return (
                                                                     thread.id ===
                                                                     inputs.route.subPaths[0]
@@ -857,21 +888,24 @@ export const VirBuildSidebar = defineAppElement<{
                                     </${ViraMenuTrigger}>
                                     <ul>
                                         ${group.threads.map((thread) => {
+                                            const folderInfo =
+                                                inputs.context.folderData.value.folderInfo.get(
+                                                    thread.cwd,
+                                                );
                                             return html`
                                                 <li data-sidebar-search-result>
                                                     <${VirBuildThreadRow.assign({
                                                         thread,
-                                                        folderInfo:
-                                                            inputs.context.folderData.value.folderInfo.get(
-                                                                thread.cwd,
-                                                            ),
+                                                        folderInfo,
+                                                        priorityReasons: findPriorityReasons({
+                                                            thread,
+                                                            folderInfo,
+                                                            context: inputs.context,
+                                                        }),
                                                         isActive: thread.id === activeThreadId,
                                                         isMarkedUnread:
                                                             inputs.buildState.markedUnreadThreadId
                                                                 .value === thread.id,
-                                                        isArchived: archivedThreadIds.has(
-                                                            thread.id,
-                                                        ),
                                                         isArchiving:
                                                             state.archivingThreadIds.includes(
                                                                 thread.id,
@@ -886,12 +920,6 @@ export const VirBuildSidebar = defineAppElement<{
                                                             VirBuildThreadRow.events.selected,
                                                             async () => {
                                                                 await selectThread(thread);
-                                                            },
-                                                        )}
-                                                        ${listen(
-                                                            VirBuildThreadRow.events.unarchived,
-                                                            async () => {
-                                                                await unarchiveThread(thread);
                                                             },
                                                         )}
                                                         ${listen(
@@ -977,6 +1005,15 @@ export const VirBuildSidebar = defineAppElement<{
                                                                 await archiveThread(thread);
                                                             },
                                                         )}
+                                                        ${listen(
+                                                            VirBuildThreadRow.events
+                                                                .settingsReviewOpened,
+                                                            () => {
+                                                                updateState({
+                                                                    settingsModalFolder: thread.cwd,
+                                                                });
+                                                            },
+                                                        )}
                                                     ></${VirBuildThreadRow}>
                                                 </li>
                                             `;
@@ -1026,6 +1063,44 @@ export const VirBuildSidebar = defineAppElement<{
                     await startDraft(event.detail);
                 })}
             ></${VirBuildAddFolderModal}>
+            ${state.archivedThreadsModal
+                ? html`
+                      <${VirBuildArchivedThreadsModal.assign({
+                          context: inputs.context,
+                          repoPath: state.archivedThreadsModal.repoPath,
+                      })}
+                          ${listen(VirBuildArchivedThreadsModal.events.close, () => {
+                              updateState({
+                                  archivedThreadsModal: undefined,
+                              });
+                          })}
+                          ${listen(
+                              VirBuildArchivedThreadsModal.events.threadUnarchived,
+                              async (event) => {
+                                  updateState({
+                                      archivedThreadsModal: undefined,
+                                  });
+                                  storeThread(inputs.buildState, event.detail);
+                                  await selectThread(event.detail);
+                              },
+                          )}
+                      ></${VirBuildArchivedThreadsModal}>
+                  `
+                : nothing}
+            ${state.settingsModalFolder
+                ? html`
+                      <${VirFolderSettingsModal.assign({
+                          context: inputs.context,
+                          folder: state.settingsModalFolder,
+                      })}
+                          ${listen(VirFolderSettingsModal.events.close, () => {
+                              updateState({
+                                  settingsModalFolder: undefined,
+                              });
+                          })}
+                      ></${VirFolderSettingsModal}>
+                  `
+                : nothing}
         `;
     },
 });

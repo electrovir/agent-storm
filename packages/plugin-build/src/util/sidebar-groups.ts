@@ -39,7 +39,6 @@ const groupSortKeys: Record<
         params: Readonly<{
             group: ThreadRepoGroup;
             folder: Readonly<FolderInfo> | undefined;
-            archivedThreadIds: ReadonlySet<Thread['id']>;
         }>,
     ) => number
 > = {
@@ -51,10 +50,10 @@ const groupSortKeys: Record<
     },
     /**
      * Activity reorders the threads within each folder, not the folders themselves: folders with a
-     * thread that isn't archived go first, and the rest go last.
+     * thread go first, and the rest go last.
      */
-    [SidebarSorting.Activity]({group, archivedThreadIds}) {
-        return group.threads.some((thread) => !archivedThreadIds.has(thread.id)) ? 1 : 0;
+    [SidebarSorting.Activity]({group}) {
+        return group.threads.length ? 1 : 0;
     },
     /** Same folder order as activity; the status rings reorder the threads within each folder. */
     [SidebarSorting.Status](params) {
@@ -85,60 +84,75 @@ function filterBySearch(groups: ReadonlyArray<ThreadRepoGroup>, query: string) {
 }
 
 /**
- * The "Hide Inactive" rule: a folder shows while its saved repo was used recently. Hiding a folder
- * clears that timestamp, and using it again sets it.
+ * A folder the user hid shows only while hidden folders are shown, whatever its activity. Any other
+ * folder shows unless the "Hide Inactive" rule drops it: it has no threads and its saved repo
+ * wasn't used recently.
  */
-function filterByRecency(
-    groups: ReadonlyArray<ThreadRepoGroup>,
-    repos: ReadonlyArray<Readonly<SavedRepo>>,
-) {
+function filterByVisibility({
+    groups,
+    repos,
+    onlyShowRecent,
+    showHidden,
+}: Readonly<{
+    groups: ReadonlyArray<ThreadRepoGroup>;
+    repos: ReadonlyArray<Readonly<SavedRepo>>;
+    onlyShowRecent: boolean | undefined;
+    showHidden: boolean;
+}>) {
     const reposByPath = Map.groupBy(repos, ({path}) => path);
     const cutoff = calculateRelativeDate(getNowInUtcTimezone(), {
         days: -7,
     });
     return groups.filter((group) => {
-        /** Any thread means the folder is in use, archived ones included while they're shown. */
-        if (group.threads.length) {
+        const repo = reposByPath.get(group.repo.path)?.[0];
+        const lastInteractedAtMs = repo?.lastInteractedAtMs;
+        if (repo?.hiddenAtMs) {
+            return showHidden;
+        } else if (!onlyShowRecent || group.threads.length) {
             return true;
+        } else {
+            return (
+                lastInteractedAtMs != undefined &&
+                isDateAfter({
+                    fullDate: createUtcFullDate(lastInteractedAtMs),
+                    relativeTo: cutoff,
+                })
+            );
         }
-        const lastInteractedAtMs = reposByPath.get(group.repo.path)?.[0]?.lastInteractedAtMs;
-        return (
-            lastInteractedAtMs != undefined &&
-            isDateAfter({
-                fullDate: createUtcFullDate(lastInteractedAtMs),
-                relativeTo: cutoff,
-            })
-        );
     });
 }
 
 /**
- * The sidebar's groups after the header's search or "Hide Inactive" filter, in the selected order.
- * A search spans inactive folders too, and keeps every thread of a folder whose name matches.
+ * The sidebar's groups after the header's search or its "Hide Inactive" and "Show Hidden" filters,
+ * in the selected order. A search spans inactive and hidden folders too, and keeps every thread of
+ * a folder whose name matches.
  */
 export function arrangeRepoGroups({
     groups,
     folderInfo,
-    archivedThreadIds,
     repos,
     sorting,
     onlyShowRecent,
+    showHidden,
     searchQuery,
 }: Readonly<{
     groups: ReadonlyArray<ThreadRepoGroup>;
     folderInfo: ReadonlyMap<string, Readonly<FolderInfo>>;
-    archivedThreadIds: ReadonlySet<Thread['id']>;
     repos: ReadonlyArray<Readonly<SavedRepo>>;
     sorting: SidebarSorting | undefined;
     onlyShowRecent: boolean | undefined;
+    showHidden: boolean;
     searchQuery: string;
 }>) {
     const trimmedQuery = searchQuery.trim();
     const shownGroups = trimmedQuery
         ? filterBySearch(groups, trimmedQuery)
-        : onlyShowRecent
-          ? filterByRecency(groups, repos)
-          : groups;
+        : filterByVisibility({
+              groups,
+              repos,
+              onlyShowRecent,
+              showHidden,
+          });
     const selectedSorting = sorting ?? SidebarSorting.Name;
     const threadSortKey = threadSortKeys[selectedSorting];
     return shownGroups
@@ -164,7 +178,6 @@ export function arrangeRepoGroups({
                 sortKey: groupSortKeys[selectedSorting]({
                     group,
                     folder: folderInfo.get(group.repo.path),
-                    archivedThreadIds,
                 }),
             };
         })

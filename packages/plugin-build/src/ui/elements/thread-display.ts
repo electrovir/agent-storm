@@ -2,14 +2,14 @@ import {type CSSResult} from 'element-vir';
 import {
     createSizedIcon,
     LucideBrainIcon,
-    LucideCircleAlertIcon,
+    LucideCircleExclamationPointIcon,
     LucideFilePenIcon,
     LucideInfoIcon,
     LucideListTodoIcon,
     LucideLoaderIcon,
     LucideMessageCircleQuestionMarkIcon,
     LucideMessageSquareIcon,
-    LucideShieldAlertIcon,
+    LucideShieldExclamationPointIcon,
     LucideShieldQuestionMarkIcon,
     LucideTerminalIcon,
     LucideWrenchIcon,
@@ -77,7 +77,7 @@ export const approvalKindLabels: Record<ApprovalKind, string> = {
 export const approvalKindIcons: Record<ApprovalKind, ViraIconSvg> = {
     [ApprovalKind.Command]: LucideTerminalIcon,
     [ApprovalKind.FileChange]: LucideFilePenIcon,
-    [ApprovalKind.Permission]: LucideShieldAlertIcon,
+    [ApprovalKind.Permission]: LucideShieldExclamationPointIcon,
     [ApprovalKind.Question]: LucideMessageCircleQuestionMarkIcon,
 };
 
@@ -211,7 +211,7 @@ const statusIconSize = 12;
 export const workingIcon = createSizedIcon(LucideLoaderIcon, statusIconSize);
 const approvalIcon = createSizedIcon(LucideShieldQuestionMarkIcon, statusIconSize);
 const questionIcon = createSizedIcon(LucideMessageCircleQuestionMarkIcon, statusIconSize);
-const failedIcon = createSizedIcon(LucideCircleAlertIcon, statusIconSize);
+const failedIcon = createSizedIcon(LucideCircleExclamationPointIcon, statusIconSize);
 
 /** How a thread's status shows in its sidebar row and in its project's folder row. */
 export const sidebarStatusDisplays: Record<

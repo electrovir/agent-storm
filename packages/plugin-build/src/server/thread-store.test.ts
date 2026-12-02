@@ -1,6 +1,6 @@
 import {type PublicUser, UserRole} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
-import {selectFrom, typedObjectFromEntries} from '@augment-vir/common';
+import {createArray, selectFrom, typedObjectFromEntries} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     applySqliteMigrations,
@@ -474,10 +474,18 @@ describe(createThreadStore.name, () => {
                 ...shellCommand,
                 title: 'ls',
             });
-            await store.putItem(message);
-            await store.putItem({
+            const firstMessage = await store.putItem(message);
+            const runningCommand = {
                 ...shellCommand,
                 title: 'git status',
+                status: ThreadItemStatus.InProgress,
+                providerItemId: 'shell-fixture',
+            };
+            await store.putItem(runningCommand);
+            store.appendDelta({
+                threadId: thread.id,
+                providerItemId: runningCommand.providerItemId,
+                delta: ' continued',
             });
             await store.putItem({
                 ...shellCommand,
@@ -486,24 +494,51 @@ describe(createThreadStore.name, () => {
             });
             const nextMessage = await store.putItem(message);
 
-            assert.deepEquals(
-                await store.readUnsentShellCommands({
-                    threadId: thread.id,
-                    beforeOrder: nextMessage.order,
-                }),
-                [
+            await startPerfTrace(async ({spans}) => {
+                const commands = await Promise.all(
+                    [
+                        firstMessage.order,
+                        nextMessage.order,
+                        nextMessage.order + 1,
+                    ].map((beforeOrder) => {
+                        return store.readUnsentShellCommands({
+                            threadId: thread.id,
+                            beforeOrder,
+                        });
+                    }),
+                );
+                assert.deepEquals(
                     {
-                        title: 'git status',
-                        text: 'output',
-                        status: ThreadItemStatus.Completed,
+                        commands,
+                        reads: spans.filter(({name}) => name === 'sqlite SELECT ThreadItem').length,
                     },
                     {
-                        title: 'npm test',
-                        text: 'output',
-                        status: ThreadItemStatus.Failed,
+                        commands: [
+                            [
+                                {
+                                    title: 'ls',
+                                    text: 'output',
+                                    status: ThreadItemStatus.Completed,
+                                },
+                            ],
+                            [
+                                {
+                                    title: 'git status',
+                                    text: 'output continued',
+                                    status: ThreadItemStatus.InProgress,
+                                },
+                                {
+                                    title: 'npm test',
+                                    text: 'output',
+                                    status: ThreadItemStatus.Failed,
+                                },
+                            ],
+                            [],
+                        ],
+                        reads: 3,
                     },
-                ],
-            );
+                );
+            });
         });
     });
 
@@ -1053,6 +1088,104 @@ describe(createThreadStore.name, () => {
                         'member-thread': 'member-1',
                     },
                     activityTime: 0,
+                },
+            );
+        });
+    });
+    it('pages archived threads newest first and searches titles and keywords', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            await prismaClient.thread.createMany({
+                data: createArray(51, (index) => {
+                    return {
+                        ...testThread,
+                        id: `archived-${index}`,
+                        cwd: testThread.repoPath,
+                        status: ThreadStatus.Idle,
+                        title: index === 3 ? 'Fix login redirect' : `Thread ${index}`,
+                        deactivatedAt: `1970-01-01T00:00:${String(index).padStart(2, '0')}.000Z`,
+                    };
+                }),
+            });
+            const storedKeywords = await store.setThreadKeywords({
+                threadId: 'archived-7',
+                keywords: [
+                    ' OAuth   callback ',
+                    'oauth callback',
+                    'sessions',
+                    '',
+                ],
+            });
+
+            const firstPage = await store.listArchivedThreads({
+                searchQuery: '',
+            });
+            const secondPage = await store.listArchivedThreads({
+                searchQuery: '',
+                afterThreadId: firstPage.threads.at(-1)?.thread.id,
+            });
+            const searched = await store.listArchivedThreads({
+                searchQuery: 'LOGIN',
+            });
+            const keywordSearched = await store.listArchivedThreads({
+                searchQuery: 'oauth call',
+            });
+
+            assert.deepEquals(
+                {
+                    storedKeywords,
+                    firstPage: {
+                        count: firstPage.threads.length,
+                        firstId: firstPage.threads[0]?.thread.id,
+                        hasMore: firstPage.hasMore,
+                    },
+                    secondPage: secondPage.threads.map(({thread}) => thread.id),
+                    searched: searched.threads.map(({thread, matchedKeywords}) => {
+                        return {
+                            id: thread.id,
+                            matchedKeywords,
+                        };
+                    }),
+                    keywordSearched: keywordSearched.threads.map(({thread, matchedKeywords}) => {
+                        return {
+                            id: thread.id,
+                            matchedKeywords,
+                        };
+                    }),
+                },
+                {
+                    storedKeywords: [
+                        'OAuth callback',
+                        'sessions',
+                    ],
+                    firstPage: {
+                        count: 50,
+                        firstId: 'archived-50',
+                        hasMore: true,
+                    },
+                    secondPage: [
+                        'archived-0',
+                    ],
+                    searched: [
+                        {
+                            id: 'archived-3',
+                            matchedKeywords: [],
+                        },
+                    ],
+                    keywordSearched: [
+                        {
+                            id: 'archived-7',
+                            matchedKeywords: [
+                                'OAuth callback',
+                            ],
+                        },
+                    ],
                 },
             );
         });

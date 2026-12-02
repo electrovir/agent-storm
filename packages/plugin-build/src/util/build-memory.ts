@@ -9,6 +9,16 @@ import {createArray} from '@augment-vir/common';
 import {defineShape, enumShape, nullableShape} from 'object-shape-tester';
 import {AiProvider, ReasoningEffort, RuntimeMode} from '../build-api.js';
 
+/** A composer attachment once its upload has landed. */
+export const savedAttachmentShape = defineShape({
+    id: '',
+    name: '',
+    tag: '',
+    path: '',
+    imageUrl: nullableShape(''),
+    textPreview: nullableShape(''),
+});
+
 /** Moves values kept under the plugin's legacy id, `build-v2`, to the keys below. */
 function migrateLegacyKeys() {
     const legacyKeyPattern = /^agent-storm:build-v2(?=[:-])/;
@@ -105,6 +115,10 @@ export const buildMemory = {
                         '',
                     ],
                     customAnswer: '',
+                    /** Optional so drafts saved without it still pass the shape check. */
+                    attachments: nullableShape([
+                        savedAttachmentShape,
+                    ]),
                 }),
             ],
         }),
@@ -118,14 +132,7 @@ export const buildMemory = {
     composerAttachments: defineFolderSetting({
         key: 'agent-storm:build:composer-attachments',
         valueShape: [
-            defineShape({
-                id: '',
-                name: '',
-                tag: '',
-                path: '',
-                imageUrl: nullableShape(''),
-                textPreview: nullableShape(''),
-            }),
+            savedAttachmentShape,
         ],
     }),
 };

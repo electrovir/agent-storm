@@ -1,4 +1,3 @@
-// cspell:words unarchive unarchived unarchives unarchiving
 import {type FolderInfo, WatchModeStatus} from '@agent-storm/common';
 import {
     defineAppElement,
@@ -38,6 +37,7 @@ import {
     sidebarStatusDisplays,
     sideChatSidebarStatus,
 } from './thread-display.js';
+import {unapprovedSettingsIcons} from './vir-folder-settings-modal.element.js';
 
 const branchIcon = createColoredIcon(createSizedIcon(LucideGitBranchIcon, 12), {
     'vira-icon-stroke-color': viraThemeByKeys.grey.foreground.placeholder.foreground.value,
@@ -66,11 +66,11 @@ export const VirBuildThreadRow = defineAppElement<{
     thread: Readonly<Thread>;
     /** The folder the thread runs in, which carries its PR status. */
     folderInfo: Readonly<FolderInfo> | undefined;
+    /** Why plugins flag the thread as a priority, beside its own priority setting. */
+    priorityReasons: ReadonlyArray<string>;
     isActive: boolean;
     /** Shows the new-reply dot even while the row is active. */
     isMarkedUnread: boolean;
-    /** Shows the row dimmed, with Unarchive in its menu instead of Rename and Archive. */
-    isArchived: boolean;
     isArchiving: boolean;
     /** The thread's side chats, whose spinner and new-reply dot the row shows too. */
     sideChats: ReadonlyArray<Readonly<Thread>>;
@@ -84,11 +84,12 @@ export const VirBuildThreadRow = defineAppElement<{
         selected: defineElementEvent<void>(),
         renamed: defineElementEvent<string>(),
         archived: defineElementEvent<void>(),
-        unarchived: defineElementEvent<void>(),
         priorityChanged: defineElementEvent<boolean>(),
         markedUnread: defineElementEvent<void>(),
         /** Whether watch mode should be on for the thread's folder. */
         watchChanged: defineElementEvent<boolean>(),
+        /** The user asked to review the folder's settings file that waits on their approval. */
+        settingsReviewOpened: defineElementEvent<void>(),
     },
     state() {
         return {
@@ -154,15 +155,6 @@ export const VirBuildThreadRow = defineAppElement<{
 
                     &:hover,
                     &:focus-within {
-                        opacity: 1;
-                    }
-                }
-
-                &.archived {
-                    opacity: 0.5;
-
-                    &:hover,
-                    &:focus-visible {
                         opacity: 1;
                     }
                 }
@@ -274,11 +266,16 @@ export const VirBuildThreadRow = defineAppElement<{
                 margin-right: -6px;
             }
 
-            .message-count {
+            .settings-approval {
+                display: inline-flex;
+                align-items: center;
+                height: 20px;
+                margin-right: -6px;
+                padding: 0;
                 flex-shrink: 0;
-                font-size: 11px;
-                font-variant-numeric: tabular-nums;
-                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+                border: none;
+                background: none;
+                cursor: pointer;
             }
 
             .unread-dot {
@@ -305,10 +302,6 @@ export const VirBuildThreadRow = defineAppElement<{
                 }
 
                 & .status,
-                & .message-count {
-                    font-size: 13px;
-                }
-
                 & .leading {
                     left: 10px;
                     width: 16px;
@@ -339,6 +332,16 @@ export const VirBuildThreadRow = defineAppElement<{
                   : undefined);
         const trailingStatus = ownSpinnerStatus ? undefined : display.status;
         const isWatchOff = inputs.folderInfo?.watchMode.status === WatchModeStatus.Off;
+        const priorityTooltip = inputs.priorityReasons.length
+            ? [
+                  ...(inputs.thread.isPriority
+                      ? [
+                            'Marked as priority.',
+                        ]
+                      : []),
+                  ...inputs.priorityReasons,
+              ].join(' ')
+            : 'Priority';
         const hasUnreadReply =
             inputs.thread.hasUnreadReply ||
             inputs.sideChats.some((sideChat) => sideChat.hasUnreadReply);
@@ -375,18 +378,7 @@ export const VirBuildThreadRow = defineAppElement<{
             );
         }
 
-        function unarchive() {
-            dispatch(
-                new events.unarchived({
-                    detail: undefined,
-                }),
-            );
-        }
-
         function startRename() {
-            if (inputs.isArchived) {
-                return;
-            }
             updateState({
                 renameText: inputs.thread.title,
             });
@@ -485,7 +477,6 @@ export const VirBuildThreadRow = defineAppElement<{
                         'menu-open': state.isMenuOpen,
                         'dim-while-running':
                             shouldRecede && inputs.thread.status === ThreadStatus.Running,
-                        archived: inputs.isArchived,
                     })}
                     ${listen('click', select)}
                     ${listen('dblclick', startRename)}
@@ -535,16 +526,44 @@ export const VirBuildThreadRow = defineAppElement<{
                             `
                           : nothing}
                     <div class="top">
-                        ${inputs.thread.isPriority
+                        ${inputs.thread.isPriority || inputs.priorityReasons.length
                             ? html`
                                   <span
                                       class="priority-status"
-                                      ${tooltip('Priority', sidebarTooltipOptions)}
+                                      ${tooltip(priorityTooltip, sidebarTooltipOptions)}
                                   >
                                       <${ViraIcon.assign({
                                           icon: priorityIcon,
                                       })}></${ViraIcon}>
                                   </span>
+                              `
+                            : nothing}
+                        ${inputs.folderInfo?.hasUnapprovedSettings
+                            ? html`
+                                  <button
+                                      type="button"
+                                      class="settings-approval"
+                                      aria-label="Review this folder's Agent Storm settings file"
+                                      ${tooltip(
+                                          "This folder's Agent Storm settings file waits on your approval. Click to review it.",
+                                          sidebarTooltipOptions,
+                                      )}
+                                      ${listen('click', (event) => {
+                                          event.stopPropagation();
+                                          dispatch(
+                                              new events.settingsReviewOpened({
+                                                  detail: undefined,
+                                              }),
+                                          );
+                                      })}
+                                      ${listen('dblclick', (event) => {
+                                          event.stopPropagation();
+                                      })}
+                                  >
+                                      <${ViraIcon.assign({
+                                          icon: unapprovedSettingsIcons.file,
+                                      })}></${ViraIcon}>
+                                  </button>
                               `
                             : nothing}
                         ${title}
@@ -604,94 +623,67 @@ export const VirBuildThreadRow = defineAppElement<{
                                       </span>
                                   `
                                 : nothing}
-                            ${inputs.isArchived
+                            ${statusIcon?.icon
                                 ? html`
                                       <span
-                                          class="message-count"
-                                          ${tooltip(
-                                              `${inputs.thread.userMessageCount} user ${inputs.thread.userMessageCount === 1 ? 'message' : 'messages'}`,
-                                              sidebarTooltipOptions,
-                                          )}
+                                          class="folder-status"
+                                          ${statusIcon.tooltip
+                                              ? tooltip(statusIcon.tooltip, sidebarTooltipOptions)
+                                              : nothing}
                                       >
-                                          ${inputs.thread.userMessageCount > 99
-                                              ? '99+'
-                                              : inputs.thread.userMessageCount}
+                                          <${ViraIcon.assign({
+                                              icon: statusIcon.icon,
+                                          })}></${ViraIcon}>
                                       </span>
                                   `
-                                : statusIcon?.icon
-                                  ? html`
-                                        <span
-                                            class="folder-status"
-                                            ${statusIcon.tooltip
-                                                ? tooltip(statusIcon.tooltip, sidebarTooltipOptions)
-                                                : nothing}
-                                        >
-                                            <${ViraIcon.assign({
-                                                icon: statusIcon.icon,
-                                            })}></${ViraIcon}>
-                                        </span>
-                                    `
-                                  : nothing}
+                                : nothing}
                         </span>
                     </div>
                 </div>
-                ${renderMenuItemEntries(
-                    inputs.isArchived
-                        ? [
-                              {
-                                  content: 'Unarchive',
-                                  onClick: unarchive,
-                              },
-                          ]
-                        : [
-                              {
-                                  content: 'Rename',
-                                  onClick: startRename,
-                              },
-                              {
-                                  content: inputs.thread.isPriority
-                                      ? 'Remove priority'
-                                      : 'Mark as priority',
-                                  onClick() {
-                                      dispatch(
-                                          new events.priorityChanged({
-                                              detail: !inputs.thread.isPriority,
-                                          }),
-                                      );
-                                  },
-                              },
-                              {
-                                  disabled: inputs.thread.hasUnreadReply,
-                                  content: 'Mark unread',
-                                  onClick() {
-                                      dispatch(
-                                          new events.markedUnread({
-                                              detail: undefined,
-                                          }),
-                                      );
-                                  },
-                              },
-                              {
-                                  hidden:
-                                      !inputs.folderInfo ||
-                                      (!inputs.folderInfo.prUrl && isWatchOff),
-                                  content: isWatchOff ? 'Watch PR' : 'Stop watching PR',
-                                  iconOverride: isWatchOff ? LucideEyeIcon : LucideEyeOffIcon,
-                                  onClick() {
-                                      dispatch(
-                                          new events.watchChanged({
-                                              detail: isWatchOff,
-                                          }),
-                                      );
-                                  },
-                              },
-                              {
-                                  disabled: inputs.isArchiving,
-                                  content: 'Archive',
-                                  onClick: archive,
-                              },
-                          ],
-                )}
+                ${renderMenuItemEntries([
+                    {
+                        content: 'Rename',
+                        onClick: startRename,
+                    },
+                    {
+                        content: inputs.thread.isPriority ? 'Remove priority' : 'Mark as priority',
+                        onClick() {
+                            dispatch(
+                                new events.priorityChanged({
+                                    detail: !inputs.thread.isPriority,
+                                }),
+                            );
+                        },
+                    },
+                    {
+                        disabled: inputs.thread.hasUnreadReply,
+                        content: 'Mark unread',
+                        onClick() {
+                            dispatch(
+                                new events.markedUnread({
+                                    detail: undefined,
+                                }),
+                            );
+                        },
+                    },
+                    {
+                        hidden: !inputs.folderInfo || (!inputs.folderInfo.prUrl && isWatchOff),
+                        content: isWatchOff ? 'Watch PR' : 'Stop watching PR',
+                        iconOverride: isWatchOff ? LucideEyeIcon : LucideEyeOffIcon,
+                        onClick() {
+                            dispatch(
+                                new events.watchChanged({
+                                    detail: isWatchOff,
+                                }),
+                            );
+                        },
+                    },
+                    {
+                        disabled: inputs.isArchiving,
+                        content: 'Archive',
+                        onClick: archive,
+                    },
+                ])}
             </${ViraMenuTrigger}>
         `;
     },

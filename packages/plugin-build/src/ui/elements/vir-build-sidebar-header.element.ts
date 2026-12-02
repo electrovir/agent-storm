@@ -40,7 +40,7 @@ export const VirBuildSidebarHeader = defineAppElement<{
     hasSearchResult: boolean;
     sidebarSorting: SidebarSorting | undefined;
     onlyShowRecent: boolean | undefined;
-    showArchived: boolean;
+    showHidden: boolean;
     themeClient: Readonly<ViraThemeClient>;
 }>()({
     tagName: 'vir-build-sidebar-header',
@@ -48,7 +48,8 @@ export const VirBuildSidebarHeader = defineAppElement<{
         addFolderRequest: defineElementEvent<void>(),
         sortingSelect: defineElementEvent<SidebarSorting>(),
         hideInactiveChange: defineElementEvent<boolean>(),
-        showArchivedChange: defineElementEvent<boolean>(),
+        showHiddenChange: defineElementEvent<boolean>(),
+        archivedThreadsRequest: defineElementEvent<void>(),
     },
     hostClasses: {
         'vir-build-sidebar-header-mobile'({inputs}) {
@@ -160,12 +161,25 @@ export const VirBuildSidebarHeader = defineAppElement<{
                             },
                         },
                         {
-                            content: 'Show Archived',
-                            iconOverride: inputs.showArchived ? LucideCheckIcon : undefined,
+                            content: 'Show Hidden',
+                            iconOverride: inputs.showHidden ? LucideCheckIcon : undefined,
                             onClick() {
                                 dispatch(
-                                    new events.showArchivedChange({
-                                        detail: !inputs.showArchived,
+                                    new events.showHiddenChange({
+                                        detail: !inputs.showHidden,
+                                    }),
+                                );
+                            },
+                        },
+                    ])}
+                    <hr class="menu-divider" />
+                    ${renderMenuItemEntries([
+                        {
+                            content: 'Archived threads…',
+                            onClick() {
+                                dispatch(
+                                    new events.archivedThreadsRequest({
+                                        detail: undefined,
                                     }),
                                 );
                             },

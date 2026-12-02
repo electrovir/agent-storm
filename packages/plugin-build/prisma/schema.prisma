@@ -10,6 +10,7 @@ datasource db {
 enum AiProvider {
   claude
   codex
+  antigravity
 }
 
 enum ThreadStatus {
@@ -127,6 +128,8 @@ model Thread {
   processAuthKey      String?
   /// The Agent Storm account that started the thread, the only account besides an admin that sees it. Null for a thread an admin owns: one made before accounts existed, or by the server's own work such as watch mode.
   ownerUserId         String?
+  /// Words the thread's agent attached so the archived threads search finds the thread, one per line. Shown only where they match a search.
+  keywords            String           @default("")
 
   items    ThreadItem[]
   requests ApprovalRequest[]

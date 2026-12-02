@@ -2,6 +2,7 @@
 import {
     isOwnedByUser,
     sidebarThreadOrigins,
+    UserRole,
     type PluginThread,
     type PluginThreadsTarget,
     type PublicUser,
@@ -40,6 +41,7 @@ import {
     type Thread,
     type ThreadItem,
 } from '../build-api.js';
+import {splitSearchTerms} from '../util/search-highlight.js';
 import {
     Prisma,
     type PrismaClient,
@@ -92,6 +94,15 @@ const turnMessageRowsShape = defineShape([
     }),
 ]);
 
+const shellCommandRowsShape = defineShape([
+    pickShape(threadItemShape, {
+        id: true,
+        title: true,
+        text: true,
+        status: true,
+    }),
+]);
+
 const notificationThreadSelect = {
     id: true,
     cwd: true,
@@ -126,6 +137,7 @@ const threadFieldsSelect = {
     runtimeMode: true,
     hasUnreadReply: true,
     authMethodId: true,
+    deactivatedAt: true,
 } satisfies Prisma.ThreadSelect;
 
 const userMessageFilter = {
@@ -224,6 +236,7 @@ type ThreadMessageStats = {
 function toThreadWithMessageStats({
     createdAt,
     updatedAt,
+    deactivatedAt,
     provider,
     status,
     effort,
@@ -254,6 +267,7 @@ function toThreadWithMessageStats({
         lastUserMessageAt: (lastUserMessageAt ?? createdAt).getTime(),
         createdAt: createdAt.getTime(),
         updatedAt: updatedAt.getTime(),
+        archivedAt: deactivatedAt?.getTime(),
     };
 }
 
@@ -641,6 +655,23 @@ export function createThreadStore({
                 },
             }));
         },
+        /** Every folder a sidebar thread runs in, archived threads included. */
+        async listSidebarThreadFolders() {
+            const rows = await prismaClient.thread.findMany({
+                where: {
+                    origin: {
+                        in: sidebarThreadOrigins,
+                    },
+                },
+                distinct: [
+                    'cwd',
+                ],
+                select: {
+                    cwd: true,
+                },
+            });
+            return rows.map(({cwd}) => cwd);
+        },
         async listActiveThreadGroups() {
             return groupActiveThreads(
                 await listVisibleThreads({
@@ -726,6 +757,7 @@ export function createThreadStore({
                         Pick<
                             Thread,
                             | 'cwd'
+                            | 'worktreeBranch'
                             | 'origin'
                             | 'prUrl'
                             | 'parentThreadId'
@@ -746,6 +778,7 @@ export function createThreadStore({
                         effort: data.effort ?? null,
                         speedTier: data.speedTier || null,
                         cwd: data.cwd || data.repoPath,
+                        worktreeBranch: data.worktreeBranch || null,
                         origin: data.origin || ThreadOrigin.User,
                         prUrl: data.prUrl || null,
                         parentThreadId: data.parentThreadId || null,
@@ -942,12 +975,127 @@ export function createThreadStore({
                 }),
             );
         },
-        listArchivedThreads() {
-            return listVisibleThreads({
-                deactivatedAt: {
-                    not: null,
+        async listArchivedThreads({
+            searchQuery,
+            repoPath,
+            afterThreadId,
+        }: Readonly<(typeof buildApi.calls.listArchivedThreads.requestShape)['runtimeType']>) {
+            const pageSize = 50;
+            const user = findRequestUser();
+            const searchTerms = splitSearchTerms(searchQuery);
+            const rows = await prismaClient.thread.findMany({
+                where: {
+                    deactivatedAt: {
+                        not: null,
+                    },
+                    origin: {
+                        in: sidebarThreadOrigins,
+                    },
+                    ...(repoPath
+                        ? {
+                              repoPath,
+                          }
+                        : {}),
+                    AND: [
+                        /** `isVisibleToRequestUser` in SQL, so every page is full. */
+                        ...(user
+                            ? [
+                                  {
+                                      OR: [
+                                          {
+                                              ownerUserId: user.id,
+                                          },
+                                          ...(user.role === UserRole.Admin
+                                              ? [
+                                                    {
+                                                        ownerUserId: null,
+                                                    },
+                                                ]
+                                              : []),
+                                      ],
+                                  },
+                              ]
+                            : []),
+                        /** SQLite's `LIKE`, which `contains` becomes, ignores ASCII case. */
+                        ...searchTerms.map((term) => {
+                            return {
+                                OR: [
+                                    {
+                                        title: {
+                                            contains: term,
+                                        },
+                                    },
+                                    {
+                                        keywords: {
+                                            contains: term,
+                                        },
+                                    },
+                                ],
+                            };
+                        }),
+                    ],
+                },
+                orderBy: [
+                    {
+                        deactivatedAt: 'desc',
+                    },
+                    {
+                        id: 'desc',
+                    },
+                ],
+                ...(afterThreadId
+                    ? {
+                          cursor: {
+                              id: afterThreadId,
+                          },
+                          skip: 1,
+                      }
+                    : {}),
+                take: pageSize + 1,
+                select: {
+                    ...threadSelect,
+                    keywords: true,
                 },
             });
+            return {
+                threads: rows.slice(0, pageSize).map(({keywords, ...row}) => {
+                    return {
+                        thread: toThread(row),
+                        matchedKeywords: keywords.split('\n').filter((keyword) => {
+                            return searchTerms.some((term) => {
+                                return keyword.toLowerCase().includes(term);
+                            });
+                        }),
+                    };
+                }),
+                hasMore: rows.length > pageSize,
+            };
+        },
+        /**
+         * Replaces the words the archived threads search matches the thread by, which nothing else
+         * shows.
+         */
+        async setThreadKeywords({
+            threadId,
+            keywords,
+        }: Readonly<{
+            threadId: string;
+            keywords: ReadonlyArray<string>;
+        }>) {
+            const storedKeywords = removeDuplicates(
+                keywords.map((keyword) => keyword.replaceAll(/\s+/g, ' ').trim()).filter(Boolean),
+                (keyword) => keyword.toLowerCase(),
+            );
+            /** Prisma's `@updatedAt` would move the repo in the sidebar's activity sort. */
+            const changed = await prismaClient.$executeRaw`
+                UPDATE "Thread"
+                SET "keywords" = ${storedKeywords.join('\n')}
+                WHERE "id" = ${threadId}
+            `;
+            if (!changed) {
+                throw new Error('The thread to attach keywords to does not exist.');
+            }
+            return storedKeywords;
         },
         async findArchivedThread(threadId: string) {
             return toThread(
@@ -1114,46 +1262,30 @@ export function createThreadStore({
             threadId: string;
             beforeOrder: ThreadItem['order'];
         }>) {
-            const lastMessage = await prismaClient.threadItem.findFirst({
-                where: {
-                    threadId,
-                    kind: ThreadItemKind.UserMessage,
-                    order: {
-                        lt: beforeOrder,
-                    },
-                },
-                orderBy: {
-                    order: 'desc',
-                },
-                select: {
-                    order: true,
-                },
-            });
-            const rows = await prismaClient.threadItem.findMany({
-                where: {
-                    threadId,
-                    kind: ThreadItemKind.ShellCommand,
-                    order: {
-                        gt: lastMessage?.order ?? -1,
-                        lt: beforeOrder,
-                    },
-                },
-                orderBy: {
-                    order: 'asc',
-                },
-                select: {
-                    id: true,
-                    title: true,
-                    text: true,
-                    status: true,
-                },
-            });
+            const rows = await prismaClient.$queryRaw`
+                SELECT "item"."id", "item"."title", "item"."text", "item"."status"
+                FROM "ThreadItem" AS "item"
+                WHERE "item"."threadId" = ${threadId}
+                  AND "item"."kind" = ${ThreadItemKind.ShellCommand}
+                  AND "item"."order" < ${beforeOrder}
+                  AND "item"."order" > COALESCE((
+                      SELECT "earlier"."order"
+                      FROM "ThreadItem" AS "earlier"
+                      WHERE "earlier"."threadId" = ${threadId}
+                        AND "earlier"."kind" = ${ThreadItemKind.UserMessage}
+                        AND "earlier"."order" < ${beforeOrder}
+                      ORDER BY "earlier"."order" DESC
+                      LIMIT 1
+                  ), -1)
+                ORDER BY "item"."order" ASC
+            `;
+            assertValidShape(rows, shellCommandRowsShape);
             const streamedTexts = readStreamedTexts(threadId);
             return rows.map(({id, title, text, status}) => {
                 return {
                     title,
                     text: streamedTexts.get(id) ?? text,
-                    status: assertWrap.isEnumValue(status, ThreadItemStatus),
+                    status,
                 };
             });
         },

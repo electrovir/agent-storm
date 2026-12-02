@@ -13,7 +13,12 @@ import {
     ThreadOrigin,
     ThreadStatus,
 } from '../build-api.js';
-import {type AgentToolContext, agentTools, MoveToWorktreeOutcome} from './agent-tools.js';
+import {
+    type AgentToolContext,
+    agentTools,
+    type CheckoutState,
+    MoveToWorktreeOutcome,
+} from './agent-tools.js';
 
 const baseThread: Thread = {
     id: 'caller',
@@ -131,6 +136,11 @@ function createTestContext(
         isThreadActive(threadId) {
             return Promise.resolve(threads.some(({id}) => id === threadId));
         },
+        setThreadKeywords({keywords}) {
+            return Promise.resolve([
+                ...keywords,
+            ]);
+        },
         listFolders() {
             return Promise.resolve([]);
         },
@@ -165,8 +175,17 @@ function createTestContext(
         findReviewSkill() {
             return Promise.resolve('');
         },
-        countCommitsPastDefaultBranch() {
-            return Promise.resolve(0);
+        readCheckoutState() {
+            return Promise.resolve({
+                isLinkedWorktree: false,
+                branch: 'main',
+                isOnDefaultBranch: true,
+                hasUncommittedChanges: false,
+                commitsPastDefaultBranch: 0,
+            });
+        },
+        isBranchNameTaken() {
+            return Promise.resolve(false);
         },
         renamePlaceholderBranch(request) {
             requests.push({
@@ -573,6 +592,122 @@ describe('move_to_worktree', () => {
         assert.isEmpty(afterTurnActions);
     });
 
+    it('refuses a branchName that git already has a branch or worktree for', async () => {
+        const {context, requests, afterTurnActions} = createTestContext();
+        await assert.throws(
+            runTool({
+                name: 'move_to_worktree',
+                input: {
+                    isRequestedByUser: true,
+                    branchName: 'eng-12-fix-login',
+                },
+                context: {
+                    ...context,
+                    isBranchNameTaken({name}) {
+                        return Promise.resolve(name === 'eng-12-fix-login');
+                    },
+                },
+            }),
+            {
+                matchMessage: 'already has a branch or worktree named eng-12-fix-login',
+            },
+        );
+        assert.isEmpty(requests);
+        assert.isEmpty(afterTurnActions);
+    });
+
+    it("checks a worktree root's branch names from one of its worktrees", async () => {
+        const {context} = createTestContext();
+        const checkedFolders: string[] = [];
+        await runTool({
+            name: 'move_to_worktree',
+            input: {
+                isRequestedByUser: true,
+                branchName: 'eng-12-fix-login',
+            },
+            context: {
+                ...context,
+                listFolders() {
+                    return Promise.resolve([
+                        {
+                            ...folderInfoShape.default,
+                            path: baseThread.cwd,
+                            isWorktreeRoot: true,
+                        },
+                        {
+                            ...folderInfoShape.default,
+                            path: `${baseThread.cwd}/dev`,
+                            parentRepoPath: baseThread.cwd,
+                        },
+                    ]);
+                },
+                readCheckoutState() {
+                    return Promise.resolve(undefined);
+                },
+                isBranchNameTaken({folder}) {
+                    checkedFolders.push(folder);
+                    return Promise.resolve(false);
+                },
+            },
+        });
+        assert.deepEquals(checkedFolders, [
+            `${baseThread.cwd}/dev`,
+        ]);
+    });
+
+    it("moves out of a bare layout's worktree on the default branch", async () => {
+        const devThread: Thread = {
+            ...baseThread,
+            repoPath: '/repos/bare-example',
+            cwd: '/repos/bare-example/dev',
+        };
+        const {context, requests, afterTurnActions} = createTestContext([
+            devThread,
+        ]);
+        const result = await runTool({
+            name: 'move_to_worktree',
+            input: {
+                isRequestedByUser: true,
+            },
+            context: {
+                ...context,
+                listFolders() {
+                    return Promise.resolve([
+                        {
+                            ...folderInfoShape.default,
+                            path: devThread.cwd,
+                            name: 'dev',
+                            parentRepoPath: devThread.repoPath,
+                            branch: 'dev',
+                        },
+                    ]);
+                },
+                readCheckoutState() {
+                    return Promise.resolve({
+                        isLinkedWorktree: true,
+                        branch: 'dev',
+                        isOnDefaultBranch: true,
+                        hasUncommittedChanges: false,
+                        commitsPastDefaultBranch: 0,
+                    });
+                },
+            },
+        });
+        await Promise.all(afterTurnActions.map(async (action) => await action()));
+        assert.deepEquals(
+            {
+                outcome: assertWrap.hasKey(result, 'outcome').outcome,
+                calls: requests.map(({call}) => call),
+            },
+            {
+                outcome: MoveToWorktreeOutcome.MovesAfterTurn,
+                calls: [
+                    'moveToWorktree',
+                ],
+            },
+        );
+    });
+
     describe('from a worktree', () => {
         /** A worktree made outside Agent Storm, such as by a worktree skill. */
         const skillThread: Thread = {
@@ -592,12 +727,27 @@ describe('move_to_worktree', () => {
             prUrl: null,
         };
 
+        const freshCheckout: CheckoutState = {
+            isLinkedWorktree: true,
+            branch: 'example-skill-worktree',
+            isOnDefaultBranch: false,
+            hasUncommittedChanges: false,
+            commitsPastDefaultBranch: 0,
+        };
+
         function createWorktreeContext({
-            folder = freshFolder,
-            commitCount = 0,
-        }: Readonly<{folder?: FolderInfo; commitCount?: number}> = {}) {
+            thread = skillThread,
+            folders = [
+                freshFolder,
+            ],
+            checkout = freshCheckout,
+        }: Readonly<{
+            thread?: Thread;
+            folders?: ReadonlyArray<FolderInfo>;
+            checkout?: CheckoutState;
+        }> = {}) {
             const testContext = createTestContext([
-                skillThread,
+                thread,
             ]);
             return {
                 ...testContext,
@@ -605,11 +755,11 @@ describe('move_to_worktree', () => {
                     ...testContext.context,
                     listFolders() {
                         return Promise.resolve([
-                            folder,
+                            ...folders,
                         ]);
                     },
-                    countCommitsPastDefaultBranch() {
-                        return Promise.resolve(commitCount);
+                    readCheckoutState() {
+                        return Promise.resolve(checkout);
                     },
                 } satisfies AgentToolContext,
             };
@@ -646,9 +796,41 @@ describe('move_to_worktree', () => {
             );
         });
 
+        it("stays in a worktree beside a plain checkout, which the sidebar doesn't list", async () => {
+            const outcomes = await Promise.all(
+                [
+                    {
+                        ...skillThread,
+                        worktreeBranch: 'example-skill-worktree',
+                    },
+                    skillThread,
+                ].map(async (thread) => {
+                    const result = await runTool({
+                        name: 'move_to_worktree',
+                        input: {
+                            isRequestedByUser: true,
+                            continuationPrompt: 'Fix the login page.',
+                        },
+                        context: createWorktreeContext({
+                            thread,
+                            folders: [],
+                        }).context,
+                    });
+                    return assertWrap.hasKey(result, 'outcome').outcome;
+                }),
+            );
+            assert.deepEquals(outcomes, [
+                MoveToWorktreeOutcome.StaysInFreshWorktree,
+                MoveToWorktreeOutcome.StaysInFreshWorktree,
+            ]);
+        });
+
         it('starts a new thread in a new worktree when this one has commits', async () => {
             const {context, requests, afterTurnActions} = createWorktreeContext({
-                commitCount: 2,
+                checkout: {
+                    ...freshCheckout,
+                    commitsPastDefaultBranch: 2,
+                },
             });
             const result = await runTool({
                 name: 'move_to_worktree',
@@ -705,30 +887,37 @@ describe('move_to_worktree', () => {
             );
         });
 
-        it('counts uncommitted changes and a PR as work', async () => {
+        it('counts uncommitted changes, a PR, and an unknown default branch as work', async () => {
             const outcomes = await Promise.all(
                 [
                     {
-                        ...freshFolder,
-                        git: {
-                            dirty: true,
-                            notPushed: false,
+                        checkout: {
+                            ...freshCheckout,
+                            hasUncommittedChanges: true,
                         },
                     },
                     {
-                        ...freshFolder,
-                        prUrl: 'https://github.com/example/example/pull/1',
+                        folders: [
+                            {
+                                ...freshFolder,
+                                prUrl: 'https://github.com/example/example/pull/1',
+                            },
+                        ],
                     },
-                ].map(async (folder) => {
+                    {
+                        checkout: {
+                            ...freshCheckout,
+                            commitsPastDefaultBranch: undefined,
+                        },
+                    },
+                ].map(async (worktree) => {
                     const result = await runTool({
                         name: 'move_to_worktree',
                         input: {
                             isRequestedByUser: true,
                             continuationPrompt: 'Fix the login page.',
                         },
-                        context: createWorktreeContext({
-                            folder,
-                        }).context,
+                        context: createWorktreeContext(worktree).context,
                     });
                     return assertWrap.hasKey(result, 'outcome').outcome;
                 }),
@@ -736,12 +925,16 @@ describe('move_to_worktree', () => {
             assert.deepEquals(outcomes, [
                 MoveToWorktreeOutcome.StartedNewThread,
                 MoveToWorktreeOutcome.StartedNewThread,
+                MoveToWorktreeOutcome.StartedNewThread,
             ]);
         });
 
         it('requires a continuation prompt to start a new thread', async () => {
             const {context, requests} = createWorktreeContext({
-                commitCount: 1,
+                checkout: {
+                    ...freshCheckout,
+                    commitsPastDefaultBranch: 1,
+                },
             });
             await assert.throws(
                 runTool({

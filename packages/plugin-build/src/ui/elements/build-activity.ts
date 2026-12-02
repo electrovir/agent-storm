@@ -30,7 +30,7 @@ import {getEnumValues, getObjectTypedEntries, getObjectTypedValues} from '@augme
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, keyed, listen, nothing} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
-import {ThreadStatus, toThreadScope} from '../../build-api.js';
+import {ThreadStatus, toThreadScope, type Thread} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 import {buildMemory} from '../../util/build-memory.js';
 import {
@@ -42,7 +42,7 @@ import {
     newThreadSubPath,
     startThreadSync,
 } from '../../util/build-state.js';
-import {isAwaitingViewerReview} from '../../util/thread-activity.js';
+import {isReviewTabsWanted} from '../../util/thread-activity.js';
 import {findChatTab, showViewerTab} from '../../util/viewer-placement.js';
 import {aiChatPane} from './ai-chat-pane.js';
 import {VirAiChat} from './vir-ai-chat.element.js';
@@ -153,6 +153,61 @@ export const buildActivity = defineActivity({
         const [firstSubPath] = route.subPaths;
         const draftRepoPath = state.draftRepoPath.value;
         const threadId = firstSubPath === newThreadSubPath ? undefined : firstSubPath;
+        const folderInfo = context.folderData.value.folderInfo;
+        /**
+         * The server won't save a tab layout for a folder that no longer exists, so a thread whose
+         * worktree was deleted would recreate its tabs on every render. A saved repo stays listed
+         * after its checkout is renamed or deleted, with a `createdAtMs` of 0 because the server
+         * couldn't stat it.
+         */
+        function isFolderGone(path: string) {
+            return !!folderInfo.size && !folderInfo.get(path)?.createdAtMs;
+        }
+        function findThreadFolder(thread: Readonly<Thread>) {
+            return (!isFolderGone(thread.cwd) && thread.cwd) || thread.repoPath;
+        }
+        /**
+         * A thread usually has its layout well before its PR waits on the viewer, so `defaultTabs`
+         * alone would miss it. Done once per PR so closing the tabs keeps them closed. The shown
+         * thread waits until the user leaves it, so its tabs don't move while they're reading
+         * them.
+         */
+        if (context.uiLayout.value.layout) {
+            state.threads.value?.forEach((sidebarThread) => {
+                const threadFolder = findThreadFolder(sidebarThread);
+                const threadPr = folderInfo.get(threadFolder);
+                const threadLayoutKey = toPaneGroupKey({
+                    folder: threadFolder,
+                    scope: toThreadScope(sidebarThread.id),
+                });
+                /**
+                 * A thread with no layout in its folder yet, such as one that moved into a
+                 * worktree, gets its review tabs once it's shown.
+                 */
+                if (
+                    sidebarThread.id === threadId ||
+                    !threadPr?.prUrl ||
+                    !isReviewTabsWanted({
+                        thread: sidebarThread,
+                        folder: threadPr,
+                    }) ||
+                    buildMemory.reviewTabsPrUrl.readFolder(sidebarThread.id) === threadPr.prUrl ||
+                    !context.uiLayout.getTabLayout(threadLayoutKey)
+                ) {
+                    return;
+                }
+                buildMemory.reviewTabsPrUrl.writeFolder({
+                    folder: sidebarThread.id,
+                    value: threadPr.prUrl,
+                });
+                context.uiLayout.updateTabLayout({
+                    folder: threadLayoutKey,
+                    update(current) {
+                        return current && showReviewTabs(current);
+                    },
+                });
+            });
+        }
 
         if (!threadId && !(firstSubPath === newThreadSubPath && draftRepoPath)) {
             return html`
@@ -187,18 +242,7 @@ export const buildActivity = defineActivity({
             return nothing;
         }
 
-        const folderInfo = context.folderData.value.folderInfo;
-        /**
-         * The server won't save a tab layout for a folder that no longer exists, so a thread whose
-         * worktree was deleted would recreate its tabs on every render. A saved repo stays listed
-         * after its checkout is renamed or deleted, with a `createdAtMs` of 0 because the server
-         * couldn't stat it.
-         */
-        function isFolderGone(path: string) {
-            return !!folderInfo.size && !folderInfo.get(path)?.createdAtMs;
-        }
-        const isCwdGone = !!thread?.cwd && isFolderGone(thread.cwd);
-        const folder = thread ? (!isCwdGone && thread.cwd) || thread.repoPath : draftRepoPath || '';
+        const folder = thread ? findThreadFolder(thread) : draftRepoPath || '';
         if (thread && isFolderGone(folder)) {
             return html`
                 <div
@@ -235,12 +279,21 @@ export const buildActivity = defineActivity({
             folder,
             scope,
         });
+        const folderPr = folderInfo.get(folder);
+        const isReviewWanted = isReviewTabsWanted({
+            thread,
+            folder: folderPr,
+        });
+        const isLayoutMissing =
+            !!thread &&
+            !!context.uiLayout.value.layout &&
+            !context.uiLayout.getTabLayout(layoutKey);
         /**
          * A pane group is keyed by folder, so a thread that moves into a worktree would start over
          * with default tabs. It keeps the tabs it had in its previous folder instead.
          */
         const previousFolderLayoutKey =
-            thread && context.uiLayout.value.layout && !context.uiLayout.getTabLayout(layoutKey)
+            isLayoutMissing && context.uiLayout.value.layout
                 ? Object.keys(context.uiLayout.value.layout.tabLayouts).find((key) => {
                       return key !== layoutKey && parsePaneGroupKey(key).scope === scope;
                   })
@@ -249,7 +302,10 @@ export const buildActivity = defineActivity({
             context.uiLayout.updateTabLayout({
                 folder: layoutKey,
                 update() {
-                    return context.uiLayout.getTabLayout(previousFolderLayoutKey);
+                    const previousLayout = context.uiLayout.getTabLayout(previousFolderLayoutKey);
+                    return previousLayout && isReviewWanted
+                        ? showReviewTabs(previousLayout)
+                        : previousLayout;
                 },
             });
         }
@@ -304,28 +360,14 @@ export const buildActivity = defineActivity({
                 },
             });
         }
-        const folderPr = folderInfo.get(folder);
-        const isReviewWanted = !!folderPr?.prUrl && isAwaitingViewerReview[folderPr.prStatus];
         /**
-         * A thread usually has its layout well before its PR waits on the viewer, so `defaultTabs`
-         * alone would miss it. Done once per PR so closing the tabs keeps them closed.
+         * A shown thread without a layout gets its review tabs from `defaultTabs` or with the tabs
+         * it brings from its previous folder, so leaving it mustn't rearrange them again.
          */
-        if (
-            thread &&
-            folderPr?.prUrl &&
-            isReviewWanted &&
-            context.uiLayout.value.layout &&
-            buildMemory.reviewTabsPrUrl.readFolder(thread.id) !== folderPr.prUrl
-        ) {
+        if (thread && folderPr?.prUrl && isReviewWanted && isLayoutMissing) {
             buildMemory.reviewTabsPrUrl.writeFolder({
                 folder: thread.id,
                 value: folderPr.prUrl,
-            });
-            context.uiLayout.updateTabLayout({
-                folder: layoutKey,
-                update(current) {
-                    return current && showReviewTabs(current);
-                },
             });
         }
         const chatTab = {
@@ -480,9 +522,16 @@ export const buildActivity = defineActivity({
     startWithApp({state, services}) {
         const stopThreadSync = startThreadSync(state);
         const removeViewerListener = buildClient.listen('showViewerFile', ({threadId, path}) => {
+            const thread = state.threads.value?.find((each) => each.id === threadId);
             const chat = findChatTab({
                 tabLayouts: services.uiLayout.value.layout?.tabLayouts || {},
                 threadId,
+                preferredLayoutKey:
+                    thread &&
+                    toPaneGroupKey({
+                        folder: thread.cwd || thread.repoPath,
+                        scope: toThreadScope(thread.id),
+                    }),
             });
             if (chat) {
                 services.uiLayout.updateTabLayout({

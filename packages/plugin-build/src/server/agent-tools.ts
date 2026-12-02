@@ -21,6 +21,7 @@ export type AgentToolContext = Readonly<{
     calls: PluginCallHandlers<typeof buildApi>;
     findThread: ThreadStore['findThread'];
     isThreadActive: ThreadStore['isThreadActive'];
+    setThreadKeywords: ThreadStore['setThreadKeywords'];
     listFolders: PluginServerHost['listFolders'];
     /** Asks the thread's user to approve something and waits, whatever the thread's runtime mode. */
     requestApproval(
@@ -68,8 +69,18 @@ export type AgentToolContext = Readonly<{
      * work with. Empty when there's none.
      */
     findReviewSkill(folder: Readonly<FolderInfo>): Promise<string>;
-    /** Counts the commits checked out at `folder` that its repo's `origin/HEAD` doesn't have. */
-    countCommitsPastDefaultBranch(folder: string): Promise<number>;
+    /**
+     * Reads git's own view of the checkout at `folder`, which covers worktrees the sidebar doesn't
+     * list. Undefined when `folder` isn't inside a git work tree, such as a worktree root's own
+     * folder.
+     */
+    readCheckoutState(folder: string): Promise<CheckoutState | undefined>;
+    /**
+     * Whether the repo at `folder` already has a local branch named `name` or a worktree whose
+     * folder is named `name`. Either makes a new worktree by that name reuse old work instead of
+     * starting fresh.
+     */
+    isBranchNameTaken(params: Readonly<{folder: string; name: string}>): Promise<boolean>;
     /**
      * Renames the thread's worktree branch to `branch` while that branch still has a placeholder
      * name and hasn't been pushed, and returns whether it did.
@@ -81,6 +92,24 @@ export type AgentToolContext = Readonly<{
      */
     runAfterTurn(threadId: string, action: () => Promise<void>): void;
 }>;
+
+/** A git checkout's state, as `AgentToolContext.readCheckoutState` reads it. */
+export type CheckoutState = {
+    /** A worktree added with `git worktree add`, rather than a repo's main checkout. */
+    isLinkedWorktree: boolean;
+    /** Empty when `HEAD` is detached. */
+    branch: string;
+    /**
+     * On the repo's default branch, as a bare-layout repo's main worktree is. That's the branch
+     * `origin/HEAD` points to, else the branch checked out in the repo's main checkout or bare
+     * repo.
+     */
+    isOnDefaultBranch: boolean;
+    /** Counts untracked files too. */
+    hasUncommittedChanges: boolean;
+    /** Undefined when the repo has no default branch to count from. */
+    commitsPastDefaultBranch: number | undefined;
+};
 
 /** Throws when `branchName` isn't usable as both a worktree's folder name and its branch name. */
 function assertValidBranchName(branchName: string | undefined) {
@@ -110,7 +139,10 @@ function isInWorktree({
 
 /** Which case `move_to_worktree` took, by the calling thread's folder. */
 export enum MoveToWorktreeOutcome {
-    /** From a checkout or worktree root: the thread moves into a new worktree after its turn. */
+    /**
+     * From a checkout, a worktree root, or a worktree on the default branch: the thread moves into
+     * a new worktree after its turn.
+     */
     MovesAfterTurn = 'movesAfterTurn',
     /** From a worktree with no work in it yet: the thread stays and does the work there. */
     StaysInFreshWorktree = 'staysInFreshWorktree',
@@ -296,10 +328,12 @@ const speedTierSchema = {
 export const agentToolInstructions = [
     'Agent Storm is the app running this chat. These tools act on its chat threads, this one included, and on the folders in its sidebar.',
     "Before changing files, find this thread's folder with list_folders. In a plain checkout (isWorktreeRoot false), change files right there, and use move_to_worktree only when the user asks for a worktree. In a worktree root (isWorktreeRoot true), call move_to_worktree first. To start work in a new worktree from any folder, call move_to_worktree once and follow what it returns: it moves this thread out of a checkout, keeps this thread in a worktree that has no work yet, and otherwise starts a new thread in a new worktree. A thread in a worktree never leaves it: work for an existing worktree goes to a new thread from create_thread with repoPath set to that worktree's folder, and separate work goes to create_thread with isInWorktree. Make worktrees only with move_to_worktree or create_thread, never with `git worktree add`, and change files only inside this thread's folder: the user finds a thread's changes through its folder.",
+    "A failed call to one of these tools doesn't mean they're unavailable: an error that says to retry, such as a hook error after Agent Storm reconnects, means call the same tool again. If a call keeps failing, tell the user and stop rather than doing its job some other way.",
+    "Once this thread's main task is clear, and again if it changes, call set_thread_keywords with words the user might search for to find this thread after it's archived: the product areas, components, tickets, and problems the work is about, beyond the words already in its title.",
     "When this thread's first message refers to work described elsewhere instead of stating it, such as in a linked Slack thread, ticket, or document, call rename_thread with a 1 to 4 word title for the whole task as soon as you have read that description.",
     "Tools that restart or stop this thread's session (move_to_worktree when it moves this thread, move_to_folder, archive_thread on this thread, and configure_thread changing this thread's model) take effect when your turn ends, so call them last and then end your turn.",
     'The chat shows images inline: to show the user an image file, call show_image, or put a Markdown image with its absolute path in your reply, such as ![Chart](/tmp/chart.png).',
-    'To show the user a rendered HTML page, Markdown file, or image in a tab beside the chat, call show_file.',
+    'To show the user a rendered HTML page, Markdown file, CSV or TSV table, or image in a tab beside the chat, call show_file.',
     'When you need the user to approve or decide something, ask through a tool for asking questions, such as AskUserQuestion or ask_user, rather than ending your reply with a question: the sidebar shows a thread as waiting on the user only while such a request is open. If the user replies with a question or objection instead of a choice, answer it in chat and end your turn without asking again.',
 ].join(' ');
 
@@ -344,7 +378,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'show_file',
         description:
-            "Opens an HTML, Markdown, or image file in a Viewer tab in the right column of this thread's tabs, beside the chat, adding that column when there is none. Use it for a report, mockup, diagram, or anything else the user should see rendered rather than read as source. The tab reloads the file while it's shown, so rewriting the file updates it. The page is loaded from its contents rather than its location, so inline its CSS, scripts, and images instead of linking files beside it. Scripts run in a sandbox that can't reach the app.",
+            "Opens an HTML, Markdown, CSV, TSV, or image file in a Viewer tab in the right column of this thread's tabs, beside the chat, adding that column when there is none. Use it for a report, mockup, diagram, data file, or anything else the user should see rendered rather than read as source. A CSV or TSV file shows as a table. The tab reloads the file while it's shown, so rewriting the file updates it. The page is loaded from its contents rather than its location, so inline its CSS, scripts, and images instead of linking files beside it. Scripts run in a sandbox that can't reach the app.",
         isReadOnly: true,
         inputSchema: {
             type: 'object',
@@ -353,7 +387,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 path: {
                     type: 'string',
                     description:
-                        "Absolute, starting with ~/, or relative to this thread's folder. An .html, .htm, .md, .markdown, or image file.",
+                        "Absolute, starting with ~/, or relative to this thread's folder. An .html, .htm, .md, .markdown, .csv, .tsv, or image file.",
                 },
             },
             required: [
@@ -378,6 +412,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
         /** Claude has AskUserQuestion, which waits for the answers within the turn. */
         providers: [
             AiProvider.Codex,
+            AiProvider.Antigravity,
         ],
         inputSchema: {
             type: 'object',
@@ -596,7 +631,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
         name: 'move_to_worktree',
         description: [
             "Starts this thread's work in a new git worktree, on a new branch, and runs the repo's post-worktree command there. Returns `outcome`, saying which of three cases happened, and a `message` to follow.",
-            `${MoveToWorktreeOutcome.MovesAfterTurn}: from a checkout or worktree root, this thread moves into the new worktree when your turn ends, then gets continuationPrompt, so call this last and then end your turn.`,
+            `${MoveToWorktreeOutcome.MovesAfterTurn}: from a checkout, a worktree root, or a worktree on the default branch, this thread moves into the new worktree when your turn ends, then gets continuationPrompt, so call this last and then end your turn.`,
             `${MoveToWorktreeOutcome.StaysInFreshWorktree}: from a worktree with no work yet (no commits past origin/HEAD, no uncommitted changes, and no PR) and no baseFolder, nothing moves, so keep working right here in this same turn.`,
             `${MoveToWorktreeOutcome.StartedNewThread}: from a worktree that has work, a new thread starts in a new worktree with continuationPrompt as its first message, which this case requires. Returns its threadId and folder. End your turn.`,
             'Asks the user to approve making a worktree, unless they already asked for one, and fails if they decline.',
@@ -646,19 +681,27 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 );
             }
             assertValidBranchName(input.branchName);
+            /** Absent for a worktree beside a plain checkout, which the sidebar doesn't list. */
             const threadFolder = folders.find((folder) => folder.path === thread.cwd);
-            const isThreadInWorktree = isInWorktree({
-                thread,
-                folders,
-            });
+            const checkout = await context.readCheckoutState(thread.cwd).catch(() => undefined);
+            /**
+             * A worktree on the default branch is the repo's main checkout in a bare layout (such
+             * as `dev`), so this thread moves out of it rather than starting its work there.
+             */
+            const isThreadInWorktree =
+                checkout && !thread.worktreeBranch
+                    ? checkout.isLinkedWorktree && !checkout.isOnDefaultBranch
+                    : isInWorktree({
+                          thread,
+                          folders,
+                      });
             if (
                 isThreadInWorktree &&
                 !input.baseFolder &&
-                threadFolder &&
-                !threadFolder.git.dirty &&
-                !threadFolder.prUrl &&
-                (await context.countCommitsPastDefaultBranch(thread.cwd).catch(() => undefined)) ===
-                    0
+                checkout &&
+                !checkout.hasUncommittedChanges &&
+                checkout.commitsPastDefaultBranch === 0 &&
+                !threadFolder?.prUrl
             ) {
                 const isBranchRenamed = input.branchName
                     ? await context.renamePlaceholderBranch({
@@ -667,7 +710,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                       })
                     : false;
                 const branch =
-                    (await context.findThread(callerId)).worktreeBranch || threadFolder.branch;
+                    (await context.findThread(callerId)).worktreeBranch || checkout.branch;
                 return {
                     outcome: MoveToWorktreeOutcome.StaysInFreshWorktree,
                     folder: thread.cwd,
@@ -675,7 +718,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     isBranchRenamed,
                     message: [
                         `This thread is already in a worktree with no work yet, at ${thread.cwd}, so it stays there. Do the work right here in this same turn: don't end your turn, and don't start another thread for it.`,
-                        input.branchName && branch !== input.branchName
+                        input.branchName && branch && branch !== input.branchName
                             ? `Its branch keeps the name ${branch}, since only a placeholder name that hasn't been pushed gets renamed.`
                             : '',
                     ]
@@ -688,16 +731,26 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 );
             } else if (
                 input.branchName &&
-                folders.some((folder) => {
+                (folders.some((folder) => {
                     return (
                         folder.name === input.branchName &&
                         (folder.path === thread.repoPath ||
                             folder.parentRepoPath === thread.repoPath)
                     );
-                })
+                }) ||
+                    (await context
+                        .isBranchNameTaken({
+                            /** A worktree root's own folder may not be a git repo. */
+                            folder: checkout
+                                ? thread.cwd
+                                : folders.find((folder) => folder.parentRepoPath === thread.cwd)
+                                      ?.path || thread.cwd,
+                            name: input.branchName,
+                        })
+                        .catch(() => false)))
             ) {
                 throw new Error(
-                    `${thread.repoPath} already has a folder named ${input.branchName}. Pass a different branchName.`,
+                    `${thread.repoPath} already has a branch or worktree named ${input.branchName}, so that work was started somewhere already. Pass a different branchName.`,
                 );
             } else {
                 const decision = input.isRequestedByUser
@@ -992,6 +1045,37 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             });
             return {
                 thread: summarizeThread(thread),
+            };
+        },
+    }),
+    defineAgentTool({
+        name: 'set_thread_keywords',
+        description:
+            "Replaces the words that Agent Storm's archived threads search finds a thread by, besides its title. The sidebar never shows them.",
+        isReadOnly: true,
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                threadId: optionalThreadIdSchema,
+                keywords: {
+                    type: 'array',
+                    items: {
+                        type: 'string',
+                    },
+                    description: 'Words or short phrases, such as a component name or ticket id.',
+                },
+            },
+            required: [
+                'keywords',
+            ],
+        },
+        async run({callerId, input, context}) {
+            return {
+                keywords: await context.setThreadKeywords({
+                    threadId: input.threadId || callerId,
+                    keywords: input.keywords,
+                }),
             };
         },
     }),

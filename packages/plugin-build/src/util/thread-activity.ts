@@ -1,4 +1,4 @@
-import {PrStatus} from '@agent-storm/common';
+import {type FolderInfo, PrStatus} from '@agent-storm/common';
 import {type Thread, ThreadStatus} from '../build-api.js';
 
 /** Whether the sidebar shows `thread` with a spinner: its AI or its background tasks still work. */
@@ -25,3 +25,20 @@ export const isAwaitingViewerReview: Readonly<Record<PrStatus, boolean>> = {
     [PrStatus.Merged]: false,
     [PrStatus.Closed]: false,
 };
+
+/**
+ * Whether a thread opens on its PR's Diff and Review tabs: the PR waits on the viewer's review, or
+ * the thread has no messages yet, such as the thread the server makes for a worktree it finds.
+ */
+export function isReviewTabsWanted({
+    thread,
+    folder,
+}: Readonly<{
+    thread: Readonly<Pick<Thread, 'userMessageCount'>> | undefined;
+    folder: Readonly<Pick<FolderInfo, 'prUrl' | 'prStatus'>> | undefined;
+}>) {
+    return (
+        !!folder?.prUrl &&
+        (isAwaitingViewerReview[folder.prStatus] || thread?.userMessageCount === 0)
+    );
+}
