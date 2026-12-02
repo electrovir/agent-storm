@@ -1,6 +1,6 @@
 {
     "name": "@agent-storm/landing",
-    "version": "0.11.1",
+    "version": "0.11.2",
     "private": true,
     "description": "The Agent Storm GitHub Pages site: the landing page and every published package's API docs.",
     "homepage": "https://github.com/electrovir/agent-storm",

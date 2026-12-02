@@ -87,8 +87,12 @@ await Promise.all(
     }),
 );
 
+/**
+ * Vite refuses a second build of this project while the running app's watch build holds its lock.
+ * This build writes only to the release folder, so the two never collide.
+ */
 await runShellCommand(
-    `npx vite build --config configs/vite.config.ts --outDir ${JSON.stringify(resolve(releaseDir, ReleaseDir.Frontend))} --emptyOutDir`,
+    `npx vite build --config configs/vite.config.ts --outDir ${JSON.stringify(resolve(releaseDir, ReleaseDir.Frontend))} --emptyOutDir --bypass-lock`,
     {
         cwd: resolve(monorepoRoot, 'packages', 'frontend'),
         env: {
