@@ -24,8 +24,13 @@ enum PlanUsageRing {
     Inner = 'inner',
 }
 
-/** The plan window each ring shows, by the provider's id for the window. */
-const ringWindowIds: Readonly<Record<AiProvider, Readonly<Record<PlanUsageRing, string>>>> = {
+/**
+ * The plan window each ring shows, by the provider's id for the window. Unset for a provider that
+ * reports no plan usage.
+ */
+const ringWindowIds: Readonly<
+    Record<AiProvider, Readonly<Record<PlanUsageRing, string>> | undefined>
+> = {
     [AiProvider.Claude]: {
         [PlanUsageRing.Outer]: 'five_hour',
         [PlanUsageRing.Inner]: 'seven_day',
@@ -34,6 +39,7 @@ const ringWindowIds: Readonly<Record<AiProvider, Readonly<Record<PlanUsageRing, 
         [PlanUsageRing.Outer]: 'primary',
         [PlanUsageRing.Inner]: 'secondary',
     },
+    [AiProvider.Antigravity]: undefined,
 };
 
 /** Each ring's color, which its window also has in the details' swatches and chart. */
@@ -271,7 +277,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
             .toSorted((first, second) => second.checkedAt - first.checkedAt)[0];
         const rings = getEnumValues(PlanUsageRing).flatMap((ring) => {
             const window = planLimits?.windows.find(
-                ({windowId}) => windowId === ringWindowIds[inputs.provider][ring],
+                ({windowId}) => windowId === ringWindowIds[inputs.provider]?.[ring],
             );
             return window
                 ? [

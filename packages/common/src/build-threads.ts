@@ -91,6 +91,7 @@ export function findNewThreadOrigin({
 export enum AiProvider {
     Claude = 'claude',
     Codex = 'codex',
+    Antigravity = 'antigravity',
 }
 
 /** How much thinking a model does before it answers. */

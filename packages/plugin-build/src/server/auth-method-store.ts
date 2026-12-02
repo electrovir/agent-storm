@@ -30,6 +30,11 @@ export const providerAuthEnvNames: Readonly<Record<AiProvider, ReadonlyArray<str
         'CODEX_API_KEY',
         'OPENAI_API_KEY',
     ],
+    [AiProvider.Antigravity]: [
+        'GEMINI_API_KEY',
+        'GOOGLE_API_KEY',
+        'GEMINI_HOME',
+    ],
 };
 
 const storedAuthMethodsShape = defineShape({
@@ -120,12 +125,12 @@ export function openAuthMethodStore(dataDir: string) {
     }
 
     async function change(
-        update: (authMethods: ReadonlyArray<StoredAuthMethod>) => StoredAuthMethod[] | undefined,
+        update: (authMethods: ReadonlyArray<StoredAuthMethod>) => StoredAuthMethod[] | boolean,
     ) {
         return await pendingChanges.add(async () => {
             const authMethods = update(await readStored());
-            if (!authMethods) {
-                return false;
+            if (check.isBoolean(authMethods)) {
+                return authMethods;
             }
             await writeFileAtomically({
                 path: filePath,
@@ -263,13 +268,15 @@ export function openAuthMethodStore(dataDir: string) {
                     return authMethod.id === id && authMethod.secret === secret;
                 });
                 const authMethod = authMethods[index];
-                return (
-                    authMethod &&
-                    authMethods.with(index, {
-                        ...authMethod,
-                        planLimitResetsAt: resetsAt,
-                    })
-                );
+                if (!authMethod) {
+                    return false;
+                }
+                return (authMethod.planLimitResetsAt ?? undefined) === resetsAt
+                    ? true
+                    : authMethods.with(index, {
+                          ...authMethod,
+                          planLimitResetsAt: resetsAt,
+                      });
             });
         },
         async remove(id: string) {

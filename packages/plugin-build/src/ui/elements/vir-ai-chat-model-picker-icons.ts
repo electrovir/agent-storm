@@ -1,4 +1,4 @@
-import {ClaudeLogoIcon, OpenAiLogoIcon} from '@agent-storm/core/frontend';
+import {AntigravityLogoIcon, ClaudeLogoIcon, OpenAiLogoIcon} from '@agent-storm/core/frontend';
 import {createSizedIcon, type ViraIconSvg} from 'vira';
 import {AiProvider} from '../../build-api.js';
 
@@ -6,10 +6,12 @@ import {AiProvider} from '../../build-api.js';
 export const providerIcons: Record<AiProvider, ViraIconSvg> = {
     [AiProvider.Claude]: createSizedIcon(ClaudeLogoIcon, 16),
     [AiProvider.Codex]: createSizedIcon(OpenAiLogoIcon, 16),
+    [AiProvider.Antigravity]: createSizedIcon(AntigravityLogoIcon, 16),
 };
 
 /** Provider logos sized for the picker's provider rail. */
 export const railProviderIcons: Record<AiProvider, ViraIconSvg> = {
     [AiProvider.Claude]: createSizedIcon(ClaudeLogoIcon, 20),
     [AiProvider.Codex]: createSizedIcon(OpenAiLogoIcon, 20),
+    [AiProvider.Antigravity]: createSizedIcon(AntigravityLogoIcon, 20),
 };

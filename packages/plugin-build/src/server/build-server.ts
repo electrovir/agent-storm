@@ -32,7 +32,14 @@ import {
     retry,
     wrapPromiseInTimeout,
 } from '@augment-vir/common';
-import {gitTimeout, hasErrorCode, normalizePath, runCommand, tracePerfSpan} from 'agent-storm-util';
+import {
+    gitTimeout,
+    hasErrorCode,
+    normalizePath,
+    readGitWorktrees,
+    runCommand,
+    tracePerfSpan,
+} from 'agent-storm-util';
 import {
     type AnyDuration,
     convertDuration,
@@ -42,9 +49,11 @@ import {
     toLocaleString,
 } from 'date-vir';
 import {createHash, randomUUID} from 'node:crypto';
+import {addAbortListener} from 'node:events';
 import {stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {checkValidShape} from 'object-shape-tester';
+import {basename} from 'node:path';
+import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
 import {
     aiChatTabLabel,
     AiProvider,
@@ -59,7 +68,9 @@ import {
     BuildOnboardingStep,
     busyThreadStatuses,
     type ComposerCommand,
+    findMcpTargetKey,
     isTabName,
+    type McpTarget,
     PlanResetOutcome,
     providerLabels,
     type ProviderModel,
@@ -90,6 +101,7 @@ import {
 import {claudePluginName} from './agent-storm-skills.js';
 import {findToolCallerOwner, startAgentToolServer} from './agent-tool-server.js';
 import {agentToolInstructions, agentTools} from './agent-tools.js';
+import {removeAntigravityPlanHome, runAntigravityPlanSignIn} from './antigravity-plan-login.js';
 import {
     openAuthMethodStore,
     providerAuthEnvNames,
@@ -118,7 +130,9 @@ import {buildContextHandoff, handoffMessageKinds} from './context-handoff.js';
 import {readFolderEnv} from './folder-env.js';
 import {openListingCache} from './listing-cache.js';
 import {applyMcpChange} from './mcp-control.js';
+import {readPathEntries} from './path-entries.js';
 import {type PluginLaunch} from './plugin-launch.js';
+import {createAntigravityProvider} from './providers/antigravity-provider.js';
 import {createClaudeProvider} from './providers/claude-provider.js';
 import {codexProvider} from './providers/codex-provider.js';
 import {
@@ -146,8 +160,15 @@ import {
 import {createThreadNotifier} from './thread-notifications.js';
 import {askUserRequestIdPrefix, createThreadStore, interruptedTurnNotice} from './thread-store.js';
 import {addShellCommandContext, runUserShellCommand} from './user-shell.js';
-import {readViewerFile} from './viewer-file.js';
+import {readViewerFile, revealViewerFile} from './viewer-file.js';
 import {createVoiceCalls} from './voice-call.js';
+import {findUnthreadedWorktrees} from './worktree-threads.js';
+
+const threadEventDataShape = defineShape({
+    threadId: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
 
 const ok = {
     ok: true,
@@ -161,6 +182,12 @@ const ok = {
  * how it logs in.
  */
 const authKindEnvName = 'AGENT_STORM_AUTH_KIND';
+
+/**
+ * Tells a thread's agent, and the skills it runs, which Agent Storm thread it is, so they know
+ * Agent Storm's tools exist even while a call to them fails.
+ */
+const threadIdEnvName = 'AGENT_STORM_THREAD_ID';
 
 /** Prefixes a thread's id to name its provider process in the daemon. */
 const hostedProcessIdPrefix = 'build:';
@@ -184,6 +211,7 @@ function readPrefixedThreadIds({
 const openWorktreeCommands: Readonly<Record<AiProvider, string>> = {
     [AiProvider.Claude]: `/${claudePluginName}:open-worktree`,
     [AiProvider.Codex]: `$${claudePluginName}:open-worktree`,
+    [AiProvider.Antigravity]: '/open-worktree',
 };
 
 const usageSources: Readonly<Record<ThreadOrigin, UsageSource>> = {
@@ -201,6 +229,8 @@ const usageAuthMethods: Readonly<Record<AuthBilling, UsageAuthMethod>> = {
     [AuthBilling.ClaudeApiKey]: UsageAuthMethod.ApiKey,
     [AuthBilling.CodexPlan]: UsageAuthMethod.Plan,
     [AuthBilling.CodexApiKey]: UsageAuthMethod.ApiKey,
+    [AuthBilling.AntigravityPlan]: UsageAuthMethod.Plan,
+    [AuthBilling.AntigravityApiKey]: UsageAuthMethod.ApiKey,
 };
 
 /** A kind without a `secretHint` gets its secret only from signing in. */
@@ -246,8 +276,9 @@ export default definePluginServer({
                 if (event === 'threadChanged' && checkValidShape(data, threadShape)) {
                     threadOwners.set(data.id, data.ownerUserId || undefined);
                 }
-                const threadId: unknown =
-                    check.isObject(data) && 'threadId' in data ? data.threadId : undefined;
+                const threadId: unknown = checkValidShape(data, threadEventDataShape)
+                    ? data.threadId
+                    : undefined;
                 emit(event, data, {
                     ownerUserId: check.isString(threadId) ? threadOwners.get(threadId) : undefined,
                 });
@@ -358,6 +389,9 @@ export default definePluginServer({
         const providers: Readonly<Record<AiProvider, ProviderAdapter>> = {
             [AiProvider.Claude]: createClaudeProvider(createClaudeSessionStore(prismaClient)),
             [AiProvider.Codex]: codexProvider,
+            [AiProvider.Antigravity]: createAntigravityProvider({
+                dataDir,
+            }),
         };
         const listingCache = await openListingCache(dataDir);
         const authMethodStore = openAuthMethodStore(dataDir);
@@ -471,25 +505,13 @@ export default definePluginServer({
         > = {
             [AuthMethodKind.ClaudeApiKey]: undefined,
             async [AuthMethodKind.ClaudePlan]({secret}) {
-                const timeout = {
-                    seconds: 60,
-                } as const satisfies AnyDuration;
-                return await wrapPromiseInTimeout(
-                    timeout,
-                    readClaudePlanLimits({
-                        /** Ends the read's Claude process when it hangs past the timeout. */
-                        signal: AbortSignal.timeout(
-                            convertDuration(timeout, {
-                                milliseconds: true,
-                            }).milliseconds,
-                        ),
-                        cwd: dataDir,
-                        env: createClaudePlanHomeEnv({
-                            env: await readUserEnv(),
-                            planHome: secret,
-                        }),
+                return await readClaudePlanLimits({
+                    cwd: dataDir,
+                    env: createClaudePlanHomeEnv({
+                        env: await readUserEnv(),
+                        planHome: secret,
                     }),
-                );
+                });
             },
             [AuthMethodKind.CodexApiKey]: undefined,
             async [AuthMethodKind.CodexPlan]({secret}) {
@@ -498,6 +520,8 @@ export default definePluginServer({
                     planHome: secret,
                 });
             },
+            [AuthMethodKind.AntigravityApiKey]: undefined,
+            [AuthMethodKind.AntigravityPlan]: undefined,
         };
         /** Each saved plan login's latest plan usage, by auth method id. Mutated in place. */
         const planLoginLimits = new Map<
@@ -744,6 +768,13 @@ export default definePluginServer({
                     dataDir,
                 });
             },
+            [AuthMethodKind.AntigravityApiKey]: undefined,
+            [AuthMethodKind.AntigravityPlan](env) {
+                return runAntigravityPlanSignIn({
+                    env,
+                    dataDir,
+                });
+            },
         };
         /** Deletes the folder of each kind whose secret is a folder Agent Storm made. */
         const planHomeRemovers: Readonly<
@@ -760,6 +791,13 @@ export default definePluginServer({
             [AuthMethodKind.CodexApiKey]: undefined,
             async [AuthMethodKind.CodexPlan](planHome) {
                 await removeCodexPlanHome({
+                    dataDir,
+                    planHome,
+                });
+            },
+            [AuthMethodKind.AntigravityApiKey]: undefined,
+            async [AuthMethodKind.AntigravityPlan](planHome) {
+                await removeAntigravityPlanHome({
                     dataDir,
                     planHome,
                 });
@@ -781,6 +819,9 @@ export default definePluginServer({
                     planHome,
                 });
             },
+            /** The Antigravity provider readies each home itself, as every session starts. */
+            [AuthMethodKind.AntigravityApiKey]: undefined,
+            [AuthMethodKind.AntigravityPlan]: undefined,
         };
         /**
          * Each sign-in that is running or holds a secret not yet added, by sign-in session id.
@@ -871,8 +912,8 @@ export default definePluginServer({
             Parameters<BuildServerExports['registerThreadOwner']>[0]['readEnv']
         >();
         /**
-         * The short-lived MCP sessions of threads without a running one, kept open while the user
-         * signs in to a server, by thread id.
+         * The short-lived MCP sessions of targets without a running thread session, kept open while
+         * the user signs in to a server, by `findMcpTargetKey`.
          */
         const mcpSignInSessions = new Map<
             string,
@@ -1120,7 +1161,8 @@ export default definePluginServer({
             >;
             signal: AbortSignal | undefined;
         }>) {
-            if (signal?.aborted || (await store.isThreadUnattended(threadId))) {
+            const isUnattended = !signal?.aborted && (await store.isThreadUnattended(threadId));
+            if (isUnattended || signal?.aborted) {
                 return {
                     decision: ApprovalDecision.Decline,
                     answers: [],
@@ -1145,18 +1187,33 @@ export default definePluginServer({
                     questions: request.questions,
                     isAskUser: false,
                 });
-            signal?.addEventListener('abort', async () => {
-                if (pendingApprovals.has(requestId)) {
-                    await settleApproval(requestId, ApprovalDecision.Decline);
-                }
-            });
             /** A restored request kept its thread's status, which an early answer already moved on. */
-            if (!restored) {
+            if (!restored && !signal?.aborted) {
                 await store.updateThread(threadId, {
                     status: ThreadStatus.NeedsApproval,
                 });
             }
-            return await resolution;
+            if (!signal) {
+                return await resolution;
+            }
+            const aborted = Promise.withResolvers<void>();
+            const abortListener = addAbortListener(signal, () => {
+                aborted.resolve();
+            });
+            try {
+                const answer = await Promise.race([
+                    resolution,
+                    aborted.promise,
+                ]);
+                if (answer) {
+                    return answer;
+                } else if (pendingApprovals.has(requestId)) {
+                    await settleApproval(requestId, ApprovalDecision.Decline);
+                }
+                return await resolution;
+            } finally {
+                abortListener[Symbol.dispose]();
+            }
         }
 
         /**
@@ -1628,6 +1685,7 @@ export default definePluginServer({
                         },
                         [
                             authKindEnvName,
+                            threadIdEnvName,
                         ],
                     );
                     /** The owner's own credentials outrank the thread's auth method. */
@@ -1660,6 +1718,7 @@ export default definePluginServer({
                                           [authKindEnvName]: authBilling,
                                       }
                                     : {}),
+                                [threadIdEnvName]: threadId,
                             },
                             ownerEnv: providerOwnerEnv,
                             cwd: details.cwd,
@@ -1690,15 +1749,15 @@ export default definePluginServer({
             }
         }
 
-        /** Keeps a thread's short-lived MCP session open for a while longer, for a sign-in. */
+        /** Keeps a target's short-lived MCP session open for a while longer, for a sign-in. */
         function holdMcpSignInSession(
-            threadId: string,
+            targetKey: string,
             control: McpControl & Readonly<{close(): void}>,
         ) {
-            clearTimeout(mcpSignInSessions.get(threadId)?.closeTimer);
+            clearTimeout(mcpSignInSessions.get(targetKey)?.closeTimer);
             const closeTimer = setTimeout(
                 () => {
-                    mcpSignInSessions.delete(threadId);
+                    mcpSignInSessions.delete(targetKey);
                     control.close();
                 },
                 convertDuration(
@@ -1711,54 +1770,60 @@ export default definePluginServer({
                 ).milliseconds,
             );
             closeTimer.unref();
-            mcpSignInSessions.set(threadId, {
+            mcpSignInSessions.set(targetKey, {
                 control,
                 closeTimer,
             });
         }
 
         /**
-         * Runs `use` on the MCP servers of the thread's running session. A thread without one uses
-         * a short-lived session in its folder instead of starting its own, which would skip handing
-         * a provider switch's earlier messages to the next one. `isSignIn` keeps that session open
-         * a while, since a sign-in's localhost callback reaches only the process that started it.
+         * Runs `use` on the MCP servers of the target thread's running session. Without one, it
+         * uses a short-lived session in the target's folder instead of starting the thread's own,
+         * which would skip handing a provider switch's earlier messages to the next one. `isSignIn`
+         * keeps that session open a while, since a sign-in's localhost callback reaches only the
+         * process that started it.
          */
-        async function useThreadMcpControl<Result>({
-            threadId,
+        async function useMcpControl<Result>({
+            target,
             isSignIn,
             use,
         }: Readonly<{
-            threadId: string;
+            target: Readonly<McpTarget>;
             isSignIn: boolean;
             use: (control: McpControl, isNewSession: boolean) => Promise<Result>;
         }>) {
-            const running = (await sessions.get(threadId)?.catch(() => undefined))?.mcp;
+            const running =
+                'threadId' in target
+                    ? (await sessions.get(target.threadId)?.catch(() => undefined))?.mcp
+                    : undefined;
             if (running) {
                 return await use(running, false);
             }
-            const held = mcpSignInSessions.get(threadId)?.control;
+            const targetKey = findMcpTargetKey(target);
+            const held = mcpSignInSessions.get(targetKey)?.control;
             if (held) {
                 if (isSignIn) {
-                    holdMcpSignInSession(threadId, held);
+                    holdMcpSignInSession(targetKey, held);
                 }
                 return await use(held, false);
             }
-            const details = await store.findSessionDetails(threadId);
-            const openMcpControl = providers[details.provider].openMcpControl;
+            const folder =
+                'threadId' in target ? await store.findSessionDetails(target.threadId) : target;
+            const openMcpControl = providers[folder.provider].openMcpControl;
             if (!openMcpControl) {
                 throw new Error(
-                    `AI Chat can't manage ${providerLabels[details.provider]}'s MCP servers.`,
+                    `AI Chat can't manage ${providerLabels[folder.provider]}'s MCP servers.`,
                 );
             }
-            const env = await readFolderEnv(details.cwd);
+            const env = await readFolderEnv(folder.cwd);
             const control = await tracePerfSpan('open MCP control', () => {
                 return openMcpControl({
-                    cwd: details.cwd,
+                    cwd: folder.cwd,
                     env,
                 });
             });
             if (isSignIn) {
-                holdMcpSignInSession(threadId, control);
+                holdMcpSignInSession(targetKey, control);
                 return await use(control, true);
             }
             try {
@@ -1768,16 +1833,16 @@ export default definePluginServer({
             }
         }
 
-        /** Makes `change` to the MCP servers of the thread's session, and lists them after. */
-        async function changeThreadMcpServers({
-            threadId,
+        /** Makes `change` to the MCP servers of the target's session, and lists them after. */
+        async function changeMcpServers({
+            target,
             change,
         }: Readonly<{
-            threadId: string;
+            target: Readonly<McpTarget>;
             change: ((control: McpControl) => Promise<void>) | undefined;
         }>) {
-            return await useThreadMcpControl({
-                threadId,
+            return await useMcpControl({
+                target,
                 isSignIn: false,
                 async use(control, isNewSession) {
                     return await applyMcpChange({
@@ -1917,25 +1982,40 @@ export default definePluginServer({
             });
         }
 
+        /**
+         * A new worktree exists before its thread moves in, while its post-worktree command runs,
+         * so `createWorktreeThreads` skips a sweep that overlaps a move.
+         */
+        const threadWorktreeMoves = {
+            inProgress: 0,
+            startCount: 0,
+        };
+
         async function moveThreadToNewWorktree({
             threadId,
             folder,
             name,
         }: Readonly<{threadId: string; folder: string; name: string}>) {
-            const {worktreePath} = await host.createWorktree({
-                folder,
-                name,
-                scope: toThreadScope(threadId),
-            });
-            await store.updateThread(threadId, {
-                cwd: normalizePath(worktreePath),
-                worktreeBranch: name,
-            });
-            await addNotice({
-                threadId,
-                text: `Moved to a new worktree at ${worktreePath}.`,
-            });
-            return worktreePath;
+            threadWorktreeMoves.inProgress++;
+            threadWorktreeMoves.startCount++;
+            try {
+                const {worktreePath} = await host.createWorktree({
+                    folder,
+                    name,
+                    scope: toThreadScope(threadId),
+                });
+                await store.updateThread(threadId, {
+                    cwd: normalizePath(worktreePath),
+                    worktreeBranch: name,
+                });
+                await addNotice({
+                    threadId,
+                    text: `Moved to a new worktree at ${worktreePath}.`,
+                });
+                return worktreePath;
+            } finally {
+                threadWorktreeMoves.inProgress--;
+            }
         }
 
         /** Each thread's title generation from its conversation that is still running. */
@@ -2346,6 +2426,7 @@ export default definePluginServer({
             speedTier,
             runtimeMode,
             text,
+            shellCommand,
             title,
             isInWorktree,
             branchName,
@@ -2399,10 +2480,12 @@ export default definePluginServer({
                 isInWorktree && isOpenWorktreeSkillUsed
                     ? `${openWorktreeCommands[provider]} ${text}`
                     : text;
-            const {order, isNewTurn} = await recordMessage({
-                threadId: id,
-                text: firstMessage,
-            });
+            const recordedMessage = shellCommand
+                ? undefined
+                : await recordMessage({
+                      threadId: id,
+                      text: firstMessage,
+                  });
             async function startThread() {
                 if (isInWorktree) {
                     /**
@@ -2449,14 +2532,20 @@ export default definePluginServer({
                         firstMessage: text,
                     });
                 }
-                await tracePerfSpan('deliver first message', () => {
-                    return deliverMessage({
+                if (shellCommand) {
+                    await runShellCommand({
                         threadId: id,
-                        text: firstMessage,
-                        order,
-                        isNewTurn,
+                        command: shellCommand,
                     });
-                });
+                } else if (recordedMessage) {
+                    await tracePerfSpan('deliver first message', () => {
+                        return deliverMessage({
+                            ...recordedMessage,
+                            threadId: id,
+                            text: firstMessage,
+                        });
+                    });
+                }
             }
             /**
              * Unless awaited, the caller can select the new thread right away: making a worktree,
@@ -2810,9 +2899,18 @@ export default definePluginServer({
                     };
                 }
             },
-            async listMcpServers({threadId, isNewServerLoadEnabled}) {
-                return await changeThreadMcpServers({
-                    threadId,
+            async listPathEntries({cwd, folder}) {
+                return {
+                    entries: await readPathEntries({
+                        cwd,
+                        folder,
+                        rootFolder: (await host.loadSettings()).composerPathRoot || '~',
+                    }),
+                };
+            },
+            async listMcpServers({target, isNewServerLoadEnabled}) {
+                return await changeMcpServers({
+                    target,
                     change: isNewServerLoadEnabled
                         ? async (control) => {
                               await control.loadNewServers?.();
@@ -2820,9 +2918,9 @@ export default definePluginServer({
                         : undefined,
                 });
             },
-            async setMcpServerEnabled({threadId, serverName, isEnabled}) {
-                return await changeThreadMcpServers({
-                    threadId,
+            async setMcpServerEnabled({target, serverName, isEnabled}) {
+                return await changeMcpServers({
+                    target,
                     async change(control) {
                         await control.setServerEnabled({
                             serverName,
@@ -2831,34 +2929,38 @@ export default definePluginServer({
                     },
                 });
             },
-            async reconnectMcpServer({threadId, serverName}) {
-                return await changeThreadMcpServers({
-                    threadId,
+            async reconnectMcpServer({target, serverName}) {
+                return await changeMcpServers({
+                    target,
                     async change(control) {
                         await control.reconnectServer(serverName);
                     },
                 });
             },
-            async signInMcpServer({threadId, serverName}) {
-                return await useThreadMcpControl({
-                    threadId,
+            async signInMcpServer({target, serverName, isSignInForced}) {
+                return await useMcpControl({
+                    target,
                     isSignIn: true,
                     async use(control, isNewSession) {
-                        const signIn = await control.signIn(serverName).then(
-                            (reply) => {
-                                return {
-                                    ...reply,
-                                    error: '',
-                                };
-                            },
-                            (caught: unknown) => {
-                                return {
-                                    authUrl: '',
-                                    isCallbackExpected: false,
-                                    error: extractErrorMessage(caught),
-                                };
-                            },
-                        );
+                        const signIn = await (
+                            isSignInForced ? control.signOut(serverName) : Promise.resolve()
+                        )
+                            .then(() => control.signIn(serverName))
+                            .then(
+                                (reply) => {
+                                    return {
+                                        ...reply,
+                                        error: '',
+                                    };
+                                },
+                                (caught: unknown) => {
+                                    return {
+                                        authUrl: '',
+                                        isCallbackExpected: false,
+                                        error: extractErrorMessage(caught),
+                                    };
+                                },
+                            );
                         return {
                             ...(await applyMcpChange({
                                 control,
@@ -2870,9 +2972,9 @@ export default definePluginServer({
                     },
                 });
             },
-            async submitMcpSignInCallback({threadId, serverName, callbackUrl}) {
-                return await changeThreadMcpServers({
-                    threadId,
+            async submitMcpSignInCallback({target, serverName, callbackUrl}) {
+                return await changeMcpServers({
+                    target,
                     async change(control) {
                         await control.submitSignInCallbackUrl({
                             serverName,
@@ -3449,10 +3551,8 @@ export default definePluginServer({
                 }
                 return ok;
             },
-            async listArchivedThreads() {
-                return {
-                    threads: await store.listArchivedThreads(),
-                };
+            listArchivedThreads(request) {
+                return store.listArchivedThreads(request);
             },
             async unarchiveThread({threadId}) {
                 const archived = await store.findArchivedThread(threadId);
@@ -3495,6 +3595,10 @@ export default definePluginServer({
                 return ok;
             },
             readViewerFile,
+            async revealViewerFile(request) {
+                await revealViewerFile(request);
+                return ok;
+            },
         };
 
         const agentToolServer = await startAgentToolServer({
@@ -3503,6 +3607,9 @@ export default definePluginServer({
                 calls,
                 findThread: store.findThread,
                 isThreadActive: store.isThreadActive,
+                setThreadKeywords(params) {
+                    return store.setThreadKeywords(params);
+                },
                 listFolders: host.listFolders,
                 async requestApproval({threadId, signal, ...request}) {
                     const {decision} = await openThreadRequest({
@@ -3576,20 +3683,110 @@ export default definePluginServer({
                     );
                     return file.resolvedPath;
                 },
-                async countCommitsPastDefaultBranch(folder) {
-                    const {stdout} = await runCommand(
-                        'git',
-                        [
-                            'rev-list',
-                            '--count',
-                            'origin/HEAD..HEAD',
-                        ],
-                        {
+                async readCheckoutState(folder) {
+                    async function readGit(args: ReadonlyArray<string>) {
+                        const {stdout} = await runCommand('git', args, {
                             cwd: folder,
                             timeout: gitTimeout,
-                        },
-                    );
-                    return Number(stdout.trim());
+                        });
+                        return stdout.trim();
+                    }
+                    /** A bare repo's folder prints `false` here rather than failing. */
+                    if (
+                        (await readGit([
+                            'rev-parse',
+                            '--is-inside-work-tree',
+                        ]).catch(() => '')) !== 'true'
+                    ) {
+                        return undefined;
+                    }
+                    const [
+                        gitDirs,
+                        branch,
+                        originHead,
+                        status,
+                    ] = await Promise.all([
+                        readGit([
+                            'rev-parse',
+                            '--path-format=absolute',
+                            '--git-dir',
+                            '--git-common-dir',
+                        ]),
+                        readGit([
+                            'branch',
+                            '--show-current',
+                        ]),
+                        readGit([
+                            'symbolic-ref',
+                            '--short',
+                            'refs/remotes/origin/HEAD',
+                        ]).catch(() => ''),
+                        readGit([
+                            'status',
+                            '--porcelain',
+                        ]),
+                    ]);
+                    const [
+                        gitDir,
+                        commonDir,
+                    ] = gitDirs.split('\n');
+                    /**
+                     * A repo without a remote, or a bare clone that never fetched one, has no
+                     * `origin/HEAD`.
+                     */
+                    const defaultBranch =
+                        originHead ||
+                        (await readGit([
+                            `--git-dir=${commonDir}`,
+                            'symbolic-ref',
+                            '--short',
+                            'HEAD',
+                        ]).catch(() => ''));
+                    const commitCount = defaultBranch
+                        ? await readGit([
+                              'rev-list',
+                              '--count',
+                              `${defaultBranch}..HEAD`,
+                              '--',
+                          ]).then(Number, () => undefined)
+                        : undefined;
+                    return {
+                        isLinkedWorktree: gitDir !== commonDir,
+                        branch,
+                        isOnDefaultBranch:
+                            !!branch &&
+                            [
+                                `origin/${branch}`,
+                                branch,
+                            ].includes(defaultBranch),
+                        hasUncommittedChanges: !!status,
+                        commitsPastDefaultBranch: commitCount,
+                    };
+                },
+                async isBranchNameTaken({folder, name}) {
+                    const [
+                        hasBranch,
+                        worktrees,
+                    ] = await Promise.all([
+                        runCommand(
+                            'git',
+                            [
+                                'rev-parse',
+                                '--verify',
+                                '--quiet',
+                                `refs/heads/${name}`,
+                            ],
+                            {
+                                cwd: folder,
+                                timeout: gitTimeout,
+                            },
+                        ).then(
+                            () => true,
+                            () => false,
+                        ),
+                        readGitWorktrees(folder),
+                    ]);
+                    return hasBranch || worktrees.some(({path}) => basename(path) === name);
                 },
                 renamePlaceholderBranch,
                 async findReviewSkill(folder) {
@@ -3612,11 +3809,9 @@ export default definePluginServer({
 
         /**
          * Archives every thread whose worktree folder is gone, however it was deleted (the sidebar,
-         * a merged PR's cleanup, or plain `git worktree remove`), and returns their ids.
-         */
-        /**
-         * Covers every thread in a deleted worktree, and every thread outside the sidebar (such as
-         * a review or watch thread in a deleted review copy) whose folder is gone.
+         * a merged PR's cleanup, or plain `git worktree remove`), and returns their ids. Covers
+         * every thread outside the sidebar too (such as a review or watch thread in a deleted
+         * review copy) whose folder is gone.
          */
         async function archiveThreadsWithDeletedFolders() {
             try {
@@ -3695,7 +3890,54 @@ export default definePluginServer({
             });
         }
 
+        /**
+         * Gives every worktree without a thread one, so a worktree made outside the app (such as by
+         * a bot's `git worktree add`) can be opened, archived, and deleted from the sidebar like
+         * any other. A worktree whose thread was archived keeps it instead of getting a new one.
+         */
+        async function createWorktreeThreads() {
+            try {
+                const moveStartCount = threadWorktreeMoves.startCount;
+                const worktrees = await findUnthreadedWorktrees({
+                    folders: await host.listFolders(),
+                    threadFolders: await store.listSidebarThreadFolders(),
+                });
+                if (
+                    !worktrees.length ||
+                    threadWorktreeMoves.inProgress ||
+                    threadWorktreeMoves.startCount !== moveStartCount
+                ) {
+                    return;
+                }
+                const modelDefaults = readModelDefaults(await host.loadSettings());
+                await awaitedForEach(worktrees, async (worktree) => {
+                    const folder = normalizePath(worktree.path);
+                    const repoPath = host.findFolderRepoPath(folder) || folder;
+                    const modelDefault = resolveThreadModelDefault({
+                        defaults: modelDefaults,
+                        folder: repoPath,
+                        origin: ThreadOrigin.User,
+                    });
+                    await store.createThread({
+                        id: createCuid2(),
+                        repoPath,
+                        cwd: folder,
+                        worktreeBranch: worktree.branch,
+                        provider: modelDefault.provider,
+                        model: modelDefault.model,
+                        effort: modelDefault.effort,
+                        speedTier: modelDefault.speedTier,
+                        runtimeMode: RuntimeMode.FullAccess,
+                        title: worktree.name,
+                    });
+                });
+            } catch (error) {
+                log.warning(`Creating threads for worktrees failed: ${extractErrorMessage(error)}`);
+            }
+        }
+
         const archivedOnStartThreadIds = new Set(await archiveThreadsWithDeletedFolders());
+        await createWorktreeThreads();
 
         const idleSessionSweep = setInterval(
             () => {
@@ -3711,9 +3953,22 @@ export default definePluginServer({
             ).milliseconds,
         );
 
+        /** Mutated in place. */
+        const deletedWorktreeSweepState = {
+            isRunning: false,
+        };
         const deletedWorktreeSweep = setInterval(
-            () => {
-                void archiveThreadsWithDeletedFolders();
+            async () => {
+                if (deletedWorktreeSweepState.isRunning) {
+                    return;
+                }
+                deletedWorktreeSweepState.isRunning = true;
+                try {
+                    await archiveThreadsWithDeletedFolders();
+                    await createWorktreeThreads();
+                } finally {
+                    deletedWorktreeSweepState.isRunning = false;
+                }
             },
             convertDuration(
                 {

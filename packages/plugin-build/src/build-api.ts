@@ -16,7 +16,13 @@ import {
     planLimitsShape,
     UsageProvider,
 } from '@agent-storm/plugin-usage/src/usage-api.js';
-import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
+import {
+    defineShape,
+    enumShape,
+    nullableShape,
+    optionalShape,
+    unionShape,
+} from 'object-shape-tester';
 
 export {
     aiChatPaneId,
@@ -44,11 +50,13 @@ export function toThreadScope(threadId: string) {
 export const providerLabels: Record<AiProvider, string> = {
     [AiProvider.Claude]: 'Claude',
     [AiProvider.Codex]: 'Codex',
+    [AiProvider.Antigravity]: 'Antigravity',
 };
 
 export const usageProviders: Readonly<Record<AiProvider, UsageProvider>> = {
     [AiProvider.Claude]: UsageProvider.Claude,
     [AiProvider.Codex]: UsageProvider.Codex,
+    [AiProvider.Antigravity]: UsageProvider.Antigravity,
 };
 
 /** A kind of saved credential a provider logs in with. */
@@ -62,6 +70,8 @@ export enum AuthMethodKind {
     CodexApiKey = 'codex-api-key',
     /** A Codex folder of its own signed in to a ChatGPT plan, sharing the rest of `~/.codex`. */
     CodexPlan = 'codex-plan',
+    AntigravityApiKey = 'antigravity-api-key',
+    AntigravityPlan = 'antigravity-plan',
 }
 
 /**
@@ -73,6 +83,8 @@ export enum AuthBilling {
     ClaudeApiKey = 'claude-api-key',
     CodexPlan = 'codex-plan',
     CodexApiKey = 'codex-api-key',
+    AntigravityPlan = 'antigravity-plan',
+    AntigravityApiKey = 'antigravity-api-key',
 }
 
 export const authMethodKinds: Readonly<
@@ -154,6 +166,29 @@ export const authMethodKinds: Readonly<
         envName: 'CODEX_HOME',
         billing: AuthBilling.CodexPlan,
         hasPlanUsage: true,
+    },
+    [AuthMethodKind.AntigravityApiKey]: {
+        provider: AiProvider.Antigravity,
+        label: 'API key',
+        secretHint: 'An API key from Google AI Studio, billed per token.',
+        signIn: undefined,
+        envName: 'GEMINI_API_KEY',
+        billing: AuthBilling.AntigravityApiKey,
+        hasPlanUsage: false,
+    },
+    [AuthMethodKind.AntigravityPlan]: {
+        provider: AiProvider.Antigravity,
+        label: 'Plan login',
+        secretHint: undefined,
+        signIn: {
+            buttonText: 'Sign in to Google',
+            hint: 'Open the sign-in page and sign in to the Google account with the plan. Paste the code the last page shows here.',
+            codeLabel: 'Code from the last page',
+        },
+        /** The secret is the path of the method's own Gemini home, which keeps its login in a file. */
+        envName: 'GEMINI_HOME',
+        billing: AuthBilling.AntigravityPlan,
+        hasPlanUsage: false,
     },
 };
 
@@ -324,6 +359,8 @@ export const threadShape = defineShape({
     createdAt: 0,
     /** Epoch milliseconds of the thread's latest activity, which orders the sidebar. */
     updatedAt: 0,
+    /** Epoch milliseconds of when the thread was archived. Unset while it's in the sidebar. */
+    archivedAt: nullableShape(0),
 });
 
 export type Thread = typeof threadShape.runtimeType;
@@ -496,6 +533,15 @@ export const composerCommandShape = defineShape({
 
 export type ComposerCommand = typeof composerCommandShape.runtimeType;
 
+/** A file or folder that an `@` path in the composer can name. */
+export const composerPathEntryShape = defineShape({
+    name: '',
+    /** Also set for a symlink to a folder. */
+    isFolder: false,
+});
+
+export type ComposerPathEntry = typeof composerPathEntryShape.runtimeType;
+
 /** Whether an MCP server's tools reach the agent. */
 export enum McpServerState {
     Connected = 'connected',
@@ -516,6 +562,8 @@ export const mcpServerShape = defineShape({
     scope: '',
     /** The tools the server gives the agent while connected. */
     toolCount: 0,
+    /** Whether the server signs in with OAuth, so the user can sign in to it again at any time. */
+    isSignInSupported: false,
 });
 
 export type McpServer = typeof mcpServerShape.runtimeType;
@@ -524,7 +572,31 @@ export type McpServer = typeof mcpServerShape.runtimeType;
 export const mcpControlProviders: Readonly<Record<AiProvider, boolean>> = {
     [AiProvider.Claude]: true,
     [AiProvider.Codex]: false,
+    [AiProvider.Antigravity]: false,
 };
+
+/**
+ * Whose MCP servers a call reads or changes: a thread's, or, before a new thread exists, those its
+ * provider sees in a folder.
+ */
+const mcpTargetShape = defineShape(
+    unionShape(
+        {
+            threadId: '',
+        },
+        {
+            provider: enumShape(AiProvider),
+            cwd: '',
+        },
+    ),
+);
+
+export type McpTarget = typeof mcpTargetShape.runtimeType;
+
+/** Tells two targets apart, such as to key what is kept per target. */
+export function findMcpTargetKey(target: Readonly<McpTarget>) {
+    return 'threadId' in target ? target.threadId : `${target.provider}:${target.cwd}`;
+}
 
 const mcpServersResponseShape = defineShape({
     servers: [
@@ -593,13 +665,30 @@ export const buildApi = definePluginApi({
                 ],
             }),
         },
-        /** Every archived thread, latest activity first. */
+        /**
+         * One page of archived threads, most recently archived first. Every word of `searchQuery`
+         * must appear, case-insensitively, in the thread's title or in one of the keywords its
+         * agent attached.
+         */
         listArchivedThreads: {
-            requestShape: defineShape({}),
+            requestShape: defineShape({
+                searchQuery: '',
+                /** Only threads from this folder. Unset for every folder. */
+                repoPath: nullableShape(''),
+                /** The last thread of the previous page. Unset for the first page. */
+                afterThreadId: nullableShape(''),
+            }),
             responseShape: defineShape({
                 threads: [
-                    threadShape,
+                    {
+                        thread: threadShape,
+                        /** The thread's keywords that contain a word of `searchQuery`. */
+                        matchedKeywords: [
+                            '',
+                        ],
+                    },
                 ],
+                hasMore: false,
             }),
         },
         /**
@@ -650,12 +739,28 @@ export const buildApi = definePluginApi({
             }),
         },
         /**
-         * The MCP servers the thread's agent sees, from its running session. Without one, from a
-         * short-lived session in the thread's folder that waits for its servers to connect.
+         * The files and folders in `folder`, for the composer's `@` menu. A relative `folder`
+         * starts from `cwd`, and a leading `~` is the home folder. Empty when `folder` can't be
+         * read, or is outside both `cwd` and the `composerPathRoot` setting's folder.
+         */
+        listPathEntries: {
+            requestShape: defineShape({
+                cwd: '',
+                folder: '',
+            }),
+            responseShape: defineShape({
+                entries: [
+                    composerPathEntryShape,
+                ],
+            }),
+        },
+        /**
+         * The MCP servers the target's agent sees, from its thread's running session. Without one,
+         * from a short-lived session in its folder that waits for its servers to connect.
          */
         listMcpServers: {
             requestShape: defineShape({
-                threadId: '',
+                target: mcpTargetShape,
                 /**
                  * Also connects servers added to the config since the running session started,
                  * which costs starting a short-lived CLI process.
@@ -665,12 +770,12 @@ export const buildApi = definePluginApi({
             responseShape: mcpServersResponseShape,
         },
         /**
-         * Turns an MCP server on or off for the thread's running session. Claude Code also saves it
-         * for the folder, so later sessions there start with it the same way.
+         * Turns an MCP server on or off for the target's session. Claude Code also saves it for the
+         * folder, so later sessions there start with it the same way.
          */
         setMcpServerEnabled: {
             requestShape: defineShape({
-                threadId: '',
+                target: mcpTargetShape,
                 serverName: '',
                 isEnabled: false,
             }),
@@ -679,7 +784,7 @@ export const buildApi = definePluginApi({
         /** Connects an MCP server again, such as after it failed or the user signed in to it. */
         reconnectMcpServer: {
             requestShape: defineShape({
-                threadId: '',
+                target: mcpTargetShape,
                 serverName: '',
             }),
             responseShape: mcpServersResponseShape,
@@ -691,8 +796,13 @@ export const buildApi = definePluginApi({
          */
         signInMcpServer: {
             requestShape: defineShape({
-                threadId: '',
+                target: mcpTargetShape,
                 serverName: '',
+                /**
+                 * Forgets the server's saved sign-in first, so the user signs in again even while
+                 * it still works.
+                 */
+                isSignInForced: false,
             }),
             responseShape: defineShape({
                 servers: [
@@ -715,13 +825,13 @@ export const buildApi = definePluginApi({
          */
         submitMcpSignInCallback: {
             requestShape: defineShape({
-                threadId: '',
+                target: mcpTargetShape,
                 serverName: '',
                 callbackUrl: '',
             }),
             responseShape: mcpServersResponseShape,
         },
-        /** Starts a thread in the checkout and sends its first message. */
+        /** Starts a thread in the checkout and sends its first message or runs its shell command. */
         createThread: {
             requestShape: defineShape({
                 /**
@@ -736,6 +846,11 @@ export const buildApi = definePluginApi({
                 speedTier: nullableShape(''),
                 runtimeMode: enumShape(RuntimeMode),
                 text: '',
+                /**
+                 * Runs in the new thread, as `runShellCommand` does, instead of sending `text` to
+                 * the provider. `text` still titles the thread.
+                 */
+                shellCommand: nullableShape(''),
                 /**
                  * Kept as the thread's title, like a rename, instead of one generated from `text`.
                  * Blank to generate one.
@@ -994,7 +1109,7 @@ export const buildApi = definePluginApi({
         },
         /**
          * A saved plan login's plan usage. Answers from the latest reading while it is a few
-         * minutes old, and otherwise reads it again.
+         * minutes old, and otherwise reads it again, which spends one token of a Claude plan.
          */
         readAuthPlanLimits: {
             requestShape: defineShape({
@@ -1182,13 +1297,27 @@ export const buildApi = definePluginApi({
             responseShape: defineShape({
                 status: enumShape(ViewerFileStatus),
                 resolvedPath: '',
+                /** The last segment of `resolvedPath`. */
+                fileName: '',
                 fileType: nullableShape(enumShape(ViewerFileType)),
                 mimeType: '',
                 /** The file's modified time in whole milliseconds. 0 when the file can't be read. */
                 modifiedAtMs: 0,
                 /** The file's bytes, base64-encoded. Empty unless `status` is `Loaded`. */
                 contentBase64: '',
+                /** What the server machine's file manager is called, such as Finder. */
+                fileManagerName: '',
             }),
+        },
+        /** Shows a Viewer tab's file in the server machine's file manager. */
+        revealViewerFile: {
+            requestShape: defineShape({
+                /** The tab's folder, which a relative `path` resolves against. */
+                folder: '',
+                /** Relative to `folder`, absolute, or starting with `~/`. */
+                path: '',
+            }),
+            responseShape: okResponseShape,
         },
     },
     events: {

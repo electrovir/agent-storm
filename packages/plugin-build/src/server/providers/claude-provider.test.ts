@@ -1,11 +1,11 @@
 import {InMemorySessionStore, query} from '@anthropic-ai/claude-agent-sdk';
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {claudePluginDir, claudePluginName} from '../agent-storm-skills.js';
-import {createClaudeProvider} from './claude-provider.js';
+import {createClaudeProvider, findClaudeExecutable} from './claude-provider.js';
 
 const installedCopyDescription = 'The installed marketplace copy.';
 
@@ -140,7 +140,28 @@ describe('claude provider plugins', () => {
             await rm(root, {
                 recursive: true,
                 force: true,
+                maxRetries: 3,
             });
         }
+    });
+});
+
+describe(findClaudeExecutable.name, () => {
+    it('finds the binary the SDK runs on its own', () => {
+        const commands: string[] = [];
+        assert.throws(() => {
+            query({
+                prompt: '',
+                options: {
+                    spawnClaudeCodeProcess({command}) {
+                        commands.push(command);
+                        throw new Error('Stopped before spawning.');
+                    },
+                },
+            });
+        });
+        assert.deepEquals(commands, [
+            assertWrap.isDefined(findClaudeExecutable()),
+        ]);
     });
 });

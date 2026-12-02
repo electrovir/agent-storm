@@ -200,6 +200,46 @@ describe(openAuthMethodStore.name, () => {
         }
     });
 
+    it('keeps the saved file when the current login reports the same reset time', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
+        try {
+            const store = openAuthMethodStore(dir);
+            const secret = 'fixture-team-plan';
+            const {id} = await store.add({
+                name: 'Team plan',
+                kind: AuthMethodKind.ClaudePlan,
+                secret,
+            });
+            const report = {
+                authMethod: {
+                    id,
+                    secret,
+                },
+                resetsAt: Date.UTC(2026, 0, 1),
+            };
+            await store.setPlanLimitResetsAt(report);
+            const filePath = join(dir, 'auth-methods.json');
+            const {ino} = await stat(filePath);
+
+            const isCurrentLogin = await store.setPlanLimitResetsAt(report);
+            assert.deepEquals(
+                {
+                    isCurrentLogin,
+                    inode: (await stat(filePath)).ino,
+                },
+                {
+                    isCurrentLogin: true,
+                    inode: ino,
+                },
+            );
+        } finally {
+            await rm(dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
     it('ignores plan reports and resets from a replaced login', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
         try {

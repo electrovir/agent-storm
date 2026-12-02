@@ -195,6 +195,8 @@ export type McpControl = Readonly<{
             isCallbackExpected: boolean;
         }>
     >;
+    /** Forgets a server's saved sign-in and connects it again, which leaves it needing one. */
+    signOut(serverName: string): Promise<void>;
     /**
      * Finishes a sign-in with the localhost address its sign-in page redirected to, for a browser
      * that can't reach that address itself.

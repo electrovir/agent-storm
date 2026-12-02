@@ -208,16 +208,12 @@ const codexSkillSources: Readonly<Record<string, ComposerCommandSource>> = {
     system: ComposerCommandSource.BuiltIn,
 };
 
-const extraKeys = {
-    allowExtraKeys: true,
-};
-
 /** Codex's visible model list, with the model it marks as its default. */
 async function readCodexModels(rpc: Readonly<CodexRpc>) {
     const response = await rpc.request('model/list', {
         limit: 100,
     });
-    assertValidShape(response, modelListResponseShape, extraKeys);
+    assertValidShape(response, modelListResponseShape);
     return response.data.filter((model) => !model.hidden);
 }
 
@@ -364,7 +360,7 @@ export const codexProvider: ProviderAdapter = {
                     cwd,
                 ],
             });
-            assertValidShape(response, skillListResponseShape, extraKeys);
+            assertValidShape(response, skillListResponseShape);
             /** Codex lists a skill once per folder it finds a copy in. */
             return removeDuplicates(
                 response.data.flatMap(({skills}) => skills),
@@ -404,7 +400,7 @@ export const codexProvider: ProviderAdapter = {
             onNotification(method, params) {
                 if (
                     method === 'item/agentMessage/delta' &&
-                    checkValidShape(params, deltaNotificationShape, extraKeys)
+                    checkValidShape(params, deltaNotificationShape)
                 ) {
                     reply.text += params.delta;
                 } else if (method === 'turn/completed') {
@@ -425,7 +421,7 @@ export const codexProvider: ProviderAdapter = {
                 model: model || null,
                 ephemeral: true,
             });
-            assertValidShape(threadResponse, threadResponseShape, extraKeys);
+            assertValidShape(threadResponse, threadResponseShape);
             await rpc.request('turn/start', {
                 threadId: threadResponse.thread.id,
                 approvalPolicy: 'never',
@@ -542,12 +538,12 @@ export const codexProvider: ProviderAdapter = {
                 await putItem(params, true);
             },
             'turn/started'(params) {
-                if (checkValidShape(params, turnNotificationShape, extraKeys)) {
+                if (checkValidShape(params, turnNotificationShape)) {
                     state.turnId = params.turn.id;
                 }
             },
             async 'turn/completed'(params) {
-                if (!checkValidShape(params, turnNotificationShape, extraKeys)) {
+                if (!checkValidShape(params, turnNotificationShape)) {
                     return;
                 }
                 state.turnId = undefined;
@@ -561,10 +557,7 @@ export const codexProvider: ProviderAdapter = {
                 }
             },
             async error(params) {
-                if (
-                    checkValidShape(params, errorNotificationShape, extraKeys) &&
-                    !params.willRetry
-                ) {
+                if (checkValidShape(params, errorNotificationShape) && !params.willRetry) {
                     await sink.addErrorNotice(params.error.message);
                 }
             },
@@ -584,7 +577,7 @@ export const codexProvider: ProviderAdapter = {
                 await recordTokenUsage(params);
             },
             'account/rateLimits/updated'(params) {
-                if (checkValidShape(params, rateLimitsNotificationShape, extraKeys)) {
+                if (checkValidShape(params, rateLimitsNotificationShape)) {
                     state.isPlanLimitReached = [
                         params.rateLimits.primary,
                         params.rateLimits.secondary,
@@ -599,7 +592,7 @@ export const codexProvider: ProviderAdapter = {
         };
 
         function appendDelta(params: unknown) {
-            if (checkValidShape(params, deltaNotificationShape, extraKeys)) {
+            if (checkValidShape(params, deltaNotificationShape)) {
                 sink.appendDelta({
                     providerItemId: params.itemId,
                     delta: params.delta,
@@ -613,7 +606,7 @@ export const codexProvider: ProviderAdapter = {
         }
 
         async function putItem(params: unknown, isCompleted: boolean) {
-            if (!checkValidShape(params, itemNotificationShape, extraKeys)) {
+            if (!checkValidShape(params, itemNotificationShape)) {
                 return;
             }
             const item = describeCodexItem({
@@ -628,7 +621,7 @@ export const codexProvider: ProviderAdapter = {
 
         const requestHandlers: Readonly<Record<string, (params: unknown) => Promise<unknown>>> = {
             async 'item/commandExecution/requestApproval'(params) {
-                assertValidShape(params, approvalRequestShape, extraKeys);
+                assertValidShape(params, approvalRequestShape);
                 const command =
                     params.command || state.items.get(params.itemId)?.title || 'A command';
                 return {
@@ -644,7 +637,7 @@ export const codexProvider: ProviderAdapter = {
                 };
             },
             async 'item/fileChange/requestApproval'(params) {
-                assertValidShape(params, approvalRequestShape, extraKeys);
+                assertValidShape(params, approvalRequestShape);
                 const item = state.items.get(params.itemId);
                 return {
                     decision:
@@ -660,7 +653,7 @@ export const codexProvider: ProviderAdapter = {
             },
             async 'mcpServer/elicitation/request'(params) {
                 if (
-                    !checkValidShape(params, mcpToolApprovalRequestShape, extraKeys) ||
+                    !checkValidShape(params, mcpToolApprovalRequestShape) ||
                     params._meta.codex_approval_kind !== 'mcp_tool_call'
                 ) {
                     /** Agent Storm shows Codex's MCP tool approvals, not a server's own forms. */
@@ -690,7 +683,7 @@ export const codexProvider: ProviderAdapter = {
                 if (
                     !state.turnId &&
                     method !== 'turn/completed' &&
-                    checkValidShape(params, turnIdParamsShape, extraKeys)
+                    checkValidShape(params, turnIdParamsShape)
                 ) {
                     state.turnId = params.turnId;
                 }
@@ -765,7 +758,7 @@ export const codexProvider: ProviderAdapter = {
                       }
                     : threadOptions,
             );
-            assertValidShape(threadResponse, threadResponseShape, extraKeys);
+            assertValidShape(threadResponse, threadResponseShape);
             state.startedModel = threadResponse.model || '';
             await recordEarlyUsage();
             await sink.setProviderSessionId(threadResponse.thread.id);
@@ -804,7 +797,7 @@ export const codexProvider: ProviderAdapter = {
                         refreshToken: false,
                     });
                     return (
-                        checkValidShape(response, accountResponseShape, extraKeys) &&
+                        checkValidShape(response, accountResponseShape) &&
                         response.account?.type === 'chatgpt'
                     );
                 },
@@ -868,7 +861,7 @@ export const codexProvider: ProviderAdapter = {
                             },
                         ],
                     });
-                    assertValidShape(turnResponse, turnResponseShape, extraKeys);
+                    assertValidShape(turnResponse, turnResponseShape);
                     state.turnId = turnResponse.turn.id;
                     state.turnModel = turnModel.model;
                 },

@@ -21,6 +21,7 @@ import {arrayToObject, extractErrorMessage, wait, wrapInTry} from '@augment-vir/
 import {runCommand} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdtemp, rm} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {
@@ -30,6 +31,7 @@ import {
     defineShape,
     enumShape,
     optionalShape,
+    unknownShape,
 } from 'object-shape-tester';
 import {
     AiProvider,
@@ -81,6 +83,23 @@ import {
 const stallTimeout = {
     minutes: 15,
 } as const satisfies AnyDuration;
+
+const toolInputShape = defineShape({});
+
+const toolResultBlockShape = defineShape({
+    type: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    tool_use_id: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    content: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    is_error: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
 
 const askUserQuestionInputShape = defineShape({
     questions: [
@@ -416,11 +435,13 @@ const claudeMcpSignInReplyShape = defineShape({
 
 /**
  * The SDK's `Query` sends Claude Code's MCP sign-in requests (`mcp_authenticate`,
- * `mcp_oauth_callback_url`) but leaves these methods out of its type declarations.
+ * `mcp_oauth_callback_url`, `mcp_clear_auth`) but leaves these methods out of its type
+ * declarations.
  */
 type ClaudeMcpSignInQuery = Query &
     Readonly<{
         mcpAuthenticate(serverName: string): Promise<unknown>;
+        mcpClearAuth(serverName: string): Promise<unknown>;
         mcpSubmitOAuthCallbackUrl(serverName: string, callbackUrl: string): Promise<unknown>;
     }>;
 
@@ -447,6 +468,8 @@ function createClaudeMcpControl(claudeQuery: Query): McpControl {
                             error: server.error || '',
                             scope: server.scope || '',
                             toolCount: server.tools?.length ?? 0,
+                            isSignInSupported:
+                                server.config?.type === 'http' || server.config?.type === 'sse',
                         };
                     })
             );
@@ -461,13 +484,14 @@ function createClaudeMcpControl(claudeQuery: Query): McpControl {
             const reply = await (
                 claudeQuery satisfies Query as ClaudeMcpSignInQuery
             ).mcpAuthenticate(serverName);
-            assertValidShape(reply, claudeMcpSignInReplyShape, {
-                allowExtraKeys: true,
-            });
+            assertValidShape(reply, claudeMcpSignInReplyShape);
             return {
                 authUrl: reply.authUrl || '',
                 isCallbackExpected: !!reply.callbackExpected,
             };
+        },
+        async signOut(serverName) {
+            await (claudeQuery satisfies Query as ClaudeMcpSignInQuery).mcpClearAuth(serverName);
         },
         async submitSignInCallbackUrl({serverName, callbackUrl}) {
             await (claudeQuery satisfies Query as ClaudeMcpSignInQuery).mcpSubmitOAuthCallbackUrl(
@@ -553,6 +577,39 @@ function createClaudeEnv(env: Readonly<Record<string, string>> | undefined) {
         CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK: '1',
     };
 }
+
+/**
+ * The Claude Code binary the Agent SDK ships for this machine, found the way the SDK finds it for a
+ * query without `pathToClaudeCodeExecutable`. Undefined when none is installed.
+ */
+export function findClaudeExecutable() {
+    const sdkRequire = createRequire(import.meta.resolve('@anthropic-ai/claude-agent-sdk'));
+    return [
+        '',
+        /** On Linux, npm installs only the package that matches this machine's C library. */
+        '-musl',
+    ]
+        .map((variantSuffix) => {
+            return wrapInTry(
+                () => {
+                    return sdkRequire.resolve(
+                        `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}${variantSuffix}/${process.platform === 'win32' ? 'claude.exe' : 'claude'}`,
+                    );
+                },
+                {
+                    fallbackValue: undefined,
+                },
+            );
+        })
+        .find((path) => !!path);
+}
+
+/**
+ * Found once, as the server starts. The SDK otherwise looks again on every query, and Node fails
+ * that lookup on any error reading a `package.json` along the way, such as running out of file
+ * descriptors. The SDK reports that as the binary not being installed.
+ */
+const claudeExecutable = findClaudeExecutable();
 
 /** How `claude auth status --json` says the CLI logs in. */
 enum ClaudeStatusAuthMethod {
@@ -862,9 +919,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         },
                     );
                     return claudeStatusAuthBillings[
-                        assertWrapValidShape(JSON.parse(stdout), claudeAuthStatusShape, {
-                            allowExtraKeys: true,
-                        }).authMethod
+                        assertWrapValidShape(JSON.parse(stdout), claudeAuthStatusShape).authMethod
                     ];
                 },
                 {
@@ -1001,9 +1056,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     return allowed;
                 } else if (
                     toolName === 'AskUserQuestion' &&
-                    checkValidShape(input, askUserQuestionInputShape, {
-                        allowExtraKeys: true,
-                    })
+                    checkValidShape(input, askUserQuestionInputShape)
                 ) {
                     const answers = await waitForUser(
                         sink.askQuestions(
@@ -1193,6 +1246,16 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     /** Lets the thread switch to Full access later without a restart. */
                     allowDangerouslySkipPermissions: true,
                     canUseTool,
+                    /**
+                     * Only queries that already set `spawnClaudeCodeProcess` get this. Either one
+                     * makes the SDK treat Claude Code as the app's own install, which changes some
+                     * of its defaults.
+                     */
+                    ...(claudeExecutable
+                        ? {
+                              pathToClaudeCodeExecutable: claudeExecutable,
+                          }
+                        : {}),
                     spawnClaudeCodeProcess(spawnOptions) {
                         return spawnHostedClaudeProcess({
                             processHost,
@@ -1459,7 +1522,9 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         } else if (block.type === 'tool_use') {
                             const tool = describeClaudeToolUse({
                                 name: block.name,
-                                input: check.isObject(block.input) ? block.input : {},
+                                input: checkValidShape(block.input, toolInputShape)
+                                    ? block.input
+                                    : {},
                             });
                             state.toolItems.set(block.id, tool);
                             await sink.putItem({
@@ -1475,7 +1540,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             async function handleToolResults(content: unknown) {
                 await Promise.all(
                     (check.isArray(content) ? content : [])
-                        .filter(check.isObject)
+                        .filter((value) => checkValidShape(value, toolResultBlockShape))
                         .map(async (block) => {
                             const toolUseId = block.tool_use_id;
                             if (block.type !== 'tool_result' || !check.isString(toolUseId)) {
