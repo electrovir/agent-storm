@@ -1,0 +1,23 @@
+{
+    "activities": [
+        {
+            "id": "linear",
+            "isEnabledByDefault": true,
+            "isStartedWithApp": true,
+            "label": "Linear"
+        }
+    ],
+    "browserEntry": "browser.js",
+    "coreVersionRange": "*",
+    "description": "A Linear tab with your views, Linear tabs for tickets, and priority flags.",
+    "id": "linear",
+    "name": "Linear",
+    "panes": [
+        {
+            "icon": "LucideTicketIcon",
+            "id": "linear",
+            "label": "Linear"
+        }
+    ],
+    "serverEntry": "server.js"
+}

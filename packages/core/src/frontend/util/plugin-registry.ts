@@ -18,6 +18,7 @@ import {
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, isObservableBase, listen, Observable} from 'element-vir';
+import {checkValidShape, defineShape, recordShape, unknownShape} from 'object-shape-tester';
 import {
     createSizedIcon,
     LoaderAnimated24Icon,
@@ -60,7 +61,9 @@ export type PluginContributions = Readonly<{
         | 'settingsSections'
         | 'onboardingSteps'
         | 'shortcutActions'
-        | 'notificationTypes']-?: NonNullable<PluginDefinition[Key]>;
+        | 'notificationTypes'
+        | 'priorityReasonSources'
+        | 'folderMenuSources']-?: NonNullable<PluginDefinition[Key]>;
 }>;
 
 async function fetchPlugins() {
@@ -130,6 +133,15 @@ function listActivities(
         .toSorted();
 }
 
+const objectShape = defineShape({});
+
+const activityStateShape = defineShape(
+    recordShape({
+        keys: '',
+        values: unknownShape(),
+    }),
+);
+
 /**
  * The plugin a loaded module's default export defines, once it's checked against the manifest the
  * user approved, so a plugin can't add anything its manifest didn't list.
@@ -142,9 +154,11 @@ function readPluginModule({
     manifest: Readonly<PluginManifest>;
 }>) {
     const definition =
-        check.isObject(module) && check.hasKey(module, 'default') ? module.default : undefined;
+        checkValidShape(module, objectShape) && check.hasKey(module, 'default')
+            ? module.default
+            : undefined;
     if (
-        !check.isObject(definition) ||
+        !checkValidShape(definition, objectShape) ||
         !check.hasKey(definition, 'id') ||
         definition.id !== manifest.id
     ) {
@@ -392,7 +406,7 @@ function createLazyPane({
     load: () => void;
 }>) {
     const icon: unknown =
-        contribution.icon && check.isObject(viraModule)
+        contribution.icon && checkValidShape(viraModule, objectShape)
             ? Reflect.get(viraModule, contribution.icon)
             : undefined;
     return {
@@ -410,7 +424,7 @@ function createLazyPane({
             ];
         },
         icon: createSizedIcon(
-            check.isObject(icon) && check.hasKey(icon, 'svgTemplate')
+            checkValidShape(icon, objectShape) && check.hasKey(icon, 'svgTemplate')
                 ? (icon satisfies object as ViraIconSvg)
                 : LucidePuzzleIcon,
             14,
@@ -559,6 +573,8 @@ export function createPluginRegistry({
                 onboardingSteps: [],
                 shortcutActions: [],
                 notificationTypes: [],
+                priorityReasonSources: [],
+                folderMenuSources: [],
             },
             problems: {},
             outdatedPluginIds: [],
@@ -691,7 +707,7 @@ export function createPluginRegistry({
                     ,
                     state,
                 ]) => {
-                    return check.isObject(state)
+                    return checkValidShape(state, activityStateShape)
                         ? getObjectTypedValues(state)
                               .filter(isObservableBase)
                               .map((stateObservable) => {
@@ -948,6 +964,12 @@ export function createPluginRegistry({
                 shortcutActions: runningPlugins.flatMap((plugin) => plugin.shortcutActions || []),
                 notificationTypes: runningPlugins.flatMap(
                     (plugin) => plugin.notificationTypes || [],
+                ),
+                priorityReasonSources: runningPlugins.flatMap(
+                    (plugin) => plugin.priorityReasonSources || [],
+                ),
+                folderMenuSources: runningPlugins.flatMap(
+                    (plugin) => plugin.folderMenuSources || [],
                 ),
             },
             problems: {

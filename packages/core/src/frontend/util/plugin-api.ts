@@ -182,6 +182,38 @@ export function createSettingsTarget<Details>({
 }
 
 /**
+ * Marks Build threads as a priority for reasons outside the app, such as a ticket the thread's
+ * branch names being in a list the user tracks elsewhere. It only changes what the sidebar shows,
+ * not the thread's own priority setting.
+ */
+export type PriorityReasonSource = Readonly<{
+    /**
+     * Why the thread whose title, folder name, and branch are `names` is a priority, as sentences
+     * for its flag's tooltip. Empty when it isn't one.
+     */
+    findReasons(
+        params: Readonly<{
+            names: ReadonlyArray<string>;
+            context: AppContext;
+        }>,
+    ): ReadonlyArray<string>;
+}>;
+
+/** Adds entries to the right-click menu of each folder in the Build sidebar. */
+export type FolderMenuSource = Readonly<{
+    /**
+     * The entries for the folder at `folder`, a repo root. An entry's `onClick` that throws shows
+     * its error in the sidebar.
+     */
+    findEntries(
+        params: Readonly<{
+            folder: string;
+            context: AppContext;
+        }>,
+    ): ReadonlyArray<ViraMenuItemEntry>;
+}>;
+
+/**
  * `vir-app`'s state, handed to every element below it. A new object on each `vir-app` render, so
  * elements given it re-render when any of its observables change.
  */
@@ -212,6 +244,10 @@ export type AppContext = Readonly<{
     shortcutActions: ReadonlyArray<ShortcutAction>;
     /** Every plugin's notification types, listed in the Notifications section. */
     notificationTypes: ReadonlyArray<NotificationType>;
+    /** Every plugin's reasons for flagging Build threads as a priority. */
+    priorityReasonSources: ReadonlyArray<PriorityReasonSource>;
+    /** Every plugin's entries for the Build sidebar's folder menus. */
+    folderMenuSources: ReadonlyArray<FolderMenuSource>;
     /** Set inside an Activity tab, which can't hold another and doesn't touch remembered selections. */
     isInActivityTab: boolean;
     /**
@@ -460,6 +496,8 @@ export type PaneGroupExtension<
             shownTabIds: ReadonlyArray<string>;
             /** The folder branch's PR, as the folder list last saw it. */
             prUrl: string | undefined;
+            /** The folder's checked-out branch, as the folder list last saw it. */
+            branchName: string | undefined;
         }>,
     ): void;
 }>;
@@ -585,6 +623,17 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
                 context: AppContext;
             }>,
         ): PaneAttention | undefined;
+        /**
+         * Runs when the user closes the tab from its menu. Returning false keeps the tab open, such
+         * as when the user declines to throw away unsaved work.
+         */
+        confirmClose(
+            params: Readonly<{
+                tabId: string;
+                tabState: Readonly<TabStateShape['runtimeType']>;
+                context: AppContext;
+            }>,
+        ): boolean;
         /** Extra entries in the tab's right-click menu, between Rename and Close. */
         menuEntries(
             params: Readonly<{
@@ -628,6 +677,10 @@ export type PluginDefinition<Fields extends PluginSettingFields = PluginSettingF
          * Notifications section of the Settings modal lists them.
          */
         notificationTypes: ReadonlyArray<NotificationType>;
+        /** Reasons to flag Build threads as a priority, shown in the flag's tooltip. */
+        priorityReasonSources: ReadonlyArray<PriorityReasonSource>;
+        /** Entries for the right-click menu of each folder in the Build sidebar. */
+        folderMenuSources: ReadonlyArray<FolderMenuSource>;
         /**
          * Typed settings the Settings modal renders a form for, in a page of the plugin's own. Read
          * them with the context's `readPluginSettings`.

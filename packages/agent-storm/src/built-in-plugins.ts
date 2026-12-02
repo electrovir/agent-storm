@@ -32,7 +32,15 @@ export const builtInPlugins: ReadonlyArray<
         isEnabledByDefault: true,
     },
     {
+        id: 'files',
+        isEnabledByDefault: true,
+    },
+    {
         id: 'review',
+        isEnabledByDefault: true,
+    },
+    {
+        id: 'linear',
         isEnabledByDefault: true,
     },
     {

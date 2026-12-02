@@ -7,6 +7,7 @@ import {
     typedObjectFromEntries,
     type PartialWithUndefined,
 } from '@augment-vir/common';
+import {checkValidShape, defineShape} from 'object-shape-tester';
 
 /** The kinds of setting a plugin can define, each rendered as its own form field. */
 export enum PluginSettingKind {
@@ -184,6 +185,8 @@ type PluginWithSettings<Fields extends PluginSettingFields> = Readonly<{
     settings?: PluginSettingsDefinition<Fields> | undefined;
 }>;
 
+const objectShape = defineShape({});
+
 function readStoredValues({
     pluginId,
     settings,
@@ -192,7 +195,7 @@ function readStoredValues({
     settings: Readonly<Pick<Settings, 'pluginSettings'>> | undefined;
 }>): Readonly<Record<string, unknown>> {
     const stored = settings?.pluginSettings?.[pluginId];
-    return check.isObject(stored) ? stored : {};
+    return checkValidShape(stored, objectShape) ? stored : {};
 }
 
 /**
