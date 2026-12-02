@@ -36,9 +36,7 @@ async function readPackageVersion(packageDir: string) {
     const packageJson: unknown = JSON.parse(
         await readFile(resolve(packageDir, 'package.json'), 'utf8'),
     );
-    assertValidShape(packageJson, packageVersionShape, {
-        allowExtraKeys: true,
-    });
+    assertValidShape(packageJson, packageVersionShape);
     return packageJson.version;
 }
 

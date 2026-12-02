@@ -97,9 +97,7 @@ async function readEntries({since, until}: Readonly<{since: string; until: strin
             }
             try {
                 const parsed: unknown = JSON.parse(line);
-                return checkValidShape(parsed, timedEntryShape, {
-                    allowExtraKeys: true,
-                }) &&
+                return checkValidShape(parsed, timedEntryShape) &&
                     parsed.at >= since &&
                     parsed.at <= until
                     ? [

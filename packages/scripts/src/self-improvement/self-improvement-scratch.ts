@@ -1,8 +1,9 @@
 // cspell:words gpgsign textconv
 import {hasErrorCode, runCommand} from 'agent-storm-util';
 import {type AnyDuration} from 'date-vir';
-import {constants} from 'node:fs';
-import {cp, mkdir, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {constants, createReadStream} from 'node:fs';
+import {copyFile, cp, mkdir, readdir, rm, stat} from 'node:fs/promises';
 import {basename, join, relative, sep} from 'node:path';
 
 /** Copying the checkout includes its `node_modules`, and adding it all to git takes a while. */
@@ -41,6 +42,9 @@ async function runScratchGit(scratchPath: string, args: ReadonlyArray<string>) {
     return await runCommand(
         'git',
         [
+            /** Git searches parent directories when the scratch repository is missing. */
+            '--git-dir=.git',
+            '--work-tree=.',
             '-c',
             'user.name=Agent Storm',
             '-c',
@@ -75,16 +79,28 @@ export async function writeScratchPatch({
         baselineCommit,
         `--output=${patchPath}`,
     ]);
-    return ((await stat(patchPath).catch(() => undefined))?.size ?? 0) > 0;
+    const patch = await stat(patchPath);
+    if (!patch.isFile()) {
+        throw new Error('Scratch patch export requires a regular output file.');
+    }
+    return patch.size > 0;
 }
 
-export async function readScratchPatchIfExists(patchPath: string) {
-    return await readFile(patchPath).catch((error: unknown) => {
-        if (hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR')) {
-            return undefined;
+export async function hashScratchPatch(patchPath: string | undefined) {
+    const hash = createHash('sha256');
+    if (patchPath) {
+        try {
+            const chunks: AsyncIterable<Buffer> = createReadStream(patchPath);
+            for await (const chunk of chunks) {
+                hash.update(chunk);
+            }
+        } catch (error) {
+            if (!hasErrorCode(error, 'ENOENT') && !hasErrorCode(error, 'ENOTDIR')) {
+                throw error;
+            }
         }
-        throw error;
-    });
+    }
+    return hash.digest('hex');
 }
 
 /**
@@ -155,8 +171,15 @@ export async function carryPatchForward({
     patchPath,
     unappliedPatchPath,
 }: Readonly<{scratchPath: string; patchPath: string; unappliedPatchPath: string}>) {
-    const patch = await readScratchPatchIfExists(patchPath);
-    if (!patch?.length) {
+    const patchStats = await stat(patchPath).catch((error: unknown) => {
+        if (hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR')) {
+            return undefined;
+        }
+        throw error;
+    });
+    if (patchStats && !patchStats.isFile()) {
+        throw new Error('Carry-over requires a regular patch file.');
+    } else if (!patchStats?.size) {
         return undefined;
     }
     const isAlreadyApplied = await runScratchGit(scratchPath, [
@@ -178,7 +201,7 @@ export async function carryPatchForward({
         ]);
         return 'Your previous patch was applied to this scratch copy.';
     } catch {
-        await writeFile(unappliedPatchPath, patch);
+        await copyFile(patchPath, unappliedPatchPath, constants.COPYFILE_FICLONE);
         return `Applying the previous patch to this scratch copy failed. Some or all of its fixes may already be present. Compare ${unappliedPatchPath} with the current code and carry forward useful fixes that are still missing.`;
     }
 }

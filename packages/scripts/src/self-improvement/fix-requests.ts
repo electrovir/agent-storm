@@ -1,13 +1,19 @@
 // cspell:words abposr akia bxox pousr
 import {check} from '@augment-vir/assert';
-import {getObjectTypedValues, removeDuplicates, wrapInTry} from '@augment-vir/common';
+import {
+    awaitedBlockingMap,
+    chunkArray,
+    getObjectTypedValues,
+    removeDuplicates,
+    wrapInTry,
+} from '@augment-vir/common';
 import {readFileIfExists} from '@augment-vir/node';
 import {
     gitTimeout,
     normalizePath,
+    readGitWorktrees,
     readOnlyGitEnv,
     runCommand,
-    tryGit,
     writeFileAtomically,
 } from 'agent-storm-util';
 import {type AnyDuration, convertDuration, createUtcFullDate, toUtcIsoString} from 'date-vir';
@@ -17,6 +23,7 @@ import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {
+    checkValidShape,
     checkWrapValidShape,
     defineShape,
     enumShape,
@@ -30,6 +37,23 @@ import {
 const maxDigestSessions = 150;
 const maxDigestFixCommits = 200;
 const fixCommitLogMaxBytes = 32 * 1024 * 1024;
+const fixCommitWords = [
+    'fix',
+    'bug',
+    'broke',
+    'broken',
+    'crash',
+    'stuck',
+    'wrong',
+    'again',
+    'regress',
+    'revert',
+    'flak',
+];
+const fixCommitSubjectPattern = new RegExp(String.raw`\b(${fixCommitWords.join('|')})`, 'i');
+
+/** A large first scan can exhaust the process's file descriptors if every log opens at once. */
+const maxConcurrentSessionReadsPerProvider = 16;
 
 /** Where the user typed a request. */
 export enum FixRequestSource {
@@ -118,9 +142,11 @@ function parseLine<const LineShape extends Shape>(line: string, shape: LineShape
     const parsed: unknown = wrapInTry(() => JSON.parse(line), {
         fallbackValue: undefined,
     });
-    return checkWrapValidShape(parsed, shape, {
-        allowExtraKeys: true,
-    });
+    return checkWrapValidShape(parsed, shape);
+}
+
+function stripLeadingImagePaths(text: string) {
+    return text.replace(/^\s*(?:\S+\.(?:png|jpe?g|gif|webp)\s*)+/i, '');
 }
 
 /**
@@ -128,7 +154,7 @@ function parseLine<const LineShape extends Shape>(line: string, shape: LineShape
  * behalf. Leading pasted image paths are dropped, since only the words say what broke.
  */
 function toRequestText(text: string) {
-    const trimmed = text.replace(/^(?:\S+\.(?:png|jpe?g|gif|webp)\s*)+/i, '').trim();
+    const trimmed = stripLeadingImagePaths(text).trim();
     const isAutomated =
         trimmed.startsWith('<') ||
         automatedPrefixes.some((prefix) => {
@@ -144,46 +170,53 @@ function isInFolders(cwd: string, folders: ReadonlyArray<string>) {
     });
 }
 
-/** Each line of a session log that `toValue` turns into a value. */
-async function mapSessionLines<Value>(
+/** Returning undefined skips a line. Returning false rejects the session log. */
+async function readSessionRequests(
     filePath: string,
-    toValue: (line: string) => Value | undefined,
+    readRequest: (line: string) => FixRequest | false | undefined,
 ) {
+    const input = createReadStream(filePath);
+    const closed = new Promise<void>((resolve) => {
+        input.once('close', resolve);
+    });
     const lines = createInterface({
-        input: createReadStream(filePath),
+        input,
         crlfDelay: Infinity,
     });
-    const values: Value[] = [];
+    const requests: FixRequest[] = [];
     try {
         for await (const line of lines) {
-            const value = toValue(line);
-            if (value != undefined) {
-                values.push(value);
+            const request = readRequest(line);
+            if (request === false) {
+                return [];
+            }
+            if (request != undefined) {
+                requests.push(request);
             }
         }
     } catch {
         /** The CLIs delete old session logs, so one can vanish between listing and reading. */
         return [];
-    }
-    return values;
-}
-
-async function readFirstLine(filePath: string) {
-    const input = createReadStream(filePath);
-    try {
-        for await (const line of createInterface({
-            input,
-            crlfDelay: Infinity,
-        })) {
-            return line;
-        }
-        return '';
-    } catch {
-        /** Same as `mapSessionLines`: a vanished log has nothing to read. */
-        return '';
     } finally {
         input.destroy();
+        await closed;
     }
+    return requests;
+}
+
+async function readSessionFiles(
+    files: ReadonlyArray<string>,
+    readFileRequests: (filePath: string) => Promise<FixRequest[]>,
+) {
+    const batches = await awaitedBlockingMap(
+        chunkArray(files, {
+            chunkSize: maxConcurrentSessionReadsPerProvider,
+        }),
+        async (batch) => {
+            return await Promise.all(batch.map(readFileRequests));
+        },
+    );
+    return batches.flat(2);
 }
 
 /** The `.jsonl` files under `dir` changed after `since`, as absolute paths. */
@@ -219,14 +252,25 @@ function isInWindow(sentAt: number, {since, until}: ScanWindow) {
     return sentAt > since && sentAt <= until;
 }
 
+const claudeContentPartShape = defineShape({
+    type: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    text: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
 function readClaudeText(content: unknown) {
     if (check.isString(content)) {
         return content;
     } else if (check.isArray(content)) {
         return content
             .map((part: unknown) => {
-                return check.isObject(part) && part.type === 'text' && check.isString(part.text)
-                    ? part.text
+                return checkValidShape(part, claudeContentPartShape) &&
+                    part.type === 'text' &&
+                    check.isString(part.text)
+                    ? stripLeadingImagePaths(part.text)
                     : '';
             })
             .join('\n');
@@ -256,37 +300,33 @@ async function readClaudeRequests(window: ScanWindow) {
             }),
         )
     ).flat();
-    return (
-        await Promise.all(
-            files.map(async (filePath) => {
-                return await mapSessionLines(filePath, (line): FixRequest | undefined => {
-                    if (!line.includes('"human"')) {
-                        return undefined;
-                    }
-                    const entry = parseLine(line, claudeEntryShape);
-                    const sentAt = entry ? Date.parse(entry.timestamp) : NaN;
-                    const text =
-                        entry?.type === 'user' &&
-                        entry.origin.kind === 'human' &&
-                        isInFolders(entry.cwd, window.folders) &&
-                        isInWindow(sentAt, window)
-                            ? toRequestText(readClaudeText(entry.message.content))
-                            : undefined;
-                    return entry && text
-                        ? {
-                              source:
-                                  entry.entrypoint === 'cli'
-                                      ? FixRequestSource.ClaudeCli
-                                      : FixRequestSource.AgentStorm,
-                              sessionId: entry.sessionId,
-                              sentAt,
-                              text,
-                          }
-                        : undefined;
-                });
-            }),
-        )
-    ).flat();
+    return await readSessionFiles(files, async (filePath) => {
+        return await readSessionRequests(filePath, (line) => {
+            if (!line.includes('"human"')) {
+                return undefined;
+            }
+            const entry = parseLine(line, claudeEntryShape);
+            const sentAt = entry ? Date.parse(entry.timestamp) : NaN;
+            const text =
+                entry?.type === 'user' &&
+                entry.origin.kind === 'human' &&
+                isInFolders(entry.cwd, window.folders) &&
+                isInWindow(sentAt, window)
+                    ? toRequestText(readClaudeText(entry.message.content))
+                    : undefined;
+            return entry && text
+                ? {
+                      source:
+                          entry.entrypoint === 'cli'
+                              ? FixRequestSource.ClaudeCli
+                              : FixRequestSource.AgentStorm,
+                      sessionId: entry.sessionId,
+                      sentAt,
+                      text,
+                  }
+                : undefined;
+        });
+    });
 }
 
 async function readCodexRequests(window: ScanWindow) {
@@ -295,66 +335,55 @@ async function readCodexRequests(window: ScanWindow) {
         since: window.since,
         isRecursive: true,
     });
-    return (
-        await Promise.all(
-            files.map(async (filePath) => {
-                const meta = parseLine(await readFirstLine(filePath), codexMetaShape);
+    return await readSessionFiles(files, async (filePath) => {
+        let meta: typeof codexMetaShape.runtimeType | undefined;
+        return await readSessionRequests(filePath, (line) => {
+            if (!meta) {
+                const header = parseLine(line, codexMetaShape);
                 if (
-                    meta?.type !== 'session_meta' ||
-                    !isInFolders(normalizePath(meta.payload.cwd), window.folders)
+                    header?.type !== 'session_meta' ||
+                    !isInFolders(normalizePath(header.payload.cwd), window.folders)
                 ) {
-                    return [];
+                    return false;
                 }
-                return await mapSessionLines(filePath, (line): FixRequest | undefined => {
-                    if (!line.includes('"role":"user"')) {
-                        return undefined;
-                    }
-                    const entry = parseLine(line, codexEntryShape);
-                    const sentAt = entry ? Date.parse(entry.timestamp) : NaN;
-                    const text =
-                        entry?.type === 'response_item' &&
-                        entry.payload.type === 'message' &&
-                        entry.payload.role === 'user' &&
-                        isInWindow(sentAt, window)
-                            ? toRequestText(
-                                  entry.payload.content
-                                      .map((part) => part.text || '')
-                                      .filter((part) => !!toRequestText(part))
-                                      .join('\n'),
-                              )
-                            : undefined;
-                    return text
-                        ? {
-                              source:
-                                  meta.payload.originator === 'agent-storm'
-                                      ? FixRequestSource.AgentStorm
-                                      : FixRequestSource.CodexCli,
-                              sessionId: meta.payload.id,
-                              sentAt,
-                              text,
-                          }
+                meta = header;
+                return undefined;
+            } else if (line.includes('"role":"user"')) {
+                const entry = parseLine(line, codexEntryShape);
+                const sentAt = entry ? Date.parse(entry.timestamp) : NaN;
+                const text =
+                    entry?.type === 'response_item' &&
+                    entry.payload.type === 'message' &&
+                    entry.payload.role === 'user' &&
+                    isInWindow(sentAt, window)
+                        ? entry.payload.content
+                              .map((part) => toRequestText(part.text || ''))
+                              .filter(check.isDefined)
+                              .join('\n')
                         : undefined;
-                });
-            }),
-        )
-    ).flat();
+                return text
+                    ? {
+                          source:
+                              meta.payload.originator === 'agent-storm'
+                                  ? FixRequestSource.AgentStorm
+                                  : FixRequestSource.CodexCli,
+                          sessionId: meta.payload.id,
+                          sentAt,
+                          text,
+                      }
+                    : undefined;
+            } else {
+                return undefined;
+            }
+        });
+    });
 }
 
 /** The checkout and each of its worktrees. */
 async function listCheckoutFolders(checkoutPath: string) {
-    const worktrees = (
-        (await tryGit(checkoutPath, [
-            'worktree',
-            'list',
-            '--porcelain',
-        ])) || ''
-    )
-        .split('\n')
-        .filter((line) => line.startsWith('worktree '))
-        .map((line) => normalizePath(line.slice('worktree '.length)));
     return removeDuplicates([
         normalizePath(checkoutPath),
-        ...worktrees,
+        ...(await readGitWorktrees(checkoutPath)).map(({path}) => path),
     ]);
 }
 
@@ -370,40 +399,46 @@ async function readFixCommits(checkoutPath: string) {
             'log',
             `--since=${requestRetention.days}.days`,
             '--no-merges',
+            '--fixed-strings',
+            '--regexp-ignore-case',
+            ...fixCommitWords.map((word) => `--grep=${word}`),
             '--date=short',
             `--pretty=format:${recordSeparator}%ad %s`,
             '--name-only',
         ],
         {
             cwd: checkoutPath,
-            env: readOnlyGitEnv,
+            env: {
+                ...readOnlyGitEnv,
+                LC_ALL: 'C',
+            },
             timeout: gitTimeout,
             maxBuffer: fixCommitLogMaxBytes,
         },
     );
     return stdout
         .split(recordSeparator)
+        .filter((record) => {
+            const [subject = ''] = record.trimStart().split('\n', 1);
+            /** Git also searches the commit body. */
+            return fixCommitSubjectPattern.test(subject);
+        })
+        .slice(0, maxDigestFixCommits)
         .map((record) => {
             const [
                 subject = '',
                 ...files
             ] = record.trim().split('\n');
             const areas = removeDuplicates(
-                files
-                    .filter(Boolean)
-                    .map((file) => /^packages\/([^/]+)\//.exec(file)?.[1] || file.split('/')[0]),
+                files.filter(Boolean).map((file) => {
+                    return /^packages\/([^/]+)\//.exec(file)?.[1] || file.split('/')[0] || '';
+                }),
             );
-            return /\b(fix|bug|broke|broken|crash|stuck|wrong|again|regress|revert|flak)/i.test(
-                subject,
-            )
-                ? [
-                      `- ${subject}`,
-                      ...(areas.length ? [`(${areas.join(', ')})`] : []),
-                  ].join(' ')
-                : undefined;
-        })
-        .filter((line) => line != undefined)
-        .slice(0, maxDigestFixCommits);
+            return [
+                `- ${redactSecrets(subject)}`,
+                ...(areas.length ? [`(${areas.map(redactSecrets).join(', ')})`] : []),
+            ].join(' ');
+        });
 }
 
 /** Likely secrets, which never reach the digest, since an AI provider reads it. */
@@ -439,20 +474,30 @@ function formatRequests(requests: ReadonlyArray<FixRequest>) {
         Object.groupBy(requests, (request) => request.sessionId),
     ).filter(check.isDefined);
     return sessions
-        .map((session) => session.toSorted((first, second) => first.sentAt - second.sentAt))
-        .toSorted((first, second) => (second.at(-1)?.sentAt ?? 0) - (first.at(-1)?.sentAt ?? 0))
-        .slice(0, maxDigestSessions)
         .map((session) => {
+            return {
+                session,
+                latestSentAt: session.reduce(
+                    (latest, {sentAt}) => Math.max(latest, sentAt),
+                    Number.NEGATIVE_INFINITY,
+                ),
+            };
+        })
+        .toSorted((first, second) => second.latestSentAt - first.latestSentAt)
+        .slice(0, maxDigestSessions)
+        .map(({session}) => {
+            const shown = session
+                .toSorted((first, second) => first.sentAt - second.sentAt)
+                .slice(0, 3);
             const [
                 first,
                 ...followUps
-            ] = session;
+            ] = shown;
+            const hiddenCount = session.length - shown.length;
             return [
                 `- ${toUtcIsoString(createUtcFullDate(first?.sentAt ?? 0)).slice(0, 10)} (${first?.source}): ${shorten(first?.text || '', 400)}`,
-                ...followUps
-                    .slice(0, 2)
-                    .map((followUp) => `    - then: ${shorten(followUp.text, 200)}`),
-                ...(followUps.length > 2 ? [`    - (${followUps.length - 2} more)`] : []),
+                ...followUps.map((followUp) => `    - then: ${shorten(followUp.text, 200)}`),
+                ...(hiddenCount ? [`    - (${hiddenCount} more)`] : []),
             ].join('\n');
         });
 }

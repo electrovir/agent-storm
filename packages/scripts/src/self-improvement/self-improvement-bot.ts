@@ -8,17 +8,17 @@ import {
 } from '@agent-storm/bot';
 import {extractErrorMessage, log, shellQuote, wrapInTry} from '@augment-vir/common';
 import {readFileIfExists} from '@augment-vir/node';
-import {userDataDir, writeFileAtomically} from 'agent-storm-util';
+import {hasErrorCode, userDataDir, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, getNowInIsoString} from 'date-vir';
 import {createHash} from 'node:crypto';
-import {mkdir, realpath, rm, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, realpath, rm, writeFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {defineShape, enumShape, nullableShape, parseJsonWithShape} from 'object-shape-tester';
 import {updateFixRequestDigest} from './fix-requests.js';
 import {
     carryPatchForward,
     findScratchNotesDir,
-    readScratchPatchIfExists,
+    hashScratchPatch,
     resetScratchCopy,
     scratchPatchDiffFlags,
     writeScratchPatch,
@@ -117,6 +117,10 @@ function halt({run, reason}: Readonly<{run: Readonly<Run>; reason: string}>) {
     };
 }
 
+function extractCurrentProblem(journal: string | undefined) {
+    return /^Current problem:(.*)/i.exec(journal || '')?.[1]?.trim() || '';
+}
+
 /** Compares the scratch copy and journal with the end of the last turn, and picks the next prompt. */
 async function moveOn(run: Readonly<Run>) {
     const hasChanges = await writeScratchPatch({
@@ -125,11 +129,9 @@ async function moveOn(run: Readonly<Run>) {
         patchPath: progressPatchPath,
     });
     const journal = (await readFileIfExists(journalPath)) || '';
-    const codeFingerprint = createHash('sha256')
-        .update((hasChanges ? await readScratchPatchIfExists(progressPatchPath) : undefined) ?? '')
-        .digest('hex');
+    const codeFingerprint = await hashScratchPatch(hasChanges ? progressPatchPath : undefined);
     const fingerprint = createHash('sha256').update(codeFingerprint).update(journal).digest('hex');
-    const problem = /^Current problem:(.*)/i.exec(journal)?.[1]?.trim() || '';
+    const problem = extractCurrentProblem(journal);
     const stalledTurnCount = fingerprint === run.progressFingerprint ? run.stalledTurnCount + 1 : 0;
     const isSameProblem = !!problem && problem === run.currentProblem;
     const currentProblemTurnCount = isSameProblem ? run.currentProblemTurnCount + 1 : 1;
@@ -192,11 +194,12 @@ const turnSettlers: Readonly<
                   nextPrompt: `Agent Storm self-improvement: your last turn failed. Continue, per ${instructionsPath}.`,
               };
     },
-    [BotAiRunStatus.TimedOut](run) {
-        const problemName = run.currentProblem ? `"${run.currentProblem}"` : 'that problem';
+    async [BotAiRunStatus.TimedOut](run) {
+        const problem = extractCurrentProblem(await readFileIfExists(journalPath));
+        const problemName = problem ? `"${problem}"` : 'any unfinished problem from that turn';
         return {
             ...run,
-            nextPrompt: `Agent Storm self-improvement: your last turn ran too long and was stopped. Abandon ${problemName}: undo its unfinished edits, log it under Abandoned in the journal, and take a different problem, per ${instructionsPath}.`,
+            nextPrompt: `Agent Storm self-improvement: your last turn ran too long and was stopped. Abandon ${problemName}. Undo its unfinished edits, log it under Abandoned in the journal, and take a different problem, per ${instructionsPath}.`,
         };
     },
     [BotAiRunStatus.OverSpendLimit](run) {
@@ -258,19 +261,28 @@ async function wrapUp({
 async function startRun({
     previousRun,
     checkoutPath,
-}: Readonly<{previousRun: Readonly<Run> | undefined; checkoutPath: string}>) {
-    const startedAt = Date.now();
+    startedAt,
+}: Readonly<{previousRun: Readonly<Run> | undefined; checkoutPath: string; startedAt: number}>) {
     const carriedPatchPath = join(stateDir, 'carried.patch');
     await rm(carriedPatchPath, {
         force: true,
     });
+    const previousScratch = previousRun
+        ? await lstat(scratchPath).catch((error: unknown) => {
+              if (!hasErrorCode(error, 'ENOENT')) {
+                  throw error;
+              }
+              return undefined;
+          })
+        : undefined;
     const hasCarriedChanges =
-        !!previousRun &&
-        (await writeScratchPatch({
-            scratchPath,
-            baselineCommit: previousRun.baselineCommit,
-            patchPath: carriedPatchPath,
-        }).catch(() => false));
+        previousRun && previousScratch
+            ? await writeScratchPatch({
+                  scratchPath,
+                  baselineCommit: previousRun.baselineCommit,
+                  patchPath: carriedPatchPath,
+              })
+            : false;
     const journal = (await readFileIfExists(journalPath)) || '';
     const baselineCommit = await resetScratchCopy({
         checkoutPath,
@@ -345,6 +357,7 @@ export default defineBot({
         },
     },
     async execute({agentStorm, run}) {
+        const passStartedAt = Date.now();
         const lastUserInputAt = await agentStorm.readLastUserInputAt();
         if (lastUserInputAt == undefined) {
             return undefined;
@@ -361,18 +374,46 @@ export default defineBot({
         if (storedRun?.phase === RunPhase.Working && current?.phase === RunPhase.Halted) {
             await run.report(`Self-improvement stopped early: ${current.haltReason}`);
         }
-        if (
-            current &&
-            current.phase !== RunPhase.WrappedUp &&
-            lastUserInputAt > current.startedAt
+        const isAwayLongEnough =
+            Date.now() - lastUserInputAt >=
+            convertDuration(
+                {
+                    hours: 3,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds;
+        const preparedRun =
+            current && current.phase !== RunPhase.WrappedUp
+                ? current
+                : isAwayLongEnough
+                  ? await startRun({
+                        previousRun: current,
+                        checkoutPath,
+                        startedAt: passStartedAt,
+                    })
+                  : undefined;
+        if (!preparedRun) {
+            return undefined;
+        }
+        const latestUserInputAt =
+            lastUserInputAt >= preparedRun.startedAt
+                ? lastUserInputAt
+                : await agentStorm.readLastUserInputAt();
+        if (latestUserInputAt == undefined) {
+            return undefined;
+        } else if (
+            latestUserInputAt >= preparedRun.startedAt ||
+            latestUserInputAt > lastUserInputAt
         ) {
             const wrapUpPrompt = await wrapUp({
-                run: current,
+                run: preparedRun,
                 checkoutPath,
                 report: run.report,
             });
             await saveRun({
-                ...current,
+                ...preparedRun,
                 phase: RunPhase.WrappedUp,
                 isTurnPending: false,
             });
@@ -382,37 +423,15 @@ export default defineBot({
                       cwd: scratchPath,
                   }
                 : undefined;
-        } else if (current?.phase === RunPhase.Halted) {
+        } else if (preparedRun.phase === RunPhase.Halted) {
             return undefined;
         } else {
-            const isAwayLongEnough =
-                Date.now() - lastUserInputAt >=
-                convertDuration(
-                    {
-                        hours: 3,
-                    },
-                    {
-                        milliseconds: true,
-                    },
-                ).milliseconds;
-            const working =
-                current?.phase === RunPhase.Working
-                    ? current
-                    : isAwayLongEnough
-                      ? await startRun({
-                            previousRun: current,
-                            checkoutPath,
-                        })
-                      : undefined;
-            if (!working) {
-                return undefined;
-            }
             await saveRun({
-                ...working,
+                ...preparedRun,
                 isTurnPending: true,
             });
             return {
-                prompt: working.nextPrompt,
+                prompt: preparedRun.nextPrompt,
                 cwd: scratchPath,
                 isUnattended: true,
             };
