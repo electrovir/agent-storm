@@ -1,5 +1,5 @@
-<!DOCTYPE html><html class="default" lang="en" data-base="./"><head><meta charset="utf-8"/><meta http-equiv="x-ua-compatible" content="IE=edge"/><title>@agent-storm/bot - v0.11.1</title><meta name="description" content="Documentation for @agent-storm/bot"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="assets/style.css?cache=1796077833539"/><link rel="stylesheet" href="assets/highlight.css?cache=1796077833539"/><script defer src="assets/main.js?cache=1796077833539"></script><script async src="assets/icons.js?cache=1796077833539" id="tsd-icons-script"></script><script async src="assets/search.js?cache=1796077833539" id="tsd-search-script"></script><script async src="assets/navigation.js?cache=1796077833539" id="tsd-nav-script"></script></head><body><script>document.documentElement.dataset.theme = localStorage.getItem("tsd-theme") || "os";document.body.style.display="none";setTimeout(() => window.app?app.showPage():document.body.style.removeProperty("display"),500)</script><header class="tsd-page-toolbar">
-<div class="tsd-toolbar-contents container"><a href="index.html" class="title">@agent-storm/bot - v0.11.1</a>
+<!DOCTYPE html><html class="default" lang="en" data-base="./"><head><meta charset="utf-8"/><meta http-equiv="x-ua-compatible" content="IE=edge"/><title>@agent-storm/bot - v0.11.2</title><meta name="description" content="Documentation for @agent-storm/bot"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="assets/style.css?cache=1796182174307"/><link rel="stylesheet" href="assets/highlight.css?cache=1796182174307"/><script defer src="assets/main.js?cache=1796182174307"></script><script async src="assets/icons.js?cache=1796182174307" id="tsd-icons-script"></script><script async src="assets/search.js?cache=1796182174307" id="tsd-search-script"></script><script async src="assets/navigation.js?cache=1796182174307" id="tsd-nav-script"></script></head><body><script>document.documentElement.dataset.theme = localStorage.getItem("tsd-theme") || "os";document.body.style.display="none";setTimeout(() => window.app?app.showPage():document.body.style.removeProperty("display"),500)</script><header class="tsd-page-toolbar">
+<div class="tsd-toolbar-contents container"><a href="index.html" class="title">@agent-storm/bot - v0.11.2</a>
 <div id="tsd-toolbar-links"><a href="/agent-storm/">Agent Storm</a><a href="/agent-storm/docs/">Docs</a></div><button id="tsd-search-trigger" class="tsd-widget" aria-label="Search"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><use href="assets/icons.svg#icon-search"></use></svg></button><dialog id="tsd-search" aria-label="Search"><input role="combobox" id="tsd-search-input" aria-controls="tsd-search-results" aria-autocomplete="list" aria-expanded="true" autocapitalize="off" autocomplete="off" placeholder="Search the docs" maxLength="100"/>
 <ul role="listbox" id="tsd-search-results"></ul>
 <div id="tsd-search-status" aria-live="polite" aria-atomic="true">
@@ -7,7 +7,7 @@
 <div class="container container-main">
 <div class="col-content">
 <div class="tsd-page-title">
-<h1>@agent-storm/bot - v0.11.1</h1></div>
+<h1>@agent-storm/bot - v0.11.2</h1></div>
 <div class="tsd-panel tsd-typography"><h1 id="agent-stormbot" class="tsd-anchor-link">@agent-storm/bot<a href="#agent-stormbot" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h1>
 <p>Bots that run on a schedule, do their routine work in plain scripts, and only call an AI model when a step needs judgment. They run inside <a href="https://github.com/electrovir/agent-storm">Agent Storm</a>'s Bots tab or on their own: from a terminal, a cron job, or a deployed container.</p>
 <h2 id="install" class="tsd-anchor-link">Install<a href="#install" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h2>
@@ -48,7 +48,7 @@
 </table>
 <p><code>createWorktree</code> still makes the worktree, with <code>git worktree add</code> beside the checkout, and <code>notify</code> just logs.</p>
 <h3 id="running-in-agent-storm" class="tsd-anchor-link">Running in Agent Storm<a href="#running-in-agent-storm" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h3>
-<p>Open the Bots tab. Nothing in a repo runs until you approve its config file once. Later edits to it or its bot files don't ask again. Each bot then gets an on/off switch, an interval, a model override, environment variables for its command and AI threads (such as API keys or <code>AWS_PROFILE</code>), a &quot;Run now&quot; button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history.</p>
+<p>Right-click the repo's folder in Agent Storm's Build sidebar and turn on Allow Bots. Nothing in a repo runs until you do, and later edits to its config or bot files don't ask again. Its bots then show in the Bots tab, each one off until you turn it on. Each bot gets an on/off switch, an interval, a model override, environment variables for its command and AI threads (such as API keys or <code>AWS_PROFILE</code>), a &quot;Run now&quot; button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history.</p>
 <p>A bot's <code>isAvailable</code> can keep it out of the Bots tab. It gets <code>agentStormCheckoutPath</code>: the git checkout Agent Storm runs from, or <code>undefined</code> when Agent Storm runs from a release.</p>
 <h3 id="running-on-its-own" class="tsd-anchor-link">Running on its own<a href="#running-on-its-own" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <pre><code class="sh"><span class="hl-0">npx</span><span class="hl-1"> </span><span class="hl-3">--</span><span class="hl-1"> </span><span class="hl-2">agent-storm-bot</span><span class="hl-1"> </span><span class="hl-2">triage-alerts</span>
@@ -91,7 +91,7 @@
 <li><a href="#running-on-its-own"><span>Running on its own</span></a></li></ul></li></ul></div></details></div>
 <div class="site-menu">
 <nav id="tsd-sidebar-links" class="tsd-navigation"><a href="/agent-storm/" class="tsd-nav-link">Agent Storm</a><a href="/agent-storm/docs/" class="tsd-nav-link">Docs</a></nav>
-<nav class="tsd-navigation"><a href="modules.html">@agent-storm/bot - v0.11.1</a>
+<nav class="tsd-navigation"><a href="modules.html">@agent-storm/bot - v0.11.2</a>
 <ul class="tsd-small-nested-navigation" id="tsd-nav-container">
 <li>Loading...</li></ul></nav></div></div></div><footer>
 <p class="tsd-generator">Generated using <a href="https://typedoc.org/" target="_blank">TypeDoc</a></p></footer>
