@@ -18,7 +18,7 @@ describe(alignSeries.name, () => {
                             value: 20,
                         },
                         {
-                            at: 1000,
+                            at: 0,
                             value: 10,
                         },
                     ],
@@ -31,12 +31,16 @@ describe(alignSeries.name, () => {
                             at: 3000,
                             value: 30,
                         },
+                        {
+                            at: 0,
+                            value: 40,
+                        },
                     ],
                 },
             ]),
             {
                 times: [
-                    1000,
+                    0,
                     2000,
                     3000,
                 ],
@@ -55,7 +59,7 @@ describe(alignSeries.name, () => {
                         label: 'api',
                         axis: ChartAxis.Right,
                         values: [
-                            undefined,
+                            40,
                             undefined,
                             30,
                         ],

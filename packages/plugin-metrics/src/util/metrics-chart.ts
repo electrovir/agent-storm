@@ -1,4 +1,4 @@
-import {createArray, omitObjectKeys, removeDuplicates} from '@augment-vir/common';
+import {createArray, omitObjectKeys} from '@augment-vir/common';
 import {
     type AnyDuration,
     convertDuration,
@@ -14,11 +14,13 @@ import {type PanelData} from '../metrics-api.js';
  * them in place of its points: `undefined` where it has no point.
  */
 export function alignSeries(series: Readonly<PanelData['series']>) {
-    const times = removeDuplicates(
-        series.flatMap((entry) => {
-            return entry.points.map((point) => point.at);
-        }),
-    ).toSorted((first, second) => first - second);
+    const uniqueTimes = new Set<number>();
+    series.forEach(({points}) => {
+        points.forEach(({at}) => {
+            uniqueTimes.add(at);
+        });
+    });
+    const times = [...uniqueTimes].toSorted((first, second) => first - second);
     return {
         times,
         series: series.map((entry) => {

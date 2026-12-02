@@ -36,7 +36,7 @@ declare module 'chart.js' {
 }
 
 function toTranslucent({cssColor, alpha}: Readonly<{cssColor: string; alpha: number}>) {
-    return color(cssColor).alpha(alpha).rgbString();
+    return color(cssColor).alpha(alpha).rgbString() || cssColor;
 }
 
 /** A line or shaded span, in pixels along the scale it marks. */

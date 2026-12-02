@@ -94,16 +94,19 @@ export function createKeyUsageSync({
                 periodMs: dayMs,
             });
             const syncState = await store.readSyncState(sourceId);
+            signal.throwIfAborted();
             const isFullSyncDue =
                 syncState?.fullSyncStartedAt == undefined ||
                 now - syncState.fullSyncStartedAt >= dayMs;
             if (isFullSyncDue) {
+                const apiKeys = await target.provider.readApiKeys({
+                    secret: target.secret,
+                    signal,
+                });
+                signal.throwIfAborted();
                 await store.saveApiKeys({
                     sourceId,
-                    apiKeys: await target.provider.readApiKeys({
-                        secret: target.secret,
-                        signal,
-                    }),
+                    apiKeys,
                 });
                 await store.saveSyncState({
                     sourceId,
@@ -112,6 +115,7 @@ export function createKeyUsageSync({
                         fullSyncedFrom: recentStartAt,
                     },
                 });
+                signal.throwIfAborted();
             }
 
             const recentUsage = await target.provider.readUsage({
@@ -120,6 +124,7 @@ export function createKeyUsageSync({
                 endAt: now,
                 signal,
             });
+            signal.throwIfAborted();
             await store.replaceKeyUsage({
                 sourceId,
                 startAt: recentStartAt,
@@ -160,12 +165,14 @@ export function createKeyUsageSync({
                     maxWindow: target.provider.maxWindow,
                 }),
                 async (window) => {
+                    signal.throwIfAborted();
                     const usage = await target.provider.readUsage({
                         secret: target.secret,
                         startAt: window.startAt,
                         endAt: window.endAt,
                         signal,
                     });
+                    signal.throwIfAborted();
                     await store.replaceKeyUsage({
                         sourceId,
                         startAt: window.startAt,

@@ -109,6 +109,8 @@ const annotationPropertiesShape = defineShape({
     visible: nullableShape(false),
 });
 
+const metricEntryOptionsShape = defineShape({});
+
 /** The object that can end an entry in a metric widget's `metrics`. */
 const metricOptionsShape = defineShape({
     expression: nullableShape(''),
@@ -305,7 +307,7 @@ function resolveEntry({
         return undefined;
     }
     const lastValue: unknown = entry.at(-1);
-    const options = check.isObject(lastValue) ? lastValue : {};
+    const options = checkValidShape(lastValue, metricEntryOptionsShape) ? lastValue : {};
     if (!checkValidShape(options, metricOptionsShape)) {
         return undefined;
     }

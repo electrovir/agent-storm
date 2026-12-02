@@ -1,4 +1,4 @@
-import {createArray, groupArrayBy} from '@augment-vir/common';
+import {createArray, getOrSetFromMap, groupArrayBy} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {type KeyRef, KeyUsageMeasure, keyUsageMeasures} from '../metrics-api.js';
 import {alignDown, selectPeriodSeconds} from '../util/metrics-time.js';
@@ -370,6 +370,18 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                     });
                 },
             );
+            const latestBucketStartsBySource = new Map<string, Map<string, number>>();
+            rows.forEach(({sourceId, apiKeyId, startAt: bucketStartAt}) => {
+                const latestBucketStarts = getOrSetFromMap(
+                    latestBucketStartsBySource,
+                    sourceId,
+                    () => new Map<string, number>(),
+                );
+                latestBucketStarts.set(
+                    apiKeyId,
+                    Math.max(latestBucketStarts.get(apiKeyId) ?? bucketStartAt, bucketStartAt),
+                );
+            });
             const refreshTimes = keys.map((key) => {
                 return syncStates.find((syncState) => syncState.sourceId === key.sourceId)
                     ?.dataRefreshedAt;
@@ -382,25 +394,23 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                         return entry.sourceId === key.sourceId && entry.apiKeyId === key.apiKeyId;
                     });
                     const syncState = syncStates.find((entry) => entry.sourceId === key.sourceId);
-                    const fillEndAt = rows
-                        .filter((row) => {
-                            return row.sourceId === key.sourceId && row.apiKeyId === key.apiKeyId;
-                        })
-                        .reduce(
-                            (latest, row) => {
-                                return Math.max(
-                                    latest,
-                                    alignDown({
-                                        at: row.startAt,
-                                        periodMs,
-                                    }) + periodMs,
-                                );
-                            },
-                            Math.min(
-                                endAt,
-                                syncState?.dataRefreshedAt ?? syncState?.syncedAt ?? startAt,
-                            ),
-                        );
+                    const knownThrough = Math.min(
+                        endAt,
+                        syncState?.dataRefreshedAt ?? syncState?.syncedAt ?? startAt,
+                    );
+                    const latestBucketStart = latestBucketStartsBySource
+                        .get(key.sourceId)
+                        ?.get(key.apiKeyId);
+                    const fillEndAt =
+                        latestBucketStart == undefined
+                            ? knownThrough
+                            : Math.max(
+                                  knownThrough,
+                                  alignDown({
+                                      at: latestBucketStart,
+                                      periodMs,
+                                  }) + periodMs,
+                              );
                     return {
                         label: apiKey?.name || apiKey?.hint || key.apiKeyId,
                         points: createArray(

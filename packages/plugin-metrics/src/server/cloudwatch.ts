@@ -4,6 +4,7 @@ import {
     GetMetricDataCommand,
     type MetricDataQuery,
     type MetricDataResult,
+    ScanBy,
 } from '@aws-sdk/client-cloudwatch';
 import {convertDuration, createUtcFullDate, toJsDate} from 'date-vir';
 import {
@@ -161,23 +162,26 @@ export async function readCloudWatchPanelData({
               minPeriodSeconds: 60,
           });
     const pages = await withCloudWatchClient(access, async ({client, signal}) => {
+        const request = {
+            MetricDataQueries: queries.map((query) => {
+                return (
+                    queryBuilders[
+                        query.kind
+                    ] satisfies QueryBuilder<any> as QueryBuilder<CloudWatchQuery>
+                )({
+                    query,
+                    periodSeconds,
+                });
+            }),
+            StartTime: toJsDate(createUtcFullDate(startAt)),
+            EndTime: toJsDate(createUtcFullDate(endAt)),
+            ScanBy: ScanBy.TIMESTAMP_ASCENDING,
+        };
         return await readPages({
             async readPage(nextToken) {
                 return await client.send(
                     new GetMetricDataCommand({
-                        MetricDataQueries: queries.map((query) => {
-                            return (
-                                queryBuilders[
-                                    query.kind
-                                ] satisfies QueryBuilder<any> as QueryBuilder<CloudWatchQuery>
-                            )({
-                                query,
-                                periodSeconds,
-                            });
-                        }),
-                        StartTime: toJsDate(createUtcFullDate(startAt)),
-                        EndTime: toJsDate(createUtcFullDate(endAt)),
-                        ScanBy: 'TimestampAscending',
+                        ...request,
                         NextToken: nextToken,
                     }),
                     {
@@ -191,7 +195,10 @@ export async function readCloudWatchPanelData({
         });
     });
     /** A long result arrives split across pages. */
-    const results = pages.flatMap((page) => page.MetricDataResults || []);
+    const resultsById = Map.groupBy(
+        pages.flatMap((page) => page.MetricDataResults || []),
+        (result) => result.Id,
+    );
 
     return {
         series: queries
@@ -199,7 +206,7 @@ export async function readCloudWatchPanelData({
             .flatMap((query) => {
                 const labelGroups = getObjectTypedEntries(
                     groupArrayBy(
-                        results.filter((result) => result.Id === query.id),
+                        resultsById.get(query.id) ?? [],
                         (result) => result.Label || query.id,
                     ),
                 );

@@ -175,4 +175,55 @@ describe(createKeyUsageSync.name, () => {
             );
         });
     });
+    it('keeps the previous sync state when a canceled read finishes', async () => {
+        await withKeyUsageStore(async (store) => {
+            const syncedAt = Date.now();
+            await store.saveSyncState({
+                sourceId,
+                changes: {
+                    syncedAt,
+                    fullSyncStartedAt: syncedAt,
+                    fullSyncedFrom: 0,
+                },
+            });
+            const previousState = await store.readSyncState(sourceId);
+            const started = Promise.withResolvers<AbortSignal | undefined>();
+            const usage =
+                Promise.withResolvers<Awaited<ReturnType<KeyUsageProvider['readUsage']>>>();
+            const {provider} = createFakeProvider({
+                failure: undefined,
+            });
+            const changes: boolean[] = [];
+            const sync = createKeyUsageSync({
+                store,
+                findSyncTarget() {
+                    return Promise.resolve({
+                        provider: {
+                            ...provider,
+                            readUsage({signal}) {
+                                started.resolve(signal);
+                                return usage.promise;
+                            },
+                        } satisfies KeyUsageProvider,
+                        secret: 'test-secret',
+                    });
+                },
+                onChange({hasNewUsage}) {
+                    changes.push(hasNewUsage);
+                },
+            });
+            sync.startSync(sourceId);
+            const signal = await started.promise;
+            const canceled = sync.cancelSync(sourceId);
+            usage.resolve({
+                usage: [],
+                costs: [],
+                dataRefreshedAt: syncedAt,
+            });
+            await canceled;
+            assert.isTrue(signal?.aborted);
+            assert.deepEquals(await store.readSyncState(sourceId), previousState);
+            assert.isLengthExactly(changes, 0);
+        });
+    });
 });

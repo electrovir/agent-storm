@@ -1,7 +1,7 @@
 import {type PartialWithUndefined} from '@augment-vir/common';
 
 /** Reads a paginated list's pages, first page first, until its last page or `maxPageCount` pages. */
-export async function readPages<Page>({
+export function readPages<Page>({
     readPage,
     findNextCursor,
     cursor,
@@ -16,22 +16,26 @@ export async function readPages<Page>({
         /** Unlimited when unset. */
         maxPageCount: number;
     }>
->): Promise<Page[]> {
-    /** Recursion is why this has a return type. */
-    const page = await readPage(cursor);
-    const nextCursor = findNextCursor(page);
-    const remainingPageCount = maxPageCount == undefined ? undefined : maxPageCount - 1;
-    return [
-        page,
-        ...(nextCursor && (remainingPageCount == undefined || remainingPageCount > 0)
-            ? await readPages({
-                  readPage,
-                  findNextCursor,
-                  cursor: nextCursor,
-                  maxPageCount: remainingPageCount,
-              })
-            : []),
-    ];
+>) {
+    const seenCursors = new Set<string | undefined>();
+
+    async function readFrom(pageCursor: string | undefined): Promise<Page[]> {
+        /** Recursion is why this has a return type. */
+        if (seenCursors.has(pageCursor)) {
+            throw new Error('The service repeated a pagination cursor.');
+        }
+        seenCursors.add(pageCursor);
+        const page = await readPage(pageCursor);
+        const nextCursor = findNextCursor(page);
+        return [
+            page,
+            ...(nextCursor && (maxPageCount == undefined || seenCursors.size < maxPageCount)
+                ? await readFrom(nextCursor)
+                : []),
+        ];
+    }
+
+    return readFrom(cursor);
 }
 
 /**
@@ -45,5 +49,11 @@ export function findNextPageCursor({
     hasMore: boolean;
     cursor: string | null | undefined;
 }>) {
-    return (hasMore && cursor) || undefined;
+    if (hasMore && cursor) {
+        return cursor;
+    } else if (hasMore) {
+        throw new Error('The service omitted the cursor for the next page.');
+    } else {
+        return undefined;
+    }
 }
