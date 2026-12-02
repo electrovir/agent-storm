@@ -32,23 +32,23 @@
     "dependencies": {
         "@agent-storm/common": "^0.11.1",
         "@agent-storm/core": "^0.11.1",
-        "@augment-vir/assert": "^32.7.1",
-        "@augment-vir/common": "^32.7.1",
-        "@aws-sdk/client-cloudwatch": "^3.1175.0",
+        "@augment-vir/assert": "^32.7.2",
+        "@augment-vir/common": "^32.7.2",
+        "@aws-sdk/client-cloudwatch": "^3.1178.0",
         "@prisma/client": "7.10.1",
         "agent-storm-util": "^0.11.1",
-        "better-sqlite3": "^13.0.3",
-        "chart.js": "^4.6.1",
+        "better-sqlite3": "^13.2.0",
+        "chart.js": "^4.6.2",
         "date-vir": "^9.4.1",
         "element-vir": "^27.0.2",
         "micromark": "^4.0.3",
         "micromark-extension-gfm": "^3.0.0",
         "object-shape-tester": "^6.15.3",
         "url-vir": "^2.2.2",
-        "vira": "^33.18.0"
+        "vira": "^33.20.0"
     },
     "devDependencies": {
-        "@augment-vir/test": "^32.7.1",
+        "@augment-vir/test": "^32.7.2",
         "@types/better-sqlite3": "^9.6.0",
         "istanbul-smart-text-reporter": "^1.1.5",
         "prisma": "7.10.1"

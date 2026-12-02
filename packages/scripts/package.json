@@ -30,9 +30,9 @@
         "@agent-storm/common": "^0.11.1",
         "@agent-storm/core": "^0.11.1",
         "@agent-storm/server": "^0.11.1",
-        "@augment-vir/assert": "^32.7.1",
-        "@augment-vir/common": "^32.7.1",
-        "@augment-vir/node": "^32.7.1",
+        "@augment-vir/assert": "^32.7.2",
+        "@augment-vir/common": "^32.7.2",
+        "@augment-vir/node": "^32.7.2",
         "agent-storm": "^0.11.1",
         "agent-storm-util": "^0.11.1",
         "cli-vir": "^1.1.3",
@@ -42,8 +42,8 @@
         "portfinder": "^1.0.38"
     },
     "devDependencies": {
-        "@augment-vir/test": "^32.7.1",
-        "@types/node": "^26.6.6"
+        "@augment-vir/test": "^32.7.2",
+        "@types/node": "^26.6.11"
     },
     "engines": {
         "node": ">=22"

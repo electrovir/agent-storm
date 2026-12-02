@@ -32,9 +32,9 @@
     "dependencies": {
         "@agent-storm/common": "^0.11.1",
         "@agent-storm/core": "^0.11.1",
-        "@augment-vir/assert": "^32.7.1",
-        "@augment-vir/common": "^32.7.1",
-        "@augment-vir/node": "^32.7.1",
+        "@augment-vir/assert": "^32.7.2",
+        "@augment-vir/common": "^32.7.2",
+        "@augment-vir/node": "^32.7.2",
         "@electrovir/color": "^2.0.0",
         "@rest-vir/api": "^2.5.0",
         "agent-storm-util": "^0.11.1",
@@ -42,13 +42,13 @@
         "element-vir": "^27.0.2",
         "object-shape-tester": "^6.15.3",
         "theme-vir": "^29.0.3",
-        "vira": "^33.18.0"
+        "vira": "^33.20.0"
     },
     "devDependencies": {
-        "@augment-vir/test": "^32.7.1",
+        "@augment-vir/test": "^32.7.2",
         "@web/dev-server-esbuild": "^2.0.1",
         "@web/test-runner": "^1.0.1",
-        "@web/test-runner-playwright": "^1.0.1",
+        "@web/test-runner-playwright": "^1.0.2",
         "istanbul-smart-text-reporter": "^1.1.5",
         "typescript": "^6.0.3"
     },

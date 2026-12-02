@@ -34,19 +34,19 @@
         "test:update": "npm test update"
     },
     "dependencies": {
-        "@augment-vir/assert": "^32.7.1",
-        "@augment-vir/common": "^32.7.1",
-        "@augment-vir/node": "^32.7.1",
+        "@augment-vir/assert": "^32.7.2",
+        "@augment-vir/common": "^32.7.2",
+        "@augment-vir/node": "^32.7.2",
         "@prisma/adapter-better-sqlite3": "7.10.1",
         "@prisma/driver-adapter-utils": "7.10.1",
-        "better-sqlite3": "^13.0.3",
+        "better-sqlite3": "^13.2.0",
         "date-vir": "^9.4.1",
         "object-shape-tester": "^6.15.3"
     },
     "devDependencies": {
-        "@augment-vir/test": "^32.7.1",
+        "@augment-vir/test": "^32.7.2",
         "@types/better-sqlite3": "^9.6.0",
-        "@types/node": "^26.6.6",
+        "@types/node": "^26.6.11",
         "c8": "^12.0.0",
         "esbuild": "^0.28.2",
         "istanbul-smart-text-reporter": "^1.1.5"
