@@ -1,0 +1,565 @@
+// cspell:words avif
+
+import {type PluginCallRequest} from '@agent-storm/common';
+import {changeFromStatusLetter} from '@agent-storm/plugin-diff/src/server/git-diff.js';
+import {convertByteSize, extractExtension, type AnyByteSize} from '@augment-vir/common';
+import {doesPathContain} from '@augment-vir/node';
+import {gitTimeout, hasErrorCode, readOnlyGitEnv, runCommand} from 'agent-storm-util';
+import {type Dirent} from 'node:fs';
+import {readdir, readFile, stat, writeFile} from 'node:fs/promises';
+import {isAbsolute, join, resolve} from 'node:path';
+import {
+    FileContentKind,
+    FileReadStatus,
+    FileWriteStatus,
+    type FileContents,
+    type filesApi,
+    type FileTree,
+    type FolderEntry,
+    type FolderListing,
+} from '../files-api.js';
+import {joinFolderPath} from '../util/file-tree-rows.js';
+
+/** File contents travel inside one JSON response, so they can't be unbounded. */
+const maxFileSize: AnyByteSize = {
+    megabytes: 10,
+};
+
+/** Big enough for `git ls-files` of a large monorepo, which exceeds Node's default. */
+const gitMaxBuffer = 64 * 1024 * 1024;
+
+/** Same heuristic git uses: a text file has no NUL in its first block. */
+const binarySniffBytes = 8000;
+
+const maxSearchResults = 200;
+
+/** Folders a search outside git skips, since their contents dwarf the folder's own files. */
+const skippedFolderNames = [
+    '.git',
+    'node_modules',
+];
+
+/** Bounds a search outside git, which lists the whole folder for every query. */
+const maxListedFiles = 50_000;
+
+/** Raster images the pane shows as pictures. SVG is text, so it opens in the editor. */
+const imageMimeTypes: Readonly<Partial<Record<string, string>>> = {
+    '.avif': 'image/avif',
+    '.bmp': 'image/bmp',
+    '.gif': 'image/gif',
+    '.ico': 'image/x-icon',
+    '.jpeg': 'image/jpeg',
+    '.jpg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+};
+
+async function runGit(folder: string, args: ReadonlyArray<string>, stdin?: string | undefined) {
+    const result = await runCommand('git', args, {
+        cwd: folder,
+        env: readOnlyGitEnv,
+        maxBuffer: gitMaxBuffer,
+        timeout: gitTimeout,
+        stdin,
+    }).catch(() => undefined);
+    return result?.stdout;
+}
+
+/**
+ * The absolute path of a folder-relative path. Throws for a path that lexically leaves the folder
+ * (`..` segments, an absolute path, or a NUL byte), since every path the pane sends came from
+ * listing it. Symlinks inside the folder are followed, so a link can still lead outside it.
+ */
+export function resolveFolderPath({folder, path}: Readonly<{folder: string; path: string}>) {
+    const resolved = resolve(folder, path);
+    if (
+        path.includes('\0') ||
+        isAbsolute(path) ||
+        !doesPathContain({
+            potentialParentPath: folder,
+            potentialChildPath: resolved,
+            options: {
+                allowSelf: true,
+            },
+        })
+    ) {
+        throw new Error(`Path is outside the folder: ${path}`);
+    }
+    return resolved;
+}
+
+async function isFolderEntry({
+    entry,
+    absolutePath,
+}: Readonly<{entry: Dirent; absolutePath: string}>) {
+    if (entry.isDirectory()) {
+        return true;
+    } else if (!entry.isSymbolicLink()) {
+        return false;
+    }
+    const target = await stat(absolutePath).catch(() => undefined);
+    return !!target?.isDirectory();
+}
+
+const entryCollator = new Intl.Collator(undefined, {
+    numeric: true,
+    sensitivity: 'base',
+});
+
+async function readFolderListing({
+    folder,
+    path,
+}: Readonly<{folder: string; path: string}>): Promise<FolderListing> {
+    const absolutePath = resolveFolderPath({
+        folder,
+        path,
+    });
+    const entries = await readdir(absolutePath, {
+        withFileTypes: true,
+    }).catch((error: unknown) => {
+        if (hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR')) {
+            return undefined;
+        } else if (hasErrorCode(error, 'EACCES') || hasErrorCode(error, 'EPERM')) {
+            return [];
+        } else {
+            throw error;
+        }
+    });
+    if (!entries) {
+        return {
+            path,
+            isMissing: true,
+            entries: [],
+        };
+    }
+    const listed = await Promise.all(
+        entries
+            .filter((entry) => entry.name !== '.git')
+            .map(async (entry): Promise<FolderEntry> => {
+                return {
+                    name: entry.name,
+                    isFolder: await isFolderEntry({
+                        entry,
+                        absolutePath: join(absolutePath, entry.name),
+                    }),
+                    isIgnored: false,
+                };
+            }),
+    );
+    return {
+        path,
+        isMissing: false,
+        entries: listed.toSorted((first, second) => {
+            return first.isFolder === second.isFolder
+                ? entryCollator.compare(first.name, second.name)
+                : first.isFolder
+                  ? -1
+                  : 1;
+        }),
+    };
+}
+
+/**
+ * Parses `git status --porcelain=v1 -z`, whose paths are relative to the repo root. A rename or
+ * copy record is followed by an extra NUL-terminated original path.
+ */
+export function parseStatusChanges({raw, prefix}: Readonly<{raw: string; prefix: string}>) {
+    const records = raw
+        .split('\0')
+        .filter((record) => record)
+        .values();
+    const renameOrCopyLetters = [
+        'R',
+        'C',
+    ];
+    return Array.from(records, (record) => {
+        const indexLetter = record.slice(0, 1);
+        const worktreeLetter = record.slice(1, 2);
+        if (
+            renameOrCopyLetters.includes(indexLetter) ||
+            renameOrCopyLetters.includes(worktreeLetter)
+        ) {
+            records.next();
+        }
+        return {
+            path: record.slice(3),
+            change:
+                worktreeLetter === ' '
+                    ? changeFromStatusLetter(indexLetter)
+                    : changeFromStatusLetter(worktreeLetter),
+        };
+    }).flatMap(({path, change}) => {
+        return path.startsWith(prefix)
+            ? [
+                  {
+                      path: path.slice(prefix.length),
+                      change,
+                  },
+              ]
+            : [];
+    });
+}
+
+async function readChanges(folder: string) {
+    const [
+        prefix,
+        status,
+    ] = await Promise.all([
+        runGit(folder, [
+            'rev-parse',
+            '--show-prefix',
+        ]),
+        runGit(folder, [
+            'status',
+            '--porcelain=v1',
+            '-z',
+            '--untracked-files=all',
+            '--',
+            '.',
+        ]),
+    ]);
+    return prefix == undefined || status == undefined
+        ? []
+        : parseStatusChanges({
+              raw: status,
+              prefix: prefix.replace(/\r?\n$/, ''),
+          });
+}
+
+/** The folder-relative paths, out of `paths`, that the repo's ignore rules match. */
+async function readIgnoredPaths({
+    folder,
+    paths,
+}: Readonly<{folder: string; paths: ReadonlyArray<string>}>) {
+    if (!paths.length) {
+        return new Set<string>();
+    }
+    const output = await runGit(
+        folder,
+        [
+            'check-ignore',
+            '--stdin',
+            '-z',
+        ],
+        paths.map((path) => `${path}\0`).join(''),
+    );
+    /** Checked once per listed entry on every poll, so a large ignored folder stays cheap. */
+    return new Set((output || '').split('\0').filter((path) => path));
+}
+
+/** Lists each requested folder, with the git status of everything under the folder. */
+export async function readTree({
+    folder,
+    paths,
+}: PluginCallRequest<typeof filesApi, 'readTree'>): Promise<FileTree> {
+    const [
+        listings,
+        changes,
+    ] = await Promise.all([
+        Promise.all(
+            paths.map(async (path) => {
+                return await readFolderListing({
+                    folder,
+                    path,
+                });
+            }),
+        ),
+        readChanges(folder),
+    ]);
+    const ignoredPaths = await readIgnoredPaths({
+        folder,
+        paths: listings.flatMap((listing) => {
+            return listing.entries.map((entry) => {
+                return joinFolderPath({
+                    parentPath: listing.path,
+                    name: entry.name,
+                });
+            });
+        }),
+    });
+    return {
+        folders: listings.map((listing) => {
+            return {
+                ...listing,
+                entries: listing.entries.map((entry) => {
+                    return {
+                        ...entry,
+                        isIgnored: ignoredPaths.has(
+                            joinFolderPath({
+                                parentPath: listing.path,
+                                name: entry.name,
+                            }),
+                        ),
+                    };
+                }),
+            };
+        }),
+        changes,
+    };
+}
+
+function emptyFile(status: FileReadStatus): FileContents {
+    return {
+        status,
+        kind: FileContentKind.Text,
+        modifiedAtMs: 0,
+        text: '',
+        contentBase64: '',
+        mimeType: '',
+    };
+}
+
+function decodeText(content: Readonly<Buffer>) {
+    if (content.subarray(0, binarySniffBytes).includes(0)) {
+        return undefined;
+    }
+    try {
+        /** `ignoreBOM` keeps a byte order mark in the text, so saving writes it back. */
+        return new TextDecoder('utf-8', {
+            fatal: true,
+            ignoreBOM: true,
+        }).decode(content);
+    } catch {
+        return undefined;
+    }
+}
+
+/** Reads one file for the editor, or says why it can't be edited. */
+export async function readFolderFile({
+    folder,
+    path,
+    knownModifiedAtMs,
+}: PluginCallRequest<typeof filesApi, 'readFile'>): Promise<FileContents> {
+    const absolutePath = resolveFolderPath({
+        folder,
+        path,
+    });
+    const stats = await stat(absolutePath).catch((error: unknown) => {
+        if (hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR')) {
+            return undefined;
+        }
+        throw error;
+    });
+    if (!stats) {
+        return emptyFile(FileReadStatus.NotFound);
+    } else if (!stats.isFile()) {
+        return emptyFile(FileReadStatus.NotAFile);
+    }
+    const maxBytes = convertByteSize(maxFileSize, {
+        bytes: true,
+    }).bytes;
+    const modifiedAtMs = Math.floor(stats.mtimeMs);
+    if (stats.size > maxBytes) {
+        return {
+            ...emptyFile(FileReadStatus.TooLarge),
+            modifiedAtMs,
+        };
+    } else if (knownModifiedAtMs && knownModifiedAtMs === modifiedAtMs) {
+        return {
+            ...emptyFile(FileReadStatus.Unchanged),
+            modifiedAtMs,
+        };
+    }
+
+    const content = await readFile(absolutePath);
+    const imageMimeType = imageMimeTypes[extractExtension(path).extension.toLowerCase()];
+    if (imageMimeType) {
+        return {
+            ...emptyFile(FileReadStatus.Loaded),
+            kind: FileContentKind.Image,
+            modifiedAtMs,
+            contentBase64: content.toString('base64'),
+            mimeType: imageMimeType,
+        };
+    }
+    const text = decodeText(content);
+    return text == undefined
+        ? {
+              ...emptyFile(FileReadStatus.Binary),
+              modifiedAtMs,
+          }
+        : {
+              ...emptyFile(FileReadStatus.Loaded),
+              modifiedAtMs,
+              text,
+          };
+}
+
+/**
+ * Saves the editor's text, unless the file changed on disk since the editor read it. A file deleted
+ * since then is written again.
+ */
+export async function writeFolderFile({
+    folder,
+    path,
+    text,
+    knownModifiedAtMs,
+    isOverwrite,
+}: PluginCallRequest<typeof filesApi, 'writeFile'>) {
+    const absolutePath = resolveFolderPath({
+        folder,
+        path,
+    });
+    const before = await stat(absolutePath).catch((error: unknown) => {
+        if (hasErrorCode(error, 'ENOENT')) {
+            return undefined;
+        }
+        throw error;
+    });
+    if (before && !before.isFile()) {
+        throw new Error(`Not a file: ${path}`);
+    } else if (before && !isOverwrite && Math.floor(before.mtimeMs) !== knownModifiedAtMs) {
+        return {
+            status: FileWriteStatus.Conflict,
+            modifiedAtMs: Math.floor(before.mtimeMs),
+        };
+    }
+    await writeFile(absolutePath, text);
+    const after = await stat(absolutePath);
+    return {
+        status: FileWriteStatus.Saved,
+        modifiedAtMs: Math.floor(after.mtimeMs),
+    };
+}
+
+/**
+ * Orders matching paths: a file whose own name contains every word first, then shorter paths, since
+ * a short path is more likely the one being typed toward.
+ */
+export function rankSearchMatches({
+    paths,
+    query,
+}: Readonly<{paths: ReadonlyArray<string>; query: string}>) {
+    const words = query
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((word) => word);
+    if (!words.length) {
+        return [];
+    }
+    return paths
+        .flatMap((path) => {
+            const lowerPath = path.toLowerCase();
+            if (!words.every((word) => lowerPath.includes(word))) {
+                return [];
+            }
+            const name = lowerPath.slice(lowerPath.lastIndexOf('/') + 1);
+            return [
+                {
+                    path,
+                    isNameMatch: words.every((word) => name.includes(word)),
+                },
+            ];
+        })
+        .toSorted((first, second) => {
+            return first.isNameMatch === second.isNameMatch
+                ? first.path.length - second.path.length ||
+                      entryCollator.compare(first.path, second.path)
+                : first.isNameMatch
+                  ? -1
+                  : 1;
+        })
+        .map(({path}) => path);
+}
+
+/**
+ * Every file under the folder, for a folder outside git: walks one level of `folderPaths` at a
+ * time, skipping `skippedFolderNames`. Symlinks aren't followed, so a link cycle can't loop.
+ * Annotated because it recurses, which TypeScript can't infer a return type through.
+ */
+async function listFolderFiles({
+    folder,
+    folderPaths,
+    filePaths,
+}: Readonly<{
+    folder: string;
+    folderPaths: ReadonlyArray<string>;
+    filePaths: ReadonlyArray<string>;
+}>): Promise<{paths: string[]; isCapped: boolean}> {
+    if (filePaths.length > maxListedFiles) {
+        return {
+            paths: filePaths.slice(0, maxListedFiles),
+            isCapped: true,
+        };
+    } else if (!folderPaths.length) {
+        return {
+            paths: [...filePaths],
+            isCapped: false,
+        };
+    }
+    const entries = (
+        await Promise.all(
+            folderPaths.map(async (parentPath) => {
+                const folderEntries = await readdir(
+                    resolveFolderPath({
+                        folder,
+                        path: parentPath,
+                    }),
+                    {
+                        withFileTypes: true,
+                    },
+                ).catch(() => []);
+                return folderEntries.map((entry) => {
+                    return {
+                        entry,
+                        path: joinFolderPath({
+                            parentPath,
+                            name: entry.name,
+                        }),
+                    };
+                });
+            }),
+        )
+    ).flat();
+    return await listFolderFiles({
+        folder,
+        folderPaths: entries
+            .filter(({entry}) => {
+                return entry.isDirectory() && !skippedFolderNames.includes(entry.name);
+            })
+            .map(({path}) => path),
+        filePaths: [
+            ...filePaths,
+            ...entries.filter(({entry}) => entry.isFile()).map(({path}) => path),
+        ],
+    });
+}
+
+/** Lists the folder's files with git, so ignored files stay out, or by walking it outside git. */
+async function readSearchablePaths(folder: string) {
+    const output = await runGit(folder, [
+        'ls-files',
+        '--cached',
+        '--others',
+        '--exclude-standard',
+        '--deduplicate',
+        '-z',
+    ]);
+    return output == undefined
+        ? await listFolderFiles({
+              folder,
+              folderPaths: [
+                  '',
+              ],
+              filePaths: [],
+          })
+        : {
+              paths: output.split('\0').filter((path) => path),
+              isCapped: false,
+          };
+}
+
+export async function searchFolderFiles({
+    folder,
+    query,
+}: PluginCallRequest<typeof filesApi, 'searchFiles'>) {
+    const {paths, isCapped} = await readSearchablePaths(folder);
+    const matches = rankSearchMatches({
+        paths,
+        query,
+    });
+    return {
+        paths: matches.slice(0, maxSearchResults),
+        isTruncated: isCapped || matches.length > maxSearchResults,
+    };
+}

@@ -4,39 +4,45 @@ import {check} from '@augment-vir/assert';
 import {extractErrorMessage} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
-import {ViraButton, ViraInput, ViraSize, viraThemeByKeys} from 'vira';
+import {
+    LucideEyeIcon,
+    LucideRefreshCwIcon,
+    LucideShareIcon,
+    tooltip,
+    ViraButton,
+    ViraColorVariant,
+    ViraEmphasis,
+    ViraInput,
+    ViraSize,
+    viraThemeByKeys,
+} from 'vira';
+import {buildClient} from '../../util/build-client.js';
+import {viewerFrameSandboxes} from '../../util/viewer-document.js';
 import {loadViewerFile, viewerStatusMessages, type ViewerFile} from '../../util/viewer-load.js';
 
-/**
- * Both frames lack `allow-same-origin`, which gives them an opaque origin: nothing inside can read
- * the app's storage, send its bearer token, or call its API. An HTML file may run scripts, since AI
- * written pages are often interactive. A Markdown file's document never needs them.
- */
-const frameSandboxes: Readonly<Record<ViewerFileType.Html | ViewerFileType.Markdown, string>> = {
-    [ViewerFileType.Html]: 'allow-scripts',
-    [ViewerFileType.Markdown]: 'allow-popups allow-popups-to-escape-sandbox',
-};
+function renderFrame(file: ViewerFile, fileType: keyof typeof viewerFrameSandboxes) {
+    return html`
+        <iframe
+            class="frame"
+            aria-label=${file.resolvedPath}
+            sandbox=${viewerFrameSandboxes[fileType]}
+            srcdoc=${file.srcdoc}
+        ></iframe>
+    `;
+}
 
 const fileRenderers: Readonly<Record<ViewerFileType, (file: ViewerFile) => HtmlInterpolation>> = {
     [ViewerFileType.Html](file) {
-        return html`
-            <iframe
-                class="frame"
-                aria-label=${file.resolvedPath}
-                sandbox=${frameSandboxes[ViewerFileType.Html]}
-                srcdoc=${file.srcdoc}
-            ></iframe>
-        `;
+        return renderFrame(file, ViewerFileType.Html);
     },
     [ViewerFileType.Markdown](file) {
-        return html`
-            <iframe
-                class="frame"
-                aria-label=${file.resolvedPath}
-                sandbox=${frameSandboxes[ViewerFileType.Markdown]}
-                srcdoc=${file.srcdoc}
-            ></iframe>
-        `;
+        return renderFrame(file, ViewerFileType.Markdown);
+    },
+    [ViewerFileType.Csv](file) {
+        return renderFrame(file, ViewerFileType.Csv);
+    },
+    [ViewerFileType.Tsv](file) {
+        return renderFrame(file, ViewerFileType.Tsv);
     },
     [ViewerFileType.Image](file) {
         return html`
@@ -81,6 +87,8 @@ export const VirPaneViewer = defineAppElement<ViewerTarget & {isShown: boolean}>
             loadedTarget: undefined as ViewerTarget | undefined,
             file: undefined as ViewerFile | undefined,
             problem: undefined as string | undefined,
+            /** Replaced by the server's answer to the first read. */
+            fileManagerName: 'file manager',
             draftPath: '',
             pollHandle: undefined as ReturnType<typeof setInterval> | undefined,
             lifecycle: new AbortController(),
@@ -241,8 +249,8 @@ export const VirPaneViewer = defineAppElement<ViewerTarget & {isShown: boolean}>
                 <div class="viewer">
                     <div class="empty">
                         <span>
-                            Enter the path of an HTML, Markdown, or image file. A relative path is
-                            relative to this folder.
+                            Enter the path of an HTML, Markdown, CSV, TSV, or image file. A relative
+                            path is relative to this folder.
                         </span>
                         <div class="picker">
                             <${ViraInput.assign({
@@ -278,14 +286,74 @@ export const VirPaneViewer = defineAppElement<ViewerTarget & {isShown: boolean}>
             `;
         }
 
+        /** Firefox on desktop has no `canShare`, and other browsers only share some file types. */
+        const shareFile =
+            state.file &&
+            'canShare' in navigator &&
+            navigator.canShare({
+                files: [
+                    state.file.shareFile,
+                ],
+            })
+                ? state.file.shareFile
+                : undefined;
+
         return html`
             <div class="viewer">
                 <div class="toolbar">
                     <span class="path">${state.file?.resolvedPath || inputs.path}</span>
                     <${ViraButton.assign({
-                        text: 'Reload',
+                        icon: LucideShareIcon,
                         buttonSize: ViraSize.Small,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        color: ViraColorVariant.Neutral,
+                        isDisabled: !shareFile,
                     })}
+                        ${tooltip(shareFile ? 'Share file' : "This browser can't share this file")}
+                        aria-label="Share file"
+                        ${listen('click', async () => {
+                            if (!shareFile) {
+                                return;
+                            }
+                            try {
+                                await navigator.share({
+                                    files: [
+                                        shareFile,
+                                    ],
+                                });
+                            } catch (error) {
+                                /** Closing the share sheet without picking a target rejects. */
+                                if (
+                                    !(error instanceof DOMException && error.name === 'AbortError')
+                                ) {
+                                    throw error;
+                                }
+                            }
+                        })}
+                    ></${ViraButton}>
+                    <${ViraButton.assign({
+                        icon: LucideEyeIcon,
+                        buttonSize: ViraSize.Small,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        color: ViraColorVariant.Neutral,
+                    })}
+                        ${tooltip(`Reveal in ${state.fileManagerName}`)}
+                        aria-label=${`Reveal in ${state.fileManagerName}`}
+                        ${listen('click', async () => {
+                            await buildClient.call('revealViewerFile', {
+                                folder: inputs.folder,
+                                path: inputs.path,
+                            });
+                        })}
+                    ></${ViraButton}>
+                    <${ViraButton.assign({
+                        icon: LucideRefreshCwIcon,
+                        buttonSize: ViraSize.Small,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        color: ViraColorVariant.Neutral,
+                    })}
+                        ${tooltip('Reload')}
+                        aria-label="Reload"
                         ${listen('click', async () => {
                             await refresh({
                                 host,
@@ -378,6 +446,7 @@ async function refresh({
         updateState({
             file: result.file,
             problem: viewerStatusMessages[result.status],
+            fileManagerName: result.fileManagerName,
         });
     } else if (host.instanceState.problem != undefined) {
         updateState({

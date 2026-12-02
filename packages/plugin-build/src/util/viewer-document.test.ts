@@ -1,6 +1,12 @@
+import {ViewerFileType} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {buildMarkdownDocument, decodeBase64Text} from './viewer-document.js';
+import {
+    buildMarkdownDocument,
+    buildTableDocument,
+    decodeBase64Text,
+    parseTable,
+} from './viewer-document.js';
 
 describe(buildMarkdownDocument.name, () => {
     it('renders Markdown to HTML', () => {
@@ -26,6 +32,87 @@ describe(buildMarkdownDocument.name, () => {
             [
                 false,
                 false,
+            ],
+        );
+    });
+});
+
+describe(parseTable.name, () => {
+    it('handles quoted commas, line breaks, and doubled quotes', () => {
+        assert.deepEquals(
+            parseTable({
+                text: '﻿a,b\r\n"x, y","say ""hi"""\r\n"two\nlines",\r\n',
+                fileType: ViewerFileType.Csv,
+            }),
+            [
+                [
+                    'a',
+                    'b',
+                ],
+                [
+                    'x, y',
+                    'say "hi"',
+                ],
+                [
+                    'two\nlines',
+                    '',
+                ],
+            ],
+        );
+    });
+
+    it('keeps a stray quote as text and drops blank lines', () => {
+        assert.deepEquals(
+            parseTable({
+                text: 'ab"c,d\n\ne',
+                fileType: ViewerFileType.Csv,
+            }),
+            [
+                [
+                    'ab"c',
+                    'd',
+                ],
+                [
+                    'e',
+                ],
+            ],
+        );
+    });
+
+    it('splits TSV on tabs, leaving commas in cells', () => {
+        assert.deepEquals(
+            parseTable({
+                text: 'a\tb, c\n"x\ty"\t1\n',
+                fileType: ViewerFileType.Tsv,
+            }),
+            [
+                [
+                    'a',
+                    'b, c',
+                ],
+                [
+                    'x\ty',
+                    '1',
+                ],
+            ],
+        );
+    });
+});
+
+describe(buildTableDocument.name, () => {
+    it('puts the first row in the header and escapes cells', () => {
+        const document = buildTableDocument({
+            text: 'name,note\nAda,<script>alert(1)</script>',
+            fileType: ViewerFileType.Csv,
+        });
+        assert.deepEquals(
+            [
+                document.includes('<thead><tr><th>name</th><th>note</th></tr></thead>'),
+                document.includes('<td>&lt;script>alert(1)&lt;/script></td>'),
+            ],
+            [
+                true,
+                true,
             ],
         );
     });

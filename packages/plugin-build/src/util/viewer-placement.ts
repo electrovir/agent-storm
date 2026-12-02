@@ -13,20 +13,35 @@ import {
     splitTab,
     type TabLayout,
 } from '@agent-storm/core/frontend';
-import {getObjectTypedEntries, getObjectTypedValues} from '@augment-vir/common';
+import {
+    getObjectTypedEntries,
+    getObjectTypedValues,
+    type PartialWithUndefined,
+} from '@augment-vir/common';
 
-/** The layout holding `threadId`'s AI Chat tab, and that tab. Undefined when no layout holds it. */
+/**
+ * The layout holding `threadId`'s AI Chat tab, and that tab. Undefined when no layout holds it.
+ * `preferredLayoutKey` wins when it holds the tab too, since a thread that moved into a worktree
+ * leaves a copy of its tabs behind in its previous folder's layout.
+ */
 export function findChatTab({
     tabLayouts,
     threadId,
-}: Readonly<{
-    tabLayouts: Readonly<Record<string, Readonly<SharedTabLayout>>>;
-    threadId: string;
-}>) {
+    preferredLayoutKey,
+}: Readonly<
+    {
+        tabLayouts: Readonly<Record<string, Readonly<SharedTabLayout>>>;
+        threadId: string;
+    } & PartialWithUndefined<{
+        preferredLayoutKey: string;
+    }>
+>) {
     for (const [
         layoutKey,
         layout,
-    ] of getObjectTypedEntries(tabLayouts)) {
+    ] of getObjectTypedEntries(tabLayouts).toSorted(([keyA], [keyB]) => {
+        return Number(keyB === preferredLayoutKey) - Number(keyA === preferredLayoutKey);
+    })) {
         const tabId = getObjectTypedValues(layout.tabs).find((tab) => {
             return tab.kind === aiChatPaneId && tab.state?.threadId === threadId;
         })?.id;

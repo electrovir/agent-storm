@@ -1,0 +1,16 @@
+{
+    "activities": [],
+    "browserEntry": "browser.js",
+    "coreVersionRange": "*",
+    "description": "Files tabs to browse and edit a folder's files.",
+    "id": "files",
+    "name": "Files",
+    "panes": [
+        {
+            "icon": "LucideFolderTreeIcon",
+            "id": "files",
+            "label": "Files"
+        }
+    ],
+    "serverEntry": "server.js"
+}

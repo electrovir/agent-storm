@@ -176,4 +176,28 @@ describe(findChatTab.name, () => {
             },
         );
     });
+    it('prefers the preferred layout when several hold the chat', () => {
+        assert.deepEquals(
+            findChatTab({
+                tabLayouts: {
+                    previous: createTabLayout([
+                        [
+                            chatTab,
+                        ],
+                    ]),
+                    current: createTabLayout([
+                        [
+                            chatTab,
+                        ],
+                    ]),
+                },
+                threadId: 'thread1',
+                preferredLayoutKey: 'current',
+            }),
+            {
+                layoutKey: 'current',
+                tabId: chatTab.id,
+            },
+        );
+    });
 });

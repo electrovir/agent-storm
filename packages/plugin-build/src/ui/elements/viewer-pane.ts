@@ -39,8 +39,8 @@ function renderViewer(params: PaneRenderParams<typeof viewerTabStateShape>) {
 }
 
 /**
- * A tab showing an HTML, Markdown, or image file. Only an agent's `show_file` tool opens one, so
- * the new-tab menu leaves it out.
+ * A tab showing an HTML, Markdown, CSV, TSV, or image file. Only an agent's `show_file` tool opens
+ * one, so the new-tab menu leaves it out.
  */
 export const viewerPane: PaneDefinition<typeof viewerTabStateShape> = {
     id: viewerPaneId,
