@@ -1,6 +1,12 @@
 // cspell:words meslo menlo keymap toggleable
 
-import {ptyWebSocket, settingsEndpoint, type PaneKind, type Settings} from '@agent-storm/common';
+import {
+    ptyWebSocket,
+    settingsEndpoint,
+    terminalPluginId,
+    type PaneKind,
+    type Settings,
+} from '@agent-storm/common';
 import {
     client,
     ensureLoggedIn,
@@ -10,6 +16,7 @@ import {
     listenToDarkMode,
     listenToTypography,
     localStorageClient,
+    resolvePluginSettings,
 } from '@agent-storm/core/frontend';
 import {ensureError} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
@@ -17,6 +24,7 @@ import {FitAddon} from '@xterm/addon-fit';
 import {WebLinksAddon} from '@xterm/addon-web-links';
 import {WebglAddon} from '@xterm/addon-webgl';
 import {Terminal} from '@xterm/xterm';
+import {terminalSettings} from '../../terminal-settings.js';
 import {createTerminalFitter, stableFitFrames} from './terminal-fit.js';
 import {attachTerminalInput} from './terminal-input.js';
 import {terminalColors, terminalTheme} from './terminal-theme.js';
@@ -94,6 +102,17 @@ async function createTerminal({
     // optionalShape default is true; treat undefined as on.
     const useWebgl = settings?.useWebgl !== false;
     const clickableLinks = settings?.clickableLinks === true;
+    const {requireModifierClickForLinks} = resolvePluginSettings({
+        plugin: {
+            id: terminalPluginId,
+            settings: terminalSettings,
+        },
+        settings,
+    });
+    /** Ctrl on Linux and Windows, Cmd on macOS, when the terminal's setting asks for it. */
+    function isLinkClickAllowed(event: Readonly<MouseEvent>) {
+        return !requireModifierClickForLinks || event.ctrlKey || event.metaKey;
+    }
 
     /**
      * User-controlled cap on how many scrollback lines this pane retains. Read once here (not
@@ -134,7 +153,7 @@ async function createTerminal({
          */
         linkHandler: {
             activate(event, uri) {
-                if (clickableLinks) {
+                if (clickableLinks && isLinkClickAllowed(event)) {
                     openLinkOutsideApp(uri);
                 }
             },
@@ -151,7 +170,9 @@ async function createTerminal({
     if (clickableLinks) {
         terminal.loadAddon(
             new WebLinksAddon((event, uri) => {
-                openLinkOutsideApp(uri);
+                if (isLinkClickAllowed(event)) {
+                    openLinkOutsideApp(uri);
+                }
             }),
         );
     }
