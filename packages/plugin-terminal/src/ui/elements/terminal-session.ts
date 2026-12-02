@@ -1,12 +1,6 @@
 // cspell:words meslo menlo keymap toggleable
 
-import {
-    ptyWebSocket,
-    settingsEndpoint,
-    terminalPluginId,
-    type PaneKind,
-    type Settings,
-} from '@agent-storm/common';
+import {ptyWebSocket, settingsEndpoint, type PaneKind, type Settings} from '@agent-storm/common';
 import {
     client,
     ensureLoggedIn,
@@ -16,7 +10,6 @@ import {
     listenToDarkMode,
     listenToTypography,
     localStorageClient,
-    resolvePluginSettings,
 } from '@agent-storm/core/frontend';
 import {ensureError} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
@@ -24,7 +17,6 @@ import {FitAddon} from '@xterm/addon-fit';
 import {WebLinksAddon} from '@xterm/addon-web-links';
 import {WebglAddon} from '@xterm/addon-webgl';
 import {Terminal} from '@xterm/xterm';
-import {terminalSettings} from '../../terminal-settings.js';
 import {createTerminalFitter, stableFitFrames} from './terminal-fit.js';
 import {attachTerminalInput} from './terminal-input.js';
 import {terminalColors, terminalTheme} from './terminal-theme.js';
@@ -62,6 +54,15 @@ function readTerminalSettings() {
     return terminalSettingsLoad.pending;
 }
 
+/**
+ * Passes the URL to `window.open` up front, unlike `WebLinksAddon`'s default handler, which opens a
+ * blank window and navigates it afterwards. Knowing the URL is what lets an installed PWA send a
+ * site outside its scope to the main browser rather than opening it in an app window.
+ */
+function openLinkOutsideApp(uri: string) {
+    window.open(uri, '_blank', 'noopener');
+}
+
 async function createTerminal({
     element,
     inputs,
@@ -92,13 +93,7 @@ async function createTerminal({
     }
     // optionalShape default is true; treat undefined as on.
     const useWebgl = settings?.useWebgl !== false;
-    const clickableLinks = resolvePluginSettings({
-        plugin: {
-            id: terminalPluginId,
-            settings: terminalSettings,
-        },
-        settings,
-    }).clickableLinks;
+    const clickableLinks = settings?.clickableLinks === true;
 
     /**
      * User-controlled cap on how many scrollback lines this pane retains. Read once here (not
@@ -140,7 +135,7 @@ async function createTerminal({
         linkHandler: {
             activate(event, uri) {
                 if (clickableLinks) {
-                    window.open(uri, '_blank', 'noopener');
+                    openLinkOutsideApp(uri);
                 }
             },
         },
@@ -154,7 +149,11 @@ async function createTerminal({
      * modal.
      */
     if (clickableLinks) {
-        terminal.loadAddon(new WebLinksAddon());
+        terminal.loadAddon(
+            new WebLinksAddon((event, uri) => {
+                openLinkOutsideApp(uri);
+            }),
+        );
     }
     terminal.open(element);
     if (inputs.focusOnMount) {

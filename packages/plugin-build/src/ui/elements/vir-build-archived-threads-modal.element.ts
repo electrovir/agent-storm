@@ -576,6 +576,11 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
                                                     backgroundTaskCount: 0,
                                                     commands: undefined,
                                                     hourCycle: inputs.context.hourCycle,
+                                                    areLinksClickable:
+                                                        (
+                                                            inputs.context.folderData.value.live ||
+                                                            inputs.context.folderData.value.snapshot
+                                                        )?.settings.clickableLinks === true,
                                                 })}></${VirAiChatTimeline}>
                                             `
                                           : state.previewRead.isError()
