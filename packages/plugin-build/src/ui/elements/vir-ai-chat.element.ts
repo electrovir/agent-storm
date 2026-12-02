@@ -2047,6 +2047,9 @@ export const VirAiChat = defineAppElement<{
         const projectPath = state.thread?.repoPath || inputs.repoPath;
         const projectName = projectPath ? findPathName(projectPath) : '';
         const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
+        const areLinksClickable =
+            (inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot)
+                ?.settings.clickableLinks === true;
 
         const header = html`
             <header data-chat-header>
@@ -2205,6 +2208,7 @@ export const VirAiChat = defineAppElement<{
                           request: questionRequest,
                           draft: questionDraft,
                           isBusy: isResolvingRequest,
+                          areLinksClickable,
                       })}
                           ${listen(VirAiChatQuestion.events.optionToggled, async (event) => {
                               await toggleQuestionOption(event.detail);
@@ -2259,6 +2263,7 @@ export const VirAiChat = defineAppElement<{
                                               state.thread?.backgroundTaskCount ?? 0,
                                           commands,
                                           hourCycle: inputs.context.hourCycle,
+                                          areLinksClickable,
                                       })}
                                           ${listen(
                                               VirAiChatTimeline.events.attachmentOpened,

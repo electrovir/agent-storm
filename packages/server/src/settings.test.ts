@@ -11,7 +11,7 @@ import {resolve} from 'node:path';
 import {checkValidShape} from 'object-shape-tester';
 import {splitLegacyConfig} from './settings-migration.js';
 import {
-    migrateTerminalClickableLinks,
+    migrateClickableLinks,
     parseSettings,
     stripSettingsDefaults,
     withSettingsDefaults,
@@ -165,10 +165,10 @@ describe(stripSettingsDefaults.name, () => {
     });
 });
 
-describe(migrateTerminalClickableLinks.name, () => {
-    it('moves the old top-level setting under the terminal plugin', () => {
+describe(migrateClickableLinks.name, () => {
+    it('moves the oldest top-level setting to the app-level setting', () => {
         assert.deepEquals(
-            migrateTerminalClickableLinks({
+            migrateClickableLinks({
                 useWebgl: false,
                 terminalClickableLinks: false,
                 pluginSettings: {
@@ -179,22 +179,19 @@ describe(migrateTerminalClickableLinks.name, () => {
             }),
             {
                 useWebgl: false,
+                clickableLinks: false,
                 pluginSettings: {
                     other: {
                         a: 1,
-                    },
-                    terminal: {
-                        clickableLinks: false,
                     },
                 },
             },
         );
     });
 
-    it('keeps a value already stored under the plugin', () => {
+    it('moves the terminal plugin setting to the app-level setting', () => {
         assert.deepEquals(
-            migrateTerminalClickableLinks({
-                terminalClickableLinks: false,
+            migrateClickableLinks({
                 pluginSettings: {
                     terminal: {
                         clickableLinks: true,
@@ -202,18 +199,54 @@ describe(migrateTerminalClickableLinks.name, () => {
                 },
             }),
             {
+                clickableLinks: true,
+                pluginSettings: {},
+            },
+        );
+    });
+
+    it('prefers the plugin value over the oldest top-level one', () => {
+        assert.deepEquals(
+            migrateClickableLinks({
+                terminalClickableLinks: false,
                 pluginSettings: {
                     terminal: {
                         clickableLinks: true,
+                        other: 1,
+                    },
+                },
+            }),
+            {
+                clickableLinks: true,
+                pluginSettings: {
+                    terminal: {
+                        other: 1,
                     },
                 },
             },
         );
     });
 
-    it('leaves settings without the old key alone', () => {
+    it('keeps a value already stored at the app level', () => {
+        assert.deepEquals(
+            migrateClickableLinks({
+                clickableLinks: false,
+                pluginSettings: {
+                    terminal: {
+                        clickableLinks: true,
+                    },
+                },
+            }),
+            {
+                clickableLinks: false,
+                pluginSettings: {},
+            },
+        );
+    });
+
+    it('leaves settings without an old key alone', () => {
         assert.isUndefined(
-            migrateTerminalClickableLinks({
+            migrateClickableLinks({
                 useWebgl: false,
             }),
         );
@@ -222,18 +255,22 @@ describe(migrateTerminalClickableLinks.name, () => {
 
 describe(parseSettings.name, () => {
     it('reads a settings file that still has the old terminal links key', () => {
-        assert.deepEquals(
-            parseSettings({
-                rawSettings: {
-                    terminalClickableLinks: false,
-                },
-                source: 'a test',
-            }).pluginSettings,
-            {
-                terminal: {
-                    clickableLinks: false,
-                },
+        const parsed = parseSettings({
+            rawSettings: {
+                terminalClickableLinks: true,
             },
+            source: 'a test',
+        });
+        assert.isTrue(parsed.clickableLinks);
+        assert.deepEquals(parsed.pluginSettings, {});
+    });
+
+    it('turns clickable links off by default', () => {
+        assert.isFalse(
+            parseSettings({
+                rawSettings: {},
+                source: 'a test',
+            }).clickableLinks,
         );
     });
 });

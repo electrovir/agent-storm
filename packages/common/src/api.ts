@@ -378,6 +378,13 @@ export const settingsJsonSchema = {
             ],
             /* eslint-enable @typescript-eslint/no-unnecessary-template-expression */
         },
+        clickableLinks: {
+            type: 'boolean',
+            default: false,
+            title: 'Clickable links in output',
+            description:
+                'When on, clicking a link in terminal output or an AI chat message opens it outside the app: in a new browser tab, or in your main browser window when Agent Storm is installed as an app. When off, those links do nothing. Open terminals pick up a change once reopened.',
+        },
         useWebgl: {
             type: 'boolean',
             default: true,
@@ -677,6 +684,7 @@ export const settingsJsonSchema = {
         'review',
         'typography',
         'forges',
+        'clickableLinks',
         'useWebgl',
         'sidebarGrouping',
     ],
