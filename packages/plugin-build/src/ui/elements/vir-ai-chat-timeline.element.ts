@@ -20,7 +20,7 @@ import {
 } from 'element-vir';
 import {
     LucideChevronRightIcon,
-    LucideCircleAlertIcon,
+    LucideCircleExclamationPointIcon,
     tooltip,
     ViraIcon,
     viraThemeByKeys,
@@ -33,7 +33,12 @@ import {
     type ThreadItem,
 } from '../../build-api.js';
 import {splitComposerCommandMentions} from '../../util/composer-commands.js';
-import {splitMessageAttachments, type MessageAttachment} from '../../util/message-attachments.js';
+import {
+    isUploadPath,
+    splitMessageAttachments,
+    toMessageAttachment,
+    type MessageAttachment,
+} from '../../util/message-attachments.js';
 import {
     buildTimeline,
     findTurnTimings,
@@ -403,6 +408,10 @@ export const VirAiChatTimeline = defineAppElement<{
 
             &.wrapped {
                 align-items: flex-start;
+
+                & .icon-cell {
+                    height: 1lh;
+                }
 
                 & .line-label {
                     white-space: normal;
@@ -999,12 +1008,17 @@ export const VirAiChatTimeline = defineAppElement<{
                         <div class="user-entry">
                             <h3 hidden>You</h3>
                             ${guard([item.text], () => {
-                                const answer = splitMessageAttachments(item.text);
+                                /** Each question's answer ends with its own upload paths. */
+                                const lines = item.text.split('\n');
                                 return html`
-                                    ${renderSentAttachments(answer.attachments)}
+                                    ${renderSentAttachments(
+                                        lines.filter(isUploadPath).map(toMessageAttachment),
+                                    )}
                                     <div class="user-bubble">
                                         ${renderChatMarkdown({
-                                            text: answer.text,
+                                            text: lines
+                                                .filter((line) => !isUploadPath(line))
+                                                .join('\n'),
                                             hasLineBreaks: true,
                                         })}
                                     </div>
@@ -1040,7 +1054,7 @@ export const VirAiChatTimeline = defineAppElement<{
                                       <div class="work-line wrapped">
                                           <span class="icon-cell">
                                               <${ViraIcon.assign({
-                                                  icon: LucideCircleAlertIcon,
+                                                  icon: LucideCircleExclamationPointIcon,
                                                   fitContainer: true,
                                               })}
                                                   class="row-icon destructive"

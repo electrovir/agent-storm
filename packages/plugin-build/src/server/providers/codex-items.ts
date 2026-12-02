@@ -29,11 +29,7 @@ function describeWith<const ItemShape extends Shape>(
     describe: (item: ItemShape['runtimeType']) => CodexItemDescription,
 ) {
     return (item: unknown) => {
-        return checkValidShape(item, shape, {
-            allowExtraKeys: true,
-        })
-            ? describe(item)
-            : undefined;
+        return checkValidShape(item, shape) ? describe(item) : undefined;
     };
 }
 
@@ -41,13 +37,28 @@ function formatJson(value: unknown) {
     return value == undefined ? '' : JSON.stringify(value, undefined, 4);
 }
 
+const mcpResultShape = defineShape({
+    content: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
+const mcpContentBlockShape = defineShape({
+    type: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    mimeType: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
 /** An MCP tool result without its images' base64 data, which would bury the rest of its text. */
 function omitMcpResultImageData(result: unknown) {
-    return check.isObject(result) && check.isArray(result.content)
+    return checkValidShape(result, mcpResultShape) && check.isArray(result.content)
         ? {
               ...result,
               content: result.content.map((block) => {
-                  return check.isObject(block) && block.type === 'image'
+                  return checkValidShape(block, mcpContentBlockShape) && block.type === 'image'
                       ? {
                             type: block.type,
                             mimeType: block.mimeType,
@@ -207,11 +218,7 @@ export function describeCodexItem({
     item: unknown;
     isCompleted: boolean;
 }>): ProviderItem | undefined {
-    if (
-        !checkValidShape(item, codexItemBaseShape, {
-            allowExtraKeys: true,
-        })
-    ) {
+    if (!checkValidShape(item, codexItemBaseShape)) {
         return undefined;
     }
     const description = codexItemDescribers[item.type]?.(item);
@@ -270,11 +277,7 @@ export function readCodexTokenUsage({
     /** The turn's service tier id. Unset for standard speed. */
     speedTier: string | undefined;
 }>): ProviderUsage | undefined {
-    if (
-        !checkValidShape(params, tokenUsageNotificationShape, {
-            allowExtraKeys: true,
-        })
-    ) {
+    if (!checkValidShape(params, tokenUsageNotificationShape)) {
         return undefined;
     }
     return {

@@ -1,6 +1,5 @@
-import {check} from '@augment-vir/assert';
 import {getObjectTypedEntries, typedObjectFromEntries} from '@augment-vir/common';
-import {assertWrapValidShape, defineShape} from 'object-shape-tester';
+import {assertWrapValidShape, checkValidShape, defineShape} from 'object-shape-tester';
 
 const pluginLaunchShape = defineShape({
     /** The plugin that started the thread, which gives more variables for its provider. */
@@ -42,12 +41,14 @@ export function serializePluginLaunch(launch: PluginLaunch) {
     } satisfies typeof pluginLaunchShape.runtimeType);
 }
 
+const objectShape = defineShape({});
+
 /** Throws on a value that isn't a launch, so a thread never starts without its owner's variables. */
 export function parsePluginLaunch(json: string) {
     const parsed: unknown = JSON.parse(json);
     const launch = assertWrapValidShape(
         /** A launch saved without `isUnattended` is attended. */
-        check.isObject(parsed)
+        checkValidShape(parsed, objectShape)
             ? {
                   isUnattended: false,
                   ...parsed,

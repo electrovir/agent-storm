@@ -5,6 +5,7 @@ import {
     createSizedIcon,
     LucideLogInIcon,
     LucidePlugIcon,
+    LucideRotateCcwKeyIcon,
     LucideRotateCwIcon,
     PopoverAnchor,
     PopoverTrigger,
@@ -24,7 +25,7 @@ import {
     type PopoverManager,
     type ViraThemeColorName,
 } from 'vira';
-import {McpServerState, type McpServer} from '../../build-api.js';
+import {findMcpTargetKey, McpServerState, type McpServer, type McpTarget} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 
 const mcpStateDisplays: Readonly<
@@ -61,14 +62,16 @@ const mcpStateDisplays: Readonly<
 const plugIcon = createSizedIcon(LucidePlugIcon, 14);
 const reconnectIcon = createSizedIcon(LucideRotateCwIcon, 14);
 const signInIcon = createSizedIcon(LucideLogInIcon, 14);
+const forcedSignInIcon = createSizedIcon(LucideRotateCcwKeyIcon, 14);
 
 /**
- * The composer chip that lists the MCP servers a thread's agent sees, with a checkbox that turns
- * each on or off, a button that connects it again, and one that signs in to a server that needs it.
- * The chat opens it with `isOpen`, such as when the user sends `/mcp`.
+ * The composer chip that lists the MCP servers a thread's agent sees, or a new thread's would, with
+ * a checkbox that turns each on or off, a button that connects it again, and one that signs in to a
+ * server, even one whose saved sign-in still works. The chat opens it with `isOpen`, such as when
+ * the user sends `/mcp`.
  */
 export const VirAiChatMcp = defineAppElement<{
-    threadId: string;
+    target: McpTarget;
     isOpen: boolean;
 }>()({
     tagName: 'vir-ai-chat-mcp',
@@ -84,12 +87,13 @@ export const VirAiChatMcp = defineAppElement<{
             /** The server whose change is in flight. Empty for none. */
             busyServerName: '',
             serverChangesStarted: 0,
+            serverReadsStarted: 0,
             isPolling: false,
             mountController: new AbortController(),
             /** The sign-in the user started, until its server stops needing one. */
             signIn: undefined as
                 | Readonly<{
-                      threadId: string;
+                      targetKey: string;
                       serverName: string;
                       authUrl: string;
                       isCallbackExpected: boolean;
@@ -233,22 +237,29 @@ export const VirAiChatMcp = defineAppElement<{
         state.mountController.abort();
     },
     render({inputs, state, updateState, dispatch, events}) {
-        const threadId = inputs.threadId;
+        const target = inputs.target;
+        const targetKey = findMcpTargetKey(target);
         /** The state proxy is reused on reconnect, so capture this mount's signal. */
         const mountSignal = state.mountController.signal;
 
-        function isCurrentThread() {
-            return !mountSignal.aborted && inputs.threadId === threadId;
+        function isCurrentTarget() {
+            return !mountSignal.aborted && findMcpTargetKey(inputs.target) === targetKey;
         }
 
         /** Whether the user started signing in to one of `servers` that still needs it. */
         function isAwaitingSignIn(servers: ReadonlyArray<Readonly<McpServer>>) {
             return (
-                state.signIn?.threadId === inputs.threadId &&
+                state.signIn?.targetKey === findMcpTargetKey(inputs.target) &&
                 servers.some((server) => {
                     return (
                         server.name === state.signIn?.serverName &&
-                        server.state === McpServerState.NeedsAuth
+                        /**
+                         * Claude Code marks a server it can't find in the folder's config, such as
+                         * a plugin's, as failed instead of needing sign-in once its saved sign-in
+                         * is forgotten.
+                         */
+                        (server.state === McpServerState.NeedsAuth ||
+                            server.state === McpServerState.Failed)
                     );
                 })
             );
@@ -265,7 +276,7 @@ export const VirAiChatMcp = defineAppElement<{
         ) {
             try {
                 const reply = await call();
-                if (!isCurrentThread() || !canShowReply()) {
+                if (!isCurrentTarget() || !canShowReply()) {
                     return undefined;
                 }
                 updateState({
@@ -280,7 +291,7 @@ export const VirAiChatMcp = defineAppElement<{
                 }
                 return reply.servers;
             } catch (error) {
-                if (isCurrentThread() && canShowReply()) {
+                if (isCurrentTarget() && canShowReply()) {
                     updateState({
                         error: extractErrorMessage(error),
                     });
@@ -290,14 +301,22 @@ export const VirAiChatMcp = defineAppElement<{
         }
 
         async function readServers(isNewServerLoadEnabled: boolean) {
+            const readNumber = state.serverReadsStarted + 1;
             const serverChangesStarted = state.serverChangesStarted;
             const startedDuringChange = !!state.busyServerName;
+            updateState({
+                serverReadsStarted: readNumber,
+            });
             function canShowReply() {
-                return !startedDuringChange && state.serverChangesStarted === serverChangesStarted;
+                return (
+                    !startedDuringChange &&
+                    state.serverChangesStarted === serverChangesStarted &&
+                    state.serverReadsStarted === readNumber
+                );
             }
             const servers = await showReply(() => {
                 return buildClient.call('listMcpServers', {
-                    threadId,
+                    target,
                     isNewServerLoadEnabled,
                 });
             }, canShowReply);
@@ -310,7 +329,7 @@ export const VirAiChatMcp = defineAppElement<{
          */
         async function pollWhilePending(servers: ReadonlyArray<Readonly<McpServer>> | undefined) {
             if (
-                !isCurrentThread() ||
+                !isCurrentTarget() ||
                 state.isPolling ||
                 !servers ||
                 !(
@@ -326,7 +345,7 @@ export const VirAiChatMcp = defineAppElement<{
             await wait({
                 seconds: 2,
             });
-            const next = isCurrentThread() && inputs.isOpen ? await readServers(false) : undefined;
+            const next = isCurrentTarget() && inputs.isOpen ? await readServers(false) : undefined;
             if (mountSignal.aborted) {
                 return;
             }
@@ -348,6 +367,9 @@ export const VirAiChatMcp = defineAppElement<{
                 }>
             >;
         }>) {
+            if (!isCurrentTarget() || state.busyServerName) {
+                return;
+            }
             updateState({
                 busyServerName: serverName,
                 serverChangesStarted: state.serverChangesStarted + 1,
@@ -380,9 +402,13 @@ export const VirAiChatMcp = defineAppElement<{
             const isBusy = !!state.busyServerName;
             const isEnabled = server.state !== McpServerState.Disabled;
             const signIn =
-                state.signIn?.threadId === threadId && state.signIn.serverName === server.name
+                state.signIn?.targetKey === targetKey && state.signIn.serverName === server.name
                     ? state.signIn
                     : undefined;
+            const isSignInForced = server.state !== McpServerState.NeedsAuth;
+            const signInLabel = isSignInForced
+                ? `Sign in to ${server.name} again`
+                : `Sign in to ${server.name}`;
             return html`
                 <div class="server">
                     <${ViraCheckbox.assign({
@@ -398,7 +424,7 @@ export const VirAiChatMcp = defineAppElement<{
                                 serverName: server.name,
                                 call() {
                                     return buildClient.call('setMcpServerEnabled', {
-                                        threadId,
+                                        target,
                                         serverName: server.name,
                                         isEnabled: event.detail,
                                     });
@@ -484,7 +510,7 @@ export const VirAiChatMcp = defineAppElement<{
                                                                     return buildClient.call(
                                                                         'submitMcpSignInCallback',
                                                                         {
-                                                                            threadId,
+                                                                            target,
                                                                             serverName: server.name,
                                                                             callbackUrl,
                                                                         },
@@ -504,17 +530,17 @@ export const VirAiChatMcp = defineAppElement<{
                               `
                             : nothing}
                     </div>
-                    ${server.state === McpServerState.NeedsAuth
+                    ${!isSignInForced || (isEnabled && server.isSignInSupported)
                         ? html`
                               <${ViraButton.assign({
-                                  icon: signInIcon,
+                                  icon: isSignInForced ? forcedSignInIcon : signInIcon,
                                   color: ViraColorVariant.Neutral,
                                   buttonEmphasis: ViraEmphasis.Subtle,
                                   buttonSize: ViraSize.Small,
                                   isDisabled: isBusy,
                               })}
-                                  ${tooltip(`Sign in to ${server.name}`)}
-                                  aria-label=${`Sign in to ${server.name}`}
+                                  ${tooltip(signInLabel)}
+                                  aria-label=${signInLabel}
                                   ${listen('click', async () => {
                                       if (isBusy) {
                                           return;
@@ -525,16 +551,17 @@ export const VirAiChatMcp = defineAppElement<{
                                               const reply = await buildClient.call(
                                                   'signInMcpServer',
                                                   {
-                                                      threadId,
+                                                      target,
                                                       serverName: server.name,
+                                                      isSignInForced,
                                                   },
                                               );
-                                              if (isCurrentThread()) {
+                                              if (isCurrentTarget()) {
                                                   updateState({
                                                       callbackUrl: '',
                                                       signIn: reply.authUrl
                                                           ? {
-                                                                threadId,
+                                                                targetKey,
                                                                 serverName: server.name,
                                                                 authUrl: reply.authUrl,
                                                                 isCallbackExpected:
@@ -569,7 +596,7 @@ export const VirAiChatMcp = defineAppElement<{
                                           serverName: server.name,
                                           call() {
                                               return buildClient.call('reconnectMcpServer', {
-                                                  threadId,
+                                                  target,
                                                   serverName: server.name,
                                               });
                                           },

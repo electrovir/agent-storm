@@ -13,13 +13,13 @@ Only a person typing this skill's command, or a bot whose code sends it, may sta
 
 Do the steps in order. Stop and report if a precondition fails. The user invoking this skill is the explicit instruction to fetch `origin` and make one branch and one worktree, plus the git writes the repo's own instructions tie to starting a ticket. It sanctions no other git write.
 
-Agent Storm's tools (`list_folders` and `move_to_worktree`) are available when this runs in Agent Storm. Without them, follow each step's "Without Agent Storm" part, and read the repo's folder settings (`postWorktreeCmd`, `reviewSkill`) by running `npx --yes --package=@agent-storm/config@latest agent-storm-config` in the folder they apply to. It prints them as JSON, each empty when unset. It never runs a TS or JS config, listing it in `skippedConfigPaths` instead. When that list is not empty, tell the user those files were skipped.
+This runs in Agent Storm when the `AGENT_STORM_THREAD_ID` environment variable is set or Agent Storm's tools (`list_folders` and `move_to_worktree`) are listed. In Agent Storm, use those tools and never a "Without Agent Storm" part, even while a call to them fails: retry a call whose error says to retry (as a hook error does after Agent Storm reconnects), and when the tools stay unreachable, stop and tell the user to run the skill again once Agent Storm is back, since a worktree made with `git worktree add` leaves this thread behind in its old folder. Outside Agent Storm, follow each step's "Without Agent Storm" part, and read the repo's folder settings (`postWorktreeCmd`, `reviewSkill`) by running `npx --yes --package=@agent-storm/config@latest agent-storm-config` in the folder they apply to. It prints them as JSON, each empty when unset. It never runs a TS or JS config, listing it in `skippedConfigPaths` instead. When that list is not empty, tell the user those files were skipped.
 
 ## Step 1: Read the input and name the branch
 
 When the input names a ticket and the repo's `AGENTS.md` / `CLAUDE.md` say how to start work on one (where to read it, how to name its branch, when to refuse it), follow them here and in Step 4. Otherwise the input is the description of the work, and no ticket is filed or attached. Empty input is a failed precondition: stop and ask what to work on.
 
-Unless the repo's instructions or the caller fix the branch name, it is a short lower-kebab-case slug of what the work does, action first. It names both the branch and the worktree's folder, so it may hold only letters, digits, `-`, `_`, and `.`. It must be unused: `git rev-parse --verify --quiet "refs/heads/<branch>"` and `git ls-remote --heads origin "<branch>"` print nothing, and no folder from `list_folders` has that name. Without Agent Storm, check `git worktree list` instead: no path in it may end in `/<branch>`, and `../<branch>` beside the checkout's root must not exist. Adjust a slug until it is unique. A fixed name that is already taken means the work was started somewhere already: stop and report the existing branch or folder.
+Unless the repo's instructions or the caller fix the branch name, it is a short lower-kebab-case slug of what the work does, action first. It names both the branch and the worktree's folder, so it may hold only letters, digits, `-`, `_`, and `.`. It must be unused: `git rev-parse --verify --quiet "refs/heads/<branch>"` and `git ls-remote --heads origin "<branch>"` print nothing, no path in `git worktree list` ends in `/<branch>`, and no folder from `list_folders` has that name (without Agent Storm, `../<branch>` beside the checkout's root must not exist instead). The branch already checked out in this thread's own worktree is not taken while that worktree has no commits past `origin/HEAD`, no uncommitted changes, and no PR, since `move_to_worktree` keeps the thread there. Adjust a slug until it is unique. A fixed name that is already taken means the work was started somewhere already: stop and report the existing branch or folder.
 
 ## Step 2: Check for an open PR that already does this work
 
@@ -33,7 +33,7 @@ Call `move_to_worktree` with `isRequestedByUser: true`, the branch as `branchNam
 -   `movesAfterTurn`: this thread moves into the new worktree once this turn ends, and the continuation prompt carries on there. Give the user the branch name and end the turn.
 -   `startedNewThread`: a new thread does the work in a new worktree. Give the user its `threadId`, `folder`, and branch, say that thread has taken over, and stop.
 
-If the call fails, stop and surface its error. From here on, nothing touches the checkout the work started from.
+If the call fails with an error that says to retry, call it again. If it fails otherwise, stop and surface its error. From here on, nothing touches the checkout the work started from.
 
 ### Without Agent Storm
 

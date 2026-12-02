@@ -35,7 +35,12 @@ export async function runUserShellCommand({
     };
     function collect(chunk: string) {
         const text = stripVTControlCharacters(chunk);
-        const kept = text.slice(0, Math.max(0, maxOutputCharacters - collected.output.length));
+        /** Drop a trailing high surrogate so the cutoff never splits an astral character. */
+        const remaining = collected.omittedCount
+            ? 0
+            : maxOutputCharacters - collected.output.length;
+        const end = (text.codePointAt(remaining - 1) ?? 0) > 0xff_ff ? remaining - 1 : remaining;
+        const kept = text.slice(0, end);
         collected.output += kept;
         collected.omittedCount += text.length - kept.length;
         if (kept) {

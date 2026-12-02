@@ -56,7 +56,7 @@ function listAncestorsWithin({
  * user was already at the end. Scrolling up stops it, and scrolling back to the end resumes it.
  * Away from the end, content that changes size above the view (such as images that finish loading)
  * doesn't move what's in view. Only the scroller and its first element child are watched for size
- * changes. Returns the disconnect.
+ * changes.
  */
 export function stickToBottom(scroller: HTMLElement) {
     /**
@@ -154,8 +154,15 @@ export function stickToBottom(scroller: HTMLElement) {
     });
     keepInPlace();
 
-    return () => {
-        resizeObserver.disconnect();
-        scroller.removeEventListener('scroll', updatePin);
+    return {
+        /** Jumps to the end and keeps it there, even if the user had scrolled up. */
+        scrollToBottom() {
+            pin.isAtBottom = true;
+            keepInPlace();
+        },
+        remove() {
+            resizeObserver.disconnect();
+            scroller.removeEventListener('scroll', updatePin);
+        },
     };
 }

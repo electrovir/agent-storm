@@ -5,6 +5,7 @@ import {
     type PaneDefinition,
     type PaneRenderParams,
 } from '@agent-storm/core/frontend';
+import {isReviewFolder} from '@agent-storm/plugin-review';
 import {extractErrorMessage} from '@augment-vir/common';
 import {html, keyed, listen} from 'element-vir';
 import {defineShape} from 'object-shape-tester';
@@ -56,6 +57,7 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
                 isShown: params.isDisplayed && params.isActive,
                 parentThreadId: params.tabState.parentThreadId || undefined,
                 isSidebarThread,
+                isReviewFolder: isReviewFolder(params),
             })}
                 ${listen(VirAiChat.events.threadCreated, async (event) => {
                     const state = findBuildState(params.context);

@@ -1,16 +1,18 @@
 // cspell:words listbox
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {classMap, css, defineElementEvent, html, listen} from 'element-vir';
+import {type PartialWithUndefined} from '@augment-vir/common';
+import {classMap, css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     ViraEmphasis,
+    ViraIcon,
     ViraSize,
     ViraTag,
     ViraThemeColorName,
     viraShadows,
     viraThemeByKeys,
+    type ViraIconSvg,
 } from 'vira';
-import {ComposerCommandKind, ComposerCommandSource, type ComposerCommand} from '../../build-api.js';
-import {composerCommandSigns, describeComposerCommandOrigin} from '../../util/composer-commands.js';
+import {ComposerCommandSource, type ComposerCommand} from '../../build-api.js';
 
 /** The color of a command's origin tag, also used to highlight the command in the message box. */
 export const sourceTagColors: Readonly<Record<ComposerCommandSource, ViraThemeColorName>> = {
@@ -28,22 +30,40 @@ export function findCommandMentionColor(command: Readonly<ComposerCommand>) {
     return viraThemeByKeys[sourceTagColors[command.source]]['on-self'].body.background.value;
 }
 
+/** One row of the composer's menu. */
+export type ComposerMenuRow = {
+    label: string;
+} & PartialWithUndefined<{
+    icon: ViraIconSvg;
+    description: string;
+    tag: Readonly<{
+        text: string;
+        color: ViraThemeColorName;
+    }>;
+}>;
+
 /**
- * The commands and skills matching the word typed at the composer's caret, shown above the
- * composer. The composer owns the keyboard, so this only shows `activeIndex` and reports clicks.
+ * The rows matching the word typed at the composer's caret, such as its commands and skills, shown
+ * above the composer. The composer owns the keyboard, so this only shows `activeIndex` and reports
+ * clicks.
  */
 export const VirAiChatCommandMenu = defineAppElement<{
-    /** Unset while the provider's commands load. */
-    commands: ReadonlyArray<Readonly<ComposerCommand>> | undefined;
-    /** Which word opened the menu. */
-    triggerKind: ComposerCommandKind;
+    /** Unset while the rows load. */
+    rows: ReadonlyArray<Readonly<ComposerMenuRow>> | undefined;
+    /** Shown in place of the rows while they load. */
+    loadingText: string;
+    /** Shown in place of the rows when none match. */
+    emptyText: string;
+    /** Names the list for screen readers. */
+    label: string;
     activeIndex: number;
 }>()({
     tagName: 'vir-ai-chat-command-menu',
     events: {
-        commandPicked: defineElementEvent<Readonly<ComposerCommand>>(),
-        /** The hovered command's index. */
-        commandHovered: defineElementEvent<number>(),
+        /** The clicked row's index. */
+        rowPicked: defineElementEvent<number>(),
+        /** The hovered row's index. */
+        rowHovered: defineElementEvent<number>(),
     },
     styles: css`
         :host {
@@ -78,6 +98,11 @@ export const VirAiChatCommandMenu = defineAppElement<{
                 font-weight: 500;
             }
 
+            & ${ViraIcon} {
+                flex-shrink: 0;
+                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+            }
+
             & .description {
                 flex-grow: 1;
                 min-width: 0;
@@ -105,21 +130,15 @@ export const VirAiChatCommandMenu = defineAppElement<{
             });
         });
 
-        if (!inputs.commands?.length) {
+        if (!inputs.rows?.length) {
             return html`
-                <div class="empty">
-                    ${inputs.commands
-                        ? inputs.triggerKind === ComposerCommandKind.Skill
-                            ? 'No skills found. Try / to browse commands.'
-                            : 'No matching command.'
-                        : 'Searching commands and skills…'}
-                </div>
+                <div class="empty">${inputs.rows ? inputs.emptyText : inputs.loadingText}</div>
             `;
         }
 
         return html`
-            <div role="listbox" aria-label="Commands and skills">
-                ${inputs.commands.map((command, index) => {
+            <div role="listbox" aria-label=${inputs.label}>
+                ${inputs.rows.map((row, index) => {
                     return html`
                         <div
                             class=${classMap({
@@ -131,7 +150,7 @@ export const VirAiChatCommandMenu = defineAppElement<{
                             ${listen('mousemove', () => {
                                 if (index !== inputs.activeIndex) {
                                     dispatch(
-                                        new events.commandHovered({
+                                        new events.rowHovered({
                                             detail: index,
                                         }),
                                     );
@@ -139,22 +158,31 @@ export const VirAiChatCommandMenu = defineAppElement<{
                             })}
                             ${listen('click', () => {
                                 dispatch(
-                                    new events.commandPicked({
-                                        detail: command,
+                                    new events.rowPicked({
+                                        detail: index,
                                     }),
                                 );
                             })}
                         >
-                            <span class="name">
-                                ${composerCommandSigns[command.kind]}${command.name}
-                            </span>
-                            <span class="description">${command.description}</span>
-                            <${ViraTag.assign({
-                                text: describeComposerCommandOrigin(command),
-                                size: ViraSize.Small,
-                                color: sourceTagColors[command.source],
-                                emphasis: ViraEmphasis.Subtle,
-                            })}></${ViraTag}>
+                            ${row.icon
+                                ? html`
+                                      <${ViraIcon.assign({
+                                          icon: row.icon,
+                                      })}></${ViraIcon}>
+                                  `
+                                : nothing}
+                            <span class="name">${row.label}</span>
+                            <span class="description">${row.description}</span>
+                            ${row.tag
+                                ? html`
+                                      <${ViraTag.assign({
+                                          text: row.tag.text,
+                                          size: ViraSize.Small,
+                                          color: row.tag.color,
+                                          emphasis: ViraEmphasis.Subtle,
+                                      })}></${ViraTag}>
+                                  `
+                                : nothing}
                         </div>
                     `;
                 })}

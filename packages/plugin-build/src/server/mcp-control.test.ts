@@ -14,6 +14,7 @@ function createServer(state: McpServerState): McpServer {
         error: '',
         scope: 'user',
         toolCount: 0,
+        isSignInSupported: false,
     };
 }
 
@@ -41,6 +42,9 @@ function createControl(states: ReadonlyArray<McpServerState>) {
                 authUrl: '',
                 isCallbackExpected: false,
             });
+        },
+        signOut() {
+            return Promise.resolve();
         },
         submitSignInCallbackUrl() {
             return Promise.resolve();

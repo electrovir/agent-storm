@@ -77,6 +77,14 @@ export function createCliUpdates({
         return updates.filter(check.isTruthy);
     }
 
+    async function reportUpdates() {
+        try {
+            onChange(await list());
+        } catch (error) {
+            log.warning(`Could not report CLI update status. ${extractErrorMessage(error)}`);
+        }
+    }
+
     async function runUpdate({
         provider,
         cliUpdater,
@@ -84,7 +92,7 @@ export function createCliUpdates({
         provider: AiProvider;
         cliUpdater: NonNullable<ProviderAdapter['cliUpdater']>;
     }>) {
-        onChange(await list());
+        await reportUpdates();
         try {
             await cliUpdater.update();
             checks.delete(provider);
@@ -96,7 +104,7 @@ export function createCliUpdates({
             failures.set(provider, extractErrorMessage(error));
         } finally {
             updatingProviders.delete(provider);
-            onChange(await list());
+            await reportUpdates();
         }
     }
 

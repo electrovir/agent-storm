@@ -2,10 +2,13 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {ComposerCommandKind, ComposerCommandSource} from '../build-api.js';
 import {
+    detectComposerPathTrigger,
     detectComposerTrigger,
     findComposerCompletionHint,
     insertComposerCommand,
+    insertComposerPath,
     listComposerMenuCommands,
+    listComposerMenuPaths,
     measureShellCommandPrefix,
     parseShellCommand,
     splitComposerCommandMentions,
@@ -215,12 +218,14 @@ describe(findComposerCompletionHint.name, () => {
                 findComposerCompletionHint({
                     text: '/Re now',
                     trigger,
-                    command: createCommand('review', ComposerCommandKind.Command),
+                    prefix: '/',
+                    name: 'review',
                 }),
                 findComposerCompletionHint({
                     text: '/Re',
                     trigger,
-                    command: createCommand('vir-review', ComposerCommandKind.Command),
+                    prefix: '/',
+                    name: 'vir-review',
                 }),
             ],
             [
@@ -240,7 +245,8 @@ describe(findComposerCompletionHint.name, () => {
                 findComposerCompletionHint({
                     text: '/Re',
                     trigger,
-                    command: createCommand('vir-review', ComposerCommandKind.Command),
+                    prefix: '/',
+                    name: 'vir-review',
                     replacesTypedWord: true,
                 }),
                 findComposerCompletionHint({
@@ -250,7 +256,8 @@ describe(findComposerCompletionHint.name, () => {
                         query: '',
                         rangeEnd: 1,
                     },
-                    command: createCommand('review', ComposerCommandKind.Skill),
+                    prefix: '$',
+                    name: 'review',
                     replacesTypedWord: true,
                 }),
             ],
@@ -277,8 +284,182 @@ describe(findComposerCompletionHint.name, () => {
                     ...trigger,
                     rangeEnd: 7,
                 },
-                command: createCommand('review', ComposerCommandKind.Command),
+                prefix: '/',
+                name: 'review',
             }),
+        );
+    });
+});
+
+describe(detectComposerPathTrigger.name, () => {
+    it('splits the `@` word at the caret into its folder and the name being typed', () => {
+        assert.deepEquals(
+            [
+                detectComposerPathTrigger({
+                    text: 'see @../app/src/ut',
+                    cursor: 18,
+                }),
+                detectComposerPathTrigger({
+                    text: '@',
+                    cursor: 1,
+                }),
+            ],
+            [
+                {
+                    folder: '../app/src/',
+                    query: 'ut',
+                    rangeStart: 4,
+                    rangeEnd: 18,
+                },
+                {
+                    folder: '',
+                    query: '',
+                    rangeStart: 0,
+                    rangeEnd: 1,
+                },
+            ],
+        );
+    });
+
+    it('ignores an `@` inside a word', () => {
+        assert.isUndefined(
+            detectComposerPathTrigger({
+                text: 'mail me@example.com',
+                cursor: 19,
+            }),
+        );
+    });
+});
+
+describe(listComposerMenuPaths.name, () => {
+    const entries = [
+        {
+            name: 'utils.ts',
+            isFolder: false,
+        },
+        {
+            name: 'util',
+            isFolder: true,
+        },
+        {
+            name: 'test-utils',
+            isFolder: true,
+        },
+        {
+            name: '.env',
+            isFolder: false,
+        },
+        {
+            name: 'README.md',
+            isFolder: false,
+        },
+    ];
+    const trigger = {
+        folder: '',
+        query: '',
+        rangeStart: 0,
+        rangeEnd: 1,
+    };
+
+    it('lists folders first and hides dot files until the query starts with a dot', () => {
+        assert.deepEquals(
+            [
+                listComposerMenuPaths({
+                    entries,
+                    trigger,
+                }),
+                listComposerMenuPaths({
+                    entries,
+                    trigger: {
+                        ...trigger,
+                        query: '.',
+                    },
+                }),
+            ].map((paths) => paths.map((entry) => entry.name)),
+            [
+                [
+                    'test-utils',
+                    'util',
+                    'README.md',
+                    'utils.ts',
+                ],
+                [
+                    '.env',
+                    'utils.ts',
+                    'README.md',
+                ],
+            ],
+        );
+    });
+
+    it('ranks names starting with the query first', () => {
+        assert.deepEquals(
+            listComposerMenuPaths({
+                entries,
+                trigger: {
+                    ...trigger,
+                    query: 'Util',
+                },
+            }).map((entry) => entry.name),
+            [
+                'util',
+                'utils.ts',
+                'test-utils',
+            ],
+        );
+    });
+});
+
+describe(insertComposerPath.name, () => {
+    const trigger = {
+        folder: 'src/',
+        query: 'ut',
+        rangeStart: 4,
+        rangeEnd: 11,
+    };
+    const folder = {
+        name: 'util',
+        isFolder: true,
+    };
+
+    it('opens a folder without ending the word, and ends it otherwise', () => {
+        assert.deepEquals(
+            [
+                insertComposerPath({
+                    text: 'see @src/ut',
+                    trigger,
+                    entry: folder,
+                    opensFolder: true,
+                }),
+                insertComposerPath({
+                    text: 'see @src/ut',
+                    trigger,
+                    entry: folder,
+                }),
+                insertComposerPath({
+                    text: 'see @src/ut now',
+                    trigger,
+                    entry: {
+                        name: 'utils.ts',
+                        isFolder: false,
+                    },
+                    opensFolder: true,
+                }),
+            ],
+            [
+                {
+                    text: 'see @src/util/',
+                    cursor: 14,
+                },
+                {
+                    text: 'see @src/util/ ',
+                    cursor: 15,
+                },
+                {
+                    text: 'see @src/utils.ts now',
+                    cursor: 18,
+                },
+            ],
         );
     });
 });

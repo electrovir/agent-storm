@@ -22,7 +22,7 @@ function setUpScroller() {
     return {
         scroller,
         content,
-        removeStickToBottom: stickToBottom(scroller),
+        stickyScroll: stickToBottom(scroller),
     };
 }
 
@@ -33,7 +33,7 @@ async function waitForFrames() {
 
 describe(stickToBottom.name, () => {
     it('stays at the end while content grows, even before its own scroll event', async () => {
-        const {scroller, content, removeStickToBottom} = setUpScroller();
+        const {scroller, content, stickyScroll} = setUpScroller();
         await waitForFrames();
         content.append(createBlock(50));
         /** Grows again before the scroll event from the first growth fires. */
@@ -49,12 +49,12 @@ describe(stickToBottom.name, () => {
         await waitForFrames();
 
         assert.strictEquals(scroller.scrollTop, scroller.scrollHeight - scroller.clientHeight);
-        removeStickToBottom();
+        stickyScroll.remove();
         scroller.remove();
     });
 
     it('keeps the view in place when content above it grows', async () => {
-        const {scroller, content, removeStickToBottom} = setUpScroller();
+        const {scroller, content, stickyScroll} = setUpScroller();
         await waitForFrames();
         scroller.scrollTop = 200;
         await waitForFrames();
@@ -73,12 +73,26 @@ describe(stickToBottom.name, () => {
                 scrollTop: 280,
             },
         );
-        removeStickToBottom();
+        stickyScroll.remove();
+        scroller.remove();
+    });
+
+    it('goes back to the end and stays there after scrolling up', async () => {
+        const {scroller, content, stickyScroll} = setUpScroller();
+        await waitForFrames();
+        scroller.scrollTop = 200;
+        await waitForFrames();
+        stickyScroll.scrollToBottom();
+        content.append(createBlock(50));
+        await waitForFrames();
+
+        assert.strictEquals(scroller.scrollTop, scroller.scrollHeight - scroller.clientHeight);
+        stickyScroll.remove();
         scroller.remove();
     });
 
     it('keeps its scroll position when it moves down and shrinks at once', async () => {
-        const {scroller, removeStickToBottom} = setUpScroller();
+        const {scroller, stickyScroll} = setUpScroller();
         await waitForFrames();
         scroller.scrollTop = 200;
         await waitForFrames();
@@ -87,7 +101,7 @@ describe(stickToBottom.name, () => {
         await waitForFrames();
 
         assert.strictEquals(scroller.scrollTop, 200);
-        removeStickToBottom();
+        stickyScroll.remove();
         scroller.remove();
     });
 });

@@ -48,9 +48,7 @@ async function readLatestCodexVersion() {
     if (!response.ok) {
         throw new Error(`Looking up the latest Codex version failed: HTTP ${response.status}.`);
     }
-    return parseJsonWithShape(await response.text(), npmLatestVersionShape, {
-        allowExtraKeys: true,
-    }).version;
+    return parseJsonWithShape(await response.text(), npmLatestVersionShape).version;
 }
 
 /** The numbers of a version's release part, ignoring a prerelease suffix like `-alpha.1`. */

@@ -140,7 +140,7 @@ export const VirAiChatModelDefaults = defineAppElement<{
             ? html`
                   <${VirSettingsRow.assign({
                       rowTitle: 'Folder',
-                      description: 'The folder whose AI chat default to change.',
+                      description: 'Modify per-folder settings.',
                   })}>
                       <${ViraDropdown.assign({
                           options: [

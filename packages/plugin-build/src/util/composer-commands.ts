@@ -1,5 +1,10 @@
 import {escapeStringForRegExp, getObjectTypedValues} from '@augment-vir/common';
-import {ComposerCommandKind, ComposerCommandSource, type ComposerCommand} from '../build-api.js';
+import {
+    ComposerCommandKind,
+    ComposerCommandSource,
+    type ComposerCommand,
+    type ComposerPathEntry,
+} from '../build-api.js';
 
 /** The word at the caret, when it asks for the command menu. */
 export type ComposerTrigger = Readonly<{
@@ -47,6 +52,41 @@ export function detectComposerTrigger({
     } else {
         return undefined;
     }
+}
+
+/** The `@` word at the caret, which opens the menu of files and folders. */
+export type ComposerPathTrigger = Readonly<{
+    /**
+     * What follows the `@` through its last `/`: the folder the menu lists. Empty for the thread's
+     * folder.
+     */
+    folder: string;
+    /** What follows `folder`, up to the caret. */
+    query: string;
+    rangeStart: number;
+    /** The caret. */
+    rangeEnd: number;
+}>;
+
+/** The `@` path trigger at `cursor` in `text`: an `@` starting the word that ends at the caret. */
+export function detectComposerPathTrigger({
+    text,
+    cursor,
+}: Readonly<{
+    text: string;
+    cursor: number;
+}>): ComposerPathTrigger | undefined {
+    const word = text.slice(0, cursor).split(/\s/).at(-1) || '';
+    if (!word.startsWith('@')) {
+        return undefined;
+    }
+    const folderEnd = word.lastIndexOf('/') + 1 || 1;
+    return {
+        folder: word.slice(1, folderEnd),
+        query: word.slice(folderEnd),
+        rangeStart: cursor - word.length,
+        rangeEnd: cursor,
+    };
 }
 
 /**
@@ -240,6 +280,58 @@ export function listComposerMenuCommands({
         .map((entry) => entry.command);
 }
 
+/** An entry's name as an `@` path ends with it, with a trailing `/` for a folder. */
+export function formatComposerPathEntry(entry: Readonly<ComposerPathEntry>) {
+    return entry.isFolder ? `${entry.name}/` : entry.name;
+}
+
+/**
+ * The entries `trigger`'s menu lists, best match first, then folders before files. Dot files and
+ * folders show only once the query starts with a `.`.
+ */
+export function listComposerMenuPaths({
+    entries,
+    trigger,
+}: Readonly<{
+    entries: ReadonlyArray<Readonly<ComposerPathEntry>>;
+    trigger: ComposerPathTrigger;
+}>) {
+    const query = trigger.query.toLowerCase();
+    return entries
+        .filter((entry) => query.startsWith('.') || !entry.name.startsWith('.'))
+        .flatMap((entry) => {
+            const score = query
+                ? scoreMatch({
+                      value: entry.name.toLowerCase(),
+                      query,
+                      tiers: {
+                          exact: 0,
+                          prefix: 2,
+                          boundary: 4,
+                          includes: 6,
+                          fuzzy: 100,
+                      },
+                  })
+                : 0;
+            return score == undefined
+                ? []
+                : [
+                      {
+                          entry,
+                          score,
+                      },
+                  ];
+        })
+        .sort((left, right) => {
+            return (
+                left.score - right.score ||
+                Number(right.entry.isFolder) - Number(left.entry.isFolder) ||
+                left.entry.name.localeCompare(right.entry.name)
+            );
+        })
+        .map(({entry}) => entry);
+}
+
 /**
  * Splits `text` into the words that name one of `commands`, each paired with its command, and the
  * unbroken runs of text between them. Matching follows the menu: a skill matches after either sign
@@ -303,6 +395,34 @@ export function splitComposerCommandMentions({
 }
 
 /**
+ * Replaces `trigger`'s word with `word`. With `endsWord`, also adds a space after it, reusing a
+ * space already after the trigger. Returns the new text and the caret after the inserted text.
+ */
+function replaceComposerWord({
+    text,
+    trigger,
+    word,
+    endsWord,
+}: Readonly<{
+    text: string;
+    trigger: ComposerTrigger | ComposerPathTrigger;
+    word: string;
+    endsWord: boolean;
+}>) {
+    const replacement = endsWord ? `${word} ` : word;
+    const rangeEnd =
+        endsWord && text[trigger.rangeEnd] === ' ' ? trigger.rangeEnd + 1 : trigger.rangeEnd;
+    return {
+        text: [
+            text.slice(0, trigger.rangeStart),
+            replacement,
+            text.slice(rangeEnd),
+        ].join(''),
+        cursor: trigger.rangeStart + replacement.length,
+    };
+}
+
+/**
  * Replaces `trigger`'s word with `command` and a space, reusing a space already after the word.
  * Returns the new text and the caret after the inserted space.
  */
@@ -315,46 +435,69 @@ export function insertComposerCommand({
     trigger: ComposerTrigger;
     command: Readonly<ComposerCommand>;
 }>) {
-    const replacement = `${composerCommandSigns[command.kind]}${command.name} `;
-    const rangeEnd = text[trigger.rangeEnd] === ' ' ? trigger.rangeEnd + 1 : trigger.rangeEnd;
-    return {
-        text: [
-            text.slice(0, trigger.rangeStart),
-            replacement,
-            text.slice(rangeEnd),
-        ].join(''),
-        cursor: trigger.rangeStart + replacement.length,
-    };
+    return replaceComposerWord({
+        text,
+        trigger,
+        word: `${composerCommandSigns[command.kind]}${command.name}`,
+        endsWord: true,
+    });
 }
 
 /**
- * How the message box previews picking `command` while it's the menu's highlighted row: the typed
- * word shows as `kept` followed by a faint `completion`. With `replacesTypedWord`, `kept` is the
- * command's sign and `completion` its name. Without it, `kept` is the typed word and `completion`
- * finishes it, and there's no hint when the typed word doesn't start that word. Unset too when the
- * typed word already is that word.
+ * Replaces `trigger`'s word with the `@` path to `entry`, followed by a space like
+ * {@link insertComposerCommand}. With `opensFolder`, a folder gets no space, so the caret stays in
+ * the word and the menu goes on to list that folder.
+ */
+export function insertComposerPath({
+    text,
+    trigger,
+    entry,
+    opensFolder,
+}: Readonly<{
+    text: string;
+    trigger: ComposerPathTrigger;
+    entry: Readonly<ComposerPathEntry>;
+    opensFolder?: boolean | undefined;
+}>) {
+    return replaceComposerWord({
+        text,
+        trigger,
+        word: `@${trigger.folder}${formatComposerPathEntry(entry)}`,
+        endsWord: !(opensFolder && entry.isFolder),
+    });
+}
+
+/**
+ * How the message box previews picking a menu row while it's highlighted: the typed word shows as
+ * `kept` followed by a faint `completion`. With `replacesTypedWord`, `kept` is `prefix` and
+ * `completion` is `name`. Without it, `kept` is the typed word and `completion` finishes it, and
+ * there's no hint when the typed word doesn't start that word. Unset too when the typed word
+ * already is that word.
  */
 export function findComposerCompletionHint({
     text,
     trigger,
-    command,
+    prefix,
+    name,
     replacesTypedWord,
 }: Readonly<{
     text: string;
-    trigger: ComposerTrigger;
-    command: Readonly<ComposerCommand>;
+    trigger: ComposerTrigger | ComposerPathTrigger;
+    /** What starts the row's word and stays typed, such as a command's sign or an `@` folder. */
+    prefix: string;
+    /** What follows `prefix` in the row's word. */
+    name: string;
     replacesTypedWord?: boolean | undefined;
 }>) {
     const typed = text.slice(trigger.rangeStart, trigger.rangeEnd);
-    const sign = composerCommandSigns[command.kind];
-    const replacement = `${sign}${command.name}`;
+    const replacement = `${prefix}${name}`;
     if (replacesTypedWord) {
         return typed === replacement
             ? undefined
             : {
-                  kept: sign,
-                  completion: command.name,
-                  isTypedWordKept: typed === sign,
+                  kept: prefix,
+                  completion: name,
+                  isTypedWordKept: typed === prefix,
               };
     }
     const completion = replacement.toLowerCase().startsWith(typed.toLowerCase())

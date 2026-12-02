@@ -44,7 +44,8 @@ export async function openSpeedTierProblemStore(dataDir: string) {
     const pendingWrites = new PromiseQueue();
 
     function listUnexpired() {
-        return current.problems.filter(({expiresAt}) => expiresAt > Date.now());
+        const now = Date.now();
+        return current.problems.filter(({expiresAt}) => expiresAt > now);
     }
 
     async function save(problems: ReadonlyArray<SpeedTierProblem>) {
@@ -79,11 +80,13 @@ export async function openSpeedTierProblemStore(dataDir: string) {
                 check: SpeedTierCheck;
             }
         >) {
-            const saved = listUnexpired().find(matchesTier(tier));
+            const problems = listUnexpired();
+            const matches = matchesTier(tier);
+            const saved = problems.find(matches);
             if (check.problem ? !check.isLasting || saved?.problem === check.problem : !saved) {
                 return false;
             }
-            const others = listUnexpired().filter((problem) => !matchesTier(tier)(problem));
+            const others = problems.filter((problem) => !matches(problem));
             await save(
                 check.problem
                     ? [

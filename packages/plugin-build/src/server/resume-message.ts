@@ -33,13 +33,6 @@ export function buildResumeMessage(turnMessages: ReadonlyArray<string>) {
     }
     return (
         resumeWithMessagesPrefix +
-        userMessages
-            .map((message) => {
-                return message
-                    .split('\n')
-                    .map((line) => `> ${line}`)
-                    .join('\n');
-            })
-            .join('\n\n')
+        userMessages.map((message) => `> ${message.replaceAll('\n', '\n> ')}`).join('\n\n')
     );
 }

@@ -24,7 +24,9 @@ import {
     createSizedIcon,
     LucideArchiveIcon,
     LucideArrowUpIcon,
+    LucideFileIcon,
     LucideFlagIcon,
+    LucideFolderIcon,
     LucideGitBranchPlusIcon,
     LucideLoaderCircleIcon,
     LucidePlusIcon,
@@ -40,17 +42,26 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {
+    ComposerCommandKind,
     type AiProvider,
     type AuthScope,
     type ComposerCommand,
+    type ComposerPathEntry,
+    type McpTarget,
     type ReasoningEffort,
     type RuntimeMode,
 } from '../../build-api.js';
 import {
+    composerCommandSigns,
+    describeComposerCommandOrigin,
+    detectComposerPathTrigger,
     detectComposerTrigger,
     findComposerCompletionHint,
+    formatComposerPathEntry,
     insertComposerCommand,
+    insertComposerPath,
     listComposerMenuCommands,
+    listComposerMenuPaths,
     measureShellCommandPrefix,
     splitComposerCommandMentions,
 } from '../../util/composer-commands.js';
@@ -59,7 +70,12 @@ import {collectDroppedFiles} from '../../util/file-drop.js';
 import {toMessageAttachment, type MessageAttachment} from '../../util/message-attachments.js';
 import {attachmentCardStyles, renderAttachmentCardContent} from './attachment-card.js';
 import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
-import {findCommandMentionColor, VirAiChatCommandMenu} from './vir-ai-chat-command-menu.element.js';
+import {
+    findCommandMentionColor,
+    sourceTagColors,
+    VirAiChatCommandMenu,
+    type ComposerMenuRow,
+} from './vir-ai-chat-command-menu.element.js';
 import {VirAiChatMcp} from './vir-ai-chat-mcp.element.js';
 import {
     VirAiChatModelPicker,
@@ -76,6 +92,26 @@ const attachIcon = createSizedIcon(LucidePlusIcon, 16);
 const priorityIcon = createSizedIcon(LucideFlagIcon, 16);
 const removeIcon = createSizedIcon(LucideXIcon, 12);
 const uploadingIcon = createSizedIcon(LucideLoaderCircleIcon, 20);
+const folderIcon = createSizedIcon(LucideFolderIcon, 14);
+const fileIcon = createSizedIcon(LucideFileIcon, 14);
+
+function toCommandMenuRow(command: Readonly<ComposerCommand>): ComposerMenuRow {
+    return {
+        label: `${composerCommandSigns[command.kind]}${command.name}`,
+        description: command.description,
+        tag: {
+            text: describeComposerCommandOrigin(command),
+            color: sourceTagColors[command.source],
+        },
+    };
+}
+
+function toPathMenuRow(entry: Readonly<ComposerPathEntry>): ComposerMenuRow {
+    return {
+        label: formatComposerPathEntry(entry),
+        icon: entry.isFolder ? folderIcon : fileIcon,
+    };
+}
 
 /** Footer classes that hide a chip's label, applied in order until the footer controls fit. */
 const footerLabelHidingClasses = [
@@ -133,7 +169,8 @@ export type ComposerAttachment = {
  * the box holds a custom answer and the send button moves through the questions instead. Pasted
  * files are emitted as `filesPicked`, and a long paste as `textPasted`, rather than typed into the
  * box. A `/` or `$` word at the caret opens a menu of `commands` above the box, and asks for them
- * with `commandsRequested`.
+ * with `commandsRequested`. An `@` word opens a menu of the files and folders in `pathListing`, and
+ * asks for the folder it names with `pathsRequested`.
  */
 export const VirAiChatComposer = defineAppElement<{
     text: string;
@@ -167,12 +204,20 @@ export const VirAiChatComposer = defineAppElement<{
     /** Whether the thread this message creates starts as a priority. Unset hides the flag button. */
     isPriority: boolean | undefined;
     /**
-     * The thread whose MCP servers the MCP chip lists, which sending `/mcp` opens too. Unset hides
-     * the chip and sends `/mcp` to the provider.
+     * Whose MCP servers the MCP chip lists, which sending `/mcp` opens too. Unset hides the chip
+     * and sends `/mcp` to the provider.
      */
-    mcpThreadId: string | undefined;
+    mcpTarget: McpTarget | undefined;
     /** The provider's commands and skills, for the `/` and `$` menu. Unset while they load. */
     commands: ReadonlyArray<Readonly<ComposerCommand>> | undefined;
+    /** The entries of the folder an `@` word last asked for. Unset or `entries` unset while loading. */
+    pathListing:
+        | Readonly<{
+              /** As the `@` word typed it, relative to the thread's folder. */
+              folder: string;
+              entries: ReadonlyArray<Readonly<ComposerPathEntry>> | undefined;
+          }>
+        | undefined;
     /** Focuses the message box each time this turns on. */
     isShown: boolean;
     shortcuts: Readonly<
@@ -185,8 +230,6 @@ export const VirAiChatComposer = defineAppElement<{
               isEnabled: boolean;
           }>
         | undefined;
-    /** Whether `!` starts a shell command, which needs a thread to run in. */
-    canRunShell: boolean;
     /** For the plan usage's reset times. */
     hourCycle: HourCycle | undefined;
 }>()({
@@ -210,6 +253,8 @@ export const VirAiChatComposer = defineAppElement<{
         attachmentOpened: defineElementEvent<Readonly<MessageAttachment>>(),
         /** The command menu opened, so `commands` should be read again. */
         commandsRequested: defineElementEvent<void>(),
+        /** An `@` word named a folder, as typed, so `pathListing` should list it. */
+        pathsRequested: defineElementEvent<string>(),
     },
     state() {
         return {
@@ -223,7 +268,7 @@ export const VirAiChatComposer = defineAppElement<{
             /** Opens the command menu above the message box while there's a menu trigger. */
             commandMenuPopover: new PopoverManager(),
             caret: 0,
-            /** The `rangeStart` of the menu trigger the user closed the menu on. */
+            /** The `rangeStart` of the menu trigger the user closed the menu on, `/`, `$`, or `@`. */
             dismissedTriggerStart: undefined as number | undefined,
             /** The highlighted menu row, for the trigger word as `menuKey` names it. */
             activeMenuRow: {
@@ -616,16 +661,24 @@ export const VirAiChatComposer = defineAppElement<{
         }>) {
             /** Up and Down step through history then, which an open menu would take over. */
             const isSteppingHistory = state.historyIndex != undefined;
-            const found =
-                isFocused && !inputs.questionAction && !isSteppingHistory
-                    ? detectComposerTrigger({
-                          text,
-                          cursor: caret,
-                      })
-                    : undefined;
+            const canOpen = isFocused && !inputs.questionAction && !isSteppingHistory;
+            const found = canOpen
+                ? detectComposerTrigger({
+                      text,
+                      cursor: caret,
+                  })
+                : undefined;
+            const pathFound = canOpen
+                ? detectComposerPathTrigger({
+                      text,
+                      cursor: caret,
+                  })
+                : undefined;
+            const rangeStart = (found || pathFound)?.rangeStart;
             return {
                 trigger: found,
-                isDismissed: !!found && found.rangeStart === state.dismissedTriggerStart,
+                pathTrigger: pathFound,
+                isDismissed: rangeStart != undefined && rangeStart === state.dismissedTriggerStart,
             };
         }
 
@@ -634,13 +687,14 @@ export const VirAiChatComposer = defineAppElement<{
             caret: state.caret,
             isFocused: state.isFocused,
         });
-        const shellPrefixLength =
-            inputs.questionAction || !inputs.canRunShell
-                ? 0
-                : measureShellCommandPrefix(inputs.text);
+        const shellPrefixLength = inputs.questionAction
+            ? 0
+            : measureShellCommandPrefix(inputs.text);
         /** A shell command's paths would open the menu, and it has no commands to complete. */
-        const trigger =
-            shellPrefixLength || caretTrigger.isDismissed ? undefined : caretTrigger.trigger;
+        const isMenuBlocked = !!shellPrefixLength || caretTrigger.isDismissed;
+        const trigger = isMenuBlocked ? undefined : caretTrigger.trigger;
+        const pathTrigger = isMenuBlocked ? undefined : caretTrigger.pathTrigger;
+        const menuTrigger = trigger || pathTrigger;
         const menuCommands =
             trigger && inputs.commands
                 ? listComposerMenuCommands({
@@ -648,24 +702,58 @@ export const VirAiChatComposer = defineAppElement<{
                       trigger,
                   })
                 : undefined;
-        const menuKey = trigger ? `${trigger.rangeStart}:${trigger.kind}:${trigger.query}` : '';
+        /** A listing of another folder stays out, and the menu shows it loading. */
+        const pathEntries =
+            inputs.pathListing?.folder === pathTrigger?.folder
+                ? inputs.pathListing?.entries
+                : undefined;
+        const menuPaths =
+            pathTrigger && pathEntries
+                ? listComposerMenuPaths({
+                      entries: pathEntries,
+                      trigger: pathTrigger,
+                  })
+                : undefined;
+        const menuRows = trigger
+            ? menuCommands?.map(toCommandMenuRow)
+            : menuPaths?.map(toPathMenuRow);
+        const menuKey = trigger
+            ? `${trigger.rangeStart}:${trigger.kind}:${trigger.query}`
+            : pathTrigger
+              ? `${pathTrigger.rangeStart}:@:${pathTrigger.folder}${pathTrigger.query}`
+              : '';
         const activeMenuIndex =
             state.activeMenuRow.menuKey === menuKey
-                ? Math.min(state.activeMenuRow.index, (menuCommands?.length || 1) - 1)
+                ? Math.min(state.activeMenuRow.index, (menuRows?.length || 1) - 1)
                 : 0;
-        const activeMenuCommand = menuCommands?.[activeMenuIndex];
+        const activeMenuCommand = trigger ? menuCommands?.[activeMenuIndex] : undefined;
+        const activeMenuPath = pathTrigger ? menuPaths?.[activeMenuIndex] : undefined;
+        const activeMenuWord = activeMenuCommand
+            ? {
+                  prefix: composerCommandSigns[activeMenuCommand.kind],
+                  name: activeMenuCommand.name,
+              }
+            : activeMenuPath && pathTrigger
+              ? {
+                    prefix: `@${pathTrigger.folder}`,
+                    name: formatComposerPathEntry(activeMenuPath),
+                }
+              : undefined;
         const completionHint =
-            trigger && activeMenuCommand
+            menuTrigger && activeMenuWord
                 ? findComposerCompletionHint({
                       text: inputs.text,
-                      trigger,
-                      command: activeMenuCommand,
+                      trigger: menuTrigger,
+                      ...activeMenuWord,
                       /** Typing finishes the top row's name. Moving to a row previews it whole. */
                       replacesTypedWord: state.activeMenuRow.menuKey === menuKey,
                   })
                 : undefined;
 
-        /** Follows the caret, and asks for the commands again each time the menu opens. */
+        /**
+         * Follows the caret, and asks for the commands, or the `@` word's folder, again each time
+         * the menu opens or the `@` word names another folder.
+         */
         function trackCaret(textarea: Readonly<HTMLTextAreaElement>, isFocused: boolean) {
             const caret = textarea.selectionStart;
             const next = findTrigger({
@@ -677,6 +765,17 @@ export const VirAiChatComposer = defineAppElement<{
                 dispatch(
                     new events.commandsRequested({
                         detail: undefined,
+                    }),
+                );
+            }
+            if (
+                next.pathTrigger &&
+                !next.isDismissed &&
+                next.pathTrigger.folder !== pathTrigger?.folder
+            ) {
+                dispatch(
+                    new events.pathsRequested({
+                        detail: next.pathTrigger.folder,
                     }),
                 );
             }
@@ -696,16 +795,8 @@ export const VirAiChatComposer = defineAppElement<{
             }
         }
 
-        /** Returns the box's new text, unset when there's no trigger to replace. */
-        function pickCommand(command: Readonly<ComposerCommand>) {
-            if (!trigger) {
-                return undefined;
-            }
-            const inserted = insertComposerCommand({
-                text: inputs.text,
-                trigger,
-                command,
-            });
+        /** Puts `inserted` in the box and returns its text. */
+        function applyInsertion(inserted: Readonly<{text: string; cursor: number}>) {
             const textarea = host.shadowRoot.querySelector('textarea');
             /**
              * Setting the box's value before the new `text` comes back keeps the caret where it's
@@ -715,10 +806,13 @@ export const VirAiChatComposer = defineAppElement<{
                 textarea.value = inserted.text;
                 textarea.focus();
                 textarea.setSelectionRange(inserted.cursor, inserted.cursor);
+                /** Opening a folder keeps the menu open on it, which needs that folder's listing. */
+                trackCaret(textarea, true);
+            } else {
+                updateState({
+                    caret: inserted.cursor,
+                });
             }
-            updateState({
-                caret: inserted.cursor,
-            });
             dispatch(
                 new events.textChange({
                     detail: inserted.text,
@@ -727,8 +821,41 @@ export const VirAiChatComposer = defineAppElement<{
             return inserted.text;
         }
 
+        /**
+         * Picks the menu row at `index`. With `isEnter`, a command also sends the message, and a
+         * folder ends the `@` word instead of opening the folder in the menu.
+         */
+        function pickMenuRow({index, isEnter}: Readonly<{index: number; isEnter: boolean}>) {
+            const command = menuCommands?.[index];
+            const entry = menuPaths?.[index];
+            if (trigger && command) {
+                const text = applyInsertion(
+                    insertComposerCommand({
+                        text: inputs.text,
+                        trigger,
+                        command,
+                    }),
+                );
+                if (isEnter) {
+                    submit({
+                        isInWorktree: false,
+                        text,
+                    });
+                }
+            } else if (pathTrigger && entry) {
+                applyInsertion(
+                    insertComposerPath({
+                        text: inputs.text,
+                        trigger: pathTrigger,
+                        entry,
+                        opensFolder: !isEnter,
+                    }),
+                );
+            }
+        }
+
         function moveMenuRow(offset: number) {
-            const count = menuCommands?.length || 0;
+            const count = menuRows?.length || 0;
             updateState({
                 activeMenuRow: {
                     menuKey,
@@ -737,19 +864,9 @@ export const VirAiChatComposer = defineAppElement<{
             });
         }
 
-        function pickActiveCommand({shouldSend}: Readonly<{shouldSend: boolean}>) {
-            const text = activeMenuCommand ? pickCommand(activeMenuCommand) : undefined;
-            if (shouldSend && text != undefined) {
-                submit({
-                    isInWorktree: false,
-                    text,
-                });
-            }
-        }
-
         /** Keys the open menu takes from the message box. The row keys need a row to act on. */
         const menuKeyActions: Readonly<Partial<Record<string, () => void>>> = {
-            ...(menuCommands?.length
+            ...(menuRows?.length
                 ? {
                       ArrowDown() {
                           moveMenuRow(1);
@@ -758,20 +875,22 @@ export const VirAiChatComposer = defineAppElement<{
                           moveMenuRow(-1);
                       },
                       Enter() {
-                          pickActiveCommand({
-                              shouldSend: true,
+                          pickMenuRow({
+                              index: activeMenuIndex,
+                              isEnter: true,
                           });
                       },
                       Tab() {
-                          pickActiveCommand({
-                              shouldSend: false,
+                          pickMenuRow({
+                              index: activeMenuIndex,
+                              isEnter: false,
                           });
                       },
                   }
                 : {}),
             Escape() {
                 updateState({
-                    dismissedTriggerStart: trigger?.rangeStart,
+                    dismissedTriggerStart: menuTrigger?.rangeStart,
                 });
             },
         };
@@ -796,7 +915,7 @@ export const VirAiChatComposer = defineAppElement<{
             const detail = text.trim();
             /** Claude Code answers `/mcp` with only a count of its servers. */
             if (
-                inputs.mcpThreadId &&
+                inputs.mcpTarget &&
                 !isInWorktree &&
                 !inputs.questionAction &&
                 !inputs.attachments.length &&
@@ -920,13 +1039,13 @@ export const VirAiChatComposer = defineAppElement<{
                       html`<span class="shell-marker">!</span>`,
                       inputs.text.slice(shellPrefixLength),
                   ]
-                : completionHint && trigger
+                : completionHint && menuTrigger
                   ? [
-                        ...renderHighlights(inputs.text.slice(0, trigger.rangeStart)),
+                        ...renderHighlights(inputs.text.slice(0, menuTrigger.rangeStart)),
                         completionHint.kept,
                         // prettier-ignore
                         html`<span class="completion-hint">${completionHint.completion}</span>`,
-                        ...renderHighlights(inputs.text.slice(trigger.rangeEnd)),
+                        ...renderHighlights(inputs.text.slice(menuTrigger.rangeEnd)),
                     ]
                   : renderHighlights(inputs.text)),
             /** Gives a trailing newline its own line, as the message box does. */
@@ -934,22 +1053,38 @@ export const VirAiChatComposer = defineAppElement<{
         ];
 
         return html`
-            ${trigger
+            ${menuTrigger
                 ? html`
                       <div class="command-menu-popover" popover="manual">
                           <${VirAiChatCommandMenu.assign({
-                              commands: menuCommands,
-                              triggerKind: trigger.kind,
+                              rows: menuRows,
+                              ...(trigger
+                                  ? {
+                                        loadingText: 'Searching commands and skills…',
+                                        emptyText:
+                                            trigger.kind === ComposerCommandKind.Skill
+                                                ? 'No skills found. Try / to browse commands.'
+                                                : 'No matching command.',
+                                        label: 'Commands and skills',
+                                    }
+                                  : {
+                                        loadingText: 'Reading folder…',
+                                        emptyText: 'No matching files or folders.',
+                                        label: 'Files and folders',
+                                    }),
                               activeIndex: activeMenuIndex,
                           })}
                               ${listen('mousedown', (event) => {
                                   /** Keeps the message box focused, which keeps the menu open. */
                                   event.preventDefault();
                               })}
-                              ${listen(VirAiChatCommandMenu.events.commandPicked, (event) => {
-                                  pickCommand(event.detail);
+                              ${listen(VirAiChatCommandMenu.events.rowPicked, (event) => {
+                                  pickMenuRow({
+                                      index: event.detail,
+                                      isEnter: false,
+                                  });
                               })}
-                              ${listen(VirAiChatCommandMenu.events.commandHovered, (event) => {
+                              ${listen(VirAiChatCommandMenu.events.rowHovered, (event) => {
                                   updateState({
                                       activeMenuRow: {
                                           menuKey,
@@ -964,7 +1099,7 @@ export const VirAiChatComposer = defineAppElement<{
             <div
                 class="composer"
                 ${popover(state.commandMenuPopover, {
-                    trigger: !!trigger,
+                    trigger: !!menuTrigger,
                     getPopover() {
                         return assertWrap.instanceOf(
                             host.shadowRoot.querySelector('.command-menu-popover'),
@@ -1073,7 +1208,7 @@ export const VirAiChatComposer = defineAppElement<{
                             const hasModifier =
                                 event.shiftKey || event.metaKey || event.ctrlKey || event.altKey;
                             const menuKeyAction =
-                                trigger && !hasModifier ? menuKeyActions[event.key] : undefined;
+                                menuTrigger && !hasModifier ? menuKeyActions[event.key] : undefined;
                             if (menuKeyAction) {
                                 event.preventDefault();
                                 event.stopPropagation();
@@ -1182,10 +1317,10 @@ export const VirAiChatComposer = defineAppElement<{
                                 );
                             })}
                         ></${VirAiChatPermissions}>
-                        ${inputs.mcpThreadId
+                        ${inputs.mcpTarget
                             ? html`
                                   <${VirAiChatMcp.assign({
-                                      threadId: inputs.mcpThreadId,
+                                      target: inputs.mcpTarget,
                                       isOpen: state.isMcpOpen,
                                   })}
                                       ${listen(VirAiChatMcp.events.openChange, (event) => {

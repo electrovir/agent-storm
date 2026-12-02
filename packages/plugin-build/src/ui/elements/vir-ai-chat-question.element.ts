@@ -19,6 +19,7 @@ import {
     renderQuotePopover,
     type QuoteSelection,
 } from './quote-selection.js';
+import {type ComposerAttachment} from './vir-ai-chat-composer.element.js';
 
 const chevronIcon = createSizedIcon(LucideChevronDownIcon, 14);
 const backIcon = createSizedIcon(LucideChevronLeftIcon, 14);
@@ -30,6 +31,11 @@ export type QuestionAnswerDraft = Readonly<{
     selectedLabels: ReadonlyArray<string>;
     /** Typed into the composer. Replaces the picked options when it isn't blank. */
     customAnswer: string;
+    /**
+     * Attached in the composer while this question showed. Their paths follow this answer's text,
+     * one per line, as a message carries them.
+     */
+    attachments: ReadonlyArray<Readonly<ComposerAttachment>>;
 }>;
 
 /** The answers to a `Question` request while the user works through its questions. */
@@ -63,12 +69,16 @@ export function createQuestionDraft({
                         return question.options.some((option) => option.label === label);
                     }) || [],
                 customAnswer: unsentAnswer?.customAnswer || '',
+                attachments: unsentAnswer?.attachments || [],
             };
         }),
     };
 }
 
-/** The text Claude receives for one question: the typed answer, else the picked labels. */
+/**
+ * The text Claude receives for one question: the typed answer, else the picked labels. Without the
+ * answer's attachments.
+ */
 export function resolveQuestionAnswer(answer: QuestionAnswerDraft | undefined) {
     return answer?.customAnswer.trim() || answer?.selectedLabels.join(', ') || '';
 }

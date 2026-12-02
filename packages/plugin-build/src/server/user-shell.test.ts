@@ -1,4 +1,5 @@
 import {assert} from '@augment-vir/assert';
+import {shellQuote} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {ThreadItemStatus} from '../build-api.js';
 import {addShellCommandContext, runUserShellCommand} from './user-shell.js';
@@ -38,6 +39,36 @@ describe(runUserShellCommand.name, () => {
             isSuccess: false,
             output: 'started\n\nStopped because the command ran too long.',
         });
+    });
+
+    it('keeps complete characters when output reaches the limit', async () => {
+        const prefix = 'a'.repeat(29_999);
+        const deltas: string[] = [];
+        const result = await runUserShellCommand({
+            command: `${shellQuote(process.execPath)} -e ${shellQuote(
+                `process.stdout.write('a'.repeat(${prefix.length}) + '😀end')`,
+            )}`,
+            cwd: process.cwd(),
+            env: process.env,
+            timeout: {
+                seconds: 10,
+            },
+            onOutput(delta) {
+                deltas.push(delta);
+            },
+        });
+        assert.deepEquals(
+            {
+                isSuccess: result.isSuccess,
+                streamedPrefix: deltas.join('') === prefix,
+                savedPrefix: result.output === `${prefix}\n\n… 5 more characters left out.`,
+            },
+            {
+                isSuccess: true,
+                streamedPrefix: true,
+                savedPrefix: true,
+            },
+        );
     });
 });
 

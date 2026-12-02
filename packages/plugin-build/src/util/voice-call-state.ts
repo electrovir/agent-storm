@@ -182,9 +182,7 @@ const channelEventHandlers: Readonly<
 
 function handleChannelMessage(state: Readonly<VoiceCallState>, data: unknown) {
     try {
-        const event = checkWrapValidShape(JSON.parse(String(data)), channelEventShape, {
-            allowExtraKeys: true,
-        });
+        const event = checkWrapValidShape(JSON.parse(String(data)), channelEventShape);
         if (event) {
             channelEventHandlers[event.type]?.({
                 state,

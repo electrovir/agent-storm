@@ -107,9 +107,7 @@ export async function readClaudeCommandOrigins({
         'utf8',
     )
         .then((contents) => {
-            return parseJsonWithShape(contents, installedPluginsShape, {
-                allowExtraKeys: true,
-            });
+            return parseJsonWithShape(contents, installedPluginsShape);
         })
         .catch(() => undefined);
     const pluginInstalls = getObjectTypedEntries(installedPlugins?.plugins || {}).flatMap(

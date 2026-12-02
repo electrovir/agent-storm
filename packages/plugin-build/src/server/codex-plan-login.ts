@@ -278,10 +278,6 @@ const loginCompletedShape = defineShape({
     error: nullableShape(''),
 });
 
-const extraKeys = {
-    allowExtraKeys: true,
-};
-
 const resetCreditRedeemedShape = defineShape({
     outcome: enumShape(PlanResetOutcome),
 });
@@ -300,7 +296,7 @@ export async function redeemCodexPlanHomeResetCredit({
                 idempotencyKey: randomUUID(),
                 creditId,
             });
-            assertValidShape(response, resetCreditRedeemedShape, extraKeys);
+            assertValidShape(response, resetCreditRedeemedShape);
             return response.outcome;
         },
     });
@@ -398,7 +394,7 @@ export function runCodexPlanSignIn({
             onNotification(method, params) {
                 if (
                     method !== 'account/login/completed' ||
-                    !checkValidShape(params, loginCompletedShape, extraKeys) ||
+                    !checkValidShape(params, loginCompletedShape) ||
                     params.loginId !== state.loginId
                 ) {
                     return;
@@ -430,7 +426,7 @@ export function runCodexPlanSignIn({
         const response = await rpc.request('account/login/start', {
             type: 'chatgpt',
         });
-        assertValidShape(response, loginStartResponseShape, extraKeys);
+        assertValidShape(response, loginStartResponseShape);
         state.loginId = response.loginId;
         signInUrl.resolve(response.authUrl);
     }

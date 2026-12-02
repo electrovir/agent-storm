@@ -12,6 +12,7 @@ import {
     aiChatSettingsSection,
     authDefaultsSettingsSection,
     folderSettingsSection,
+    messageBoxSettingsSection,
     reviewModelSettingsSection,
 } from './ui/elements/build-settings-sections.js';
 import {viewerPane} from './ui/elements/viewer-pane.js';
@@ -36,6 +37,7 @@ export const buildPlugin = definePlugin({
         folderSettingsSection,
         authDefaultsSettingsSection,
         reviewModelSettingsSection,
+        messageBoxSettingsSection,
     ],
     onboardingSteps: [
         authMethodsOnboardingStep,

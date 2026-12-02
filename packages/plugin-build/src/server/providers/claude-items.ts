@@ -1,5 +1,6 @@
 import {UsageSpeed} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
+import {checkValidShape, defineShape} from 'object-shape-tester';
 import {ApprovalKind, ThreadItemKind, ThreadItemStatus} from '../../build-api.js';
 import {agentToolServerName} from '../agent-tool-server.js';
 import {unpromptedAgentToolNames} from '../agent-tools.js';
@@ -27,6 +28,8 @@ export const readOnlyClaudeTools = [
     ...unpromptedAgentToolNames.map((name) => `mcp__${agentToolServerName}__${name}`),
 ];
 
+const objectShape = defineShape({});
+
 function readString(input: Readonly<Record<string, unknown>>, key: string) {
     const value = input[key];
     return check.isString(value) ? value : '';
@@ -37,7 +40,10 @@ function prefixLines({text, prefix}: Readonly<{text: string; prefix: string}>) {
 }
 
 /** The removed lines as `-` lines, then the added lines as `+` lines. */
-function formatReplacement({oldText, newText}: Readonly<{oldText: string; newText: string}>) {
+export function formatReplacement({
+    oldText,
+    newText,
+}: Readonly<{oldText: string; newText: string}>) {
     return [
         ...prefixLines({
             text: oldText,
@@ -81,7 +87,7 @@ const claudeToolDescribers: Readonly<
             kind: ThreadItemKind.FileChange,
             title: readString(input, 'file_path'),
             text: edits
-                .filter(check.isObject)
+                .filter((value) => checkValidShape(value, objectShape))
                 .map((edit) => {
                     return formatReplacement({
                         oldText: readString(edit, 'old_string'),
@@ -117,7 +123,7 @@ const claudeToolDescribers: Readonly<
             kind: ThreadItemKind.Plan,
             title: '',
             text: todos
-                .filter(check.isObject)
+                .filter((value) => checkValidShape(value, objectShape))
                 .map((todo) => {
                     return `${readString(todo, 'status') === 'completed' ? '[x]' : '[ ]'} ${readString(todo, 'content')}`;
                 })
@@ -163,7 +169,7 @@ export function readClaudeToolResultText(content: unknown) {
         return content;
     }
     return (check.isArray(content) ? content : [])
-        .filter(check.isObject)
+        .filter((value) => checkValidShape(value, objectShape))
         .map((block) => readString(block, 'text'))
         .filter(Boolean)
         .join('\n');

@@ -34,6 +34,7 @@ function createFakeProviders(install: () => Promise<void>) {
                     },
                 },
             } satisfies Partial<ProviderAdapter> as ProviderAdapter,
+            [AiProvider.Antigravity]: {} satisfies Partial<ProviderAdapter> as ProviderAdapter,
         },
     };
 }
@@ -98,6 +99,35 @@ describe(createCliUpdates.name, () => {
             },
         );
     });
+    it('finishes installing after a progress report fails', async () => {
+        const {state, providers} = createFakeProviders(() => Promise.resolve());
+        const finished = Promise.withResolvers<CliUpdate[]>();
+        const tracker = createCliUpdates({
+            providers,
+            onChange(cliUpdates) {
+                if (cliUpdates.some(({isUpdating}) => isUpdating)) {
+                    throw new Error('Progress report failed.');
+                }
+                finished.resolve(cliUpdates);
+            },
+            onUpdated() {
+                return Promise.resolve();
+            },
+        });
+
+        tracker.startUpdate(AiProvider.Codex);
+        assert.deepEquals(
+            {
+                remainingUpdates: await finished.promise,
+                installCount: state.updateCount,
+            },
+            {
+                remainingUpdates: [],
+                installCount: 1,
+            },
+        );
+    });
+
     it('reports why an update failed', async () => {
         const {providers} = createFakeProviders(() => {
             return Promise.reject(new Error('Installer exited with status 1.'));

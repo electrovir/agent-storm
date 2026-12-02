@@ -22,12 +22,17 @@ import {mkdir, readFile, rmdir, stat} from 'node:fs/promises';
 import {homedir, userInfo} from 'node:os';
 import {join} from 'node:path';
 import {
+    checkValidShape,
     checkWrapValidShape,
     defineShape,
     nullableShape,
     recordShape,
     unknownShape,
 } from 'object-shape-tester';
+
+const exitErrorShape = defineShape({
+    code: unknownShape(),
+});
 
 /**
  * The parts of a Claude MCP login this reads. Claude Code keeps more, which are copied along
@@ -182,7 +187,7 @@ function createKeychainStore({
                 /** The failed command's own message would print the login. */
                 // eslint-disable-next-line preserve-caught-error
                 throw new Error(
-                    `Saving keychain entry '${keychainService}' failed with exit code ${check.isObject(error) && 'code' in error ? String(error.code) : 'unknown'}.`,
+                    `Saving keychain entry '${keychainService}' failed with exit code ${checkValidShape(error, exitErrorShape) ? String(error.code) : 'unknown'}.`,
                 );
             }
             /** `security -i` exits 0 even when the command it read failed. */

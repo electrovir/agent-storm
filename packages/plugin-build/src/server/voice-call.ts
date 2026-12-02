@@ -37,9 +37,7 @@ async function readOpenAiApiKey() {
     }
     const contents = await readFile(join(homedir(), '.codex', 'auth.json'), 'utf8').catch(() => '');
     try {
-        const auth = checkWrapValidShape(JSON.parse(contents), codexAuthShape, {
-            allowExtraKeys: true,
-        });
+        const auth = checkWrapValidShape(JSON.parse(contents), codexAuthShape);
         if (auth?.OPENAI_API_KEY) {
             return auth.OPENAI_API_KEY;
         }
@@ -164,9 +162,7 @@ export function createVoiceCalls({
     }>) {
         const functionCalls = outputItems
             .map((item) => {
-                return checkWrapValidShape(item, functionCallItemShape, {
-                    allowExtraKeys: true,
-                });
+                return checkWrapValidShape(item, functionCallItemShape);
             })
             .filter(check.isTruthy);
         if (!functionCalls.length) {
@@ -360,9 +356,6 @@ export function createVoiceCalls({
                     const event = checkWrapValidShape(
                         JSON.parse(String(message.data)),
                         realtimeEventShape,
-                        {
-                            allowExtraKeys: true,
-                        },
                     );
                     if (event) {
                         handleRealtimeEvent({
