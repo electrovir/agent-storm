@@ -292,6 +292,8 @@ export const VirAiChatTimeline = defineAppElement<{
     /** The commands and skills highlighted where a user message mentions them. */
     commands: ReadonlyArray<Readonly<ComposerCommand>> | undefined;
     hourCycle: HourCycle | undefined;
+    /** The app's `clickableLinks` setting. */
+    areLinksClickable: boolean;
 }>()({
     tagName: 'vir-ai-chat-timeline',
     events: {
@@ -838,6 +840,7 @@ export const VirAiChatTimeline = defineAppElement<{
                           >
                               ${renderChatMarkdown({
                                   hasLocalImages: true,
+                                  areLinksClickable: inputs.areLinksClickable,
                                   text: item.text,
                               })}
                           </div>
@@ -1023,6 +1026,7 @@ export const VirAiChatTimeline = defineAppElement<{
                           <div class="user-bubble">
                               ${renderChatMarkdown({
                                   hasLocalImages: true,
+                                  areLinksClickable: inputs.areLinksClickable,
                                   text: message.text,
                                   hasLineBreaks: true,
                                   marks: splitComposerCommandMentions({
@@ -1056,6 +1060,7 @@ export const VirAiChatTimeline = defineAppElement<{
                         items,
                         inputs.commands,
                         inputs.hourCycle,
+                        inputs.areLinksClickable,
                     ],
                     () => {
                         return items.map((item) => {
@@ -1066,6 +1071,7 @@ export const VirAiChatTimeline = defineAppElement<{
                                         [
                                             item.text,
                                             inputs.commands,
+                                            inputs.areLinksClickable,
                                         ],
                                         () => renderUserMessageBody(item.text),
                                     )}
@@ -1077,57 +1083,75 @@ export const VirAiChatTimeline = defineAppElement<{
                 );
             },
             [TimelineEntryKind.AssistantMessage]({items}) {
-                return guard([items], () => {
-                    return items.map(({imagePaths, text}) => {
-                        return html`
-                            <div class="assistant-entry">
-                                ${text
-                                    ? renderChatMarkdown({
-                                          hasLocalImages: true,
-                                          text,
-                                      })
-                                    : nothing}
-                                ${imagePaths.length
-                                    ? guard([imagePaths], () => renderChatImages(imagePaths))
-                                    : nothing}
-                            </div>
-                        `;
-                    });
-                });
+                return guard(
+                    [
+                        items,
+                        inputs.areLinksClickable,
+                    ],
+                    () => {
+                        return items.map(({imagePaths, text}) => {
+                            return html`
+                                <div class="assistant-entry">
+                                    ${text
+                                        ? renderChatMarkdown({
+                                              hasLocalImages: true,
+                                              areLinksClickable: inputs.areLinksClickable,
+                                              text,
+                                          })
+                                        : nothing}
+                                    ${imagePaths.length
+                                        ? guard([imagePaths], () => renderChatImages(imagePaths))
+                                        : nothing}
+                                </div>
+                            `;
+                        });
+                    },
+                );
             },
             [TimelineEntryKind.QuestionAnswer]({items}) {
                 return guard(
                     [
                         items,
                         inputs.hourCycle,
+                        inputs.areLinksClickable,
                     ],
                     () => {
                         return items.map((item) => {
                             return html`
                                 <div class="user-entry">
                                     <h3 hidden>You</h3>
-                                    ${guard([item.text], () => {
-                                        /** Each question's answer ends with its own upload paths. */
-                                        const attachments: MessageAttachment[] = [];
-                                        const textLines: string[] = [];
-                                        item.text.split('\n').forEach((line) => {
-                                            if (isUploadPath(line)) {
-                                                attachments.push(toMessageAttachment(line));
-                                            } else {
-                                                textLines.push(line);
-                                            }
-                                        });
-                                        return html`
-                                            ${renderSentAttachments(attachments)}
-                                            <div class="user-bubble">
-                                                ${renderChatMarkdown({
-                                                    hasLocalImages: true,
-                                                    text: textLines.join('\n'),
-                                                    hasLineBreaks: true,
-                                                })}
-                                            </div>
-                                        `;
-                                    })}
+                                    ${guard(
+                                        [
+                                            item.text,
+                                            inputs.areLinksClickable,
+                                        ],
+                                        () => {
+                                            /**
+                                             * Each question's answer ends with its own upload
+                                             * paths.
+                                             */
+                                            const attachments: MessageAttachment[] = [];
+                                            const textLines: string[] = [];
+                                            item.text.split('\n').forEach((line) => {
+                                                if (isUploadPath(line)) {
+                                                    attachments.push(toMessageAttachment(line));
+                                                } else {
+                                                    textLines.push(line);
+                                                }
+                                            });
+                                            return html`
+                                                ${renderSentAttachments(attachments)}
+                                                <div class="user-bubble">
+                                                    ${renderChatMarkdown({
+                                                        hasLocalImages: true,
+                                                        areLinksClickable: inputs.areLinksClickable,
+                                                        text: textLines.join('\n'),
+                                                        hasLineBreaks: true,
+                                                    })}
+                                                </div>
+                                            `;
+                                        },
+                                    )}
                                     ${renderSentTime(item, inputs.hourCycle)}
                                 </div>
                             `;
@@ -1199,6 +1223,7 @@ export const VirAiChatTimeline = defineAppElement<{
                         isLastEntryWorking,
                         inputs.commands,
                         inputs.hourCycle,
+                        inputs.areLinksClickable,
                         state.expandedWorkLogs,
                         state.expandedItems,
                     ],

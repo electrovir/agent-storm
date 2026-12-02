@@ -72,14 +72,20 @@ function markWords({
 }
 
 /**
- * Opens every link except in-page `#` ones (footnotes) in a new tab, so following one doesn't
- * navigate the app away. `micromark` escapes raw HTML, so every `<a` here is one it generated.
+ * Opens every link except in-page `#` ones (footnotes) outside the app, so following one doesn't
+ * navigate it away, or drops their `href` so they're plain text when links aren't clickable.
+ * `micromark` escapes raw HTML, so every `<a` here is one it generated.
  */
-function openLinksInNewTabs(markupHtml: string) {
-    return markupHtml.replaceAll(
-        /<a href="(?!#)/g,
-        '<a target="_blank" rel="noopener noreferrer" href="',
-    );
+function prepareLinks({
+    markupHtml,
+    areLinksClickable,
+}: Readonly<{markupHtml: string; areLinksClickable: boolean}>) {
+    return areLinksClickable
+        ? markupHtml.replaceAll(
+              /<a href="(?!#)/g,
+              '<a target="_blank" rel="noopener noreferrer" href="',
+          )
+        : markupHtml.replaceAll(/<a href="(?!#)[^"]*"/g, '<a');
 }
 
 function wrapCodeBlocks(markupHtml: string) {
@@ -363,6 +369,7 @@ export function renderChatMarkdown({
     hasLineBreaks,
     hasLocalImages,
     marks,
+    areLinksClickable = true,
 }: Readonly<{
     text: string;
     className?: string;
@@ -374,6 +381,8 @@ export function renderChatMarkdown({
      */
     hasLocalImages?: boolean;
     marks?: ReadonlyArray<Readonly<ChatMarkdownMark>> | undefined;
+    /** Off makes links plain text, for the app's `clickableLinks` setting. */
+    areLinksClickable?: boolean;
 }>) {
     function renderMarkdownContent() {
         const quotedText = endBlockQuotesAtUnquotedLines(
@@ -382,9 +391,10 @@ export function renderChatMarkdown({
         const renderedHtml = wrapCodeBlocks(
             micromark(hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText, markdownOptions),
         );
-        const markupHtml = openLinksInNewTabs(
-            hasLocalImages ? replaceLocalImages(renderedHtml) : renderedHtml,
-        );
+        const markupHtml = prepareLinks({
+            areLinksClickable,
+            markupHtml: hasLocalImages ? replaceLocalImages(renderedHtml) : renderedHtml,
+        });
         return unsafeHTML(
             marks?.length
                 ? markWords({
@@ -412,6 +422,7 @@ export function renderChatMarkdown({
                     text,
                     hasLineBreaks,
                     hasLocalImages,
+                    areLinksClickable,
                     ...(marks?.flatMap(({text: markText, color}) => {
                         return [
                             markText,
