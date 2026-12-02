@@ -19,11 +19,13 @@ export const usageSourceLabels: Readonly<Record<UsageSource, string>> = {
 export enum UsageProvider {
     Claude = 'claude',
     Codex = 'codex',
+    Antigravity = 'antigravity',
 }
 
 export const usageProviderLabels: Readonly<Record<UsageProvider, string>> = {
     [UsageProvider.Claude]: 'Claude',
     [UsageProvider.Codex]: 'Codex',
+    [UsageProvider.Antigravity]: 'Antigravity',
 };
 
 /** How the provider was signed in when it spent the tokens. */
@@ -43,6 +45,14 @@ export enum AuthMethodColor {
     Purple = 'purple',
     Pink = 'pink',
     Tan = 'tan',
+}
+
+/** Starts every `AuthMethodInfo` key that stands for a provider's own login. */
+export const loginAuthMethodKeyPrefix = 'login:';
+
+/** Whether `key` stands for a provider's own login rather than an Agent Storm auth method. */
+export function isLoginAuthMethodKey(key: string) {
+    return key.startsWith(loginAuthMethodKeyPrefix);
 }
 
 /** A login that spent tokens or has plan limits. */
@@ -138,12 +148,6 @@ export const planLimitsShape = defineShape({
 
 export type PlanLimits = typeof planLimitsShape.runtimeType;
 
-const planLimitsListShape = defineShape({
-    planLimits: [
-        planLimitsShape,
-    ],
-});
-
 export const usageTotalsShape = defineShape({
     inputTokens: 0,
     outputTokens: 0,
@@ -152,8 +156,6 @@ export const usageTotalsShape = defineShape({
     costUsd: 0,
     /** The part of `costUsd` no subscription plan covered, so it was really spent. */
     realCostUsd: 0,
-    /** Part of `costUsd` comes from public list prices rather than from the provider. */
-    hasEstimatedCost: false,
     /** Some tokens used a model without a known price, so `costUsd` leaves them out. */
     hasUnpricedTokens: false,
 });
@@ -223,37 +225,30 @@ export type PlanLimitPoint = typeof planLimitPointShape.runtimeType;
 export const usageApi = definePluginApi({
     pluginId: usagePluginId,
     calls: {
-        /** Each provider's latest plan limits, without reading them again. */
-        readPlanLimits: {
-            requestShape: defineShape({}),
-            responseShape: planLimitsListShape,
-        },
         /** Reads each provider's plan limits now. */
         refreshPlanLimits: {
             requestShape: defineShape({}),
-            responseShape: planLimitsListShape,
+            responseShape: defineShape({}),
         },
-        readPlanLimitHistory: {
-            requestShape: defineShape({
-                /** Epoch milliseconds. */
-                since: 0,
-            }),
-            responseShape: defineShape({
-                points: [
-                    planLimitPointShape,
-                ],
-            }),
-        },
-        /** Leaves out the usage of the hidden auth methods. */
+        /** Everything the Usage page shows. Leaves out the usage of the hidden auth methods. */
         readUsage: {
             requestShape: defineShape({
                 /** The first local day to include, as YYYY-MM-DD. */
                 sinceDay: '',
+                /** Epoch milliseconds of the first plan-limit reading to include. */
+                planHistorySince: 0,
             }),
             responseShape: defineShape({
                 /** Every auth method, hidden or not. */
                 authMethods: [
                     authMethodInfoShape,
+                ],
+                /** Each plan's latest limits, without reading them again. */
+                planLimits: [
+                    planLimitsShape,
+                ],
+                planHistory: [
+                    planLimitPointShape,
                 ],
                 daily: [
                     dailyUsageShape,
@@ -279,7 +274,7 @@ export const usageApi = definePluginApi({
         },
     },
     events: {
-        planLimitsChanged: planLimitsListShape,
+        planLimitsChanged: defineShape({}),
         /** An auth method was hidden, shown, renamed, or added. */
         authMethodsChanged: defineShape({}),
         /** New usage was recorded. Sent at most every few seconds. */

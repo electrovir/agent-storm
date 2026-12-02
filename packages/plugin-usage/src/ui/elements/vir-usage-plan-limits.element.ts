@@ -1,4 +1,5 @@
 import {
+    AntigravityLogoIcon,
     ClaudeLogoIcon,
     defineAppElement,
     formatLocalTime,
@@ -6,9 +7,17 @@ import {
     OpenAiLogoIcon,
 } from '@agent-storm/core/frontend';
 import {createFullDateInUserTimezone} from 'date-vir';
-import {css, html, nothing, unsafeCSS} from 'element-vir';
-import {createSizedIcon, ViraIcon, type ViraIconSvg, ViraRelativeTime, viraThemeByKeys} from 'vira';
+import {css, html, type HtmlInterpolation, listen, nothing, unsafeCSS} from 'element-vir';
 import {
+    createSizedIcon,
+    viraColorPalette,
+    ViraIcon,
+    type ViraIconSvg,
+    ViraRelativeTime,
+    viraThemeByKeys,
+} from 'vira';
+import {
+    type AuthMethodColor,
     type AuthMethodInfo,
     type PlanLimitPoint,
     type PlanLimits,
@@ -20,11 +29,84 @@ import {providerColors} from '../../util/usage-chart.js';
 import {VirUsageLineChart} from './vir-usage-line-chart.element.js';
 
 const providerLogos: Readonly<Record<UsageProvider, ViraIconSvg>> = {
-    [UsageProvider.Claude]: createSizedIcon(ClaudeLogoIcon, 20),
-    [UsageProvider.Codex]: createSizedIcon(OpenAiLogoIcon, 20),
+    [UsageProvider.Claude]: createSizedIcon(ClaudeLogoIcon, 16),
+    [UsageProvider.Codex]: createSizedIcon(OpenAiLogoIcon, 16),
+    [UsageProvider.Antigravity]: createSizedIcon(AntigravityLogoIcon, 16),
 };
 
-/** Each plan's limit windows: how much is used, when it resets, and its history. */
+/** A bordered card per plan or API key, headed by its provider's logo and its name. */
+export const usageCardStyles = css`
+    .provider {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
+    }
+
+    .provider-header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+
+        & h3 {
+            margin: 0;
+            font-size: 14px;
+        }
+    }
+
+    .provider-details {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        column-gap: 8px;
+    }
+
+    .muted {
+        font-size: 12px;
+        color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
+    }
+`;
+
+/** A card's provider logo and name, in the auth method's color, with `details` under the name. */
+export function renderUsageCardHeader({
+    provider,
+    name,
+    color,
+    details,
+}: Readonly<{
+    provider: UsageProvider;
+    name: string;
+    /** The color the user picked for the auth method in Agent Storm. Unset leaves the text color. */
+    color: AuthMethodColor | null | undefined;
+    details: HtmlInterpolation;
+}>) {
+    return html`
+        <div class="provider-header">
+            <${ViraIcon.assign({
+                icon: providerLogos[provider],
+            })}></${ViraIcon}>
+            <div>
+                <h3
+                    style=${color
+                        ? css`
+                              color: ${viraColorPalette[`vira-${color}-500`].value};
+                          `
+                        : nothing}
+                >
+                    ${name}
+                </h3>
+                <div class="provider-details">${details}</div>
+            </div>
+        </div>
+    `;
+}
+
+/**
+ * Each plan's limit windows: how much is used and when it resets. Clicking a plan's card shows or
+ * hides its windows' history. Its cards are laid out by the parent's grid.
+ */
 export const VirUsagePlanLimits = defineAppElement<{
     planLimits: ReadonlyArray<Readonly<PlanLimits>>;
     /** Names the plans. */
@@ -36,36 +118,21 @@ export const VirUsagePlanLimits = defineAppElement<{
     hourCycle: HourCycle | undefined;
 }>()({
     tagName: 'vir-usage-plan-limits',
+    state() {
+        return {
+            /** The `PlanLimits.authMethodKey` of each card showing its history. */
+            expandedKeys: [] as ReadonlyArray<string>,
+        };
+    },
     styles: css`
         :host {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-            gap: 16px;
+            display: contents;
         }
+
+        ${usageCardStyles}
 
         .provider {
-            display: flex;
-            flex-direction: column;
-            gap: 16px;
-            padding: 16px;
-            border-radius: 8px;
-            border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
-        }
-
-        .provider-header {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-
-            & h3 {
-                margin: 0;
-                font-size: 16px;
-            }
-        }
-
-        .muted {
-            font-size: 12px;
-            color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
+            cursor: pointer;
         }
 
         .problem {
@@ -76,7 +143,7 @@ export const VirUsagePlanLimits = defineAppElement<{
         .window {
             display: flex;
             flex-direction: column;
-            gap: 6px;
+            gap: 4px;
         }
 
         .window-header {
@@ -84,34 +151,36 @@ export const VirUsagePlanLimits = defineAppElement<{
             align-items: baseline;
             justify-content: space-between;
             gap: 8px;
-            font-size: 13px;
+            font-size: 12px;
 
             & .percent {
-                font-size: 16px;
+                font-size: 14px;
                 font-weight: bold;
                 font-variant-numeric: tabular-nums;
             }
         }
 
         .meter {
-            height: 8px;
-            border-radius: 4px;
+            height: 6px;
+            border-radius: 3px;
             overflow: hidden;
             background-color: ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
 
             & .meter-fill {
                 height: 100%;
-                border-radius: 4px;
+                border-radius: 3px;
             }
         }
     `,
-    render({inputs}) {
+    render({inputs, state, updateState}) {
         if (!inputs.planLimits.length) {
             return [];
         }
         const now = Date.now();
         const historyByAuthMethod = Map.groupBy(inputs.history, ({authMethodKey}) => authMethodKey);
         return inputs.planLimits.map((limits) => {
+            const authMethod = inputs.authMethods.find(({key}) => key === limits.authMethodKey);
+            const isExpanded = state.expandedKeys.includes(limits.authMethodKey);
             const historyByWindow = Map.groupBy(
                 historyByAuthMethod.get(limits.authMethodKey) ?? [],
                 ({windowId}) => windowId,
@@ -121,34 +190,43 @@ export const VirUsagePlanLimits = defineAppElement<{
                     inputs.isDark ? 'dark' : 'light'
                 ];
             return html`
-                <section class="provider">
-                    <div class="provider-header">
-                        <${ViraIcon.assign({
-                            icon: providerLogos[limits.provider],
-                        })}></${ViraIcon}>
-                        <h3>
-                            ${inputs.authMethods.find((authMethod) => {
-                                return authMethod.key === limits.authMethodKey;
-                            })?.label || usageProviderLabels[limits.provider]}
-                        </h3>
-                        ${limits.planName
-                            ? html`
-                                  <span class="muted">${limits.planName} plan</span>
-                              `
-                            : nothing}
-                        ${limits.checkedAt
-                            ? html`
-                                  <span class="muted">
-                                      checked
-                                      <${ViraRelativeTime.assign({
-                                          time: createFullDateInUserTimezone(limits.checkedAt),
-                                      })}></${ViraRelativeTime}>
-                                  </span>
-                              `
-                            : html`
-                                  <span class="muted">checking…</span>
-                              `}
-                    </div>
+                <section
+                    class="provider"
+                    ${listen('click', () => {
+                        updateState({
+                            expandedKeys: isExpanded
+                                ? state.expandedKeys.filter((key) => key !== limits.authMethodKey)
+                                : [
+                                      ...state.expandedKeys,
+                                      limits.authMethodKey,
+                                  ],
+                        });
+                    })}
+                >
+                    ${renderUsageCardHeader({
+                        provider: limits.provider,
+                        name: authMethod?.label || usageProviderLabels[limits.provider],
+                        color: authMethod?.color,
+                        details: html`
+                            ${limits.planName
+                                ? html`
+                                      <span class="muted">${limits.planName} plan</span>
+                                  `
+                                : nothing}
+                            ${limits.checkedAt
+                                ? html`
+                                      <span class="muted">
+                                          checked
+                                          <${ViraRelativeTime.assign({
+                                              time: createFullDateInUserTimezone(limits.checkedAt),
+                                          })}></${ViraRelativeTime}>
+                                      </span>
+                                  `
+                                : html`
+                                      <span class="muted">checking…</span>
+                                  `}
+                        `,
+                    })}
                     ${limits.problem
                         ? html`
                               <span class="problem">
@@ -190,28 +268,32 @@ export const VirUsagePlanLimits = defineAppElement<{
                                           </span>
                                       `
                                     : nothing}
-                                <${VirUsageLineChart.assign({
-                                    points: (historyByWindow.get(window.windowId) ?? []).map(
-                                        (point) => {
-                                            return {
-                                                at: point.recordedAt,
-                                                percent: point.usedPercent,
-                                            };
-                                        },
-                                    ),
-                                    startAt: inputs.historyStartAt,
-                                    endAt: now,
-                                    color,
-                                    formatTime(at) {
-                                        return formatLocalTime(at, {
-                                            month: 'short',
-                                            day: 'numeric',
-                                            hour: 'numeric',
-                                            minute: '2-digit',
-                                            hourCycle: inputs.hourCycle,
-                                        });
-                                    },
-                                })}></${VirUsageLineChart}>
+                                ${isExpanded
+                                    ? html`
+                                          <${VirUsageLineChart.assign({
+                                              points: (
+                                                  historyByWindow.get(window.windowId) ?? []
+                                              ).map((point) => {
+                                                  return {
+                                                      at: point.recordedAt,
+                                                      percent: point.usedPercent,
+                                                  };
+                                              }),
+                                              startAt: inputs.historyStartAt,
+                                              endAt: now,
+                                              color,
+                                              formatTime(at) {
+                                                  return formatLocalTime(at, {
+                                                      month: 'short',
+                                                      day: 'numeric',
+                                                      hour: 'numeric',
+                                                      minute: '2-digit',
+                                                      hourCycle: inputs.hourCycle,
+                                                  });
+                                              },
+                                          })}></${VirUsageLineChart}>
+                                      `
+                                    : nothing}
                             </div>
                         `;
                     })}

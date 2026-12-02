@@ -26,6 +26,8 @@ import {
 import {
     type AuthMethodInfo,
     type DailyUsage,
+    isLoginAuthMethodKey,
+    loginAuthMethodKeyPrefix,
     type ModelUsage,
     type PlanLimitPoint,
     planLimitPointShape,
@@ -72,7 +74,6 @@ const threadCostRowsShape = tupleShape(
 );
 
 type SummedRow = Readonly<{
-    isCostEstimated: boolean;
     isPlanCovered: boolean;
     _sum: Readonly<{
         inputTokens: number | null;
@@ -109,31 +110,33 @@ function addRowToTotals(totals: Readonly<UsageTotals> | undefined, row: SummedRo
         cacheWriteTokens: (totals?.cacheWriteTokens || 0) + (row._sum.cacheWriteTokens || 0),
         costUsd: (totals?.costUsd || 0) + (row._sum.costUsd || 0),
         realCostUsd: (totals?.realCostUsd || 0) + (row.isPlanCovered ? 0 : row._sum.costUsd || 0),
-        hasEstimatedCost:
-            !!totals?.hasEstimatedCost || (row.isCostEstimated && row._count.costUsd > 0),
         hasUnpricedTokens: !!totals?.hasUnpricedTokens || row._count._all > row._count.costUsd,
     };
 }
 
 /**
- * Merges rows that differ only in whether their cost was estimated or covered by a plan, which the
- * queries group by to tell those apart.
+ * Merges rows that differ only in whether a plan covered their cost, which the queries group by to
+ * tell those apart.
  */
 export function mergeSummedRows<const Row extends SummedRow, const Key>(
     rows: ReadonlyArray<Row>,
     toKey: (row: Row) => Key,
+    isFast?: ((row: Row) => boolean) | undefined,
 ) {
     return [
         ...rows
             .reduce((merged, row) => {
-                const key = JSON.stringify(toKey(row));
-                const existing = merged.get(key);
-                return merged.set(key, {
-                    key: toKey(row),
-                    firstRow: existing?.firstRow || row,
+                const key = toKey(row);
+                const serializedKey = JSON.stringify(key);
+                const existing = merged.get(serializedKey);
+                return merged.set(serializedKey, {
+                    key,
                     totals: addRowToTotals(existing?.totals, row),
+                    fastTotals: isFast?.(row)
+                        ? addRowToTotals(existing?.fastTotals, row)
+                        : existing?.fastTotals,
                 });
-            }, new Map<string, {key: Key; firstRow: Row; totals: UsageTotals}>())
+            }, new Map<string, {key: Key; totals: UsageTotals; fastTotals: UsageTotals | undefined}>())
             .values(),
     ];
 }
@@ -148,14 +151,12 @@ function sortByCost<Entry extends Readonly<{totals: UsageTotals}>>(entries: Read
     });
 }
 
-const loginKeyPrefix = 'login:';
-
 /** The `AuthMethodInfo` key standing for a provider's own login. */
 export function toLoginAuthMethodKey({
     provider,
     authMethod,
 }: Readonly<{provider: UsageProvider; authMethod: UsageAuthMethod}>) {
-    return `${loginKeyPrefix}${provider}:${authMethod}`;
+    return `${loginAuthMethodKeyPrefix}${provider}:${authMethod}`;
 }
 
 const loginAuthMethodSuffixes: Readonly<Record<UsageAuthMethod, string>> = {
@@ -193,19 +194,17 @@ export function createUsageStore(prismaClient: PrismaClient) {
         return mapObjectValues(
             groupArrayBy(changes, (change) => change.model),
             (model, modelChanges) => {
-                return (modelChanges || []).map(
-                    ({effectiveAt, input, output, cacheRead, cacheWrite}) => {
-                        return {
-                            effectiveAt,
-                            price: {
-                                input,
-                                output,
-                                cacheRead,
-                                cacheWrite,
-                            },
-                        };
-                    },
-                );
+                return modelChanges.map(({effectiveAt, input, output, cacheRead, cacheWrite}) => {
+                    return {
+                        effectiveAt,
+                        price: {
+                            input,
+                            output,
+                            cacheRead,
+                            cacheWrite,
+                        },
+                    };
+                });
             },
         );
     }
@@ -291,7 +290,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 ...recorded.map((row) => {
                     return {
                         key: row.authMethodKey,
-                        name: row.authMethodKey.startsWith(loginKeyPrefix) ? undefined : '',
+                        name: isLoginAuthMethodKey(row.authMethodKey) ? undefined : '',
                         provider: assertWrap.isEnumValue(row.provider, UsageProvider),
                         authMethod: assertWrap.isEnumValue(row.authMethod, UsageAuthMethod),
                     };
@@ -313,9 +312,37 @@ export function createUsageStore(prismaClient: PrismaClient) {
         async syncSavedAuthMethods(
             authMethods: Parameters<UsageServerExports['syncSavedAuthMethods']>[0],
         ) {
-            await prismaClient.$transaction(
-                authMethods.map(({id, name, provider, authMethod}) => {
-                    return prismaClient.knownAuthMethod.upsert({
+            if (!authMethods.length) {
+                return;
+            }
+            await prismaClient.$transaction(async (transaction) => {
+                const rows = await transaction.knownAuthMethod.findMany({
+                    select: {
+                        key: true,
+                        name: true,
+                    },
+                });
+                const namesByKey = new Map(
+                    rows.map(({key, name}) => {
+                        return [
+                            key,
+                            name,
+                        ];
+                    }),
+                );
+                const lastById = new Map(
+                    authMethods.map((authMethod) => {
+                        return [
+                            authMethod.id,
+                            authMethod,
+                        ];
+                    }),
+                );
+                const changed = [...lastById.values()].filter(({id, name}) => {
+                    return namesByKey.get(id) !== name;
+                });
+                await awaitedForEach(changed, async ({id, name, provider, authMethod}) => {
+                    await transaction.knownAuthMethod.upsert({
                         where: {
                             key: id,
                         },
@@ -332,8 +359,8 @@ export function createUsageStore(prismaClient: PrismaClient) {
                             id: true,
                         },
                     });
-                }),
-            );
+                });
+            });
             authMethods.forEach(({id}) => knownAuthMethodKeys.add(id));
         },
         async setHiddenAuthMethods(authMethodKeys: ReadonlyArray<string>) {
@@ -775,11 +802,11 @@ export function createUsageStore(prismaClient: PrismaClient) {
             return mapObjectValues(
                 groupArrayBy(rows, (row) => row.authMethodKey),
                 (authMethodKey, keyRows) => {
-                    const firstRow = assertWrap.isDefined(keyRows?.[0]);
+                    const firstRow = assertWrap.isDefined(keyRows[0]);
                     return {
                         provider: firstRow.provider,
                         recordedAt: firstRow.recordedAt,
-                        windows: (keyRows || []).map((row): PlanLimitWindow => {
+                        windows: keyRows.map((row): PlanLimitWindow => {
                             return {
                                 windowId: row.windowId,
                                 label: row.label,
@@ -792,74 +819,47 @@ export function createUsageStore(prismaClient: PrismaClient) {
             );
         },
         async readUsage(sinceDay: string, history: Readonly<ModelPriceHistory>) {
-            const {authMethods, dailyRows, groupRows, modelRows} = await prismaClient.$transaction(
-                async (transaction) => {
-                    const authMethods = await readAuthMethods(transaction);
-                    const where = {
-                        day: {
-                            gte: sinceDay,
-                        },
-                        authMethodKey: {
-                            notIn: authMethods
-                                .filter((authMethod) => authMethod.isHidden)
-                                .map((authMethod) => authMethod.key),
-                        },
-                    };
-                    const [
-                        dailyRows,
-                        groupRows,
-                        modelRows,
-                    ] = await Promise.all([
-                        transaction.usageRecord.groupBy({
-                            by: [
-                                'day',
-                                'provider',
-                                'speed',
-                                'authMethodKey',
-                                'isCostEstimated',
-                                'isPlanCovered',
-                            ],
-                            where,
-                            ...summedFields,
-                        }),
-                        transaction.usageRecord.groupBy({
-                            by: [
-                                'source',
-                                'provider',
-                                'repoPath',
-                                'folder',
-                                'threadId',
-                                'prUrl',
-                                'speed',
-                                'isCostEstimated',
-                                'isPlanCovered',
-                            ],
-                            where,
-                            _max: {
-                                label: true,
+            const {authMethods, rows} = await prismaClient.$transaction(async (transaction) => {
+                const authMethods = await readAuthMethods(transaction);
+                return {
+                    authMethods,
+                    /**
+                     * One query for every breakdown, grouped by all of their columns, which the
+                     * covering index answers without reading any rows. Three narrower queries would
+                     * each read every row in range.
+                     */
+                    rows: await transaction.usageRecord.groupBy({
+                        by: [
+                            'day',
+                            'source',
+                            'provider',
+                            'model',
+                            'speed',
+                            'authMethodKey',
+                            'repoPath',
+                            'folder',
+                            'threadId',
+                            'prUrl',
+                            'isPlanCovered',
+                        ],
+                        where: {
+                            day: {
+                                gte: sinceDay,
                             },
-                            ...summedFields,
-                        }),
-                        transaction.usageRecord.groupBy({
-                            by: [
-                                'provider',
-                                'model',
-                                'isCostEstimated',
-                                'isPlanCovered',
-                            ],
-                            where,
-                            ...summedFields,
-                        }),
-                    ]);
-                    return {
-                        authMethods,
-                        dailyRows,
-                        groupRows,
-                        modelRows,
-                    };
-                },
-            );
-            function toGroupKey(row: (typeof groupRows)[number]) {
+                            authMethodKey: {
+                                notIn: authMethods
+                                    .filter((authMethod) => authMethod.isHidden)
+                                    .map((authMethod) => authMethod.key),
+                            },
+                        },
+                        _max: {
+                            label: true,
+                        },
+                        ...summedFields,
+                    }),
+                };
+            });
+            function toGroupKey(row: (typeof rows)[number]) {
                 return {
                     source: row.source,
                     provider: row.provider,
@@ -869,21 +869,21 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     prUrl: row.prUrl,
                 };
             }
-            const fastGroupTotals = new Map(
-                mergeSummedRows(
-                    groupRows.filter((row) => row.speed !== UsageSpeed.Standard),
-                    toGroupKey,
-                ).map(({key, totals}) => {
-                    return [
-                        JSON.stringify(key),
-                        totals,
-                    ];
-                }),
-            );
+            /** Each group's label from its latest day, since a thread's name can change. */
+            const groupLabels = rows.reduce((labels, row) => {
+                const key = JSON.stringify(toGroupKey(row));
+                const existing = labels.get(key);
+                return row._max.label != undefined && (!existing || row.day >= existing.day)
+                    ? labels.set(key, {
+                          day: row.day,
+                          label: row._max.label,
+                      })
+                    : labels;
+            }, new Map<string, {day: string; label: string}>());
             const modelPriceDays = new Map<number, ReturnType<typeof toLocalDay>>();
             return {
                 authMethods,
-                daily: mergeSummedRows(dailyRows, (row) => {
+                daily: mergeSummedRows(rows, (row) => {
                     return {
                         day: row.day,
                         provider: row.provider,
@@ -902,24 +902,24 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     })
                     .sort((first, second) => first.day.localeCompare(second.day)),
                 groups: sortByCost(
-                    mergeSummedRows(groupRows, toGroupKey).map(
-                        ({key, firstRow, totals}): UsageGroup => {
-                            return {
-                                ...omitObjectKeys(key, [
-                                    'source',
-                                    'provider',
-                                ]),
-                                source: assertWrap.isEnumValue(key.source, UsageSource),
-                                provider: assertWrap.isEnumValue(key.provider, UsageProvider),
-                                label: firstRow._max.label,
-                                totals,
-                                fastTotals: fastGroupTotals.get(JSON.stringify(key)),
-                            };
-                        },
-                    ),
+                    mergeSummedRows(rows, toGroupKey, (row) => {
+                        return row.speed !== UsageSpeed.Standard;
+                    }).map(({key, totals, fastTotals}): UsageGroup => {
+                        return {
+                            ...omitObjectKeys(key, [
+                                'source',
+                                'provider',
+                            ]),
+                            source: assertWrap.isEnumValue(key.source, UsageSource),
+                            provider: assertWrap.isEnumValue(key.provider, UsageProvider),
+                            label: groupLabels.get(JSON.stringify(key))?.label,
+                            totals,
+                            fastTotals,
+                        };
+                    }),
                 ),
                 models: sortByCost(
-                    mergeSummedRows(modelRows, (row) => {
+                    mergeSummedRows(rows, (row) => {
                         return {
                             provider: row.provider,
                             model: row.model,

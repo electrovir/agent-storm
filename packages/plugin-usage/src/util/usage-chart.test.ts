@@ -1,10 +1,12 @@
 // cspell:word ultrafast
 
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {createFullDateInUserTimezone} from 'date-vir';
-import {UsageProvider, UsageSpeed} from '../usage-api.js';
+import {AuthMethodColor, UsageProvider, UsageSpeed} from '../usage-api.js';
 import {
+    authMethodColors,
+    findAuthMethodChartColor,
     listRecentDays,
     shortenPrUrl,
     toAuthMethodDailyValues,
@@ -19,7 +21,6 @@ const totals = {
     cacheWriteTokens: 40,
     costUsd: 1.5,
     realCostUsd: 1.5,
-    hasEstimatedCost: false,
     hasUnpricedTokens: false,
 };
 
@@ -118,6 +119,14 @@ describe(toSpeedDailyValues.name, () => {
                         200,
                     ],
                 },
+                {
+                    provider: UsageProvider.Antigravity,
+                    speed: UsageSpeed.Standard,
+                    values: [
+                        0,
+                        0,
+                    ],
+                },
             ],
         );
     });
@@ -159,6 +168,48 @@ describe(toAuthMethodDailyValues.name, () => {
                 },
             ],
         );
+    });
+});
+
+describe(findAuthMethodChartColor.name, () => {
+    const authMethods = [
+        {
+            key: 'red-plan',
+            color: AuthMethodColor.Red,
+        },
+        {
+            key: 'no-color',
+            color: undefined,
+        },
+        {
+            key: 'red-api-key',
+            color: AuthMethodColor.Red,
+        },
+    ];
+
+    function findColors(isDark: boolean) {
+        return authMethods.map((authMethod) => {
+            return findAuthMethodChartColor({
+                authMethod,
+                authMethods,
+                isDark,
+            });
+        });
+    }
+
+    it('gives auth methods sharing a color different shades of it', () => {
+        assert.deepEquals(findColors(false), [
+            '#EC221F',
+            assertWrap.isDefined(authMethodColors[1]).light,
+            '#900B09',
+        ]);
+    });
+    it('steps lighter first in dark mode', () => {
+        assert.deepEquals(findColors(true), [
+            '#EC221F',
+            assertWrap.isDefined(authMethodColors[1]).dark,
+            '#FCB3AD',
+        ]);
     });
 });
 

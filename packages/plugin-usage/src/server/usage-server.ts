@@ -10,7 +10,6 @@ import {
     mapObjectValues,
     type PartialWithUndefined,
     PromiseQueue,
-    wrapPromiseInTimeout,
 } from '@augment-vir/common';
 import {type AnyDuration, convertDuration} from 'date-vir';
 import {
@@ -61,6 +60,7 @@ const planLimitReaders: Readonly<
 > = {
     [UsageProvider.Claude]: undefined,
     [UsageProvider.Codex]: readCodexPlanLimits,
+    [UsageProvider.Antigravity]: undefined,
 };
 
 const loginReadProviders = getEnumValues(UsageProvider).filter((provider) => {
@@ -164,16 +164,14 @@ export default definePluginServer({
 
         function emitPlanLimits() {
             if (!state.isStopped) {
-                emit('planLimitsChanged', listPlanLimits());
+                emit('planLimitsChanged', {});
             }
         }
 
         function listPlanLimits() {
-            return {
-                planLimits: getObjectTypedValues(state.planLimits).filter(({authMethodKey}) => {
-                    return state.visiblePlanLimitKeys?.has(authMethodKey) ?? true;
-                }),
-            };
+            return getObjectTypedValues(state.planLimits).filter(({authMethodKey}) => {
+                return state.visiblePlanLimitKeys?.has(authMethodKey) ?? true;
+            });
         }
 
         /** Tells open windows about new usage, at most once every few seconds. */
@@ -255,12 +253,7 @@ export default definePluginServer({
             const authMethodKey = toLoginPlanKey(provider);
             try {
                 const {planName, windows, overageSpentUsd, resetCreditCount, resetCredits} =
-                    await wrapPromiseInTimeout(
-                        {
-                            seconds: 60,
-                        },
-                        assertWrap.isDefined(planLimitReaders[provider])(dataDir),
-                    );
+                    await assertWrap.isDefined(planLimitReaders[provider])(dataDir);
                 await savePlanReading({
                     provider,
                     authMethodKey,
@@ -363,22 +356,22 @@ export default definePluginServer({
         void readAllPlanLimits();
 
         const calls: PluginCallHandlers<typeof usageApi> = {
-            readPlanLimits() {
-                return listPlanLimits();
-            },
             async refreshPlanLimits() {
                 await readAllPlanLimits();
-                return listPlanLimits();
+                return {};
             },
-            async readPlanLimitHistory({since}) {
-                return {
-                    points: await store.readPlanLimitHistory(since),
-                };
-            },
-            async readUsage({sinceDay}) {
-                const usage = await store.readUsage(sinceDay, state.prices);
+            async readUsage({sinceDay, planHistorySince}) {
+                const [
+                    usage,
+                    planHistory,
+                ] = await Promise.all([
+                    store.readUsage(sinceDay, state.prices),
+                    store.readPlanLimitHistory(planHistorySince),
+                ]);
                 return {
                     ...usage,
+                    planLimits: listPlanLimits(),
+                    planHistory,
                     authMethods: usage.authMethods.map((authMethod) => {
                         return {
                             ...authMethod,

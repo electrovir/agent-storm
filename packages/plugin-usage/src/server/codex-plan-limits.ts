@@ -3,7 +3,13 @@ import {extractErrorMessage, pickObjectKeys} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {checkValidShape, defineShape, nullableShape, unknownShape} from 'object-shape-tester';
+import {
+    checkValidShape,
+    defineShape,
+    nullableShape,
+    optionalShape,
+    unknownShape,
+} from 'object-shape-tester';
 import {type PlanLimitWindow, type PlanResetCredit, PlanResetCreditStatus} from '../usage-api.js';
 
 const codexWindowShape = defineShape({
@@ -37,9 +43,29 @@ const codexResetCreditsShape = defineShape({
     ]),
 });
 
+const codexRateLimitsPayloadShape = defineShape({
+    rateLimitsByLimitId: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    rateLimits: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    rateLimitResetCredits: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
+const codexRateLimitsByLimitIdShape = defineShape({
+    codex: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
 const codexResponseShape = defineShape({
-    id: unknownShape(),
-    result: unknownShape(),
+    id: 0,
+    result: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
     error: nullableShape(
         defineShape({
             message: '',
@@ -76,26 +102,20 @@ function labelWindow(windowDurationMins: number | null | undefined) {
  * several.
  */
 export function parseCodexRateLimits(payload: unknown) {
+    const isPayload = checkValidShape(payload, codexRateLimitsPayloadShape);
     const snapshot: unknown =
-        check.isObject(payload) &&
-        check.isObject(payload.rateLimitsByLimitId) &&
+        isPayload &&
+        checkValidShape(payload.rateLimitsByLimitId, codexRateLimitsByLimitIdShape) &&
         payload.rateLimitsByLimitId.codex
             ? payload.rateLimitsByLimitId.codex
-            : check.isObject(payload)
+            : isPayload
               ? payload.rateLimits
               : undefined;
-    if (
-        !checkValidShape(snapshot, codexSnapshotShape, {
-            allowExtraKeys: true,
-        })
-    ) {
+    if (!checkValidShape(snapshot, codexSnapshotShape)) {
         throw new Error('Codex answered with rate limits in an unknown format.');
     }
     const resetCredits =
-        check.isObject(payload) &&
-        checkValidShape(payload.rateLimitResetCredits, codexResetCreditsShape, {
-            allowExtraKeys: true,
-        })
+        isPayload && checkValidShape(payload.rateLimitResetCredits, codexResetCreditsShape)
             ? payload.rateLimitResetCredits
             : undefined;
     return {
@@ -172,6 +192,13 @@ export async function readCodexPlanLimits(cwd: string) {
     child.on('error', (error) => {
         failure.reject(new Error(`Codex failed to start: ${extractErrorMessage(error)}`));
     });
+    child.stdin.on('error', (error) => {
+        failure.reject(
+            new Error(`Could not write to Codex. ${error.message}`, {
+                cause: error,
+            }),
+        );
+    });
     child.on('exit', (exitCode) => {
         failure.reject(new Error(`Codex exited (code ${exitCode}).`));
     });
@@ -181,10 +208,8 @@ export async function readCodexPlanLimits(cwd: string) {
         try {
             const message: unknown = JSON.parse(line);
             if (
-                checkValidShape(message, codexResponseShape, {
-                    allowExtraKeys: true,
-                }) &&
-                check.isNumber(message.id)
+                checkValidShape(message, codexResponseShape) &&
+                (message.error != undefined || 'result' in message)
             ) {
                 responses.get(message.id)?.(message);
             }
@@ -214,6 +239,19 @@ export async function readCodexPlanLimits(cwd: string) {
         return result;
     }
 
+    const deadlineTimer = setTimeout(
+        () => {
+            failure.reject(new Error('Reading Codex plan limits timed out.'));
+        },
+        convertDuration(
+            {
+                seconds: 60,
+            },
+            {
+                milliseconds: true,
+            },
+        ).milliseconds,
+    );
     try {
         await request(1, 'initialize', {
             clientInfo: {
@@ -230,6 +268,7 @@ export async function readCodexPlanLimits(cwd: string) {
         );
         return parseCodexRateLimits(await request(2, 'account/rateLimits/read', null));
     } finally {
+        clearTimeout(deadlineTimer);
         child.kill();
     }
 }

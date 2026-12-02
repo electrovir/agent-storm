@@ -66,13 +66,12 @@ export function toGroupBreakdownRow(group: Readonly<UsageGroup>) {
     };
 }
 
-/** A cost, marked when part of it is estimated or when some tokens couldn't be priced. */
+/** A cost, marked when some tokens couldn't be priced. */
 export function renderCost(
     totals: Readonly<UsageTotals>,
     measure: UsageMeasure.Cost | UsageMeasure.RealCost = UsageMeasure.Cost,
 ) {
     const notes = [
-        totals.hasEstimatedCost ? 'Includes cost estimated from public list prices.' : '',
         totals.hasUnpricedTokens ? 'Some tokens used a model without a known price.' : '',
     ].filter(Boolean);
     const cost = formatUsd(usageMeasureReaders[measure](totals));

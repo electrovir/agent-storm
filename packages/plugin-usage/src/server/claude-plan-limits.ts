@@ -1,5 +1,5 @@
 import {query, type SDKControlGetUsageResponse} from '@anthropic-ai/claude-agent-sdk';
-import {getObjectTypedEntries} from '@augment-vir/common';
+import {getObjectTypedEntries, wrapPromiseInTimeout} from '@augment-vir/common';
 import {type PlanLimitWindow} from '../usage-api.js';
 
 /** The windows of `rate_limits` worth showing, by their key there. */
@@ -72,16 +72,8 @@ export async function readClaudePlanLimits({
     env: Readonly<Record<string, string | undefined>>;
     signal?: AbortSignal | undefined;
 }>) {
+    signal?.throwIfAborted();
     const abortController = new AbortController();
-    signal?.addEventListener(
-        'abort',
-        () => {
-            abortController.abort();
-        },
-        {
-            once: true,
-        },
-    );
     const claudeQuery = query({
         prompt: createNeverEndingPrompt(abortController.signal),
         options: {
@@ -98,11 +90,24 @@ export async function readClaudePlanLimits({
             strictMcpConfig: true,
         },
     });
+    function abortQuery() {
+        abortController.abort(signal?.reason);
+    }
+    signal?.addEventListener('abort', abortQuery, {
+        once: true,
+    });
     try {
-        await claudeQuery.initializationResult();
-        const usage = await claudeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
-            skipBehaviors: true,
-        });
+        const usage = await wrapPromiseInTimeout(
+            {
+                seconds: 60,
+            },
+            claudeQuery.initializationResult().then(() => {
+                abortController.signal.throwIfAborted();
+                return claudeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
+                    skipBehaviors: true,
+                });
+            }),
+        );
         if (!usage.rate_limits_available || !usage.rate_limits) {
             throw new Error(
                 'Claude has no plan limits to show: it is signed in with an API key or the limits are unavailable.',
@@ -120,6 +125,7 @@ export async function readClaudePlanLimits({
                     : extraUsage.used_credits / 100,
         };
     } finally {
+        signal?.removeEventListener('abort', abortQuery);
         abortController.abort();
         claudeQuery.close();
     }
@@ -127,6 +133,9 @@ export async function readClaudePlanLimits({
 
 /** A prompt stream that stays open without a message until `signal` aborts. */
 async function* createNeverEndingPrompt(signal: AbortSignal) {
+    if (signal.aborted) {
+        return;
+    }
     await new Promise<void>((resolve) => {
         signal.addEventListener('abort', () => resolve(), {
             once: true,

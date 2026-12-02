@@ -1,5 +1,6 @@
 // cspell:word ultrafast
 
+import {assertWrap} from '@augment-vir/assert';
 import {createArray, getEnumValues} from '@augment-vir/common';
 import {
     calculateRelativeDate,
@@ -7,7 +8,14 @@ import {
     toSimpleDatePartString,
     type FullDate,
 } from 'date-vir';
-import {UsageProvider, UsageSpeed, type DailyUsage, type UsageTotals} from '../usage-api.js';
+import {viraColorPalette} from 'vira';
+import {
+    UsageProvider,
+    UsageSpeed,
+    type AuthMethodInfo,
+    type DailyUsage,
+    type UsageTotals,
+} from '../usage-api.js';
 
 /** What a daily chart measures. */
 export enum UsageMeasure {
@@ -42,9 +50,9 @@ export const usageMeasureReaders: Readonly<
 };
 
 /**
- * Series colors. Each provider keeps one hue whichever providers a chart shows: Claude the first
- * categorical slot and Codex the second. Faster speeds take steps of that hue further from the
- * chart's surface: darker in light mode, lighter in dark mode.
+ * Series colors. Each provider keeps one hue whichever providers a chart shows: Claude the second
+ * categorical slot, Codex the first, and Antigravity the third. Faster speeds take steps of that
+ * hue further from the chart's surface: darker in light mode, lighter in dark mode.
  */
 export const providerColors: Readonly<
     Record<
@@ -62,6 +70,20 @@ export const providerColors: Readonly<
 > = {
     [UsageProvider.Claude]: {
         [UsageSpeed.Standard]: {
+            light: '#eb6834',
+            dark: '#d95926',
+        },
+        [UsageSpeed.Fast]: {
+            light: '#a93f0f',
+            dark: '#f79b79',
+        },
+        [UsageSpeed.Ultrafast]: {
+            light: '#692100',
+            dark: '#ffd8c8',
+        },
+    },
+    [UsageProvider.Codex]: {
+        [UsageSpeed.Standard]: {
             light: '#2a78d6',
             dark: '#3987e5',
         },
@@ -74,18 +96,18 @@ export const providerColors: Readonly<
             dark: '#cde2fb',
         },
     },
-    [UsageProvider.Codex]: {
+    [UsageProvider.Antigravity]: {
         [UsageSpeed.Standard]: {
-            light: '#eb6834',
-            dark: '#d95926',
+            light: '#0e8aa8',
+            dark: '#22a6c6',
         },
         [UsageSpeed.Fast]: {
-            light: '#a93f0f',
-            dark: '#f79b79',
+            light: '#0a5f75',
+            dark: '#7fd0e6',
         },
         [UsageSpeed.Ultrafast]: {
-            light: '#692100',
-            dark: '#ffd8c8',
+            light: '#063f4f',
+            dark: '#c6ecf6',
         },
     },
 };
@@ -122,6 +144,57 @@ export const authMethodColors: ReadonlyArray<
     },
 ];
 
+/**
+ * The shades an auth method's own color takes, in turn among the auth methods sharing that color.
+ * Each step moves further from the chart's surface first: darker in light mode, lighter in dark
+ * mode.
+ */
+const sharedColorShades = {
+    light: [
+        500,
+        700,
+        300,
+    ],
+    dark: [
+        500,
+        300,
+        700,
+    ],
+} as const;
+
+/**
+ * An auth method's series color: the color the user picked for it in Agent Storm, in a different
+ * shade for each auth method sharing that color, or else one of `authMethodColors`. Indexed among
+ * all of `authMethods`, hidden ones included, so hiding one recolors no other.
+ */
+export function findAuthMethodChartColor({
+    authMethod,
+    authMethods,
+    isDark,
+}: Readonly<{
+    authMethod: Readonly<Pick<AuthMethodInfo, 'key' | 'color'>>;
+    authMethods: ReadonlyArray<Readonly<Pick<AuthMethodInfo, 'key' | 'color'>>>;
+    isDark: boolean;
+}>) {
+    const mode = isDark ? 'dark' : 'light';
+    if (!authMethod.color) {
+        return assertWrap.isDefined(
+            authMethodColors[
+                authMethods.findIndex((other) => other.key === authMethod.key) %
+                    authMethodColors.length
+            ],
+        )[mode];
+    }
+    const shade = assertWrap.isDefined(
+        sharedColorShades[mode][
+            authMethods
+                .filter((other) => other.color === authMethod.color)
+                .findIndex((other) => other.key === authMethod.key) % sharedColorShades[mode].length
+        ],
+    );
+    return viraColorPalette[`vira-${authMethod.color}-${shade}`].default;
+}
+
 export function findFirstRecentDay(
     dayCount: number,
     today: Readonly<FullDate> = getNowInUserTimezone(),
@@ -153,6 +226,9 @@ export const providerSpeeds: Readonly<Record<UsageProvider, ReadonlyArray<UsageS
         UsageSpeed.Standard,
         UsageSpeed.Fast,
         UsageSpeed.Ultrafast,
+    ],
+    [UsageProvider.Antigravity]: [
+        UsageSpeed.Standard,
     ],
 };
 
@@ -230,6 +306,31 @@ function sumDailyValues({
                 ?.reduce((sum, entry) => sum + usageMeasureReaders[measure](entry.totals), 0) ?? 0
         );
     });
+}
+
+export function sumTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
+    return daily.reduce(
+        (sum, entry) => {
+            return {
+                inputTokens: sum.inputTokens + entry.totals.inputTokens,
+                outputTokens: sum.outputTokens + entry.totals.outputTokens,
+                cacheReadTokens: sum.cacheReadTokens + entry.totals.cacheReadTokens,
+                cacheWriteTokens: sum.cacheWriteTokens + entry.totals.cacheWriteTokens,
+                costUsd: sum.costUsd + entry.totals.costUsd,
+                realCostUsd: sum.realCostUsd + entry.totals.realCostUsd,
+                hasUnpricedTokens: sum.hasUnpricedTokens || entry.totals.hasUnpricedTokens,
+            };
+        },
+        {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            costUsd: 0,
+            realCostUsd: 0,
+            hasUnpricedTokens: false,
+        },
+    );
 }
 
 export function formatUsd(value: number) {

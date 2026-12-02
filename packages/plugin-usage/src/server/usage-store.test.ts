@@ -236,31 +236,47 @@ describe('estimateMissingCosts', () => {
                 speedPriceChangesAt,
                 priceChangesAt,
             ];
-            await store.recordUsages(
-                occurredTimes.map((occurredAt) => {
+            const records = [
+                UsageSpeed.Standard,
+                UsageSpeed.Ultrafast,
+            ].flatMap((speed) => {
+                return occurredTimes.map((occurredAt) => {
                     return {
                         ...baseRecord,
-                        dedupeKey: `${occurredAt}`,
+                        speed,
+                        dedupeKey: `${speed}-${occurredAt}`,
                         occurredAt,
                     };
-                }),
-                {},
-            );
-            await store.estimateMissingCosts(prices);
+                });
+            });
+            await store.recordUsages(records, {});
+            await startPerfTrace(async ({spans}) => {
+                await store.estimateMissingCosts(prices);
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name === 'sqlite UPDATE UsageRecord'),
+                    5,
+                );
+            });
             assert.deepEquals(
                 await prismaClient.usageRecord.findMany({
                     select: {
                         costUsd: true,
                         isCostEstimated: true,
                     },
-                    orderBy: {
-                        occurredAt: 'asc',
-                    },
+                    orderBy: [
+                        {
+                            speed: 'asc',
+                        },
+                        {
+                            occurredAt: 'asc',
+                        },
+                    ],
                 }),
-                occurredTimes.map((occurredAt) => {
+                records.map(({speed, occurredAt}) => {
                     return {
                         costUsd: estimateCost({
                             ...baseRecord,
+                            speed,
                             occurredAt,
                             price: assertWrap.isDefined(
                                 findModelPriceChange({
@@ -793,6 +809,7 @@ describe('readUsage', () => {
                         ...baseRecord,
                         dedupeKey: 'billed',
                         threadId: 'thread-2',
+                        speed: UsageSpeed.Standard,
                         costUsd: 1,
                     },
                     {
@@ -813,6 +830,12 @@ describe('readUsage', () => {
                             costUsd: true,
                             realCostUsd: true,
                         }),
+                        fastTotals:
+                            group.fastTotals &&
+                            selectFrom(group.fastTotals, {
+                                costUsd: true,
+                                realCostUsd: true,
+                            }),
                     };
                 }),
                 [
@@ -820,16 +843,65 @@ describe('readUsage', () => {
                         threadId: 'thread-2',
                         costUsd: 6,
                         realCostUsd: 1,
+                        fastTotals: {
+                            costUsd: 5,
+                            realCostUsd: 0,
+                        },
                     },
                     {
                         threadId: 'thread-1',
                         costUsd: 10,
                         realCostUsd: 0,
+                        fastTotals: {
+                            costUsd: 10,
+                            realCostUsd: 0,
+                        },
                     },
                 ],
             );
         });
     });
+    it('writes only renamed or new saved auth methods when syncing', async () => {
+        await withUsageStore(async ({store}) => {
+            const method = {
+                id: 'saved-plan',
+                name: 'Saved plan',
+                provider: UsageProvider.Codex,
+                authMethod: UsageAuthMethod.Plan,
+            };
+            const authMethods = [
+                method,
+                {
+                    ...method,
+                    id: 'second-plan',
+                },
+            ];
+            await store.syncSavedAuthMethods(authMethods);
+
+            await startPerfTrace(async ({spans}) => {
+                await store.syncSavedAuthMethods(authMethods);
+                assert.isEmpty(
+                    spans.filter(({name}) => {
+                        return /^sqlite (?:INSERT|UPDATE) KnownAuthMethod$/.test(name);
+                    }),
+                );
+            });
+
+            const newName = 'Renamed plan';
+            await store.syncSavedAuthMethods([
+                ...authMethods,
+                {
+                    ...method,
+                    name: newName,
+                },
+            ]);
+            assert.strictEquals(
+                (await store.readAuthMethods()).find(({key}) => key === method.id)?.label,
+                newName,
+            );
+        });
+    });
+
     it('leaves out hidden auth methods, keeping saved ones apart from the provider login', async () => {
         await withUsageStore(async ({store}) => {
             await store.syncSavedAuthMethods([

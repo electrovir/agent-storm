@@ -50,7 +50,13 @@ function createStripePattern({
 }
 
 /** Height of the bars' area alone, the same in every bar chart however tall its legend wraps. */
-const plotHeight = 200;
+const defaultPlotHeight = 200;
+
+/**
+ * About what the axes take below the bars, so a chart starts near its final height instead of
+ * jumping once it measures itself.
+ */
+const initialAxesHeight = 20;
 
 /**
  * Stacked bars, one column per label, with a tooltip listing each series' value in the hovered
@@ -62,19 +68,28 @@ export const VirUsageBarChart = defineAppElement<{
     formatValue: (value: number) => string;
     /** A legend entry, with a striped swatch, standing for every series' `stripedPart`. */
     stripedLabel?: string | undefined;
+    /** Pixel height of the bars' area alone. Defaults to the height every other bar chart uses. */
+    plotHeight?: number | undefined;
+    /**
+     * The value axis reaches at least this high, so charts given the same value share one scale.
+     * Defaults to fitting this chart's own bars.
+     */
+    valueAxisMax?: number | undefined;
 }>()({
     tagName: 'vir-usage-bar-chart',
     styles: css`
         :host {
             display: block;
             position: relative;
-            height: 220px;
         }
     `,
     cleanup({host}) {
         destroyChart(host);
     },
     render({inputs, host}) {
+        if (!host.style.height) {
+            host.style.height = `${(inputs.plotHeight ?? defaultPlotHeight) + initialAxesHeight}px`;
+        }
         return html`
             <canvas
                 ${onDomRendered((element) => {
@@ -145,6 +160,7 @@ export const VirUsageBarChart = defineAppElement<{
                                     ...theme.scale,
                                     stacked: true,
                                     beginAtZero: true,
+                                    suggestedMax: inputs.valueAxisMax,
                                     border: {
                                         display: false,
                                     },
@@ -266,7 +282,7 @@ export const VirUsageBarChart = defineAppElement<{
                                  * the legend and axes take to keep the bars at `plotHeight`.
                                  */
                                 afterLayout(chart) {
-                                    const height = `${plotHeight + chart.height - chart.chartArea.height}px`;
+                                    const height = `${(inputs.plotHeight ?? defaultPlotHeight) + chart.height - chart.chartArea.height}px`;
                                     if (host.style.height !== height) {
                                         host.style.height = height;
                                     }

@@ -10,11 +10,12 @@ export const usageActivity = defineActivity({
     isEnabledByDefault: true,
     mobileMenuTitle: 'Usage',
     sidebar: undefined,
-    isKeptMounted: false,
-    render({context}) {
+    isKeptMounted: true,
+    render({context, isShown}) {
         return html`
             <${VirUsageView.assign({
                 hourCycle: context.hourCycle,
+                isShown,
             })}></${VirUsageView}>
         `;
     },

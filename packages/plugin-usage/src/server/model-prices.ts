@@ -1,17 +1,50 @@
 // cspell:word ultrafast
 
 import {assertWrap, check} from '@augment-vir/assert';
-import {
-    getObjectTypedEntries,
-    mapObjectValues,
-    removeDuplicates,
-    typedObjectFromEntries,
-} from '@augment-vir/common';
+import {getObjectTypedEntries, mapObjectValues, typedObjectFromEntries} from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {
+    checkValidShape,
+    defineShape,
+    optionalShape,
+    recordShape,
+    unknownShape,
+} from 'object-shape-tester';
 import {UsageSpeed} from '../usage-api.js';
+
+const priceListShape = defineShape(
+    recordShape({
+        keys: '',
+        values: unknownShape(),
+    }),
+);
+
+const priceListEntryShape = defineShape({
+    input_cost_per_token: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    output_cost_per_token: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    cache_read_input_token_cost: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    cache_creation_input_token_cost: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
+
+const cachedModelPricesShape = defineShape({
+    fetchedAt: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    list: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
 
 /** USD per token. */
 export type ModelPrice = Readonly<{
@@ -45,7 +78,7 @@ const pricesUrl =
 
 /** Picks each model's prices out of the LiteLLM list, skipping entries without token prices. */
 export function parseModelPrices(list: unknown): ModelPrices {
-    if (!check.isObject(list)) {
+    if (!checkValidShape(list, priceListShape)) {
         throw new TypeError('The model price list is not an object.');
     }
     return typedObjectFromEntries(
@@ -55,7 +88,7 @@ export function parseModelPrices(list: unknown): ModelPrices {
                 entry,
             ]) => {
                 if (
-                    !check.isObject(entry) ||
+                    !checkValidShape(entry, priceListEntryShape) ||
                     !check.isNumber(entry.input_cost_per_token) ||
                     !check.isNumber(entry.output_cost_per_token)
                 ) {
@@ -158,7 +191,9 @@ const speedPriceMultipliers: Readonly<Record<UsageSpeed, number>> = {
 
 /** OpenAI's launch price for Ultrafast on its GPT-6.2 models, per its API pricing page. */
 const ultrafastLaunchPrice = {
-    modelPrefix: 'gpt-6.2-',
+    appliesTo({model, speed}: Readonly<{model: string; speed: UsageSpeed}>) {
+        return speed === UsageSpeed.Ultrafast && model.startsWith('gpt-6.2-');
+    },
     multiplier: 3,
     /** Epoch milliseconds: the start of March 1, 2027, Pacific time. */
     endsAt: Date.parse('2027-03-01T00:00:00-08:00'),
@@ -174,9 +209,10 @@ export function findSpeedPriceMultiplier({
     speed: UsageSpeed;
     occurredAt: number;
 }>) {
-    return speed === UsageSpeed.Ultrafast &&
-        model.startsWith(ultrafastLaunchPrice.modelPrefix) &&
-        occurredAt < ultrafastLaunchPrice.endsAt
+    return ultrafastLaunchPrice.appliesTo({
+        model,
+        speed,
+    }) && occurredAt < ultrafastLaunchPrice.endsAt
         ? ultrafastLaunchPrice.multiplier
         : speedPriceMultipliers[speed];
 }
@@ -201,12 +237,19 @@ export function listPricePeriods({
     if (!changes) {
         return [];
     }
-    const boundaries = removeDuplicates([
+    const boundaries = [
         0,
         ...changes.map((change) => change.effectiveAt),
-        speedPriceChangesAt,
+        ...(ultrafastLaunchPrice.appliesTo({
+            model,
+            speed,
+        })
+            ? [speedPriceChangesAt]
+            : []),
         Number.MAX_VALUE,
-    ]).toSorted((first, second) => first - second);
+    ]
+        .toSorted((first, second) => first - second)
+        .filter((boundary, index, sorted) => boundary !== sorted[index - 1]);
     return boundaries.slice(0, -1).map((startsAt, index) => {
         return {
             /** Epoch milliseconds, inclusive. */
@@ -271,7 +314,8 @@ export async function loadModelPrices(dataDir: string): Promise<ModelPrices> {
     const cachedPrices = await readFile(cachePath, 'utf8')
         .then((contents) => {
             const cached: unknown = JSON.parse(contents);
-            return check.isObject(cached) && check.isNumber(cached.fetchedAt)
+            return checkValidShape(cached, cachedModelPricesShape) &&
+                check.isNumber(cached.fetchedAt)
                 ? {
                       fetchedAt: cached.fetchedAt,
                       prices: parseModelPrices(cached.list),

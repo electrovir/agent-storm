@@ -17,6 +17,7 @@ enum UsageSource {
 enum UsageProvider {
   claude
   codex
+  antigravity
 }
 
 /// How the provider was signed in: a subscription plan's login or an API key.
@@ -69,7 +70,8 @@ model UsageRecord {
   /// A name for the thread or PR, shown in the breakdowns.
   label            String?
 
-  @@index([day])
+  /// Covers the columns `readUsage` groups and sums, so its query reads only this index.
+  @@index([day, authMethodKey, source, provider, model, speed, repoPath, folder, threadId, prUrl, isCostEstimated, isPlanCovered, label, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd], map: "UsageRecord_usage_totals_idx")
   @@index([costUsd])
 }
 
