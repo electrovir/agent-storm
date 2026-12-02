@@ -19,6 +19,7 @@ import {
     filterMap,
     getEnumValues,
     getObjectTypedEntries,
+    getOrSetFromMap,
     log,
     mapEnumToObject,
     pickObjectKeys,
@@ -503,6 +504,29 @@ const refreshTargetShape = defineShape({
 
 type RefreshTarget = typeof refreshTargetShape.runtimeType;
 
+function createFolderLayout(targets: ReadonlyArray<RefreshTarget>) {
+    const targetsByPath = new Map<string, RefreshTarget>();
+    const targetsByNormalizedPath = new Map<string, RefreshTarget>();
+    const newestWorktreesByRepo = new Map<string, RefreshTarget>();
+    targets.forEach((target) => {
+        getOrSetFromMap(targetsByPath, target.folder, () => target);
+        getOrSetFromMap(targetsByNormalizedPath, normalizePath(target.folder), () => target);
+        if (target.parentRepoPath) {
+            const repoPath = normalizePath(target.parentRepoPath);
+            const newest = newestWorktreesByRepo.get(repoPath);
+            if (!newest || target.createdAtMs > newest.createdAtMs) {
+                newestWorktreesByRepo.set(repoPath, target);
+            }
+        }
+    });
+    return {
+        targets,
+        targetsByPath,
+        targetsByNormalizedPath,
+        newestWorktreesByRepo,
+    };
+}
+
 /**
  * Filesystem creation time, used by the sidebar's "Sort by date" option. `birthtimeMs` is 0 on
  * filesystems that don't record a creation time (notably older Linux ext4), so fall back to the
@@ -607,13 +631,13 @@ const cache = new Map<string, FolderInfo>();
 const publishedFolderInfoRequestIdByPath = new Map<string, number>();
 /**
  * Mutable module-level state for the refresh loop. Kept on a single object so we can avoid `let`
- * for each field. `targets` is the most recent enumeration result; the endpoint walks it to emit
- * folders in saved-repo order, falling back to a git-less placeholder for any target the background
- * sweep hasn't refreshed yet. `loopStarted` guards `startFolderInfoRefreshLoop` against being
- * called twice.
+ * for each field. `layout.targets` is the most recent enumeration result; the endpoint walks it to
+ * emit folders in saved-repo order, falling back to a git-less placeholder for any target the
+ * background sweep hasn't refreshed yet. `loopStarted` guards `startFolderInfoRefreshLoop` against
+ * being called twice.
  */
 const refreshState: {
-    targets: ReadonlyArray<RefreshTarget>;
+    layout: ReturnType<typeof createFolderLayout>;
     latestLayoutRequestId: number;
     publishedLayoutRequestId: number;
     latestFolderInfoRequestId: number;
@@ -623,7 +647,7 @@ const refreshState: {
     /** The folder the sweep is rebuilding, which needs no separate rebuild for its git changes. */
     sweepingFolder: string | undefined;
 } = {
-    targets: [],
+    layout: createFolderLayout([]),
     latestLayoutRequestId: 0,
     publishedLayoutRequestId: 0,
     latestFolderInfoRequestId: 0,
@@ -663,45 +687,33 @@ function placeholderFolderInfo(target: RefreshTarget): FolderInfo {
     };
 }
 
-function findFolderTarget(normalizedFolder: string) {
-    return refreshState.targets.find((target) => target.folder === normalizedFolder);
-}
-
 /**
  * The repo `folder` is a worktree of, per the last sweep. Undefined for a repo or an unknown
  * folder.
  */
 export function findParentRepoPath(folder: string) {
-    return findFolderTarget(normalizePath(folder))?.parentRepoPath || undefined;
+    return (
+        refreshState.layout.targetsByPath.get(normalizePath(folder))?.parentRepoPath || undefined
+    );
 }
 
 export function findFolderRepoPath(folder: string) {
-    const target = findFolderTarget(normalizePath(folder));
+    const target = refreshState.layout.targetsByPath.get(normalizePath(folder));
     return target?.parentRepoPath ? normalizePath(target.parentRepoPath) : target?.folder;
 }
 
 export function resolveCheckoutPath(folder: string) {
     const normalizedFolder = normalizePath(folder);
-    if (!findFolderTarget(normalizedFolder)?.isWorktreeRoot) {
+    if (!refreshState.layout.targetsByPath.get(normalizedFolder)?.isWorktreeRoot) {
         return normalizedFolder;
     }
-    const newestWorktree = refreshState.targets.reduce<RefreshTarget | undefined>(
-        (newest, target) => {
-            if (
-                !target.parentRepoPath ||
-                normalizePath(target.parentRepoPath) !== normalizedFolder
-            ) {
-                return newest;
-            }
-            return !newest || target.createdAtMs > newest.createdAtMs ? target : newest;
-        },
-        undefined,
+    return (
+        refreshState.layout.newestWorktreesByRepo.get(normalizedFolder)?.folder || normalizedFolder
     );
-    return newestWorktree?.folder || normalizedFolder;
 }
 
 export function listFolderPrStatuses() {
-    return refreshState.targets.map(({folder}) => {
+    return refreshState.layout.targets.map(({folder}) => {
         const info = cache.get(folder);
         return info
             ? pickObjectKeys(info, [
@@ -725,10 +737,15 @@ export function listFolderPrStatuses() {
  * new status into the cache.
  */
 export async function getCachedFolders(): Promise<FolderInfo[]> {
-    const statusLookup = await getPaneStatusLookup();
-    const sessionStatusLookup = await getPaneSessionStatusLookup();
+    const [
+        statusLookup,
+        sessionStatusLookup,
+    ] = await Promise.all([
+        getPaneStatusLookup(),
+        getPaneSessionStatusLookup(),
+    ]);
     const activityLookup = getActivityLookup(findRequestUser());
-    return refreshState.targets.map((target) => {
+    return refreshState.layout.targets.map((target) => {
         const base = cache.get(target.folder) || placeholderFolderInfo(target);
         return {
             ...base,
@@ -779,15 +796,20 @@ const persistedGithubCacheShape = defineShape({
  * snapshot. Each snapshot is captured synchronously when the write is requested.
  */
 const persistQueue = new PromiseQueue();
+const lastSavedContentsByPath = new Map<string, string>();
 
 function persistJson(path: string, snapshot: unknown): void {
     const contents = JSON.stringify(snapshot);
     void persistQueue
         .add(async () => {
+            if (lastSavedContentsByPath.get(path) === contents) {
+                return;
+            }
             await writeFileAtomically({
                 path,
                 contents,
             });
+            lastSavedContentsByPath.set(path, contents);
         })
         .catch((error: unknown) => {
             /** Best-effort: losing a write just means a cold restart. */
@@ -797,7 +819,7 @@ function persistJson(path: string, snapshot: unknown): void {
 
 function persistCache(): void {
     persistJson(folderInfoCachePath, {
-        targets: [...refreshState.targets],
+        targets: [...refreshState.layout.targets],
         entries: Array.from(cache.entries()),
     } satisfies typeof persistedCacheShape.runtimeType);
 }
@@ -822,9 +844,11 @@ async function loadPersistedCache(): Promise<void> {
     if (!persisted) {
         return;
     }
-    refreshState.targets = persisted.targets.filter((target) => {
-        return checkValidShape(target, refreshTargetShape);
-    });
+    refreshState.layout = createFolderLayout(
+        persisted.targets.filter((target) => {
+            return checkValidShape(target, refreshTargetShape);
+        }),
+    );
     persisted.entries.forEach(
         ([
             path,
@@ -1072,7 +1096,7 @@ function storeFolderInfo({info, requestId}: Readonly<Awaited<ReturnType<typeof b
 
 /** Rebuilds a known folder from Git, cached PRs, and the pane statuses already shown. */
 async function refreshCachedFolderInfo(folder: string) {
-    const target = refreshState.targets.find((each) => normalizePath(each.folder) === folder);
+    const target = refreshState.layout.targetsByNormalizedPath.get(folder);
     const previous = target && cache.get(target.folder);
     if (!target || !previous) {
         return;
@@ -1290,12 +1314,14 @@ async function prepareSweep() {
         return undefined;
     }
     refreshState.publishedLayoutRequestId = requestId;
-    const haveTargetsChanged = !check.deepEquals(refreshState.targets, targets);
+    const haveTargetsChanged = !check.deepEquals(refreshState.layout.targets, targets);
     /**
      * Publish the target list before the slow per-folder loop runs so `/folders` can return
      * placeholders for every configured folder immediately, without waiting for git to finish.
      */
-    refreshState.targets = targets;
+    if (haveTargetsChanged) {
+        refreshState.layout = createFolderLayout(targets);
+    }
     return {
         settings,
         onlyShowRecent,
@@ -1379,8 +1405,9 @@ async function refreshSweepFolders({
         await wait(perFolderDelay);
     });
     /** An overlapping sweep can publish a changed worktree layout during the folder reads. */
-    const validPaths = new Set(refreshState.targets.map(({folder}) => folder));
-    const stale = Array.from(cache.keys()).filter((path) => !validPaths.has(path));
+    const stale = Array.from(cache.keys()).filter((path) => {
+        return !refreshState.layout.targetsByPath.has(path);
+    });
     stale.forEach((path) => {
         cache.delete(path);
         publishedFolderInfoRequestIdByPath.delete(path);
@@ -1396,13 +1423,13 @@ async function refreshSweepFolders({
 
 /**
  * Re-enumerate targets right now and kick off a fresh sweep, in addition to (not replacing) the
- * scheduled background loop. The returned promise resolves once `refreshState.targets` reflects the
- * new layout, so by the time this returns the next `/folders` call will see new folders as
- * placeholders. Git/PR fields fill in via the background sweep started here, which may overlap with
- * an already-scheduled sweep — that's fine: cache writes are last-write-wins, `persistCache` chains
- * its writes, and the duplicate per-folder git work is cheap. Endpoints that mutate the worktree
- * layout (create/delete) call this so the UI updates within one poll instead of waiting up to a
- * full sweep cycle.
+ * scheduled background loop. The returned promise resolves once `refreshState.layout.targets`
+ * reflects the new layout, so by the time this returns the next `/folders` call will see new
+ * folders as placeholders. Git/PR fields fill in via the background sweep started here, which may
+ * overlap with an already-scheduled sweep — that's fine: cache writes are last-write-wins,
+ * `persistCache` chains its writes, and the duplicate per-folder git work is cheap. Endpoints that
+ * mutate the worktree layout (create/delete) call this so the UI updates within one poll instead of
+ * waiting up to a full sweep cycle.
  */
 export async function refreshFolderInfoNow(): Promise<void> {
     const sweep = await prepareSweep();

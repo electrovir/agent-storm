@@ -392,9 +392,7 @@ export async function fetchLatestVersion() {
             `Failed to look up the latest Agent Storm release: HTTP ${response.status}.`,
         );
     }
-    const {tag_name: version} = parseJsonWithShape(await response.text(), latestReleaseShape, {
-        allowExtraKeys: true,
-    });
+    const {tag_name: version} = parseJsonWithShape(await response.text(), latestReleaseShape);
     assertValidVersion(version);
     return version;
 }
@@ -422,9 +420,7 @@ async function fetchReleaseAssetSha256(version: string) {
     if (!response.ok) {
         throw new Error(`Failed to look up Agent Storm ${version}: HTTP ${response.status}.`);
     }
-    const release = parseJsonWithShape(await response.text(), releaseAssetsShape, {
-        allowExtraKeys: true,
-    });
+    const release = parseJsonWithShape(await response.text(), releaseAssetsShape);
     if (!release.immutable) {
         throw new Error(
             `Agent Storm ${version} is not an immutable release, so it is not installed.`,

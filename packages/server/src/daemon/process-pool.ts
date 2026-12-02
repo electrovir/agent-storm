@@ -1,8 +1,8 @@
-import {check} from '@augment-vir/assert';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {convertDuration} from 'date-vir';
 import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {StringDecoder} from 'node:string_decoder';
+import {checkValidShape, defineShape, unknownShape} from 'object-shape-tester';
 import {createDaemonLog} from './daemon-log.js';
 import {killProcessTree, snapshotProcessTable} from './kill-process-tree.js';
 import {type HostedProcessSpawn, type ProcessExitNotification} from './protocol.js';
@@ -49,11 +49,15 @@ type HostedProcess = {
 
 const hostedProcesses = new Map<string, HostedProcess>();
 
+const rpcLineShape = defineShape({
+    id: unknownShape(),
+});
+
 /** Parses a JSON-RPC line into its id and whether it carries a method, or nothing when it isn't one. */
 function readRpcLine(line: string): {idKey: string; hasMethod: boolean} | undefined {
     try {
         const parsed: unknown = JSON.parse(line);
-        if (!check.isObject(parsed) || !('id' in parsed) || parsed.id == undefined) {
+        if (!checkValidShape(parsed, rpcLineShape) || parsed.id == undefined) {
             return undefined;
         }
         return {
@@ -138,9 +142,25 @@ function startProcess(
     child.stderr.on('data', (chunk: Buffer) => {
         entry.stderrTail = (entry.stderrTail + chunk.toString('utf-8')).slice(-maxStderrTailLength);
     });
-    /** A process that already exited closes stdin, and writing to it then raises EPIPE here. */
+    /** A process can close stdin while it is still running, leaving its client waiting for a reply. */
     child.stdin.on('error', (error) => {
         log(`${processId} stdin error: ${error.message}`);
+        if (
+            hostedProcesses.get(processId) === entry &&
+            child.exitCode == undefined &&
+            child.signalCode == undefined
+        ) {
+            entry.stderrTail = [
+                entry.stderrTail.trimEnd(),
+                `Could not write to hosted process. ${error.message}`,
+            ]
+                .filter(Boolean)
+                .join('\n')
+                .slice(-maxStderrTailLength);
+            if (!killHostedProcess(processId)) {
+                child.kill('SIGKILL');
+            }
+        }
     });
     child.on('error', (error) => {
         entry.stderrTail = (entry.stderrTail + error.message).slice(-maxStderrTailLength);
@@ -269,27 +289,27 @@ const processTreeKillers: Record<
     (
         child: Readonly<ChildProcessWithoutNullStreams>,
         options: Readonly<{immediate: boolean; processTable: string | undefined}>,
-    ) => void
+    ) => boolean
 > = {
     [OperatingSystem.Mac]: killUnixProcessTree,
     [OperatingSystem.Linux]: killUnixProcessTree,
     [OperatingSystem.Windows](child) {
-        child.kill();
+        return child.kill();
     },
 };
 
 function killUnixProcessTree(
     child: Readonly<ChildProcessWithoutNullStreams>,
     {immediate, processTable}: Readonly<{immediate: boolean; processTable: string | undefined}>,
-): void {
-    if (child.pid == undefined) {
-        return;
-    }
-    killProcessTree(child.pid, {
-        expectedParentPid: process.pid,
-        immediate,
-        processTable,
-    });
+) {
+    return (
+        child.pid != undefined &&
+        killProcessTree(child.pid, {
+            expectedParentPid: process.pid,
+            immediate,
+            processTable,
+        })
+    );
 }
 
 export function killHostedProcess(
@@ -301,13 +321,13 @@ export function killHostedProcess(
         immediate?: boolean | undefined;
         processTable?: string | undefined;
     }> = {},
-): void {
+) {
     const entry = hostedProcesses.get(processId);
     if (!entry) {
-        return;
+        return false;
     }
     clearTimeout(entry.detachedTimer);
-    processTreeKillers[currentOperatingSystem](entry.child, {
+    return processTreeKillers[currentOperatingSystem](entry.child, {
         immediate,
         processTable,
     });
@@ -320,7 +340,7 @@ export function killAllHostedProcesses(): void {
     }
     const processTable = snapshotProcessTable();
     [...hostedProcesses.keys()].forEach((processId) => {
-        return killHostedProcess(processId, {
+        killHostedProcess(processId, {
             immediate: true,
             processTable,
         });

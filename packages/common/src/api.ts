@@ -56,6 +56,7 @@ import {notificationShape} from './notifications.js';
 import {definePluginApi} from './plugin-api-definition.js';
 import {
     FolderSettingsApproval,
+    FolderSettingsDecision,
     PluginDecision,
     pluginsResponseShape,
     pluginTurnedOffShape,
@@ -564,6 +565,14 @@ export const settingsJsonSchema = {
                 'Path to a .crt file. When set, the frontend is served over https using this certificate and the .key file of the same name beside it. Leave empty to serve over http.',
         },
         /** Intentionally absent from `required` so configs written by older builds still load. */
+        composerPathRoot: {
+            type: 'string',
+            default: '',
+            title: 'Highest @ folder',
+            description:
+                "The highest folder that typing `@` in the message box can list files from, such as `~/repos`. A leading `~` is your home folder. Leave empty to stop at your home folder. A thread's own folder can always be listed.",
+        },
+        /** Intentionally absent from `required` so configs written by older builds still load. */
         muteNotifications: {
             type: 'boolean',
             default: false,
@@ -688,10 +697,16 @@ export const savedRepoShape = defineShape({
     path: '',
     /**
      * Milliseconds since epoch when the logged-in account last activated this repo or one of its
-     * worktrees. Each account has its own. Missing until the first activation, and cleared by
-     * hiding the repo.
+     * worktrees. Each account has its own. Missing until the first activation.
      */
     lastInteractedAtMs: optionalShape(0, {
+        alsoUndefined: true,
+    }),
+    /**
+     * Milliseconds since epoch when the logged-in account hid this repo from the sidebar. Missing
+     * while it isn't hidden.
+     */
+    hiddenAtMs: optionalShape(0, {
         alsoUndefined: true,
     }),
 });
@@ -753,15 +768,23 @@ export const folderInfoShape = defineShape({
         /** Watch mode's AI tab, shown in every pane group of the folder. Empty when it has none. */
         sessionId: '',
     },
+    /**
+     * Whether one of the folder's settings files waits on the user's approval. Missing from folder
+     * lists that didn't check.
+     */
+    hasUnapprovedSettings: optionalShape(false, {
+        alsoUndefined: true,
+    }),
 });
 
 const foldersResponseShape = defineShape({
     folders: [folderInfoShape],
-    /**
-     * Changes whenever the user's settings do, so a poller only fetches `/settings` again when they
-     * changed.
-     */
+    /** Changes when the shared settings file changes. */
     settingsRevision: 0,
+    /** Changes independently of the settings file so other windows pick up account preferences. */
+    accountSettingsRevision: optionalShape(0, {
+        alsoUndefined: true,
+    }),
     repos: [savedRepoShape],
     /** Changes whenever the stored UI layout does, so a poller only fetches `/ui-layout` then. */
     uiLayoutRevision: 0,
@@ -1108,7 +1131,7 @@ export const reviewQueuePrShape = defineShape({
 export const reviewQueueResponseShape = defineShape({
     pullRequests: [reviewQueuePrShape],
     /**
-     * Reviewer list only: open, non-draft PRs the viewer has reviewed, isn't assigned to, and no
+     * Remote list only: open, non-draft PRs the viewer has reviewed, isn't assigned to, and no
      * longer has a pending review request on.
      */
     reviewedPullRequests: optionalShape([reviewQueuePrShape], {
@@ -1289,8 +1312,8 @@ export const folderSettingsEndpoint = defineEndpoint({
 });
 
 /**
- * Approves a folder settings file's text, so its commands and code apply, or withdraws that
- * approval. Approving text other than the file's current text approves nothing.
+ * Approves or denies a folder settings file's text, or forgets that decision. Approving text other
+ * than the file's current text approves nothing.
  */
 export const folderSettingsApprovalEndpoint = defineEndpoint({
     path: '/settings/folder/approval',
@@ -1300,7 +1323,7 @@ export const folderSettingsApprovalEndpoint = defineEndpoint({
                 path: '',
                 /** The `contentHash` of the text the user saw. */
                 contentHash: '',
-                isApproved: false,
+                decision: enumShape(FolderSettingsDecision),
             }),
             responses: {
                 [HttpStatus.Ok]: {
@@ -2331,6 +2354,10 @@ export const userInputEndpoint = defineEndpoint({
     },
 });
 
+/**
+ * Stamps the folder's owning repo as just used by the logged-in account, and clears its hidden
+ * mark.
+ */
 export const touchRepoEndpoint = defineEndpoint({
     path: '/repos/touch',
     requests: {
@@ -2365,16 +2392,31 @@ export const addRepoEndpoint = defineEndpoint({
     },
 });
 
+/**
+ * Hides the folder's owning repo from the logged-in account's sidebar until
+ * {@link touchRepoEndpoint} or {@link unhideRepoEndpoint} undoes it. The sidebar still shows it in
+ * search and while hidden folders are shown. Same payload and owning-repo resolution as
+ * {@link touchRepoEndpoint}.
+ */
 export const hideRepoEndpoint = defineEndpoint({
     path: '/repos/hide',
     requests: {
         [HttpMethod.Post]: {
-            /**
-             * Reuses {@link repoTouchRequestShape} — same `{folder}` payload and same owning-repo
-             * resolution. Clears the repo's `lastInteractedAtMs` for the logged-in account (the
-             * inverse of touch), which the sidebar treats as "hidden": dropped from the
-             * recency-filtered list while still showing in search and the unfiltered view.
-             */
+            requestData: repoTouchRequestShape,
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: okResponseShape,
+                },
+            },
+        },
+    },
+});
+
+/** Undoes {@link hideRepoEndpoint}. */
+export const unhideRepoEndpoint = defineEndpoint({
+    path: '/repos/unhide',
+    requests: {
+        [HttpMethod.Post]: {
             requestData: repoTouchRequestShape,
             responses: {
                 [HttpStatus.Ok]: {
@@ -2520,6 +2562,7 @@ export const agentStormService = defineApi({
         touchRepoEndpoint,
         addRepoEndpoint,
         hideRepoEndpoint,
+        unhideRepoEndpoint,
         removeRepoEndpoint,
         checkPathEndpoint,
         createPathEndpoint,

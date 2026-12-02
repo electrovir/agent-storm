@@ -522,21 +522,51 @@ describe(listAllPaneStatuses.name, () => {
     itWithForegroundProcess('reports a running command only for the pane running it', async () => {
         const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pty-pool-'));
         try {
+            const busyOutput: string[] = [];
+            const quietOutput: string[] = [];
             const busyAttachment = attachPane({
                 folder,
                 kind: PaneKind.Shell,
                 sessionId: 'busy',
-                onData() {},
+                onData(data) {
+                    busyOutput.push(data);
+                },
                 onExit() {},
             });
             const quietAttachment = attachPane({
                 folder,
                 kind: PaneKind.Shell,
                 sessionId: 'quiet',
-                onData() {},
+                onData(data) {
+                    quietOutput.push(data);
+                },
                 onExit() {},
             });
             try {
+                /**
+                 * A login shell's profile can run short commands of its own while it starts, which
+                 * count as running ones, so wait until both shells have run a typed command first.
+                 */
+                [
+                    'busy',
+                    'quiet',
+                ].forEach((sessionId) => {
+                    writeToPane({
+                        folder,
+                        kind: PaneKind.Shell,
+                        sessionId,
+                        data: `${paneTestCommands.printLine('ready')}\n`,
+                    });
+                });
+                await waitUntil.isTrue(
+                    () => hasOutputLine(busyOutput, 'ready') && hasOutputLine(quietOutput, 'ready'),
+                    {
+                        interval: {
+                            milliseconds: 20,
+                        },
+                        timeout: paneOutputTimeout,
+                    },
+                );
                 writeToPane({
                     folder,
                     kind: PaneKind.Shell,

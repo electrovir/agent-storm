@@ -3,11 +3,12 @@ import {
     type AnyActivityDefinition,
     type AppContext,
     ScreenSize,
+    VirSidebarLayout,
     defineAppElement,
 } from '@agent-storm/core/frontend';
 import {css, html, nothing} from 'element-vir';
 import {VirMainTabs} from './vir-main-tabs.element.js';
-import {VirSidebarLayout} from './vir-sidebar-layout.element.js';
+import {VirUpdateBanner} from './vir-update-banner.element.js';
 
 /** One activity's area: its sidebar beside its content, or its content alone. */
 export const VirActivityPanel = defineAppElement<{
@@ -60,6 +61,10 @@ export const VirActivityPanel = defineAppElement<{
                     flex-grow: 1;
                     min-height: 0;
                 }
+
+                & > ${VirUpdateBanner} {
+                    flex-grow: 0;
+                }
             }
         `;
     },
@@ -101,7 +106,7 @@ export const VirActivityPanel = defineAppElement<{
                 ? html`
                       <${VirSidebarLayout.assign({
                           widthSetting: definition.sidebar.widthSetting,
-                          isMobile,
+                          isSidebarHidden: isMobile,
                       })}>
                           ${isMobile
                               ? nothing
@@ -113,6 +118,9 @@ export const VirActivityPanel = defineAppElement<{
                                         ]}
                                     >
                                         ${definition.sidebar.render(params)}
+                                        <${VirUpdateBanner.assign({
+                                            context: inputs.context,
+                                        })}></${VirUpdateBanner}>
                                     </div>
                                 `}
                           ${content}

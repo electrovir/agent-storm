@@ -1,6 +1,61 @@
+// cspell:words commondir gitdir
+
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {packGraphqlParts, parseGhDebugOutput} from './git-command.js';
+import {mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {packGraphqlParts, parseGhDebugOutput, readGitWorktrees} from './git-command.js';
+
+describe(readGitWorktrees.name, () => {
+    it('preserves linked checkout paths and their initialization status', async () => {
+        const root = await mkdtemp(join(await realpath(tmpdir()), 'agent-storm-worktrees-'));
+        const mainCheckout = join(root, 'main');
+        const linkedCheckout = join(
+            root,
+            process.platform === 'win32' ? 'linked checkout' : 'linked\ncheckout',
+        );
+        const gitDir = join(mainCheckout, '.git');
+        const linkedGitDir = join(gitDir, 'worktrees', 'linked');
+        try {
+            await Promise.all([
+                mkdir(join(gitDir, 'objects'), {
+                    recursive: true,
+                }),
+                mkdir(join(gitDir, 'refs', 'heads'), {
+                    recursive: true,
+                }),
+                mkdir(linkedGitDir, {
+                    recursive: true,
+                }),
+                mkdir(linkedCheckout),
+            ]);
+            await Promise.all([
+                writeFile(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n'),
+                writeFile(join(linkedGitDir, 'HEAD'), 'ref: refs/heads/feature\n'),
+                writeFile(join(linkedGitDir, 'commondir'), '../..\n'),
+                writeFile(join(linkedGitDir, 'gitdir'), join(linkedCheckout, '.git') + '\n'),
+                writeFile(join(linkedGitDir, 'locked'), 'initializing\n'),
+                writeFile(join(linkedCheckout, '.git'), 'gitdir: ' + linkedGitDir + '\n'),
+            ]);
+            assert.deepEquals(await readGitWorktrees(mainCheckout), [
+                {
+                    path: mainCheckout,
+                    isInitializing: false,
+                },
+                {
+                    path: linkedCheckout,
+                    isInitializing: true,
+                },
+            ]);
+        } finally {
+            await rm(root, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
 
 describe(packGraphqlParts.name, () => {
     it('fills each group up to one point', () => {

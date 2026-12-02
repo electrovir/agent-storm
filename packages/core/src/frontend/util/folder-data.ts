@@ -74,11 +74,13 @@ export function createFolderData() {
     const fetched: {
         settings: Settings | undefined;
         settingsRevision: number;
+        accountSettingsRevision: number | undefined;
         updateStatus: UpdateStatus | undefined;
         updateCheckedAtMs: number;
     } = {
         settings: undefined,
         settingsRevision: 0,
+        accountSettingsRevision: undefined,
         updateStatus: undefined,
         updateCheckedAtMs: 0,
     };
@@ -144,7 +146,9 @@ export function createFolderData() {
              * revision next poll.
              */
             const settings =
-                fetched.settings && fetched.settingsRevision === listing.settingsRevision
+                fetched.settings &&
+                fetched.settingsRevision === listing.settingsRevision &&
+                fetched.accountSettingsRevision === listing.accountSettingsRevision
                     ? fetched.settings
                     : await fetchApi(settingsEndpoint, HttpMethod.Get);
             if (isStale(refreshNumber)) {
@@ -153,6 +157,7 @@ export function createFolderData() {
             lastHandledRefresh = refreshNumber;
             fetched.settings = settings;
             fetched.settingsRevision = listing.settingsRevision;
+            fetched.accountSettingsRevision = listing.accountSettingsRevision;
             setDebugLogEnabled(!!settings.enableDebugLogs);
             const snapshot = {
                 folders: listing.folders,

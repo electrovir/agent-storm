@@ -1,6 +1,7 @@
 import {
     FolderSettingsApproval,
     folderSettingsApprovalEndpoint,
+    FolderSettingsDecision,
     folderSettingsEndpoint,
     type FolderInfo,
     type Settings,
@@ -23,6 +24,7 @@ const approvalLabels: Readonly<Record<FolderSettingsApproval, string>> = {
     [FolderSettingsApproval.NeedsApproval]: 'Needs approval.',
     [FolderSettingsApproval.Changed]: 'Changed since you approved it.',
     [FolderSettingsApproval.Approved]: 'Approved.',
+    [FolderSettingsApproval.Denied]: 'Denied.',
 };
 
 function toFolderLabel(folder: Readonly<FolderInfo>, folderInfo: ReadonlyMap<string, FolderInfo>) {
@@ -137,7 +139,7 @@ export const VirSettingsFolders = defineAppElement<{
                 params: Readonly<{
                     path: string;
                     contentHash: string;
-                    isApproved: boolean;
+                    decision: FolderSettingsDecision;
                     folder: string;
                 }>,
             ) {
@@ -150,7 +152,7 @@ export const VirSettingsFolders = defineAppElement<{
                         requestData: {
                             path: params.path,
                             contentHash: params.contentHash,
-                            isApproved: params.isApproved,
+                            decision: params.decision,
                         },
                     });
                     state.folderFiles.forceUpdate({
@@ -204,7 +206,9 @@ export const VirSettingsFolders = defineAppElement<{
                                                         await saveApproval({
                                                             path: file.path,
                                                             contentHash: file.contentHash,
-                                                            isApproved: !isApproved,
+                                                            decision: isApproved
+                                                                ? FolderSettingsDecision.Clear
+                                                                : FolderSettingsDecision.Approve,
                                                             folder,
                                                         });
                                                     })}

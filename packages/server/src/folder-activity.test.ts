@@ -180,6 +180,7 @@ describe(parseActivityStore.name, () => {
                     [resolve('/tmp/good')]: 1_700_000_000_000,
                 },
                 [ActivityKind.Repo]: {},
+                [ActivityKind.Hidden]: {},
             },
             byUser: {
                 [member.id]: {
@@ -187,10 +188,12 @@ describe(parseActivityStore.name, () => {
                     [ActivityKind.Repo]: {
                         [resolve('/tmp/repo')]: 1_700_000_000_000,
                     },
+                    [ActivityKind.Hidden]: {},
                 },
                 [admin.id]: {
                     [ActivityKind.Folder]: {},
                     [ActivityKind.Repo]: {},
+                    [ActivityKind.Hidden]: {},
                 },
             },
         });
@@ -201,6 +204,7 @@ describe(parseActivityStore.name, () => {
             unowned: {
                 [ActivityKind.Folder]: {},
                 [ActivityKind.Repo]: {},
+                [ActivityKind.Hidden]: {},
             },
             byUser: {},
         });
@@ -220,6 +224,7 @@ describe(mergeUnownedActivity.name, () => {
                         [ActivityKind.Repo]: {
                             '/repo': 2,
                         },
+                        [ActivityKind.Hidden]: {},
                     },
                     byUser: {
                         [admin.id]: {
@@ -228,12 +233,14 @@ describe(mergeUnownedActivity.name, () => {
                                 '/newer-elsewhere': 4,
                             },
                             [ActivityKind.Repo]: {},
+                            [ActivityKind.Hidden]: {},
                         },
                         [member.id]: {
                             [ActivityKind.Folder]: {
                                 '/member-only': 9,
                             },
                             [ActivityKind.Repo]: {},
+                            [ActivityKind.Hidden]: {},
                         },
                     },
                 },
@@ -243,6 +250,7 @@ describe(mergeUnownedActivity.name, () => {
                 unowned: {
                     [ActivityKind.Folder]: {},
                     [ActivityKind.Repo]: {},
+                    [ActivityKind.Hidden]: {},
                 },
                 byUser: {
                     [admin.id]: {
@@ -253,12 +261,14 @@ describe(mergeUnownedActivity.name, () => {
                         [ActivityKind.Repo]: {
                             '/repo': 2,
                         },
+                        [ActivityKind.Hidden]: {},
                     },
                     [member.id]: {
                         [ActivityKind.Folder]: {
                             '/member-only': 9,
                         },
                         [ActivityKind.Repo]: {},
+                        [ActivityKind.Hidden]: {},
                     },
                 },
             },
@@ -274,6 +284,7 @@ describe(mergeUnownedActivity.name, () => {
                             '/folder': 1,
                         },
                         [ActivityKind.Repo]: {},
+                        [ActivityKind.Hidden]: {},
                     },
                     byUser: {},
                 },
@@ -285,6 +296,7 @@ describe(mergeUnownedActivity.name, () => {
                         '/folder': 1,
                     },
                     [ActivityKind.Repo]: {},
+                    [ActivityKind.Hidden]: {},
                 },
             },
         );

@@ -1,5 +1,5 @@
 import {type PartialWithUndefined} from '@augment-vir/common';
-import {defineShape} from 'object-shape-tester';
+import {defineShape, optionalShape} from 'object-shape-tester';
 import {type Settings} from './api.js';
 import {NotificationDelivery} from './enums.js';
 
@@ -41,11 +41,13 @@ export function defineNotificationType({
 export type NotifyParams = Readonly<{
     type: NotificationType;
     title: string;
-    body: string;
     /** The route a click on the notification opens, starting with an activity id. */
     paths: ReadonlyArray<string>;
 }> &
     PartialWithUndefined<{
+        body: string;
+        /** What happened, shown above the title. */
+        reason: string;
         /** The folder the notification is about, whose overrides in Settings then apply. */
         folder: string;
     }>;
@@ -57,6 +59,13 @@ export const notificationShape = defineShape({
     typeId: '',
     title: '',
     body: '',
+    reason: optionalShape('', {
+        alsoUndefined: true,
+    }),
+    /** The name of the repo the notification's folder belongs to. */
+    folderName: optionalShape('', {
+        alsoUndefined: true,
+    }),
     paths: [
         '',
     ],

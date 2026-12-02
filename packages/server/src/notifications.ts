@@ -17,6 +17,7 @@ import {
 import {normalizePath, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {randomUUID} from 'node:crypto';
+import {basename} from 'node:path';
 import {defineShape, parseJsonWithShape} from 'object-shape-tester';
 import {generateVAPIDKeys, sendNotification as sendWebPush, WebPushError} from 'web-push';
 import {loadAppState, updateAppState} from './app-state.js';
@@ -105,6 +106,16 @@ function sendSocketMessage(socket: NotificationSocket, message: Readonly<Notific
     }
 }
 
+function routesMatch({
+    paths,
+    otherPaths,
+}: Readonly<{paths: ReadonlyArray<string>; otherPaths: ReadonlyArray<string>}>) {
+    return (
+        paths.length === otherPaths.length &&
+        paths.every((path, index) => path === otherPaths[index])
+    );
+}
+
 /** Shows the saved persistent toasts in the window that just connected with `socket`. */
 export async function sendSavedNotifications(socket: NotificationSocket) {
     pendingReplayMessages.set(socket, []);
@@ -121,7 +132,10 @@ export async function sendSavedNotifications(socket: NotificationSocket) {
                 pending.some((message) => {
                     return 'id' in message
                         ? message.id === notification.id ||
-                              check.jsonEquals(message.paths, notification.paths)
+                              routesMatch({
+                                  paths: message.paths,
+                                  otherPaths: notification.paths,
+                              })
                         : message.dismissedIds.includes(notification.id);
                 });
             if (!hasPendingUpdate) {
@@ -143,7 +157,7 @@ export async function sendDismissedNotifications(dismissedIds: ReadonlyArray<str
     const ids = new Set(dismissedIds);
     pendingDismissals.add(ids);
     try {
-        await updateAppState((state) => {
+        const savedState = await updateAppState((state) => {
             return state.notifications?.some((notification) => ids.has(notification.id))
                 ? {
                       ...state,
@@ -153,6 +167,9 @@ export async function sendDismissedNotifications(dismissedIds: ReadonlyArray<str
                   }
                 : undefined;
         });
+        if (savedState == undefined) {
+            return;
+        }
         const message = {
             dismissedIds: [...ids],
         };
@@ -209,15 +226,15 @@ export async function removePushSubscriptions(
 }
 
 /**
- * Sends `notification` to one device. Resolves to an error message, empty once the device's push
+ * Sends a notification to one device. Resolves to an error message, empty once the device's push
  * service accepted it. A subscription the push service no longer knows is forgotten.
  */
 async function pushToSubscription({
     subscription,
-    notification,
+    payload,
 }: Readonly<{
     subscription: Readonly<PushSubscriptionData>;
-    notification: Readonly<AppNotification>;
+    payload: string;
 }>) {
     const vapidKeys = await readVapidKeys();
     try {
@@ -229,7 +246,7 @@ async function pushToSubscription({
                     auth: subscription.auth,
                 },
             },
-            JSON.stringify(notification),
+            payload,
             {
                 vapidDetails: {
                     subject: 'https://github.com/electrovir/agent-storm',
@@ -271,14 +288,14 @@ export async function sendTestPush(endpoint: string) {
     }
     return await pushToSubscription({
         subscription,
-        notification: {
+        payload: JSON.stringify({
             id: randomUUID(),
             typeId: '',
             title: 'Agent Storm',
             body: 'Push notifications work on this device.',
             paths: [],
             isPersistent: false,
-        },
+        } satisfies AppNotification),
     });
 }
 
@@ -301,7 +318,7 @@ function findOverrideFolders(folder: string) {
  * is skipped if an active window is among the toast recipients. Nothing is shown while the user is
  * looking at a window already on the notification's route.
  */
-export async function sendNotification({type, folder, title, body, paths}: NotifyParams) {
+export async function sendNotification({type, folder, title, body, reason, paths}: NotifyParams) {
     const settings = await loadSettings();
     const openSockets = Array.from(notificationState.sockets).filter(([socket]) => {
         return socket.readyState === CommonWebSocketState.Open;
@@ -310,7 +327,15 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
         ([
             ,
             windowState,
-        ]) => windowState.isActive && check.jsonEquals(windowState.paths, [...paths]),
+        ]) => {
+            return (
+                windowState.isActive &&
+                routesMatch({
+                    paths: windowState.paths,
+                    otherPaths: paths,
+                })
+            );
+        },
     );
     if (settings.muteNotifications || isRouteInView) {
         return;
@@ -328,7 +353,9 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
         id: randomUUID(),
         typeId: type.id,
         title,
-        body,
+        body: body || '',
+        reason,
+        folderName: folders.map((path) => basename(path)).at(-1),
         paths: [...paths],
         isPersistent: isEnabled[NotificationDelivery.Persistent],
     };
@@ -346,9 +373,12 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
         });
         /** Mirrors the toasts' own rule: a new toast replaces any toast for the same route. */
         await updateAppState((state) => {
-            const retained = (state.notifications || [])
-                .filter((saved) => !check.jsonEquals(saved.paths, notification.paths))
-                .slice(-4);
+            const retained = (state.notifications || []).filter((saved) => {
+                return !routesMatch({
+                    paths: saved.paths,
+                    otherPaths: notification.paths,
+                });
+            });
             if (
                 !notification.isPersistent &&
                 retained.length === (state.notifications?.length ?? 0)
@@ -359,7 +389,7 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
                 ...state,
                 notifications: notification.isPersistent
                     ? [
-                          ...retained,
+                          ...retained.slice(-4),
                           notification,
                       ]
                     : retained,
@@ -369,11 +399,16 @@ export async function sendNotification({type, folder, title, body, paths}: Notif
     if (!isEnabled[NotificationDelivery.Push] || isSeenInApp) {
         return;
     }
+    const subscriptions = (await loadAppState()).pushSubscriptions;
+    if (!subscriptions?.length) {
+        return;
+    }
+    const payload = JSON.stringify(notification);
     const errors = await Promise.all(
-        ((await loadAppState()).pushSubscriptions || []).map(async (subscription) => {
-            return await pushToSubscription({
+        subscriptions.map((subscription) => {
+            return pushToSubscription({
                 subscription,
-                notification,
+                payload,
             });
         }),
     );

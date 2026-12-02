@@ -4,7 +4,7 @@ import {PrStatus, RawPrState, type OpenPrNode} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {createArray} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {startPerfTrace} from 'agent-storm-util';
+import {runCommand, startPerfTrace} from 'agent-storm-util';
 import {calculateRelativeDate, getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import {execFile} from 'node:child_process';
 import {mkdir, mkdtemp, rm, stat, symlink, writeFile} from 'node:fs/promises';
@@ -847,6 +847,50 @@ describe(getGitInfo.name, () => {
                 ],
             });
             await assertLocalEdits(folder);
+        });
+    });
+
+    it('reads the branch and dirty state when Git status exceeds the output buffer', async () => {
+        await withCheckout(async (folder) => {
+            const options = {
+                cwd: folder,
+                timeout: {
+                    seconds: 5,
+                },
+            };
+            const {stdout} = await runCommand(
+                'git',
+                [
+                    'hash-object',
+                    '-w',
+                    '--stdin',
+                ],
+                {
+                    ...options,
+                    stdin: 'fixture\n',
+                },
+            );
+            const blob = stdout.trim();
+            const longName = 'a'.repeat(200);
+            await runCommand(
+                'git',
+                [
+                    'update-index',
+                    '--index-info',
+                ],
+                {
+                    ...options,
+                    stdin: createArray<number, string>(4096, (index) => {
+                        return `100644 ${blob}\t${index}-${longName}\n`;
+                    }).join(''),
+                },
+            );
+
+            assert.deepEquals(await getGitInfo(folder), {
+                branch: 'main',
+                dirty: true,
+                notPushed: true,
+            });
         });
     });
 

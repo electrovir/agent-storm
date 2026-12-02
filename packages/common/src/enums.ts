@@ -44,6 +44,10 @@ export const viewerPaneId = 'viewer';
 export enum ViewerFileType {
     Html = 'html',
     Markdown = 'markdown',
+    /** Shown as a table, with the first row as its header. */
+    Csv = 'csv',
+    /** Shown as a table, with the first row as its header. */
+    Tsv = 'tsv',
     Image = 'image',
 }
 
@@ -349,4 +353,5 @@ export enum OnboardingStep {
     Folders = 'folders',
     GitHub = 'github',
     StartAtLogin = 'start-at-login',
+    Notifications = 'notifications',
 }

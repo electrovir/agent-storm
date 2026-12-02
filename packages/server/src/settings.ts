@@ -24,10 +24,24 @@ import {normalizePath, userDataDir, writeFileAtomically} from 'agent-storm-util'
 import {findConfigFile, parseConfigContents} from 'config-vir';
 import {mkdir, rename, stat} from 'node:fs/promises';
 import {join} from 'node:path';
-import {assertValidShape} from 'object-shape-tester';
+import {
+    assertValidShape,
+    checkValidShape,
+    defineShape,
+    recordShape,
+    unknownShape,
+} from 'object-shape-tester';
 import {configBackupDir, settingsJsonPath} from './file-paths.js';
 import {createQueuedFile} from './queued-file.js';
 import {getUserStore} from './users-database.js';
+
+/** Any plain JSON-style object, whatever it holds. */
+export const unknownObjectShape = defineShape(
+    recordShape({
+        keys: '',
+        values: unknownShape(),
+    }),
+);
 
 /**
  * Moves the top-level `terminalClickableLinks` to the terminal plugin's `clickableLinks` setting. A
@@ -40,8 +54,10 @@ export function migrateTerminalClickableLinks(
     if (!check.hasKey(parsed, 'terminalClickableLinks')) {
         return undefined;
     }
-    const pluginSettings = check.isObject(parsed.pluginSettings) ? parsed.pluginSettings : {};
-    const terminalSettings = check.isObject(pluginSettings[terminalPluginId])
+    const pluginSettings = checkValidShape(parsed.pluginSettings, unknownObjectShape)
+        ? parsed.pluginSettings
+        : {};
+    const terminalSettings = checkValidShape(pluginSettings[terminalPluginId], unknownObjectShape)
         ? pluginSettings[terminalPluginId]
         : {};
     return {
@@ -82,7 +98,8 @@ export function withSettingsDefaults({
         },
         (key, value) => {
             const defaultValue = defaults[key];
-            return check.isObject(defaultValue) && check.isObject(value)
+            return checkValidShape(defaultValue, unknownObjectShape) &&
+                checkValidShape(value, unknownObjectShape)
                 ? withSettingsDefaults({
                       defaults: defaultValue,
                       saved: value,
@@ -113,7 +130,10 @@ export function stripSettingsDefaults({
                 const defaultValue = defaults[key];
                 if (check.deepEquals(value, defaultValue)) {
                     return [];
-                } else if (!check.isObject(defaultValue) || !check.isObject(value)) {
+                } else if (
+                    !checkValidShape(defaultValue, unknownObjectShape) ||
+                    !checkValidShape(value, unknownObjectShape)
+                ) {
                     return [
                         [
                             key,
@@ -304,11 +324,8 @@ export async function saveUserSettings({
     });
 }
 
-/**
- * Same as {@link readSettingsRevision}, but also changes whenever the account's own settings do, so
- * the account's other windows fetch them again.
- */
-export async function readUserSettingsRevision(userId: PublicUser['id'] | undefined) {
+/** Either revision can change while the other stays the same, even when the other is newer. */
+export async function readSettingsRevisions(userId: PublicUser['id'] | undefined) {
     const [
         settingsRevision,
         account,
@@ -318,7 +335,10 @@ export async function readUserSettingsRevision(userId: PublicUser['id'] | undefi
             ? getUserStore().then((userStore) => userStore.readOnlyShowRecent(userId))
             : undefined,
     ]);
-    return Math.max(settingsRevision, account?.updatedAtMs ?? 0);
+    return {
+        settingsRevision,
+        accountSettingsRevision: account?.updatedAtMs ?? 0,
+    };
 }
 
 export async function patchUserSettings({

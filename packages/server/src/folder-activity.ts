@@ -18,9 +18,10 @@ import {readFileIfExists} from '@augment-vir/node';
 import {normalizePath, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {rm} from 'node:fs/promises';
-import {defineShape, parseJsonWithShape} from 'object-shape-tester';
+import {checkValidShape, defineShape, parseJsonWithShape} from 'object-shape-tester';
 import {updateAppState} from './app-state.js';
 import {appStatePath, folderActivityPath, userActivityPath} from './file-paths.js';
+import {unknownObjectShape} from './settings.js';
 
 /** What an activity timestamp marks. */
 export enum ActivityKind {
@@ -28,6 +29,8 @@ export enum ActivityKind {
     Folder = 'folders',
     /** The last time the user opened a repo or one of its worktrees. Keyed by the repo's path. */
     Repo = 'repos',
+    /** When the user hid a repo from the sidebar. Keyed by the repo's path. */
+    Hidden = 'hidden',
 }
 
 /**
@@ -86,7 +89,7 @@ const storeState: {
 };
 
 function parseTimestamps(value: unknown): Timestamps {
-    if (!check.isObject(value)) {
+    if (!checkValidShape(value, unknownObjectShape)) {
         return {};
     }
     return typedObjectFromEntries(
@@ -116,7 +119,9 @@ function parseTimestamps(value: unknown): Timestamps {
 
 function parseActivity(value: unknown): Activity {
     return mapEnumToObject(ActivityKind, (kind) => {
-        return parseTimestamps(check.isObject(value) ? value[kind] : undefined);
+        return parseTimestamps(
+            checkValidShape(value, unknownObjectShape) ? value[kind] : undefined,
+        );
     });
 }
 
@@ -129,12 +134,12 @@ export function parseActivityStore(contents: string): ActivityStore {
     const parsed: unknown = wrapInTry(() => JSON.parse(contents) as unknown, {
         fallbackValue: undefined,
     });
-    if (!check.isObject(parsed)) {
+    if (!checkValidShape(parsed, unknownObjectShape)) {
         return createEmptyStore();
     }
     return {
         unowned: parseActivity(parsed.unowned),
-        byUser: check.isObject(parsed.byUser)
+        byUser: checkValidShape(parsed.byUser, unknownObjectShape)
             ? typedObjectFromEntries(
                   filterMap(
                       getObjectTypedEntries(parsed.byUser),
@@ -188,6 +193,7 @@ async function migrateLegacyActivity(): Promise<ActivityStore> {
                     }),
                 ),
             ),
+            [ActivityKind.Hidden]: {},
         },
         byUser: {},
     };
@@ -378,7 +384,7 @@ export function forgetActivity({
     persistStore();
 }
 
-/** The saved repos, each with when `user` last opened it or one of its worktrees. */
+/** The saved repos, each with when `user` last opened it or one of its worktrees, and hid it. */
 export function addRepoActivity({
     repos,
     user,
@@ -391,6 +397,7 @@ export function addRepoActivity({
         return {
             path: repo.path,
             lastInteractedAtMs: activityLookup(ActivityKind.Repo, repo.path) || undefined,
+            hiddenAtMs: activityLookup(ActivityKind.Hidden, repo.path) || undefined,
         };
     });
 }

@@ -6,7 +6,21 @@ import {
     type MaybePromise,
 } from '@augment-vir/common';
 import {type AnyDuration} from 'date-vir';
+import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
+import {normalizePath} from './paths.js';
 import {runCommand} from './run-command.js';
+
+const commandErrorShape = defineShape({
+    code: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    stderr: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+    stdout: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
 
 /**
  * Environment for git calls that only read. `git status` otherwise takes `index.lock` to save the
@@ -65,7 +79,7 @@ export function looksRateLimited(stderr: string): boolean {
  */
 export function extractCommandStderr(error: unknown) {
     return (
-        (check.isObject(error) && check.hasKey(error, 'stderr')
+        (checkValidShape(error, commandErrorShape) && check.hasKey(error, 'stderr')
             ? String(error.stderr).trim()
             : '') || extractErrorMessage(error)
     );
@@ -83,6 +97,57 @@ export async function tryGit(cwd: string, args: ReadonlyArray<string>) {
         timeout: gitTimeout,
     }).catch(() => undefined);
     return result?.stdout;
+}
+
+/**
+ * Lists registered worktrees with absolute paths. A worktree is marked as initializing while Git
+ * holds its checkout lock with the reason 'initializing'. Returns an empty list when Git fails.
+ *
+ * @category Util
+ */
+export async function readGitWorktrees(cwd: string) {
+    const args = [
+        'worktree',
+        'list',
+        '--porcelain',
+    ];
+    const output = await runCommand(
+        'git',
+        [
+            ...args,
+            '-z',
+        ],
+        {
+            cwd,
+            env: readOnlyGitEnv,
+            timeout: gitTimeout,
+        },
+    ).then(
+        ({stdout}) => stdout,
+        async (error: unknown) => {
+            /** Git exits with usage status when it doesn't recognize the option. */
+            return checkValidShape(error, commandErrorShape) &&
+                check.hasKey(error, 'code') &&
+                error.code === 129
+                ? await tryGit(cwd, args)
+                : undefined;
+        },
+    );
+    const separator = output?.includes('\0') ? '\0' : '\n';
+    const worktreePrefix = 'worktree ';
+    return (output || '')
+        .split(separator.repeat(2))
+        .map((entry) => {
+            const fields = entry.split(separator);
+            const [pathField] = fields;
+            return pathField?.startsWith(worktreePrefix)
+                ? {
+                      path: normalizePath(pathField.slice(worktreePrefix.length)),
+                      isInitializing: fields.includes('locked initializing'),
+                  }
+                : undefined;
+        })
+        .filter(check.isDefined);
 }
 
 /**
@@ -354,7 +419,9 @@ export async function runGhCommand({
         };
     } catch (error) {
         const exitCode =
-            check.isObject(error) && check.hasKey(error, 'code') && check.isNumber(error.code)
+            checkValidShape(error, commandErrorShape) &&
+            check.hasKey(error, 'code') &&
+            check.isNumber(error.code)
                 ? error.code
                 : 1;
         const stderr = await logGhCall({
@@ -364,12 +431,16 @@ export async function runGhCommand({
             exitCode,
             startedAt,
             stderr:
-                check.isObject(error) && check.hasKey(error, 'stderr') ? String(error.stderr) : '',
+                checkValidShape(error, commandErrorShape) && check.hasKey(error, 'stderr')
+                    ? String(error.stderr)
+                    : '',
         });
         throw Object.assign(new Error(stderr || extractErrorMessage(error)), {
             code: exitCode,
             stdout:
-                check.isObject(error) && check.hasKey(error, 'stdout') ? String(error.stdout) : '',
+                checkValidShape(error, commandErrorShape) && check.hasKey(error, 'stdout')
+                    ? String(error.stdout)
+                    : '',
             stderr,
         });
     }
@@ -394,11 +465,15 @@ export async function runGh(args: ReadonlyArray<string>): Promise<GhExecResult> 
     } catch (error) {
         return {
             exitCode:
-                check.isObject(error) && check.hasKey(error, 'code') && check.isNumber(error.code)
+                checkValidShape(error, commandErrorShape) &&
+                check.hasKey(error, 'code') &&
+                check.isNumber(error.code)
                     ? error.code
                     : 1,
             stdout:
-                check.isObject(error) && check.hasKey(error, 'stdout') ? String(error.stdout) : '',
+                checkValidShape(error, commandErrorShape) && check.hasKey(error, 'stdout')
+                    ? String(error.stdout)
+                    : '',
             stderr: extractCommandStderr(error),
         };
     }

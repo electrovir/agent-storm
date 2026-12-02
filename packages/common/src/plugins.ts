@@ -191,12 +191,29 @@ export enum FolderSettingsApproval {
     /** Approved, but its text changed since, so it waits on approval again. */
     Changed = 'changed',
     Approved = 'approved',
+    /** The user denied this text, so it stays ignored without waiting on them until it changes. */
+    Denied = 'denied',
 }
 
-/** One folder settings file the user approved, as its text was then. */
-export const approvedFolderSettingsShape = defineShape({
+/** What the user decides about a folder settings file's text. */
+export enum FolderSettingsDecision {
+    Approve = 'approve',
+    Deny = 'deny',
+    /** Forgets an earlier approval or denial, so the file waits on the user again. */
+    Clear = 'clear',
+}
+
+/**
+ * One folder settings file the user approved or denied, as its text was then. The decision covers
+ * that text in every copy of the repo with the same `origin`.
+ */
+export const decidedFolderSettingsShape = defineShape({
     path: '',
     contentHash: '',
+    /** The repo's normalized `origin` URL. Without one, the decision covers only `path`. */
+    remoteUrl: optionalShape('', {
+        alsoUndefined: true,
+    }),
 });
 
 /**

@@ -1,6 +1,6 @@
 // cspell:words ctype
 
-import {OnboardingStep, type OnboardingStatus} from '@agent-storm/common';
+import {OnboardingStep, type OnboardingStatus, type Settings} from '@agent-storm/common';
 import {getEnumValues, omitObjectKeys} from '@augment-vir/common';
 import {PortEnvVar} from 'agent-storm';
 import {InstanceEnvVar, instanceName, launcherLogPath} from 'agent-storm-util';
@@ -16,8 +16,9 @@ import {
     isLoginItemInstalled,
     removeLoginItem,
 } from './launcher/login-item.js';
-import {readPluginOnboardingSteps} from './plugin-servers.js';
+import {type readPluginOnboardingSteps} from './plugin-servers.js';
 import {launcherOriginEnvVar, releaseBuild} from './release-build.js';
+import {loadSettings} from './settings.js';
 
 /**
  * Only a release the launcher runs has a launcher to start at login. Named instances are for
@@ -107,30 +108,69 @@ const onboardingStepChecks: Readonly<
             return isStartAtLoginEnabled;
         },
     },
+    [OnboardingStep.Notifications]: {
+        isAvailable() {
+            return true;
+        },
+        isDone({settings}) {
+            return !!settings && hasNotificationEdits(settings);
+        },
+    },
 };
 
 type OnboardingFacts = Omit<OnboardingStatus, 'pendingSteps'> & {
     appState: AppState;
+    /** Undefined when the settings file can't be read. */
+    settings: Settings | undefined;
 };
+
+/** Whether the user changed any notification setting from its default. */
+export function hasNotificationEdits(
+    settings: Readonly<
+        Pick<Settings, 'muteNotifications' | 'notifications' | 'folderNotifications'>
+    >,
+) {
+    return (
+        !!settings.muteNotifications ||
+        !!settings.notifications?.length ||
+        !!settings.folderNotifications?.length
+    );
+}
+
+/**
+ * Finishes the notifications step whenever saved settings hold a notification edit, so reverting it
+ * before setup next checks doesn't ask about notifications again.
+ */
+export async function finishEditedNotificationsStep(settings: Readonly<Settings>) {
+    if (hasNotificationEdits(settings)) {
+        await finishOnboardingSteps([
+            OnboardingStep.Notifications,
+        ]);
+    }
+}
 
 /**
  * The setup status, with core's steps before the plugins'. A step found already done is recorded as
  * finished, so undoing it later (such as turning off start at login in Settings) doesn't open setup
  * again.
  */
-export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
-    const pluginSteps = await readPluginOnboardingSteps();
+export async function refreshOnboardingStatus(
+    pluginSteps: Awaited<ReturnType<typeof readPluginOnboardingSteps>>,
+): Promise<OnboardingStatus> {
     const [
         appState,
         isGitHubConnected,
         isLoginItemPresent,
+        settings,
     ] = await Promise.all([
         loadAppState(),
         isGhAvailable(),
         isLoginItemInstalled(),
+        loadSettings().catch(() => undefined),
     ]);
     const facts: OnboardingFacts = {
         appState,
+        settings,
         isGitHubConnected,
         canStartAtLogin: canStartAtLogin(),
         isStartAtLoginEnabled: canStartAtLogin() && isLoginItemPresent,
@@ -162,36 +202,18 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
         await finishOnboardingSteps(doneSteps);
     }
     return {
-        ...omitObjectKeys(facts, ['appState']),
+        ...omitObjectKeys(facts, [
+            'appState',
+            'settings',
+        ]),
         pendingSteps: checkedSteps.filter((step) => !step.isDone).map((step) => step.id),
     };
 }
 
-/** Keeps only the ids that name a core step or a step of a running plugin. */
-export function filterKnownOnboardingSteps({
-    steps,
-    pluginStepIds,
-}: Readonly<{
-    steps: ReadonlyArray<string>;
-    pluginStepIds: ReadonlyArray<string>;
-}>) {
-    return steps.filter((step) => {
-        return (
-            getEnumValues(OnboardingStep).some((coreStep) => coreStep === step) ||
-            pluginStepIds.includes(step)
-        );
-    });
-}
-
-/** Records the given steps as finished and returns the ones that were recognized. */
 export async function finishOnboardingSteps(steps: ReadonlyArray<string>) {
-    const knownSteps = filterKnownOnboardingSteps({
-        steps,
-        pluginStepIds: (await readPluginOnboardingSteps()).map((step) => step.id),
-    });
     await updateAppState((state) => {
         const finishedSteps = state.finishedOnboardingSteps ?? [];
-        const newSteps = knownSteps.filter((step) => !finishedSteps.includes(step));
+        const newSteps = steps.filter((step) => !finishedSteps.includes(step));
         return newSteps.length
             ? {
                   ...state,
@@ -202,7 +224,6 @@ export async function finishOnboardingSteps(steps: ReadonlyArray<string>) {
               }
             : undefined;
     });
-    return knownSteps;
 }
 
 /**

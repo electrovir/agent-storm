@@ -20,6 +20,7 @@ import {
 } from 'vira';
 import {listenToDrawerSwipes} from '../../util/drawer-swipes.js';
 import {VirMainTabs} from './vir-main-tabs.element.js';
+import {VirUpdateBanner} from './vir-update-banner.element.js';
 
 const slideDuration = {
     milliseconds: 250,
@@ -182,6 +183,10 @@ export const VirMobileSidebar = defineAppElement<{
                 flex-grow: 1;
                 min-width: 0;
                 min-height: 0;
+            }
+
+            & > ${VirUpdateBanner} {
+                flex-grow: 0;
             }
         }
 
@@ -355,6 +360,9 @@ export const VirMobileSidebar = defineAppElement<{
                                         },
                                     },
                                 })}
+                                <${VirUpdateBanner.assign({
+                                    context,
+                                })}></${VirUpdateBanner}>
                             </div>
                         `;
                     })}

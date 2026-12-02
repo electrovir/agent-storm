@@ -19,6 +19,7 @@ import {
 import {mkdir, readdir, rename, rm, rmdir, stat} from 'node:fs/promises';
 import {basename, dirname, join, relative, sep} from 'node:path';
 import {
+    checkValidShape,
     defineShape,
     parseJsonWithShape,
     partialShape,
@@ -38,6 +39,11 @@ const folderKeyedFileShape = defineShape(
         values: unknownShape(),
     }),
 );
+
+/** A manual-review state file entry that records its checkout folder. */
+const folderEntryShape = defineShape({
+    folder: '',
+});
 
 /** The parts of a manual-review state file entry a move needs. */
 const movableEntryShape = defineShape(
@@ -265,11 +271,10 @@ async function rewriteStateFolders({
             const state = await readManualReviewFile(statePath);
             const updated = mapObjectValuesSync(state, (repoKey, branches) => {
                 return mapObjectValuesSync(branches, (branchName, entry) => {
-                    const newPath =
-                        check.isObject(entry) && check.isString(entry.folder)
-                            ? newPaths[entry.folder]
-                            : undefined;
-                    return newPath && check.isObject(entry)
+                    const newPath = checkValidShape(entry, folderEntryShape)
+                        ? newPaths[entry.folder]
+                        : undefined;
+                    return newPath && checkValidShape(entry, folderEntryShape)
                         ? {
                               ...entry,
                               folder: newPath,

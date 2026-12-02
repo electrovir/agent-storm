@@ -411,7 +411,6 @@ export const VirApp = defineAppElement()({
             })}></${VirAppModals}>
             <${VirNotificationToasts.assign({
                 notifications: state.notifications.value,
-                notificationTypes: context.notificationTypes,
             })}
                 ${listen(VirNotificationToasts.events.open, (event) => {
                     dismissNotifications(state.notifications, [

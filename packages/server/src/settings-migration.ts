@@ -1,5 +1,4 @@
 import {ForgeType} from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
 import {
     getObjectTypedKeys,
     log,
@@ -10,7 +9,13 @@ import {
 import {readFileIfExists} from '@augment-vir/node';
 import {mkdir, rename} from 'node:fs/promises';
 import {join} from 'node:path';
-import {assertValidShape, defineShape, nullableShape, optionalShape} from 'object-shape-tester';
+import {
+    assertValidShape,
+    checkValidShape,
+    defineShape,
+    nullableShape,
+    optionalShape,
+} from 'object-shape-tester';
 import {githubPollingAutoDisableShape, writeAppState} from './app-state.js';
 import {
     configBackupDir,
@@ -18,7 +23,7 @@ import {
     legacyReviewConfigPath,
     settingsJsonPath,
 } from './file-paths.js';
-import {findSettingsPath, parseSettings, saveSettings} from './settings.js';
+import {findSettingsPath, parseSettings, saveSettings, unknownObjectShape} from './settings.js';
 
 /**
  * Keys that older builds wrote at the top level of the config, before they moved to
@@ -41,8 +46,10 @@ export function migrateLegacyGitHubKeys(
     if (!getObjectTypedKeys(legacyValues).length) {
         return undefined;
     }
-    const forges = check.isObject(parsed.forges) ? parsed.forges : {};
-    const github = check.isObject(forges[ForgeType.Github]) ? forges[ForgeType.Github] : {};
+    const forges = checkValidShape(parsed.forges, unknownObjectShape) ? parsed.forges : {};
+    const github = checkValidShape(forges[ForgeType.Github], unknownObjectShape)
+        ? forges[ForgeType.Github]
+        : {};
     return {
         ...omitObjectKeys(parsed, legacyGitHubConfigKeys),
         forges: {
@@ -87,8 +94,10 @@ export function splitLegacyConfig({
     legacyReviewConfig: Readonly<UnknownObject> | undefined;
 }>) {
     const migrated = migrateLegacyGitHubKeys(legacyConfig) || legacyConfig;
-    const forges = check.isObject(migrated.forges) ? migrated.forges : {};
-    const github = check.isObject(forges[ForgeType.Github]) ? forges[ForgeType.Github] : {};
+    const forges = checkValidShape(migrated.forges, unknownObjectShape) ? migrated.forges : {};
+    const github = checkValidShape(forges[ForgeType.Github], unknownObjectShape)
+        ? forges[ForgeType.Github]
+        : {};
     const legacyState = {
         repos: migrated.repos,
         githubPollingAutoDisable: github.githubPollingAutoDisable || null,
@@ -136,7 +145,7 @@ export function splitLegacyConfig({
 
 function parseLegacyJson({contents, path}: Readonly<{contents: string; path: string}>) {
     const parsed: unknown = JSON.parse(contents);
-    if (!check.isObject(parsed)) {
+    if (!checkValidShape(parsed, unknownObjectShape)) {
         throw new TypeError(`${path} is not a JSON object.`);
     }
     return parsed;

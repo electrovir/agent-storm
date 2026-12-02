@@ -60,7 +60,7 @@ export const VirSidebarOptionsMenu = defineAppElement<{
                 </div>
                 ${renderMenuItemEntries([
                     {
-                        content: 'Settings',
+                        content: 'Settings…',
                         onClick() {
                             dispatch(
                                 new events.settingsRequest({

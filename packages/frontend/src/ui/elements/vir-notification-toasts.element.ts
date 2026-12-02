@@ -1,4 +1,4 @@
-import {type AppNotification, type NotificationType} from '@agent-storm/common';
+import {type AppNotification} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
@@ -50,7 +50,6 @@ function renderInlineMarkdown(text: string) {
 /** The app's notifications, stacked in a corner. A click on one opens its route. */
 export const VirNotificationToasts = defineAppElement<{
     notifications: ReadonlyArray<AppNotification>;
-    notificationTypes: ReadonlyArray<NotificationType>;
 }>()({
     tagName: 'vir-notification-toasts',
     events: {
@@ -66,7 +65,7 @@ export const VirNotificationToasts = defineAppElement<{
             display: flex;
             flex-direction: column;
             gap: 8px;
-            max-width: min(360px, calc(100vw - 32px));
+            width: min(360px, calc(100vw - 32px));
             pointer-events: none;
         }
 
@@ -89,7 +88,12 @@ export const VirNotificationToasts = defineAppElement<{
             flex-grow: 1;
             gap: 2px;
             min-width: 0;
-            overflow-wrap: anywhere;
+
+            & > * {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
 
             & code {
                 padding: 0 3px;
@@ -100,7 +104,8 @@ export const VirNotificationToasts = defineAppElement<{
             }
         }
 
-        .type,
+        .reason,
+        .folder,
         .body {
             font-size: 12px;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
@@ -112,9 +117,6 @@ export const VirNotificationToasts = defineAppElement<{
     `,
     render({inputs, dispatch, events}) {
         return inputs.notifications.map((notification) => {
-            const typeLabel = inputs.notificationTypes.find((type) => {
-                return type.id === notification.typeId;
-            })?.label;
             return html`
                 <div
                     class="toast"
@@ -127,13 +129,24 @@ export const VirNotificationToasts = defineAppElement<{
                     })}
                 >
                     <div class="text">
-                        ${typeLabel
+                        ${notification.reason
                             ? html`
-                                  <span class="type">${typeLabel}</span>
+                                  <span class="reason">${notification.reason}</span>
                               `
                             : nothing}
                         <span class="title">${renderInlineMarkdown(notification.title)}</span>
-                        <span class="body">${renderInlineMarkdown(notification.body)}</span>
+                        ${notification.body
+                            ? html`
+                                  <span class="body">
+                                      ${renderInlineMarkdown(notification.body)}
+                                  </span>
+                              `
+                            : nothing}
+                        ${notification.folderName
+                            ? html`
+                                  <span class="folder">${notification.folderName}</span>
+                              `
+                            : nothing}
                     </div>
                     <${ViraButton.assign({
                         icon: LucideXIcon,

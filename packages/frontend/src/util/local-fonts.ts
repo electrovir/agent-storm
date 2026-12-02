@@ -34,9 +34,7 @@ export async function queryLocalFontFamilies() {
     assertValidShape(
         fonts,
         localFontsShape,
-        {
-            allowExtraKeys: true,
-        },
+        undefined,
         'The browser listed installed fonts in an unexpected format.',
     );
     return removeDuplicates(fonts.map((font) => font.family)).toSorted((first, second) => {

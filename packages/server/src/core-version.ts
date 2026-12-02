@@ -20,9 +20,7 @@ async function readCoreVersion() {
     const packageJson: unknown = JSON.parse(
         await readFile(resolve(monorepoRoot, 'packages', 'core', 'package.json'), 'utf8'),
     );
-    assertValidShape(packageJson, packageVersionShape, {
-        allowExtraKeys: true,
-    });
+    assertValidShape(packageJson, packageVersionShape);
     return packageJson.version;
 }
 

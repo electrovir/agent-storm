@@ -20,10 +20,12 @@ import {
     extractCommandStderr,
     ghTimeout,
     gitTimeout,
+    hasErrorCode,
     looksRateLimited,
     moveAside,
     normalizePath,
     packGraphqlParts,
+    readGitWorktrees,
     readOnlyGitEnv,
     runCommand,
     runGh,
@@ -41,6 +43,7 @@ import {
 import {lstat, readdir, realpath, stat} from 'node:fs/promises';
 import {basename, dirname, join} from 'node:path';
 import {
+    checkValidShape,
     defineShape,
     enumShape,
     nullableShape,
@@ -48,6 +51,10 @@ import {
     recordShape,
 } from 'object-shape-tester';
 import {repoCacheKey} from './branch-prs.js';
+
+const gitErrorCodeShape = defineShape({
+    code: 0,
+});
 
 type GitInfo = {
     branch: string | null;
@@ -204,23 +211,43 @@ function cacheGitInfo(folder: string, info: Readonly<GitInfo>) {
 }
 
 async function readGitInfoFromGit(folder: string): Promise<GitInfo> {
-    const status = await tryGit(folder, [
-        'status',
-        '--porcelain=v2',
-        '--branch',
-    ]);
-    const lines = (status || '').split('\n').filter(Boolean);
+    const status = await runCommand(
+        'git',
+        [
+            'status',
+            '--porcelain=v2',
+            '--branch',
+        ],
+        {
+            cwd: folder,
+            env: readOnlyGitEnv,
+            timeout: gitTimeout,
+        },
+    ).then(
+        ({stdout}) => stdout,
+        (error: unknown) => {
+            /** Node keeps the captured prefix when the output buffer fills. */
+            return hasErrorCode(error, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') &&
+                check.hasKey(error, 'stdout') &&
+                check.isString(error.stdout)
+                ? error.stdout
+                : '';
+        },
+    );
+    /** Porcelain v2 prints branch headers before the changed files. */
+    const firstChange = status.search(/(?:^|\n)[^#\n]/);
+    const headers = (firstChange < 0 ? status : status.slice(0, firstChange)).split('\n');
 
     function readBranchHeader(name: string) {
         const prefix = `# branch.${name} `;
-        return lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
+        return headers.find((line) => line.startsWith(prefix))?.slice(prefix.length);
     }
 
     const branch = readBranchHeader('head');
     if (!branch) {
         return cleanGitInfo;
     }
-    const dirty = lines.some((line) => !line.startsWith('#'));
+    const dirty = firstChange >= 0;
     /** `(initial)` is a branch with no commits yet, which `rev-parse HEAD` can't resolve either. */
     if (branch === '(detached)' || readBranchHeader('oid') === '(initial)') {
         return {
@@ -283,18 +310,16 @@ async function findChildCheckouts(folder: string) {
 
 async function findWorktreeRootCheckouts(folder: string) {
     const checkouts = await findChildCheckouts(folder);
+    if (checkouts.some(({dotGitStat}) => dotGitStat.isFile())) {
+        return checkouts;
+    }
     const checks = await Promise.all(
         checkouts.map(async ({dotGitPath, dotGitStat}) => {
-            if (dotGitStat.isFile()) {
-                return true;
-            } else if (dotGitStat.isDirectory()) {
-                const worktreesStat = await stat(join(dotGitPath, 'worktrees')).catch(
-                    () => undefined,
-                );
-                return worktreesStat?.isDirectory() || false;
-            } else {
+            if (!dotGitStat.isDirectory()) {
                 return false;
             }
+            const worktreesStat = await stat(join(dotGitPath, 'worktrees')).catch(() => undefined);
+            return worktreesStat?.isDirectory() || false;
         }),
     );
     return checks.includes(true) ? checkouts : undefined;
@@ -360,10 +385,10 @@ export async function addWorktree({
         throw new Error(`No existing worktree found in ${repoPath} to base a new worktree on.`);
     }
     const worktreePath = join(dirname(sourceCheckout), name);
-    const existing = await findRegisteredWorktree({
-        cwd: sourceCheckout,
-        worktreePath,
-    });
+    const realWorktreePath = await realpath(worktreePath).catch(() => undefined);
+    const existing = realWorktreePath
+        ? (await readGitWorktrees(sourceCheckout)).find(({path}) => path === realWorktreePath)
+        : undefined;
     if (existing?.isInitializing) {
         throw new Error(
             `${worktreePath} is still being checked out by an earlier attempt. Try again once it finishes.`,
@@ -388,47 +413,6 @@ export async function addWorktree({
     return {
         worktreePath,
     };
-}
-
-const worktreeLinePrefix = 'worktree ';
-
-/**
- * Undefined when git has no worktree registered at `worktreePath`. `git worktree add` locks a new
- * worktree with the reason `initializing` until its checkout finishes, which is what
- * `isInitializing` reports.
- */
-async function findRegisteredWorktree({
-    cwd,
-    worktreePath,
-}: Readonly<{
-    cwd: string;
-    worktreePath: string;
-}>): Promise<{isInitializing: boolean} | undefined> {
-    const realWorktreePath = await realpath(worktreePath).catch(() => undefined);
-    if (!realWorktreePath) {
-        return undefined;
-    }
-    const output = await tryGit(cwd, [
-        'worktree',
-        'list',
-        '--porcelain',
-    ]);
-    const entryLines = output
-        ?.split('\n\n')
-        .map((entry) => entry.split('\n'))
-        .find((lines) => {
-            const [firstLine] = lines;
-            /** Git prints `/` separators even on Windows, where Node's paths use `\\`. */
-            return (
-                !!firstLine?.startsWith(worktreeLinePrefix) &&
-                normalizePath(firstLine.slice(worktreeLinePrefix.length)) === realWorktreePath
-            );
-        });
-    return entryLines
-        ? {
-              isInitializing: entryLines.includes('locked initializing'),
-          }
-        : undefined;
 }
 
 export async function removeWorktree({
@@ -763,11 +747,7 @@ export async function getRepoSlug(folder: string): Promise<RepoSlug | null> {
              * Git exits with a code when there's no `origin`. Git that never finished, such as at
              * the user's process limit, says nothing about the remote, so that read isn't kept.
              */
-            return check.isObject(error) &&
-                check.hasKey(error, 'code') &&
-                check.isNumber(error.code)
-                ? null
-                : undefined;
+            return checkValidShape(error, gitErrorCodeShape) ? null : undefined;
         },
     );
     pendingRepoSlugReads.set(key, reading);

@@ -26,6 +26,7 @@ import {checkValidShape} from 'object-shape-tester';
 import {defaultSessionId} from './daemon/protocol.js';
 import {sessionStorePath} from './file-paths.js';
 import {findRequestUser} from './request-user.js';
+import {unknownObjectShape} from './settings.js';
 
 /**
  * On-disk shape: folder path → per-kind ordered session lists. Folder keys are always normalized
@@ -79,7 +80,7 @@ export function parseSessionStore(contents: string): SessionStore {
     const parsed: unknown = wrapInTry(() => JSON.parse(contents) as unknown, {
         fallbackValue: undefined,
     });
-    if (!check.isObject(parsed) || check.isArray(parsed)) {
+    if (!checkValidShape(parsed, unknownObjectShape)) {
         return {};
     }
     return typedObjectFromEntries(

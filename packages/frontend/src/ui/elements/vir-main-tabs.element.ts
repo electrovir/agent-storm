@@ -26,7 +26,7 @@ import {
     createSizedIcon,
     LucideCircleIcon,
     LucideMessageCircleQuestionMarkIcon,
-    LucideTriangleAlertIcon,
+    LucideTriangleExclamationPointIcon,
     PopoverAnchor,
     PopoverTrigger,
     renderMenuItemEntries,
@@ -373,7 +373,7 @@ export const VirMainTabs = defineAppElement<{
                                       `
                                     : label,
                                 icon: isPending
-                                    ? createSizedIcon(LucideTriangleAlertIcon, 14)
+                                    ? createSizedIcon(LucideTriangleExclamationPointIcon, 14)
                                     : attention && attentionIcons[attention],
                                 paths: {
                                     path: tab.id,

@@ -8,6 +8,7 @@ export * from './ui/elements/vir-pane-tab-label.element.js';
 export * from './ui/elements/vir-plugin-settings-form.element.js';
 export * from './ui/elements/vir-resize-divider.element.js';
 export * from './ui/elements/vir-settings-row.element.js';
+export * from './ui/elements/vir-sidebar-layout.element.js';
 export * from './ui/elements/vir-sidebar-options-menu.element.js';
 export * from './ui/elements/vir-sidebar-repo-header.element.js';
 export * from './ui/elements/vir-sidebar-search.element.js';

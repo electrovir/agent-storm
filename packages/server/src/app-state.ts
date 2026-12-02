@@ -1,5 +1,5 @@
 import {
-    approvedFolderSettingsShape,
+    decidedFolderSettingsShape,
     GitHubPollingDisableReason,
     notificationShape,
     pluginDecisionRecordShape,
@@ -54,7 +54,11 @@ const appStateShape = defineShape({
         alsoUndefined: true,
     }),
     /** Folder settings files whose commands and code the user approved. */
-    approvedFolderSettings: optionalShape([approvedFolderSettingsShape], {
+    approvedFolderSettings: optionalShape([decidedFolderSettingsShape], {
+        alsoUndefined: true,
+    }),
+    /** Folder settings files the user denied, so they stay ignored without asking again. */
+    deniedFolderSettings: optionalShape([decidedFolderSettingsShape], {
         alsoUndefined: true,
     }),
     /** Every device that turned on push notifications. */

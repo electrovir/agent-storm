@@ -16,7 +16,13 @@ self.addEventListener('push', (event) => {
     const paths = Array.isArray(notification.paths) ? notification.paths : [];
     event.waitUntil(
         self.registration.showNotification(notification.title || 'agent-storm', {
-            body: notification.body || '',
+            body: [
+                notification.reason,
+                notification.body,
+                notification.folderName,
+            ]
+                .filter(Boolean)
+                .join('\n'),
             icon: '/web-app-manifest-192x192.png',
             /** One notification per route: a newer one about the same thread replaces the older. */
             tag: paths.length ? JSON.stringify(paths) : notification.id,

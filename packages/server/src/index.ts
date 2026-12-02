@@ -59,6 +59,7 @@ import {
     tabLayoutSaveEndpoint,
     touchRepoEndpoint,
     uiLayoutEndpoint,
+    unhideRepoEndpoint,
     updateCheckEndpoint,
     updateUserEndpoint,
     userInputEndpoint,
@@ -130,7 +131,8 @@ import {
     startFolderInfoRefreshLoop,
 } from './folder-info.js';
 import {
-    loadFolderSettingsApprovals,
+    hasUnapprovedFolderSettings,
+    loadFolderSettingsDecisions,
     openFolderSettingsFile,
     readFolderSettingsFiles,
     saveFolderSettingsApproval,
@@ -152,6 +154,7 @@ import {
     setNotificationSocket,
 } from './notifications.js';
 import {
+    finishEditedNotificationsStep,
     finishOnboardingSteps,
     migrateOnboardingState,
     refreshOnboardingStatus,
@@ -161,7 +164,7 @@ import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
 import {readPluginWatchMode} from './plugin-folder-hooks.js';
-import {callPluginServer, startPluginServers} from './plugin-servers.js';
+import {callPluginServer, readPluginOnboardingSteps, startPluginServers} from './plugin-servers.js';
 import {
     readActivePluginCode,
     readPlugins,
@@ -186,7 +189,7 @@ import {migrateLegacyConfigFiles} from './settings-migration.js';
 import {
     loadUserSettings,
     patchUserSettings,
-    readUserSettingsRevision,
+    readSettingsRevisions,
     saveUserSettings,
 } from './settings.js';
 import {readTlsOptions} from './tls-options.js';
@@ -592,6 +595,7 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
             settings: requestData,
         });
         const settings = await loadUserSettings(userId);
+        await finishEditedNotificationsStep(settings);
         /** A changed setting has to reach `/folders` before the frontend's next poll. */
         await refreshFolderInfoNow();
         return {
@@ -618,7 +622,7 @@ const folderSettingsImplementation = implementor.implementEndpoint(folderSetting
     async [HttpMethod.Post]({requestData}) {
         const files = await readFolderSettingsFiles({
             folder: normalizePath(requestData.folder),
-            approvals: await loadFolderSettingsApprovals(),
+            ...(await loadFolderSettingsDecisions()),
         });
         return {
             [HttpStatus.Ok]: {
@@ -835,9 +839,17 @@ const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
                 ],
             };
         });
-        /** Re-adding a saved repo stamps it as used, so the hide-inactive filter shows it again. */
+        /**
+         * Re-adding a saved repo stamps it as used and no longer hidden, so the sidebar shows it
+         * again.
+         */
         recordActivity({
             kind: ActivityKind.Repo,
+            path,
+            user: context.user,
+        });
+        forgetActivity({
+            kind: ActivityKind.Hidden,
             path,
             user: context.user,
         });
@@ -908,13 +920,13 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
     async [HttpMethod.Get]({context}) {
         const [
             folders,
-            settingsRevision,
+            settingsRevisions,
             {repos},
             pluginsRevision,
             frontendBuildId,
         ] = await Promise.all([
             runAsUser(context.user, getCachedFolders),
-            readUserSettingsRevision(context.user?.id),
+            readSettingsRevisions(context.user?.id),
             loadAppState(),
             readPluginsRevision(),
             readFrontendBuildId(),
@@ -922,16 +934,21 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
         return {
             [HttpStatus.Ok]: {
                 responseData: {
-                    folders: folders.map((folder) => {
-                        return {
-                            ...folder,
-                            watchMode: readPluginWatchMode({
-                                folder: folder.path,
-                                fallback: folder.watchMode,
-                            }),
-                        };
-                    }),
-                    settingsRevision,
+                    folders: await Promise.all(
+                        folders.map(async (folder) => {
+                            return {
+                                ...folder,
+                                watchMode: readPluginWatchMode({
+                                    folder: folder.path,
+                                    fallback: folder.watchMode,
+                                }),
+                                hasUnapprovedSettings: await hasUnapprovedFolderSettings(
+                                    folder.path,
+                                ),
+                            };
+                        }),
+                    ),
+                    ...settingsRevisions,
                     repos: addRepoActivity({
                         repos,
                         user: context.user,
@@ -985,24 +1002,24 @@ const onboardingImplementation = implementor.implementEndpoint(onboardingEndpoin
     async [HttpMethod.Get]() {
         return {
             [HttpStatus.Ok]: {
-                responseData: await refreshOnboardingStatus(),
+                responseData: await refreshOnboardingStatus(await readPluginOnboardingSteps()),
             },
         };
     },
     async [HttpMethod.Post]({requestData}) {
-        const finishedSteps = await finishOnboardingSteps(requestData.steps);
+        await finishOnboardingSteps(requestData.steps);
         pluginEventSockets.forEach((user, socket) => {
             socket.send({
                 pluginId: coreEventsApi.pluginId,
                 event: 'onboardingFinished' satisfies keyof typeof coreEventsApi.events,
                 data: {
-                    steps: finishedSteps,
+                    steps: requestData.steps,
                 } satisfies typeof coreEventsApi.events.onboardingFinished.runtimeType,
             });
         });
         return {
             [HttpStatus.Ok]: {
-                responseData: await refreshOnboardingStatus(),
+                responseData: await refreshOnboardingStatus(await readPluginOnboardingSteps()),
             },
         };
     },
@@ -1030,7 +1047,7 @@ const startAtLoginImplementation = implementor.implementEndpoint(startAtLoginEnd
         await setStartAtLogin(requestData.isEnabled);
         return {
             [HttpStatus.Ok]: {
-                responseData: await refreshOnboardingStatus(),
+                responseData: await refreshOnboardingStatus(await readPluginOnboardingSteps()),
             },
         };
     },
@@ -1348,6 +1365,11 @@ const touchRepoImplementation = implementor.implementEndpoint(touchRepoEndpoint,
                 path: repoPath,
                 user: context.user,
             });
+            forgetActivity({
+                kind: ActivityKind.Hidden,
+                path: repoPath,
+                user: context.user,
+            });
         }
         return {
             [HttpStatus.Ok]: {
@@ -1363,9 +1385,28 @@ const hideRepoImplementation = implementor.implementEndpoint(hideRepoEndpoint, {
     async [HttpMethod.Post]({requestData, context}) {
         const repoPath = await findOwningRepo(requestData.folder);
         if (repoPath) {
-            /** The sidebar's recency filter treats a repo with no timestamp as hidden. */
+            recordActivity({
+                kind: ActivityKind.Hidden,
+                path: repoPath,
+                user: context.user,
+            });
+        }
+        return {
+            [HttpStatus.Ok]: {
+                responseData: {
+                    ok: true,
+                },
+            },
+        };
+    },
+});
+
+const unhideRepoImplementation = implementor.implementEndpoint(unhideRepoEndpoint, {
+    async [HttpMethod.Post]({requestData, context}) {
+        const repoPath = await findOwningRepo(requestData.folder);
+        if (repoPath) {
             forgetActivity({
-                kind: ActivityKind.Repo,
+                kind: ActivityKind.Hidden,
                 path: repoPath,
                 user: context.user,
             });
@@ -1392,10 +1433,15 @@ const removeRepoImplementation = implementor.implementEndpoint(removeRepoEndpoin
                 repos: state.repos.filter((repo) => repo.path !== folder),
             };
         });
-        forgetActivity({
-            kind: ActivityKind.Repo,
-            path: folder,
-            user: undefined,
+        [
+            ActivityKind.Repo,
+            ActivityKind.Hidden,
+        ].forEach((kind) => {
+            forgetActivity({
+                kind,
+                path: folder,
+                user: undefined,
+            });
         });
         await refreshFolderInfoNow();
         return {
@@ -1621,6 +1667,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         userInputImplementation,
         touchRepoImplementation,
         hideRepoImplementation,
+        unhideRepoImplementation,
         removeRepoImplementation,
         checkPathImplementation,
         createPathImplementation,

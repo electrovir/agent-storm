@@ -23,7 +23,7 @@ import {tracePerfSpan} from 'agent-storm-util';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {assertValidShape} from 'object-shape-tester';
+import {assertValidShape, checkValidShape, defineShape, unknownShape} from 'object-shape-tester';
 import {pluginDataDir, pluginTempDir} from './file-paths.js';
 import {setPluginFolderHooks} from './plugin-folder-hooks.js';
 import {pluginServerHost} from './plugin-server-host.js';
@@ -87,6 +87,17 @@ const pluginServers: {
     sendEvent: undefined,
 };
 
+const serverModuleShape = defineShape({
+    default: unknownShape(),
+});
+
+const serverDefinitionShape = defineShape({
+    api: {
+        pluginId: '',
+    },
+    start: unknownShape(),
+});
+
 async function importPluginServer({
     pluginId,
     serverPath,
@@ -100,14 +111,9 @@ async function importPluginServer({
     const module: unknown = await import(
         `${pathToFileURL(serverPath).href}?serverHash=${serverHash}`
     );
-    const definition =
-        check.isObject(module) && check.hasKey(module, 'default') ? module.default : undefined;
+    const definition = checkValidShape(module, serverModuleShape) ? module.default : undefined;
     if (
-        !check.isObject(definition) ||
-        !check.hasKey(definition, 'api') ||
-        !check.hasKey(definition, 'start') ||
-        !check.isObject(definition.api) ||
-        !check.hasKey(definition.api, 'pluginId') ||
+        !checkValidShape(definition, serverDefinitionShape) ||
         definition.api.pluginId !== pluginId
     ) {
         throw new Error(`Its server entry's default export isn't a server for '${pluginId}'.`);

@@ -7,6 +7,13 @@ import {
 import {fetchApi} from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
 import {HttpMethod} from '@rest-vir/api';
+import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
+
+const pushDataShape = defineShape({
+    paths: optionalShape(unknownShape(), {
+        alsoUndefined: true,
+    }),
+});
 
 /** Whether this device gets push notifications, or why it can't. */
 export enum PushStatus {
@@ -130,7 +137,7 @@ export async function closePushNotifications(paths: ReadonlyArray<string>) {
     (await registration?.getNotifications())
         ?.filter((notification) => {
             return (
-                check.isObject(notification.data) &&
+                checkValidShape(notification.data, pushDataShape) &&
                 check.jsonEquals(notification.data.paths, paths)
             );
         })
@@ -150,7 +157,7 @@ export function startPushNotifications(navigate: (paths: ReadonlyArray<string>) 
     function navigateOnClick(event: MessageEvent<unknown>) {
         const data: unknown = event.data;
         if (
-            check.isObject(data) &&
+            checkValidShape(data, pushDataShape) &&
             'paths' in data &&
             check.isArray(data.paths) &&
             data.paths.every((path) => check.isString(path))

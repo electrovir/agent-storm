@@ -153,23 +153,23 @@ function totalScrollbackBytes(): number {
  * most likely watching, so it is only touched if nothing else remains to give.
  */
 function enforceTotalScrollbackBudget(protectedEntry: PaneEntry): void {
-    if (totalScrollbackBytes() <= maxTotalScrollbackBytes) {
+    let excessBytes = totalScrollbackBytes() - maxTotalScrollbackBytes;
+    if (excessBytes <= 0) {
         return;
     }
     const trimOrder = Array.from(panes.values())
         .filter((entry) => entry !== protectedEntry && entry.scrollbackBytes > 0)
         .sort((first, second) => first.lastOutputAt - second.lastOutputAt);
-    trimOrder.forEach((entry) => {
-        while (
-            entry.scrollbackChunks.length > 0 &&
-            totalScrollbackBytes() > maxTotalScrollbackBytes
-        ) {
-            const dropped = entry.scrollbackChunks.shift();
-            if (dropped) {
-                entry.scrollbackBytes -= dropped.length;
+    for (const entry of trimOrder) {
+        while (entry.scrollbackChunks.length > 0) {
+            const droppedBytes = entry.scrollbackChunks.shift()?.length ?? 0;
+            entry.scrollbackBytes -= droppedBytes;
+            excessBytes -= droppedBytes;
+            if (excessBytes <= 0) {
+                return;
             }
         }
-    });
+    }
 }
 
 function appendScrollback(entry: PaneEntry, data: string): void {

@@ -1,20 +1,17 @@
-import {
-    defineAppElement,
-    sidebarWidth,
-    VirResizeDivider,
-    type Setting,
-} from '@agent-storm/core/frontend';
 import {clamp} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
+import {sidebarWidth, type Setting} from '../../util/local-storage-client.js';
+import {defineAppElement} from '../define-app-element.js';
+import {VirResizeDivider} from './vir-resize-divider.element.js';
 
 /**
  * A resizable sidebar slot beside a stage that takes the default slot, positioned so its children
- * can fill it absolutely. The sidebar isn't shown on mobile.
+ * can fill it absolutely.
  */
 export const VirSidebarLayout = defineAppElement<{
     /** Where the sidebar's width is stored. */
     widthSetting: Readonly<Setting<number>>;
-    isMobile: boolean;
+    isSidebarHidden: boolean;
 }>()({
     tagName: 'vir-sidebar-layout',
     slotNames: [
@@ -55,7 +52,7 @@ export const VirSidebarLayout = defineAppElement<{
         host.style.setProperty('--sidebar-layout-width', `${state.width}px`);
 
         return html`
-            ${inputs.isMobile
+            ${inputs.isSidebarHidden
                 ? nothing
                 : html`
                       <slot class="sidebar" name=${slotNames['vir-sidebar-layout-sidebar']}></slot>

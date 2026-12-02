@@ -3,7 +3,6 @@ import {
     foldersEndpoint,
     settingsEndpoint,
     settingsShape,
-    SidebarSorting,
     updateCheckEndpoint,
 } from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
@@ -17,9 +16,11 @@ import {localStorageClient} from './local-storage-client.js';
 function createListing({
     folderPath,
     settingsRevision,
+    accountSettingsRevision,
 }: Readonly<{
     folderPath: string;
     settingsRevision: number;
+    accountSettingsRevision?: number | undefined;
 }>) {
     return {
         ...foldersEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok].responseData.default,
@@ -31,6 +32,7 @@ function createListing({
         ],
         repos: [],
         settingsRevision,
+        accountSettingsRevision,
     };
 }
 
@@ -44,6 +46,7 @@ describe(createFolderData.name, () => {
         let listing = createListing({
             folderPath: '/initial',
             settingsRevision: 1,
+            accountSettingsRevision: 1,
         });
         let respondWithSettings: () => MaybePromise<Response> = () => {
             return Response.json(settingsShape.default);
@@ -73,6 +76,7 @@ describe(createFolderData.name, () => {
             listing = createListing({
                 folderPath: '/older',
                 settingsRevision: 2,
+                accountSettingsRevision: 1,
             });
             respondWithSettings = () => {
                 settingsRequested.resolve(undefined);
@@ -83,12 +87,13 @@ describe(createFolderData.name, () => {
 
             listing = createListing({
                 folderPath: '/newer',
-                settingsRevision: 3,
+                settingsRevision: 1,
+                accountSettingsRevision: 2,
             });
             respondWithSettings = () => {
                 return Response.json({
                     ...settingsShape.default,
-                    sidebarSorting: SidebarSorting.Status,
+                    onlyShowRecent: true,
                 });
             };
             await folderData.refresh();
@@ -98,14 +103,14 @@ describe(createFolderData.name, () => {
             assert.deepEquals(
                 {
                     paths: [...folderData.value.folderInfo.keys()],
-                    liveSorting: folderData.value.live.settings.sidebarSorting,
-                    savedSorting:
-                        localStorageClient.sidebarSnapshot.read()?.settings.sidebarSorting,
+                    liveHideInactive: folderData.value.live.settings.onlyShowRecent,
+                    savedHideInactive:
+                        localStorageClient.sidebarSnapshot.read()?.settings.onlyShowRecent,
                 },
                 {
                     paths: ['/newer'],
-                    liveSorting: SidebarSorting.Status,
-                    savedSorting: SidebarSorting.Status,
+                    liveHideInactive: true,
+                    savedHideInactive: true,
                 },
             );
         } finally {

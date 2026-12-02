@@ -60,6 +60,7 @@ export const routeAccess: Readonly<
     '/repos/touch': EndpointAccess.AnyUser,
     '/repos/add': EndpointAccess.AnyUser,
     '/repos/hide': EndpointAccess.AnyUser,
+    '/repos/unhide': EndpointAccess.AnyUser,
     '/repos/remove': EndpointAccess.AnyUser,
     '/paths/check': EndpointAccess.AnyUser,
     '/paths/create': EndpointAccess.AnyUser,

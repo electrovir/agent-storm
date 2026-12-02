@@ -1,4 +1,5 @@
 import {assert, waitUntil} from '@augment-vir/assert';
+import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {describe, it} from '@augment-vir/test';
 import {attachHostedProcess, killHostedProcess, listHostedProcessIds} from './process-pool.js';
 
@@ -31,6 +32,14 @@ function spawnNode(script: string) {
         },
     };
 }
+
+const itOnUnix = (
+    {
+        [OperatingSystem.Mac]: it,
+        [OperatingSystem.Linux]: it,
+        [OperatingSystem.Windows]: it.skip,
+    } satisfies Record<OperatingSystem, typeof it.skip>
+)[currentOperatingSystem];
 
 describe(attachHostedProcess.name, () => {
     it('delivers output written while detached to the next attach', async () => {
@@ -109,6 +118,51 @@ describe(attachHostedProcess.name, () => {
                 }),
             );
             assert.strictEquals(second.output.text, '{"id":2,"method":"ask"}\n');
+        } finally {
+            killHostedProcess(processId);
+        }
+    });
+
+    itOnUnix('reports a failed input write and removes the process', async () => {
+        const processId = 'test:closed-stdin';
+        const recording = createRecordingClient();
+        const exitMessages: string[] = [];
+        const attachment = attachHostedProcess({
+            processId,
+            spawnOptions: {
+                command: '/bin/sh',
+                args: [
+                    '-c',
+                    'exec 0<&-\nprintf "ready\\n"\nexec /bin/sleep 5',
+                ],
+                cwd: process.cwd(),
+                env: {},
+            },
+            isJsonRpc: true,
+            client: {
+                ...recording.client,
+                onExit({stderr}) {
+                    exitMessages.push(stderr);
+                },
+            },
+        });
+        try {
+            assert.isDefined(attachment);
+            await waitUntil.isTruthy(() => recording.output.text === 'ready\n');
+            attachment.write(Buffer.from('{"id":1,"method":"request"}\n'));
+            await waitUntil.isLengthAtLeast(1, () => exitMessages);
+            assert.deepEquals(
+                {
+                    exitMessages,
+                    isListed: listHostedProcessIds().includes(processId),
+                },
+                {
+                    exitMessages: [
+                        'Could not write to hosted process. write EPIPE',
+                    ],
+                    isListed: false,
+                },
+            );
         } finally {
             killHostedProcess(processId);
         }

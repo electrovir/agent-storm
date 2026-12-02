@@ -4,12 +4,14 @@ import {
     restartPaneEndpoint,
     toPaneGroupKey,
     type PaneTab,
+    type SharedTabLayout,
 } from '@agent-storm/common';
 import {assertWrap} from '@augment-vir/assert';
 import {
     arrayToObject,
     getEnumValues,
     getObjectTypedValues,
+    getOrSetFromMap,
     typedObjectFromEntries,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
@@ -17,7 +19,7 @@ import {css, html, listen, nothing, repeat} from 'element-vir';
 import {
     createSizedIcon,
     LucideCircleQuestionMarkIcon,
-    LucideTriangleAlertIcon,
+    LucideTriangleExclamationPointIcon,
     tooltip,
     viraThemeByKeys,
     type ViraMenuItemEntry,
@@ -63,6 +65,7 @@ import {VirTabHost, type TabHostNewTabOption, type TabHostTab} from './vir-tab-h
 
 /** The last selection logged per pane group, so each render doesn't log an unchanged one. */
 const loggedSelections = new Map<string, string>();
+const sharedLayoutConsistency = new WeakMap<Readonly<SharedTabLayout>, boolean>();
 
 /** Each extension's state for one pane group, re-rendering the pane group whenever one changes. */
 function startExtensionRuns({
@@ -278,18 +281,22 @@ export const VirPaneGroup = defineAppElement<{
 
         /** A stored layout the reducers can't trust is replaced, as if the folder had none. */
         const isSharedLayoutConsistent = sharedLayout
-            ? isTabLayoutConsistent(sharedLayout)
+            ? getOrSetFromMap(sharedLayoutConsistency, sharedLayout, () => {
+                  return isTabLayoutConsistent(sharedLayout);
+              })
             : undefined;
         const baseLayout = isSharedLayoutConsistent ? uiLayout.getTabLayout(layoutKey) : undefined;
-        const unloadedPaneIds = inputs.context.panes
-            .map((pane) => pane.id)
-            .filter((paneId) => inputs.context.plugins.value.unloadedIds.includes(paneId));
         /** A pane's `defaultPlacement` is in its plugin's code, so a first layout waits on it. */
-        if (!baseLayout && unloadedPaneIds.length) {
-            inputs.context.plugins.requestContributions(unloadedPaneIds);
-            return html`
-                ${errorLine}
-            `;
+        if (!baseLayout) {
+            const unloadedPaneIds = inputs.context.panes
+                .map((pane) => pane.id)
+                .filter((paneId) => inputs.context.plugins.value.unloadedIds.includes(paneId));
+            if (unloadedPaneIds.length) {
+                inputs.context.plugins.requestContributions(unloadedPaneIds);
+                return html`
+                    ${errorLine}
+                `;
+            }
         }
         const initialLayout =
             baseLayout ||
@@ -473,6 +480,7 @@ export const VirPaneGroup = defineAppElement<{
                 displayedTabIds,
                 shownTabIds: state.shownTabIds,
                 prUrl: info?.prUrl || undefined,
+                branchName: info?.branch || undefined,
             });
         });
 
@@ -575,7 +583,7 @@ export const VirPaneGroup = defineAppElement<{
         }>): ViraMenuItemEntry[] {
             return [
                 {
-                    content: 'Rename',
+                    content: 'Rename…',
                     onClick() {
                         const name = promptTabName(label);
                         if (name != undefined) {
@@ -700,7 +708,7 @@ export const VirPaneGroup = defineAppElement<{
                 isAvailable: isAvailable(tab.id),
                 menuEntries: [
                     {
-                        content: 'Rename',
+                        content: 'Rename…',
                         onClick() {
                             const name = promptTabName(label);
                             if (name != undefined) {
@@ -720,6 +728,15 @@ export const VirPaneGroup = defineAppElement<{
                     {
                         content: 'Close',
                         onClick() {
+                            if (
+                                definition.confirmClose?.({
+                                    tabId: tab.id,
+                                    tabState,
+                                    context: inputs.context,
+                                }) === false
+                            ) {
+                                return;
+                            }
                             writeLayout((current) => closeTab(current, tab.id));
                         },
                     },
@@ -749,7 +766,7 @@ export const VirPaneGroup = defineAppElement<{
                     label: html`
                         <${VirPaneTabLabel.assign({
                             label: `${pane.label} (needs approval)`,
-                            icon: createSizedIcon(LucideTriangleAlertIcon, 14),
+                            icon: createSizedIcon(LucideTriangleExclamationPointIcon, 14),
                         })}
                             style=${css`
                                 opacity: 0.6;

@@ -1,8 +1,8 @@
-import {OnboardingStep} from '@agent-storm/common';
+import {NotificationDelivery, OnboardingStep} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {type AppState} from './app-state.js';
-import {filterKnownOnboardingSteps, migrateOnboardingState} from './onboarding.js';
+import {hasNotificationEdits, migrateOnboardingState} from './onboarding.js';
 
 const flagOnboardingSteps = [
     OnboardingStep.Folders,
@@ -59,21 +59,28 @@ describe(migrateOnboardingState.name, () => {
     });
 });
 
-describe(filterKnownOnboardingSteps.name, () => {
-    it('keeps core and running plugin steps and drops everything else', () => {
-        assert.deepEquals(
-            filterKnownOnboardingSteps({
-                steps: [
-                    OnboardingStep.GitHub,
-                    'plugin:step',
-                    'made-up',
-                ],
-                pluginStepIds: ['plugin:step'],
+describe(hasNotificationEdits.name, () => {
+    it('is false for the defaults', () => {
+        assert.isFalse(
+            hasNotificationEdits({
+                muteNotifications: false,
+                notifications: [],
+                folderNotifications: [],
             }),
-            [
-                OnboardingStep.GitHub,
-                'plugin:step',
-            ],
+        );
+    });
+    it('is true for a folder override', () => {
+        assert.isTrue(
+            hasNotificationEdits({
+                folderNotifications: [
+                    {
+                        folder: '/repos/example',
+                        typeId: 'example-type',
+                        delivery: NotificationDelivery.Push,
+                        isEnabled: true,
+                    },
+                ],
+            }),
         );
     });
 });

@@ -7,6 +7,8 @@ import {
     onboardingEndpoint,
     type OnboardingStatus,
     OnboardingStep,
+    type Settings,
+    settingsEndpoint,
     startAtLoginEndpoint,
 } from '@agent-storm/common';
 import {
@@ -28,6 +30,8 @@ import {
     ViraModal,
     viraThemeByKeys,
 } from 'vira';
+import {createBatchedWriter} from '../../util/batched-writer.js';
+import {VirSettingsNotifications} from './vir-settings-notifications.element.js';
 
 /**
  * First-run setup, one screen per step. It opens on its own with the steps the server lists as
@@ -53,6 +57,11 @@ export const VirOnboardingModal = defineAppElement<{
             githubLogin: undefined as GitHubLogin | undefined,
             isBusy: false,
             error: '',
+            /** The notifications step's edits, ahead of the app's next settings poll. */
+            settings: undefined as Settings | undefined,
+            settingsWriter: undefined as
+                | ReturnType<typeof createBatchedWriter<Settings>>
+                | undefined,
             removeFinishedListener: undefined as (() => Promise<void>) | undefined,
         };
     },
@@ -65,6 +74,10 @@ export const VirOnboardingModal = defineAppElement<{
             max-width: 100%;
             box-sizing: border-box;
             color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+
+            &.wide {
+                width: min(760px, calc(100vw - 48px));
+            }
         }
 
         .step-count,
@@ -124,7 +137,7 @@ export const VirOnboardingModal = defineAppElement<{
             }
         }
     `,
-    init({state, updateState}) {
+    init({inputs, state, updateState}) {
         async function loadStatus() {
             try {
                 const status = await fetchApi(onboardingEndpoint, HttpMethod.Get);
@@ -139,6 +152,32 @@ export const VirOnboardingModal = defineAppElement<{
         }
         void loadStatus();
         updateState({
+            settingsWriter: createBatchedWriter<Settings>({
+                delay: {
+                    milliseconds: 400,
+                },
+                read() {
+                    return fetchApi(settingsEndpoint, HttpMethod.Get);
+                },
+                write(requestData) {
+                    return fetchApi(settingsEndpoint, HttpMethod.Put, {
+                        requestData,
+                    });
+                },
+                async onSaved({saved, pending}) {
+                    updateState({
+                        settings: pending.reduce((value: Settings, update) => update(value), saved),
+                        /** Saving a notification change finishes the step, turning Skip into Next. */
+                        status: await fetchApi(onboardingEndpoint, HttpMethod.Get),
+                    });
+                    await inputs.context.folderData.refresh();
+                },
+                onError(error) {
+                    updateState({
+                        error: extractErrorMessage(error),
+                    });
+                },
+            }),
             /** So setup closed in one window doesn't stay open, asking again, in the others. */
             removeFinishedListener: createPluginApiClient(coreEventsApi).listen(
                 'onboardingFinished',
@@ -417,6 +456,41 @@ export const VirOnboardingModal = defineAppElement<{
                     `;
                 },
             },
+            [OnboardingStep.Notifications]: {
+                title: 'Notifications',
+                render() {
+                    const settings =
+                        state.settings || inputs.context.folderData.value.live?.settings;
+                    return html`
+                        <p>
+                            Pick which notifications show and how. You can change these later in
+                            Settings.
+                        </p>
+                        ${settings
+                            ? html`
+                                  <${VirSettingsNotifications.assign({
+                                      settings,
+                                      folderInfo: inputs.context.folderData.value.folderInfo,
+                                      notificationTypes: inputs.context.notificationTypes,
+                                      plugins: inputs.context.plugins.value.runningPlugins,
+                                  })}
+                                      ${listen(
+                                          VirSettingsNotifications.events.settingsChange,
+                                          (event) => {
+                                              updateState({
+                                                  settings: event.detail(settings),
+                                              });
+                                              state.settingsWriter?.add(event.detail);
+                                          },
+                                      )}
+                                  ></${VirSettingsNotifications}>
+                              `
+                            : html`
+                                  <span class="muted">Loading settings…</span>
+                              `}
+                    `;
+                },
+            },
         };
 
         /**
@@ -468,6 +542,7 @@ export const VirOnboardingModal = defineAppElement<{
 
         async function finish() {
             await runAction(async () => {
+                await state.settingsWriter?.flush();
                 const updatedStatus = await fetchApi(onboardingEndpoint, HttpMethod.Post, {
                     requestData: {
                         steps: steps.map((shownStep) => shownStep.id),
@@ -497,7 +572,7 @@ export const VirOnboardingModal = defineAppElement<{
                     });
                 })}
             >
-                <div class="body">
+                <div class="body ${step.id === OnboardingStep.Notifications ? 'wide' : ''}">
                     <span class="step-count">Step ${state.stepIndex + 1} of ${steps.length}</span>
                     <h3>${step.title}</h3>
                     ${step.render(isStepDone)}
