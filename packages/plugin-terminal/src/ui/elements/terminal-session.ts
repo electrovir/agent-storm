@@ -133,14 +133,25 @@ async function createTerminal({
          * together.
          */
         wordSeparator: ' \t\n()[]{}\'",:;/\\<>`=-#*',
+        /**
+         * OSC 8 hyperlinks (Claude Code prints its links this way) open only when `clickableLinks`
+         * is on, and then without the `confirm()` xterm's default handler asks first.
+         */
+        linkHandler: {
+            activate(event, uri) {
+                if (clickableLinks) {
+                    window.open(uri, '_blank', 'noopener');
+                }
+            },
+        },
     });
     const fitAddon = new FitAddon();
     terminal.loadAddon(fitAddon);
     /**
      * `WebLinksAddon` is what makes URLs in terminal output ctrl-clickable / tappable and opens
-     * them in a new tab. Gated behind `terminalClickableLinks` so users on touch devices (where
-     * accidental taps fire links) or those who never want auto- opening can disable it via the
-     * settings modal.
+     * them in a new tab. Gated behind `clickableLinks` so users on touch devices (where accidental
+     * taps fire links) or those who never want auto- opening can disable it via the settings
+     * modal.
      */
     if (clickableLinks) {
         terminal.loadAddon(new WebLinksAddon());

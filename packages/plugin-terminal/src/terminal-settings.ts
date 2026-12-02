@@ -5,7 +5,7 @@ export const terminalSettings = definePluginSettings({
         kind: PluginSettingKind.Boolean,
         label: 'Clickable terminal links',
         description:
-            "When on, URLs that appear in terminal output are auto-detected and clicking them opens the link in a new browser tab. Turn off if accidental link clicks (e.g. from terminal selections or stray taps) are opening pages you didn't intend.",
-        default: true,
+            'When on, clicking a link in terminal output (a detected URL or a hyperlink an app like Claude Code prints) opens it in a new browser tab. When off, links do nothing.',
+        default: false,
     },
 });
