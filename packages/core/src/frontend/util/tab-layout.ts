@@ -1005,8 +1005,8 @@ export function splitTabLayout(layout: Readonly<TabLayout>) {
 
 /**
  * `layout` as a starting point for new pane groups: the same groups and splits, without terminal
- * tabs (which need sessions of their own), any tab's state, or the selection. A group the terminal
- * tabs leave empty closes.
+ * tabs (which need sessions of their own), any tab's state, the selection, or the name of the
+ * layout it was set to. A group the terminal tabs leave empty closes.
  */
 export function toTabLayoutTemplate(layout: Readonly<TabLayout>): SharedTabLayout {
     const withoutSessions = getObjectTypedValues(layout.tabs)
@@ -1014,7 +1014,9 @@ export function toTabLayoutTemplate(layout: Readonly<TabLayout>): SharedTabLayou
         .reduce((current: Readonly<TabLayout>, tab) => closeTab(current, tab.id), layout);
     const {shared} = splitTabLayout(withoutSessions);
     return {
-        ...shared,
+        ...omitObjectKeys(shared, [
+            'layoutName',
+        ]),
         tabs: mapObjectValues(shared.tabs, (tabId, tab) => {
             return omitObjectKeys(tab, [
                 'state',

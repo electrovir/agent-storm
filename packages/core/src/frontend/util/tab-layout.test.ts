@@ -966,7 +966,10 @@ describe(`${closeTab.name} in a nested split`, () => {
 
 describe(toTabLayoutTemplate.name, () => {
     it('keeps groups, splits, and names, and drops terminals, state, and selection', () => {
-        const template = toTabLayoutTemplate(createTemplateSource());
+        const template = toTabLayoutTemplate({
+            ...createTemplateSource(),
+            layoutName: 'Build',
+        });
 
         assert.isTrue(isTabLayoutConsistent(template));
         assert.deepEquals(
@@ -989,6 +992,7 @@ describe(toTabLayoutTemplate.name, () => {
             name: 'Notes',
         });
         assert.isFalse('activeGroupId' in template);
+        assert.isFalse('layoutName' in template);
     });
 
     it('closes a group that held only terminals', () => {

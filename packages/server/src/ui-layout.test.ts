@@ -13,7 +13,9 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {changeAppLayout, loadUiLayout, saveDefaultTabLayout} = await import('./ui-layout.js');
+const {changeAppLayout, loadUiLayout, saveNamedTabLayout, saveTabLayoutChoice} = await import(
+    './ui-layout.js'
+);
 
 describe(loadUiLayout.name, () => {
     it('loads the layout a save made while another load was reading', async () => {
@@ -35,7 +37,7 @@ describe(loadUiLayout.name, () => {
     });
 });
 
-describe(saveDefaultTabLayout.name, () => {
+describe(saveNamedTabLayout.name, () => {
     const layout = {
         tabs: {
             chat: {
@@ -55,18 +57,45 @@ describe(saveDefaultTabLayout.name, () => {
         nextNodeId: 1,
     };
 
-    it('saves a default tab layout and removes it again', async () => {
-        await saveDefaultTabLayout({
-            key: 'new-thread',
+    it('saves a named layout, and deleting it removes every choice of it', async () => {
+        await saveNamedTabLayout({
+            name: 'Build',
             layout,
         });
-        assert.deepEquals((await loadUiLayout()).defaultTabLayouts, {
-            'new-thread': layout,
+        await saveNamedTabLayout({
+            name: 'Review',
+            layout,
+        });
+        await saveTabLayoutChoice({
+            key: 'new-thread',
+            name: 'Build',
+        });
+        await saveTabLayoutChoice({
+            key: 'new-review',
+            name: 'Review',
+        });
+        assert.deepEquals((await loadUiLayout()).namedTabLayouts, {
+            Build: layout,
+            Review: layout,
         });
 
-        await saveDefaultTabLayout({
-            key: 'new-thread',
+        await saveNamedTabLayout({
+            name: 'Build',
         });
-        assert.deepEquals((await loadUiLayout()).defaultTabLayouts, {});
+        const loaded = await loadUiLayout();
+        assert.deepEquals(Object.keys(loaded.namedTabLayouts), [
+            'Review',
+        ]);
+        assert.deepEquals(loaded.tabLayoutChoices, {
+            'new-review': 'Review',
+        });
+    });
+
+    it('removes a choice saved with an empty name', async () => {
+        await saveTabLayoutChoice({
+            key: 'new-review',
+            name: '',
+        });
+        assert.deepEquals((await loadUiLayout()).tabLayoutChoices, {});
     });
 });

@@ -11,7 +11,7 @@ import {describe, it} from '@augment-vir/test';
 import {
     createThreadLayoutFromTemplate,
     defaultThreadLayoutKey,
-    findThreadLayoutTemplate,
+    findThreadLayoutName,
     toGroupName,
     toGroupThreadLayoutKey,
 } from './default-thread-layout.js';
@@ -56,7 +56,10 @@ describe(createThreadLayoutFromTemplate.name, () => {
         const layout = createThreadLayoutFromTemplate({
             template,
             threadId: 'new-thread',
+            layoutName: 'Build',
         });
+
+        assert.strictEquals(layout.layoutName, 'Build');
 
         assert.deepEquals(listChatThreadIds(layout), [
             'new-thread',
@@ -78,6 +81,7 @@ describe(createThreadLayoutFromTemplate.name, () => {
                 ]),
             ),
             threadId: 'new-thread',
+            layoutName: 'Build',
         });
 
         assert.deepEquals(listChatThreadIds(layout), [
@@ -86,14 +90,14 @@ describe(createThreadLayoutFromTemplate.name, () => {
     });
 });
 
-describe(findThreadLayoutTemplate.name, () => {
+describe(findThreadLayoutName.name, () => {
     const workGroup = '/repos/app.work';
     const quickGroup = '/repos/app.quick';
 
     function findFor(repoPath: string, templates: Readonly<Record<string, string>>) {
-        return findThreadLayoutTemplate({
+        return findThreadLayoutName({
             repoPath,
-            readTemplate(key) {
+            readChoice(key) {
                 return templates[key];
             },
         });

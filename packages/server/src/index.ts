@@ -18,7 +18,6 @@ import {
     coreEventsApi,
     createPathEndpoint,
     createUserEndpoint,
-    defaultTabLayoutSaveEndpoint,
     deleteUserEndpoint,
     foldersEndpoint,
     folderSettingsApprovalEndpoint,
@@ -28,6 +27,7 @@ import {
     hideRepoEndpoint,
     installUpdateEndpoint,
     isOwnedByUser,
+    namedTabLayoutSaveEndpoint,
     notificationsWebSocket,
     onboardingEndpoint,
     paneInputEndpoint,
@@ -57,6 +57,7 @@ import {
     settingsEndpoint,
     startAtLoginEndpoint,
     switchUpdateEndpoint,
+    tabLayoutChoiceSaveEndpoint,
     tabLayoutSaveEndpoint,
     touchRepoEndpoint,
     uiLayoutEndpoint,
@@ -198,9 +199,10 @@ import {
     pruneFolderStates,
     readUiLayoutRevision,
     saveActivityBar,
-    saveDefaultTabLayout,
+    saveNamedTabLayout,
     saveRememberedSelection,
     saveTabLayout,
+    saveTabLayoutChoice,
 } from './ui-layout.js';
 import {getUpdateStatus, startUpdateInstall, switchToPreparedUpdate} from './update-check.js';
 import {recordUserInput} from './user-input.js';
@@ -904,13 +906,23 @@ const activityBarSaveImplementation = implementor.implementEndpoint(activityBarS
     },
 });
 
-const defaultTabLayoutSaveImplementation = implementor.implementEndpoint(
-    defaultTabLayoutSaveEndpoint,
+const namedTabLayoutSaveImplementation = implementor.implementEndpoint(namedTabLayoutSaveEndpoint, {
+    async [HttpMethod.Put]({requestData}) {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: await saveNamedTabLayout(requestData),
+            },
+        };
+    },
+});
+
+const tabLayoutChoiceSaveImplementation = implementor.implementEndpoint(
+    tabLayoutChoiceSaveEndpoint,
     {
         async [HttpMethod.Put]({requestData}) {
             return {
                 [HttpStatus.Ok]: {
-                    responseData: await saveDefaultTabLayout(requestData),
+                    responseData: await saveTabLayoutChoice(requestData),
                 },
             };
         },
@@ -1655,7 +1667,8 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         tabLayoutSaveImplementation,
         activityBarSaveImplementation,
         rememberedSelectionSaveImplementation,
-        defaultTabLayoutSaveImplementation,
+        namedTabLayoutSaveImplementation,
+        tabLayoutChoiceSaveImplementation,
         foldersImplementation,
         updateCheckImplementation,
         installUpdateImplementation,

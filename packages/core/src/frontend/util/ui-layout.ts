@@ -1,8 +1,9 @@
 import {
     activityBarSaveEndpoint,
-    defaultTabLayoutSaveEndpoint,
+    namedTabLayoutSaveEndpoint,
     parsePaneGroupKey,
     rememberedSelectionSaveEndpoint,
+    tabLayoutChoiceSaveEndpoint,
     tabLayoutSaveEndpoint,
     uiLayoutEndpoint,
     type SharedTabLayout,
@@ -191,7 +192,8 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                         mainTabOrder: [],
                         enabledActivities: {},
                         rememberedSelections: {},
-                        defaultTabLayouts: {},
+                        namedTabLayouts: {},
+                        tabLayoutChoices: {},
                     },
                     'load fallback',
                 );
@@ -456,22 +458,28 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
             });
         },
         /**
-         * The layout saved under `key` for new pane groups to start from, as made by
-         * {@link toTabLayoutTemplate}. Undefined when none is saved or the saved one is broken.
+         * The layout saved as `name`, as made by {@link toTabLayoutTemplate}. Undefined when none is
+         * saved or the saved one is broken.
          */
-        getDefaultTabLayout(key: string) {
-            const template = observable.value.layout?.defaultTabLayouts[key];
+        getNamedTabLayout(name: string) {
+            const template = observable.value.layout?.namedTabLayouts[name];
             return template && isTabLayoutConsistent(template) ? template : undefined;
         },
+        /** The names of the saved layouts, in alphabetical order. */
+        listNamedTabLayoutNames() {
+            return Object.keys(observable.value.layout?.namedTabLayouts || {}).toSorted(
+                (nameA, nameB) => nameA.localeCompare(nameB),
+            );
+        },
         /**
-         * Saves `layout`, without its terminal tabs or any tab's state, as the layout new pane
-         * groups under `key` start from. `undefined` removes it, going back to the built-in one.
+         * Saves `layout`, without its terminal tabs or any tab's state, as `name`. `undefined`
+         * deletes `name`, along with every choice of it.
          */
-        setDefaultTabLayout({
-            key,
+        setNamedTabLayout({
+            name,
             layout,
         }: Readonly<{
-            key: string;
+            name: string;
             layout: Readonly<TabLayout> | undefined;
         }>) {
             const current = observable.value.layout;
@@ -480,24 +488,75 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
             }
             const template = layout && toTabLayoutTemplate(layout);
             setLayout(
+                template
+                    ? {
+                          ...current,
+                          namedTabLayouts: {
+                              ...current.namedTabLayouts,
+                              [name]: template,
+                          },
+                      }
+                    : {
+                          ...current,
+                          namedTabLayouts: omitObjectKeys(current.namedTabLayouts, [
+                              name,
+                          ]),
+                          tabLayoutChoices: Object.fromEntries(
+                              Object.entries(current.tabLayoutChoices).filter(
+                                  ([
+                                      ,
+                                      choice,
+                                  ]) => choice !== name,
+                              ),
+                          ),
+                      },
+                'setNamedTabLayout',
+            );
+            void save(() => {
+                return fetchApi(namedTabLayoutSaveEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        name,
+                        layout: template,
+                    },
+                });
+            });
+        },
+        /** The named layout `key` starts new pane groups from, while that layout is saved. */
+        getTabLayoutChoice(key: string) {
+            const name = observable.value.layout?.tabLayoutChoices[key];
+            return name && observable.value.layout?.namedTabLayouts[name] ? name : undefined;
+        },
+        /** Chooses the named layout `key` starts new pane groups from. An empty `name` removes it. */
+        setTabLayoutChoice({
+            key,
+            name,
+        }: Readonly<{
+            key: string;
+            name: string;
+        }>) {
+            const current = observable.value.layout;
+            if (!current || (current.tabLayoutChoices[key] || '') === name) {
+                return;
+            }
+            setLayout(
                 {
                     ...current,
-                    defaultTabLayouts: template
+                    tabLayoutChoices: name
                         ? {
-                              ...current.defaultTabLayouts,
-                              [key]: template,
+                              ...current.tabLayoutChoices,
+                              [key]: name,
                           }
-                        : omitObjectKeys(current.defaultTabLayouts, [
+                        : omitObjectKeys(current.tabLayoutChoices, [
                               key,
                           ]),
                 },
-                'setDefaultTabLayout',
+                'setTabLayoutChoice',
             );
             void save(() => {
-                return fetchApi(defaultTabLayoutSaveEndpoint, HttpMethod.Put, {
+                return fetchApi(tabLayoutChoiceSaveEndpoint, HttpMethod.Put, {
                     requestData: {
                         key,
-                        layout: template,
+                        name,
                     },
                 });
             });

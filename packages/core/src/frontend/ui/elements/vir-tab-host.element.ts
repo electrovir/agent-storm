@@ -10,6 +10,7 @@ import {extractEventTarget} from '@augment-vir/web';
 import {convertDuration} from 'date-vir';
 import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
 import {
+    LucideLayoutDashboardIcon,
     LucidePanelRightIcon,
     LucidePlusIcon,
     PopoverAnchor,
@@ -44,6 +45,7 @@ import {
 import {
     findDisplayedTabId,
     findMobileDisplayedTabId,
+    listGroupIds,
     listTabIds,
     moveTab,
     resizeSplit,
@@ -222,6 +224,8 @@ export const VirTabHost = defineAppElement<{
     tabs: Readonly<Record<string, Readonly<TabHostTab>>>;
     newTabOptions: ReadonlyArray<Readonly<TabHostNewTabOption>>;
     isMobile: boolean;
+    /** The menu of a layout button beside the first group's tabs. No button when empty. */
+    layoutMenuEntries?: ReadonlyArray<ViraMenuItemEntry> | undefined;
 }>()({
     tagName: 'vir-tab-host',
     events: {
@@ -826,6 +830,25 @@ export const VirTabHost = defineAppElement<{
                         </${ViraMenuTrigger}>
                     </div>
                     <div class="strip-actions">
+                        ${inputs.layoutMenuEntries?.length &&
+                        (!groupId || groupId === listGroupIds(inputs.layout)[0])
+                            ? html`
+                                  <${ViraMenuTrigger.assign({})}>
+                                      <${ViraButton.assign({
+                                          buttonSize: ViraSize.Small,
+                                          buttonEmphasis: ViraEmphasis.Subtle,
+                                          color: ViraColorVariant.Neutral,
+                                          icon: LucideLayoutDashboardIcon,
+                                      })}
+                                          slot=${ViraMenuTrigger.slotNames[
+                                              'vira-menu-trigger-trigger'
+                                          ]}
+                                          ${tooltip('Layouts')}
+                                      ></${ViraButton}>
+                                      ${renderMenuItemEntries(inputs.layoutMenuEntries)}
+                                  </${ViraMenuTrigger}>
+                              `
+                            : nothing}
                         <${ViraMenuTrigger.assign({})}>
                             <${ViraButton.assign({
                                 buttonSize: ViraSize.Small,

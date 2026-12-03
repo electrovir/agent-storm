@@ -8,6 +8,7 @@ import {
 } from '@agent-storm/common';
 import {type PaneGroupState} from '@agent-storm/core/server';
 import {
+    getObjectTypedEntries,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
@@ -42,10 +43,19 @@ const appLayoutShape = defineShape({
             alsoUndefined: true,
         },
     ),
-    defaultTabLayouts: optionalShape(
+    namedTabLayouts: optionalShape(
         recordShape({
             keys: '',
             values: sharedTabLayoutShape,
+        }),
+        {
+            alsoUndefined: true,
+        },
+    ),
+    tabLayoutChoices: optionalShape(
+        recordShape({
+            keys: '',
+            values: '',
         }),
         {
             alsoUndefined: true,
@@ -138,7 +148,8 @@ export async function readAppLayout() {
         mainTabOrder: appLayout?.mainTabOrder || [],
         enabledActivities: appLayout?.enabledActivities || {},
         rememberedSelections: appLayout?.rememberedSelections || {},
-        defaultTabLayouts: appLayout?.defaultTabLayouts || {},
+        namedTabLayouts: appLayout?.namedTabLayouts || {},
+        tabLayoutChoices: appLayout?.tabLayoutChoices || {},
     };
 }
 
@@ -319,22 +330,54 @@ export async function saveRememberedSelection({
     });
 }
 
-/** An omitted `layout` removes `key`'s default tab layout. */
-export async function saveDefaultTabLayout({
-    key,
+/** An omitted `layout` deletes the layout named `name`, along with every choice of it. */
+export async function saveNamedTabLayout({
+    name,
     layout,
 }: Readonly<{
-    key: string;
+    name: string;
     layout?: Readonly<SharedTabLayout> | undefined;
 }>) {
     return await changeAppLayout((existing) => {
+        return layout
+            ? {
+                  namedTabLayouts: {
+                      ...existing.namedTabLayouts,
+                      [name]: layout,
+                  },
+              }
+            : {
+                  namedTabLayouts: omitObjectKeys(existing.namedTabLayouts, [
+                      name,
+                  ]),
+                  tabLayoutChoices: typedObjectFromEntries(
+                      getObjectTypedEntries(existing.tabLayoutChoices).filter(
+                          ([
+                              ,
+                              choice,
+                          ]) => choice !== name,
+                      ),
+                  ),
+              };
+    });
+}
+
+/** An empty `name` removes `key`'s choice. */
+export async function saveTabLayoutChoice({
+    key,
+    name,
+}: Readonly<{
+    key: string;
+    name: string;
+}>) {
+    return await changeAppLayout((existing) => {
         return {
-            defaultTabLayouts: layout
+            tabLayoutChoices: name
                 ? {
-                      ...existing.defaultTabLayouts,
-                      [key]: layout,
+                      ...existing.tabLayoutChoices,
+                      [key]: name,
                   }
-                : omitObjectKeys(existing.defaultTabLayouts, [
+                : omitObjectKeys(existing.tabLayoutChoices, [
                       key,
                   ]),
         };
