@@ -16,7 +16,7 @@ import {
     isLoginItemInstalled,
     removeLoginItem,
 } from './launcher/login-item.js';
-import {type readPluginOnboardingSteps} from './plugin-servers.js';
+import {readPluginOnboardingSteps} from './plugin-servers.js';
 import {launcherOriginEnvVar, releaseBuild} from './release-build.js';
 import {loadSettings} from './settings.js';
 
@@ -120,7 +120,7 @@ const onboardingStepChecks: Readonly<
 
 type OnboardingFacts = Omit<OnboardingStatus, 'pendingSteps'> & {
     appState: AppState;
-    /** Undefined when the settings file can't be read. */
+    /** Settings for a pending notifications step, when readable. */
     settings: Settings | undefined;
 };
 
@@ -154,49 +154,57 @@ export async function finishEditedNotificationsStep(settings: Readonly<Settings>
  * finished, so undoing it later (such as turning off start at login in Settings) doesn't open setup
  * again.
  */
-export async function refreshOnboardingStatus(
-    pluginSteps: Awaited<ReturnType<typeof readPluginOnboardingSteps>>,
-): Promise<OnboardingStatus> {
+export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
+    const pluginStepsRead = readPluginOnboardingSteps();
+    const isStartAtLoginAvailable = canStartAtLogin();
+    const appStateRead = loadAppState();
     const [
         appState,
         isGitHubConnected,
-        isLoginItemPresent,
+        isStartAtLoginEnabled,
         settings,
+        pluginSteps,
     ] = await Promise.all([
-        loadAppState(),
+        appStateRead,
         isGhAvailable(),
-        isLoginItemInstalled(),
-        loadSettings().catch(() => undefined),
+        isStartAtLoginAvailable && isLoginItemInstalled(),
+        appStateRead.then(async ({finishedOnboardingSteps}) => {
+            return finishedOnboardingSteps?.includes(OnboardingStep.Notifications)
+                ? undefined
+                : await loadSettings().catch(() => undefined);
+        }),
+        pluginStepsRead,
     ]);
     const facts: OnboardingFacts = {
         appState,
         settings,
         isGitHubConnected,
-        canStartAtLogin: canStartAtLogin(),
-        isStartAtLoginEnabled: canStartAtLogin() && isLoginItemPresent,
+        canStartAtLogin: isStartAtLoginAvailable,
+        isStartAtLoginEnabled,
     };
-    const checkedSteps = await Promise.all(
-        [
-            ...getEnumValues(OnboardingStep)
-                .filter((step) => onboardingStepChecks[step].isAvailable(facts))
-                .map((step) => {
-                    return {
-                        id: step,
-                        isDone() {
-                            return onboardingStepChecks[step].isDone(facts);
-                        },
-                    };
-                }),
-            ...pluginSteps,
-        ]
-            .filter((step) => !appState.finishedOnboardingSteps?.includes(step.id))
-            .map(async (step) => {
-                return {
-                    id: step.id,
-                    isDone: await step.isDone(),
-                };
-            }),
-    );
+    const finishedStepIds = new Set(appState.finishedOnboardingSteps);
+    const checkedCoreSteps = getEnumValues(OnboardingStep)
+        .filter((id) => !finishedStepIds.has(id) && onboardingStepChecks[id].isAvailable(facts))
+        .map((id) => {
+            return {
+                id,
+                isDone: onboardingStepChecks[id].isDone(facts),
+            };
+        });
+    const unfinishedPluginSteps = pluginSteps.filter(({id}) => !finishedStepIds.has(id));
+    const checkedSteps = unfinishedPluginSteps.length
+        ? [
+              ...checkedCoreSteps,
+              ...(await Promise.all(
+                  unfinishedPluginSteps.map(async (step) => {
+                      return {
+                          id: step.id,
+                          isDone: await step.isDone(),
+                      };
+                  }),
+              )),
+          ]
+        : checkedCoreSteps;
     const doneSteps = checkedSteps.filter((step) => step.isDone).map((step) => step.id);
     if (doneSteps.length) {
         await finishOnboardingSteps(doneSteps);

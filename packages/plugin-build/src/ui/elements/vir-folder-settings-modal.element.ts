@@ -36,8 +36,6 @@ const approvalLabels: Readonly<Record<FolderSettingsApproval, string>> = {
     [FolderSettingsApproval.NotNeeded]:
         'Applies without approval, since nothing in it runs commands or code.',
     [FolderSettingsApproval.NeedsApproval]: 'Waits on your approval.',
-    [FolderSettingsApproval.Changed]:
-        'Changed since you approved it, so it waits on your approval again.',
     [FolderSettingsApproval.Approved]: 'Approved.',
     [FolderSettingsApproval.Denied]: 'Denied, so it stays ignored until its text changes.',
 };

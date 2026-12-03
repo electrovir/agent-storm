@@ -1,6 +1,6 @@
 import {check, waitUntil} from '@augment-vir/assert';
 import {getObjectTypedEntries} from '@augment-vir/common';
-import {readFileIfExists} from '@augment-vir/node';
+import {doesPathContain, readFileIfExists} from '@augment-vir/node';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdir, rm, stat} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
@@ -24,6 +24,19 @@ import {userDataDir} from './user-data-paths.js';
  * @category Internal
  */
 export const manualReviewSkillDir = resolve(userDataDir, 'manual-review');
+
+/**
+ * Whether `folder` is in a folder a PR is reviewed in, whether `/manual-review here` or the Review
+ * tab made it.
+ *
+ * @category Internal
+ */
+export function isReviewFolder(folder: string) {
+    return doesPathContain({
+        potentialParentPath: manualReviewSkillDir,
+        potentialChildPath: folder,
+    });
+}
 
 /**
  * Written by the manual-review skill, keyed by `<owner>/<repo>` then head branch.

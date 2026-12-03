@@ -131,10 +131,9 @@ import {
     startFolderInfoRefreshLoop,
 } from './folder-info.js';
 import {
-    hasUnapprovedFolderSettings,
-    loadFolderSettingsDecisions,
     openFolderSettingsFile,
     readFolderSettingsFiles,
+    readFoldersWithSettingsApproval,
     saveFolderSettingsApproval,
 } from './folder-settings.js';
 import {readFrontendBuildId} from './frontend-build-id.js';
@@ -164,7 +163,7 @@ import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
 import {readPluginWatchMode} from './plugin-folder-hooks.js';
-import {callPluginServer, readPluginOnboardingSteps, startPluginServers} from './plugin-servers.js';
+import {callPluginServer, startPluginServers} from './plugin-servers.js';
 import {
     readActivePluginCode,
     readPlugins,
@@ -622,7 +621,6 @@ const folderSettingsImplementation = implementor.implementEndpoint(folderSetting
     async [HttpMethod.Post]({requestData}) {
         const files = await readFolderSettingsFiles({
             folder: normalizePath(requestData.folder),
-            ...(await loadFolderSettingsDecisions()),
         });
         return {
             [HttpStatus.Ok]: {
@@ -726,11 +724,12 @@ const pluginCallImplementation = implementor.implementEndpoint(pluginCallEndpoin
                 },
             };
         } finally {
-            await logPluginCallDebug({
+            /** The plugin's response doesn't wait on debug logging, and its failures are ignored. */
+            void logPluginCallDebug({
                 pluginId: requestData.pluginId,
                 call: requestData.call,
                 startedAt,
-            });
+            }).catch(() => undefined);
         }
     },
 });
@@ -919,13 +918,13 @@ const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
 const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
     async [HttpMethod.Get]({context}) {
         const [
-            folders,
+            foldersWithSettings,
             settingsRevisions,
             {repos},
             pluginsRevision,
             frontendBuildId,
         ] = await Promise.all([
-            runAsUser(context.user, getCachedFolders),
+            runAsUser(context.user, getCachedFolders).then(readFoldersWithSettingsApproval),
             readSettingsRevisions(context.user?.id),
             loadAppState(),
             readPluginsRevision(),
@@ -934,20 +933,16 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
         return {
             [HttpStatus.Ok]: {
                 responseData: {
-                    folders: await Promise.all(
-                        folders.map(async (folder) => {
-                            return {
-                                ...folder,
-                                watchMode: readPluginWatchMode({
-                                    folder: folder.path,
-                                    fallback: folder.watchMode,
-                                }),
-                                hasUnapprovedSettings: await hasUnapprovedFolderSettings(
-                                    folder.path,
-                                ),
-                            };
-                        }),
-                    ),
+                    folders: foldersWithSettings.map(({folder, hasUnapprovedSettings}) => {
+                        return {
+                            ...folder,
+                            watchMode: readPluginWatchMode({
+                                folder: folder.path,
+                                fallback: folder.watchMode,
+                            }),
+                            hasUnapprovedSettings,
+                        };
+                    }),
                     ...settingsRevisions,
                     repos: addRepoActivity({
                         repos,
@@ -1002,7 +997,7 @@ const onboardingImplementation = implementor.implementEndpoint(onboardingEndpoin
     async [HttpMethod.Get]() {
         return {
             [HttpStatus.Ok]: {
-                responseData: await refreshOnboardingStatus(await readPluginOnboardingSteps()),
+                responseData: await refreshOnboardingStatus(),
             },
         };
     },
@@ -1019,7 +1014,7 @@ const onboardingImplementation = implementor.implementEndpoint(onboardingEndpoin
         });
         return {
             [HttpStatus.Ok]: {
-                responseData: await refreshOnboardingStatus(await readPluginOnboardingSteps()),
+                responseData: await refreshOnboardingStatus(),
             },
         };
     },
@@ -1047,7 +1042,7 @@ const startAtLoginImplementation = implementor.implementEndpoint(startAtLoginEnd
         await setStartAtLogin(requestData.isEnabled);
         return {
             [HttpStatus.Ok]: {
-                responseData: await refreshOnboardingStatus(await readPluginOnboardingSteps()),
+                responseData: await refreshOnboardingStatus(),
             },
         };
     },

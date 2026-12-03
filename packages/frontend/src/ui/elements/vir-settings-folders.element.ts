@@ -22,7 +22,6 @@ import {ViraButton, ViraColorVariant, ViraDropdown, ViraEmphasis, ViraInput, Vir
 const approvalLabels: Readonly<Record<FolderSettingsApproval, string>> = {
     [FolderSettingsApproval.NotNeeded]: '',
     [FolderSettingsApproval.NeedsApproval]: 'Needs approval.',
-    [FolderSettingsApproval.Changed]: 'Changed since you approved it.',
     [FolderSettingsApproval.Approved]: 'Approved.',
     [FolderSettingsApproval.Denied]: 'Denied.',
 };

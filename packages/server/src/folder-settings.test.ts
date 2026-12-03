@@ -1,19 +1,41 @@
-import {FolderSettingsApproval, ForgeType} from '@agent-storm/common';
+import {
+    FolderSettingsApproval,
+    FolderSettingsDecision,
+    ForgeType,
+    type FolderInfo,
+} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
-import {type PartialWithUndefined} from '@augment-vir/common';
+import {awaitedBlockingMap, type PartialWithUndefined} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {runCommand} from 'agent-storm-util';
 import {createHash} from 'node:crypto';
+import {mkdtempSync, rmSync} from 'node:fs';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {readFolderSettingsFiles} from './folder-settings.js';
+
+/**
+ * App state and the PR review folder live in the data folder, which is read when the modules load,
+ * so it's pointed at a temp folder before they're imported.
+ */
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-data-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
+const {manualReviewSkillDir, runCommand} = await import('agent-storm-util');
+const {loadAppState} = await import('./app-state.js');
+const {readFolderSettingsFiles, readFoldersWithSettingsApproval, saveFolderSettingsApproval} =
+    await import('./folder-settings.js');
 
 async function readSettingsFile({
     fileName,
     contents,
     isApproved,
     approvedPath,
+    approvedContents,
     isDenied,
     origin,
     decisionRemoteUrl,
@@ -25,6 +47,8 @@ async function readSettingsFile({
         isApproved: boolean;
         /** Where the approved copy of `contents` was. Defaults to the file being read. */
         approvedPath: string;
+        /** The text the user approved. Defaults to `contents`. */
+        approvedContents: string;
         isDenied: boolean;
         /** Makes the folder a Git repo with this `origin`. */
         origin: string;
@@ -75,24 +99,28 @@ async function readSettingsFile({
         const contentHash = createHash('sha256').update(contents).digest('hex');
         const files = await readFolderSettingsFiles({
             folder,
-            approvals: isApproved
-                ? [
-                      {
-                          path: approvedPath || path,
-                          contentHash,
-                          remoteUrl: decisionRemoteUrl,
-                      },
-                  ]
-                : [],
-            denials: isDenied
-                ? [
-                      {
-                          path,
-                          contentHash,
-                          remoteUrl: decisionRemoteUrl,
-                      },
-                  ]
-                : [],
+            decisions: {
+                approvals: isApproved
+                    ? [
+                          {
+                              path: approvedPath || path,
+                              contentHash: approvedContents
+                                  ? createHash('sha256').update(approvedContents).digest('hex')
+                                  : contentHash,
+                              remoteUrl: decisionRemoteUrl,
+                          },
+                      ]
+                    : [],
+                denials: isDenied
+                    ? [
+                          {
+                              path,
+                              contentHash,
+                              remoteUrl: decisionRemoteUrl,
+                          },
+                      ]
+                    : [],
+            },
         });
         return files.map((file) => {
             return {
@@ -230,6 +258,29 @@ describe(readFolderSettingsFiles.name, () => {
             ],
         );
     });
+    it('applies a version of the file other than the one approved', async () => {
+        assert.deepEquals(
+            await readSettingsFile({
+                fileName: 'agent-storm.config.json',
+                contents: JSON.stringify({
+                    ...dataFields,
+                    ...commandFields,
+                }),
+                isApproved: true,
+                approvedContents: JSON.stringify(commandFields),
+            }),
+            [
+                {
+                    folderSettings: {
+                        ...dataFields,
+                        ...commandFields,
+                    },
+                    approval: FolderSettingsApproval.Approved,
+                    hasProblem: false,
+                },
+            ],
+        );
+    });
     it('keeps matching an approval saved before approvals recorded a repo', async () => {
         assert.deepEquals(
             await readSettingsFile({
@@ -322,6 +373,52 @@ describe(readFolderSettingsFiles.name, () => {
             ],
         );
     });
+    it('runs an approved TS settings file again only once its text changes', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-folder-settings-'));
+        try {
+            await mkdir(join(folder, '.agent-storm'));
+            await writeFile(
+                join(folder, 'package.json'),
+                JSON.stringify({
+                    type: 'module',
+                }),
+            );
+            const path = join(folder, '.agent-storm', 'agent-storm.config.ts');
+            const reviewSkills = await awaitedBlockingMap(
+                [
+                    'first',
+                    'first',
+                    'second',
+                ],
+                async (version) => {
+                    const contents = `/** ${version} */ export default {reviewSkill: String(Math.random())};`;
+                    await writeFile(path, contents);
+                    const files = await readFolderSettingsFiles({
+                        folder,
+                        decisions: {
+                            approvals: [
+                                {
+                                    path,
+                                    contentHash: createHash('sha256')
+                                        .update(contents)
+                                        .digest('hex'),
+                                },
+                            ],
+                            denials: [],
+                        },
+                    });
+                    return files.map((file) => file.folderSettings?.reviewSkill);
+                },
+            );
+            assert.deepEquals(reviewSkills[0], reviewSkills[1]);
+            assert.notDeepEquals(reviewSkills[1], reviewSkills[2]);
+        } finally {
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
     it('skips an invalid file', async () => {
         assert.deepEquals(
             await readSettingsFile({
@@ -338,5 +435,216 @@ describe(readFolderSettingsFiles.name, () => {
                 },
             ],
         );
+    });
+    it("gives a PR review copy its repo's approved settings, not its own files", async () => {
+        const folder = join(manualReviewSkillDir, 'owner', 'repo', '1');
+        await mkdir(join(folder, '.agent-storm'), {
+            recursive: true,
+        });
+        await writeFile(
+            join(folder, '.agent-storm', 'agent-storm.config.json'),
+            JSON.stringify({
+                reviewSkill: 'from-the-pr',
+            }),
+        );
+        await runCommand(
+            'git',
+            [
+                'init',
+                '--quiet',
+            ],
+            {
+                cwd: folder,
+                timeout: {
+                    seconds: 10,
+                },
+            },
+        );
+        await runCommand(
+            'git',
+            [
+                'remote',
+                'add',
+                'origin',
+                'https://github.com/owner/repo.git',
+            ],
+            {
+                cwd: folder,
+                timeout: {
+                    seconds: 10,
+                },
+            },
+        );
+        function readCopy(remoteUrl: string) {
+            return readFolderSettingsFiles({
+                folder,
+                decisions: {
+                    approvals: [
+                        {
+                            path: '/elsewhere/.agent-storm/agent-storm.config.json',
+                            contentHash: 'approved-hash',
+                            remoteUrl,
+                            folderSettings: {
+                                reviewSkill: 'approved',
+                            },
+                        },
+                    ],
+                    denials: [],
+                },
+            });
+        }
+        assert.deepEquals(
+            (await readCopy('github.com/owner/repo')).map((file) => {
+                return {
+                    folderSettings: file.folderSettings,
+                    approval: file.approval,
+                };
+            }),
+            [
+                {
+                    folderSettings: {
+                        reviewSkill: 'approved',
+                    },
+                    approval: FolderSettingsApproval.Approved,
+                },
+            ],
+        );
+        assert.deepEquals(await readCopy('github.com/owner/other'), []);
+    });
+});
+
+describe(readFoldersWithSettingsApproval.name, () => {
+    it('flags folders whose own or inherited settings file needs approval', async () => {
+        const parent = await mkdtemp(join(tmpdir(), 'agent-storm-approval-'));
+        const reviewCopy = join(manualReviewSkillDir, 'owner', 'repo', '2');
+        try {
+            const nested = join(parent, 'nested');
+            const unrelated = await mkdtemp(join(tmpdir(), 'agent-storm-approval-'));
+            await Promise.all(
+                [
+                    nested,
+                    join(parent, '.agent-storm'),
+                    join(reviewCopy, '.agent-storm'),
+                ].map((directory) => {
+                    return mkdir(directory, {
+                        recursive: true,
+                    });
+                }),
+            );
+            await Promise.all(
+                [
+                    parent,
+                    reviewCopy,
+                ].map((directory) => {
+                    return writeFile(
+                        join(directory, '.agent-storm', 'agent-storm.config.ts'),
+                        'export default {};',
+                    );
+                }),
+            );
+            const folders = [
+                parent,
+                nested,
+                unrelated,
+                reviewCopy,
+            ];
+            try {
+                const results = await readFoldersWithSettingsApproval(
+                    folders.map((path) => {
+                        return {
+                            path,
+                        } satisfies Pick<FolderInfo, 'path'> as FolderInfo;
+                    }),
+                );
+                assert.deepEquals(
+                    results.map((result) => result.hasUnapprovedSettings),
+                    [
+                        true,
+                        true,
+                        false,
+                        false,
+                    ],
+                );
+            } finally {
+                await rm(unrelated, {
+                    recursive: true,
+                    force: true,
+                });
+            }
+        } finally {
+            await rm(parent, {
+                recursive: true,
+                force: true,
+            });
+            await rm(reviewCopy, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
+
+describe(saveFolderSettingsApproval.name, () => {
+    it('forgets every approved text of the repo when clearing, but not other repos', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-folder-settings-'));
+        try {
+            const paths = await awaitedBlockingMap(
+                [
+                    'first-repo',
+                    'second-repo',
+                ],
+                async (repo) => {
+                    const settingsDir = join(folder, repo, '.agent-storm');
+                    await mkdir(settingsDir, {
+                        recursive: true,
+                    });
+                    return join(settingsDir, 'agent-storm.config.json');
+                },
+            );
+            assert.isLengthExactly(paths, 2);
+            const hashes = await awaitedBlockingMap(
+                [
+                    {
+                        path: paths[0],
+                        contents: '{"reviewSkill": "one"}',
+                    },
+                    {
+                        path: paths[0],
+                        contents: '{"reviewSkill": "two"}',
+                    },
+                    {
+                        path: paths[1],
+                        contents: '{"reviewSkill": "one"}',
+                    },
+                ],
+                async ({path, contents}) => {
+                    await writeFile(path, contents);
+                    const contentHash = createHash('sha256').update(contents).digest('hex');
+                    await saveFolderSettingsApproval({
+                        path,
+                        contentHash,
+                        decision: FolderSettingsDecision.Approve,
+                    });
+                    return contentHash;
+                },
+            );
+            assert.isLengthExactly(hashes, 3);
+            await saveFolderSettingsApproval({
+                path: paths[0],
+                contentHash: hashes[1],
+                decision: FolderSettingsDecision.Clear,
+            });
+            assert.deepEquals(
+                (await loadAppState()).approvedFolderSettings?.map(({path}) => path),
+                [
+                    paths[1],
+                ],
+            );
+        } finally {
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
     });
 });

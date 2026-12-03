@@ -1,6 +1,6 @@
 import {
-    type AnyPluginApiDefinition,
     buildPluginOnboardingStepId,
+    type AnyPluginApiDefinition,
     type pluginEventsWebSocket,
     type PublicUser,
 } from '@agent-storm/common';
@@ -12,10 +12,13 @@ import {
 } from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
+    arrayToObject,
     extractErrorMessage,
+    filterMap,
     getObjectTypedEntries,
     log,
     mapObjectValues,
+    typedObjectFromEntries,
     type MaybePromise,
 } from '@augment-vir/common';
 import {type WebSocketHostMessageType} from '@rest-vir/api';
@@ -73,6 +76,8 @@ export type SendPluginEvent = (
     }>,
 ) => void;
 
+const idlePluginSync = Promise.resolve();
+
 const pluginServers: {
     starts: Readonly<Record<string, PluginServerStart>>;
     /** Runs one sync at a time, so a plugin is never started twice. */
@@ -82,7 +87,7 @@ const pluginServers: {
     sendEvent: SendPluginEvent | undefined;
 } = {
     starts: {},
-    sync: Promise.resolve(),
+    sync: idlePluginSync,
     stoppedIds: [],
     sendEvent: undefined,
 };
@@ -121,34 +126,25 @@ async function importPluginServer({
     return definition satisfies object as AnyPluginServerDefinition;
 }
 
-/**
- * Whether `pluginId` reaches `targetId` through the dependencies of the started plugins. The return
- * type is annotated because the recursion keeps TypeScript from inferring it.
- */
+/** Whether `pluginId` reaches `targetId` through the dependencies of the started plugins. */
 function dependsOn({
     pluginId,
     targetId,
-    visited,
 }: Readonly<{
     pluginId: string;
     targetId: string;
-    visited: ReadonlyArray<string>;
-}>): boolean {
-    const dependencies = pluginServers.starts[pluginId]?.dependencies || [];
-    return dependencies.some((dependencyId) => {
-        return (
-            dependencyId === targetId ||
-            (!visited.includes(dependencyId) &&
-                dependsOn({
-                    pluginId: dependencyId,
-                    targetId,
-                    visited: [
-                        ...visited,
-                        dependencyId,
-                    ],
-                }))
-        );
-    });
+}>) {
+    const visited = new Set([pluginId]);
+    /** A Set iterator visits entries added while the loop is running. */
+    for (const currentId of visited) {
+        for (const dependencyId of pluginServers.starts[currentId]?.dependencies || []) {
+            if (dependencyId === targetId) {
+                return true;
+            }
+            visited.add(dependencyId);
+        }
+    }
+    return false;
 }
 
 type ActivePluginServer = Awaited<ReturnType<typeof readActivePluginServers>>[number];
@@ -177,7 +173,6 @@ async function waitForPluginExports({
         dependsOn({
             pluginId: dependencyId,
             targetId: pluginId,
-            visited: [],
         })
     ) {
         throw new Error(`Plugins '${pluginId}' and '${dependencyId}' depend on each other.`);
@@ -187,14 +182,14 @@ async function waitForPluginExports({
     ) {
         return await readStartedExports(dependencyId);
     }
-    const sync = pluginServers.sync;
-    await sync;
-    return pluginServers.sync === sync
-        ? await readStartedExports(dependencyId)
-        : await waitForPluginExports({
-              pluginId,
-              dependencyId,
-          });
+    if (pluginServers.sync === idlePluginSync) {
+        return undefined;
+    }
+    await pluginServers.sync;
+    return await waitForPluginExports({
+        pluginId,
+        dependencyId,
+    });
 }
 
 function startPluginServer(plugin: ActivePluginServer): PluginServerStart {
@@ -300,11 +295,13 @@ async function stopPluginServer({
  * on it, so a plugin's `stop` can still use its dependencies' `exports`.
  */
 async function stopPluginServersInOrder(pluginIds: ReadonlyArray<string>) {
-    const leaves = pluginIds.filter((pluginId) => {
-        return !pluginIds.some((otherId) => {
-            return pluginServers.starts[otherId]?.dependencies.includes(pluginId);
-        });
-    });
+    if (!pluginIds.length) {
+        return;
+    }
+    const dependencyIds = new Set(
+        pluginIds.flatMap((pluginId) => pluginServers.starts[pluginId]?.dependencies || []),
+    );
+    const leaves = pluginIds.filter((pluginId) => !dependencyIds.has(pluginId));
     /** Ids left in a dependency cycle stop together. */
     const wave = leaves.length ? leaves : pluginIds;
     await Promise.all(
@@ -318,9 +315,8 @@ async function stopPluginServersInOrder(pluginIds: ReadonlyArray<string>) {
             }
         }),
     );
-    const remaining = pluginIds.filter((pluginId) => !wave.includes(pluginId));
-    if (remaining.length) {
-        await stopPluginServersInOrder(remaining);
+    if (wave.length < pluginIds.length) {
+        await stopPluginServersInOrder(pluginIds.filter((pluginId) => dependencyIds.has(pluginId)));
     }
 }
 
@@ -331,41 +327,62 @@ async function stopPluginServersInOrder(pluginIds: ReadonlyArray<string>) {
  */
 async function syncPluginServers() {
     const active = await readActivePluginServers();
-    const staleIds = Object.entries(pluginServers.starts)
-        .filter(
+    const activeHashes = new Map(
+        active.map(({pluginId, serverHash}) => {
+            return [
+                pluginId,
+                serverHash,
+            ] as const;
+        }),
+    );
+    const starts = getObjectTypedEntries(pluginServers.starts);
+    const staleIds = new Set(
+        filterMap(
+            starts,
             ([
                 pluginId,
                 start,
             ]) => {
-                return !active.some((plugin) => {
-                    return plugin.pluginId === pluginId && plugin.serverHash === start.serverHash;
-                });
+                return activeHashes.get(pluginId) === start.serverHash ? undefined : pluginId;
             },
-        )
-        .map(([pluginId]) => pluginId);
-    await stopPluginServersInOrder(staleIds);
-    const kept = Object.entries(pluginServers.starts).filter(
-        ([pluginId]) => !staleIds.includes(pluginId),
+            check.isDefined,
+        ),
     );
-    pluginServers.starts = Object.fromEntries([
-        ...kept,
-        ...active
-            .filter((plugin) => !kept.some(([pluginId]) => pluginId === plugin.pluginId))
-            .map((plugin) => {
-                return [
-                    plugin.pluginId,
-                    startPluginServer(plugin),
-                ] as const;
+    if (staleIds.size || activeHashes.size !== starts.length) {
+        await stopPluginServersInOrder([...staleIds]);
+        const kept = typedObjectFromEntries(
+            getObjectTypedEntries(pluginServers.starts).filter(
+                ([pluginId]) => !staleIds.has(pluginId),
+            ),
+        );
+        pluginServers.starts = {
+            ...kept,
+            ...arrayToObject(active, (plugin) => {
+                return Object.hasOwn(kept, plugin.pluginId)
+                    ? undefined
+                    : {
+                          key: plugin.pluginId,
+                          value: startPluginServer(plugin),
+                      };
             }),
-    ]);
+        };
+    }
     pluginServers.stoppedIds = [];
 }
 
 function queuePluginServerSync() {
-    pluginServers.sync = pluginServers.sync.then(syncPluginServers).catch((error: unknown) => {
-        log.error(`Plugin servers failed to sync: ${extractErrorMessage(error)}`);
-    });
-    return pluginServers.sync;
+    const sync = pluginServers.sync
+        .then(syncPluginServers)
+        .catch((error: unknown) => {
+            log.error(`Plugin servers failed to sync: ${extractErrorMessage(error)}`);
+        })
+        .finally(() => {
+            if (pluginServers.sync === sync) {
+                pluginServers.sync = idlePluginSync;
+            }
+        });
+    pluginServers.sync = sync;
+    return sync;
 }
 
 /** Starts every active plugin's server part, and keeps them in step with the plugins from then on. */
@@ -377,35 +394,52 @@ export async function startPluginServers(sendEvent: SendPluginEvent) {
     await queuePluginServerSync();
 }
 
-/** Every running plugin's setup steps, once each active plugin has finished starting. */
-export async function readPluginOnboardingSteps() {
-    await pluginServers.sync;
-    const stepsByPlugin = await Promise.all(
-        getObjectTypedEntries(pluginServers.starts).map(
+function waitForPluginStarts(starts: typeof pluginServers.starts) {
+    return Promise.all(
+        getObjectTypedEntries(starts).map(
             async ([
                 pluginId,
-                start,
+                {running},
             ]) => {
-                return getObjectTypedEntries(
-                    (await start.running).server?.onboardingSteps || {},
-                ).map(
-                    ([
-                        name,
-                        step,
-                    ]) => {
-                        return {
-                            id: buildPluginOnboardingStepId({
-                                pluginId,
-                                name,
-                            }),
-                            isDone: step.isDone,
-                        };
-                    },
-                );
+                return {
+                    pluginId,
+                    server: (await running).server,
+                };
             },
         ),
     );
-    return stepsByPlugin.flat();
+}
+
+const runningPluginsByStarts = new WeakMap<
+    typeof pluginServers.starts,
+    ReturnType<typeof waitForPluginStarts>
+>();
+
+/** Every running plugin's setup steps, once each active plugin has finished starting. */
+export async function readPluginOnboardingSteps() {
+    await pluginServers.sync;
+    const starts = pluginServers.starts;
+    const cached = runningPluginsByStarts.get(starts);
+    const running = cached ?? waitForPluginStarts(starts);
+    if (!cached) {
+        runningPluginsByStarts.set(starts, running);
+    }
+    return (await running).flatMap(({pluginId, server}) => {
+        return getObjectTypedEntries(server?.onboardingSteps || {}).map(
+            ([
+                name,
+                step,
+            ]) => {
+                return {
+                    id: buildPluginOnboardingStepId({
+                        pluginId,
+                        name,
+                    }),
+                    isDone: step.isDone,
+                };
+            },
+        );
+    });
 }
 
 /** Stops every plugin's server part, for the app shutting down. */
@@ -428,10 +462,10 @@ export async function callPluginServer({
     /** Who is making the call. Undefined for the server's own calls. */
     user: Readonly<PublicUser> | undefined;
 }>) {
-    const running = await tracePerfSpan('wait for plugin server', async () => {
-        await pluginServers.sync;
-        const start = pluginServers.starts[pluginId];
-        return start ? await start.running : undefined;
+    const running = await tracePerfSpan('wait for plugin server', () => {
+        return pluginServers.sync === idlePluginSync
+            ? pluginServers.starts[pluginId]?.running
+            : pluginServers.sync.then(() => pluginServers.starts[pluginId]?.running);
     });
     if (!running?.server) {
         throw new Error(
@@ -448,7 +482,7 @@ export async function callPluginServer({
         throw new Error(`Plugin '${pluginId}' has no call '${call}'.`);
     }
     assertValidShape(request, callDefinition.requestShape);
-    const response = await runAsUser(user, async () => await handler(request));
+    const response = await runAsUser(user, () => handler(request));
     await tracePerfSpan('check response shape', () => {
         assertValidShape(response, callDefinition.responseShape);
     });

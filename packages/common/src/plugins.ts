@@ -1,3 +1,4 @@
+import {agentStormConfigShape} from '@agent-storm/config';
 import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
 
 /**
@@ -188,8 +189,7 @@ export enum FolderSettingsApproval {
     /** Nothing in the file runs commands or code, so it applies without approval. */
     NotNeeded = 'notNeeded',
     NeedsApproval = 'needsApproval',
-    /** Approved, but its text changed since, so it waits on approval again. */
-    Changed = 'changed',
+    /** The user approved this text, or another version of the repo's settings file. */
     Approved = 'approved',
     /** The user denied this text, so it stays ignored without waiting on them until it changes. */
     Denied = 'denied',
@@ -199,7 +199,10 @@ export enum FolderSettingsApproval {
 export enum FolderSettingsDecision {
     Approve = 'approve',
     Deny = 'deny',
-    /** Forgets an earlier approval or denial, so the file waits on the user again. */
+    /**
+     * Forgets every approval of the repo's settings files and any denial of this text, so the file
+     * waits on the user again.
+     */
     Clear = 'clear',
 }
 
@@ -212,6 +215,13 @@ export const decidedFolderSettingsShape = defineShape({
     contentHash: '',
     /** The repo's normalized `origin` URL. Without one, the decision covers only `path`. */
     remoteUrl: optionalShape('', {
+        alsoUndefined: true,
+    }),
+    /**
+     * The settings this text gave, without `bots`. A PR's review copy uses the last approval's in
+     * place of its own files. Undefined until Agent Storm reads the approved text.
+     */
+    folderSettings: optionalShape(agentStormConfigShape, {
         alsoUndefined: true,
     }),
 });

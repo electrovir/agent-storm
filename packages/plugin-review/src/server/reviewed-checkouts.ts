@@ -1,15 +1,6 @@
 import {type FolderInfo, type PullRequestBranch} from '@agent-storm/common';
-import {doesPathContain} from '@augment-vir/node';
-import {manualReviewSkillDir} from 'agent-storm-util';
+import {isReviewFolder} from 'agent-storm-util';
 import {readReviewHost} from './review-host.js';
-
-/** Any folder a PR is reviewed in, whether `/manual-review here` or the Review tab made it. */
-export function isReviewFolder(folder: string) {
-    return doesPathContain({
-        potentialParentPath: manualReviewSkillDir,
-        potentialChildPath: folder,
-    });
-}
 
 export function toReviewedCheckoutKey({owner, repoName, branchName}: Readonly<PullRequestBranch>) {
     return JSON.stringify([

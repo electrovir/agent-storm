@@ -2,6 +2,7 @@ import {
     FolderSettingsApproval,
     FolderSettingsDecision,
     type decidedFolderSettingsShape,
+    type FolderInfo,
 } from '@agent-storm/common';
 import {
     agentStormConfigBaseName,
@@ -9,26 +10,33 @@ import {
     type AgentStormConfig,
 } from '@agent-storm/config';
 import {assertWrap, check} from '@augment-vir/assert';
-import {extractErrorMessage, omitObjectKeys} from '@augment-vir/common';
+import {extractErrorMessage, log, omitObjectKeys} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
-import {normalizePath, runCommand, tryGit} from 'agent-storm-util';
+import {isReviewFolder, normalizePath, runCommand, tryGit} from 'agent-storm-util';
 import {
     ConfigFileType,
     deduceFileType,
+    findConfigFile,
     findConfigFilesUpward,
     MultipleConfigFilesError,
     parseConfigContents,
     rawFileContentParsers,
+    type FindConfigFilesUpwardParams,
 } from 'config-vir';
-import {convertDuration, type AnyDuration} from 'date-vir';
+import {type AnyDuration} from 'date-vir';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {dirname, extname, isAbsolute, join} from 'node:path';
+import {dirname, extname, isAbsolute, join, resolve} from 'node:path';
 import {assertValidShape} from 'object-shape-tester';
 import {loadAppState, updateAppState} from './app-state.js';
 
 type DecidedFolderSettings = typeof decidedFolderSettingsShape.runtimeType;
+
+type FolderSettingsDecisions = Readonly<{
+    approvals: ReadonlyArray<Readonly<DecidedFolderSettings>>;
+    denials: ReadonlyArray<Readonly<DecidedFolderSettings>>;
+}>;
 
 /** One folder settings file and what became of it. */
 type FolderSettingsFile = {
@@ -46,7 +54,7 @@ type FolderSettingsFile = {
 /**
  * TS and JS settings files run code when they're read, and a folder's files come from whoever wrote
  * the repo, including the author of a PR being reviewed. They're skipped until the user approves
- * them.
+ * them, and a repo's later versions of the file are trusted from then on.
  */
 const executableFileTypes: ReadonlyArray<ConfigFileType> = [
     ConfigFileType.Ts,
@@ -55,6 +63,43 @@ const executableFileTypes: ReadonlyArray<ConfigFileType> = [
 
 function hashText(text: string) {
     return createHash('sha256').update(text).digest('hex');
+}
+
+/**
+ * Each TS or JS settings file is run once per text, so a change to a file it imports isn't seen
+ * until its own text changes. A failed run is cached too, so it sticks until the file's text
+ * changes. `parseConfigContents` runs them with tsx's `tsImport`, which leaves its module hooks
+ * installed after every call. Rerun on each folder sweep, the nested `require` hooks overflow the
+ * stack of every later `require.resolve` in the server, which the Claude Agent SDK reports as its
+ * binary not being installed.
+ */
+const executableSettingsCache = new Map<
+    string,
+    {
+        contentHash: string;
+        parsed: Promise<unknown>;
+    }
+>();
+
+function parseExecutableSettingsFile({
+    path,
+    contentHash,
+}: Readonly<{
+    path: string;
+    contentHash: string;
+}>) {
+    const cached = executableSettingsCache.get(path);
+    if (cached?.contentHash === contentHash) {
+        return cached.parsed;
+    }
+    const parsed = parseConfigContents({
+        configPath: path,
+    });
+    executableSettingsCache.set(path, {
+        contentHash,
+        parsed,
+    });
+    return parsed;
 }
 
 /**
@@ -93,99 +138,79 @@ function isSameRepo({
     return decision.remoteUrl ? decision.remoteUrl === remoteUrl : decision.path === path;
 }
 
-function findApproval({
-    isApprovalNeeded,
-    isApproved,
-    wasApproved,
-    isDenied,
-}: Readonly<{
-    isApprovalNeeded: boolean;
-    isApproved: boolean;
-    /** Whether the user approved other text for this file. */
-    wasApproved: boolean;
-    isDenied: boolean;
-}>) {
-    if (!isApprovalNeeded) {
-        return FolderSettingsApproval.NotNeeded;
-    } else if (isApproved) {
-        return FolderSettingsApproval.Approved;
-    } else if (isDenied) {
-        return FolderSettingsApproval.Denied;
-    } else if (wasApproved) {
-        return FolderSettingsApproval.Changed;
-    } else {
-        return FolderSettingsApproval.NeedsApproval;
-    }
-}
-
 async function readFolderSettingsFile({
     path,
-    remoteUrl,
     approvals,
     denials,
 }: Readonly<{
     path: string;
-    remoteUrl: string;
-    approvals: ReadonlyArray<Readonly<DecidedFolderSettings>>;
-    denials: ReadonlyArray<Readonly<DecidedFolderSettings>>;
-}>): Promise<FolderSettingsFile> {
+}> &
+    FolderSettingsDecisions): Promise<FolderSettingsFile> {
     const fileType = deduceFileType(path);
     const isExecutable = !fileType || executableFileTypes.includes(fileType);
+    async function readApprovalRemoteUrl() {
+        const needsRemoteUrl =
+            approvals.some(({remoteUrl}) => remoteUrl) || denials.some(({remoteUrl}) => remoteUrl);
+        return needsRemoteUrl ? await readRemoteUrl(dirname(dirname(path))) : '';
+    }
+    const executableRemoteUrl = isExecutable ? await readApprovalRemoteUrl() : undefined;
     const text = await readFile(path, 'utf8').catch(() => '');
     const contentHash = text ? hashText(text) : '';
-    /**
-     * Every clone and worktree of a repo has its own copy of its settings file, so a decision on
-     * its text covers all of them. It doesn't cover the same text in another repo, where a TS
-     * settings file's imports are other files.
-     */
-    const repoApprovals = approvals.filter((decision) => {
-        return isSameRepo({
-            decision,
-            path,
-            remoteUrl,
-        });
-    });
-    const isApproved =
-        !!contentHash && repoApprovals.some((approval) => approval.contentHash === contentHash);
-    const isDenied =
-        !!contentHash &&
-        denials.some((decision) => {
-            return (
-                decision.contentHash === contentHash &&
-                isSameRepo({
-                    decision,
-                    path,
-                    remoteUrl,
-                })
-            );
-        });
-    const approvalFacts = {
-        isApproved,
-        wasApproved: !!repoApprovals.length,
-        isDenied,
-    };
+    function findApproval(remoteUrl: string) {
+        function matchesRepo(decision: Readonly<DecidedFolderSettings>) {
+            return isSameRepo({
+                decision,
+                path,
+                remoteUrl,
+            });
+        }
+        /**
+         * Every clone and worktree of a repo has its own copy of its settings file, so a decision
+         * on its text covers all of them. It doesn't cover the same text in another repo, where a
+         * TS settings file's imports are other files. Approving any text of a repo's file trusts
+         * its later versions too, short of one the user denied, so a changed TS or JS settings
+         * file, or a changed `postWorktreeCmd` or `review.initCmd`, runs without asking again. PR
+         * review copies never get here.
+         */
+        const repoApprovals = approvals.filter(matchesRepo);
+        if (contentHash && repoApprovals.some((approval) => approval.contentHash === contentHash)) {
+            return FolderSettingsApproval.Approved;
+        } else if (
+            contentHash &&
+            denials.some((decision) => {
+                return decision.contentHash === contentHash && matchesRepo(decision);
+            })
+        ) {
+            return FolderSettingsApproval.Denied;
+        } else {
+            return repoApprovals.length
+                ? FolderSettingsApproval.Approved
+                : FolderSettingsApproval.NeedsApproval;
+        }
+    }
+    const executableApproval =
+        executableRemoteUrl == undefined ? undefined : findApproval(executableRemoteUrl);
     const base = {
         path,
         text,
         contentHash,
     };
-    if (isExecutable && !isApproved) {
+    if (executableApproval && executableApproval !== FolderSettingsApproval.Approved) {
         return {
             ...base,
-            approval: findApproval({
-                isApprovalNeeded: true,
-                ...approvalFacts,
-            }),
+            approval: executableApproval,
             folderSettings: undefined,
-            problem: isDenied
-                ? 'Not read, since you denied it.'
-                : "Not read until you approve it, since TS and JS settings files run code when they're read.",
+            problem:
+                executableApproval === FolderSettingsApproval.Denied
+                    ? 'Not read, since you denied it.'
+                    : "Not read until you approve it, since TS and JS settings files run code when they're read.",
         };
     }
     try {
         const parsed: unknown = isExecutable
-            ? await parseConfigContents({
-                  configPath: path,
+            ? await parseExecutableSettingsFile({
+                  path,
+                  contentHash,
               })
             : assertWrap.isDefined(rawFileContentParsers[assertWrap.isDefined(fileType)])({
                   rawContents: text,
@@ -196,10 +221,11 @@ async function readFolderSettingsFile({
             parsed.postWorktreeCmd ? 'postWorktreeCmd' : '',
             parsed.review?.initCmd ? 'review.initCmd' : '',
         ].filter(check.isTruthy);
-        const approval = findApproval({
-            isApprovalNeeded: isExecutable || !!commandFields.length,
-            ...approvalFacts,
-        });
+        const approval =
+            executableApproval ||
+            (commandFields.length
+                ? findApproval(await readApprovalRemoteUrl())
+                : FolderSettingsApproval.NotNeeded);
         const isHeldBack =
             approval !== FolderSettingsApproval.NotNeeded &&
             approval !== FolderSettingsApproval.Approved;
@@ -221,10 +247,7 @@ async function readFolderSettingsFile({
     } catch (error) {
         return {
             ...base,
-            approval: findApproval({
-                isApprovalNeeded: isExecutable,
-                ...approvalFacts,
-            }),
+            approval: executableApproval || FolderSettingsApproval.NotNeeded,
             folderSettings: undefined,
             problem: extractErrorMessage(error),
         };
@@ -232,7 +255,7 @@ async function readFolderSettingsFile({
 }
 
 /** Every folder settings file the user approved or denied, as its text was then. */
-export async function loadFolderSettingsDecisions() {
+async function loadFolderSettingsDecisions() {
     const state = await loadAppState();
     return {
         approvals: state.approvedFolderSettings || [],
@@ -241,126 +264,317 @@ export async function loadFolderSettingsDecisions() {
 }
 
 /**
- * Every `.agent-storm/agent-storm.config.*` file from `folder` up to the home folder, nearest
- * first. The home folder's own is skipped: `~/.agent-storm` is Agent Storm's data folder, not a
- * folder's.
+ * A PR's review copy holds whatever the PR's author wrote, so its own settings files are never
+ * read. It gets the settings of the version the user last approved for its repo instead, or none.
  */
-export async function readFolderSettingsFiles({
+async function readReviewFolderSettings({
     folder,
     approvals,
-    denials,
 }: Readonly<{
     folder: string;
     approvals: ReadonlyArray<Readonly<DecidedFolderSettings>>;
-    denials: ReadonlyArray<Readonly<DecidedFolderSettings>>;
 }>): Promise<FolderSettingsFile[]> {
-    const home = homedir();
-    try {
-        const paths = await findConfigFilesUpward({
-            startDirectory: folder,
-            stopDirectory: home,
-            baseName: agentStormConfigBaseName,
+    const remoteUrl = await readRemoteUrl(folder);
+    const lastApproval = remoteUrl
+        ? approvals.findLast((approval) => {
+              return !!approval.folderSettings && approval.remoteUrl === remoteUrl;
+          })
+        : undefined;
+    return lastApproval?.folderSettings
+        ? [
+              {
+                  path: lastApproval.path,
+                  text: '',
+                  contentHash: lastApproval.contentHash,
+                  approval: FolderSettingsApproval.Approved,
+                  folderSettings: lastApproval.folderSettings,
+                  problem: '',
+              },
+          ]
+        : [];
+}
+
+/**
+ * Every `.agent-storm/agent-storm.config.*` file from `folder` up to the home folder, nearest
+ * first. The home folder's own is skipped: `~/.agent-storm` is Agent Storm's data folder, not a
+ * folder's. A PR's review copy gets its repo's last approved settings instead of its own files.
+ */
+export async function readFolderSettingsFiles({
+    folder,
+    decisions,
+    findPaths = findConfigFilesUpward,
+}: Readonly<{
+    folder: string;
+    decisions?: FolderSettingsDecisions | undefined;
+    findPaths?: typeof findConfigFilesUpward | undefined;
+}>): Promise<FolderSettingsFile[]> {
+    if (isReviewFolder(folder)) {
+        return await readReviewFolderSettings({
+            folder,
+            approvals: (decisions || (await loadFolderSettingsDecisions())).approvals,
         });
-        return await Promise.all(
-            paths
-                .filter((path) => dirname(dirname(path)) !== home)
-                .map(async (path) => {
-                    return await readFolderSettingsFile({
-                        path,
-                        remoteUrl: await readRemoteUrl(dirname(dirname(path))),
-                        approvals,
-                        denials,
-                    });
-                }),
-        );
-    } catch (error) {
+    }
+    const home = homedir();
+    function describeProblem(error: unknown) {
+        return {
+            path: error instanceof MultipleConfigFilesError ? error.configPaths.join(', ') : folder,
+            text: '',
+            contentHash: '',
+            approval: FolderSettingsApproval.NotNeeded,
+            folderSettings: undefined,
+            problem: `None of this folder's settings files apply: ${extractErrorMessage(error)}`,
+        } satisfies FolderSettingsFile;
+    }
+    const paths = await findPaths({
+        startDirectory: folder,
+        stopDirectory: home,
+        baseName: agentStormConfigBaseName,
+    }).catch(describeProblem);
+    if (!check.isArray(paths)) {
         return [
-            {
-                path:
-                    error instanceof MultipleConfigFilesError
-                        ? error.configPaths.join(', ')
-                        : folder,
-                text: '',
-                contentHash: '',
-                approval: FolderSettingsApproval.NotNeeded,
-                folderSettings: undefined,
-                problem: `None of this folder's settings files apply: ${extractErrorMessage(error)}`,
-            },
+            paths,
         ];
     }
+    const settingsPaths = paths.filter((path) => dirname(dirname(path)) !== home);
+    if (!settingsPaths.length) {
+        return [];
+    }
+    const settingsDecisions = decisions || (await loadFolderSettingsDecisions());
+    return await Promise.all(
+        settingsPaths.map((path) => {
+            return readFolderSettingsFile({
+                path,
+                ...settingsDecisions,
+            });
+        }),
+    ).catch((error: unknown) => {
+        return [
+            describeProblem(error),
+        ];
+    });
 }
 
 /**
  * How long a folder's settings files are trusted before they're read again. The folder sweep asks
  * for every folder on each pass, so this keeps an idle app from rereading them constantly.
  */
-const folderSettingsCacheDuration: AnyDuration = {
-    seconds: 30,
-};
+const folderSettingsCacheDuration = {
+    milliseconds: 30_000,
+} as const satisfies AnyDuration;
 
 const folderSettingsCache = new Map<
     string,
     {
-        readAtMs: number;
+        expiresAtMs: number;
         files: Promise<FolderSettingsFile[]>;
     }
 >();
 
-async function loadFolderSettingsFiles(folder: string) {
-    const key = normalizePath(folder);
-    const cached = folderSettingsCache.get(key);
-    if (
-        cached &&
-        Date.now() - cached.readAtMs <
-            convertDuration(folderSettingsCacheDuration, {
-                milliseconds: true,
-            }).milliseconds
-    ) {
-        return await cached.files;
+/**
+ * Saves the settings of each approved file whose text has none saved yet, so a PR's review copy of
+ * its repo can use them.
+ */
+async function saveApprovedSettings(files: ReadonlyArray<Readonly<FolderSettingsFile>>) {
+    const approvedFiles = files.filter(
+        (file): file is Readonly<FolderSettingsFile & {folderSettings: AgentStormConfig}> => {
+            return (
+                file.approval === FolderSettingsApproval.Approved &&
+                file.folderSettings != undefined
+            );
+        },
+    );
+    if (!approvedFiles.length) {
+        return;
     }
-    const files = loadFolderSettingsDecisions().then(async (decisions) => {
-        return await readFolderSettingsFiles({
-            folder: key,
-            ...decisions,
-        });
+    const {approvals} = await loadFolderSettingsDecisions();
+    const entries = (
+        await Promise.all(
+            approvedFiles
+                .filter((file) => {
+                    return !approvals.some((approval) => {
+                        return (
+                            approval.path === file.path &&
+                            approval.contentHash === file.contentHash &&
+                            !!approval.folderSettings
+                        );
+                    });
+                })
+                .map(async (file) => {
+                    const remoteUrl = await readRemoteUrl(dirname(dirname(file.path)));
+                    const isSaved = approvals.some((approval) => {
+                        return (
+                            approval.contentHash === file.contentHash &&
+                            !!approval.folderSettings &&
+                            isSameRepo({
+                                decision: approval,
+                                path: file.path,
+                                remoteUrl,
+                            })
+                        );
+                    });
+                    return isSaved
+                        ? undefined
+                        : {
+                              path: file.path,
+                              contentHash: file.contentHash,
+                              remoteUrl: remoteUrl || undefined,
+                              folderSettings: omitObjectKeys(file.folderSettings, [
+                                  'bots',
+                              ]),
+                          };
+                }),
+        )
+    ).filter(check.isTruthy);
+    if (!entries.length) {
+        return;
+    }
+    await updateAppState((state) => {
+        return {
+            ...state,
+            approvedFolderSettings: [
+                ...(state.approvedFolderSettings || []).filter((approval) => {
+                    return !entries.some((entry) => {
+                        return (
+                            approval.contentHash === entry.contentHash &&
+                            isSameRepo({
+                                decision: approval,
+                                path: entry.path,
+                                remoteUrl: entry.remoteUrl || '',
+                            })
+                        );
+                    });
+                }),
+                ...entries,
+            ],
+        };
     });
-    folderSettingsCache.set(key, {
-        readAtMs: Date.now(),
+}
+
+function loadFolderSettingsFiles(
+    normalizedFolder: string,
+    findPaths?: typeof findConfigFilesUpward,
+) {
+    const now = Date.now();
+    const cached = folderSettingsCache.get(normalizedFolder);
+    if (cached && cached.expiresAtMs > now) {
+        return cached.files;
+    }
+    /** Map insertion order is expiry order because every entry uses the same lifetime. */
+    for (const [
+        cachedPath,
+        entry,
+    ] of folderSettingsCache) {
+        if (entry.expiresAtMs > now) {
+            break;
+        }
+        folderSettingsCache.delete(cachedPath);
+    }
+    const files = readFolderSettingsFiles({
+        folder: normalizedFolder,
+        findPaths,
+    }).then(async (readFiles) => {
+        await saveApprovedSettings(readFiles).catch((error: unknown) => {
+            log.warning(`Couldn't save approved folder settings: ${extractErrorMessage(error)}`);
+        });
+        return readFiles;
+    });
+    folderSettingsCache.set(normalizedFolder, {
+        expiresAtMs: now + folderSettingsCacheDuration.milliseconds,
         files,
     });
-    try {
-        return await files;
-    } catch (error) {
-        if (folderSettingsCache.get(key)?.files === files) {
-            folderSettingsCache.delete(key);
+    files.catch(() => {
+        if (folderSettingsCache.get(normalizedFolder)?.files === files) {
+            folderSettingsCache.delete(normalizedFolder);
         }
-        throw error;
-    }
+    });
+    return files;
 }
 
 /** The settings of each of `folder`'s valid settings files, nearest first. */
 export async function loadFolderSettings(folder: string): Promise<AgentStormConfig[]> {
-    return (await loadFolderSettingsFiles(folder))
+    return (await loadFolderSettingsFiles(normalizePath(folder)))
         .map((file) => file.folderSettings)
         .filter(check.isTruthy);
 }
 
-/** Whether one of `folder`'s settings files waits on the user's approval. */
-export async function hasUnapprovedFolderSettings(folder: string) {
-    return (await loadFolderSettingsFiles(folder)).some((file) => {
-        return (
-            !!file.contentHash &&
-            (file.approval === FolderSettingsApproval.NeedsApproval ||
-                file.approval === FolderSettingsApproval.Changed)
+/** Shares settings searches for common ancestor directories within one poll. */
+export async function readFoldersWithSettingsApproval(
+    folders: ReadonlyArray<Readonly<FolderInfo>>,
+) {
+    const readsByDirectory = new Map<string, ReturnType<typeof findConfigFilesUpward>>();
+
+    /**
+     * Stands in for `findConfigFilesUpward`, which searches each folder's ancestors from scratch
+     * and has no way to share a directory's search with other folders. Recursive, so its return
+     * type can't be inferred.
+     */
+    function findPaths({
+        startDirectory,
+        stopDirectory,
+        baseName,
+    }: Readonly<FindConfigFilesUpwardParams>): ReturnType<typeof findConfigFilesUpward> {
+        const directory = resolve(startDirectory);
+        const cached = readsByDirectory.get(directory);
+        if (cached) {
+            return cached;
+        }
+        const parent = dirname(directory);
+        const localPathRead = findConfigFile({
+            directory,
+            baseName,
+        });
+        const inheritedPathsRead =
+            directory === resolve(stopDirectory) || directory === parent
+                ? []
+                : findPaths({
+                      startDirectory: parent,
+                      stopDirectory,
+                      baseName,
+                  });
+        const paths = Promise.all([
+            localPathRead,
+            inheritedPathsRead,
+        ]).then(
+            ([
+                localPath,
+                inheritedPaths,
+            ]) => {
+                return localPath
+                    ? [
+                          localPath,
+                          ...inheritedPaths,
+                      ]
+                    : inheritedPaths;
+            },
         );
-    });
+        readsByDirectory.set(directory, paths);
+        return paths;
+    }
+
+    return await Promise.all(
+        folders.map(async (folder) => {
+            const normalizedFolder = normalizePath(folder.path);
+            return {
+                folder,
+                hasUnapprovedSettings:
+                    !isReviewFolder(normalizedFolder) &&
+                    (await loadFolderSettingsFiles(normalizedFolder, findPaths)).some(
+                        ({contentHash, approval}) => {
+                            return (
+                                !!contentHash && approval === FolderSettingsApproval.NeedsApproval
+                            );
+                        },
+                    ),
+            };
+        }),
+    );
 }
 
 /**
- * Approves or denies the settings file at `path` as its text is now, or forgets that decision.
- * Either decision covers this text in every copy of the repo, but approval doesn't cover files a TS
- * or JS settings file imports. Other text the user approved for the repo stays approved, so copies
- * on older branches keep working.
+ * Approves or denies the settings file at `path` as its text is now, or forgets every approval of
+ * its repo's settings files. Either decision covers this text in every copy of the repo, but
+ * approval doesn't cover files a TS or JS settings file imports. An approval also trusts the repo's
+ * other versions of the file, short of ones the user denied.
  */
 export async function saveFolderSettingsApproval({
     path,
@@ -378,15 +592,15 @@ export async function saveFolderSettingsApproval({
         }
     }
     const remoteUrl = await readRemoteUrl(dirname(dirname(path)));
+    function isThisRepo(entry: Readonly<DecidedFolderSettings>) {
+        return isSameRepo({
+            decision: entry,
+            path,
+            remoteUrl,
+        });
+    }
     function isThisText(entry: Readonly<DecidedFolderSettings>) {
-        return (
-            entry.contentHash === contentHash &&
-            isSameRepo({
-                decision: entry,
-                path,
-                remoteUrl,
-            })
-        );
+        return entry.contentHash === contentHash && isThisRepo(entry);
     }
     await updateAppState((state) => {
         const decided = [
@@ -399,7 +613,11 @@ export async function saveFolderSettingsApproval({
         return {
             ...state,
             approvedFolderSettings: [
-                ...(state.approvedFolderSettings || []).filter((entry) => !isThisText(entry)),
+                ...(state.approvedFolderSettings || []).filter((entry) => {
+                    return decision === FolderSettingsDecision.Clear
+                        ? !isThisRepo(entry)
+                        : !isThisText(entry);
+                }),
                 ...(decision === FolderSettingsDecision.Approve ? decided : []),
             ],
             deniedFolderSettings: [
