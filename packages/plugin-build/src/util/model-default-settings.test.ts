@@ -1,13 +1,17 @@
 import {defaultSettings, ThreadOrigin} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {AiProvider, buildPluginId, ReasoningEffort} from '../build-api.js';
+import {AiProvider, buildPluginId, ReasoningEffort, RuntimeMode} from '../build-api.js';
 import {
     readModelDefaults,
+    readRuntimeModeDefaults,
+    resolveRuntimeModeDefault,
     resolveThreadModelDefault,
     writeModelDefaults,
+    writeRuntimeModeDefaults,
     type ModelDefault,
     type ModelDefaults,
+    type RuntimeModeDefaults,
 } from './model-default-settings.js';
 
 const folderDefault: ModelDefault = {
@@ -124,6 +128,94 @@ describe(resolveThreadModelDefault.name, () => {
                 effort: undefined,
                 speedTier: undefined,
             },
+        );
+    });
+});
+
+const runtimeModeDefaults: RuntimeModeDefaults = {
+    global: RuntimeMode.Auto,
+    folders: {
+        '/repos/example': RuntimeMode.Supervised,
+    },
+};
+
+describe(readRuntimeModeDefaults.name, () => {
+    it('reads back what writeRuntimeModeDefaults stored', () => {
+        assert.deepEquals(
+            readRuntimeModeDefaults(
+                writeRuntimeModeDefaults({
+                    settings: defaultSettings,
+                    defaults: runtimeModeDefaults,
+                }),
+            ),
+            runtimeModeDefaults,
+        );
+    });
+
+    it('keeps the model defaults when writing runtime modes', () => {
+        assert.deepEquals(
+            readModelDefaults(
+                writeRuntimeModeDefaults({
+                    settings: writeModelDefaults({
+                        settings: defaultSettings,
+                        defaults,
+                    }),
+                    defaults: runtimeModeDefaults,
+                }),
+            ),
+            defaults,
+        );
+    });
+
+    it('falls back to no defaults when the stored value is malformed', () => {
+        assert.deepEquals(
+            readRuntimeModeDefaults({
+                pluginSettings: {
+                    [`${buildPluginId}:runtime-mode-defaults`]: {
+                        global: 'yolo',
+                        folders: {},
+                    },
+                },
+            }),
+            {
+                global: undefined,
+                folders: {},
+            },
+        );
+    });
+});
+
+describe(resolveRuntimeModeDefault.name, () => {
+    it("prefers the folder's mode over the global one", () => {
+        assert.strictEquals(
+            resolveRuntimeModeDefault({
+                defaults: runtimeModeDefaults,
+                folder: '/repos/example',
+            }),
+            RuntimeMode.Supervised,
+        );
+    });
+
+    it('uses the global mode for a folder without its own', () => {
+        assert.strictEquals(
+            resolveRuntimeModeDefault({
+                defaults: runtimeModeDefaults,
+                folder: '/repos/other',
+            }),
+            RuntimeMode.Auto,
+        );
+    });
+
+    it('falls back to full access when nothing is set', () => {
+        assert.strictEquals(
+            resolveRuntimeModeDefault({
+                defaults: {
+                    global: undefined,
+                    folders: {},
+                },
+                folder: '/repos/example',
+            }),
+            RuntimeMode.FullAccess,
         );
     });
 });

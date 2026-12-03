@@ -84,7 +84,8 @@ export const buildMemory = {
         valueShape: defineShape({
             title: '',
             modelSelection: nullableShape(modelDefaultShape),
-            runtimeMode: enumShape(RuntimeMode),
+            /** Unset to use the folder's or global default. */
+            runtimeMode: nullableShape(enumShape(RuntimeMode)),
             isPriority: false,
             /**
              * Never read or written, so a new chat always starts on the folder's default auth.

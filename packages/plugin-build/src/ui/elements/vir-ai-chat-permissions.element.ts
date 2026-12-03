@@ -19,7 +19,8 @@ import {
 } from 'vira';
 import {RuntimeMode} from '../../build-api.js';
 
-const runtimeModeDisplays: Readonly<
+/** Each runtime mode's name, description, and icon. */
+export const runtimeModeDisplays: Readonly<
     Record<
         RuntimeMode,
         Readonly<{
