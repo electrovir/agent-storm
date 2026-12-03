@@ -436,6 +436,78 @@ describe('recordOverageSpend', () => {
             );
         });
     });
+    it('leaves out the usage already counted as real cost', async () => {
+        await withUsageStore(async ({store, prismaClient}) => {
+            await store.recordOverageSpend({
+                provider: UsageProvider.Codex,
+                authMethodKey: codexLoginPlanKey,
+                spentUsd: 10,
+                recordedAt: 1000,
+            });
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'older',
+                        occurredAt: 1100,
+                        isPlanCovered: true,
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'newer',
+                        occurredAt: 1200,
+                        isPlanCovered: true,
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'billed-outside-plan',
+                        occurredAt: 1300,
+                        isPlanCovered: false,
+                    },
+                ].map((record) => {
+                    return {
+                        ...record,
+                        authMethod: UsageAuthMethod.Plan,
+                        costUsd: 3,
+                    };
+                }),
+                prices,
+            );
+            assert.isTrue(
+                await store.recordOverageSpend({
+                    provider: UsageProvider.Codex,
+                    authMethodKey: codexLoginPlanKey,
+                    spentUsd: 16,
+                    recordedAt: 2000,
+                }),
+            );
+            assert.deepEquals(
+                await prismaClient.usageRecord.findMany({
+                    select: {
+                        dedupeKey: true,
+                        isPlanCovered: true,
+                    },
+                    orderBy: {
+                        occurredAt: 'asc',
+                    },
+                }),
+                [
+                    {
+                        dedupeKey: 'older',
+                        isPlanCovered: true,
+                    },
+                    {
+                        dedupeKey: 'newer',
+                        isPlanCovered: false,
+                    },
+                    {
+                        dedupeKey: 'billed-outside-plan',
+                        isPlanCovered: false,
+                    },
+                ],
+            );
+        });
+    });
     it('only uncovers the usage of the plan whose spending grew', async () => {
         await withUsageStore(async ({store, prismaClient}) => {
             const reading = {

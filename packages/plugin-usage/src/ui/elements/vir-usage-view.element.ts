@@ -10,7 +10,7 @@ import {
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
-import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
+import {extractErrorMessage, getEnumValues, getObjectTypedEntries} from '@augment-vir/common';
 import {convertDuration, toSimpleDatePartString} from 'date-vir';
 import {css, html, listen, nothing} from 'element-vir';
 import {
@@ -68,6 +68,12 @@ const measureFormatters: Readonly<Record<UsageMeasure, (value: number) => string
     [UsageMeasure.Tokens]: formatTokenCount,
 };
 
+/** The cost charts' toggle: token cost stacks plan-covered cost on top of real cost. */
+const chartedCostLabels: Readonly<Record<UsageMeasure.Cost | UsageMeasure.RealCost, string>> = {
+    [UsageMeasure.RealCost]: 'Real cost',
+    [UsageMeasure.Cost]: 'Token cost',
+};
+
 /** Every model's fast and ultrafast cost together. */
 function renderFastCost(fastDaily: ReadonlyArray<Readonly<DailyUsage>>) {
     return fastDaily.length
@@ -111,6 +117,8 @@ function toAuthMethodBreakdownRows({
 function createUsageViewState() {
     return {
         dayCount: 30,
+        chartedCost:
+            UsageMeasure.Cost satisfies keyof typeof chartedCostLabels as keyof typeof chartedCostLabels,
         /** Unset until the first load finishes, so each section waits for all of its data. */
         usage: undefined as
             | Readonly<
@@ -417,6 +425,7 @@ export const VirUsageView = defineAppElement<{
             );
         });
         const chartedAuthMethodKeys = chartedAuthMethods.map((authMethod) => authMethod.key);
+        const isPlanCoveredCostCharted = state.chartedCost === UsageMeasure.Cost;
         const authMethodCosts = toAuthMethodDailyValues({
             daily,
             days,
@@ -666,6 +675,31 @@ export const VirUsageView = defineAppElement<{
                                       </span>
                                   </div>
                               </div>
+                              <div class="filters">
+                                  ${getObjectTypedEntries(chartedCostLabels).map(
+                                      ([
+                                          measure,
+                                          label,
+                                      ]) => {
+                                          return html`
+                                              <${ViraButton.assign({
+                                                  text: label,
+                                                  buttonSize: ViraSize.Small,
+                                                  buttonEmphasis:
+                                                      measure === state.chartedCost
+                                                          ? ViraEmphasis.Standard
+                                                          : ViraEmphasis.Subtle,
+                                              })}
+                                                  ${listen('click', () => {
+                                                      updateState({
+                                                          chartedCost: measure,
+                                                      });
+                                                  })}
+                                              ></${ViraButton}>
+                                          `;
+                                      },
+                                  )}
+                              </div>
                               <div class="charts">
                                   <section>
                                       <h2>Daily cost</h2>
@@ -673,10 +707,14 @@ export const VirUsageView = defineAppElement<{
                                           columnLabels,
                                           series: createSeries(
                                               UsageMeasure.RealCost,
-                                              UsageMeasure.PlanCoveredCost,
+                                              isPlanCoveredCostCharted
+                                                  ? UsageMeasure.PlanCoveredCost
+                                                  : undefined,
                                           ),
                                           formatValue: measureFormatters[UsageMeasure.Cost],
-                                          stripedLabel: 'Covered by a plan',
+                                          stripedLabel: isPlanCoveredCostCharted
+                                              ? 'Covered by a plan'
+                                              : undefined,
                                       })}></${VirUsageBarChart}>
                                   </section>
                                   <section>
@@ -702,18 +740,21 @@ export const VirUsageView = defineAppElement<{
                                                   values: assertWrap.isDefined(
                                                       authMethodCosts[index],
                                                   ).values,
-                                                  stripedPart: isPlan
-                                                      ? {
-                                                            label: `${authMethod.label}, covered by plan`,
-                                                            values: assertWrap.isDefined(
-                                                                planCoveredByAuthMethod[index],
-                                                            ).values,
-                                                        }
-                                                      : undefined,
+                                                  stripedPart:
+                                                      isPlan && isPlanCoveredCostCharted
+                                                          ? {
+                                                                label: `${authMethod.label}, covered by plan`,
+                                                                values: assertWrap.isDefined(
+                                                                    planCoveredByAuthMethod[index],
+                                                                ).values,
+                                                            }
+                                                          : undefined,
                                               };
                                           }),
                                           formatValue: measureFormatters[UsageMeasure.Cost],
-                                          stripedLabel: 'Covered by a plan',
+                                          stripedLabel: isPlanCoveredCostCharted
+                                              ? 'Covered by a plan'
+                                              : undefined,
                                       })}></${VirUsageBarChart}>
                                   </section>
                                   <section>

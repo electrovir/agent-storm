@@ -529,8 +529,8 @@ export function createUsageStore(prismaClient: PrismaClient) {
         /**
          * Saves a reading of what `provider`'s own login's plan billed beyond its limits this
          * billing period. The usage since the last reading that the plan was thought to cover
-         * becomes real cost, newest first, until it adds up to what the plan billed in between.
-         * Returns whether any did.
+         * becomes real cost, newest first, until it adds up to what the plan billed in between
+         * beyond the usage since then already counted as real cost. Returns whether any did.
          */
         async recordOverageSpend({
             provider,
@@ -578,17 +578,30 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 /** Spending falls back when a new billing period starts it again from zero. */
                 const newSpentUsd =
                     spentUsd >= lastReading.spentUsd ? spentUsd - lastReading.spentUsd : spentUsd;
-                if (newSpentUsd <= 0) {
+                const since = {
+                    authMethodKey,
+                    occurredAt: {
+                        gt: lastReading.recordedAt,
+                        lte: recordedAt,
+                    },
+                };
+                const uncovered = await transaction.usageRecord.aggregate({
+                    where: {
+                        ...since,
+                        isPlanCovered: false,
+                    },
+                    _sum: {
+                        costUsd: true,
+                    },
+                });
+                const unattributedUsd = newSpentUsd - (uncovered._sum.costUsd ?? 0);
+                if (unattributedUsd <= 0) {
                     return false;
                 }
                 const coveredRecords = await transaction.usageRecord.findMany({
                     where: {
-                        authMethodKey,
+                        ...since,
                         isPlanCovered: true,
-                        occurredAt: {
-                            gt: lastReading.recordedAt,
-                            lte: recordedAt,
-                        },
                     },
                     orderBy: {
                         occurredAt: 'desc',
@@ -600,7 +613,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 });
                 const overage = coveredRecords.reduce(
                     (picked, {costUsd}) => {
-                        return picked.costUsd >= newSpentUsd
+                        return picked.costUsd >= unattributedUsd
                             ? picked
                             : {
                                   costUsd: picked.costUsd + (costUsd ?? 0),
