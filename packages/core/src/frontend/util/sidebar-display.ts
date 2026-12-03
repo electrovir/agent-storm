@@ -150,6 +150,7 @@ export const sidebarSortingLabels: Readonly<Record<SidebarSorting, string>> = {
     [SidebarSorting.Date]: 'Sort by created',
     [SidebarSorting.Name]: 'Sort by name',
     [SidebarSorting.Status]: 'Sort by status',
+    [SidebarSorting.Manual]: 'Sort manually',
 };
 
 const paneStatusColor: Record<PaneStatus, string> = {

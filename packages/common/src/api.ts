@@ -433,11 +433,37 @@ export const settingsJsonSchema = {
                 SidebarSorting.Date,
                 SidebarSorting.Activity,
                 SidebarSorting.Status,
+                SidebarSorting.Manual,
             ],
             default: SidebarSorting.Name,
             title: 'Sidebar sorting',
             description:
-                'How the sidebar orders folders. "name" sorts alphabetically; "date" puts the most recently created repos and worktrees first; "activity" puts the ones you most recently typed into first; "status" puts the highest-precedence PR status ring first. Selectable from the filter icon next to the Add button in the sidebar as well.',
+                'How the sidebar orders folders. "name" sorts alphabetically; "date" puts the most recently created repos and worktrees first; "activity" puts the ones you most recently typed into first; "status" puts the highest-precedence PR status ring first; "manual" uses the order you dragged folders and threads into. Selectable from the filter icon next to the Add button in the sidebar as well.',
+        },
+        /**
+         * Written by dragging a folder in the sidebar while `sidebarSorting` is `manual`. Absent
+         * from `required` so older configs load.
+         */
+        sidebarFolderOrder: {
+            type: 'array',
+            default: [],
+            title: 'Sidebar folder order',
+            description:
+                'Folder paths in the order "manual" sidebar sorting lists them. Folders missing from it go last. Set by dragging folders in the sidebar.',
+            items: {
+                type: 'string',
+            },
+        },
+        /** Same as `sidebarFolderOrder`, for the threads within each folder. */
+        sidebarThreadOrder: {
+            type: 'array',
+            default: [],
+            title: 'Sidebar thread order',
+            description:
+                'Thread ids in the order "manual" sidebar sorting lists them within each folder. Threads missing from it go first. Set by dragging threads in the sidebar.',
+            items: {
+                type: 'string',
+            },
         },
         /**
          * Sticky Diff pane layout, written by that pane's own split/inline toggle so the choice
@@ -665,6 +691,8 @@ const settingsPatchSelection = {
     diffSoftWrap: true,
     diffHideAiExplanations: true,
     sidebarSorting: true,
+    sidebarFolderOrder: true,
+    sidebarThreadOrder: true,
     onlyShowRecent: true,
 } as const;
 

@@ -138,7 +138,7 @@ export enum SidebarGrouping {
  * time (newest first), falling back to name for folders the backend couldn't stat. `Activity` uses
  * the last time the user typed into any of the folder's panes, falling back to name for folders
  * nobody has typed in. `Status` puts the highest-precedence PR status ring first, falling back to
- * activity for ties.
+ * activity for ties. `Manual` uses the order the user dragged folders and threads into.
  *
  * The first variant is the default (`enumShape` picks the first value when the field is absent from
  * config), so `Name` stays as the out-of-the-box behavior.
@@ -148,6 +148,7 @@ export enum SidebarSorting {
     Date = 'date',
     Activity = 'activity',
     Status = 'status',
+    Manual = 'manual',
 }
 
 /**

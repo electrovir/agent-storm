@@ -1,8 +1,9 @@
 import {folderInfoShape, PrStatus, SidebarSorting} from '@agent-storm/common';
 import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
+import {convertDuration} from 'date-vir';
 import {AiProvider, RuntimeMode, ThreadOrigin, ThreadStatus, type Thread} from '../build-api.js';
-import {arrangeRepoGroups} from './sidebar-groups.js';
+import {arrangeRepoGroups, moveInManualOrder} from './sidebar-groups.js';
 import {type ThreadRepoGroup} from './thread-timeline.js';
 
 function createGroup({
@@ -84,6 +85,55 @@ function arrangedNames(params: Readonly<Omit<Parameters<typeof arrangeRepoGroups
 }
 
 describe(arrangeRepoGroups.name, () => {
+    it('reuses name sorting and refreshes date sorting when folder data changes', () => {
+        const params = {
+            groups,
+            folderInfo: new Map(),
+            repos: [],
+            sorting: SidebarSorting.Name,
+            onlyShowRecent: false,
+            showHidden: true,
+            searchQuery: '',
+        };
+        const folderInfo = new Map([
+            [
+                '/repos/beta',
+                {
+                    ...folderInfoShape.default,
+                    path: '/repos/beta',
+                    createdAtMs: 1,
+                },
+            ],
+        ]);
+        const byName = arrangeRepoGroups(params);
+        assert.strictEquals(
+            arrangeRepoGroups({
+                ...params,
+                folderInfo,
+            }),
+            byName,
+        );
+
+        const dateParams = {
+            ...params,
+            sorting: SidebarSorting.Date,
+        };
+        const before = arrangeRepoGroups(dateParams);
+        const after = arrangeRepoGroups({
+            ...dateParams,
+            folderInfo,
+        });
+        assert.deepEquals(
+            [
+                before[0]?.repo.name,
+                after[0]?.repo.name,
+            ],
+            [
+                'alpha',
+                'beta',
+            ],
+        );
+    });
     it('hides folders without threads or recent use and sorts the rest', () => {
         assert.deepEquals(
             arrangedNames({
@@ -117,6 +167,55 @@ describe(arrangeRepoGroups.name, () => {
                 'hotel',
             ],
         );
+    });
+    it('rechecks inactive folders at expiry and after the clock moves back', () => {
+        const lastInteractedAtMs = 1000.5;
+        const expiresAtMs =
+            Math.trunc(lastInteractedAtMs) +
+            convertDuration(
+                {
+                    days: 7,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds;
+        const params = {
+            folderInfo: new Map(),
+            repos: [
+                {
+                    path: '/repos/hotel',
+                    lastInteractedAtMs,
+                },
+            ],
+            sorting: SidebarSorting.Name,
+            onlyShowRecent: true,
+            showHidden: false,
+            searchQuery: '',
+        };
+        const originalNow = Date.now;
+        try {
+            Date.now = () => expiresAtMs - 1;
+            const beforeExpiry = arrangedNames(params).includes('hotel');
+            Date.now = () => expiresAtMs;
+            const atExpiry = arrangedNames(params).includes('hotel');
+            Date.now = () => expiresAtMs - 1;
+
+            assert.deepEquals(
+                {
+                    beforeExpiry,
+                    atExpiry,
+                    afterClockChange: arrangedNames(params).includes('hotel'),
+                },
+                {
+                    beforeExpiry: true,
+                    atExpiry: false,
+                    afterClockChange: true,
+                },
+            );
+        } finally {
+            Date.now = originalNow;
+        }
     });
     it('shows folders the user hid only while hidden folders are shown, or in a search', () => {
         const repos = [
@@ -300,6 +399,129 @@ describe(arrangeRepoGroups.name, () => {
                     name: 'hotel',
                     threadIds: [],
                 },
+            ],
+        );
+    });
+    it('sorts manually with unlisted folders last and unlisted threads first', () => {
+        const alpha = createGroup({
+            name: 'alpha',
+            threadTitle: 'Listed',
+            updatedAt: 1,
+        });
+        const threads = [
+            'unlisted',
+            'second',
+            'first',
+        ].map((id) => {
+            return {
+                ...assertWrap.isDefined(alpha.threads[0]),
+                id,
+            };
+        });
+        const arranged = arrangeRepoGroups({
+            groups: [
+                ...groups.filter((group) => group.repo.name !== 'alpha'),
+                {
+                    ...alpha,
+                    threads,
+                },
+            ],
+            folderInfo: new Map(),
+            repos: [],
+            sorting: SidebarSorting.Manual,
+            folderOrder: [
+                '/repos/gamma',
+                '/repos/alpha',
+                '/repos/removed',
+            ],
+            threadOrder: [
+                'first',
+                'second',
+            ],
+            onlyShowRecent: false,
+            showHidden: false,
+            searchQuery: '',
+        });
+        assert.deepEquals(
+            {
+                names: arranged.map((group) => group.repo.name),
+                alphaThreadIds: arranged[1]?.threads.map((thread) => thread.id),
+            },
+            {
+                names: [
+                    'gamma',
+                    'alpha',
+                    'beta',
+                    'echo',
+                    'hotel',
+                ],
+                alphaThreadIds: [
+                    'unlisted',
+                    'first',
+                    'second',
+                ],
+            },
+        );
+    });
+});
+
+describe(moveInManualOrder.name, () => {
+    it('moves an item among the shown ones', () => {
+        assert.deepEquals(
+            moveInManualOrder({
+                order: [
+                    'first',
+                    'second',
+                    'third',
+                ],
+                existing: [
+                    'first',
+                    'second',
+                    'third',
+                ],
+                shown: [
+                    'first',
+                    'second',
+                    'third',
+                ],
+                moved: 'third',
+                insertIndex: 0,
+            }),
+            [
+                'third',
+                'first',
+                'second',
+            ],
+        );
+    });
+    it('adds unlisted shown items, keeps hidden ones in place, and drops removed ones', () => {
+        assert.deepEquals(
+            moveInManualOrder({
+                order: [
+                    'removed',
+                    'first',
+                    'hidden',
+                    'second',
+                ],
+                existing: [
+                    'first',
+                    'hidden',
+                    'second',
+                    'new',
+                ],
+                shown: [
+                    'new',
+                    'first',
+                    'second',
+                ],
+                moved: 'first',
+                insertIndex: 2,
+            }),
+            [
+                'new',
+                'hidden',
+                'second',
+                'first',
             ],
         );
     });

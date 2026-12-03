@@ -9,8 +9,19 @@ import {
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
-import {classMap, css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
+import {
+    classMap,
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    type HTMLTemplateResult,
+    listen,
+    nothing,
+    onDomCreated,
+} from 'element-vir';
 import {
     createColoredIcon,
     createSizedIcon,
@@ -29,15 +40,68 @@ import {
     ViraThemeColorName,
 } from 'vira';
 import {type Thread, ThreadStatus} from '../../build-api.js';
-import {isThreadWorking} from '../../util/thread-activity.js';
 import {
     backgroundTaskSidebarStatusDisplay,
-    paneThreadSidebarStatus,
+    type paneThreadSidebarStatus,
     questionSidebarStatusDisplay,
     sidebarStatusDisplays,
-    sideChatSidebarStatus,
+    type sideChatSidebarStatus,
 } from './thread-display.js';
 import {unapprovedSettingsIcons} from './vir-folder-settings-modal.element.js';
+
+const prStatusMarkupByFolder = new WeakMap<
+    Readonly<FolderInfo>,
+    ReturnType<typeof renderFolderStatus>
+>();
+
+type SidebarStatus = NonNullable<(typeof sidebarStatusDisplays)[ThreadStatus]['status']>;
+const sidebarStatusMarkup = new WeakMap<SidebarStatus, HTMLTemplateResult>();
+const emptyTrailingStatus = html`
+    <span class="status"></span>
+`;
+
+function renderSidebarStatus(status: SidebarStatus) {
+    return getOrSetFromMap(sidebarStatusMarkup, status, () => {
+        return html`
+            <span
+                class=${status.isSpinning ? 'leading spinner' : 'status has-status'}
+                ${status.tooltip
+                    ? tooltip(status.tooltip, {
+                          delay: {
+                              milliseconds: 300,
+                          },
+                      })
+                    : nothing}
+                style=${css`
+                    color: ${viraThemeByKeys[status.color].foreground.body.foreground.value};
+                `}
+            >
+                <${ViraIcon.assign({
+                    icon: status.icon,
+                })}></${ViraIcon}>
+                ${status.isSpinning ? nothing : status.label || nothing}
+            </span>
+        `;
+    });
+}
+
+function renderFolderStatus({
+    icon,
+    tooltip: statusTooltip,
+}: Readonly<Pick<ReturnType<typeof getPrRingDisplay>, 'icon' | 'tooltip'>>) {
+    return icon
+        ? html`
+              <span
+                  class="folder-status"
+                  ${statusTooltip ? tooltip(statusTooltip, sidebarTooltipOptions) : nothing}
+              >
+                  <${ViraIcon.assign({
+                      icon,
+                  })}></${ViraIcon}>
+              </span>
+          `
+        : nothing;
+}
 
 const branchIcon = createColoredIcon(createSizedIcon(LucideGitBranchIcon, 12), {
     'vira-icon-stroke-color': viraThemeByKeys.grey.foreground.placeholder.foreground.value,
@@ -61,21 +125,51 @@ const watchModeIcons: Record<WatchModeStatus, ViraIconSvg> = {
     [WatchModeStatus.Paused]: createWatchModeIcon(LucideEyeIcon, ViraThemeColorName.yellow),
 };
 
+const watchStatusMarkup = new WeakMap<Readonly<FolderInfo['watchMode']>, HTMLTemplateResult>();
+
+function renderWatchStatus(watchMode: Readonly<FolderInfo['watchMode']>) {
+    return getOrSetFromMap(watchStatusMarkup, watchMode, () => {
+        const statusLabel =
+            watchMode.status === WatchModeStatus.Off ? 'Watch mode stopped.' : 'Watch mode is on.';
+        return html`
+            <span
+                class="watch-status"
+                ${tooltip(
+                    watchMode.message ? `${statusLabel} ${watchMode.message}` : statusLabel,
+                    sidebarTooltipOptions,
+                )}
+            >
+                <${ViraIcon.assign({
+                    icon: watchModeIcons[watchMode.status],
+                })}></${ViraIcon}>
+            </span>
+        `;
+    });
+}
+
+const threadMenuTrigger = ViraMenuTrigger.assign({
+    trigger: PopoverTrigger.ContextMenu,
+    popoverAnchor: PopoverAnchor.Mouse,
+    popoverOffset: sidebarContextMenuOffset,
+});
+
 /** One thread in the Build sidebar: its title, status, and latest activity. */
 export const VirBuildThreadRow = defineAppElement<{
     thread: Readonly<Thread>;
     /** The folder the thread runs in, which carries its PR status. */
     folderInfo: Readonly<FolderInfo> | undefined;
-    /** Why plugins flag the thread as a priority, beside its own priority setting. */
-    priorityReasons: ReadonlyArray<string>;
+    priorityTooltip: string | undefined;
     isActive: boolean;
     /** Shows the new-reply dot even while the row is active. */
     isMarkedUnread: boolean;
     isArchiving: boolean;
-    /** The thread's side chats, whose spinner and new-reply dot the row shows too. */
-    sideChats: ReadonlyArray<Readonly<Thread>>;
-    /** The AI Review and AI Watch threads in the thread's folder, whose spinner the row shows too. */
-    paneThreads: ReadonlyArray<Readonly<Thread>>;
+    /** Whether the thread or any of its side chats has an unread reply. */
+    hasUnreadReply: boolean;
+    /**
+     * The status to spin when the thread has no spinner of its own: its working side chat, else the
+     * folder's working AI Review or AI Watch thread.
+     */
+    companionSpinner: typeof sideChatSidebarStatus | typeof paneThreadSidebarStatus | undefined;
     /** Sizes the row for fingers, inside the mobile drawer. */
     mobileModal: boolean;
 }>()({
@@ -323,28 +417,9 @@ export const VirBuildThreadRow = defineAppElement<{
               : sidebarStatusDisplays[inputs.thread.status];
         /** Spinning statuses sit in the row's left padding so they never shift the title. */
         const ownSpinnerStatus = display.status?.isSpinning ? display.status : undefined;
-        const spinnerStatus =
-            ownSpinnerStatus ||
-            (inputs.sideChats.some(isThreadWorking)
-                ? sideChatSidebarStatus
-                : inputs.paneThreads.some(isThreadWorking)
-                  ? paneThreadSidebarStatus
-                  : undefined);
+        const spinnerStatus = ownSpinnerStatus || inputs.companionSpinner;
         const trailingStatus = ownSpinnerStatus ? undefined : display.status;
         const isWatchOff = inputs.folderInfo?.watchMode.status === WatchModeStatus.Off;
-        const priorityTooltip = inputs.priorityReasons.length
-            ? [
-                  ...(inputs.thread.isPriority
-                      ? [
-                            'Marked as priority.',
-                        ]
-                      : []),
-                  ...inputs.priorityReasons,
-              ].join(' ')
-            : 'Priority';
-        const hasUnreadReply =
-            inputs.thread.hasUnreadReply ||
-            inputs.sideChats.some((sideChat) => sideChat.hasUnreadReply);
         const shouldRecede = display.shouldRecede && !inputs.isActive;
         /**
          * A worktree made outside Agent Storm, such as by a worktree skill, has no
@@ -353,14 +428,19 @@ export const VirBuildThreadRow = defineAppElement<{
         const worktreeBranch =
             inputs.thread.worktreeBranch ||
             (inputs.folderInfo?.parentRepoPath ? inputs.folderInfo.branch : undefined);
-        const statusIcon = inputs.folderInfo?.prUrl
-            ? getPrRingDisplay(inputs.folderInfo)
+        const folderInfo = inputs.folderInfo;
+        const folderStatus = folderInfo?.prUrl
+            ? getOrSetFromMap(prStatusMarkupByFolder, folderInfo, () => {
+                  return renderFolderStatus(getPrRingDisplay(folderInfo));
+              })
             : worktreeBranch
-              ? {
-                    icon: branchIcon,
-                    tooltip: worktreeBranch,
-                }
-              : undefined;
+              ? guard([worktreeBranch], () => {
+                    return renderFolderStatus({
+                        icon: branchIcon,
+                        tooltip: worktreeBranch,
+                    });
+                })
+              : nothing;
 
         function select() {
             dispatch(
@@ -454,11 +534,7 @@ export const VirBuildThreadRow = defineAppElement<{
                   `;
 
         return html`
-            <${ViraMenuTrigger.assign({
-                trigger: PopoverTrigger.ContextMenu,
-                popoverAnchor: PopoverAnchor.Mouse,
-                popoverOffset: sidebarContextMenuOffset,
-            })}
+            <${threadMenuTrigger}
                 ${listen(ViraMenuTrigger.events.openChange, (event) => {
                     updateState({
                         isMenuOpen: event.detail,
@@ -494,27 +570,8 @@ export const VirBuildThreadRow = defineAppElement<{
                     })}
                 >
                     ${spinnerStatus
-                        ? html`
-                              <span
-                                  class="leading spinner"
-                                  ${spinnerStatus.tooltip
-                                      ? tooltip(spinnerStatus.tooltip, {
-                                            delay: {
-                                                milliseconds: 300,
-                                            },
-                                        })
-                                      : nothing}
-                                  style=${css`
-                                      color: ${viraThemeByKeys[spinnerStatus.color].foreground.body
-                                          .foreground.value};
-                                  `}
-                              >
-                                  <${ViraIcon.assign({
-                                      icon: spinnerStatus.icon,
-                                  })}></${ViraIcon}>
-                              </span>
-                          `
-                        : hasUnreadReply && (!inputs.isActive || inputs.isMarkedUnread)
+                        ? renderSidebarStatus(spinnerStatus)
+                        : inputs.hasUnreadReply && (!inputs.isActive || inputs.isMarkedUnread)
                           ? html`
                                 <span class="leading">
                                     <span
@@ -526,11 +583,11 @@ export const VirBuildThreadRow = defineAppElement<{
                             `
                           : nothing}
                     <div class="top">
-                        ${inputs.thread.isPriority || inputs.priorityReasons.length
+                        ${check.isDefined(inputs.priorityTooltip)
                             ? html`
                                   <span
                                       class="priority-status"
-                                      ${tooltip(priorityTooltip, sidebarTooltipOptions)}
+                                      ${tooltip(inputs.priorityTooltip, sidebarTooltipOptions)}
                                   >
                                       <${ViraIcon.assign({
                                           icon: priorityIcon,
@@ -568,122 +625,65 @@ export const VirBuildThreadRow = defineAppElement<{
                             : nothing}
                         ${title}
                         <span class="trailing">
-                            <span
-                                class=${classMap({
-                                    status: true,
-                                    'has-status': !!trailingStatus,
-                                })}
-                                ${trailingStatus?.tooltip
-                                    ? tooltip(trailingStatus.tooltip, {
-                                          delay: {
-                                              milliseconds: 300,
-                                          },
-                                      })
-                                    : nothing}
-                                style=${trailingStatus
-                                    ? css`
-                                          color: ${viraThemeByKeys[trailingStatus.color].foreground
-                                              .body.foreground.value};
-                                      `
-                                    : nothing}
-                            >
-                                ${trailingStatus
-                                    ? html`
-                                          <${ViraIcon.assign({
-                                              icon: trailingStatus.icon,
-                                          })}></${ViraIcon}>
-                                          ${trailingStatus.label || nothing}
-                                      `
-                                    : nothing}
-                            </span>
-                            ${inputs.folderInfo &&
-                            (inputs.folderInfo.watchMode.status !== WatchModeStatus.Off ||
-                                inputs.folderInfo.watchMode.message)
-                                ? html`
-                                      <span
-                                          class="watch-status"
-                                          ${tooltip(
-                                              [
-                                                  inputs.folderInfo.watchMode.status ===
-                                                  WatchModeStatus.Off
-                                                      ? 'Watch mode stopped.'
-                                                      : 'Watch mode is on.',
-                                                  inputs.folderInfo.watchMode.message,
-                                              ]
-                                                  .filter(check.isTruthy)
-                                                  .join(' '),
-                                              sidebarTooltipOptions,
-                                          )}
-                                      >
-                                          <${ViraIcon.assign({
-                                              icon: watchModeIcons[
-                                                  inputs.folderInfo.watchMode.status
-                                              ],
-                                          })}></${ViraIcon}>
-                                      </span>
-                                  `
+                            ${trailingStatus
+                                ? renderSidebarStatus(trailingStatus)
+                                : emptyTrailingStatus}
+                            ${folderInfo && (!isWatchOff || folderInfo.watchMode.message)
+                                ? renderWatchStatus(folderInfo.watchMode)
                                 : nothing}
-                            ${statusIcon?.icon
-                                ? html`
-                                      <span
-                                          class="folder-status"
-                                          ${statusIcon.tooltip
-                                              ? tooltip(statusIcon.tooltip, sidebarTooltipOptions)
-                                              : nothing}
-                                      >
-                                          <${ViraIcon.assign({
-                                              icon: statusIcon.icon,
-                                          })}></${ViraIcon}>
-                                      </span>
-                                  `
-                                : nothing}
+                            ${folderStatus}
                         </span>
                     </div>
                 </div>
-                ${renderMenuItemEntries([
-                    {
-                        content: 'Rename',
-                        onClick: startRename,
-                    },
-                    {
-                        content: inputs.thread.isPriority ? 'Remove priority' : 'Mark as priority',
-                        onClick() {
-                            dispatch(
-                                new events.priorityChanged({
-                                    detail: !inputs.thread.isPriority,
-                                }),
-                            );
-                        },
-                    },
-                    {
-                        disabled: inputs.thread.hasUnreadReply,
-                        content: 'Mark unread',
-                        onClick() {
-                            dispatch(
-                                new events.markedUnread({
-                                    detail: undefined,
-                                }),
-                            );
-                        },
-                    },
-                    {
-                        hidden: !inputs.folderInfo || (!inputs.folderInfo.prUrl && isWatchOff),
-                        content: isWatchOff ? 'Watch PR' : 'Stop watching PR',
-                        iconOverride: isWatchOff ? LucideEyeIcon : LucideEyeOffIcon,
-                        onClick() {
-                            dispatch(
-                                new events.watchChanged({
-                                    detail: isWatchOff,
-                                }),
-                            );
-                        },
-                    },
-                    {
-                        disabled: inputs.isArchiving,
-                        content: 'Archive',
-                        onClick: archive,
-                    },
-                ])}
+                ${state.isMenuOpen
+                    ? renderMenuItemEntries([
+                          {
+                              content: 'Rename',
+                              onClick: startRename,
+                          },
+                          {
+                              content: inputs.thread.isPriority
+                                  ? 'Remove priority'
+                                  : 'Mark as priority',
+                              onClick() {
+                                  dispatch(
+                                      new events.priorityChanged({
+                                          detail: !inputs.thread.isPriority,
+                                      }),
+                                  );
+                              },
+                          },
+                          {
+                              disabled: inputs.thread.hasUnreadReply,
+                              content: 'Mark unread',
+                              onClick() {
+                                  dispatch(
+                                      new events.markedUnread({
+                                          detail: undefined,
+                                      }),
+                                  );
+                              },
+                          },
+                          {
+                              hidden:
+                                  !inputs.folderInfo || (!inputs.folderInfo.prUrl && isWatchOff),
+                              content: isWatchOff ? 'Watch PR' : 'Stop watching PR',
+                              iconOverride: isWatchOff ? LucideEyeIcon : LucideEyeOffIcon,
+                              onClick() {
+                                  dispatch(
+                                      new events.watchChanged({
+                                          detail: isWatchOff,
+                                      }),
+                                  );
+                              },
+                          },
+                          {
+                              disabled: inputs.isArchiving,
+                              content: 'Archive',
+                              onClick: archive,
+                          },
+                      ])
+                    : nothing}
             </${ViraMenuTrigger}>
         `;
     },

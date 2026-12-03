@@ -47,12 +47,11 @@ export function countElementsBefore({
     position: number;
     isVertical: boolean;
 }>) {
-    return elements.filter((element) => {
+    return elements.reduce((count, element) => {
         const rect = element.getBoundingClientRect();
-        return isVertical
-            ? rect.top + rect.height / 2 < position
-            : rect.left + rect.width / 2 < position;
-    }).length;
+        const midpoint = isVertical ? rect.top + rect.height / 2 : rect.left + rect.width / 2;
+        return count + (midpoint < position ? 1 : 0);
+    }, 0);
 }
 
 /**
