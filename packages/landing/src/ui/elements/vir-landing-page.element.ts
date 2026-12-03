@@ -1,12 +1,15 @@
 import {assertWrap} from '@augment-vir/assert';
 import {css, html, listen} from 'element-vir';
 import {
+    LucideKeyRoundIcon,
+    LucideMonitorSmartphoneIcon,
     LucidePauseIcon,
     LucidePlayIcon,
     ViraButton,
     ViraColorVariant,
     ViraEmphasis,
     ViraIcon,
+    type ViraIconSvg,
     ViraSize,
     tooltip,
 } from 'vira';
@@ -30,6 +33,27 @@ enum PageSection {
     Install = 'install',
     Tour = 'tour',
 }
+
+const callouts: ReadonlyArray<
+    Readonly<{
+        icon: ViraIconSvg;
+        title: string;
+        description: string;
+    }>
+> = [
+    {
+        icon: LucideMonitorSmartphoneIcon,
+        title: 'Works on your phone',
+        description:
+            'Open Agent Storm from your phone over your network. The layout fits small screens, so you can check on a thread, approve its next step, or send a new task away from your desk.',
+    },
+    {
+        icon: LucideKeyRoundIcon,
+        title: 'All your logins in one place',
+        description:
+            'Save as many Claude and Codex logins as you have, plan or API key. Choose which one each thread or folder uses, and see usage for each login separately.',
+    },
+];
 
 const features: ReadonlyArray<
     Readonly<{
@@ -219,6 +243,40 @@ export const VirLandingPage = defineLandingElement()({
             border-bottom: 1px solid ${siteColors.line};
         }
 
+        .callouts {
+            border-bottom: 1px solid ${siteColors.line};
+        }
+
+        .callouts-content {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 9%;
+            padding: 44px 0;
+        }
+
+        .callout {
+            display: flex;
+            align-items: start;
+            gap: 18px;
+
+            & ${ViraIcon} {
+                flex-shrink: 0;
+                width: 32px;
+                height: 32px;
+                color: ${siteColors.teal};
+            }
+
+            & h3 {
+                margin-bottom: 7px;
+                font-size: 1.375rem;
+                letter-spacing: -0.025em;
+            }
+
+            & p {
+                color: ${siteColors.bodyText};
+            }
+        }
+
         .tour-content {
             padding: 64px 0 52px;
 
@@ -318,8 +376,14 @@ export const VirLandingPage = defineLandingElement()({
             }
 
             .install-content,
+            .callouts-content,
             .highlights-content {
                 grid-template-columns: 1fr;
+            }
+
+            .callouts-content {
+                gap: 28px;
+                padding: 34px 0;
             }
 
             .install-content {
@@ -431,7 +495,7 @@ export const VirLandingPage = defineLandingElement()({
                             <p>
                                 Keep your Claude and Codex threads, shells, and code changes
                                 together as you move between projects. Agent Storm runs on your
-                                machine and opens in your browser.
+                                machine and opens in your browser, on your computer or your phone.
                             </p>
                             <div class="actions">
                                 ${renderSectionLink({
@@ -470,6 +534,24 @@ export const VirLandingPage = defineLandingElement()({
                         </${ViraButton}>
                     </div>
                 </div>
+                <section class="section callouts">
+                    <div class="callouts-content">
+                        ${callouts.map((callout) => {
+                            return html`
+                                <div class="callout">
+                                    <${ViraIcon.assign({
+                                        icon: callout.icon,
+                                        fitContainer: true,
+                                    })}></${ViraIcon}>
+                                    <div>
+                                        <h3>${callout.title}</h3>
+                                        <p>${callout.description}</p>
+                                    </div>
+                                </div>
+                            `;
+                        })}
+                    </div>
+                </section>
                 <section class="section install" id=${PageSection.Install}>
                     <div class="install-content">
                         <div>
@@ -479,7 +561,8 @@ export const VirLandingPage = defineLandingElement()({
                                 terminal. The first run installs Agent Storm under
                                 <code>~/.agent-storm</code>
                                 and keeps it up to date. Paste the sign-in secret it prints into
-                                your browser.
+                                your browser. To use it from your phone, open the same port at your
+                                computer’s network address.
                             </p>
                         </div>
                         <div>
