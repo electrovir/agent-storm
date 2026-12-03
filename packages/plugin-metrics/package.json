@@ -34,7 +34,7 @@
         "@agent-storm/core": "^0.11.3",
         "@augment-vir/assert": "^32.7.2",
         "@augment-vir/common": "^32.7.2",
-        "@aws-sdk/client-cloudwatch": "^3.1178.0",
+        "@aws-sdk/client-cloudwatch": "^3.1179.0",
         "@prisma/client": "7.10.1",
         "agent-storm-util": "^0.11.3",
         "better-sqlite3": "^13.2.0",
