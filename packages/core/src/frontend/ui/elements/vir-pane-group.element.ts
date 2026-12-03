@@ -192,6 +192,13 @@ export const VirPaneGroup = defineAppElement<{
         | ReadonlyArray<ReadonlyArray<Readonly<Pick<PaneTab, 'kind' | 'state'>>>>
         | undefined;
     /**
+     * Makes the layout a pane group with no saved layout starts with. Takes precedence over
+     * `defaultTabs`.
+     */
+    createDefaultLayout?: (() => Readonly<TabLayout>) | undefined;
+    /** Added to the end of every tab's menu. */
+    extraTabMenuEntries?: ReadonlyArray<ViraMenuItemEntry> | undefined;
+    /**
      * Puts the first tab of a terminal kind in the active group, instead of a new group split off
      * to its right.
      */
@@ -362,22 +369,24 @@ export const VirPaneGroup = defineAppElement<{
             baseLayout ||
             uiLayout.takeShowRequests(layoutKey).reduce(
                 (layout: Readonly<TabLayout>, kind) => showTabKind(layout, kind),
-                inputs.defaultTabs
-                    ? createTabLayout(
-                          inputs.defaultTabs.map((groupTabs) => {
-                              return groupTabs.map((tab) => {
-                                  return {
-                                      ...tab,
-                                      id: createTabId(tab.kind),
-                                  };
-                              });
-                          }),
-                      )
-                    : createDefaultTabLayout({
-                          sessions,
-                          panes: inputs.context.panes,
-                          extensionInputs,
-                      }),
+                inputs.createDefaultLayout
+                    ? inputs.createDefaultLayout()
+                    : inputs.defaultTabs
+                      ? createTabLayout(
+                            inputs.defaultTabs.map((groupTabs) => {
+                                return groupTabs.map((tab) => {
+                                    return {
+                                        ...tab,
+                                        id: createTabId(tab.kind),
+                                    };
+                                });
+                            }),
+                        )
+                      : createDefaultTabLayout({
+                            sessions,
+                            panes: inputs.context.panes,
+                            extensionInputs,
+                        }),
             );
         if (!baseLayout) {
             if (isDebugLogEnabled()) {
@@ -906,9 +915,18 @@ export const VirPaneGroup = defineAppElement<{
                 layout,
                 tabs: typedObjectFromEntries(
                     tabs.map((tab) => {
+                        const described = describeTab(tab);
                         return [
                             tab.id,
-                            describeTab(tab),
+                            inputs.extraTabMenuEntries?.length
+                                ? {
+                                      ...described,
+                                      menuEntries: [
+                                          ...described.menuEntries,
+                                          ...inputs.extraTabMenuEntries,
+                                      ],
+                                  }
+                                : described,
                         ];
                     }),
                 ),

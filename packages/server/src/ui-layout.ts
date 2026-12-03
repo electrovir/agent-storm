@@ -42,6 +42,15 @@ const appLayoutShape = defineShape({
             alsoUndefined: true,
         },
     ),
+    defaultTabLayouts: optionalShape(
+        recordShape({
+            keys: '',
+            values: sharedTabLayoutShape,
+        }),
+        {
+            alsoUndefined: true,
+        },
+    ),
 });
 
 const folderStateShape = defineShape({
@@ -129,6 +138,7 @@ export async function readAppLayout() {
         mainTabOrder: appLayout?.mainTabOrder || [],
         enabledActivities: appLayout?.enabledActivities || {},
         rememberedSelections: appLayout?.rememberedSelections || {},
+        defaultTabLayouts: appLayout?.defaultTabLayouts || {},
     };
 }
 
@@ -303,6 +313,28 @@ export async function saveRememberedSelection({
                       [key]: value,
                   }
                 : omitObjectKeys(existing.rememberedSelections, [
+                      key,
+                  ]),
+        };
+    });
+}
+
+/** An omitted `layout` removes `key`'s default tab layout. */
+export async function saveDefaultTabLayout({
+    key,
+    layout,
+}: Readonly<{
+    key: string;
+    layout?: Readonly<SharedTabLayout> | undefined;
+}>) {
+    return await changeAppLayout((existing) => {
+        return {
+            defaultTabLayouts: layout
+                ? {
+                      ...existing.defaultTabLayouts,
+                      [key]: layout,
+                  }
+                : omitObjectKeys(existing.defaultTabLayouts, [
                       key,
                   ]),
         };

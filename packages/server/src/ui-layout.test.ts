@@ -13,7 +13,7 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {changeAppLayout, loadUiLayout} = await import('./ui-layout.js');
+const {changeAppLayout, loadUiLayout, saveDefaultTabLayout} = await import('./ui-layout.js');
 
 describe(loadUiLayout.name, () => {
     it('loads the layout a save made while another load was reading', async () => {
@@ -32,5 +32,41 @@ describe(loadUiLayout.name, () => {
         assert.deepEquals((await loadUiLayout()).mainTabOrder, [
             'saved-tab',
         ]);
+    });
+});
+
+describe(saveDefaultTabLayout.name, () => {
+    const layout = {
+        tabs: {
+            chat: {
+                id: 'chat',
+                kind: 'ai-chat',
+            },
+        },
+        groups: {
+            n0: {
+                tabIds: [
+                    'chat',
+                ],
+            },
+        },
+        splits: {},
+        rootId: 'n0',
+        nextNodeId: 1,
+    };
+
+    it('saves a default tab layout and removes it again', async () => {
+        await saveDefaultTabLayout({
+            key: 'new-thread',
+            layout,
+        });
+        assert.deepEquals((await loadUiLayout()).defaultTabLayouts, {
+            'new-thread': layout,
+        });
+
+        await saveDefaultTabLayout({
+            key: 'new-thread',
+        });
+        assert.deepEquals((await loadUiLayout()).defaultTabLayouts, {});
     });
 });

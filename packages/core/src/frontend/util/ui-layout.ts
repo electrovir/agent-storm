@@ -1,5 +1,6 @@
 import {
     activityBarSaveEndpoint,
+    defaultTabLayoutSaveEndpoint,
     parsePaneGroupKey,
     rememberedSelectionSaveEndpoint,
     tabLayoutSaveEndpoint,
@@ -21,7 +22,14 @@ import {fetchApi} from './api-client.js';
 import {isDebugLogEnabled, logDebug} from './debug-log.js';
 import {type FolderDataObservable} from './folder-data.js';
 import {localStorageClient, type RememberedSelection} from './local-storage-client.js';
-import {joinTabLayout, showTabKind, splitTabLayout, type TabLayout} from './tab-layout.js';
+import {
+    isTabLayoutConsistent,
+    joinTabLayout,
+    showTabKind,
+    splitTabLayout,
+    toTabLayoutTemplate,
+    type TabLayout,
+} from './tab-layout.js';
 
 export type UiLayoutObservable = ReturnType<typeof createUiLayout>;
 
@@ -183,6 +191,7 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                         mainTabOrder: [],
                         enabledActivities: {},
                         rememberedSelections: {},
+                        defaultTabLayouts: {},
                     },
                     'load fallback',
                 );
@@ -442,6 +451,53 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                     requestData: {
                         key: memory.key,
                         value: value || '',
+                    },
+                });
+            });
+        },
+        /**
+         * The layout saved under `key` for new pane groups to start from, as made by
+         * {@link toTabLayoutTemplate}. Undefined when none is saved or the saved one is broken.
+         */
+        getDefaultTabLayout(key: string) {
+            const template = observable.value.layout?.defaultTabLayouts[key];
+            return template && isTabLayoutConsistent(template) ? template : undefined;
+        },
+        /**
+         * Saves `layout`, without its terminal tabs or any tab's state, as the layout new pane
+         * groups under `key` start from. `undefined` removes it, going back to the built-in one.
+         */
+        setDefaultTabLayout({
+            key,
+            layout,
+        }: Readonly<{
+            key: string;
+            layout: Readonly<TabLayout> | undefined;
+        }>) {
+            const current = observable.value.layout;
+            if (!current) {
+                return;
+            }
+            const template = layout && toTabLayoutTemplate(layout);
+            setLayout(
+                {
+                    ...current,
+                    defaultTabLayouts: template
+                        ? {
+                              ...current.defaultTabLayouts,
+                              [key]: template,
+                          }
+                        : omitObjectKeys(current.defaultTabLayouts, [
+                              key,
+                          ]),
+                },
+                'setDefaultTabLayout',
+            );
+            void save(() => {
+                return fetchApi(defaultTabLayoutSaveEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        key,
+                        layout: template,
                     },
                 });
             });

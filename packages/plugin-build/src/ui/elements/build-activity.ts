@@ -6,6 +6,7 @@ import {
     sessionScopeMoveEndpoint,
     SplitEdge,
     toPaneGroupKey,
+    type PaneTab,
 } from '@agent-storm/common';
 import {
     addTab,
@@ -49,6 +50,10 @@ import {
     startThreadSync,
     type BuildState,
 } from '../../util/build-state.js';
+import {
+    createThreadLayoutFromTemplate,
+    defaultThreadLayoutKey,
+} from '../../util/default-thread-layout.js';
 import {isReviewTabsWanted} from '../../util/thread-activity.js';
 import {findChatTab, showViewerTab} from '../../util/viewer-placement.js';
 import {aiChatPane} from './ai-chat-pane.js';
@@ -179,9 +184,9 @@ export const buildActivity = defineActivity({
             return (!isFolderGone(thread.cwd) && thread.cwd) || thread.repoPath;
         }
         /**
-         * A thread usually has its layout well before its PR waits on the viewer, so `defaultTabs`
-         * alone would miss it. Done once per PR so closing the tabs keeps them closed. The shown
-         * thread waits until the user leaves it, so its tabs don't move while they're reading
+         * A thread usually has its layout well before its PR waits on the viewer, so its first
+         * layout alone would miss it. Done once per PR so closing the tabs keeps them closed. The
+         * shown thread waits until the user leaves it, so its tabs don't move while they're reading
          * them.
          */
         if (context.uiLayout.value.layout) {
@@ -377,8 +382,8 @@ export const buildActivity = defineActivity({
             });
         }
         /**
-         * A shown thread without a layout gets its review tabs from `defaultTabs` or with the tabs
-         * it brings from its previous folder, so leaving it mustn't rearrange them again.
+         * A shown thread without a layout gets its review tabs from `createThreadLayout` or with
+         * the tabs it brings from its previous folder, so leaving it mustn't rearrange them again.
          */
         if (thread && folderPr?.prUrl && isReviewWanted && isLayoutMissing) {
             buildMemory.reviewTabsPrUrl.writeFolder({
@@ -386,32 +391,111 @@ export const buildActivity = defineActivity({
                 value: folderPr.prUrl,
             });
         }
-        const chatTab = {
-            kind: aiChatPane.id,
-            state: {
-                threadId: threadId || '',
-            },
-        };
         /** A PR waiting on the viewer opens on its diff, with the Review tab beside it. */
-        const defaultTabs = isReviewWanted
-            ? [
-                  [
+        function listBuiltInTabs({
+            layoutThreadId,
+            isReview,
+        }: Readonly<{
+            layoutThreadId: string;
+            isReview: boolean;
+        }>): PaneTab[][] {
+            const chatTab = {
+                id: createTabId(aiChatPane.id),
+                kind: aiChatPane.id,
+                state: {
+                    threadId: layoutThreadId,
+                },
+            };
+            return isReview
+                ? [
+                      [
+                          {
+                              id: createTabId(diffPaneId),
+                              kind: diffPaneId,
+                          },
+                          chatTab,
+                      ],
+                      [
+                          {
+                              id: createTabId(reviewPaneId),
+                              kind: reviewPaneId,
+                          },
+                      ],
+                  ]
+                : [
+                      [
+                          chatTab,
+                      ],
+                  ];
+        }
+
+        /**
+         * A new thread starts from the user's saved default layout, unless its PR waits on the
+         * viewer, which keeps its review tabs.
+         */
+        function createThreadLayout(
+            params: Readonly<{
+                layoutThreadId: string;
+                isReview: boolean;
+            }>,
+        ) {
+            const template = params.isReview
+                ? undefined
+                : context.uiLayout.getDefaultTabLayout(defaultThreadLayoutKey);
+            return template
+                ? createThreadLayoutFromTemplate({
+                      template,
+                      threadId: params.layoutThreadId,
+                  })
+                : createTabLayout(listBuiltInTabs(params));
+        }
+        const draftLayoutParams = {
+            layoutThreadId: '',
+            isReview: false,
+        };
+        /**
+         * Every new-thread draft starts over from the new default, since a draft keeps its tabs
+         * until it becomes a thread.
+         */
+        function changeDefaultLayout(layout: Readonly<TabLayout> | undefined) {
+            context.uiLayout.setDefaultTabLayout({
+                key: defaultThreadLayoutKey,
+                layout,
+            });
+            getObjectTypedKeys(context.uiLayout.value.layout?.tabLayouts || {})
+                .filter((key) => {
+                    return key !== layoutKey && parsePaneGroupKey(key).scope === newThreadScope;
+                })
+                .forEach((draftKey) => {
+                    context.uiLayout.updateTabLayout({
+                        folder: draftKey,
+                        update() {
+                            return createThreadLayout(draftLayoutParams);
+                        },
+                    });
+                });
+        }
+        const extraTabMenuEntries = [
+            {
+                content: 'Save layout as default for new threads',
+                onClick() {
+                    const current = context.uiLayout.getTabLayout(layoutKey);
+                    if (current) {
+                        changeDefaultLayout(current);
+                    }
+                },
+            },
+            ...(context.uiLayout.getDefaultTabLayout(defaultThreadLayoutKey)
+                ? [
                       {
-                          kind: diffPaneId,
+                          content: 'Reset default layout for new threads',
+                          onClick() {
+                              changeDefaultLayout(undefined);
+                          },
                       },
-                      chatTab,
-                  ],
-                  [
-                      {
-                          kind: reviewPaneId,
-                      },
-                  ],
-              ]
-            : [
-                  [
-                      chatTab,
-                  ],
-              ];
+                  ]
+                : []),
+        ];
 
         return keyed(
             `${scope}:${folder}`,
@@ -421,7 +505,13 @@ export const buildActivity = defineActivity({
                     active: true,
                     context,
                     scope,
-                    defaultTabs,
+                    createDefaultLayout() {
+                        return createThreadLayout({
+                            layoutThreadId: threadId || '',
+                            isReview: isReviewWanted,
+                        });
+                    },
+                    extraTabMenuEntries,
                 })}
                     ${listen(VirAiChat.events.threadCreated, async (event) => {
                         const newThreadId = event.detail.thread.id;
@@ -472,16 +562,7 @@ export const buildActivity = defineActivity({
                         context.uiLayout.updateTabLayout({
                             folder: layoutKey,
                             update() {
-                                return createTabLayout(
-                                    defaultTabs.map((groupTabs) => {
-                                        return groupTabs.map((tab) => {
-                                            return {
-                                                ...tab,
-                                                id: createTabId(tab.kind),
-                                            };
-                                        });
-                                    }),
-                                );
+                                return createThreadLayout(draftLayoutParams);
                             },
                         });
                         state.draftRepoPath.setValue(undefined);

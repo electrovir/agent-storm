@@ -1824,6 +1824,14 @@ export const uiLayoutShape = defineShape({
         keys: '',
         values: '',
     }),
+    /**
+     * Tab layouts new pane groups start from instead of their built-in defaults, keyed by whoever
+     * saved them (such as the Build activity's new threads). Their tabs hold no state.
+     */
+    defaultTabLayouts: recordShape({
+        keys: '',
+        values: sharedTabLayoutShape,
+    }),
 });
 
 export type UiLayout = typeof uiLayoutShape.runtimeType;
@@ -1877,6 +1885,26 @@ export const rememberedSelectionSaveEndpoint = defineEndpoint({
             requestData: defineShape({
                 key: '',
                 value: '',
+            }),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: uiLayoutShape,
+                },
+            },
+        },
+    },
+});
+
+/** Saves the default tab layout under `key`. An omitted `layout` removes it. */
+export const defaultTabLayoutSaveEndpoint = defineEndpoint({
+    path: '/ui-layout/default-tab-layout',
+    requests: {
+        [HttpMethod.Put]: {
+            requestData: defineShape({
+                key: '',
+                layout: optionalShape(sharedTabLayoutShape, {
+                    alsoUndefined: true,
+                }),
             }),
             responses: {
                 [HttpStatus.Ok]: {
@@ -2567,6 +2595,7 @@ export const agentStormService = defineApi({
         tabLayoutSaveEndpoint,
         activityBarSaveEndpoint,
         rememberedSelectionSaveEndpoint,
+        defaultTabLayoutSaveEndpoint,
         foldersEndpoint,
         updateCheckEndpoint,
         installUpdateEndpoint,

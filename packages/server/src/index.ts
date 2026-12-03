@@ -18,6 +18,7 @@ import {
     coreEventsApi,
     createPathEndpoint,
     createUserEndpoint,
+    defaultTabLayoutSaveEndpoint,
     deleteUserEndpoint,
     foldersEndpoint,
     folderSettingsApprovalEndpoint,
@@ -197,6 +198,7 @@ import {
     pruneFolderStates,
     readUiLayoutRevision,
     saveActivityBar,
+    saveDefaultTabLayout,
     saveRememberedSelection,
     saveTabLayout,
 } from './ui-layout.js';
@@ -901,6 +903,19 @@ const activityBarSaveImplementation = implementor.implementEndpoint(activityBarS
         };
     },
 });
+
+const defaultTabLayoutSaveImplementation = implementor.implementEndpoint(
+    defaultTabLayoutSaveEndpoint,
+    {
+        async [HttpMethod.Put]({requestData}) {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: await saveDefaultTabLayout(requestData),
+                },
+            };
+        },
+    },
+);
 
 const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
     rememberedSelectionSaveEndpoint,
@@ -1640,6 +1655,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         tabLayoutSaveImplementation,
         activityBarSaveImplementation,
         rememberedSelectionSaveImplementation,
+        defaultTabLayoutSaveImplementation,
         foldersImplementation,
         updateCheckImplementation,
         installUpdateImplementation,

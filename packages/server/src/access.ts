@@ -37,6 +37,7 @@ export const routeAccess: Readonly<
     '/ui-layout/tab-layout': EndpointAccess.AnyUser,
     '/ui-layout/remembered-selection': EndpointAccess.AnyUser,
     '/ui-layout/activity-bar': EndpointAccess.AnyUser,
+    '/ui-layout/default-tab-layout': EndpointAccess.AnyUser,
     '/folders': EndpointAccess.AnyUser,
     '/update-check': EndpointAccess.AnyUser,
     '/update-install': EndpointAccess.AnyUser,
