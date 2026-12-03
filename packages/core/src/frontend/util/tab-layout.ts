@@ -228,18 +228,22 @@ function removeGroup(layout: Readonly<TabLayout>, groupId: string): TabLayout {
             },
         },
     };
-    const collapsed: TabLayout =
+    const replaced =
         childIds.length === 1
-            ? {
-                  ...replaceNode(withoutGroup, {
-                      nodeId: parentId,
-                      replacementId: neighborId,
-                  }),
-                  splits: omitObjectKeys(withoutGroup.splits, [
-                      parentId,
-                  ]),
-              }
-            : withoutGroup;
+            ? replaceNode(withoutGroup, {
+                  nodeId: parentId,
+                  replacementId: neighborId,
+              })
+            : undefined;
+    /** Built from `replaced`'s splits, which point the grandparent split at the neighbor. */
+    const collapsed: TabLayout = replaced
+        ? {
+              ...replaced,
+              splits: omitObjectKeys(replaced.splits, [
+                  parentId,
+              ]),
+          }
+        : withoutGroup;
     return {
         ...collapsed,
         activeGroupId:

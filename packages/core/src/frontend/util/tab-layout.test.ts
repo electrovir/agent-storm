@@ -932,6 +932,38 @@ function createTemplateSource() {
     return selectTab(layout, 'pane1');
 }
 
+describe(`${closeTab.name} in a nested split`, () => {
+    it('collapses a split below the root into the remaining group', () => {
+        const nested = splitTab(
+            createTabLayout([
+                [
+                    createTab('a'),
+                ],
+                [
+                    createTab('b'),
+                    createTab('c'),
+                ],
+            ]),
+            {
+                tabId: 'c',
+                groupId: 'n1',
+                edge: SplitEdge.Bottom,
+            },
+        );
+        const closed = closeTab(nested, 'c');
+
+        assert.isTrue(isTabLayoutConsistent(splitTabLayout(closed).shared));
+        assert.deepEquals(listGroupTabs(closed), [
+            [
+                'a',
+            ],
+            [
+                'b',
+            ],
+        ]);
+    });
+});
+
 describe(toTabLayoutTemplate.name, () => {
     it('keeps groups, splits, and names, and drops terminals, state, and selection', () => {
         const template = toTabLayoutTemplate(createTemplateSource());

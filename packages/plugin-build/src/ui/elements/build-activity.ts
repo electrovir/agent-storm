@@ -347,6 +347,7 @@ export const buildActivity = defineActivity({
                           tab.state?.threadId !== threadId &&
                           !tab.state?.parentThreadId &&
                           (!check.isString(tab.state?.threadId) ||
+                              !tab.state.threadId ||
                               !!findStateThread(state, tab.state.threadId))
                       );
                   },
@@ -449,10 +450,6 @@ export const buildActivity = defineActivity({
                   })
                 : createTabLayout(listBuiltInTabs(params));
         }
-        const draftLayoutParams = {
-            layoutThreadId: '',
-            isReview: false,
-        };
         /**
          * Every new-thread draft starts over from the new default, since a draft keeps its tabs
          * until it becomes a thread.
@@ -470,7 +467,13 @@ export const buildActivity = defineActivity({
                     context.uiLayout.updateTabLayout({
                         folder: draftKey,
                         update() {
-                            return createThreadLayout(draftLayoutParams);
+                            return createThreadLayout({
+                                layoutThreadId: '',
+                                isReview: isReviewTabsWanted({
+                                    thread: undefined,
+                                    folder: folderInfo.get(parsePaneGroupKey(draftKey).folder),
+                                }),
+                            });
                         },
                     });
                 });
@@ -562,7 +565,10 @@ export const buildActivity = defineActivity({
                         context.uiLayout.updateTabLayout({
                             folder: layoutKey,
                             update() {
-                                return createThreadLayout(draftLayoutParams);
+                                return createThreadLayout({
+                                    layoutThreadId: '',
+                                    isReview: isReviewWanted,
+                                });
                             },
                         });
                         state.draftRepoPath.setValue(undefined);
