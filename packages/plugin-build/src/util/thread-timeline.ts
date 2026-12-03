@@ -31,14 +31,6 @@ export function findPathName(path: string) {
     return path.split('/').findLast(Boolean) || path;
 }
 
-export function createThreadLookup(
-    threads: ReadonlyArray<Readonly<Thread>>,
-    getKey: (thread: Readonly<Thread>) => string | null | undefined,
-) {
-    const threadsByKey = Map.groupBy(threads, (thread) => getKey(thread) ?? null);
-    return (key: string) => threadsByKey.get(key) || [];
-}
-
 /**
  * Groups threads under the repos they belong to. A thread whose repo isn't in `repos` still gets a
  * group, named after its path. Repos with the latest thread activity go first; repos without
@@ -164,6 +156,12 @@ export type TimelineEntry = {
     items: ReadonlyArray<Readonly<ThreadItem>>;
 };
 
+/**
+ * Unchanged runs keep the same array so guards and caches keyed on `TimelineEntry['items']` still
+ * match.
+ */
+const entryItemsByFirstItem = new WeakMap<Readonly<ThreadItem>, TimelineEntry['items']>();
+
 /** Splits a thread's ordered items into timeline rows, folding each run of work items into one. */
 export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): TimelineEntry[] {
     const entryStarts = filterMap(
@@ -187,9 +185,22 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
         check.isDefined,
     );
     return entryStarts.map(({itemIndex, ...entry}, entryIndex) => {
+        const endIndex = entryStarts[entryIndex + 1]?.itemIndex ?? items.length;
+        const firstItem = items[itemIndex];
+        const cachedItems = firstItem && entryItemsByFirstItem.get(firstItem);
+        const entryItems =
+            cachedItems?.length === endIndex - itemIndex &&
+            (cachedItems.length === 1 ||
+                // eslint-disable-next-line unicorn/prefer-array-some -- some skips gaps in sparse timelines
+                cachedItems.findIndex((item, offset) => items[itemIndex + offset] !== item) < 0)
+                ? cachedItems
+                : items.slice(itemIndex, endIndex);
+        if (firstItem && entryItems !== cachedItems) {
+            entryItemsByFirstItem.set(firstItem, entryItems);
+        }
         return {
             ...entry,
-            items: items.slice(itemIndex, entryStarts[entryIndex + 1]?.itemIndex),
+            items: entryItems,
         };
     });
 }

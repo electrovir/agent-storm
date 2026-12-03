@@ -60,11 +60,24 @@ export function toMessageAttachment(path: string): MessageAttachment {
 
 /** Splits off the upload paths the composer appends to a message, one per line, after its text. */
 export function splitMessageAttachments(message: string) {
-    const lines = message.split('\n');
-    const attachmentStart = lines.findLastIndex((line) => !isUploadPath(line)) + 1;
+    /** Walks back from the end instead of splitting, so a large message isn't copied line by line. */
+    let textEnd = message.length;
+    while (textEnd > 0) {
+        const lineBreak = message.lastIndexOf('\n', textEnd - 1);
+        if (!isUploadPath(message.slice(lineBreak + 1, textEnd))) {
+            break;
+        }
+        textEnd = lineBreak;
+    }
 
     return {
-        text: lines.slice(0, attachmentStart).join('\n'),
-        attachments: lines.slice(attachmentStart).map(toMessageAttachment),
+        text: message.slice(0, Math.max(0, textEnd)),
+        attachments:
+            textEnd === message.length
+                ? []
+                : message
+                      .slice(textEnd + 1)
+                      .split('\n')
+                      .map(toMessageAttachment),
     };
 }

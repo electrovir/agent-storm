@@ -1,6 +1,6 @@
 import {ViewerFileType} from '@agent-storm/common';
 import {micromark} from 'micromark';
-import {gfm, gfmHtml} from 'micromark-extension-gfm';
+import {markdownOptions} from './markdown-options.js';
 
 /**
  * All frames lack `allow-same-origin`, which gives them an opaque origin: nothing inside can read
@@ -59,14 +59,7 @@ export function buildMarkdownDocument(markdown: string) {
         'table{border-collapse:collapse;display:block;overflow:auto}',
         'th,td{padding:4px 10px;border:1px solid rgba(128,128,128,0.4)}',
         '</style>',
-        micromark(markdown, {
-            extensions: [
-                gfm(),
-            ],
-            htmlExtensions: [
-                gfmHtml(),
-            ],
-        }),
+        micromark(markdown, markdownOptions),
     ].join('');
 }
 

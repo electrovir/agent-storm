@@ -1,5 +1,5 @@
 // cspell:words seconddone
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {createArray} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
@@ -317,6 +317,51 @@ describe(buildTimeline.name, () => {
                     itemCount: 1,
                 },
             ],
+        );
+    });
+
+    it('reuses unchanged row item lists when another item receives a delta', () => {
+        const items = [
+            createItem({
+                id: 'think',
+                kind: ThreadItemKind.Reasoning,
+            }),
+            createItem({
+                id: 'run',
+                text: 'Running',
+            }),
+            createItem({
+                id: 'reply',
+                kind: ThreadItemKind.AssistantMessage,
+            }),
+        ];
+        const original = buildTimeline(items);
+        const afterReplyDelta = buildTimeline(
+            applyItemDelta(items, {
+                itemId: 'reply',
+                delta: 'Answer',
+            }),
+        );
+        const afterWorkDelta = buildTimeline(
+            applyItemDelta(items, {
+                itemId: 'run',
+                delta: ' checks',
+            }),
+        );
+        assert.strictEquals(afterReplyDelta[0]?.items, assertWrap.isDefined(original[0]).items);
+        assert.strictEquals(afterWorkDelta[1]?.items, assertWrap.isDefined(original[1]).items);
+        assert.deepEquals(
+            {
+                work: afterWorkDelta[0]?.items.map(({text}) => text),
+                reply: afterReplyDelta[1]?.items[0]?.text,
+            },
+            {
+                work: [
+                    '',
+                    'Running checks',
+                ],
+                reply: 'Answer',
+            },
         );
     });
 });

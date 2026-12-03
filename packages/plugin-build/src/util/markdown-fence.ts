@@ -1,3 +1,14 @@
+/** A fenced code block and the newline before it, captured so `split` keeps it as its own part. */
+const fencedCodeBlockPattern = /((?:^|\n)(?:```|~~~)[\s\S]*?(?:\n(?:```|~~~)|$))/g;
+
+/** Applies `transform` to the parts of `text` outside fenced code blocks. */
+export function mapOutsideCodeBlocks(text: string, transform: (part: string) => string) {
+    return text
+        .split(fencedCodeBlockPattern)
+        .map((part, index) => (index % 2 === 1 ? part : transform(part)))
+        .join('');
+}
+
 const openingFencePattern = /^ {0,3}(`{3,}|~{3,})/;
 
 /** Splits a line that ends in a fence of three or more into its text and that fence. */

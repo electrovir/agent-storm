@@ -1,10 +1,9 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {clamp} from '@augment-vir/common';
+import {clamp, getOrSetFromMap} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {classMap, css, html, listen, nothing} from 'element-vir';
 import {micromark} from 'micromark';
-import {gfm, gfmHtml} from 'micromark-extension-gfm';
 import {
     createSizedIcon,
     LucideChevronDownIcon,
@@ -17,10 +16,15 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {getMinimapViewport, type MinimapTurn} from '../../util/chat-minimap.js';
+import {markdownOptions} from '../../util/markdown-options.js';
 import {VirAiChatTimeline} from './vir-ai-chat-timeline.element.js';
 
 const previousIcon = createSizedIcon(LucideChevronUpIcon, 16);
 const nextIcon = createSizedIcon(LucideChevronDownIcon, 16);
+const previewsByTurn = new WeakMap<
+    Readonly<MinimapTurn>,
+    Readonly<{userText: string; replyText: string | undefined}>
+>();
 
 /** Pixels between neighboring ticks while the rail has room for them. */
 const tickSpacing = 8;
@@ -37,10 +41,7 @@ const tickScales = [
 /** Markdown as one line of the text it renders. */
 function toPlainText(markdown: string) {
     const rendered = new DOMParser().parseFromString(
-        micromark(markdown, {
-            extensions: [gfm()],
-            htmlExtensions: [gfmHtml()],
-        }),
+        micromark(markdown, markdownOptions),
         'text/html',
     );
     return (rendered.body.textContent || '').replace(/\s+/g, ' ').trim();
@@ -318,13 +319,22 @@ export const VirAiChatMinimap = defineAppElement<{
             return slot;
         }
 
+        const inViewIdSet = new Set(state.inViewIds);
         const currentIndex = inputs.turns.findIndex((turn) => turn.id === state.currentId);
         const previousTurn = currentIndex > 0 ? inputs.turns[currentIndex - 1] : undefined;
         const nextTurn =
             currentIndex >= 0 && !state.isAtEnd ? inputs.turns[currentIndex + 1] : undefined;
         const activeTurn =
             state.activeIndex == undefined ? undefined : inputs.turns[state.activeIndex];
-        const activeUserText = activeTurn ? toPlainText(activeTurn.userText) : '';
+        const preview =
+            activeTurn &&
+            getOrSetFromMap(previewsByTurn, activeTurn, () => {
+                return {
+                    userText: toPlainText(activeTurn.userText),
+                    replyText: activeTurn.replyText ? toPlainText(activeTurn.replyText) : undefined,
+                };
+            });
+        const activeUserText = preview?.userText || 'User message';
 
         return html`
             ${slot}
@@ -369,7 +379,7 @@ export const VirAiChatMinimap = defineAppElement<{
                 <button
                     class="ticks"
                     type="button"
-                    aria-label=${`Jump to message: ${activeUserText || 'User message'}`}
+                    aria-label=${`Jump to message: ${activeUserText}`}
                     ${listen('mousedown', (event) => {
                         /** Keeps focus, and its keyboard highlight, off the rail on a click. */
                         event.preventDefault();
@@ -441,7 +451,7 @@ export const VirAiChatMinimap = defineAppElement<{
                             <span
                                 class=${classMap({
                                     tick: true,
-                                    'in-view': state.inViewIds.includes(turn.id),
+                                    'in-view': inViewIdSet.has(turn.id),
                                     active: distance === 0,
                                 })}
                                 style=${css`
@@ -453,7 +463,7 @@ export const VirAiChatMinimap = defineAppElement<{
                         `;
                     })}
                 </button>
-                ${activeTurn && state.activeIndex != undefined
+                ${preview && state.activeIndex != undefined
                     ? html`
                           <div
                               class="preview"
@@ -461,12 +471,10 @@ export const VirAiChatMinimap = defineAppElement<{
                                   top: ${toTopPercent(state.activeIndex)}%;
                               `}
                           >
-                              <span class="user-text">${activeUserText || 'User message'}</span>
-                              ${activeTurn.replyText
+                              <span class="user-text">${activeUserText}</span>
+                              ${check.isDefined(preview.replyText)
                                   ? html`
-                                        <span class="reply-text">
-                                            ${toPlainText(activeTurn.replyText)}
-                                        </span>
+                                        <span class="reply-text">${preview.replyText}</span>
                                     `
                                   : nothing}
                           </div>

@@ -1,8 +1,9 @@
 import {classMap, css, guard, html, nothing, unsafeHTML} from 'element-vir';
 import {micromark} from 'micromark';
-import {gfm, gfmHtml} from 'micromark-extension-gfm';
 import {viraThemeByKeys} from 'vira';
-import {splitTrailingFences} from '../../util/markdown-fence.js';
+import {endBlockQuotesAtUnquotedLines} from '../../util/markdown-block-quote.js';
+import {mapOutsideCodeBlocks, splitTrailingFences} from '../../util/markdown-fence.js';
+import {markdownOptions} from '../../util/markdown-options.js';
 import {VirAiChatCodeCopy} from './vir-ai-chat-code-copy.element.js';
 import {VirAiChatLocalImage} from './vir-ai-chat-local-image.element.js';
 
@@ -10,12 +11,7 @@ const codeBlockPattern = /<pre><code(?: class="language-([^"]*)")?>([\s\S]*?)<\/
 
 /** Single newlines outside code fences become hard breaks. */
 function preserveLineBreaks(text: string) {
-    return text
-        .split(/((?:^|\n)(?:```|~~~)[\s\S]*?(?:\n(?:```|~~~)|$))/g)
-        .map((part, index) => {
-            return index % 2 === 1 ? part : part.replaceAll(/([^\n])\n(?=[^\n])/g, '$1  \n');
-        })
-        .join('');
+    return mapOutsideCodeBlocks(text, (part) => part.replaceAll(/([^\n])\n(?=[^\n])/g, '$1  \n'));
 }
 
 const unmarkedTagPattern = /^<(\/?)(?:a|code|pre)[\s>]/;
@@ -364,16 +360,15 @@ export function renderChatMarkdown({
     marks?: ReadonlyArray<Readonly<ChatMarkdownMark>> | undefined;
 }>) {
     function renderMarkdownContent() {
+        const quotedText = endBlockQuotesAtUnquotedLines(
+            hasLineBreaks ? splitTrailingFences(text) : text,
+        );
         const markupHtml = replaceLocalImages(
             wrapCodeBlocks(
-                micromark(hasLineBreaks ? preserveLineBreaks(splitTrailingFences(text)) : text, {
-                    extensions: [
-                        gfm(),
-                    ],
-                    htmlExtensions: [
-                        gfmHtml(),
-                    ],
-                }),
+                micromark(
+                    hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText,
+                    markdownOptions,
+                ),
             ),
         );
         return unsafeHTML(

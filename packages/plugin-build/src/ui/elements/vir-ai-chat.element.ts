@@ -113,6 +113,18 @@ import {
  * them, so reading one waits for its creation first.
  */
 const pendingThreadCreations = new Map<string, Promise<unknown>>();
+/**
+ * What the composer held for each thread's last sent message, so withdrawing that message puts its
+ * attachments back as cards rather than as path lines in the text.
+ */
+const lastSentMessages = new Map<
+    string,
+    Readonly<{
+        message: string;
+        text: string;
+        attachments: ReadonlyArray<Readonly<ComposerAttachment>>;
+    }>
+>();
 const composerHistoryByItems = new WeakMap<
     ReadonlyArray<Readonly<ThreadItem>>,
     ReadonlyArray<string>
@@ -203,10 +215,9 @@ const settingsFileIcon = createSizedIcon(LucideFileCogIcon, 14);
 /** A folder can have several settings files; the header's button shows the lowest ranked one. */
 const settingsApprovalPriority: Readonly<Record<FolderSettingsApproval, number>> = {
     [FolderSettingsApproval.NeedsApproval]: 0,
-    [FolderSettingsApproval.Changed]: 1,
-    [FolderSettingsApproval.Denied]: 2,
-    [FolderSettingsApproval.Approved]: 3,
-    [FolderSettingsApproval.NotNeeded]: 4,
+    [FolderSettingsApproval.Denied]: 1,
+    [FolderSettingsApproval.Approved]: 2,
+    [FolderSettingsApproval.NotNeeded]: 3,
 };
 
 const settingsFileButtons: Readonly<
@@ -231,13 +242,6 @@ const settingsFileButtons: Readonly<
         rightSideIcon: unapprovedSettingsIcons.alert,
         color: ViraColorVariant.Danger,
         summary: "This folder's Agent Storm settings file waits on your approval.",
-    },
-    [FolderSettingsApproval.Changed]: {
-        icon: unapprovedSettingsIcons.file,
-        rightSideIcon: unapprovedSettingsIcons.alert,
-        color: ViraColorVariant.Danger,
-        summary:
-            "This folder's Agent Storm settings file changed since you approved it, so it waits on your approval again.",
     },
     [FolderSettingsApproval.Approved]: {
         icon: createSizedIcon(LucideFileCheckCornerIcon, 14),
@@ -370,6 +374,7 @@ export const VirAiChat = defineAppElement<{
             removers: [] as ReadonlyArray<() => Promise<void>>,
             removeReconnectListener: (() => {}) as () => void,
             removeSeenWatchers: (() => {}) as () => void,
+            removeDraftListeners: (() => {}) as () => void,
             stickyScroll: undefined as ReturnType<typeof stickToBottom> | undefined,
             removeModelsListener: undefined as ReturnType<typeof loadProviderModels> | undefined,
         };
@@ -408,6 +413,34 @@ export const VirAiChat = defineAppElement<{
                 buildMemory.composerAttachments.readFolder(toComposerDraftKey(inputs)) || []
             ).map(restoreSavedAttachment),
         });
+        if (!inputs.threadId) {
+            /**
+             * Other plugins fill a new thread's draft while its composer is open, through
+             * `openThreadDraft`.
+             */
+            const removeTextListener = buildMemory.composerDrafts.subscribe((drafts) => {
+                const text = drafts[toComposerDraftKey(host.instanceInputs)] || '';
+                if (text !== host.instanceState.composerText) {
+                    updateState({
+                        composerText: text,
+                    });
+                }
+            });
+            const removeSettingsListener = buildMemory.newThreadSettings.subscribe((settings) => {
+                const title = settings[toComposerDraftKey(host.instanceInputs)]?.title || '';
+                if (title !== host.instanceState.threadTitle) {
+                    updateState({
+                        threadTitle: title,
+                    });
+                }
+            });
+            updateState({
+                removeDraftListeners() {
+                    removeTextListener();
+                    removeSettingsListener();
+                },
+            });
+        }
         updateState({
             removeModelsListener: loadProviderModels(({provider, list}) => {
                 updateState({
@@ -440,6 +473,15 @@ export const VirAiChat = defineAppElement<{
                                 items: host.instanceState.items,
                                 changedItems: items,
                             }),
+                        });
+                    }
+                }),
+                buildClient.listen('itemsRemoved', ({threadId: changedId, itemIds}) => {
+                    if (changedId === threadId) {
+                        updateState({
+                            items: host.instanceState.items.filter(
+                                (item) => !itemIds.includes(item.id),
+                            ),
                         });
                     }
                 }),
@@ -582,6 +624,7 @@ export const VirAiChat = defineAppElement<{
     cleanup({state}) {
         state.removeReconnectListener();
         state.removeSeenWatchers();
+        state.removeDraftListeners();
         state.stickyScroll?.remove();
         void state.removeModelsListener?.();
         void Promise.all(state.removers.map(async (remove) => await remove()));
@@ -978,6 +1021,43 @@ export const VirAiChat = defineAppElement<{
             }
         }
 
+        /** Puts a withdrawn message back in the composer, ahead of anything typed since. */
+        function restoreWithdrawnMessage({
+            threadId,
+            withdrawnText,
+        }: Readonly<{
+            threadId: string;
+            withdrawnText: string;
+        }>) {
+            const sent = lastSentMessages.get(threadId);
+            lastSentMessages.delete(threadId);
+            /**
+             * The server can prefix the text it stores, as with the open-worktree command on a new
+             * thread's first message.
+             */
+            const restored =
+                sent && withdrawnText.endsWith(sent.message)
+                    ? sent
+                    : {
+                          text: withdrawnText,
+                          attachments: [],
+                      };
+            setComposerText(
+                [
+                    restored.text,
+                    host.instanceState.composerText,
+                ]
+                    .filter((part) => !!part)
+                    .join('\n\n'),
+            );
+            if (restored.attachments.length) {
+                setAttachments([
+                    ...restored.attachments,
+                    ...host.instanceState.attachments,
+                ]);
+            }
+        }
+
         /** Saved like the message text, so a typed answer survives a reload. */
         function setQuestionDraft(draft: QuestionDraft | undefined) {
             updateState({
@@ -1278,6 +1358,11 @@ export const VirAiChat = defineAppElement<{
             await runAction(async () => {
                 try {
                     if (inputs.threadId) {
+                        lastSentMessages.set(inputs.threadId, {
+                            message,
+                            text,
+                            attachments: sentAttachments,
+                        });
                         await buildClient.call('sendMessage', {
                             threadId: inputs.threadId,
                             text: message,
@@ -1285,6 +1370,11 @@ export const VirAiChat = defineAppElement<{
                     } else {
                         const id = createCuid2();
                         const now = Date.now();
+                        lastSentMessages.set(id, {
+                            message,
+                            text,
+                            attachments: sentAttachments,
+                        });
                         const creation = buildClient.call('createThread', {
                             id,
                             repoPath: inputs.repoPath,
@@ -1297,6 +1387,7 @@ export const VirAiChat = defineAppElement<{
                             shellCommand,
                             title: threadTitle || undefined,
                             isInWorktree,
+                            isOpenWorktreeSkillUsed: isInWorktree,
                             parentThreadId: inputs.parentThreadId,
                             isSidebarThread: inputs.isSidebarThread,
                             isPriority,
@@ -1885,9 +1976,16 @@ export const VirAiChat = defineAppElement<{
                         isSending: true,
                     });
                     await runAction(async () => {
-                        await buildClient.call('interrupt', {
+                        const {withdrawnText} = await buildClient.call('interrupt', {
                             threadId,
+                            withdrawRecentMessage: true,
                         });
+                        if (withdrawnText) {
+                            restoreWithdrawnMessage({
+                                threadId,
+                                withdrawnText,
+                            });
+                        }
                     });
                     updateState({
                         isSending: false,

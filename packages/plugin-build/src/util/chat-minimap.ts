@@ -1,3 +1,5 @@
+import {check} from '@augment-vir/assert';
+import {filterMap} from '@augment-vir/common';
 import {ThreadItemKind, type ThreadItem} from '../build-api.js';
 import {splitMessageAttachments} from './message-attachments.js';
 
@@ -14,18 +16,37 @@ export type MinimapTurn = {
     replyText: string;
 };
 
+function findMinimapReplyText({
+    items,
+    startIndex,
+    endIndex,
+}: Readonly<{
+    items: ReadonlyArray<Readonly<ThreadItem>>;
+    startIndex: number;
+    endIndex: number;
+}>) {
+    /** Walks back in place because a slice per turn would copy the whole turn of a large chat. */
+    for (let index = endIndex - 1; index >= startIndex; index--) {
+        const item = items[index];
+        const text = item?.kind === ThreadItemKind.AssistantMessage ? item.text.trim() : '';
+        if (text) {
+            return text.slice(0, maxPreviewSourceLength);
+        }
+    }
+    return '';
+}
+
 /** A minimap entry for each user message in `items`, in timeline order. */
 export function buildMinimapTurns(items: ReadonlyArray<Readonly<ThreadItem>>) {
-    const userIndexes = items.flatMap((item, index) => {
-        return item.kind === ThreadItemKind.UserMessage ? [index] : [];
-    });
+    const userIndexes = filterMap(
+        items,
+        (item, index) => {
+            return item.kind === ThreadItemKind.UserMessage ? index : undefined;
+        },
+        check.isDefined,
+    );
 
     return userIndexes.map((itemIndex, turnIndex) => {
-        const reply = items
-            .slice(itemIndex + 1, userIndexes[turnIndex + 1])
-            .findLast(
-                (item) => item.kind === ThreadItemKind.AssistantMessage && !!item.text.trim(),
-            );
         const userItem = items[itemIndex];
 
         return {
@@ -33,7 +54,11 @@ export function buildMinimapTurns(items: ReadonlyArray<Readonly<ThreadItem>>) {
             userText: splitMessageAttachments(userItem?.text || '')
                 .text.trim()
                 .slice(0, maxPreviewSourceLength),
-            replyText: reply?.text.trim().slice(0, maxPreviewSourceLength) || '',
+            replyText: findMinimapReplyText({
+                items,
+                startIndex: itemIndex + 1,
+                endIndex: userIndexes[turnIndex + 1] ?? items.length,
+            }),
         };
     });
 }
