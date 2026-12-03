@@ -5,36 +5,113 @@ import {
     defineAppElement,
     ScreenSize,
 } from '@agent-storm/core/frontend';
-import {classMap, css, html, listen, nothing} from 'element-vir';
+import {classMap, css, html, type HtmlInterpolation, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
+    LucideChevronDownIcon,
+    LucideChevronRightIcon,
+    LucideCircleUserIcon,
+    LucideInboxIcon,
+    LucideLayersIcon,
     LucideRefreshCwIcon,
     LucideSettingsIcon,
-    LucideStarIcon,
-    tooltip,
-    ViraButton,
-    ViraColorVariant,
-    ViraEmphasis,
     ViraIcon,
-    ViraSize,
+    type ViraIconSvg,
     viraThemeByKeys,
 } from 'vira';
-import {toLinearCssColor} from '../../util/linear-color.js';
-import {isLinearConnected, type LinearState, refreshLinear} from '../../util/linear-state.js';
+import {
+    LinearFavoriteKind,
+    LinearListKind,
+    type LinearView,
+    type LinearWorkspace,
+} from '../../linear-api.js';
+import {linearIconStyles, renderColorDot} from '../../util/linear-icons.js';
+import {inboxSegment, toListSegment} from '../../util/linear-routes.js';
+import {
+    clearLinearCache,
+    isLinearConnected,
+    type LinearState,
+    refreshLinear,
+} from '../../util/linear-state.js';
+import {linearMessageStyles, renderIconButton} from '../linear-ui-shared.js';
 import {linearSettingsSection} from './linear-settings-section.js';
 import {VirLinearConnectPrompt} from './vir-linear-connect-prompt.element.js';
 
-const starIcon = createSizedIcon(LucideStarIcon, 12);
+enum SidebarNesting {
+    Nested = 'nested',
+    NestedTwice = 'nested-twice',
+}
 
-/** The Linear tab's sidebar: the workspace's views, starred ones first, like Linear's own. */
+const icons = {
+    inbox: createSizedIcon(LucideInboxIcon, 14),
+    myIssues: createSizedIcon(LucideCircleUserIcon, 14),
+    teamIssues: createSizedIcon(LucideLayersIcon, 14),
+    collapsed: createSizedIcon(LucideChevronRightIcon, 12),
+    expanded: createSizedIcon(LucideChevronDownIcon, 12),
+};
+
+/** Where each kind of favorite opens. An issue opens over the page already shown. */
+const favoriteSegments: Readonly<
+    Record<
+        LinearFavoriteKind,
+        (
+            params: Readonly<{
+                id: string;
+                activeSegment: string | undefined;
+            }>,
+        ) => ReadonlyArray<string>
+    >
+> = {
+    [LinearFavoriteKind.View]({id}) {
+        return [
+            toListSegment({
+                kind: LinearListKind.View,
+                id,
+            }),
+        ];
+    },
+    [LinearFavoriteKind.Project]({id}) {
+        return [
+            toListSegment({
+                kind: LinearListKind.Project,
+                id,
+            }),
+        ];
+    },
+    [LinearFavoriteKind.Issue]({id, activeSegment}) {
+        return [
+            activeSegment ||
+                toListSegment({
+                    kind: LinearListKind.MyIssues,
+                    id: '',
+                }),
+            id,
+        ];
+    },
+};
+
+/**
+ * The Linear tab's sidebar, laid out like Linear's own: the inbox, the user's issues, favorites,
+ * each team's issues, projects, and views, then the workspace's views.
+ */
 export const VirLinearSidebar = defineAppElement<{
     context: AppContext;
     route: ActivityRoute;
     linearState: LinearState;
-    activeViewId: string | undefined;
+    /** The first route segment of the page shown. */
+    activeSegment: string | undefined;
 }>()({
     tagName: 'vir-linear-sidebar',
+    state() {
+        return {
+            /** Teams and sections the user folded, by key. */
+            collapsedKeys: [] as ReadonlyArray<string>,
+        };
+    },
     styles: css`
+        ${linearIconStyles}
+        ${linearMessageStyles}
+
         :host {
             display: flex;
             flex-direction: column;
@@ -60,7 +137,11 @@ export const VirLinearSidebar = defineAppElement<{
 
         .header-title {
             flex-grow: 1;
+            min-width: 0;
+            overflow: hidden;
             font-weight: 600;
+            text-overflow: ellipsis;
+            white-space: nowrap;
         }
 
         .list {
@@ -72,7 +153,7 @@ export const VirLinearSidebar = defineAppElement<{
             padding: 4px 0 32px;
         }
 
-        .view {
+        .item {
             display: flex;
             align-items: center;
             gap: 8px;
@@ -93,13 +174,21 @@ export const VirLinearSidebar = defineAppElement<{
                 background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
                     .value};
             }
+
+            &.nested {
+                padding-left: 28px;
+            }
+
+            &.nested-twice {
+                padding-left: 44px;
+            }
         }
 
-        .color {
-            flex-shrink: 0;
-            width: 8px;
-            height: 8px;
-            border-radius: 2px;
+        .section {
+            margin-top: 12px;
+            font-size: 12px;
+            font-weight: 600;
+            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
         }
 
         .name {
@@ -110,40 +199,260 @@ export const VirLinearSidebar = defineAppElement<{
             white-space: nowrap;
         }
 
-        .star {
+        .badge {
             flex-shrink: 0;
-            color: ${viraThemeByKeys.yellow.foreground.body.foreground.value};
-        }
-
-        .divider {
-            margin: 4px 12px;
-            border-top: 1px solid ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+            padding: 0 6px;
+            border-radius: 8px;
+            font-size: 11px;
+            background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background.value};
         }
 
         .empty,
         .error {
             padding: 16px 12px;
-            color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
-        }
-
-        .error {
-            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
-            white-space: pre-wrap;
         }
     `,
-    render({inputs, host}) {
+    render({inputs, state, updateState, host}) {
         if (inputs.context.screenSize === ScreenSize.Mobile) {
             host.setAttribute('data-mobile', '');
         } else {
             host.removeAttribute('data-mobile');
         }
         const connection = inputs.linearState.connection.value;
-        const views = connection?.isFavoritesOnly
-            ? inputs.linearState.views.value?.filter((view) => view.isFavorite)
-            : inputs.linearState.views.value;
-        const firstUnpinnedIndex = views?.findIndex((view) => !view.isFavorite) ?? -1;
+
+        function toggleCollapsed(key: string) {
+            updateState({
+                collapsedKeys: state.collapsedKeys.includes(key)
+                    ? state.collapsedKeys.filter((collapsedKey) => collapsedKey !== key)
+                    : [
+                          ...state.collapsedKeys,
+                          key,
+                      ],
+            });
+        }
+
+        function renderItem({
+            icon,
+            name,
+            subPaths,
+            nesting,
+            badge,
+        }: Readonly<{
+            icon: HtmlInterpolation;
+            name: string;
+            subPaths: ReadonlyArray<string>;
+            nesting?: SidebarNesting | undefined;
+            badge?: number | undefined;
+        }>) {
+            return html`
+                <button
+                    class=${classMap({
+                        item: true,
+                        active: subPaths.length === 1 && subPaths[0] === inputs.activeSegment,
+                        ...(nesting
+                            ? {
+                                  [nesting]: true,
+                              }
+                            : {}),
+                    })}
+                    ${listen('click', () => {
+                        inputs.route.navigate(subPaths);
+                    })}
+                >
+                    ${icon}
+                    <span class="name">${name}</span>
+                    ${badge
+                        ? html`
+                              <span class="badge">${badge}</span>
+                          `
+                        : nothing}
+                </button>
+            `;
+        }
+
+        function renderIcon(icon: ViraIconSvg) {
+            return html`
+                <${ViraIcon.assign({
+                    icon,
+                })}></${ViraIcon}>
+            `;
+        }
+
+        function renderSection({
+            key,
+            title,
+            nesting,
+            content,
+        }: Readonly<{
+            key: string;
+            title: HtmlInterpolation;
+            nesting?: SidebarNesting | undefined;
+            content: () => HtmlInterpolation;
+        }>) {
+            const isCollapsed = state.collapsedKeys.includes(key);
+            return html`
+                <button
+                    class=${classMap({
+                        item: true,
+                        section: !nesting,
+                        ...(nesting
+                            ? {
+                                  [nesting]: true,
+                              }
+                            : {}),
+                    })}
+                    ${listen('click', () => {
+                        toggleCollapsed(key);
+                    })}
+                >
+                    ${title} ${renderIcon(isCollapsed ? icons.collapsed : icons.expanded)}
+                </button>
+                ${isCollapsed ? nothing : content()}
+            `;
+        }
+
+        function renderView(view: Readonly<LinearView>, nesting?: SidebarNesting | undefined) {
+            return renderItem({
+                icon: renderColorDot(view.color),
+                name: view.name,
+                nesting,
+                subPaths: [
+                    toListSegment({
+                        kind: LinearListKind.View,
+                        id: view.id,
+                    }),
+                ],
+            });
+        }
+
+        function renderWorkspace(workspace: Readonly<LinearWorkspace>) {
+            const views = connection?.isFavoritesOnly
+                ? workspace.views.filter((view) => view.isFavorite)
+                : workspace.views;
+            const workspaceViews = views.filter((view) => !view.teamId);
+            return html`
+                ${renderItem({
+                    icon: renderIcon(icons.inbox),
+                    name: 'Inbox',
+                    badge: workspace.unreadNotificationCount,
+                    subPaths: [
+                        inboxSegment,
+                    ],
+                })}
+                ${renderItem({
+                    icon: renderIcon(icons.myIssues),
+                    name: 'My issues',
+                    subPaths: [
+                        toListSegment({
+                            kind: LinearListKind.MyIssues,
+                            id: '',
+                        }),
+                    ],
+                })}
+                ${workspace.favorites.length
+                    ? renderSection({
+                          key: 'favorites',
+                          title: 'Favorites',
+                          content() {
+                              return workspace.favorites.map((favorite) => {
+                                  return renderItem({
+                                      icon: renderColorDot(favorite.color),
+                                      name: favorite.name,
+                                      subPaths: favoriteSegments[favorite.kind]({
+                                          id: favorite.id,
+                                          activeSegment: inputs.activeSegment,
+                                      }),
+                                  });
+                              });
+                          },
+                      })
+                    : nothing}
+                ${renderSection({
+                    key: 'teams',
+                    title: 'Your teams',
+                    content() {
+                        return workspace.teams.map((team) => {
+                            const teamViews = views.filter((view) => view.teamId === team.id);
+                            return renderSection({
+                                key: `team:${team.id}`,
+                                title: html`
+                                    ${renderColorDot(team.color)}
+                                    <span class="name">${team.name}</span>
+                                `,
+                                content() {
+                                    return html`
+                                        ${renderItem({
+                                            icon: renderIcon(icons.teamIssues),
+                                            name: 'Issues',
+                                            nesting: SidebarNesting.Nested,
+                                            subPaths: [
+                                                toListSegment({
+                                                    kind: LinearListKind.Team,
+                                                    id: team.id,
+                                                }),
+                                            ],
+                                        })}
+                                        ${team.projects.length
+                                            ? renderSection({
+                                                  key: `projects:${team.id}`,
+                                                  title: html`
+                                                      <span class="name">Projects</span>
+                                                  `,
+                                                  nesting: SidebarNesting.Nested,
+                                                  content() {
+                                                      return team.projects.map((project) => {
+                                                          return renderItem({
+                                                              icon: renderColorDot(project.color),
+                                                              name: project.name,
+                                                              nesting: SidebarNesting.NestedTwice,
+                                                              subPaths: [
+                                                                  toListSegment({
+                                                                      kind: LinearListKind.Project,
+                                                                      id: project.id,
+                                                                  }),
+                                                              ],
+                                                          });
+                                                      });
+                                                  },
+                                              })
+                                            : nothing}
+                                        ${teamViews.length
+                                            ? renderSection({
+                                                  key: `views:${team.id}`,
+                                                  title: html`
+                                                      <span class="name">Views</span>
+                                                  `,
+                                                  nesting: SidebarNesting.Nested,
+                                                  content() {
+                                                      return teamViews.map((view) => {
+                                                          return renderView(
+                                                              view,
+                                                              SidebarNesting.NestedTwice,
+                                                          );
+                                                      });
+                                                  },
+                                              })
+                                            : nothing}
+                                    `;
+                                },
+                            });
+                        });
+                    },
+                })}
+                ${workspaceViews.length
+                    ? renderSection({
+                          key: 'workspace-views',
+                          title: 'Views',
+                          content() {
+                              return workspaceViews.map((view) => renderView(view));
+                          },
+                      })
+                    : nothing}
+            `;
+        }
 
         function renderList() {
+            const workspace = inputs.linearState.workspace.value;
             if (!connection) {
                 return html`
                     <span class="empty">Loading…</span>
@@ -155,91 +464,42 @@ export const VirLinearSidebar = defineAppElement<{
                         errorMessage: connection.errorMessage,
                     })}></${VirLinearConnectPrompt}>
                 `;
-            } else if (!views) {
+            } else if (workspace) {
+                return renderWorkspace(workspace);
+            } else {
                 return inputs.linearState.loadError.value
                     ? nothing
                     : html`
                           <span class="empty">Loading…</span>
                       `;
-            } else if (views.length) {
-                return views.map((view, index) => {
-                    return html`
-                        ${index && index === firstUnpinnedIndex
-                            ? html`
-                                  <span class="divider"></span>
-                              `
-                            : nothing}
-                        <button
-                            class=${classMap({
-                                view: true,
-                                active: view.id === inputs.activeViewId,
-                            })}
-                            ${listen('click', () => {
-                                inputs.route.navigate([
-                                    view.id,
-                                ]);
-                            })}
-                        >
-                            <span
-                                class="color"
-                                style=${css`
-                                    background-color: ${toLinearCssColor(view.color)};
-                                `}
-                            ></span>
-                            <span class="name">${view.name}</span>
-                            ${view.isFavorite
-                                ? html`
-                                      <${ViraIcon.assign({
-                                          icon: starIcon,
-                                      })}
-                                          class="star"
-                                      ></${ViraIcon}>
-                                  `
-                                : nothing}
-                        </button>
-                    `;
-                });
-            } else {
-                return html`
-                    <span class="empty">
-                        ${connection.isFavoritesOnly
-                            ? 'No starred views. Star a view in Linear to list it here.'
-                            : 'No views.'}
-                    </span>
-                `;
             }
         }
 
         return html`
             <div class="header">
-                <span class="header-title">Views</span>
-                <${ViraButton.assign({
+                <span class="header-title">
+                    ${isLinearConnected(connection) ? connection?.organizationName : 'Linear'}
+                </span>
+                ${renderIconButton({
                     icon: LucideRefreshCwIcon,
-                    buttonSize: ViraSize.Small,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Neutral,
-                })}
-                    ${tooltip('Reload from Linear')}
-                    ${listen('click', async () => {
+                    label: 'Reload from Linear',
+                    async onClick() {
+                        await clearLinearCache(inputs.linearState);
                         await refreshLinear(inputs.linearState);
-                    })}
-                ></${ViraButton}>
-                <${ViraButton.assign({
-                    icon: LucideSettingsIcon,
-                    buttonSize: ViraSize.Small,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Neutral,
+                    },
                 })}
-                    ${tooltip('Linear settings')}
-                    ${listen('click', () => {
+                ${renderIconButton({
+                    icon: LucideSettingsIcon,
+                    label: 'Linear settings',
+                    onClick() {
                         inputs.context.openSettings(
                             createSettingsTarget({
                                 section: linearSettingsSection,
                                 details: undefined,
                             }),
                         );
-                    })}
-                ></${ViraButton}>
+                    },
+                })}
             </div>
             <div class="list">
                 ${inputs.linearState.loadError.value

@@ -3,7 +3,6 @@ import {
     assertWrapValidShape,
     checkValidShape,
     defineShape,
-    nullableShape,
     optionalShape,
     type Shape,
     unknownShape,
@@ -23,9 +22,28 @@ const graphqlErrorsShape = defineShape({
     ],
 });
 
+/** When Linear's hourly limit last ran out for each key, the time it resets. */
+const resetAtMsByKey = new Map<string, number>();
+
+/** The reset time of whichever of Linear's limits the response used up. Zero when none is. */
+function findExhaustedReset(headers: Readonly<Headers>) {
+    return Math.max(
+        0,
+        ...[
+            'requests',
+            'complexity',
+        ].map((limit) => {
+            return headers.get(`x-ratelimit-${limit}-remaining`) === '0'
+                ? Number(headers.get(`x-ratelimit-${limit}-reset`)) || 0
+                : 0;
+        }),
+    );
+}
+
 /**
  * Runs one query against Linear's GraphQL API with a personal API key, which Linear takes bare in
- * the `Authorization` header rather than as a bearer token.
+ * the `Authorization` header rather than as a bearer token. Once a response says the key's hourly
+ * limit is used up, throws without calling Linear until the limit resets.
  */
 export async function queryLinear<const DataShape extends Shape>({
     apiKey,
@@ -38,6 +56,22 @@ export async function queryLinear<const DataShape extends Shape>({
     variables: Readonly<Record<string, unknown>>;
     dataShape: DataShape;
 }>) {
+    const pausedMs = (resetAtMsByKey.get(apiKey) ?? 0) - Date.now();
+    if (pausedMs > 0) {
+        const minutes = Math.ceil(
+            convertDuration(
+                {
+                    milliseconds: pausedMs,
+                },
+                {
+                    minutes: true,
+                },
+            ).minutes,
+        );
+        throw new Error(
+            `Linear's hourly API limit for this key is used up. Agent Storm calls Linear again in ${minutes} min.`,
+        );
+    }
     const response = await fetch('https://api.linear.app/graphql', {
         method: 'POST',
         headers: {
@@ -59,6 +93,10 @@ export async function queryLinear<const DataShape extends Shape>({
             ).milliseconds,
         ),
     });
+    resetAtMsByKey.set(
+        apiKey,
+        Math.max(resetAtMsByKey.get(apiKey) ?? 0, findExhaustedReset(response.headers)),
+    );
     const body: unknown = await response.json().catch(() => undefined);
     /** Linear answers a rejected key or a bad query with a 400 whose body says why. */
     if (checkValidShape(body, graphqlErrorsShape) && body.errors.length) {
@@ -74,35 +112,3 @@ export async function queryLinear<const DataShape extends Shape>({
         throw new Error(`Linear answered with HTTP ${response.status}.`);
     }
 }
-
-/** The fields every listed issue is read with, for an `Issue` or an `IssueSearchResult`. */
-export const issueSummaryFields = `
-    identifier
-    title
-    url
-    priorityLabel
-    state {
-        name
-        color
-    }
-    assignee {
-        name
-    }
-`;
-
-/** An issue as {@link issueSummaryFields} reads it. */
-export const rawIssueSummaryShape = defineShape({
-    identifier: '',
-    title: '',
-    url: '',
-    priorityLabel: '',
-    state: {
-        name: '',
-        color: '',
-    },
-    assignee: nullableShape({
-        name: '',
-    }),
-});
-
-export type RawIssueSummary = typeof rawIssueSummaryShape.runtimeType;

@@ -3,12 +3,12 @@ import {describe, it} from '@augment-vir/test';
 import {defineShape} from 'object-shape-tester';
 import {queryLinear} from './linear-graphql.js';
 
-async function queryWithResponse(response: Response) {
+async function queryWithResponse(response: Response, apiKey = 'test-key') {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = () => Promise.resolve(response);
     try {
         return await queryLinear({
-            apiKey: 'test-key',
+            apiKey,
             query: 'query {viewer {name}}',
             variables: {},
             dataShape: defineShape({
@@ -71,6 +71,46 @@ describe(queryLinear.name, () => {
             ),
             {
                 matchMessage: 'Linear answered with HTTP 500.',
+            },
+        );
+    });
+    it('stops calling Linear once a response says the hourly limit is used up', async () => {
+        const resetAtMs = Date.now() + 60_000;
+        await queryWithResponse(
+            Response.json(
+                {
+                    data: {
+                        viewer: {
+                            name: 'Test User',
+                        },
+                    },
+                },
+                {
+                    headers: {
+                        'x-ratelimit-requests-remaining': '0',
+                        'x-ratelimit-requests-reset': `${resetAtMs}`,
+                    },
+                },
+            ),
+        );
+        await assert.throws(queryWithResponse(Response.json({})), {
+            matchMessage: "Linear's hourly API limit for this key is used up.",
+        });
+        assert.deepEquals(
+            await queryWithResponse(
+                Response.json({
+                    data: {
+                        viewer: {
+                            name: 'Other User',
+                        },
+                    },
+                }),
+                'other-key',
+            ),
+            {
+                viewer: {
+                    name: 'Other User',
+                },
             },
         );
     });

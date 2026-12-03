@@ -1,27 +1,40 @@
-import {type AppContext, defineAppElement, formatLocalTime} from '@agent-storm/core/frontend';
+import {
+    AgentStormMarkIcon,
+    type AppContext,
+    defineAppElement,
+    formatLocalTime,
+} from '@agent-storm/core/frontend';
 import {
     chatMarkdownStyles,
     renderChatMarkdown,
 } from '@agent-storm/plugin-build/src/ui/elements/markdown-styles.js';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, wait} from '@augment-vir/common';
 import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
+    createSizedIcon,
+    LucideCopyCheckIcon,
+    LucideCopyIcon,
     LucideExternalLinkIcon,
     LucideRefreshCwIcon,
-    tooltip,
-    ViraButton,
-    ViraColorVariant,
-    ViraEmphasis,
+    ViraIcon,
     ViraLink,
-    ViraSize,
-    ViraTag,
     viraThemeByKeys,
 } from 'vira';
-import {type LinearIssueSummary, type LinearRelatedIssue} from '../../linear-api.js';
+import {type LinearIssue, type LinearIssueRow, type LinearRelatedIssue} from '../../linear-api.js';
+import {flatIssueDisplay} from '../../util/issue-groups.js';
 import {linearClient} from '../../util/linear-client.js';
-import {toLinearCssColor} from '../../util/linear-color.js';
-import {VirLinearIssueList} from './vir-linear-issue-list.element.js';
+import {clearLinearCache, type LinearState} from '../../util/linear-state.js';
+import {linearMessageStyles, renderIconButton} from '../linear-ui-shared.js';
+import {VirLinearCommands} from './vir-linear-commands.element.js';
+import {
+    applyPick,
+    type IssueFieldPick,
+    LinearField,
+    toIssueFieldValues,
+    VirLinearFieldPicker,
+} from './vir-linear-field-picker.element.js';
+import {VirLinearIssueRows} from './vir-linear-issue-rows.element.js';
 
 /**
  * How each of Linear's relation types reads from either end. Linear may add types, which show by
@@ -62,9 +75,15 @@ function findRelationLabel(relation: Readonly<LinearRelatedIssue>) {
     return relation.isInverse ? labels.inward : labels.outward;
 }
 
-/** One Linear issue as its page shows it: details, description, related issues, and comments. */
+const agentStormIcon = createSizedIcon(AgentStormMarkIcon, 14);
+
+/**
+ * One Linear issue as its page shows it: editable fields, description, Agent Storm's threads and
+ * folders for it, related issues, and comments.
+ */
 export const VirLinearIssue = defineAppElement<{
     context: AppContext;
+    linearState: LinearState;
     /** Such as `ENG-123`. */
     identifier: string;
 }>()({
@@ -72,6 +91,8 @@ export const VirLinearIssue = defineAppElement<{
     events: {
         /** The identifier of a related issue the user opened. */
         issueSelected: defineElementEvent<string>(),
+        /** The issue's fields changed, or a related issue's did, and Linear saved it. */
+        issueChanged: defineElementEvent<void>(),
     },
     state() {
         return {
@@ -84,10 +105,15 @@ export const VirLinearIssue = defineAppElement<{
                     ).issue;
                 },
             }),
+            /** The issue's fields as edited here, until the issue next loads. */
+            editedRow: undefined as LinearIssueRow | undefined,
+            editError: '',
+            isUrlCopied: false,
         };
     },
     styles: css`
         ${chatMarkdownStyles}
+        ${linearMessageStyles}
 
         :host {
             display: flex;
@@ -120,13 +146,18 @@ export const VirLinearIssue = defineAppElement<{
             font-weight: 500;
         }
 
-        .tags {
+        .fields {
             display: flex;
             flex-wrap: wrap;
-            gap: 4px;
+            align-items: center;
+            gap: 12px;
+            font-size: 13px;
         }
 
         .section-title {
+            display: flex;
+            align-items: center;
+            gap: 6px;
             padding: 0 12px 4px;
             font-size: 12px;
             font-weight: 600;
@@ -137,6 +168,10 @@ export const VirLinearIssue = defineAppElement<{
             display: flex;
             flex-direction: column;
             margin: 0 -12px;
+        }
+
+        .inset-row {
+            padding: 0 6px;
         }
 
         .comment {
@@ -152,18 +187,8 @@ export const VirLinearIssue = defineAppElement<{
             font-size: 12px;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
         }
-
-        .empty,
-        .error {
-            color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
-        }
-
-        .error {
-            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
-            white-space: pre-wrap;
-        }
     `,
-    render({inputs, state, dispatch, events}) {
+    render({inputs, state, updateState, dispatch, events}) {
         state.issue.update(inputs.identifier);
 
         if (state.issue.isError()) {
@@ -175,29 +200,98 @@ export const VirLinearIssue = defineAppElement<{
                 <span class="empty">Loading ${inputs.identifier}…</span>
             `;
         }
-        const issue = state.issue.value;
-        if (!issue) {
+        const loadedIssue = state.issue.value;
+        if (!loadedIssue) {
             return html`
                 <span class="empty">No Linear ticket is ${inputs.identifier}.</span>
             `;
         }
+        const issue: LinearIssue =
+            state.editedRow &&
+            state.editedRow.id === loadedIssue.id &&
+            state.editedRow.updatedAtMs >= loadedIssue.updatedAtMs
+                ? {
+                      ...loadedIssue,
+                      ...state.editedRow,
+                  }
+                : loadedIssue;
 
-        function renderIssues(title: string, issues: ReadonlyArray<Readonly<LinearIssueSummary>>) {
+        function dispatchIssueChanged() {
+            dispatch(
+                new events.issueChanged({
+                    detail: undefined,
+                }),
+            );
+        }
+
+        async function editIssue(pick: IssueFieldPick) {
+            const previousRow = state.editedRow;
+            updateState({
+                editedRow: {
+                    ...applyPick({
+                        issue,
+                        pick,
+                    }),
+                    updatedAtMs: Date.now(),
+                },
+            });
+            try {
+                const saved = await linearClient.call('updateIssue', {
+                    issueId: issue.id,
+                    ...pick.changes,
+                });
+                updateState({
+                    editedRow: saved.issue,
+                    editError: '',
+                });
+                dispatchIssueChanged();
+            } catch (error) {
+                updateState({
+                    editedRow: previousRow,
+                    editError: `Couldn't change ${issue.identifier}: ${extractErrorMessage(error)}`,
+                });
+            }
+        }
+
+        function renderPicker(field: LinearField) {
+            return html`
+                <${VirLinearFieldPicker.assign({
+                    linearState: inputs.linearState,
+                    field,
+                    teamId: issue.team.id,
+                    values: toIssueFieldValues(issue),
+                    showsText: true,
+                })}
+                    ${listen(VirLinearFieldPicker.events.pick, async (event) => {
+                        await editIssue(event.detail);
+                    })}
+                ></${VirLinearFieldPicker}>
+            `;
+        }
+
+        function renderIssues(title: string, issues: ReadonlyArray<Readonly<LinearIssueRow>>) {
             return issues.length
                 ? html`
                       <div class="section">
                           <span class="section-title">${title}</span>
-                          <${VirLinearIssueList.assign({
+                          <${VirLinearIssueRows.assign({
+                              context: inputs.context,
+                              linearState: inputs.linearState,
                               issues,
+                              display: flatIssueDisplay,
                           })}
-                              ${listen(VirLinearIssueList.events.issueSelected, (event) => {
+                              ${listen(VirLinearIssueRows.events.issueSelected, (event) => {
                                   dispatch(
                                       new events.issueSelected({
                                           detail: event.detail,
                                       }),
                                   );
                               })}
-                          ></${VirLinearIssueList}>
+                              ${listen(
+                                  VirLinearIssueRows.events.issueChanged,
+                                  dispatchIssueChanged,
+                              )}
+                          ></${VirLinearIssueRows}>
                       </div>
                   `
                 : nothing;
@@ -208,74 +302,94 @@ export const VirLinearIssue = defineAppElement<{
         return html`
             <div class="header">
                 <span>${issue.identifier}</span>
-                <${ViraTag.assign({
-                    text: issue.state.name,
-                    size: ViraSize.Small,
-                    emphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Neutral,
-                })}
-                    style=${css`
-                        ${ViraTag.cssVars['vira-tag-border-color'].name}: ${toLinearCssColor(
-                            issue.state.color,
-                        )};
-                    `}
-                ></${ViraTag}>
-                <span>${issue.priorityLabel}</span>
-                <span>${issue.assigneeName || 'Unassigned'}</span>
                 <span>
                     ${[
-                        issue.teamName,
-                        issue.projectName,
+                        issue.team.name,
+                        issue.project?.name,
+                        issue.cycle ? issue.cycle.name || `Cycle ${issue.cycle.number}` : '',
                     ]
                         .filter(check.isTruthy)
                         .join(' · ')}
                 </span>
                 <span class="header-actions">
-                    <${ViraButton.assign({
+                    ${renderIconButton({
                         icon: LucideRefreshCwIcon,
-                        buttonSize: ViraSize.Small,
-                        buttonEmphasis: ViraEmphasis.Subtle,
-                        color: ViraColorVariant.Neutral,
-                    })}
-                        ${tooltip('Reload')}
-                        ${listen('click', () => {
+                        label: 'Reload',
+                        async onClick() {
+                            await clearLinearCache(inputs.linearState);
                             state.issue.forceUpdate(inputs.identifier);
-                        })}
-                    ></${ViraButton}>
+                        },
+                    })}
+                    ${renderIconButton({
+                        icon: state.isUrlCopied ? LucideCopyCheckIcon : LucideCopyIcon,
+                        label: 'Copy the ticket URL.',
+                        async onClick() {
+                            await navigator.clipboard.writeText(issue.url);
+                            updateState({
+                                isUrlCopied: true,
+                            });
+                            await wait({
+                                seconds: 2,
+                            });
+                            updateState({
+                                isUrlCopied: false,
+                            });
+                        },
+                    })}
                     <${ViraLink.assign({
                         link: {
                             url: issue.url,
                             newTab: true,
                         },
                     })}>
-                        <${ViraButton.assign({
+                        ${renderIconButton({
                             icon: LucideExternalLinkIcon,
-                            buttonSize: ViraSize.Small,
-                            buttonEmphasis: ViraEmphasis.Subtle,
-                            color: ViraColorVariant.Neutral,
+                            label: 'Open in Linear',
                         })}
-                            ${tooltip('Open in Linear')}
-                        ></${ViraButton}>
                     </${ViraLink}>
                 </span>
             </div>
             <h2>${issue.title}</h2>
-            ${issue.labels.length
+            <div class="fields">
+                ${renderPicker(LinearField.Status)} ${renderPicker(LinearField.Priority)}
+                ${renderPicker(LinearField.Assignee)} ${renderPicker(LinearField.Labels)}
+            </div>
+            ${state.editError
                 ? html`
-                      <div class="tags">
-                          ${issue.labels.map((label) => {
+                      <span class="error">${state.editError}</span>
+                  `
+                : nothing}
+            <div class="section">
+                <span class="section-title">
+                    <${ViraIcon.assign({
+                        icon: agentStormIcon,
+                    })}></${ViraIcon}>
+                    Agent Storm
+                </span>
+                <${VirLinearCommands.assign({
+                    context: inputs.context,
+                    linearState: inputs.linearState,
+                    issue,
+                })}
+                    class="inset-row"
+                ></${VirLinearCommands}>
+            </div>
+            ${issue.pullRequests.length
+                ? html`
+                      <div class="section">
+                          <span class="section-title">Pull requests</span>
+                          ${issue.pullRequests.map((pullRequest) => {
                               return html`
-                                  <${ViraTag.assign({
-                                      text: label.name,
-                                      size: ViraSize.Small,
-                                      emphasis: ViraEmphasis.Subtle,
-                                      color: ViraColorVariant.Neutral,
+                                  <${ViraLink.assign({
+                                      link: {
+                                          url: pullRequest.url,
+                                          newTab: true,
+                                      },
                                   })}
-                                      style=${css`
-                                          ${ViraTag.cssVars['vira-tag-border-color']
-                                              .name}: ${toLinearCssColor(label.color)};
-                                      `}
-                                  ></${ViraTag}>
+                                      class="inset-row"
+                                  >
+                                      #${pullRequest.number} ${pullRequest.title}
+                                  </${ViraLink}>
                               `;
                           })}
                       </div>
@@ -290,9 +404,9 @@ export const VirLinearIssue = defineAppElement<{
                   `}
             ${renderIssues(
                 'Parent',
-                issue.parent
+                issue.parentRow
                     ? [
-                          issue.parent,
+                          issue.parentRow,
                       ]
                     : [],
             )}

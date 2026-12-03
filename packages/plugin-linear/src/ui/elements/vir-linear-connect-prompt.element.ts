@@ -1,6 +1,7 @@
 import {type AppContext, createSettingsTarget, defineAppElement} from '@agent-storm/core/frontend';
 import {css, html, listen} from 'element-vir';
 import {ViraButton, viraThemeByKeys} from 'vira';
+import {linearMessageStyles} from '../linear-ui-shared.js';
 import {linearSettingsSection} from './linear-settings-section.js';
 
 /** Shown in place of Linear's content until Linear accepts a saved API key. */
@@ -11,6 +12,8 @@ export const VirLinearConnectPrompt = defineAppElement<{
 }>()({
     tagName: 'vir-linear-connect-prompt',
     styles: css`
+        ${linearMessageStyles}
+
         :host {
             display: flex;
             flex-direction: column;
@@ -19,11 +22,6 @@ export const VirLinearConnectPrompt = defineAppElement<{
             padding: 32px 16px;
             text-align: center;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
-        }
-
-        .error {
-            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
-            white-space: pre-wrap;
         }
     `,
     render({inputs}) {

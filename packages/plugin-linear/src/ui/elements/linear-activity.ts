@@ -1,18 +1,37 @@
-import {defineActivity} from '@agent-storm/core/frontend';
+import {type AppContext, defineActivity} from '@agent-storm/core/frontend';
 import {html} from 'element-vir';
-import {linearPluginId} from '../../linear-api.js';
+import {LinearListKind, linearPluginId} from '../../linear-api.js';
 import {linearMemory} from '../../util/linear-memory.js';
+import {
+    findListName,
+    inboxSegment,
+    parseListSegment,
+    toListSegment,
+} from '../../util/linear-routes.js';
 import {createLinearState, startLinearPolling} from '../../util/linear-state.js';
 import {VirLinearSidebar} from './vir-linear-sidebar.element.js';
 import {VirLinearStage} from './vir-linear-stage.element.js';
 
-/** Linear's views in a sidebar, and the selected view's issues beside it. */
+/** The last selected list's or inbox's route segment, else My issues'. */
+export function findRestoredListSegment(context: Readonly<Pick<AppContext, 'uiLayout'>>) {
+    return (
+        context.uiLayout.readRemembered(linearMemory.selectedPage).find((segment) => {
+            return segment === inboxSegment || !!parseListSegment(segment);
+        }) ||
+        toListSegment({
+            kind: LinearListKind.MyIssues,
+            id: '',
+        })
+    );
+}
+
+/** Linear's inbox, teams, projects, and views in a sidebar, and the selected page beside it. */
 export const linearActivity = defineActivity({
     id: linearPluginId,
     label: 'Linear',
     isEnabledByDefault: true,
     createState: createLinearState,
-    mobileMenuTitle: 'Linear views',
+    mobileMenuTitle: 'Linear',
     sidebar: {
         widthSetting: linearMemory.sidebarWidth,
         render({context, state, route}) {
@@ -21,7 +40,7 @@ export const linearActivity = defineActivity({
                     context,
                     route,
                     linearState: state,
-                    activeViewId: route.subPaths[0],
+                    activeSegment: route.subPaths[0],
                 })}></${VirLinearSidebar}>
             `;
         },
@@ -37,21 +56,27 @@ export const linearActivity = defineActivity({
             })}></${VirLinearStage}>
         `;
     },
-    findRestoredSubPaths({context, state}) {
-        const viewId = context.uiLayout.readRemembered(linearMemory.selectedView).find((id) => {
-            return state.views.value?.some((view) => view.id === id);
-        });
-        return viewId
-            ? [
-                  viewId,
-              ]
-            : undefined;
+    findRestoredSubPaths({context}) {
+        return [
+            findRestoredListSegment(context),
+        ];
     },
     findRedirect({subPaths}) {
         return subPaths.length > 2 ? [] : undefined;
     },
     findTitle({state, subPaths}) {
-        return subPaths[1] || state.views.value?.find((view) => view.id === subPaths[0])?.name;
+        if (subPaths[1]) {
+            return subPaths[1];
+        } else if (subPaths[0] === inboxSegment) {
+            return 'Inbox';
+        }
+        const source = parseListSegment(subPaths[0]);
+        return source
+            ? findListName({
+                  source,
+                  workspace: state.workspace.value,
+              })
+            : undefined;
     },
     startWithApp({state}) {
         return startLinearPolling(state);

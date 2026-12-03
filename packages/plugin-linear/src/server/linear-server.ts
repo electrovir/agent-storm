@@ -1,27 +1,32 @@
 import {definePluginServer} from '@agent-storm/core/server';
-import {extractErrorMessage, log} from '@augment-vir/common';
+import {extractErrorMessage, getObjectTypedValues, log, omitObjectKeys} from '@augment-vir/common';
 import {hasErrorCode, writeFileAtomically} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {checkValidShape, defineShape} from 'object-shape-tester';
-import {type LinearConnection, linearApi} from '../linear-api.js';
+import {checkValidShape, defineShape, intersectShape} from 'object-shape-tester';
+import {type LinearConnection, linearApi, linearPreferencesShape} from '../linear-api.js';
+import {createCachedLoad} from './linear-cache.js';
 import {
-    listViews,
+    createIssue,
+    markNotificationRead,
+    readInbox,
     readIssue,
+    readIssueList,
     readPriorityIssues,
+    readTeamOptions,
     readViewer,
-    readViewIssues,
+    readWorkspace,
     searchIssues,
+    updateIssue,
 } from './linear-queries.js';
 
 /** Holds the API key, so it's written owner-only and never sent to a browser. */
-const storedConfigShape = defineShape({
-    apiKey: '',
-    priorityViewIds: [
-        '',
-    ],
-    isFavoritesOnly: false,
-});
+const storedConfigShape = intersectShape(
+    linearPreferencesShape,
+    defineShape({
+        apiKey: '',
+    }),
+);
 
 type StoredConfig = typeof storedConfigShape.runtimeType;
 
@@ -52,6 +57,66 @@ export default definePluginServer({
         const configPath = join(dataDir, 'linear-config.json');
         /** Each key's user and workspace, so opening a window doesn't wait on Linear. */
         const viewers = new Map<string, Awaited<ReturnType<typeof readViewer>>>();
+        /**
+         * Linear's answers, shared by every window, so polling and moving between pages don't spend
+         * the key's hourly request limit. Edits forget the answers they make stale.
+         */
+        const cachedReads = {
+            workspace: createCachedLoad({
+                freshness: {
+                    minutes: 5,
+                },
+                load: readWorkspace,
+            }),
+            priorityIssues: createCachedLoad({
+                freshness: {
+                    minutes: 5,
+                },
+                load: readPriorityIssues,
+            }),
+            teamOptions: createCachedLoad({
+                freshness: {
+                    minutes: 30,
+                },
+                load: readTeamOptions,
+            }),
+            issueList: createCachedLoad({
+                freshness: {
+                    minutes: 2,
+                },
+                load: readIssueList,
+            }),
+            issue: createCachedLoad({
+                freshness: {
+                    minutes: 1,
+                },
+                load: readIssue,
+            }),
+            inbox: createCachedLoad({
+                freshness: {
+                    minutes: 1,
+                },
+                load: readInbox,
+            }),
+            search: createCachedLoad({
+                freshness: {
+                    minutes: 1,
+                },
+                load: searchIssues,
+            }),
+        };
+
+        /** Forgets the answers an issue edit can change. */
+        function forgetIssueReads() {
+            [
+                cachedReads.priorityIssues,
+                cachedReads.issueList,
+                cachedReads.issue,
+                cachedReads.search,
+            ].forEach((cachedRead) => {
+                cachedRead.clear();
+            });
+        }
 
         async function writeConfig(config: Readonly<StoredConfig>) {
             await writeFileAtomically({
@@ -63,8 +128,9 @@ export default definePluginServer({
 
         async function readConnection(config: Readonly<StoredConfig>): Promise<LinearConnection> {
             const disconnected: LinearConnection = {
-                priorityViewIds: config.priorityViewIds,
-                isFavoritesOnly: config.isFavoritesOnly,
+                ...omitObjectKeys(config, [
+                    'apiKey',
+                ]),
                 hasApiKey: !!config.apiKey,
                 userName: '',
                 organizationName: '',
@@ -117,28 +183,69 @@ export default definePluginServer({
                 async writePreferences(request) {
                     const config = {
                         ...(await readConfig(configPath)),
-                        priorityViewIds: request.priorityViewIds,
-                        isFavoritesOnly: request.isFavoritesOnly,
+                        ...request,
                     };
                     await writeConfig(config);
                     return await readConnection(config);
                 },
-                async listViews() {
+                async readWorkspace() {
+                    return await cachedReads.workspace.load(await readApiKey());
+                },
+                async readIssueList(request) {
+                    return await cachedReads.issueList.load({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                },
+                async readInbox() {
                     return {
-                        views: await listViews(await readApiKey()),
+                        notifications: await cachedReads.inbox.load(await readApiKey()),
                     };
                 },
-                async readViewIssues(request) {
+                async markNotificationRead(request) {
+                    await markNotificationRead({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                    cachedReads.inbox.clear();
+                    cachedReads.workspace.clear();
+                    return {};
+                },
+                clearCache() {
+                    getObjectTypedValues(cachedReads).forEach((cachedRead) => {
+                        cachedRead.clear();
+                    });
+                    return {};
+                },
+                async readTeamOptions(request) {
+                    return await cachedReads.teamOptions.load({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                },
+                async updateIssue(request) {
+                    const issue = await updateIssue({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                    forgetIssueReads();
                     return {
-                        issues: await readViewIssues({
-                            apiKey: await readApiKey(),
-                            viewId: request.viewId,
-                        }),
+                        issue,
+                    };
+                },
+                async createIssue(request) {
+                    const identifier = await createIssue({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                    forgetIssueReads();
+                    return {
+                        identifier,
                     };
                 },
                 async readIssue(request) {
                     return {
-                        issue: await readIssue({
+                        issue: await cachedReads.issue.load({
                             apiKey: await readApiKey(),
                             identifier: request.identifier,
                         }),
@@ -146,7 +253,7 @@ export default definePluginServer({
                 },
                 async searchIssues(request) {
                     return {
-                        issues: await searchIssues({
+                        issues: await cachedReads.search.load({
                             apiKey: await readApiKey(),
                             term: request.term,
                         }),
@@ -154,7 +261,7 @@ export default definePluginServer({
                 },
                 async readPriorityIssues() {
                     const config = await readConfig(configPath);
-                    return await readPriorityIssues({
+                    return await cachedReads.priorityIssues.load({
                         apiKey: config.apiKey,
                         viewIds: config.priorityViewIds,
                     });

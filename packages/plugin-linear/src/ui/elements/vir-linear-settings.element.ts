@@ -9,7 +9,6 @@ import {
     ViraInput,
     ViraInputType,
     ViraLink,
-    viraThemeByKeys,
 } from 'vira';
 import {type LinearConnection, type LinearPreferences} from '../../linear-api.js';
 import {linearClient} from '../../util/linear-client.js';
@@ -18,6 +17,7 @@ import {
     isLinearConnected,
     type LinearState,
 } from '../../util/linear-state.js';
+import {linearMessageStyles} from '../linear-ui-shared.js';
 
 /** The Settings modal's Linear section: the API key, and which views do what. */
 export const VirLinearSettings = defineAppElement<{
@@ -33,6 +33,7 @@ export const VirLinearSettings = defineAppElement<{
     },
     styles: css`
         ${settingsCardCss}
+        ${linearMessageStyles}
 
         :host {
             display: flex;
@@ -51,15 +52,10 @@ export const VirLinearSettings = defineAppElement<{
             flex-direction: column;
             gap: 4px;
         }
-
-        .error {
-            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
-            white-space: pre-wrap;
-        }
     `,
     render({inputs, state, updateState}) {
         const connection = inputs.linearState.connection.value;
-        const loadedViews = inputs.linearState.views.value;
+        const loadedViews = inputs.linearState.workspace.value?.views;
         const views = loadedViews || [];
 
         async function save(write: () => Promise<LinearConnection>) {
