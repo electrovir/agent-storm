@@ -8,7 +8,13 @@ import {
 } from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {createThreadLayoutFromTemplate} from './default-thread-layout.js';
+import {
+    createThreadLayoutFromTemplate,
+    defaultThreadLayoutKey,
+    findThreadLayoutTemplate,
+    toGroupName,
+    toGroupThreadLayoutKey,
+} from './default-thread-layout.js';
 
 const diffTab: PaneTab = {
     id: 'diff',
@@ -77,5 +83,40 @@ describe(createThreadLayoutFromTemplate.name, () => {
         assert.deepEquals(listChatThreadIds(layout), [
             'new-thread',
         ]);
+    });
+});
+
+describe(findThreadLayoutTemplate.name, () => {
+    const workGroup = '/repos/app.work';
+    const quickGroup = '/repos/app.quick';
+
+    function findFor(repoPath: string, templates: Readonly<Record<string, string>>) {
+        return findThreadLayoutTemplate({
+            repoPath,
+            readTemplate(key) {
+                return templates[key];
+            },
+        });
+    }
+
+    it("prefers the group's own default, else the shared one", () => {
+        const templates = {
+            [defaultThreadLayoutKey]: 'shared',
+            [toGroupThreadLayoutKey(workGroup)]: 'work',
+        };
+
+        assert.strictEquals(findFor(workGroup, templates), 'work');
+        assert.strictEquals(findFor(quickGroup, templates), 'shared');
+    });
+
+    it('finds nothing when neither is saved', () => {
+        assert.isUndefined(findFor(workGroup, {}));
+    });
+});
+
+describe(toGroupName.name, () => {
+    it("names a group by its folder's name", () => {
+        assert.strictEquals(toGroupName('/repos/app.work/'), 'app.work');
+        assert.strictEquals(toGroupName(String.raw`C:\repos\app.quick`), 'app.quick');
     });
 });

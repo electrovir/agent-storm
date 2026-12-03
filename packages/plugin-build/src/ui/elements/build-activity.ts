@@ -53,6 +53,9 @@ import {
 import {
     createThreadLayoutFromTemplate,
     defaultThreadLayoutKey,
+    findThreadLayoutTemplate,
+    toGroupName,
+    toGroupThreadLayoutKey,
 } from '../../util/default-thread-layout.js';
 import {isReviewTabsWanted} from '../../util/thread-activity.js';
 import {findChatTab, showViewerTab} from '../../util/viewer-placement.js';
@@ -430,19 +433,29 @@ export const buildActivity = defineActivity({
                   ];
         }
 
+        /** The sidebar group the shown thread or draft is in. */
+        const groupPath = thread?.repoPath || folder;
+        const groupName = toGroupName(groupPath);
+        function readDefaultLayout(key: string) {
+            return context.uiLayout.getDefaultTabLayout(key);
+        }
         /**
-         * A new thread starts from the user's saved default layout, unless its PR waits on the
-         * viewer, which keeps its review tabs.
+         * A new thread starts from its sidebar group's saved default layout, else the one saved for
+         * every group, unless its PR waits on the viewer, which keeps its review tabs.
          */
         function createThreadLayout(
             params: Readonly<{
                 layoutThreadId: string;
                 isReview: boolean;
+                repoPath: string;
             }>,
         ) {
             const template = params.isReview
                 ? undefined
-                : context.uiLayout.getDefaultTabLayout(defaultThreadLayoutKey);
+                : findThreadLayoutTemplate({
+                      repoPath: params.repoPath,
+                      readTemplate: readDefaultLayout,
+                  });
             return template
                 ? createThreadLayoutFromTemplate({
                       template,
@@ -454,9 +467,15 @@ export const buildActivity = defineActivity({
          * Every new-thread draft starts over from the new default, since a draft keeps its tabs
          * until it becomes a thread.
          */
-        function changeDefaultLayout(layout: Readonly<TabLayout> | undefined) {
+        function changeDefaultLayout({
+            key,
+            layout,
+        }: Readonly<{
+            key: string;
+            layout: Readonly<TabLayout> | undefined;
+        }>) {
             context.uiLayout.setDefaultTabLayout({
-                key: defaultThreadLayoutKey,
+                key,
                 layout,
             });
             getObjectTypedKeys(context.uiLayout.value.layout?.tabLayouts || {})
@@ -467,33 +486,65 @@ export const buildActivity = defineActivity({
                     context.uiLayout.updateTabLayout({
                         folder: draftKey,
                         update() {
+                            /** A draft's folder is its sidebar group's. */
+                            const draftFolder = parsePaneGroupKey(draftKey).folder;
                             return createThreadLayout({
                                 layoutThreadId: '',
                                 isReview: isReviewTabsWanted({
                                     thread: undefined,
-                                    folder: folderInfo.get(parsePaneGroupKey(draftKey).folder),
+                                    folder: folderInfo.get(draftFolder),
                                 }),
+                                repoPath: draftFolder,
                             });
                         },
                     });
                 });
         }
+        const groupLayoutKey = toGroupThreadLayoutKey(groupPath);
+        function saveCurrentLayout(key: string) {
+            const current = context.uiLayout.getTabLayout(layoutKey);
+            if (current) {
+                changeDefaultLayout({
+                    key,
+                    layout: current,
+                });
+            }
+        }
         const extraTabMenuEntries = [
             {
-                content: 'Save layout as default for new threads',
+                content: `Save layout as default for new threads in ${groupName}`,
                 onClick() {
-                    const current = context.uiLayout.getTabLayout(layoutKey);
-                    if (current) {
-                        changeDefaultLayout(current);
-                    }
+                    saveCurrentLayout(groupLayoutKey);
                 },
             },
-            ...(context.uiLayout.getDefaultTabLayout(defaultThreadLayoutKey)
+            {
+                content: 'Save layout as default for all new threads',
+                onClick() {
+                    saveCurrentLayout(defaultThreadLayoutKey);
+                },
+            },
+            ...(readDefaultLayout(groupLayoutKey)
                 ? [
                       {
-                          content: 'Reset default layout for new threads',
+                          content: `Reset ${groupName} to the default for all new threads`,
                           onClick() {
-                              changeDefaultLayout(undefined);
+                              changeDefaultLayout({
+                                  key: groupLayoutKey,
+                                  layout: undefined,
+                              });
+                          },
+                      },
+                  ]
+                : []),
+            ...(readDefaultLayout(defaultThreadLayoutKey)
+                ? [
+                      {
+                          content: 'Reset default layout for all new threads',
+                          onClick() {
+                              changeDefaultLayout({
+                                  key: defaultThreadLayoutKey,
+                                  layout: undefined,
+                              });
                           },
                       },
                   ]
@@ -512,6 +563,7 @@ export const buildActivity = defineActivity({
                         return createThreadLayout({
                             layoutThreadId: threadId || '',
                             isReview: isReviewWanted,
+                            repoPath: groupPath,
                         });
                     },
                     extraTabMenuEntries,
@@ -568,6 +620,7 @@ export const buildActivity = defineActivity({
                                 return createThreadLayout({
                                     layoutThreadId: '',
                                     isReview: isReviewWanted,
+                                    repoPath: groupPath,
                                 });
                             },
                         });
