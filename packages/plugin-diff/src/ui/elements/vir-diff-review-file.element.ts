@@ -1,11 +1,13 @@
 import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {createPluginApiClient, defineAppElement} from '@agent-storm/core/frontend';
-import {extractErrorMessage} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
 import {type Extension, type Text} from '@codemirror/state';
 import {css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {diffApi, type GitDiffFile, type GitDiffFileContents} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
+import {hasCompleteCommittedDiff} from '../../util/diff-status.js';
 import {loadSyntaxExtensions} from '../../util/diff-syntax.js';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {
@@ -33,6 +35,55 @@ const estimatedContextLines = 8;
  */
 const maxPlaceholderHeight = 4000;
 
+const fileObserversByScrollRoot = new WeakMap<
+    Element,
+    ReturnType<typeof createReviewFileObserver>
+>();
+
+function createReviewFileObserver(scrollRoot: Element) {
+    const listeners = new Map<Element, (isNear: boolean) => void>();
+
+    function reportVisibility(entries: ReadonlyArray<IntersectionObserverEntry>) {
+        if (!entries.length) {
+            return;
+        }
+        const latestByTarget = new Map<Element, boolean>();
+        entries.forEach(({target, isIntersecting}) => {
+            latestByTarget.set(target, isIntersecting);
+        });
+        latestByTarget.forEach((isNear, target) => {
+            listeners.get(target)?.(isNear);
+        });
+    }
+
+    /**
+     * Measured against the scrolling review rather than the viewport: the viewport's margin never
+     * reaches past the review's clipped edges, so nothing below the fold would start loading until
+     * it was already on screen.
+     */
+    const observer = new IntersectionObserver(reportVisibility, {
+        root: scrollRoot,
+        rootMargin: '1000px 0px',
+    });
+
+    return function observeFile(target: Element, onNearChange: (isNear: boolean) => void) {
+        listeners.set(target, onNearChange);
+        observer.observe(target);
+
+        return () => {
+            listeners.delete(target);
+            if (listeners.size) {
+                observer.unobserve(target);
+                /** A moved row can register again before its queued entries are delivered. */
+                reportVisibility(observer.takeRecords());
+            } else {
+                observer.disconnect();
+                fileObserversByScrollRoot.delete(scrollRoot);
+            }
+        };
+    };
+}
+
 /**
  * One file of the stacked review: its header, then the same diff editor the pane shows for a single
  * file. Nothing is read or mounted until the file scrolls near `scrollRoot`, so opening a review of
@@ -47,8 +98,6 @@ export const VirDiffReviewFile = defineAppElement<{
     file: GitDiffFile;
     /** The scrolling ancestor, which is what "near the screen" is measured against. */
     scrollRoot: Element;
-    /** Caps the explanation column so it scrolls itself rather than running past `scrollRoot`. */
-    scrollRootHeight?: number | undefined;
     hideWhitespace: boolean;
     unified: boolean;
     collapseUnchanged: boolean;
@@ -91,19 +140,20 @@ export const VirDiffReviewFile = defineAppElement<{
             newText: Text;
         }>(),
     },
+    cssVars: {
+        'vir-diff-review-file-explanation-max-height': 'none',
+    },
     state() {
         return {
-            observer: undefined as IntersectionObserver | undefined,
+            stopObserving: undefined as (() => void) | undefined,
             /**
              * Whether the file is near the screen right now. Only a near file reads, but one that
              * has been read stays mounted after it scrolls away.
              */
             isNear: false,
             /**
-             * The `file` input the newest read was started for. Every status poll hands over a new
-             * object, so a near file re-reads on each poll: nothing in the status line reliably
-             * changes with an edit, since an edit can keep both line counts and an untracked file's
-             * are always zero.
+             * The `file` input the newest read was started for. Line counts can stay the same
+             * across edits to the index or working tree, so a new status object signals a reread.
              */
             loadedFile: undefined as GitDiffFile | undefined,
             /**
@@ -127,89 +177,87 @@ export const VirDiffReviewFile = defineAppElement<{
             codeViewChunkCount: undefined as number | undefined,
         };
     },
-    styles: css`
-        :host {
-            display: flex;
-            flex-direction: row;
-            flex-shrink: 0;
-            border-bottom: 1px solid
-                ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
-        }
-
-        .file-main {
-            display: flex;
-            flex-direction: column;
-            flex-grow: 1;
-            min-width: 0;
-        }
-
-        /*
-         * Sticks to the top of the review while its file scrolls past, the way the file header
-         * does. Its max-height comes from the review's measured height, because a size container
-         * on the review breaks its scrolling.
-         */
-        ${VirDiffExplanation}.beside {
-            position: sticky;
-            top: 0;
-            align-self: flex-start;
-        }
-
-        /*
-         * The editor's own theme fills its parent, which in a stack of files would be nothing:
-         * here it grows to its content and the review around it does the scrolling. Isolated so
-         * CodeMirror's sticky gutters can't stack over the sticky file header.
-         */
-        .editor {
-            isolation: isolate;
-
-            & .cm-editor {
-                height: auto;
+    styles({cssVars}) {
+        return css`
+            :host {
+                display: flex;
+                flex-direction: row;
+                flex-shrink: 0;
+                border-bottom: 1px solid
+                    ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
             }
-        }
 
-        .note {
-            padding: 8px 10px;
-            font-size: 11px;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
-        }
+            .file-main {
+                display: flex;
+                flex-direction: column;
+                flex-grow: 1;
+                min-width: 0;
+            }
 
-        .error {
-            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
-        }
-    `,
+            /*
+             * Sticks to the top of the review while its file scrolls past, the way the file header
+             * does. Its max-height comes from the review's measured height, because a size container
+             * on the review breaks its scrolling.
+             */
+            ${VirDiffExplanation}.beside {
+                position: sticky;
+                top: 0;
+                align-self: flex-start;
+                max-height: ${cssVars['vir-diff-review-file-explanation-max-height'].value};
+            }
+
+            /*
+             * The editor's own theme fills its parent, which in a stack of files would be nothing:
+             * here it grows to its content and the review around it does the scrolling. Isolated so
+             * CodeMirror's sticky gutters can't stack over the sticky file header.
+             */
+            .editor {
+                isolation: isolate;
+
+                & .cm-editor {
+                    height: auto;
+                }
+            }
+
+            .note {
+                padding: 8px 10px;
+                font-size: 11px;
+                color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+            }
+
+            .error {
+                color: ${viraThemeByKeys.red.foreground.body.foreground.value};
+            }
+        `;
+    },
+    init({inputs, host, updateState}) {
+        const observeFile = getOrSetFromMap(fileObserversByScrollRoot, inputs.scrollRoot, () => {
+            return createReviewFileObserver(inputs.scrollRoot);
+        });
+        updateState({
+            stopObserving: observeFile(host, (isNear) => {
+                updateState({
+                    isNear,
+                });
+            }),
+        });
+    },
     cleanup({state}) {
-        state.observer?.disconnect();
+        state.stopObserving?.();
         state.rendered?.editor?.destroy();
     },
     render({inputs, state, updateState, host, dispatch, events}) {
-        if (!state.observer) {
-            /**
-             * Measured against the scrolling review rather than the viewport: the viewport's margin
-             * never reaches past the review's clipped edges, so nothing below the fold would start
-             * loading until it was already on screen.
-             */
-            const observer = new IntersectionObserver(
-                (entries) => {
-                    const latest = entries.at(-1);
-                    if (latest) {
-                        updateState({
-                            isNear: latest.isIntersecting,
-                        });
-                    }
-                },
-                {
-                    root: inputs.scrollRoot,
-                    rootMargin: '1000px 0px',
-                },
-            );
-            observer.observe(host);
-            updateState({
-                observer,
-            });
-        }
-
         const file = inputs.file;
-        if (state.isNear && state.loadedFile !== file && !state.isLoading) {
+        const content = state.content;
+        /** VirDiffReview remounts this row when its checkout, side, commits, or paths change. */
+        const hasLoadedCommittedFile =
+            !state.loadError && hasCompleteCommittedDiff(inputs, file, content);
+        if (
+            state.isNear &&
+            !state.isLoading &&
+            state.loadedFile !== file &&
+            !hasLoadedCommittedFile
+        ) {
             updateState({
                 loadedFile: file,
                 isLoading: true,
@@ -227,7 +275,11 @@ export const VirDiffReviewFile = defineAppElement<{
                 .then(
                     (content) => {
                         updateState({
-                            content,
+                            ...(state.content && check.entriesEqual(state.content, content)
+                                ? {}
+                                : {
+                                      content,
+                                  }),
                             loadError: undefined,
                             isLoading: false,
                         });
@@ -262,7 +314,6 @@ export const VirDiffReviewFile = defineAppElement<{
                 });
         }
 
-        const content = state.content;
         const isText = !!content && !content.isImage && !content.tooLargeOrBinary;
         const svgImageContent = toSvgImageContent({
             path: file.path,
@@ -452,11 +503,6 @@ export const VirDiffReviewFile = defineAppElement<{
                     explanation: inputs.explanation,
                 })}
                     class=${placement}
-                    style=${placement === 'beside' && inputs.scrollRootHeight
-                        ? css`
-                              max-height: ${inputs.scrollRootHeight}px;
-                          `
-                        : nothing}
                 ></${VirDiffExplanation}>
             `;
         }

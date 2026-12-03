@@ -2,7 +2,7 @@
 
 import {type ReviewComment} from '@agent-storm/common';
 import {assertWrap} from '@augment-vir/assert';
-import {createArray, getObjectTypedKeys} from '@augment-vir/common';
+import {createArray, getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
 import {bracketMatching, foldGutter} from '@codemirror/language';
 import {Chunk, MergeView, unifiedMergeView} from '@codemirror/merge';
@@ -208,6 +208,8 @@ function wholeLineChangedExtension({
 function deletedLineFlattenExtension() {
     return ViewPlugin.fromClass(
         class {
+            protected readonly measuredDeletedLines = new WeakSet<Element>();
+
             constructor(view: EditorView) {
                 this.markLines(view);
             }
@@ -220,30 +222,34 @@ function deletedLineFlattenExtension() {
 
             protected markLines(view: EditorView) {
                 view.requestMeasure({
-                    read() {
+                    key: this,
+                    read: () => {
                         return Array.from(
                             view.contentDOM.querySelectorAll('.cm-deletedChunk > .cm-deletedLine'),
-                        ).map((line) => {
-                            const withoutDeletedText = assertWrap.instanceOf(
-                                line.cloneNode(true),
-                                Element,
-                            );
-                            withoutDeletedText
-                                .querySelectorAll('.cm-deletedText')
-                                .forEach((element) => {
-                                    element.remove();
-                                });
-                            return {
-                                line,
-                                isWhole:
-                                    line.querySelector('.cm-deletedText') != undefined &&
-                                    !withoutDeletedText.textContent.trim(),
-                            };
-                        });
+                        )
+                            .filter((line) => !this.measuredDeletedLines.has(line))
+                            .map((line) => {
+                                const withoutDeletedText = assertWrap.instanceOf(
+                                    line.cloneNode(true),
+                                    Element,
+                                );
+                                withoutDeletedText
+                                    .querySelectorAll('.cm-deletedText')
+                                    .forEach((element) => {
+                                        element.remove();
+                                    });
+                                return {
+                                    line,
+                                    isWhole:
+                                        line.querySelector('.cm-deletedText') != undefined &&
+                                        !withoutDeletedText.textContent.trim(),
+                                };
+                            });
                     },
-                    write(lines) {
+                    write: (lines) => {
                         lines.forEach(({line, isWhole}) => {
                             line.classList.toggle(wholeLineChangedClass, isWhole);
+                            this.measuredDeletedLines.add(line);
                         });
                     },
                 });
@@ -579,6 +585,8 @@ export function remountChangedDiffEditor({
     };
 }
 
+const commentKeysByList = new WeakMap<ReadonlyArray<ReviewComment>, string>();
+
 /**
  * Highlights the line the comment composer is writing about and draws `comments` under their lines,
  * dispatching only what changed.
@@ -595,7 +603,7 @@ export function syncDiffEditorComments({
     comments: ReadonlyArray<ReviewComment>;
 }>) {
     const view = rendered?.editor?.view;
-    if (!rendered || !view) {
+    if (!rendered?.enableComments || !view) {
         return undefined;
     }
     if (view.state.field(commentingLineField, false) !== commentingLine) {
@@ -603,7 +611,9 @@ export function syncDiffEditorComments({
             effects: setCommentingLineEffect.of(commentingLine),
         });
     }
-    const commentsKey = JSON.stringify(comments);
+    const commentsKey = getOrSetFromMap(commentKeysByList, comments, () => {
+        return JSON.stringify(comments);
+    });
     if (rendered.shownCommentsKey === commentsKey) {
         return undefined;
     }
@@ -667,7 +677,7 @@ export function blurDiffEditorOnScroll(host: Readonly<HTMLElement>) {
 /**
  * Each loaded diff's whitespace-folded old side. Folding runs a full line diff, and the pane
  * re-renders on every editor geometry change while scrolling, so recomputing it per render stalls
- * the scroll. Keyed by the fetched contents object, so it runs once per fetch instead.
+ * the scroll. File reads keep the same contents object while their results match.
  */
 const foldedOldContents = new WeakMap<Readonly<{oldContent: string; newContent: string}>, string>();
 

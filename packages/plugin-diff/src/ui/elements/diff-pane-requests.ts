@@ -1,6 +1,7 @@
 import {settingsEndpoint, type GitDiffSide} from '@agent-storm/common';
 import {createPluginApiClient, fetchApi} from '@agent-storm/core/frontend';
 import {reviewClient} from '@agent-storm/plugin-review';
+import {check} from '@augment-vir/assert';
 import {
     awaitedForEach,
     extractErrorMessage,
@@ -9,8 +10,12 @@ import {
 } from '@augment-vir/common';
 import {type Text} from '@codemirror/state';
 import {HttpMethod} from '@rest-vir/api';
-import {diffApi} from '../../diff-api.js';
-import {type SelectedFile} from '../../util/diff-status.js';
+import {diffApi, type GitDiffFileContents} from '../../diff-api.js';
+import {
+    hasCompleteCommittedDiff,
+    type DiffFileRequest,
+    type SelectedFile,
+} from '../../util/diff-status.js';
 import {toLineRange, type SelectedChunk} from './diff-selection.js';
 import {type DiffSettings} from './vir-diff-toolbar.element.js';
 
@@ -86,13 +91,22 @@ export async function readReviewExplanations(folder: string) {
     }
 }
 
-/** A failed read comes back as its message rather than a throw. */
+export type DiffFileRead = {
+    request: DiffFileRequest;
+    content: GitDiffFileContents;
+};
+
+/**
+ * Reuses complete committed reads. Live reads keep the previous result when the request and
+ * contents match. A failed read returns its error message.
+ */
 export async function readDiffFile({
     folder,
     selected,
     baseCommit,
     headCommit,
     allowLarge,
+    previousRead,
 }: Readonly<{
     folder: string;
     selected: Readonly<SelectedFile>;
@@ -100,18 +114,32 @@ export async function readDiffFile({
     baseCommit: string | undefined;
     headCommit: string | undefined;
     allowLarge: boolean;
+    previousRead: Readonly<DiffFileRead> | undefined;
 }>) {
+    const request = {
+        folder,
+        path: selected.file.path,
+        oldPath: selected.file.oldPath ?? undefined,
+        side: selected.side,
+        baseCommit,
+        headCommit,
+        allowLarge,
+    } satisfies DiffFileRequest;
+    const matchingRead =
+        previousRead && check.entriesEqual(previousRead.request, request)
+            ? previousRead
+            : undefined;
+    if (matchingRead && hasCompleteCommittedDiff(request, selected.file, matchingRead.content)) {
+        return matchingRead;
+    }
     try {
+        const content = await diffClient.call('readFile', request);
+        if (matchingRead && check.entriesEqual(matchingRead.content, content)) {
+            return matchingRead;
+        }
         return {
-            diffContent: await diffClient.call('readFile', {
-                folder,
-                path: selected.file.path,
-                oldPath: selected.file.oldPath ?? undefined,
-                side: selected.side,
-                baseCommit,
-                headCommit,
-                allowLarge,
-            }),
+            request,
+            content,
         };
     } catch (error) {
         return {

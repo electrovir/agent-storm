@@ -1,6 +1,6 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractExtension, getEnumValues} from '@augment-vir/common';
+import {extractExtension, getEnumValues, getOrSetFromMap} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {ViraDropdown, ViraSlider, viraThemeByKeys} from 'vira';
 import {type GitDiffFileContents} from '../../diff-api.js';
@@ -18,6 +18,8 @@ const needsBothImages: Readonly<Record<ImageDiffMode, boolean>> = {
     [ImageDiffMode.Swipe]: true,
     [ImageDiffMode.OnionSkin]: true,
 };
+
+const svgImageContents = new WeakMap<Readonly<GitDiffFileContents>, GitDiffFileContents>();
 
 function toSvgDataUrl(svg: string) {
     return svg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` : undefined;
@@ -43,11 +45,13 @@ export function toSvgImageContent({
     ) {
         return undefined;
     }
-    return {
-        ...content,
-        oldImage: toSvgDataUrl(content.oldContent),
-        newImage: toSvgDataUrl(content.newContent),
-    };
+    return getOrSetFromMap(svgImageContents, content, () => {
+        return {
+            ...content,
+            oldImage: toSvgDataUrl(content.oldContent),
+            newImage: toSvgDataUrl(content.newContent),
+        };
+    });
 }
 
 /**

@@ -1,9 +1,14 @@
 // cspell:words unstaging
 
-import {GitDiffSide} from '@agent-storm/common';
+import {GitDiffSide, GitFileChange, type PluginCallRequest} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {getObjectTypedEntries, groupArrayBy} from '@augment-vir/common';
-import {type GitDiffFile, type GitDiffStatus} from '../diff-api.js';
+import {filterMap, getObjectTypedEntries, groupArrayBy} from '@augment-vir/common';
+import {
+    type diffApi,
+    type GitDiffFile,
+    type GitDiffFileContents,
+    type GitDiffStatus,
+} from '../diff-api.js';
 
 /** The status list for each side, in file menu order. */
 export const statusFilesKeys = {
@@ -52,6 +57,33 @@ export type SelectedFile = {
     file: GitDiffFile;
 };
 
+export type DiffFileRequest = PluginCallRequest<typeof diffApi, 'readFile'>;
+
+/**
+ * A failed Git blob read can come back as an empty side. Retry when an expected side is empty. Only
+ * a pull request read with both commits can be complete, so it is the only kind a caller may treat
+ * as final.
+ */
+export function hasCompleteCommittedDiff(
+    {
+        side,
+        baseCommit,
+        headCommit,
+    }: Readonly<Pick<DiffFileRequest, 'side' | 'baseCommit' | 'headCommit'>>,
+    {change, oldPath}: Readonly<Pick<GitDiffFile, 'change' | 'oldPath'>>,
+    content: Readonly<GitDiffFileContents> | undefined,
+) {
+    return (
+        side === GitDiffSide.PullRequest &&
+        !!baseCommit &&
+        !!headCommit &&
+        !!content &&
+        ((change === GitFileChange.Added && !oldPath) ||
+            !!(content.oldContent || content.oldImage)) &&
+        (change === GitFileChange.Deleted || !!(content.newContent || content.newImage))
+    );
+}
+
 export function findSelected(
     status: Readonly<GitDiffStatus> | undefined,
     value: string | undefined,
@@ -67,6 +99,53 @@ export function findSelected(
               file,
           }
         : undefined;
+}
+
+export function findSelectedFiles(
+    status: Readonly<GitDiffStatus> | undefined,
+    values: ReadonlyArray<string>,
+) {
+    if (!status || !values.length) {
+        return [];
+    }
+    const selections = filterMap(
+        values,
+        (value) => {
+            const {side, path} = extractSelectValue(value);
+            return side && path != undefined
+                ? {
+                      side,
+                      path,
+                  }
+                : undefined;
+        },
+        check.isDefined,
+    );
+    const filesBySide = new Map<GitDiffSide, ReadonlyMap<string, GitDiffFile>>();
+    Map.groupBy(selections, ({side}) => side).forEach((sideSelections, side) => {
+        const remainingPaths = new Set(sideSelections.map(({path}) => path));
+        const matchedFiles = new Map<string, GitDiffFile>();
+        status[statusFilesKeys[side]].some((file) => {
+            if (remainingPaths.delete(file.path)) {
+                matchedFiles.set(file.path, file);
+            }
+            return remainingPaths.size === 0;
+        });
+        filesBySide.set(side, matchedFiles);
+    });
+    return filterMap(
+        selections,
+        ({side, path}) => {
+            const file = filesBySide.get(side)?.get(path);
+            return file
+                ? {
+                      side,
+                      file,
+                  }
+                : undefined;
+        },
+        check.isDefined,
+    );
 }
 
 function applyMovesToSide({
@@ -114,6 +193,29 @@ export function withFilesMoved(
             outgoing: unstagedMoves,
             incoming: stagedMoves,
         }),
+    };
+}
+
+/** `status` with each side cut down to the files whose path contains `query`, ignoring case. */
+export function filterStatusByPath({
+    status,
+    query,
+}: Readonly<{
+    status: Readonly<GitDiffStatus> | undefined;
+    query: string;
+}>) {
+    const lowerQuery = query.toLowerCase();
+    if (!status || !lowerQuery) {
+        return status;
+    }
+    function isMatch(file: Readonly<GitDiffFile>) {
+        return file.path.toLowerCase().includes(lowerQuery);
+    }
+    return {
+        ...status,
+        staged: status.staged.filter(isMatch),
+        unstaged: status.unstaged.filter(isMatch),
+        pullRequest: status.pullRequest.filter(isMatch),
     };
 }
 

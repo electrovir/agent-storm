@@ -1,13 +1,18 @@
 import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {groupArrayBy} from '@augment-vir/common';
 import {css, html, listen, repeat} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {blurDiffEditorOnScroll} from './diff-editor.js';
+import {getReviewCommentLookup} from './diff-pane-comments.js';
 import {probeScrollJumps} from './diff-scroll-probe.js';
 import {VirDiffReviewFile} from './vir-diff-review-file.element.js';
+
+const fileKeys = new WeakMap<Readonly<GitDiffFile>, Readonly<{scope: string; key: string}>>();
+
+const explanationHeightProperty =
+    VirDiffReviewFile.cssVars['vir-diff-review-file-explanation-max-height'].name.cssText;
 
 /**
  * Every changed file on one side, stacked in one scroll the way a pull request review reads, each
@@ -57,8 +62,6 @@ export const VirDiffReview = defineAppElement<{
                       nextPath: string;
                   }
                 | undefined,
-            /** This element's own height, which caps each file's explanation column. */
-            height: undefined as number | undefined,
             resizeObserver: undefined as ResizeObserver | undefined,
         };
     },
@@ -68,9 +71,7 @@ export const VirDiffReview = defineAppElement<{
         const resizeObserver = new ResizeObserver((entries) => {
             const height = entries.at(-1)?.contentRect.height;
             if (height != undefined) {
-                updateState({
-                    height,
-                });
+                host.style.setProperty(explanationHeightProperty, height ? `${height}px` : '');
             }
         });
         resizeObserver.observe(host);
@@ -78,8 +79,9 @@ export const VirDiffReview = defineAppElement<{
             resizeObserver,
         });
     },
-    cleanup({state}) {
+    cleanup({host, state}) {
         state.resizeObserver?.disconnect();
+        host.style.removeProperty(explanationHeightProperty);
     },
     styles: css`
         :host {
@@ -131,26 +133,32 @@ export const VirDiffReview = defineAppElement<{
                 <div class="note">Nothing to review on this side.</div>
             `;
         }
-        /**
-         * Quoted so a file named like an `Object.prototype` member, such as `constructor`, can't
-         * collide with it in `groupArrayBy`'s plain object.
-         */
-        const commentsByPath = groupArrayBy(inputs.reviewComments, ({path}) => {
-            return JSON.stringify(path);
-        });
+        const findFileComments = getReviewCommentLookup(inputs.reviewComments);
         /** A partially staged file can have a different diff for the same path on each side. */
+        const scope = JSON.stringify([
+            inputs.folder,
+            inputs.side,
+            inputs.baseCommit,
+            inputs.headCommit,
+        ]);
         return html`
             ${repeat(
                 inputs.files,
                 (file) => {
-                    return JSON.stringify([
-                        inputs.folder,
-                        inputs.side,
-                        inputs.baseCommit,
-                        inputs.headCommit,
+                    const cached = fileKeys.get(file);
+                    if (cached?.scope === scope) {
+                        return cached.key;
+                    }
+                    const key = JSON.stringify([
+                        scope,
                         file.path,
                         file.oldPath,
                     ]);
+                    fileKeys.set(file, {
+                        scope,
+                        key,
+                    });
+                    return key;
                 },
                 (file, index) => {
                     const nextPath = inputs.files.at(index + 1)?.path;
@@ -162,7 +170,6 @@ export const VirDiffReview = defineAppElement<{
                             headCommit: inputs.headCommit,
                             file,
                             scrollRoot: host,
-                            scrollRootHeight: state.height,
                             hideWhitespace: inputs.hideWhitespace,
                             unified: inputs.unified,
                             collapseUnchanged: inputs.collapseUnchanged,
@@ -170,7 +177,7 @@ export const VirDiffReview = defineAppElement<{
                             isDark: inputs.isDark,
                             isMobile: inputs.isMobile,
                             enableComments: inputs.enableComments,
-                            reviewComments: commentsByPath[JSON.stringify(file.path)] || [],
+                            reviewComments: findFileComments(file.path),
                             commentingLine:
                                 inputs.commentDraft?.path === file.path
                                     ? inputs.commentDraft.line

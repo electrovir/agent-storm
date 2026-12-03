@@ -1,5 +1,6 @@
 import {extractExtension} from '@augment-vir/common';
 import {HighlightStyle, syntaxHighlighting, type LanguageSupport} from '@codemirror/language';
+import {type Extension} from '@codemirror/state';
 import {tags} from '@lezer/highlight';
 
 /**
@@ -235,10 +236,12 @@ const virColorsHighlightStyle = HighlightStyle.define([
     },
 ]);
 
-async function loadLanguage(path: string) {
-    const loader = languageLoaders[extractExtension(path).extension.toLowerCase()];
-    return loader ? await loader().catch(() => undefined) : undefined;
-}
+const plainSyntaxExtensions: ReadonlyArray<Extension> = [
+    syntaxHighlighting(virColorsHighlightStyle, {
+        fallback: true,
+    }),
+];
+const syntaxByFileExtension = new Map<string, Promise<ReadonlyArray<Extension>>>();
 
 /**
  * Editor extensions that color one file's contents. An unrecognized extension still gets the
@@ -246,11 +249,27 @@ async function loadLanguage(path: string) {
  * and the file renders as plain text rather than as an error.
  */
 export async function loadSyntaxExtensions(path: string) {
-    const support = await loadLanguage(path);
-    return [
-        syntaxHighlighting(virColorsHighlightStyle, {
-            fallback: true,
-        }),
-        ...(support ? [support] : []),
-    ];
+    const extension = extractExtension(path).extension.toLowerCase();
+    const cached = syntaxByFileExtension.get(extension);
+    if (cached) {
+        return await cached;
+    }
+    const loadLanguage = languageLoaders[extension];
+    if (!loadLanguage) {
+        return plainSyntaxExtensions;
+    }
+    const loading = loadLanguage().then(
+        (support) => {
+            return [
+                ...plainSyntaxExtensions,
+                support,
+            ];
+        },
+        () => {
+            syntaxByFileExtension.delete(extension);
+            return plainSyntaxExtensions;
+        },
+    );
+    syntaxByFileExtension.set(extension, loading);
+    return await loading;
 }

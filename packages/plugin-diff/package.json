@@ -25,7 +25,7 @@
     "scripts": {
         "compile": "virmator compile",
         "docs": "virmator docs",
-        "test": "virmator test web && virmator test node 'src/server/**/*.test.ts'",
+        "test": "virmator test web && virmator test node 'src/server/**/*.test.ts' src/util/diff-whitespace.test.ts",
         "test:docs": "virmator docs check",
         "test:update": "npm test update"
     },

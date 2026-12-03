@@ -29,27 +29,22 @@ export function foldWhitespaceOnlyChanges({
      * The diff reports what changed, so the aligned-and-equal runs are the gaps between its
      * changes, plus the tail after the last one.
      */
-    const alignedRuns = [
+    return [
         ...changes,
         undefined,
-    ].map((change, index) => {
-        const previous = changes[index - 1];
-        const fromA = previous?.toA ?? 0;
-        return {
-            fromA,
-            fromB: previous?.toB ?? 0,
-            length: (change?.fromA ?? oldLines.length) - fromA,
-        };
-    });
-    const foldedByLine = new Map<number, string>(
-        alignedRuns.flatMap(({fromA, fromB, length}) => {
-            return newLines.slice(fromB, fromB + length).map((line, offset) => {
-                return [
-                    fromA + offset,
-                    line,
-                ] as const;
-            });
-        }),
-    );
-    return oldLines.map((line, index) => foldedByLine.get(index) ?? line).join('\n');
+    ]
+        .flatMap((change, index) => {
+            const previous = changes[index - 1];
+            const fromA = previous?.toA ?? 0;
+            const fromB = previous?.toB ?? 0;
+            const alignedLines = newLines.slice(
+                fromB,
+                fromB + ((change?.fromA ?? oldLines.length) - fromA),
+            );
+            return [
+                ...alignedLines,
+                ...oldLines.slice(fromA + alignedLines.length, change?.toA ?? oldLines.length),
+            ];
+        })
+        .join('\n');
 }

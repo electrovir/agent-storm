@@ -6,7 +6,7 @@ import {loadSyntaxExtensions} from '@agent-storm/plugin-diff/src/util/diff-synta
 import {defaultKeymap, history, historyKeymap, indentWithTab} from '@codemirror/commands';
 import {bracketMatching, foldGutter, foldKeymap, indentOnInput} from '@codemirror/language';
 import {highlightSelectionMatches, search, searchKeymap} from '@codemirror/search';
-import {Compartment, EditorState, Transaction, type Extension} from '@codemirror/state';
+import {Compartment, EditorState, Transaction} from '@codemirror/state';
 import {
     drawSelection,
     EditorView,
@@ -111,7 +111,7 @@ export const VirFilesEditor = defineAppElement<{
              * mounting again when it lands, which would lose the cursor and scroll position.
              */
             syntax: asyncProp({
-                async updateCallback({path}: Readonly<{path: string}>): Promise<Extension[]> {
+                async updateCallback({path}: Readonly<{path: string}>) {
                     return await loadSyntaxExtensions(path).catch(() => []);
                 },
             }),

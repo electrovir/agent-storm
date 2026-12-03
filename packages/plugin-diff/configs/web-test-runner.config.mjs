@@ -11,10 +11,15 @@ const baseConfig = defineConfig({
 /** @type {import('@web/test-runner').TestRunnerConfig} */
 const webTestRunnerConfig = {
     ...baseConfig,
-    /** `src/server/` runs in Node, so its tests run there through `virmator test node`. */
+    /**
+     * `src/server/` runs in Node, so its tests run there through `virmator test node`. So does the
+     * whitespace fold's test: `vscode-diff`'s package entry has no `linesDiffComputers` export in
+     * the browsers this runner uses.
+     */
     files: [
         baseConfig.files,
         '!src/server/**',
+        '!src/util/diff-whitespace.test.ts',
     ].flat(),
     coverageConfig: {
         ...baseConfig.coverageConfig,

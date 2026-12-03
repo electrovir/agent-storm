@@ -22,9 +22,14 @@ import {
 } from 'element-vir';
 import {LucideLoaderIcon, ViraIcon, createSizedIcon, viraThemeByKeys} from 'vira';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
-import {findSelected, statusFilesKeys, toMenuGroups} from '../../util/diff-status.js';
+import {
+    filterStatusByPath,
+    findSelected,
+    statusFilesKeys,
+    toMenuGroups,
+} from '../../util/diff-status.js';
 import {toDisplayedOldContent} from './diff-editor.js';
-import {createDiffPaneComments} from './diff-pane-comments.js';
+import {createDiffPaneComments, getReviewCommentLookup} from './diff-pane-comments.js';
 import {createDiffPaneController, createDiffPaneState} from './diff-pane-controller.js';
 import {stageSide, writeDiffSettings} from './diff-pane-requests.js';
 import {chunkSelectionAtLine} from './diff-selection-at-line.js';
@@ -261,7 +266,7 @@ export const VirDiffPane = defineAppElement<{
             updateState,
         });
 
-        const content = state.diffContent;
+        const content = state.fileRead?.content;
         const selectedPath = selected?.file.path;
         const hasFiles = toMenuGroups(state.status).length > 0;
         const hasAiExplanations =
@@ -375,9 +380,9 @@ export const VirDiffPane = defineAppElement<{
                           path: selected.file.path,
                           content,
                           enableComments: !!inputs.enableComments,
-                          comments: state.reviewComments.filter((comment) => {
-                              return comment.path === selected.file.path && !comment.line;
-                          }),
+                          comments: getReviewCommentLookup(state.reviewComments)(
+                              selected.file.path,
+                          ).filter((comment) => !comment.line),
                       })}
                           ${listen(VirDiffWholeFile.events.showAnyway, async () => {
                               await controller.showLargeDiffAnyway();
@@ -479,9 +484,7 @@ export const VirDiffPane = defineAppElement<{
                       isDark: state.isDark,
                       isMobile,
                       enableComments: !!inputs.enableComments,
-                      comments: state.reviewComments.filter((comment) => {
-                          return comment.path === selectedPath;
-                      }),
+                      comments: getReviewCommentLookup(state.reviewComments)(selectedPath),
                       commentingLine:
                           state.commentDraft?.path === selectedPath
                               ? state.commentDraft?.line
@@ -567,7 +570,11 @@ export const VirDiffPane = defineAppElement<{
                 ? nothing
                 : html`
                       <${VirDiffFileList.assign({
-                          status: state.status,
+                          status: filterStatusByPath({
+                              status: state.status,
+                              query: state.fileSearch,
+                          }),
+                          searchQuery: state.fileSearch,
                           selectedValue: state.selectedValue,
                           markedValues: state.markedValues,
                           reviewSide: state.reviewSide,
@@ -589,6 +596,11 @@ export const VirDiffPane = defineAppElement<{
                                 `
                               : undefined,
                       })}
+                          ${listen(VirDiffFileList.events.searchQueryChange, (event) => {
+                              updateState({
+                                  fileSearch: event.detail,
+                              });
+                          })}
                           ${listen(VirDiffFileSection.events.rowClick, async (event) => {
                               await controller.onRowClick(event.detail);
                           })}

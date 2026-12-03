@@ -25,6 +25,7 @@ export const VirDiffCommentList = defineAppElement<{
 
         .header {
             padding: 2px 0;
+            font-weight: bold;
             font-size: 10px;
             letter-spacing: 0.06em;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
@@ -75,10 +76,19 @@ export const VirDiffCommentList = defineAppElement<{
             return first.path.localeCompare(second.path) || first.line - second.line;
         });
 
+        /**
+         * A plain header instead of the card's `blockExpansion`, which expands the card and leaves
+         * it expanded once comments arrive.
+         */
+        if (!inputs.comments.length) {
+            return html`
+                <div class="header">Comments (0)</div>
+            `;
+        }
+
         return html`
             <${ViraCollapsibleCard.assign({
                 rawCollapsible: true,
-                blockExpansion: !inputs.comments.length,
             })}>
                 <div
                     class="header"

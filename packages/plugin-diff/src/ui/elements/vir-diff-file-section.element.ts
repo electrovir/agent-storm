@@ -2,7 +2,6 @@
 
 import {GitDiffSide} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {check} from '@augment-vir/assert';
 import {colorCss} from '@electrovir/color';
 import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
 import {
@@ -19,7 +18,7 @@ import {
 import {type GitDiffStatus} from '../../diff-api.js';
 import {
     canDiscardSide,
-    findSelected,
+    findSelectedFiles,
     statusFilesKeys,
     toSelectValue,
     type SelectedFile,
@@ -55,6 +54,8 @@ export const VirDiffFileSection = defineAppElement<{
     markedValues: ReadonlyArray<string>;
     reviewSide: GitDiffSide | undefined;
     isBusy: boolean;
+    /** The file list is filtered, so the side-wide header buttons would act on unlisted files. */
+    isFileSearchActive: boolean;
     /** Only read when the section mounts, since that is when its collapsible is built. */
     isCollapsed: boolean;
 }>()({
@@ -253,7 +254,7 @@ export const VirDiffFileSection = defineAppElement<{
                         type="button"
                         class="row-action"
                         ${tooltip('Discard all unstaged changes')}
-                        ?disabled=${inputs.isBusy}
+                        ?disabled=${inputs.isBusy || inputs.isFileSearchActive}
                         ${listen('click', (event) => {
                             event.stopPropagation();
                             dispatch(
@@ -271,7 +272,7 @@ export const VirDiffFileSection = defineAppElement<{
                         type="button"
                         class="row-action"
                         ${tooltip('Stage all changes')}
-                        ?disabled=${inputs.isBusy}
+                        ?disabled=${inputs.isBusy || inputs.isFileSearchActive}
                         ${listen('click', (event) => {
                             event.stopPropagation();
                             dispatch(
@@ -293,7 +294,7 @@ export const VirDiffFileSection = defineAppElement<{
                         type="button"
                         class="row-action"
                         ${tooltip('Unstage all changes')}
-                        ?disabled=${inputs.isBusy}
+                        ?disabled=${inputs.isBusy || inputs.isFileSearchActive}
                         ${listen('click', (event) => {
                             event.stopPropagation();
                             dispatch(
@@ -316,12 +317,9 @@ export const VirDiffFileSection = defineAppElement<{
 
         const stageIcon = stageActionIcons[inputs.side];
         const markedValues = new Set(inputs.markedValues);
-        const markedTargets =
-            stageIcon && markedValues.size
-                ? inputs.markedValues
-                      .map((value) => findSelected(inputs.status, value))
-                      .filter(check.isTruthy)
-                : [];
+        const markedTargets = stageIcon
+            ? findSelectedFiles(inputs.status, inputs.markedValues)
+            : [];
         const rowsTemplate = files.map((file) => {
             const value = toSelectValue(inputs.side, file.path);
             const isMarked = markedValues.has(value);
@@ -333,7 +331,12 @@ export const VirDiffFileSection = defineAppElement<{
             const rowTargets =
                 isMarked || !stageIcon
                     ? markedTargets
-                    : [findSelected(inputs.status, value)].filter(check.isTruthy);
+                    : [
+                          {
+                              side: inputs.side,
+                              file,
+                          },
+                      ];
             /** The badge sits after the row actions, outside the open button, so it opens too. */
             function onOpenClick(event: MouseEvent) {
                 dispatch(
@@ -443,6 +446,8 @@ export const VirDiffFileSection = defineAppElement<{
                             type="button"
                             class="row-action"
                             ?data-active=${inputs.reviewSide === inputs.side}
+                            ?disabled=${inputs.isFileSearchActive &&
+                            inputs.reviewSide !== inputs.side}
                             ${tooltip(
                                 reviewButtonTitle({
                                     side: inputs.side,

@@ -1,8 +1,25 @@
 import {type ReviewComment} from '@agent-storm/common';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {type DiffPaneContext} from './diff-pane-controller.js';
 import {deleteReviewComment, saveReviewComment} from './diff-pane-requests.js';
+
+const emptyReviewComments: ReadonlyArray<ReviewComment> = [];
+const reviewCommentLookups = new WeakMap<
+    ReadonlyArray<ReviewComment>,
+    (path: string | undefined) => ReadonlyArray<ReviewComment>
+>();
+
+export function getReviewCommentLookup(comments: ReadonlyArray<ReviewComment>) {
+    return getOrSetFromMap(reviewCommentLookups, comments, () => {
+        const commentsByPath = Map.groupBy(comments, ({path}) => path);
+        return (path) => {
+            return (
+                (path == undefined ? undefined : commentsByPath.get(path)) ?? emptyReviewComments
+            );
+        };
+    });
+}
 
 /** The review comment draft's lifecycle, and comment deletes, for `vir-diff-pane`. */
 export function createDiffPaneComments({inputs, state, updateState}: DiffPaneContext) {

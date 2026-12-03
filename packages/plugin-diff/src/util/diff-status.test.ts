@@ -3,7 +3,9 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {type GitDiffFile} from '../diff-api.js';
 import {
+    filterStatusByPath,
     findSelected,
+    findSelectedFiles,
     findSelectValueForPath,
     nextSideValue,
     reselectValue,
@@ -31,6 +33,33 @@ const status = {
     ],
     pullRequest: [],
 };
+
+describe(filterStatusByPath.name, () => {
+    it('keeps only files whose path contains the query, ignoring case', () => {
+        assert.deepEquals(
+            filterStatusByPath({
+                status,
+                query: 'IRD',
+            }),
+            {
+                staged: [],
+                unstaged: [
+                    createFile('third.ts'),
+                ],
+                pullRequest: [],
+            },
+        );
+    });
+    it('returns the status untouched for an empty query', () => {
+        assert.strictEquals(
+            filterStatusByPath({
+                status,
+                query: '',
+            }),
+            status,
+        );
+    });
+});
 
 describe(findSelected.name, () => {
     it('reads the file from the list its side names', () => {
@@ -62,6 +91,52 @@ describe(findSelected.name, () => {
                     'first.ts',
                 ].join('\0'),
             ),
+        );
+    });
+});
+
+describe(findSelectedFiles.name, () => {
+    it('returns marks in order and chooses the first file when paths repeat on a side', () => {
+        const sharedPath = 'first.ts';
+        const stagedFile = createFile(sharedPath);
+        const unstagedFile = {
+            ...createFile(sharedPath),
+            insertions: 4,
+        };
+        const markedStatus = {
+            ...status,
+            staged: [
+                stagedFile,
+                {
+                    ...stagedFile,
+                    insertions: 2,
+                },
+            ],
+            unstaged: [
+                unstagedFile,
+            ],
+        };
+        assert.deepEquals(
+            findSelectedFiles(markedStatus, [
+                toSelectValue(GitDiffSide.Unstaged, sharedPath),
+                toSelectValue(GitDiffSide.Staged, 'missing.ts'),
+                toSelectValue(GitDiffSide.Staged, sharedPath),
+                toSelectValue(GitDiffSide.Unstaged, sharedPath),
+            ]),
+            [
+                {
+                    side: GitDiffSide.Unstaged,
+                    file: unstagedFile,
+                },
+                {
+                    side: GitDiffSide.Staged,
+                    file: stagedFile,
+                },
+                {
+                    side: GitDiffSide.Unstaged,
+                    file: unstagedFile,
+                },
+            ],
         );
     });
 });

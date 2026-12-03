@@ -5,14 +5,16 @@ import {isDarkMode} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, PromiseQueue} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
-import {type GitDiffFileContents, type GitDiffStatus} from '../../diff-api.js';
+import {type GitDiffStatus} from '../../diff-api.js';
 import {diffMemory} from '../../util/diff-memory.js';
 import {
     allSelectValues,
+    filterStatusByPath,
     findSelected,
     findSelectValueForPath,
     nextSideValue,
     reselectValue,
+    toSelectValue,
     withFilesMoved,
     type SelectedFile,
 } from '../../util/diff-status.js';
@@ -28,6 +30,7 @@ import {
     toDiscardFilesPrompt,
     toHunkRequests,
     writeHunks,
+    type DiffFileRead,
     type HunkMenu,
 } from './diff-pane-requests.js';
 import {stageScopeLabel} from './diff-selection.js';
@@ -58,8 +61,8 @@ export function createDiffPaneState() {
         markedValues: [] as ReadonlyArray<string>,
         /** Row a shift click measures its range from: the last row clicked without shift. */
         selectionAnchor: undefined as string | undefined,
-        /** Old/new text for the selected file, or undefined while it loads. */
-        diffContent: undefined as GitDiffFileContents | undefined,
+        /** The selected file's contents and the request that loaded them. */
+        fileRead: undefined as DiffFileRead | undefined,
         /**
          * Selection values whose oversized diff the user asked for anyway. Per file rather than a
          * pane-wide flag, and dropped on folder change, so one deliberate wait doesn't sign the
@@ -137,11 +140,11 @@ export function createDiffPaneState() {
             }>
         >,
         /**
-         * File list sections the user collapsed. Kept here rather than left to each section so the
-         * choice survives a section emptying out and coming back.
+         * File list sections that are collapsed, which Staged starts as. Kept here rather than left
+         * to each section so the choice survives a section emptying out and coming back.
          */
         collapsedSides: {
-            [GitDiffSide.Staged]: false,
+            [GitDiffSide.Staged]: true,
             [GitDiffSide.Unstaged]: false,
             [GitDiffSide.PullRequest]: false,
         } as Readonly<Record<GitDiffSide, boolean>>,
@@ -151,6 +154,8 @@ export function createDiffPaneState() {
          * back on it.
          */
         reviewSide: undefined as GitDiffSide | undefined,
+        /** The file list's search text. Rows whose path doesn't contain it are hidden. */
+        fileSearch: '',
     };
 }
 
@@ -187,7 +192,7 @@ export function createDiffPaneController({
     function toSelectionState(selectedValue: DiffPaneState['selectedValue']) {
         return {
             selectedValue,
-            diffContent: undefined,
+            fileRead: undefined,
             diffError: undefined,
             activeChunkIndex: 0,
         };
@@ -199,9 +204,19 @@ export function createDiffPaneController({
      * @returns The selection it settled on.
      */
     function showStatus({status, folder}: {status: Readonly<GitDiffStatus>; folder: string}) {
-        const values = allSelectValues(status);
-        const selectedValue = reselectValue(state.selectedValue, values);
-        const availableValues = state.markedValues.length > 1 ? new Set(values) : undefined;
+        const currentFile = state.markedValues.length
+            ? undefined
+            : findSelected(status, state.selectedValue);
+        const values =
+            currentFile &&
+            toSelectValue(currentFile.side, currentFile.file.path) === state.selectedValue
+                ? undefined
+                : allSelectValues(status);
+        const selectedValue = values
+            ? reselectValue(state.selectedValue, values)
+            : state.selectedValue;
+        const availableValues =
+            values && state.markedValues.length > 1 ? new Set(values) : undefined;
         updateState({
             status,
             statusError: undefined,
@@ -211,9 +226,11 @@ export function createDiffPaneController({
              * under its old value, and keeping it marked would aim the next bulk click at a file
              * the user can no longer see.
              */
-            markedValues: state.markedValues.filter((value) => {
-                return availableValues?.has(value) ?? values.includes(value);
-            }),
+            markedValues: values
+                ? state.markedValues.filter((value) => {
+                      return availableValues?.has(value) ?? values.includes(value);
+                  })
+                : state.markedValues,
         });
         /**
          * Every path to a new selection ends here, so this one write covers them all — including
@@ -234,8 +251,7 @@ export function createDiffPaneController({
     }
 
     /**
-     * Re-read status and, if a file is open, its contents. Both writes go through the same content
-     * comparison the editor rebuild uses, so a poll that finds nothing new is inert.
+     * Re-read status and load the open file when its contents can't be reused.
      *
      * Discard a result after the pane rearms, its PR base changes, or a newer refresh updates the
      * pane. A file read must also match the selected file when it returns.
@@ -291,7 +307,7 @@ export function createDiffPaneController({
             const nextSelected = findSelected(shownStatus, selectedValue);
             if (!nextSelected) {
                 updateState({
-                    diffContent: undefined,
+                    fileRead: undefined,
                 });
                 return;
             }
@@ -301,6 +317,7 @@ export function createDiffPaneController({
                 baseCommit: shownStatus.pullRequestBase ?? undefined,
                 headCommit: shownStatus.pullRequestHead ?? undefined,
                 allowLarge: state.allowLargeValues.includes(selectedValue ?? ''),
+                previousRead: state.diffError == undefined ? state.fileRead : undefined,
             });
             if (isOutdated() || !isSelectionCurrent()) {
                 return;
@@ -311,7 +328,7 @@ export function createDiffPaneController({
                           diffError: diffRead.error,
                       }
                     : {
-                          diffContent: diffRead.diffContent,
+                          fileRead: diffRead,
                           diffError: undefined,
                       },
             );
@@ -333,12 +350,13 @@ export function createDiffPaneController({
                 return;
             }
             updateState({
-                ...(reviewComments
+                ...(reviewComments && !check.deepEquals(state.reviewComments, reviewComments)
                     ? {
                           reviewComments,
                       }
                     : {}),
-                ...(fileExplanations
+                ...(fileExplanations &&
+                !check.entriesEqual(state.fileExplanations, fileExplanations)
                     ? {
                           fileExplanations,
                       }
@@ -415,7 +433,7 @@ export function createDiffPaneController({
                     ? {}
                     : {
                           status: undefined,
-                          diffContent: undefined,
+                          fileRead: undefined,
                           allowLargeValues: [],
                           markedValues: [],
                           selectionAnchor: undefined,
@@ -450,7 +468,7 @@ export function createDiffPaneController({
                 ...state.allowLargeValues,
                 state.selectedValue,
             ],
-            diffContent: undefined,
+            fileRead: undefined,
         });
         await refresh();
     }
@@ -483,7 +501,16 @@ export function createDiffPaneController({
         isToggle,
     }: Readonly<{value: string; isRange: boolean; isToggle: boolean}>) {
         if (isRange) {
-            const values = allSelectValues(state.status);
+            /**
+             * Only rows the search left on screen, so a range never marks a file the user can't
+             * see.
+             */
+            const values = allSelectValues(
+                filterStatusByPath({
+                    status: state.status,
+                    query: state.fileSearch,
+                }),
+            );
             const clickedIndex = values.indexOf(value);
             if (clickedIndex < 0) {
                 return;

@@ -1,10 +1,9 @@
 import {GitDiffSide} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
-import {tooltip, viraThemeByKeys} from 'vira';
+import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
+import {ViraInput, tooltip, viraThemeByKeys} from 'vira';
 import {type GitDiffStatus} from '../../diff-api.js';
 import {diffMemory, diffSidebarWidth} from '../../util/diff-memory.js';
-import {statusFilesKeys} from '../../util/diff-status.js';
 import {VirDiffFileSection} from './vir-diff-file-section.element.js';
 
 /**
@@ -16,7 +15,9 @@ import {VirDiffFileSection} from './vir-diff-file-section.element.js';
  * here.
  */
 export const VirDiffFileList = defineAppElement<{
+    /** Already cut down to the files matching `searchQuery`. */
     status: Readonly<GitDiffStatus> | undefined;
+    searchQuery: string;
     selectedValue: string | undefined;
     markedValues: ReadonlyArray<string>;
     reviewSide: GitDiffSide | undefined;
@@ -30,6 +31,9 @@ export const VirDiffFileList = defineAppElement<{
     header: HtmlInterpolation | undefined;
 }>()({
     tagName: 'vir-diff-file-list',
+    events: {
+        searchQueryChange: defineElementEvent<string>(),
+    },
     state() {
         return {
             sidebarWidth: diffMemory.sidebarWidth.read(),
@@ -62,6 +66,18 @@ export const VirDiffFileList = defineAppElement<{
                 ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
         }
 
+        .search {
+            display: flex;
+            padding: 6px 8px 0;
+            font-size: 12px;
+
+            & ${ViraInput} {
+                flex-grow: 1;
+                ${ViraInput.cssVars['vira-input-padding-vertical'].name}: 0;
+                ${ViraInput.cssVars['vira-input-padding-horizontal'].name}: 6px;
+            }
+        }
+
         /* Same grab behavior as the CLI pane divider: 4px visible, ~14px of hit area. */
         .sidebar-divider {
             position: relative;
@@ -89,7 +105,7 @@ export const VirDiffFileList = defineAppElement<{
             background: ${viraThemeByKeys.grey.foreground.body.foreground.value};
         }
     `,
-    render({inputs, state, updateState, host}) {
+    render({inputs, state, updateState, host, dispatch, events}) {
         /**
          * Resize, the same pointer-capture drag the CLI panes use. Width is measured from this
          * element's right edge, which is the pane's, since the list is anchored there.
@@ -147,13 +163,20 @@ export const VirDiffFileList = defineAppElement<{
             window.addEventListener('pointercancel', onUp);
         }
 
+        /** A pull request's status has no index, and a working tree's has no pull request. */
+        const isPullRequestStatus = inputs.status?.pullRequestBase != undefined;
+        const isSideShown: Readonly<Record<GitDiffSide, boolean>> = {
+            [GitDiffSide.Staged]: !isPullRequestStatus,
+            [GitDiffSide.Unstaged]: !isPullRequestStatus,
+            [GitDiffSide.PullRequest]: isPullRequestStatus,
+        };
+
         /**
-         * Each side gets its own fixed slot in the template even when it's empty, so a file moving
-         * across the index can't make lit reuse the staged section's element as the unstaged one
-         * and carry its collapsed state along with it.
+         * Each side gets its own fixed slot in the template, so lit can't reuse one side's section
+         * element as another's and carry its collapsed state along with it.
          */
         function renderSection(side: GitDiffSide) {
-            if (!inputs.status?.[statusFilesKeys[side]].length) {
+            if (!isSideShown[side]) {
                 return nothing;
             }
             return html`
@@ -164,6 +187,7 @@ export const VirDiffFileList = defineAppElement<{
                     markedValues: inputs.markedValues,
                     reviewSide: inputs.reviewSide,
                     isBusy: inputs.isBusy,
+                    isFileSearchActive: !!inputs.searchQuery,
                     isCollapsed: inputs.collapsedSides[side],
                 })}></${VirDiffFileSection}>
             `;
@@ -193,6 +217,22 @@ export const VirDiffFileList = defineAppElement<{
                           <div class="sidebar-header-content">${inputs.header}</div>
                       `
                     : nothing}
+                <div class="search">
+                    <${ViraInput.assign({
+                        value: inputs.searchQuery,
+                        placeholder: 'Search files',
+                        showClearButton: true,
+                        disableBrowserHelps: true,
+                    })}
+                        ${listen(ViraInput.events.valueChange, (event) => {
+                            dispatch(
+                                new events.searchQueryChange({
+                                    detail: event.detail,
+                                }),
+                            );
+                        })}
+                    ></${ViraInput}>
+                </div>
                 ${renderSection(GitDiffSide.Staged)} ${renderSection(GitDiffSide.Unstaged)}
                 ${renderSection(GitDiffSide.PullRequest)}
             </div>
