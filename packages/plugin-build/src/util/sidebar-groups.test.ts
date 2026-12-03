@@ -298,6 +298,79 @@ describe(arrangeRepoGroups.name, () => {
             ],
         );
     });
+    it('searches by branch name and PR number', () => {
+        const folderInfo = new Map([
+            [
+                '/repos/gamma',
+                {
+                    ...folderInfoShape.default,
+                    path: '/repos/gamma',
+                    branch: 'eng-42-fix-flaky-test',
+                    prUrl: 'https://github.com/owner/repo/pull/123',
+                },
+            ],
+        ]);
+        const searches = [
+            'ENG-42',
+            '#123',
+            '123',
+        ].map((searchQuery) => {
+            return arrangedNames({
+                folderInfo,
+                repos: [],
+                sorting: SidebarSorting.Name,
+                onlyShowRecent: false,
+                showHidden: false,
+                searchQuery,
+            });
+        });
+        assert.deepEquals(searches, [
+            [
+                'gamma',
+            ],
+            [
+                'gamma',
+            ],
+            [
+                'gamma',
+            ],
+        ]);
+    });
+    it('reruns a cached search when folder data changes', () => {
+        function searchPr(folderInfo: Parameters<typeof arrangeRepoGroups>[0]['folderInfo']) {
+            return arrangedNames({
+                folderInfo,
+                repos: [],
+                sorting: SidebarSorting.Name,
+                onlyShowRecent: false,
+                showHidden: false,
+                searchQuery: '#77',
+            });
+        }
+        assert.deepEquals(
+            [
+                searchPr(new Map()),
+                searchPr(
+                    new Map([
+                        [
+                            '/repos/beta',
+                            {
+                                ...folderInfoShape.default,
+                                path: '/repos/beta',
+                                prUrl: 'https://github.com/owner/repo/pull/77',
+                            },
+                        ],
+                    ]),
+                ),
+            ],
+            [
+                [],
+                [
+                    'beta',
+                ],
+            ],
+        );
+    });
     it('sorts folders by name with folders lacking threads last', () => {
         assert.deepEquals(
             arrangedNames({

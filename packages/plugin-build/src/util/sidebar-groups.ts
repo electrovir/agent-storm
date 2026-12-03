@@ -61,6 +61,7 @@ const searchMatchesByList = new WeakMap<
     RepoGroupSortParams['groups'],
     Readonly<{
         needle: string;
+        folderInfo: RepoGroupSortInputs['folderInfo'];
         groups: ReadonlyArray<ThreadRepoGroup>;
     }>
 >();
@@ -153,22 +154,53 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
     }),
 };
 
-function filterBySearch(groups: ReadonlyArray<ThreadRepoGroup>, query: string) {
+/** A folder's searchable text besides its name: its branch, and its PR as `#123`. */
+function getFolderSearchTexts(folder: Readonly<FolderInfo> | undefined) {
+    const prNumber = folder?.prUrl?.match(/\/pull\/(\d+)/)?.[1];
+    return [
+        folder?.branch,
+        prNumber ? `#${prNumber}` : undefined,
+    ];
+}
+
+/**
+ * Keeps whole folders whose name, branch, or PR number matches, and otherwise the threads whose
+ * title, branch, or working folder's branch or PR number matches, so an issue id in a branch name
+ * finds its thread.
+ */
+function filterBySearch(
+    groups: ReadonlyArray<ThreadRepoGroup>,
+    folderInfo: RepoGroupSortInputs['folderInfo'],
+    query: string,
+) {
     const needle = query.toLowerCase();
     const cachedSearch = searchMatchesByList.get(groups);
-    if (cachedSearch?.needle === needle) {
-        return cachedSearch.groups;
+    const reusableSearch = cachedSearch?.folderInfo === folderInfo ? cachedSearch : undefined;
+    if (reusableSearch?.needle === needle) {
+        return reusableSearch.groups;
     }
     const candidates =
-        cachedSearch && needle.includes(cachedSearch.needle) ? cachedSearch.groups : groups;
+        reusableSearch && needle.includes(reusableSearch.needle) ? reusableSearch.groups : groups;
+    function matchesNeedle(texts: ReadonlyArray<string | null | undefined>) {
+        return texts.some((text) => !!text && text.toLowerCase().includes(needle));
+    }
     const matches = candidates.flatMap((group) => {
-        if (group.repo.name.toLowerCase().includes(needle)) {
+        if (
+            matchesNeedle([
+                group.repo.name,
+                ...getFolderSearchTexts(folderInfo.get(group.repo.path)),
+            ])
+        ) {
             return [
                 group,
             ];
         }
         const threads = group.threads.filter((thread) => {
-            return thread.title.toLowerCase().includes(needle);
+            return matchesNeedle([
+                thread.title,
+                thread.worktreeBranch,
+                ...getFolderSearchTexts(folderInfo.get(thread.cwd)),
+            ]);
         });
         return threads.length
             ? [
@@ -181,6 +213,7 @@ function filterBySearch(groups: ReadonlyArray<ThreadRepoGroup>, query: string) {
     });
     searchMatchesByList.set(groups, {
         needle,
+        folderInfo,
         groups: matches,
     });
     return matches;
@@ -270,7 +303,7 @@ function filterByVisibility({
 /**
  * The sidebar's groups after the header's search or its "Hide Inactive" and "Show Hidden" filters,
  * in the selected order. A search spans inactive and hidden folders too, and keeps every thread of
- * a folder whose name matches.
+ * a folder whose name, branch, or PR number matches.
  */
 export function arrangeRepoGroups({
     groups,
@@ -292,7 +325,7 @@ export function arrangeRepoGroups({
     >) {
     const trimmedQuery = searchQuery.trim();
     const shownGroups = trimmedQuery
-        ? filterBySearch(groups, trimmedQuery)
+        ? filterBySearch(groups, folderInfo, trimmedQuery)
         : filterByVisibility({
               groups,
               repos,
