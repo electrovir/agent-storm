@@ -61,20 +61,53 @@ describe(createAiCommand.name, () => {
             `'codex' 'exec' '--model' 'gpt-6-luna' '--config' 'model_reasoning_effort="max"' '$triage'`,
         );
     });
-    it('rejects tool lists for Codex', () => {
-        assert.throws(() => {
-            return createAiCommand({
+    it('passes MCP servers to Codex as config', () => {
+        assert.strictEquals(
+            createAiCommand({
+                execute: {
+                    prompt: 'hi',
+                    mcpServers: {
+                        'slack-proxy': {
+                            command: 'node',
+                            args: [
+                                'proxy.js',
+                                'say "hi"',
+                            ],
+                            env: {
+                                PORT: '8080',
+                            },
+                        },
+                    },
+                },
+                ai: {
+                    provider: BotAiProvider.Codex,
+                    model: 'gpt-6-luna',
+                },
+            }),
+            String.raw`'codex' 'exec' '--model' 'gpt-6-luna' '--config' 'mcp_servers.slack-proxy={command="node",args=["proxy.js","say \"hi\""],env={"PORT"="8080"}}' 'hi'`,
+        );
+    });
+    it('leaves tool lists out for Codex and passes its extra directories', () => {
+        assert.strictEquals(
+            createAiCommand({
                 execute: {
                     prompt: 'hi',
                     allowedTools: [
                         'Read',
+                    ],
+                    disallowedTools: [
+                        'Bash(rm *)',
+                    ],
+                    additionalDirectories: [
+                        '/tmp/scratch',
                     ],
                 },
                 ai: {
                     provider: BotAiProvider.Codex,
                     model: 'gpt-6-luna',
                 },
-            });
-        });
+            }),
+            "'codex' 'exec' '--model' 'gpt-6-luna' '--add-dir' '/tmp/scratch' 'hi'",
+        );
     });
 });

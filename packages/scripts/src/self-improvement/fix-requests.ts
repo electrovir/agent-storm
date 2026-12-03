@@ -486,9 +486,10 @@ function formatRequests(requests: ReadonlyArray<FixRequest>) {
         .toSorted((first, second) => second.latestSentAt - first.latestSentAt)
         .slice(0, maxDigestSessions)
         .map(({session}) => {
+            const maxShownRequests = 3;
             const shown = session
                 .toSorted((first, second) => first.sentAt - second.sentAt)
-                .slice(0, 3);
+                .slice(0, maxShownRequests);
             const [
                 first,
                 ...followUps

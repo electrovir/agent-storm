@@ -117,8 +117,11 @@ export const botInfoShape = defineShape({
     botId: '',
     name: '',
     description: '',
-    /** The bot's own interval, which `settings.interval` overrides. */
-    defaultInterval: anyDurationShape,
+    /**
+     * The bot's own interval, which `settings.interval` overrides. Unset for a bot that only runs
+     * when started.
+     */
+    defaultInterval: nullableShape(anyDurationShape),
     /** The bot's own model, which `settings.ai` overrides. */
     defaultAi: nullableShape(botAiShape),
     /** The bot's own limits, which `settings.limits` overrides. */

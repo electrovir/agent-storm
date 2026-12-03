@@ -1,4 +1,5 @@
 import {getEnumValues, type MaybePromise, type PartialWithUndefined} from '@augment-vir/common';
+import {defineShape, recordShape} from 'object-shape-tester';
 import {definePluginServerExportsKey} from './plugins.js';
 
 export const buildPluginId = 'build';
@@ -149,6 +150,44 @@ export type PluginThread = Readonly<{
     origin: ThreadOrigin;
 }>;
 
+/**
+ * The tools a plugin's thread may use, as a bot's AI run sets them. Empty lists and no servers
+ * leave the thread's tools as its runtime mode and the folder's config give them.
+ */
+export const pluginThreadToolsShape = defineShape({
+    /**
+     * Claude permission rules for the only tools the thread may use. Once set, Claude denies every
+     * other tool without asking, whatever the runtime mode. Codex ignores this.
+     */
+    allowedTools: [
+        '',
+    ],
+    /** Claude permission rules denied even when an allowed rule matches. Codex ignores this. */
+    disallowedTools: [
+        '',
+    ],
+    /** Directories outside the thread's folder it may use too. */
+    additionalDirectories: [
+        '',
+    ],
+    /** MCP servers added to the thread's own, keyed by server name. */
+    mcpServers: recordShape({
+        keys: '',
+        values: {
+            command: '',
+            args: [
+                '',
+            ],
+            env: recordShape({
+                keys: '',
+                values: '',
+            }),
+        },
+    }),
+});
+
+export type PluginThreadTools = typeof pluginThreadToolsShape.runtimeType;
+
 /** What Build's server part gives the plugins that run their AI work as its threads. */
 export type BuildServerExports = Readonly<{
     findPluginThread(target: PluginThreadTarget): Promise<PluginThread | undefined>;
@@ -217,6 +256,8 @@ export type BuildServerExports = Readonly<{
                  * user.
                  */
                 isUnattended: boolean;
+                /** Kept for the thread's life, as `env` is. */
+                tools: PluginThreadTools;
             }>
         >,
     ): Promise<PluginThread>;

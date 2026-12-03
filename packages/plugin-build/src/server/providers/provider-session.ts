@@ -1,3 +1,4 @@
+import {type PluginThreadTools} from '@agent-storm/common';
 import {type HostedProcessAttachment, type PluginServerHost} from '@agent-storm/core/server';
 import {type UsageRecordInput} from '@agent-storm/plugin-usage/src/usage-exports.js';
 import {check} from '@augment-vir/assert';
@@ -346,6 +347,8 @@ export type ProviderAdapter = Readonly<{
              * variables logs in with the key from here, never from the folder's own variables.
              */
             ownerEnv: Readonly<Record<string, string>>;
+            /** Unset for a thread whose tools only its runtime mode and folder set. */
+            tools: PluginThreadTools | undefined;
             processHost: ProviderProcessHost;
         }>,
     ): Promise<ProviderSession>;

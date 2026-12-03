@@ -1,5 +1,11 @@
+import {pluginThreadToolsShape} from '@agent-storm/common';
 import {getObjectTypedEntries, typedObjectFromEntries} from '@augment-vir/common';
-import {assertWrapValidShape, checkValidShape, defineShape} from 'object-shape-tester';
+import {
+    assertWrapValidShape,
+    checkValidShape,
+    defineShape,
+    optionalShape,
+} from 'object-shape-tester';
 
 const pluginLaunchShape = defineShape({
     /** The plugin that started the thread, which gives more variables for its provider. */
@@ -14,6 +20,10 @@ const pluginLaunchShape = defineShape({
             value: '',
         },
     ],
+    /** Unset for a thread whose tools only its runtime mode and folder set. */
+    tools: optionalShape(pluginThreadToolsShape, {
+        alsoUndefined: true,
+    }),
 });
 
 /** How a plugin started a thread, as a thread's `pluginLaunch` column holds it. */

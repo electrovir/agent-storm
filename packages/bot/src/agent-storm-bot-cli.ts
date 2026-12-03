@@ -1,6 +1,6 @@
 import {extractErrorMessage, log, wait} from '@augment-vir/common';
-import {FlagRequirement, parseArgs, parseStrippedArgs} from 'cli-vir';
-import {convertDuration, getNowInIsoString} from 'date-vir';
+import {ArgValueType, FlagRequirement, parseArgs, parseStrippedArgs} from 'cli-vir';
+import {convertDuration, getNowInIsoString, type AnyDuration} from 'date-vir';
 import {readFile, rm} from 'node:fs/promises';
 import {assertValidShape} from 'object-shape-tester';
 import {createConnectedHost, createStandaloneHost} from './agent-storm-client.js';
@@ -60,6 +60,14 @@ async function runCli(importMeta: ImportMeta) {
                     valueRequirement: FlagRequirement.Blocked,
                 },
                 description: "Runs the bot once and exits, instead of on the bot's interval.",
+            },
+            maxFailedRuns: {
+                flag: {
+                    valueRequirement: FlagRequirement.Required,
+                },
+                type: ArgValueType.Number,
+                description:
+                    'Exits with code 1 after this many failed runs in a row, such as for a deployment to restart the bot.',
             },
             list: {
                 flag: {
@@ -140,6 +148,8 @@ async function runCli(importMeta: ImportMeta) {
                 ...cliBot,
                 host,
                 aiOverride: runFile.ai || undefined,
+                /** An Agent Storm older than this package doesn't send the interval. */
+                interval: runFile.interval || cliBot.bot.interval,
             });
         } catch (error) {
             log.error(extractErrorMessage(error));
@@ -187,20 +197,56 @@ async function runCli(importMeta: ImportMeta) {
         },
     };
 
-    if (cliArgs.once) {
+    if (cliArgs.once || !bot.interval) {
         return await runBotOnce(runParams);
     }
 
-    const intervalMilliseconds = convertDuration(bot.interval, {
+    return await runLoop({
+        ...runParams,
+        interval: bot.interval,
+        maxFailedRuns: cliArgs.maxFailedRuns || undefined,
+    });
+}
+
+/**
+ * Runs the bot on its interval until its process is stopped, such as by its deployment, or until
+ * `maxFailedRuns` runs in a row fail.
+ */
+async function runLoop({
+    maxFailedRuns,
+    ...runParams
+}: Readonly<
+    Parameters<typeof runBotOnce>[0] & {
+        interval: AnyDuration;
+        maxFailedRuns: number | undefined;
+    }
+>) {
+    const intervalMilliseconds = convertDuration(runParams.interval, {
         milliseconds: true,
     }).milliseconds;
-    /** A looping bot runs until its process is stopped, such as by its deployment. */
+    const progress = {
+        failedRunsInARow: 0,
+    };
     for (;;) {
         const startedAt = Date.now();
-        log.faint(`Starting '${botName}' at ${getNowInIsoString()}.`);
-        await runBotOnce(runParams);
+        log.faint(`Starting '${runParams.botName}' at ${getNowInIsoString()}.`);
+        const result = await runBotOnce(runParams);
+        progress.failedRunsInARow =
+            result === BotRunResult.Failed ? progress.failedRunsInARow + 1 : 0;
+        if (maxFailedRuns && progress.failedRunsInARow >= maxFailedRuns) {
+            log.error(`'${runParams.botName}' failed ${progress.failedRunsInARow} runs in a row.`);
+            return BotRunResult.Failed;
+        }
+        /** A run that outlasted its interval ran its setup each interval itself. */
+        const intervalsPassed = Math.max(
+            1,
+            Math.ceil((Date.now() - startedAt) / intervalMilliseconds),
+        );
         await wait({
-            milliseconds: Math.max(0, startedAt + intervalMilliseconds - Date.now()),
+            milliseconds: Math.max(
+                0,
+                startedAt + intervalsPassed * intervalMilliseconds - Date.now(),
+            ),
         });
     }
 }

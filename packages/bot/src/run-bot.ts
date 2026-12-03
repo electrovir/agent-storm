@@ -1,22 +1,59 @@
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, log, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    ensureArray,
+    extractErrorMessage,
+    log,
+    type PartialWithUndefined,
+} from '@augment-vir/common';
 import {type ParsedArgs} from 'cli-vir';
+import {type AnyDuration, convertDuration} from 'date-vir';
 import {type AgentStormClient, type BotHost} from './agent-storm-client.js';
 import {type BotAi, mergeBotAi} from './bot-ai.js';
-import {type AnyBotDefinition} from './bot-definition.js';
+import {type AnyBotDefinition, type BotExecute} from './bot-definition.js';
 import {BotAiRunStatus, BotRunResult, type EndedBotAiRunStatus} from './protocol.js';
 
 /**
- * How many times a setup function runs again after an AI run within one run, so a setup that keeps
- * asking for AI can't hold the run forever. Whatever is left waits for the next run.
+ * How many AI runs a setup function gets per lane between interval passes, so a setup that keeps
+ * asking for AI can't hold the run forever. Whatever is left waits for the next pass or run.
  */
-const maxFollowUpPasses = 2;
+const maxAiRunsPerLane = 3;
 
 /**
- * Runs a bot once: its setup, the AI run it asks for, and up to a few follow-up setup passes that
- * act on the AI's result. Reports how the run ended to `host`. A failed AI run fails the whole run,
- * even though the follow-up passes still run. An AI run stopped at one of the bot's limits
- * doesn't.
+ * The lane of an AI run whose execute sets none.
+ *
+ * @category Util
+ */
+export const defaultBotLane = 'default';
+
+type EndedLane = Readonly<{
+    lane: string;
+    status: EndedBotAiRunStatus;
+}>;
+
+/** A wait that can be called off, so a pending one doesn't keep the process alive. */
+function startTimer(milliseconds: number) {
+    const timer: {
+        id: ReturnType<typeof setTimeout> | undefined;
+    } = {
+        id: undefined,
+    };
+    return {
+        promise: new Promise<undefined>((resolve) => {
+            timer.id = setTimeout(() => resolve(undefined), Math.max(0, milliseconds));
+        }),
+        cancel() {
+            clearTimeout(timer.id);
+        },
+    };
+}
+
+/**
+ * Runs a bot once: its setup, the AI runs it asks for (at the same time when they're in different
+ * lanes), and a follow-up setup pass each time one of them ends, so the AI's result can be acted
+ * on. With an `interval`, the setup also runs again each interval while AI runs are still going.
+ * The run ends once no AI run is going after a pass. Reports how the run ended to `host`. A failed
+ * AI run fails the whole run, even though the follow-up passes still run. An AI run stopped at one
+ * of the bot's limits doesn't.
  *
  * @category Internal
  * @returns How the run ended.
@@ -27,6 +64,7 @@ export async function runBotOnce({
     args,
     host,
     aiOverride,
+    interval,
 }: Readonly<
     {
         botName: string;
@@ -36,6 +74,8 @@ export async function runBotOnce({
     } & PartialWithUndefined<{
         /** Wins over the bot's and the setup's model, such as the Bots tab's setting. */
         aiOverride: Readonly<PartialWithUndefined<BotAi>>;
+        /** How often the setup runs again while AI runs are going. */
+        interval: AnyDuration;
     }>
 >) {
     const counts = {
@@ -45,6 +85,13 @@ export async function runBotOnce({
         /** Calls that ask something of Agent Storm, which make a run more than nothing to do. */
         actions: 0,
     };
+    const runningLanes = new Map<string, Promise<EndedLane>>();
+    const aiRunCounts = new Map<string, number>();
+    const intervalMilliseconds = interval
+        ? convertDuration(interval, {
+              milliseconds: true,
+          }).milliseconds
+        : undefined;
 
     const agentStorm: AgentStormClient = {
         isInAgentStorm: host.isInAgentStorm,
@@ -76,48 +123,141 @@ export async function runBotOnce({
         },
     };
 
-    /** Annotated because it's recursive. */
-    async function runPass(pass: number, aiStatus: EndedBotAiRunStatus | undefined): Promise<void> {
-        const execute = check.isFunction(bot.execute)
-            ? await bot.execute({
-                  args,
-                  agentStorm,
-                  run: {
-                      botName,
-                      pass,
-                      aiStatus,
-                      async report(line) {
-                          counts.reports++;
-                          await host.report(line);
-                      },
-                  },
-              })
-            : pass
-              ? undefined
-              : bot.execute;
-        if (!execute) {
-            return;
+    async function readExecutes({
+        pass,
+        aiStatus,
+        aiLane,
+    }: Readonly<{
+        pass: number;
+        aiStatus: EndedBotAiRunStatus | undefined;
+        aiLane: string | undefined;
+    }>) {
+        if (!check.isFunction(bot.execute)) {
+            return pass
+                ? []
+                : [
+                      bot.execute,
+                  ];
         }
-        const status = await host.runAi({
-            execute,
-            ai: mergeBotAi(execute.ai || bot.ai, aiOverride),
-            env: {
-                ...bot.env,
-                ...execute.env,
-            },
-        });
+        return ensureArray(
+            await bot.execute({
+                args,
+                agentStorm,
+                run: {
+                    botName,
+                    pass,
+                    aiStatus,
+                    aiLane,
+                    busyLanes: [
+                        ...runningLanes.keys(),
+                    ],
+                    async report(line) {
+                        counts.reports++;
+                        await host.report(line);
+                    },
+                },
+            }),
+        ).filter(check.isDefined);
+    }
+
+    async function runLane(lane: string, execute: BotExecute) {
+        /** One lane's failure to start must not end the run while other lanes are still going. */
+        const status = await host
+            .runAi({
+                execute: {
+                    ...execute,
+                    lane: lane === defaultBotLane ? undefined : lane,
+                },
+                ai: mergeBotAi(execute.ai || bot.ai, aiOverride),
+                env: {
+                    ...bot.env,
+                    ...execute.env,
+                },
+            })
+            .catch(async (error: unknown): Promise<EndedBotAiRunStatus> => {
+                await host.report(`The AI run couldn't start: ${extractErrorMessage(error)}`);
+                return BotAiRunStatus.Failed;
+            });
         counts.aiRuns++;
         if (status === BotAiRunStatus.Failed) {
             counts.failedAiRuns++;
-            await host.report('The AI run failed.');
+            await host.report(
+                lane === defaultBotLane ? 'The AI run failed.' : `The '${lane}' AI run failed.`,
+            );
         }
-        if (check.isFunction(bot.execute) && pass < maxFollowUpPasses) {
-            await runPass(pass + 1, status);
+        return {
+            lane,
+            status,
+        };
+    }
+
+    function startLanes(executes: ReadonlyArray<BotExecute>) {
+        const maxRuns = check.isFunction(bot.execute) ? maxAiRunsPerLane : 1;
+        executes.forEach((execute) => {
+            const lane = execute.lane || defaultBotLane;
+            const aiRunCount = aiRunCounts.get(lane) ?? 0;
+            if (runningLanes.has(lane) || aiRunCount >= maxRuns) {
+                return;
+            }
+            aiRunCounts.set(lane, aiRunCount + 1);
+            const running = runLane(lane, execute);
+            /**
+             * A lane can reject while no `Promise.race` is watching it, which Node reports as
+             * unhandled.
+             */
+            running.catch(() => undefined);
+            runningLanes.set(lane, running);
+        });
+    }
+
+    /** Runs passes until no AI run is going. */
+    async function runPasses() {
+        const progress: {
+            pass: number;
+            ended: EndedLane | undefined;
+            intervalPassAt: number;
+        } = {
+            pass: 0,
+            ended: undefined,
+            intervalPassAt: Date.now(),
+        };
+        for (;;) {
+            startLanes(
+                await readExecutes({
+                    pass: progress.pass,
+                    aiStatus: progress.ended?.status,
+                    aiLane: progress.ended?.lane,
+                }),
+            );
+            progress.pass++;
+            if (!runningLanes.size) {
+                return;
+            }
+            const timer =
+                intervalMilliseconds == undefined
+                    ? undefined
+                    : startTimer(progress.intervalPassAt + intervalMilliseconds - Date.now());
+            const ended = await Promise.race([
+                ...runningLanes.values(),
+                ...(timer
+                    ? [
+                          timer.promise,
+                      ]
+                    : []),
+            ]).finally(() => timer?.cancel());
+            if (ended) {
+                runningLanes.delete(ended.lane);
+            } else if (intervalMilliseconds != undefined) {
+                /** Each interval pass is like a fresh run, so the lanes get their AI runs back. */
+                progress.intervalPassAt += intervalMilliseconds;
+                aiRunCounts.clear();
+            }
+            progress.ended = ended;
         }
     }
 
     try {
-        await runPass(0, undefined);
+        await runPasses();
         if (counts.failedAiRuns) {
             await host.finishRun({
                 result: BotRunResult.Failed,
@@ -136,6 +276,8 @@ export async function runBotOnce({
         return result;
     } catch (error) {
         log.error(`Bot '${botName}' failed: ${extractErrorMessage(error)}`);
+        /** The next run must not start an AI run in a lane this one still has going. */
+        await Promise.allSettled(runningLanes.values());
         await host.finishRun({
             result: BotRunResult.Failed,
             error: extractErrorMessage(error),

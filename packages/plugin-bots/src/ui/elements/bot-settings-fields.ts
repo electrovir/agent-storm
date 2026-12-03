@@ -16,7 +16,7 @@ export enum BotSettingsField {
 
 export type BotSettingsFields = Readonly<Record<BotSettingsField, ViraFormField>>;
 
-function toMinutes(duration: BotInfo['defaultInterval']) {
+function toMinutes(duration: NonNullable<BotInfo['defaultInterval']>) {
     return convertDuration(duration, {
         minutes: true,
     }).minutes;
@@ -29,7 +29,9 @@ export function createBotSettingsFields(bot: Readonly<BotInfo>): BotSettingsFiel
             type: ViraFormFieldType.Number,
             label: 'Every how many minutes',
             value: bot.settings.interval ? toMinutes(bot.settings.interval) : undefined,
-            placeholder: `${toMinutes(bot.defaultInterval)} (the bot's default)`,
+            placeholder: bot.defaultInterval
+                ? `${toMinutes(bot.defaultInterval)} (the bot's default)`
+                : 'Only when started',
             min: 1,
         },
         [BotSettingsField.RuntimeMode]: {

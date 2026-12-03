@@ -94,6 +94,11 @@ export const botRunFileShape = defineShape({
     ai: nullableShape(botAiShape),
     /** The Bots tab's environment variables, set on the CLI's process before the bot loads. */
     env: nullableShape(environmentShape),
+    /**
+     * The Bots tab's interval, else the bot's own, which the run's setup is called again on while
+     * its AI runs outlast it.
+     */
+    interval: nullableShape(anyDurationShape),
 });
 
 /**
@@ -111,7 +116,8 @@ export type BotRunFile = typeof botRunFileShape.runtimeType;
 export const botListEntryShape = defineShape({
     name: '',
     description: '',
-    interval: anyDurationShape,
+    /** Unset for a bot that only runs when started. */
+    interval: nullableShape(anyDurationShape),
     ai: nullableShape(botAiShape),
     limits: nullableShape(botLimitsShape),
     /** Why the bot's definition failed to load. The other fields are then blank. */
@@ -153,17 +159,42 @@ export const botCalls = {
         responseShape: defineShape({}),
     },
     /**
-     * Sends the run's AI work to the bot's thread, which its AI Chat tab shows. A `cwd`, `env`, or
-     * provider other than the thread started with starts a new thread in its place.
+     * Sends the run's AI work to the bot's thread for its lane, which its AI Chat tab shows. A
+     * `cwd`, `env`, or provider other than the thread started with starts a new thread in its
+     * place.
      */
     startAi: {
         requestShape: defineShape({
             text: '',
+            /** Unset for the bot's default lane. */
+            lane: nullableShape(''),
             ai: botAiShape,
             env: environmentShape,
             /** The repo root when unset. */
             cwd: nullableShape(''),
             isUnattended: nullableShape(false),
+            /** Unset from a bot CLI too old to send them. */
+            tools: nullableShape({
+                allowedTools: [
+                    '',
+                ],
+                disallowedTools: [
+                    '',
+                ],
+                additionalDirectories: [
+                    '',
+                ],
+                mcpServers: recordShape({
+                    keys: '',
+                    values: {
+                        command: '',
+                        args: [
+                            '',
+                        ],
+                        env: environmentShape,
+                    },
+                }),
+            }),
         }),
         responseShape: defineShape({
             /** Unset when the bot's spend limit kept the AI run from starting. */

@@ -40,6 +40,16 @@ describe(assertBotDefinition.name, () => {
             }),
         );
     });
+    it('accepts a bot without an interval, which only runs when started', () => {
+        assert.isFalse(
+            check.throws(() => {
+                assertBotDefinition({
+                    ...baseBot,
+                    interval: undefined,
+                });
+            }),
+        );
+    });
     it('rejects a zero interval', () => {
         assert.throws(() => {
             assertBotDefinition({

@@ -1,6 +1,12 @@
 // cspell:word cwds
 import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
-import {awaitedForEach, removeDuplicates, wrapInTry} from '@augment-vir/common';
+import {
+    arrayToObject,
+    awaitedForEach,
+    getObjectTypedEntries,
+    removeDuplicates,
+    wrapInTry,
+} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {sep} from 'node:path';
@@ -485,6 +491,7 @@ export const codexProvider: ProviderAdapter = {
         agentTools,
         env,
         ownerEnv,
+        tools,
         processHost,
     }) {
         const state: {
@@ -738,6 +745,18 @@ export const codexProvider: ProviderAdapter = {
                      * dropping the rest of a large repo's instructions.
                      */
                     project_doc_max_bytes: 1024 * 1024,
+                    ...arrayToObject(
+                        getObjectTypedEntries(tools?.mcpServers || {}),
+                        ([
+                            name,
+                            server,
+                        ]) => {
+                            return {
+                                key: `mcp_servers.${name}`,
+                                value: server,
+                            };
+                        },
+                    ),
                     [`mcp_servers.${agentToolServerName}`]: {
                         url: agentTools.url,
                         http_headers: {
@@ -842,6 +861,16 @@ export const codexProvider: ProviderAdapter = {
                         threadId: codexThreadId,
                         cwd,
                         ...codexRuntimeModes[state.runtimeMode],
+                        /** A bot's standalone Codex run gets these as `--add-dir`. */
+                        ...(tools?.additionalDirectories.length &&
+                        codexRuntimeModes[state.runtimeMode].sandboxPolicy === workspaceWriteSandbox
+                            ? {
+                                  sandboxPolicy: {
+                                      ...workspaceWriteSandbox,
+                                      writableRoots: tools.additionalDirectories,
+                                  },
+                              }
+                            : {}),
                         serviceTier: state.modelSettings.speedTier || 'default',
                         ...(turnModel.model
                             ? {

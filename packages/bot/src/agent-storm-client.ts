@@ -2,6 +2,7 @@ import {assert} from '@augment-vir/assert';
 import {
     extractErrorMessage,
     log,
+    mapObjectValues,
     type MaybePromise,
     type PartialWithUndefined,
     shellQuote,
@@ -315,17 +316,44 @@ export function createConnectedHost({
                     execute,
                     provider: ai.provider,
                 }),
+                lane: execute.lane,
                 ai,
                 env: {
                     ...env,
                 },
                 cwd: execute.cwd,
                 isUnattended: execute.isUnattended,
+                tools: {
+                    allowedTools: [
+                        ...(execute.allowedTools || []),
+                    ],
+                    disallowedTools: [
+                        ...(execute.disallowedTools || []),
+                    ],
+                    additionalDirectories: [
+                        ...(execute.additionalDirectories || []),
+                    ],
+                    mcpServers: mapObjectValues(execute.mcpServers || {}, (name, server) => {
+                        return {
+                            command: server.command,
+                            args: [
+                                ...server.args,
+                            ],
+                            env: {
+                                ...server.env,
+                            },
+                        };
+                    }),
+                },
             });
             if (!threadId) {
                 return BotAiRunStatus.OverSpendLimit;
             }
-            log.info(`AI is working in the bot's AI Chat tab (thread ${threadId}).`);
+            log.info(
+                execute.lane
+                    ? `AI is working on the '${execute.lane}' lane in thread ${threadId}.`
+                    : `AI is working in the bot's AI Chat tab (thread ${threadId}).`,
+            );
             return await pollUntilDefined(async () => {
                 const {status} = await callAgentStorm('readAi', {
                     threadId,

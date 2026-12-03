@@ -11,6 +11,24 @@ describe(parsePluginLaunch.name, () => {
             env: {
                 BOT_RUN: '1',
             },
+            tools: {
+                allowedTools: [
+                    'Read',
+                ],
+                disallowedTools: [],
+                additionalDirectories: [],
+                mcpServers: {
+                    browser: {
+                        command: 'node',
+                        args: [
+                            'server.js',
+                        ],
+                        env: {
+                            PORT: '1',
+                        },
+                    },
+                },
+            },
         };
         assert.deepEquals(parsePluginLaunch(serializePluginLaunch(launch)), launch);
     });

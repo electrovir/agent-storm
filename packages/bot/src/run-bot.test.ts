@@ -1,4 +1,5 @@
 import {assert} from '@augment-vir/assert';
+import {wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {type BotHost} from './agent-storm-client.js';
 import {BotAiProvider} from './bot-ai.js';
@@ -98,10 +99,110 @@ describe(runBotOnce.name, () => {
                     'ai override-model: prompt 1',
                     `report: pass 2 after ${BotAiRunStatus.Finished}`,
                     'ai override-model: prompt 2',
+                    `report: pass 3 after ${BotAiRunStatus.Finished}`,
                     `finish: ${BotRunResult.Succeeded}`,
                 ],
             },
         );
+    });
+    it('runs lanes at the same time and calls setup again as each one ends', async () => {
+        const {host, calls} = createStubHost();
+        const result = await runBotOnce({
+            botName: 'lanes',
+            bot: {
+                ...baseBot,
+                async execute({run}) {
+                    await run.report(
+                        `pass ${run.pass} after ${run.aiLane} busy ${run.busyLanes.join(',')}`,
+                    );
+                    return run.pass
+                        ? undefined
+                        : [
+                              {
+                                  prompt: 'slow',
+                                  lane: 'slow',
+                              },
+                              {
+                                  prompt: 'fast',
+                                  lane: 'fast',
+                              },
+                              {
+                                  prompt: 'fast again',
+                                  lane: 'fast',
+                              },
+                          ];
+                },
+            },
+            args: {},
+            host: {
+                ...host,
+                async runAi({execute}) {
+                    calls.push(`start ${execute.prompt}`);
+                    await wait({
+                        milliseconds: execute.lane === 'slow' ? 60 : 10,
+                    });
+                    calls.push(`end ${execute.prompt}`);
+                    return BotAiRunStatus.Finished;
+                },
+            },
+        });
+        assert.deepEquals(
+            {
+                result,
+                calls,
+            },
+            {
+                result: BotRunResult.Succeeded,
+                calls: [
+                    'report: pass 0 after undefined busy ',
+                    'start slow',
+                    'start fast',
+                    'end fast',
+                    'report: pass 1 after fast busy slow',
+                    'end slow',
+                    'report: pass 2 after slow busy ',
+                    `finish: ${BotRunResult.Succeeded}`,
+                ],
+            },
+        );
+    });
+    it('calls setup again each interval while an AI run outlasts it', async () => {
+        const {host, calls} = createStubHost();
+        await runBotOnce({
+            botName: 'long',
+            bot: {
+                ...baseBot,
+                async execute({run}) {
+                    await run.report(
+                        `pass ${run.pass} after ${run.aiStatus} busy ${run.busyLanes.join(',')}`,
+                    );
+                    return run.pass
+                        ? undefined
+                        : {
+                              prompt: 'long',
+                          };
+                },
+            },
+            args: {},
+            host: {
+                ...host,
+                async runAi() {
+                    await wait({
+                        milliseconds: 100,
+                    });
+                    return BotAiRunStatus.Finished;
+                },
+            },
+            interval: {
+                milliseconds: 70,
+            },
+        });
+        assert.deepEquals(calls, [
+            'report: pass 0 after undefined busy ',
+            'report: pass 1 after undefined busy default',
+            `report: pass 2 after ${BotAiRunStatus.Finished} busy `,
+            `finish: ${BotRunResult.Succeeded}`,
+        ]);
     });
     it('records a run with no reports and no AI as nothing to do', async () => {
         const {host, calls} = createStubHost();

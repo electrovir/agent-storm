@@ -1,5 +1,6 @@
 // cspell:words dont
-import {shellQuote} from '@augment-vir/common';
+import {assert} from '@augment-vir/assert';
+import {getObjectTypedEntries, shellQuote} from '@augment-vir/common';
 import {type BotAi, BotAiProvider} from './bot-ai.js';
 import {type BotExecute} from './bot-definition.js';
 
@@ -30,6 +31,44 @@ export function createAiText({
     provider: BotAiProvider;
 }>) {
     return execute.prompt || skillInvocations[provider](execute.skill || '');
+}
+
+/** A Codex config key that needs no quotes, which `--config`'s dotted path requires. */
+const codexBareKeyPattern = /^[a-zA-Z0-9_-]+$/;
+
+/**
+ * One MCP server as a Codex `--config` override. JSON strings are valid TOML strings, so values and
+ * the env's keys are JSON encoded.
+ */
+function toCodexMcpServerConfig({
+    name,
+    server,
+}: Readonly<{
+    name: string;
+    server: NonNullable<BotExecute['mcpServers']>[string];
+}>) {
+    assert.matches(
+        name,
+        codexBareKeyPattern,
+        `MCP server name '${name}' may only hold letters, digits, dashes, and underscores for Codex.`,
+    );
+    const fields = [
+        `command=${JSON.stringify(server.command)}`,
+        `args=[${server.args.map((arg) => JSON.stringify(arg)).join(',')}]`,
+        ...(server.env
+            ? [
+                  `env={${getObjectTypedEntries(server.env)
+                      .map(
+                          ([
+                              key,
+                              value,
+                          ]) => `${JSON.stringify(key)}=${JSON.stringify(value)}`,
+                      )
+                      .join(',')}}`,
+              ]
+            : []),
+    ];
+    return `mcp_servers.${name}={${fields.join(',')}}`;
 }
 
 const commandBuilders: Readonly<
@@ -92,36 +131,44 @@ const commandBuilders: Readonly<
             }),
         ];
     },
+    /** Codex has no per-tool allowlist, so `allowedTools` and `disallowedTools` are left out. */
     [BotAiProvider.Codex]({execute, ai}) {
-        if (
-            execute.allowedTools?.length ||
-            execute.disallowedTools?.length ||
-            execute.additionalDirectories?.length
-        ) {
-            throw new Error(
-                'Codex has no per-tool allowlist, so a Codex run cannot use allowedTools, disallowedTools, or additionalDirectories. Use a Claude model for this run.',
-            );
-        } else if (execute.mcpServers) {
-            /** Codex reads MCP servers from its own `~/.codex/config.toml`, not per run. */
-            throw new Error('A Codex run cannot use mcpServers.');
-        } else {
-            return [
-                'codex',
-                'exec',
-                '--model',
-                ai.model,
-                ...(ai.effort
-                    ? [
-                          '--config',
-                          `model_reasoning_effort="${ai.effort}"`,
-                      ]
-                    : []),
-                createAiText({
-                    execute,
-                    provider: BotAiProvider.Codex,
-                }),
-            ];
-        }
+        return [
+            'codex',
+            'exec',
+            '--model',
+            ai.model,
+            ...(ai.effort
+                ? [
+                      '--config',
+                      `model_reasoning_effort="${ai.effort}"`,
+                  ]
+                : []),
+            ...(execute.additionalDirectories || []).flatMap((directory) => {
+                return [
+                    '--add-dir',
+                    directory,
+                ];
+            }),
+            ...getObjectTypedEntries(execute.mcpServers || {}).flatMap(
+                ([
+                    name,
+                    server,
+                ]) => {
+                    return [
+                        '--config',
+                        toCodexMcpServerConfig({
+                            name,
+                            server,
+                        }),
+                    ];
+                },
+            ),
+            createAiText({
+                execute,
+                provider: BotAiProvider.Codex,
+            }),
+        ];
     },
 };
 

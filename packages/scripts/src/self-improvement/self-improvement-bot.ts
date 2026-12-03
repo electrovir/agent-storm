@@ -357,6 +357,13 @@ export default defineBot({
         },
     },
     async execute({agentStorm, run}) {
+        /**
+         * An interval pass runs while a turn is still going. The runner drops any prompt returned
+         * then, which would lose the wrap-up prompt, and the turn can't be settled before it ends.
+         */
+        if (run.busyLanes.length) {
+            return undefined;
+        }
         const passStartedAt = Date.now();
         const lastUserInputAt = await agentStorm.readLastUserInputAt();
         if (lastUserInputAt == undefined) {

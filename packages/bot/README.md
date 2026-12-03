@@ -51,9 +51,13 @@ export default defineAgentStormConfig({
 });
 ```
 
-`execute` is either a fixed `{prompt}` or `{skill}` that runs every time, or a setup function that does the scripted part and returns one only when the AI is needed. After an AI run, the setup function runs again (a couple of times at most) so it can act on what the AI left behind, such as a result file the prompt told it to write. A run that doesn't report anything, run AI, or ask something of Agent Storm (a question, thread, worktree, or notification) shows up in the Bots tab's history as "Nothing to do".
+`execute` is either a fixed `{prompt}` or `{skill}` that runs every time, or a setup function that does the scripted part and returns one only when the AI is needed. After an AI run, the setup function runs again so it can act on what the AI left behind, such as a result file the prompt told it to write. A run that doesn't report anything, run AI, or ask something of Agent Storm (a question, thread, worktree, or notification) shows up in the Bots tab's history as "Nothing to do".
 
-Each follow-up pass gets `run.aiStatus`: how the AI run before it ended. Besides finishing or failing, Agent Storm may have stopped it at one of the bot's `limits`: `maxAiRunDuration` caps each AI run, and `maxSpendPerDayUsd` caps what the bot's AI runs and the threads it starts cost over any 24 hours (which needs the Usage plugin). The Bots tab can override either. An AI run's `cwd` points it at a folder other than the repo root, and `isUnattended` declines every approval and question it raises instead of waiting on the user.
+A setup function can also return an array of AI runs, each with its own `lane`. Runs in different lanes go at the same time, and inside Agent Storm each lane gets its own thread. A lane runs one AI run at a time: `run.busyLanes` lists the lanes still going, and a run returned for one of them is skipped. Each lane gets a few AI runs per run at most, so a setup that keeps asking can't hold the run forever. While AI runs outlast the bot's interval, the setup runs again each interval, so a long AI run in one lane doesn't hold up the others.
+
+A bot without an `interval` only runs when started: `agent-storm-bot` runs it once, and Agent Storm only through "Run now".
+
+Each follow-up pass gets `run.aiStatus` and `run.aiLane`: how the AI run that just ended ended, and its lane. Besides finishing or failing, Agent Storm may have stopped it at one of the bot's `limits`: `maxAiRunDuration` caps each AI run, and `maxSpendPerDayUsd` caps what the bot's AI runs and the threads it starts cost over any 24 hours (which needs the Usage plugin). The Bots tab can override either. An AI run's `cwd` points it at a folder other than the repo root, and `isUnattended` declines every approval and question it raises instead of waiting on the user.
 
 ### Talking to Agent Storm
 
@@ -90,6 +94,9 @@ npx -- agent-storm-bot --once --provider claude --model claude-opus-5-5 triage-a
 -   This command's own flags go before the bot's name. Everything after the name goes to the bot's `args`.
 -   `--provider`, `--model`, and `--effort` override the bot's `ai`.
 -   `--list` prints every bot in the config as JSON.
+-   `--max-failed-runs <count>` ends a looping bot with code 1 after that many failed runs in a row, so its deployment can restart it.
 -   The bot exits with code 1 when its run fails.
+
+Codex has no per-tool allowlist, so a Codex run ignores `allowedTools` and `disallowedTools` and gets whatever its own config allows.
 
 The model runs through the `claude` or `codex` CLI, which must be installed and logged in (or given `ANTHROPIC_API_KEY` / `CODEX_API_KEY`) wherever the bot runs.

@@ -144,7 +144,7 @@ export function toBotListEntry({name, bot}: Readonly<{name: string; bot: AnyBotD
     return {
         name,
         description: bot.description,
-        interval: removeUndefinedValues(bot.interval),
+        interval: bot.interval && removeUndefinedValues(bot.interval),
         ai: bot.ai,
         limits: bot.limits,
         error: undefined,
@@ -188,7 +188,7 @@ export async function listBots({
                 return {
                     name,
                     description: '',
-                    interval: {},
+                    interval: undefined,
                     ai: undefined,
                     limits: undefined,
                     error: extractErrorMessage(error),

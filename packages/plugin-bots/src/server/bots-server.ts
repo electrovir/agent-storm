@@ -46,6 +46,7 @@ import {
 } from '../bots-api.js';
 import {BotsNotificationName, botsNotificationTypes} from '../notification-types.js';
 import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
+import {findLaneThread, pruneAiThreads} from './bot-ai-threads.js';
 import {startBotCallServer, type BotCallHandlers} from './bot-call-server.js';
 import {createBotId, createRepoId, listRepoBots, readRepoConfig} from './bot-discovery.js';
 import {
@@ -358,12 +359,16 @@ export default definePluginServer({
             ) {
                 return undefined;
             }
+            const intervalDuration = settings.interval || bot.entry.interval;
+            if (!intervalDuration) {
+                return undefined;
+            }
             const runs = state.runs.get(bot.botId) || [];
             const lastRun = runs[0];
             if (!lastRun) {
                 return now;
             }
-            const interval = convertDuration(settings.interval || bot.entry.interval, {
+            const interval = convertDuration(intervalDuration, {
                 milliseconds: true,
             }).milliseconds;
             const succeededIndex = runs.findIndex((run) => !isFailedRunStatus[run.status]);
@@ -406,7 +411,7 @@ export default definePluginServer({
                 botId: bot.botId,
                 name: bot.entry.name,
                 description: bot.entry.description,
-                defaultInterval: bot.entry.interval,
+                defaultInterval: bot.entry.interval || undefined,
                 defaultAi: bot.entry.ai || undefined,
                 defaultLimits: bot.entry.limits || undefined,
                 loadError: bot.entry.error || undefined,
@@ -850,6 +855,7 @@ export default definePluginServer({
                         runId,
                         ai: readSettings(botId).ai,
                         env: readBotEnv(botId),
+                        interval: readSettings(botId).interval || bot.entry.interval,
                     } satisfies BotRunFile),
                     mode: 0o600,
                 });
@@ -900,6 +906,7 @@ export default definePluginServer({
                 | 'title'
                 | 'workingDirectory'
                 | 'isUnattended'
+                | 'tools'
             > & {
                 run: Readonly<ActiveRun>;
                 ai: Readonly<BotAi>;
@@ -937,46 +944,55 @@ export default definePluginServer({
             if (!build) {
                 return;
             }
+            /** A bot with lanes has one AI run going per lane. */
             await Promise.all(
-                state.activeRuns.map(async (run) => {
-                    const threadId = state.runs
-                        .get(run.botId)
-                        ?.find((stored) => stored.id === run.runId)
-                        ?.aiThreadIds.at(-1);
-                    if (!threadId || state.stoppedAiThreads.has(threadId)) {
-                        return;
-                    }
-                    const thread = await build.readPluginThread(threadId);
-                    if (!thread || !isThreadTurnGoing[thread.status]) {
-                        return;
-                    }
-                    const isTimedOut = isAiRunTimedOut({
-                        maxAiRunDuration: readLimits(run).maxAiRunDuration,
-                        startedAt: state.aiThreads.findLast(
-                            (stored) => stored.threadId === threadId,
-                        )?.startedAt,
-                        now: Date.now(),
-                    });
-                    const stop = findAiRunStop({
-                        isTimedOut,
-                        spendBreach: isTimedOut ? undefined : await findSpendLimitBreach(run),
-                    });
-                    if (!stop || state.stoppedAiThreads.has(threadId)) {
-                        return;
-                    }
-                    state.stoppedAiThreads.set(threadId, stop);
-                    try {
-                        await build.interruptPluginThread(threadId);
-                    } catch (error) {
-                        if (state.stoppedAiThreads.get(threadId) === stop) {
-                            state.stoppedAiThreads.delete(threadId);
+                state.activeRuns
+                    .flatMap((run) => {
+                        return (
+                            state.runs.get(run.botId)?.find((stored) => stored.id === run.runId)
+                                ?.aiThreadIds || []
+                        ).map((threadId) => {
+                            return {
+                                run,
+                                threadId,
+                            };
+                        });
+                    })
+                    .map(async ({run, threadId}) => {
+                        if (state.stoppedAiThreads.has(threadId)) {
+                            return;
                         }
-                        throw error;
-                    }
-                    if (state.stoppedAiThreads.get(threadId) === stop) {
-                        appendReport(run, stop.reason);
-                    }
-                }),
+                        const thread = await build.readPluginThread(threadId);
+                        if (!thread || !isThreadTurnGoing[thread.status]) {
+                            return;
+                        }
+                        const isTimedOut = isAiRunTimedOut({
+                            maxAiRunDuration: readLimits(run).maxAiRunDuration,
+                            startedAt: state.aiThreads.findLast(
+                                (stored) => stored.threadId === threadId,
+                            )?.startedAt,
+                            now: Date.now(),
+                        });
+                        const stop = findAiRunStop({
+                            isTimedOut,
+                            spendBreach: isTimedOut ? undefined : await findSpendLimitBreach(run),
+                        });
+                        if (!stop || state.stoppedAiThreads.has(threadId)) {
+                            return;
+                        }
+                        state.stoppedAiThreads.set(threadId, stop);
+                        try {
+                            await build.interruptPluginThread(threadId);
+                        } catch (error) {
+                            if (state.stoppedAiThreads.get(threadId) === stop) {
+                                state.stoppedAiThreads.delete(threadId);
+                            }
+                            throw error;
+                        }
+                        if (state.stoppedAiThreads.get(threadId) === stop) {
+                            appendReport(run, stop.reason);
+                        }
+                    }),
             );
         }
 
@@ -1168,18 +1184,24 @@ export default definePluginServer({
                             env: getObjectTypedEntries(request.env).toSorted(
                                 ([firstKey], [secondKey]) => firstKey.localeCompare(secondKey),
                             ),
+                            tools: request.tools,
                         }),
                     )
                     .digest('hex');
-                const latest = state.aiThreads.findLast((stored) => stored.botId === run.botId);
+                const latest = findLaneThread({
+                    threads: state.aiThreads,
+                    botId: run.botId,
+                    lane: request.lane,
+                });
                 const runSettings = readSettings(run.botId);
                 const botThread =
                     latest?.launchKey === launchKey
                         ? await build.readPluginThread(latest.threadId)
                         : undefined;
                 if (botThread && isThreadTurnGoing[botThread.status]) {
+                    const busyPlace = request.lane ? `'${request.lane}' thread` : 'AI Chat tab';
                     throw new Error(
-                        "The bot's AI Chat tab is still busy with an earlier message, so the AI run didn't start.",
+                        `The bot's ${busyPlace} is still busy with an earlier message, so the AI run didn't start.`,
                     );
                 }
                 const thread =
@@ -1201,9 +1223,12 @@ export default definePluginServer({
                         text: request.text,
                         isInWorktree: false,
                         env: request.env,
-                        title: `${run.entry.name} bot`,
+                        title: request.lane
+                            ? `${run.entry.name} bot (${request.lane})`
+                            : `${run.entry.name} bot`,
                         workingDirectory: request.cwd || undefined,
                         isUnattended: !!request.isUnattended,
+                        tools: request.tools || undefined,
                     }));
                 state.stoppedAiThreads.delete(thread.id);
                 const now = Date.now();
@@ -1217,30 +1242,18 @@ export default definePluginServer({
                             milliseconds: true,
                         },
                     ).milliseconds;
-                const latestMessageIndexByBot = new Map(
-                    state.aiThreads.map(({botId}, index) => {
-                        return [
-                            botId,
-                            index,
-                        ] as const;
-                    }),
-                );
-                /**
-                 * Older messages are out of every limit's window. Each bot's latest one stays,
-                 * since it names the bot's thread.
-                 */
+                /** Older messages are out of every limit's window. */
                 state.aiThreads = [
-                    ...state.aiThreads.filter(({botId, startedAt}, index) => {
-                        return (
-                            startedAt > oldestMessageAt ||
-                            latestMessageIndexByBot.get(botId) === index
-                        );
+                    ...pruneAiThreads({
+                        threads: state.aiThreads,
+                        oldestMessageAt,
                     }),
                     {
                         botId: run.botId,
                         threadId: thread.id,
                         startedAt: now,
                         launchKey,
+                        lane: request.lane || undefined,
                     },
                 ];
                 await storage.writeAiThreads({

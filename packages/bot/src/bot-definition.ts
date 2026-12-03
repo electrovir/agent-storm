@@ -33,29 +33,47 @@ export type BotExecute = RequireExactlyOne<{
         /** Overrides the bot's {@link BotDefinition.ai} for this one run. */
         ai: BotAi;
         /**
+         * AI runs in different lanes run at the same time. A lane runs one AI run at a time, so a
+         * setup that returns a run for a lane in `busyLanes` has it skipped. Inside Agent Storm,
+         * each lane gets its own thread. Runs without one share the bot's default lane.
+         */
+        lane: string;
+        /**
          * Claude permission rules (`Read`, `Bash(git log *)`, `Edit(.not-committed/**)`) for the
          * tools this run may use. Every other tool is denied without a prompt, since nobody is at
          * the terminal to answer one: a standalone Claude run without this can't edit files or run
          * commands unless your own Claude settings allow them. Codex has no per-tool allowlist, so
-         * a Codex run that sets this throws. Inside Agent Storm, the Bots tab's runtime mode
-         * governs tools instead.
+         * a Codex run ignores this and gets whatever its own config allows. Inside Agent Storm, a
+         * Claude thread with this list denies every other tool too, whatever the Bots tab's runtime
+         * mode.
          */
         allowedTools: ReadonlyArray<string>;
-        /** Claude permission rules denied even when an `allowedTools` rule matches. */
+        /**
+         * Claude permission rules denied even when an `allowedTools` rule matches. Codex ignores
+         * this too.
+         */
         disallowedTools: ReadonlyArray<string>;
         /** Directories outside the repo this run may use. */
         additionalDirectories: ReadonlyArray<string>;
         /**
-         * The run's entire MCP configuration, keyed by server name, so the repo's `.mcp.json` is
-         * ignored. Claude only. Inside Agent Storm, the repo's own MCP servers apply instead.
+         * MCP servers for this run, keyed by server name. For Claude they're the run's entire MCP
+         * configuration, so the repo's `.mcp.json` is ignored. Codex adds them to the servers in
+         * its own config, and its server names may only hold letters, digits, dashes, and
+         * underscores. Inside Agent Storm, they're added to the thread's own servers, and their
+         * `env` is saved with the thread in plain text, as the run's `env` is.
          */
         mcpServers: Readonly<
             Record<
                 string,
-                Readonly<{
-                    command: string;
-                    args: ReadonlyArray<string>;
-                }>
+                Readonly<
+                    {
+                        command: string;
+                        args: ReadonlyArray<string>;
+                    } & PartialWithUndefined<{
+                        /** Added to the environment the server inherits from the model's CLI. */
+                        env: Readonly<Record<string, string>>;
+                    }>
+                >
             >
         >;
         /**
@@ -66,8 +84,8 @@ export type BotExecute = RequireExactlyOne<{
         /**
          * The folder the model works in instead of the repo root, such as a scratch copy outside
          * the repo. Codex's sandbox keeps the run's writes inside it. Inside Agent Storm, every AI
-         * run goes to the bot's one thread, which starts over as a new thread when this, `env`, or
-         * the provider changes.
+         * run goes to the bot's one thread, which starts over as a new thread when this, `env`, the
+         * tool and MCP server settings, or the provider changes.
          */
         cwd: string;
         /**
@@ -85,12 +103,20 @@ export type BotExecute = RequireExactlyOne<{
 export type BotRun = Readonly<{
     botName: string;
     /**
-     * Which call of the setup this is within the run: 0 first, then one more after each AI run. Use
-     * it to tell a fresh run from a follow-up that should read the AI's result.
+     * Which call of the setup this is within the run: 0 first, then one more after each AI run
+     * ends, and one more each interval while AI runs are still going. Use it to tell a fresh run
+     * from a follow-up that should read the AI's result.
      */
     pass: number;
-    /** How the AI run before this pass ended. Unset on pass 0. */
+    /**
+     * How the AI run that ended right before this pass ended. Unset on pass 0, and on a pass that
+     * the bot's interval started.
+     */
     aiStatus: EndedBotAiRunStatus | undefined;
+    /** The lane of the AI run `aiStatus` describes. */
+    aiLane: string | undefined;
+    /** Lanes whose AI run is still going. A run returned for one of them is skipped. */
+    busyLanes: ReadonlyArray<string>;
     /**
      * Adds a line to this run's entry in the Bots tab's run history, and logs it. A run that never
      * reports, runs AI, or calls `agentStorm` (other than to read) is recorded as having nothing to
@@ -100,10 +126,11 @@ export type BotRun = Readonly<{
 }>;
 
 /**
- * Does a bot's script work, then picks what the model does, if anything. Returning `undefined`
- * skips the model for this pass, so a bot only spends tokens when something needs judgment. After
- * each AI run the setup is called again, up to a few times, so the AI's result can be acted on
- * within the same run.
+ * Does a bot's script work, then picks what the model does, if anything. Returning `undefined` or
+ * an empty array skips the model for this pass, so a bot only spends tokens when something needs
+ * judgment. An array starts one AI run per lane. After each AI run the setup is called again, so
+ * the AI's result can be acted on within the same run. Each lane gets a few AI runs per run at
+ * most, so a setup that keeps asking for AI can't hold the run forever.
  *
  * @category Main
  */
@@ -113,7 +140,7 @@ export type BotSetup<Args extends ArgDefinitions> = (
         agentStorm: AgentStormClient;
         run: BotRun;
     }>,
-) => MaybePromise<BotExecute | undefined>;
+) => MaybePromise<BotExecute | ReadonlyArray<BotExecute> | undefined>;
 
 /**
  * A bot: a script that runs on an interval and calls AI only when needed.
@@ -123,12 +150,17 @@ export type BotSetup<Args extends ArgDefinitions> = (
 export type BotDefinition<Args extends ArgDefinitions = ArgDefinitions> = {
     /** Shown in Agent Storm's Bots tab. */
     description: string;
-    /** How long from the start of one run to the next. The Bots tab can override it. */
-    interval: AnyDuration;
     /** The model the bot's AI work runs on. The Bots tab can override it. */
     ai: BotAi;
     execute: BotExecute | BotSetup<Args>;
 } & PartialWithUndefined<{
+    /**
+     * How long from the start of one run to the next. While a run's AI runs outlast it, the setup
+     * is called again each interval instead, so idle lanes keep working. The Bots tab can override
+     * it. Without one, the bot only runs when started: `agent-storm-bot` runs it once, and Agent
+     * Storm only through "Run now".
+     */
+    interval: AnyDuration;
     /** Everything the bot accepts after its name on the `agent-storm-bot` command line. */
     args: Args;
     /**
@@ -162,7 +194,9 @@ export type AnyBotDefinition = BotDefinition<any>;
 
 const botDefinitionShape = defineShape({
     description: '',
-    interval: anyDurationShape,
+    interval: optionalShape(anyDurationShape, {
+        alsoUndefined: true,
+    }),
     ai: botAiShape,
 });
 
@@ -197,13 +231,15 @@ export function assertBotDefinition(bot: unknown): asserts bot is AnyBotDefiniti
                     (check.isString(bot.execute.prompt) || check.isString(bot.execute.skill)))),
         'A bot needs an `execute` function, or an `execute` object with a `prompt` or a `skill`.',
     );
-    assert.isAbove(
-        convertDuration(bot.interval, {
-            milliseconds: true,
-        }).milliseconds,
-        0,
-        'A bot needs an interval longer than zero.',
-    );
+    if (bot.interval) {
+        assert.isAbove(
+            convertDuration(bot.interval, {
+                milliseconds: true,
+            }).milliseconds,
+            0,
+            "A bot's interval must be longer than zero.",
+        );
+    }
 }
 
 /**

@@ -58,6 +58,8 @@ const storedAiThreadsShape = defineShape({
             startedAt: 0,
             /** What the thread started with that it can't change later, as a hash. */
             launchKey: nullableShape(''),
+            /** Unset for the bot's default lane. Each lane has its own thread. */
+            lane: nullableShape(''),
         },
     ],
 });

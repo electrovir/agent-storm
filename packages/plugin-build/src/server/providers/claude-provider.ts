@@ -1,5 +1,5 @@
-// cspell:words claudeai
-import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
+// cspell:words claudeai dont
+import {UsageAuthMethod, UsageSpeed} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {
     query,
     type CanUseTool,
@@ -17,7 +17,13 @@ import {
     type SessionStore,
 } from '@anthropic-ai/claude-agent-sdk';
 import {check} from '@augment-vir/assert';
-import {arrayToObject, extractErrorMessage, wait, wrapInTry} from '@augment-vir/common';
+import {
+    arrayToObject,
+    extractErrorMessage,
+    mapObjectValues,
+    wait,
+    wrapInTry,
+} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdtemp, rm} from 'node:fs/promises';
@@ -938,8 +944,13 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             sink,
             agentTools,
             env,
+            tools,
             processHost,
         }) {
+            /** A bot's standalone Claude run denies every tool its allowlist leaves out too. */
+            function toPermissionMode(mode: RuntimeMode) {
+                return tools?.allowedTools.length ? 'dontAsk' : claudePermissionModes[mode];
+            }
             if (providerSessionId) {
                 await restoreClaudeTranscript({
                     sessionStore,
@@ -1180,7 +1191,13 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 }
             };
 
-            const agentToolMcpServers = {
+            const sessionMcpServers = {
+                ...mapObjectValues(tools?.mcpServers || {}, (name, server): McpServerConfig => {
+                    return {
+                        type: 'stdio',
+                        ...server,
+                    };
+                }),
                 [agentToolServerName]: {
                     type: 'http',
                     url: agentTools.url,
@@ -1242,7 +1259,14 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     sessionStoreFlush: 'eager',
                     includePartialMessages: true,
                     /** Overrides a `defaultMode` in the user's settings. */
-                    permissionMode: claudePermissionModes[runtimeMode],
+                    permissionMode: toPermissionMode(runtimeMode),
+                    ...(tools
+                        ? {
+                              allowedTools: tools.allowedTools,
+                              disallowedTools: tools.disallowedTools,
+                              additionalDirectories: tools.additionalDirectories,
+                          }
+                        : {}),
                     /** Lets the thread switch to Full access later without a restart. */
                     allowDangerouslySkipPermissions: true,
                     canUseTool,
@@ -1262,7 +1286,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                             spawnOptions,
                         });
                     },
-                    mcpServers: agentToolMcpServers,
+                    mcpServers: sessionMcpServers,
                     plugins: agentStormPlugins,
                     hooks: {
                         PreToolUse: [
@@ -1290,7 +1314,14 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     if (usage) {
                         await sink.recordUsage({
                             ...usage,
-                            isPlanCovered: !!state.isPlanLogin && !state.isUsingOverage,
+                            isPlanCovered:
+                                !!state.isPlanLogin &&
+                                !state.isUsingOverage &&
+                                /**
+                                 * A plan bills fast mode to usage credits even while it has usage
+                                 * left: https://code.claude.com/docs/en/fast-mode#requirements
+                                 */
+                                usage.speed === UsageSpeed.Standard,
                             authMethod: state.isPlanLogin
                                 ? UsageAuthMethod.Plan
                                 : UsageAuthMethod.ApiKey,
@@ -1668,7 +1699,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                             };
                         }, state.addedMcpServers);
                         await claudeQuery.setMcpServers({
-                            ...agentToolMcpServers,
+                            ...sessionMcpServers,
                             ...state.addedMcpServers,
                         });
                     },
@@ -1716,7 +1747,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 },
                 async setRuntimeMode(newRuntimeMode) {
                     state.runtimeMode = newRuntimeMode;
-                    await claudeQuery.setPermissionMode(claudePermissionModes[newRuntimeMode]);
+                    await claudeQuery.setPermissionMode(toPermissionMode(newRuntimeMode));
                 },
                 async setModel(settings) {
                     state.speedTier = settings.speedTier;
