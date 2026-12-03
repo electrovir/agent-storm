@@ -36,7 +36,7 @@ import {
     listenToGitInfoChanges,
     removeWorktree,
 } from './git.js';
-import {sendNotification} from './notifications.js';
+import {rescindNotifications, sendNotification} from './notifications.js';
 import {listenToFirstAdmin} from './ownerless-records.js';
 import {
     isPaneRunningCommand,
@@ -108,6 +108,7 @@ export const pluginServerHost: PluginServerHost = {
     getRepoSlug,
     listenToGitInfoChanges,
     notify: sendNotification,
+    rescindNotifications,
     readLastUserInputAt,
     listenToUserInput,
     findRequestUser,

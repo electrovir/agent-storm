@@ -542,6 +542,76 @@ describe(createThreadStore.name, () => {
         });
     });
 
+    it('removes the newest message only when it was sent after the cutoff', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const events: (keyof typeof buildApi.events)[] = [];
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit(event) {
+                    events.push(event);
+                },
+            });
+            const thread = await store.createThread(testThread);
+            const message = {
+                threadId: thread.id,
+                turnId: '',
+                kind: ThreadItemKind.UserMessage,
+                status: ThreadItemStatus.Completed,
+                title: '',
+            };
+            await store.putItem({
+                ...message,
+                text: 'First',
+            });
+            const second = await store.putItem({
+                ...message,
+                text: 'Second',
+            });
+            await store.putItem({
+                ...message,
+                kind: ThreadItemKind.AssistantMessage,
+                text: 'Reply',
+            });
+            events.length = 0;
+
+            const removed = await store.removeRecentUserMessage({
+                threadId: thread.id,
+                sentAfterMs: 0,
+            });
+            const tooOld = await store.removeRecentUserMessage({
+                threadId: thread.id,
+                sentAfterMs: Date.now() + 60_000,
+            });
+
+            assert.deepEquals(
+                {
+                    removed,
+                    tooOld,
+                    events,
+                    remaining: (await store.readThread(thread.id)).items.map((item) => item.text),
+                },
+                {
+                    removed: {
+                        text: 'Second',
+                        order: second.order,
+                    },
+                    tooOld: undefined,
+                    events: [
+                        'itemsRemoved',
+                        'threadChanged',
+                    ],
+                    remaining: [
+                        'First',
+                        'Reply',
+                    ],
+                },
+            );
+        });
+    });
+
     it('marks a reply read once when two viewers open it together', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const events: (keyof typeof buildApi.events)[] = [];

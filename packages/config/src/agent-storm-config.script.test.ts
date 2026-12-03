@@ -37,6 +37,7 @@ describe('agent-storm-config bin', () => {
                 skippedConfigPaths: [],
                 postWorktreeCmd: '',
                 reviewSkill: '/vir-review',
+                triageSkill: '',
             });
         } finally {
             await rm(root, {

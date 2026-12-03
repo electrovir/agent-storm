@@ -26,7 +26,13 @@ import {
     type TabLayout,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {getEnumValues, getObjectTypedEntries, getObjectTypedValues} from '@augment-vir/common';
+import {
+    getEnumValues,
+    getObjectTypedEntries,
+    getObjectTypedKeys,
+    getObjectTypedValues,
+    getOrSetFromMap,
+} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, keyed, listen, nothing} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
@@ -41,12 +47,18 @@ import {
     newThreadScope,
     newThreadSubPath,
     startThreadSync,
+    type BuildState,
 } from '../../util/build-state.js';
 import {isReviewTabsWanted} from '../../util/thread-activity.js';
 import {findChatTab, showViewerTab} from '../../util/viewer-placement.js';
 import {aiChatPane} from './ai-chat-pane.js';
 import {VirAiChat} from './vir-ai-chat.element.js';
 import {VirBuildSidebar} from './vir-build-sidebar.element.js';
+
+const approvalCountsByThreadList = new WeakMap<
+    NonNullable<BuildState['threads']['value']>,
+    number
+>();
 
 /**
  * Shows the tab of `kind` in `groupId`, moving it there from another group or adding one when the
@@ -173,9 +185,23 @@ export const buildActivity = defineActivity({
          * them.
          */
         if (context.uiLayout.value.layout) {
+            const openedReviewTabs = buildMemory.reviewTabsPrUrl.read();
             state.threads.value?.forEach((sidebarThread) => {
+                if (sidebarThread.id === threadId) {
+                    return;
+                }
                 const threadFolder = findThreadFolder(sidebarThread);
                 const threadPr = folderInfo.get(threadFolder);
+                if (
+                    !threadPr?.prUrl ||
+                    !isReviewTabsWanted({
+                        thread: sidebarThread,
+                        folder: threadPr,
+                    }) ||
+                    openedReviewTabs[sidebarThread.id] === threadPr.prUrl
+                ) {
+                    return;
+                }
                 const threadLayoutKey = toPaneGroupKey({
                     folder: threadFolder,
                     scope: toThreadScope(sidebarThread.id),
@@ -184,16 +210,7 @@ export const buildActivity = defineActivity({
                  * A thread with no layout in its folder yet, such as one that moved into a
                  * worktree, gets its review tabs once it's shown.
                  */
-                if (
-                    sidebarThread.id === threadId ||
-                    !threadPr?.prUrl ||
-                    !isReviewTabsWanted({
-                        thread: sidebarThread,
-                        folder: threadPr,
-                    }) ||
-                    buildMemory.reviewTabsPrUrl.readFolder(sidebarThread.id) === threadPr.prUrl ||
-                    !context.uiLayout.getTabLayout(threadLayoutKey)
-                ) {
+                if (!context.uiLayout.value.layout?.tabLayouts[threadLayoutKey]) {
                     return;
                 }
                 buildMemory.reviewTabsPrUrl.writeFolder({
@@ -284,20 +301,17 @@ export const buildActivity = defineActivity({
             thread,
             folder: folderPr,
         });
-        const isLayoutMissing =
-            !!thread &&
-            !!context.uiLayout.value.layout &&
-            !context.uiLayout.getTabLayout(layoutKey);
+        const tabLayouts = context.uiLayout.value.layout?.tabLayouts;
+        const isLayoutMissing = !!thread && !!tabLayouts && !tabLayouts[layoutKey];
         /**
          * A pane group is keyed by folder, so a thread that moves into a worktree would start over
          * with default tabs. It keeps the tabs it had in its previous folder instead.
          */
-        const previousFolderLayoutKey =
-            isLayoutMissing && context.uiLayout.value.layout
-                ? Object.keys(context.uiLayout.value.layout.tabLayouts).find((key) => {
-                      return key !== layoutKey && parsePaneGroupKey(key).scope === scope;
-                  })
-                : undefined;
+        const previousFolderLayoutKey = isLayoutMissing
+            ? getObjectTypedKeys(tabLayouts).find((key) => {
+                  return key !== layoutKey && parsePaneGroupKey(key).scope === scope;
+              })
+            : undefined;
         if (previousFolderLayoutKey) {
             context.uiLayout.updateTabLayout({
                 folder: layoutKey,
@@ -316,7 +330,9 @@ export const buildActivity = defineActivity({
          * plugin started, such as a review or watch mode thread, stays.
          */
         const strayChatTabs = threadId
-            ? getObjectTypedEntries(context.uiLayout.getTabLayout(layoutKey)?.tabs || {}).filter(
+            ? getObjectTypedEntries(
+                  context.uiLayout.value.layout?.tabLayouts[layoutKey]?.tabs || {},
+              ).filter(
                   ([
                       ,
                       tab,
@@ -470,9 +486,18 @@ export const buildActivity = defineActivity({
                         });
                         state.draftRepoPath.setValue(undefined);
                         buildMemory.selectedThread.write(newThreadId);
-                        route.navigate([
-                            newThreadId,
-                        ]);
+                        /**
+                         * Replaced, so Back skips the draft, whose route only redirects back to
+                         * this thread once the draft is cleared.
+                         */
+                        route.navigate(
+                            [
+                                newThreadId,
+                            ],
+                            {
+                                replace: true,
+                            },
+                        );
                         try {
                             await event.detail.creation;
                         } catch {
@@ -482,9 +507,14 @@ export const buildActivity = defineActivity({
                              */
                             if (buildMemory.selectedThread.read() === newThreadId) {
                                 state.draftRepoPath.setValue(folder);
-                                route.navigate([
-                                    newThreadSubPath,
-                                ]);
+                                route.navigate(
+                                    [
+                                        newThreadSubPath,
+                                    ],
+                                    {
+                                        replace: true,
+                                    },
+                                );
                             }
                         }
                     })}
@@ -500,10 +530,17 @@ export const buildActivity = defineActivity({
         return scope?.startsWith(toThreadScope('')) ? getEnumValues(PaneAttention) : [];
     },
     findCount({state}) {
-        return (
-            state.threads.value?.filter((thread) => thread.status === ThreadStatus.NeedsApproval)
-                .length || undefined
-        );
+        const threads = state.threads.value;
+        if (!threads?.length) {
+            return undefined;
+        }
+        const approvalCount = getOrSetFromMap(approvalCountsByThreadList, threads, () => {
+            return threads.reduce(
+                (count, {status}) => count + (status === ThreadStatus.NeedsApproval ? 1 : 0),
+                0,
+            );
+        });
+        return approvalCount || undefined;
     },
     findRestoredSubPaths({state}) {
         if (state.draftRepoPath.value) {

@@ -25,26 +25,6 @@ const promptMessageTags: Partial<Record<ThreadItemKind, string>> = {
 
 export const titleMessageKinds = getObjectTypedKeys(promptMessageTags);
 
-type TitleMessage = Readonly<Pick<ThreadItem, 'kind' | 'text'>>;
-
-function hasTitleText({kind, text}: TitleMessage) {
-    return !!promptMessageTags[kind] && !!text.trim();
-}
-
-function selectTitleMessages(items: ReadonlyArray<TitleMessage>) {
-    const [
-        firstMessage,
-        ...laterMessages
-    ] = items.filter(hasTitleText);
-    if (!firstMessage) {
-        return [];
-    }
-    return [
-        firstMessage,
-        ...laterMessages.slice(-maxPromptRecentMessages),
-    ];
-}
-
 /**
  * Asks a model to title a thread from its conversation: the first message and the latest few. With
  * `thread`, the model keeps its current title unless the conversation shows it is vague or
@@ -56,12 +36,22 @@ export function createThreadTitlePrompt({
     isSideChat,
 }: Readonly<
     {
-        items: ReadonlyArray<TitleMessage>;
+        items: ReadonlyArray<Readonly<Pick<ThreadItem, 'kind' | 'text'>>>;
     } & PartialWithUndefined<{
         thread: Readonly<Pick<Thread, 'title'>>;
         isSideChat: boolean;
     }>
 >) {
+    const [
+        firstMessage,
+        ...laterMessages
+    ] = items.filter((item) => promptMessageTags[item.kind] && item.text.trim());
+    const quotedMessages = firstMessage
+        ? [
+              firstMessage,
+              ...laterMessages.slice(-maxPromptRecentMessages),
+          ]
+        : [];
     return [
         ...(isSideChat
             ? [
@@ -89,7 +79,7 @@ export function createThreadTitlePrompt({
         'Reply with only the title: no quotes, no markdown, and no period at the end.',
         '',
         '<conversation>',
-        ...selectTitleMessages(items).map((message) => {
+        ...quotedMessages.map((message) => {
             const tag = promptMessageTags[message.kind] || '';
             return [
                 `<${tag}>`,

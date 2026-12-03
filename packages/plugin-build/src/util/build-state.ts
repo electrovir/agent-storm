@@ -4,10 +4,16 @@ import {type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, filterMap} from '@augment-vir/common';
 import {Observable} from 'element-vir';
-import {buildPluginId, ThreadOrigin, type buildApi, type Thread} from '../build-api.js';
+import {
+    buildPluginId,
+    RuntimeMode,
+    ThreadOrigin,
+    type buildApi,
+    type Thread,
+} from '../build-api.js';
 import {buildClient} from './build-client.js';
 import {collapsedRepoPaths} from './build-local-db.client.js';
-import {buildMemory} from './build-memory.js';
+import {buildMemory, toComposerDraftKey} from './build-memory.js';
 import {findPathName, upsertThread, type ThreadRepo} from './thread-timeline.js';
 
 export const buildActivityId = buildPluginId;
@@ -79,6 +85,56 @@ export type ActiveThreadLists = Pick<BuildState, 'threads' | 'sideChats' | 'pane
 /** The Build activity's state. Undefined while the plugin is off. */
 export function findBuildState({activityStates}: Readonly<Pick<AppContext, 'activityStates'>>) {
     return activityStates[buildActivityId] satisfies unknown as BuildState | undefined;
+}
+
+/**
+ * Opens the new-thread composer in `repoPath` with `text` added to its unsent message, and `title`
+ * as the thread's title unless one is already typed. For other plugins that start threads about
+ * their own content.
+ */
+export function openThreadDraft({
+    context,
+    repoPath,
+    text,
+    title,
+}: Readonly<{
+    context: Pick<AppContext, 'activityStates' | 'navigate'>;
+    repoPath: string;
+    text: string;
+    title: string;
+}>) {
+    const state = findBuildState(context);
+    if (!state) {
+        throw new Error('Turn on the Build tab to start threads.');
+    }
+    const draftKey = toComposerDraftKey({
+        threadId: undefined,
+        repoPath,
+    });
+    const draft = buildMemory.composerDrafts.readFolder(draftKey) || '';
+    if (!draft.includes(text)) {
+        buildMemory.composerDrafts.writeFolder({
+            folder: draftKey,
+            value: draft ? `${draft}\n\n${text}` : text,
+        });
+    }
+    const settings = buildMemory.newThreadSettings.readFolder(draftKey);
+    if (!settings?.title) {
+        buildMemory.newThreadSettings.writeFolder({
+            folder: draftKey,
+            value: {
+                runtimeMode: RuntimeMode.FullAccess,
+                isPriority: false,
+                ...settings,
+                title,
+            },
+        });
+    }
+    state.draftRepoPath.setValue(repoPath);
+    context.navigate([
+        buildActivityId,
+        newThreadSubPath,
+    ]);
 }
 
 /** The archive confirmation's text for what the worktree's `readWorktreeChanges` call found. */
@@ -372,9 +428,21 @@ export function startThreadSync(state: Readonly<BuildState>) {
     };
 }
 
+const threadReposByFolderData = new WeakMap<
+    AppContext['folderData'],
+    Readonly<{
+        folderInfo: AppContext['folderData']['value']['folderInfo'];
+        repos: ReadonlyArray<ThreadRepo>;
+    }>
+>();
+
 /** The checkouts the sidebar lists: every top-level folder in the app's folder list. */
 export function findThreadRepos({folderData}: Readonly<Pick<AppContext, 'folderData'>>) {
-    return [
+    const cached = threadReposByFolderData.get(folderData);
+    if (cached?.folderInfo === folderData.value.folderInfo) {
+        return cached.repos;
+    }
+    const listedRepos = [
         ...folderData.value.folderInfo.values(),
     ]
         .filter((folder) => !folder.parentRepoPath)
@@ -384,4 +452,21 @@ export function findThreadRepos({folderData}: Readonly<Pick<AppContext, 'folderD
                 name: folder.name || findPathName(folder.path),
             };
         });
+    /**
+     * The sidebar keys its group cache on this array, so it stays the same one while paths and
+     * names are unchanged.
+     */
+    const repos =
+        cached?.repos.length === listedRepos.length &&
+        listedRepos.every((repo, index) => {
+            const previousRepo = cached.repos[index];
+            return previousRepo?.path === repo.path && previousRepo.name === repo.name;
+        })
+            ? cached.repos
+            : listedRepos;
+    threadReposByFolderData.set(folderData, {
+        folderInfo: folderData.value.folderInfo,
+        repos,
+    });
+    return repos;
 }

@@ -1,6 +1,6 @@
 ---
 name: open-pr
-description: Review the current branch with the repo's review skill when one is set, fix every issue it reports, commit, and open a ready PR the way the repo's and the user's instructions say. Aborts before committing when the review finds a major issue. Use when the user types /open-pr.
+description: Review the current branch with the repo's review skill when one is set, fix every issue it reports, commit, and open a ready PR the way the repo's and the user's instructions say, running the repo's triage skill before and after when one is set. Aborts before committing when the review finds a major issue. Use when the user types /open-pr.
 disable-model-invocation: true
 ---
 
@@ -13,6 +13,10 @@ Only a person typing this skill's command, or a bot whose code sends it, may sta
 The user invoking this skill is the explicit instruction for committing the branch's uncommitted work, pushing the branch, opening its PR, and editing that PR's body and assignee. It sanctions no other git write.
 
 Stop before Step 1 when the current branch is the repo's default branch (`git rev-parse --abbrev-ref origin/HEAD`) or already has an open PR (`gh pr view --json url,state`), and say which.
+
+## Triage
+
+Find the repo's triage skill, a slash command with any arguments, the way Step 1 finds the review skill but from `triageSkill`. When it is empty, skip every triage run. Otherwise, unless `.not-committed/worktree-context.md` says triage already ran, invoke the skill it names now, with those arguments followed by `start` and a description of the branch's work that names any ticket the user, the branch name, or that file gives. Use the ticket it reports in Steps 2 and 3. Once Step 3 opens the PR, invoke it again with those arguments followed by `pr` and the PR's URL.
 
 ## Step 1: Review and fix
 
@@ -53,4 +57,4 @@ Never open a draft.
 
 ## Report
 
-The PR URL, which identity opened it, the commit and PR titles, and a one-line count of review fixes applied, or that no review skill is set.
+The PR URL, which identity opened it, the commit and PR titles, a one-line count of review fixes applied, or that no review skill is set, and what the triage skill reported, or that none is set.

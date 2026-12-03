@@ -18,6 +18,7 @@ import {
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
+    selectFrom,
     type PartialWithUndefined,
 } from '@augment-vir/common';
 import {convertDuration, getNowInIsoString} from 'date-vir';
@@ -1288,6 +1289,64 @@ export function createThreadStore({
                     status,
                 };
             });
+        },
+        /**
+         * Removes the thread's newest user message when the user sent it after `sentAfterMs`.
+         * Resolves to what it removed, or `undefined` when it removed nothing.
+         */
+        async removeRecentUserMessage({
+            threadId,
+            sentAfterMs,
+        }: Readonly<{
+            threadId: string;
+            /** Epoch milliseconds. */
+            sentAfterMs: number;
+        }>) {
+            const message = await prismaClient.threadItem.findFirst({
+                where: {
+                    threadId,
+                    ...userMessageFilter,
+                },
+                orderBy: {
+                    order: 'desc',
+                },
+                select: {
+                    id: true,
+                    text: true,
+                    order: true,
+                    createdAt: true,
+                },
+            });
+            if (!message || message.createdAt.getTime() <= sentAfterMs) {
+                return undefined;
+            }
+            /** Another window's interrupt can remove the same message first. */
+            const {count} = await prismaClient.threadItem.deleteMany({
+                where: {
+                    id: message.id,
+                },
+            });
+            if (!count) {
+                return undefined;
+            }
+            emit('itemsRemoved', {
+                threadId,
+                itemIds: [
+                    message.id,
+                ],
+            });
+            emit('threadChanged', await findThread(threadId));
+            return selectFrom(message, {
+                text: true,
+                order: true,
+            });
+        },
+        async hasItem(itemId: ThreadItem['id']) {
+            return !!(await prismaClient.threadItem.count({
+                where: {
+                    id: itemId,
+                },
+            }));
         },
         async putItem({providerItemId, imagePaths, ...item}: ItemUpdate) {
             const queue = getOrSetFromMap(itemWriteQueues, item.threadId, () => new PromiseQueue());

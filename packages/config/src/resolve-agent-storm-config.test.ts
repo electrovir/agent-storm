@@ -39,7 +39,7 @@ describe(resolveAgentStormConfig.name, () => {
         await withConfigFiles(
             {
                 'repo/.agent-storm/agent-storm.config.yaml':
-                    "reviewSkill: '/review-branch'\npostWorktreeCmd: npm ci\n",
+                    "reviewSkill: '/review-branch'\npostWorktreeCmd: npm ci\ntriageSkill: /triage\n",
                 'repo/packages/app/.agent-storm/agent-storm.config.json': JSON.stringify({
                     reviewSkill: '/review-branch local',
                     postWorktreeCmd: ' ',
@@ -57,6 +57,7 @@ describe(resolveAgentStormConfig.name, () => {
                         skippedConfigPaths: [],
                         postWorktreeCmd: 'npm ci',
                         reviewSkill: '/review-branch local',
+                        triageSkill: '/triage',
                     },
                 );
             },
@@ -76,6 +77,7 @@ describe(resolveAgentStormConfig.name, () => {
                     ],
                     postWorktreeCmd: '',
                     reviewSkill: '',
+                    triageSkill: '',
                 });
             },
         );

@@ -961,8 +961,23 @@ export const buildApi = definePluginApi({
         },
         /** Stops the running turn, declining every pending request. */
         interrupt: {
-            requestShape: threadRequestShape,
-            responseShape: okResponseShape,
+            requestShape: defineShape({
+                threadId: '',
+                /**
+                 * Also removes the thread's newest user message when the user sent it moments ago,
+                 * so they can edit and send it again. The thread's next message tells the agent to
+                 * disregard it.
+                 */
+                withdrawRecentMessage: nullableShape(false),
+            }),
+            responseShape: defineShape({
+                ok: true,
+                /**
+                 * The text of the message `withdrawRecentMessage` removed. Empty when it removed
+                 * none.
+                 */
+                withdrawnText: '',
+            }),
         },
         /**
          * Stops the thread's AI process, ending any running turn, so the thread's next message
@@ -1329,6 +1344,13 @@ export const buildApi = definePluginApi({
             threadId: '',
             items: [
                 threadItemShape,
+            ],
+        }),
+        /** Items were removed from a thread, as when the user withdraws a message. */
+        itemsRemoved: defineShape({
+            threadId: '',
+            itemIds: [
+                '',
             ],
         }),
         /** Streamed text to append to an in-progress item's `text`. */

@@ -1,7 +1,8 @@
 import {type NotifyParams, PrStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
+import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {ThreadOrigin, ThreadStatus} from '../build-api.js';
+import {buildPluginId, ThreadOrigin, ThreadStatus} from '../build-api.js';
 import {BuildNotificationName, buildNotificationTypes} from '../notification-types.js';
 import {
     createThreadNotifier,
@@ -118,7 +119,12 @@ describe(findThreadNotification.name, () => {
 describe(createThreadNotifier.name, () => {
     it('uses a folder PR change received during startup when the thread finishes', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         notifier.observeFolder(reviewFolder);
         notifier.seed({
             threads: [
@@ -151,7 +157,12 @@ describe(createThreadNotifier.name, () => {
 
     it('holds a finish until after-turn work ends, and drops it if the thread runs again', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         notifier.seed({
             threads: [
                 runningThread,
@@ -185,7 +196,12 @@ describe(createThreadNotifier.name, () => {
 
     it("waits for the folder's AI Watch tab to stop before notifying a finish", () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         const watchThread: NotifierThread = {
             ...userThread,
             id: 'thread-2',
@@ -235,7 +251,12 @@ describe(createThreadNotifier.name, () => {
 
     it('holds Finished while a companion waits for an answer', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         const companion = {
             ...runningThread,
             id: 'companion',
@@ -291,7 +312,12 @@ describe(createThreadNotifier.name, () => {
 
     it('releases a waiting finish when its companion moves to another checkout', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         const companion = {
             ...runningThread,
             id: 'companion',
@@ -327,7 +353,12 @@ describe(createThreadNotifier.name, () => {
 
     it('waits for a companion to release its finish after reporting idle', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         const watchThread: NotifierThread = {
             ...runningThread,
             id: 'thread-2',
@@ -366,7 +397,12 @@ describe(createThreadNotifier.name, () => {
 
     it('waits for after-turn work before notifying that a worktree is ready for review', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         const watchThread: NotifierThread = {
             ...runningThread,
             id: 'thread-2',
@@ -405,7 +441,12 @@ describe(createThreadNotifier.name, () => {
 
     it('waits for every overlapping hold before notifying that a thread and its worktree are ready', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         notifier.seed({
             threads: [
                 runningThread,
@@ -439,7 +480,12 @@ describe(createThreadNotifier.name, () => {
 
     it('waits for a thread to finish after asking for approval before notifying review readiness', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         notifier.seed({
             threads: [
                 runningThread,
@@ -474,7 +520,12 @@ describe(createThreadNotifier.name, () => {
 
     it('stays silent for the seeded review, even after its threads work again', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
         notifier.seed({
             threads: [
                 userThread,
@@ -494,9 +545,17 @@ describe(createThreadNotifier.name, () => {
         );
     });
 
-    it('notifies a review once its threads stop working, and again only after the review ends', () => {
+    it('notifies a review once its threads stop working, takes it back when the PR stops being ready, and notifies again once it is', () => {
         const sent: NotifyParams[] = [];
-        const notifier = createThreadNotifier((params) => sent.push(params));
+        const rescinded: Pick<NotifyParams, 'type' | 'paths'>[] = [];
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind(params) {
+                rescinded.push(params);
+            },
+        });
         const watchThread: NotifierThread = {
             ...userThread,
             id: 'thread-2',
@@ -518,55 +577,57 @@ describe(createThreadNotifier.name, () => {
         notifier.observeThread(watchThread);
         notifier.observeFolder({
             ...reviewFolder,
-            prStatus: PrStatus.ChecksFailed,
-        });
-        notifier.observeFolder(reviewFolder);
-        notifier.observeFolder({
-            ...reviewFolder,
             prStatus: PrStatus.None,
             prUrl: null,
         });
         notifier.observeFolder(reviewFolder);
         notifier.observeThread(runningWatchThread);
         notifier.observeThread(watchThread);
-        const beforeReviewEnds = sent.length;
+        const whileReady = {
+            sent: sent.length,
+            rescinded: rescinded.length,
+        };
         notifier.observeFolder({
             ...reviewFolder,
-            prStatus: PrStatus.ChangesRequested,
+            prStatus: PrStatus.AwaitingReview,
         });
-        notifier.observeFolder({
-            ...reviewFolder,
-            prStatus: PrStatus.ReReviewRequested,
-        });
-        const whileSettingUp = sent.length;
+        const afterLeaving = sent.length;
         notifier.observeFolder(reviewFolder);
+        const reviewNotification = {
+            type: buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview],
+            paths: [
+                buildPluginId,
+                userThread.id,
+            ],
+        };
         assert.deepEquals(
-            [
+            {
                 whileWorking,
-                beforeReviewEnds,
-                whileSettingUp,
-                sent.map((params) => {
-                    return [
-                        params.type.id,
-                        params.title,
-                    ];
+                whileReady,
+                afterLeaving,
+                sent: sent.map((params) => {
+                    return selectFrom(params, {
+                        type: true,
+                        paths: true,
+                    });
                 }),
-            ],
-            [
-                0,
-                1,
-                1,
-                [
-                    [
-                        buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview].id,
-                        userThread.title,
-                    ],
-                    [
-                        buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview].id,
-                        userThread.title,
-                    ],
+                rescinded,
+            },
+            {
+                whileWorking: 0,
+                whileReady: {
+                    sent: 1,
+                    rescinded: 0,
+                },
+                afterLeaving: 1,
+                sent: [
+                    reviewNotification,
+                    reviewNotification,
                 ],
-            ],
+                rescinded: [
+                    reviewNotification,
+                ],
+            },
         );
     });
 });

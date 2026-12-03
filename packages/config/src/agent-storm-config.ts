@@ -29,6 +29,12 @@ export const agentStormConfigJsonSchema = {
             description:
                 "Slash command, with any arguments, that Agent Storm's worktree skills review their work with before opening a PR, such as `/review-branch local`. Overrides the user's default.",
         },
+        triageSkill: {
+            type: 'string',
+            title: 'Triage skill',
+            description:
+                "Slash command, with any arguments, that Agent Storm's worktree skills triage their work with, such as filing or starting its ticket. They run it with `start` and the work's description before the work, and with `pr` and the PR's URL once the PR opens.",
+        },
         review: {
             type: 'object',
             additionalProperties: false,

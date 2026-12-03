@@ -1,5 +1,6 @@
 import {
     type BuildServerExports,
+    findNearestFolderSetting,
     findNewThreadOrigin,
     type PluginThreadsTarget,
     type PluginThreadTarget,
@@ -262,10 +263,17 @@ export default definePluginServer({
                 loadSettings: host.loadSettings,
             },
         });
-        const threadNotifier = createThreadNotifier((params) => {
-            host.notify(params).catch((error: unknown) => {
-                log.warning(`Sending a notification failed: ${extractErrorMessage(error)}`);
-            });
+        const threadNotifier = createThreadNotifier({
+            notify(params) {
+                host.notify(params).catch((error: unknown) => {
+                    log.warning(`Sending a notification failed: ${extractErrorMessage(error)}`);
+                });
+            },
+            rescind(params) {
+                host.rescindNotifications(params).catch((error: unknown) => {
+                    log.warning(`Taking back a notification failed: ${extractErrorMessage(error)}`);
+                });
+            },
         });
         /** Each thread's owner, whose windows alone get the thread's events. */
         const threadOwners = new Map<string, string | undefined>();
@@ -1721,6 +1729,7 @@ export default definePluginServer({
                                 [threadIdEnvName]: threadId,
                             },
                             ownerEnv: providerOwnerEnv,
+                            tools: details.pluginLaunch?.tools,
                             cwd: details.cwd,
                             model: details.model,
                             effort: details.effort,
@@ -2226,6 +2235,12 @@ export default definePluginServer({
          */
         const pendingStarts = new Map<string, Promise<void>>();
 
+        /**
+         * Each thread's withdrawn message, by its order, until the thread's next message tells the
+         * agent to disregard it.
+         */
+        const withdrawnMessageOrders = new Map<string, number>();
+
         function trackStart(threadId: string, start: Promise<void>) {
             const tracked = start.finally(() => {
                 if (pendingStarts.get(threadId) === tracked) {
@@ -2257,6 +2272,7 @@ export default definePluginServer({
                 status: ThreadStatus.Running,
             });
             return {
+                itemId: item.id,
                 order: item.order,
                 isNewTurn,
             };
@@ -2266,11 +2282,13 @@ export default definePluginServer({
         async function deliverMessage({
             threadId,
             text,
+            itemId,
             order,
             isNewTurn,
         }: Readonly<{
             threadId: string;
             text: string;
+            itemId: string;
             order: number;
             /** Only between turns may the provider restart, since a restart ends the turn. */
             isNewTurn: boolean;
@@ -2292,20 +2310,38 @@ export default definePluginServer({
                               kinds: handoffMessageKinds,
                               beforeOrder: order,
                           });
+                const withdrawnOrder = withdrawnMessageOrders.get(threadId);
+                const isAfterWithdrawal = withdrawnOrder != undefined && withdrawnOrder < order;
                 /** Ends with `text` itself, after any earlier messages. */
                 const handoff = buildContextHandoff({
                     items: earlierItems,
-                    text: addShellCommandContext({
-                        commands: await store.readUnsentShellCommands({
-                            threadId,
-                            beforeOrder: order,
+                    text: [
+                        isAfterWithdrawal
+                            ? 'The user withdrew their previous message, which interrupted your reply to it. Disregard that message. Its replacement follows.'
+                            : '',
+                        addShellCommandContext({
+                            commands: await store.readUnsentShellCommands({
+                                threadId,
+                                beforeOrder: order,
+                            }),
+                            text,
                         }),
-                        text,
-                    }),
+                    ]
+                        .filter((part) => !!part)
+                        .join('\n\n'),
                 });
-                await (
-                    await ensureSession(threadId)
-                ).send({
+                const session = await ensureSession(threadId);
+                /** Withdrawn while the thread was still starting, so the agent never got it. */
+                if (!(await store.hasItem(itemId))) {
+                    if (withdrawnMessageOrders.get(threadId) === order) {
+                        withdrawnMessageOrders.delete(threadId);
+                    }
+                    return;
+                }
+                if (isAfterWithdrawal && withdrawnMessageOrders.get(threadId) === withdrawnOrder) {
+                    withdrawnMessageOrders.delete(threadId);
+                }
+                await session.send({
                     text: handoff,
                     userTextStart: handoff.length - text.length,
                 });
@@ -2327,17 +2363,16 @@ export default definePluginServer({
          * caller.
          */
         async function sendMessage({threadId, text}: Readonly<{threadId: string; text: string}>) {
-            const {order, isNewTurn} = await recordMessage({
+            const recorded = await recordMessage({
                 threadId,
                 text,
             });
             const pendingStart = pendingStarts.get(threadId);
             if (!pendingStart) {
                 await deliverMessage({
+                    ...recorded,
                     threadId,
                     text,
-                    order,
-                    isNewTurn,
                 });
                 return;
             }
@@ -2346,10 +2381,9 @@ export default definePluginServer({
                 pendingStart
                     .then(async () => {
                         await deliverMessage({
+                            ...recorded,
                             threadId,
                             text,
-                            order,
-                            isNewTurn,
                         });
                     })
                     .catch((error: unknown) => {
@@ -2698,6 +2732,7 @@ export default definePluginServer({
                 ownerId,
                 workingDirectory,
                 isUnattended,
+                tools,
             }) {
                 return (
                     await createThread({
@@ -2721,6 +2756,7 @@ export default definePluginServer({
                             ownerId,
                             env,
                             isUnattended: !!isUnattended,
+                            tools,
                         },
                     })
                 ).thread;
@@ -3025,7 +3061,27 @@ export default definePluginServer({
                 await runShellCommand(request);
                 return ok;
             },
-            async interrupt({threadId}) {
+            async interrupt({threadId, withdrawRecentMessage}) {
+                const withdrawn =
+                    withdrawRecentMessage &&
+                    busyThreadStatuses[(await store.findThread(threadId)).status]
+                        ? await store.removeRecentUserMessage({
+                              threadId,
+                              sentAfterMs:
+                                  Date.now() -
+                                  convertDuration(
+                                      {
+                                          seconds: 10,
+                                      },
+                                      {
+                                          milliseconds: true,
+                                      },
+                                  ).milliseconds,
+                          })
+                        : undefined;
+                if (withdrawn) {
+                    withdrawnMessageOrders.set(threadId, withdrawn.order);
+                }
                 await declineThreadRequests({
                     threadId,
                     isAskUser: false,
@@ -3039,7 +3095,10 @@ export default definePluginServer({
                         backgroundTaskCount: 0,
                     });
                 }
-                return ok;
+                return {
+                    ...ok,
+                    withdrawnText: withdrawn?.text || '',
+                };
             },
             async restartThread({threadId}) {
                 await stopSession(threadId);
@@ -3789,12 +3848,34 @@ export default definePluginServer({
                     return hasBranch || worktrees.some(({path}) => basename(path) === name);
                 },
                 renamePlaceholderBranch,
-                async findReviewSkill(folder) {
-                    return resolveReviewSkill({
-                        folderLayers: await host.loadFolderSettings(folder.path),
-                        settings: await host.loadSettings().catch(() => undefined),
-                        repoPath: folder.parentRepoPath || folder.path,
-                    });
+                async createBranch({folder, branch}) {
+                    await runCommand(
+                        'git',
+                        [
+                            'switch',
+                            '--create',
+                            branch,
+                        ],
+                        {
+                            cwd: folder,
+                            timeout: gitTimeout,
+                        },
+                    );
+                },
+                async findFolderSkills(folder) {
+                    const folderLayers = await host.loadFolderSettings(folder.path);
+                    return {
+                        reviewSkill: resolveReviewSkill({
+                            folderLayers,
+                            settings: await host.loadSettings().catch(() => undefined),
+                            repoPath: folder.parentRepoPath || folder.path,
+                        }),
+                        triageSkill:
+                            findNearestFolderSetting(
+                                folderLayers,
+                                (folderSettings) => folderSettings.triageSkill,
+                            )?.trim() || '',
+                    };
                 },
                 runAfterTurn(threadId, action) {
                     afterTurnActions.set(threadId, [

@@ -181,6 +181,26 @@ export async function sendDismissedNotifications(dismissedIds: ReadonlyArray<str
     }
 }
 
+/** Takes back the saved toasts of `type` that open `paths`, in every open window. */
+export async function rescindNotifications({
+    type,
+    paths,
+}: Readonly<Pick<NotifyParams, 'type' | 'paths'>>) {
+    await sendDismissedNotifications(
+        ((await loadAppState()).notifications || [])
+            .filter((notification) => {
+                return (
+                    notification.typeId === type.id &&
+                    routesMatch({
+                        paths: notification.paths,
+                        otherPaths: paths,
+                    })
+                );
+            })
+            .map((notification) => notification.id),
+    );
+}
+
 export function removeNotificationSocket(socket: NotificationSocket) {
     pendingReplayMessages.delete(socket);
     notificationState.sockets = new Map(

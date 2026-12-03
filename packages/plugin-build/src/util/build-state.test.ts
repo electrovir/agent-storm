@@ -1,19 +1,25 @@
 // cspell:words unpushed
 import {
     authStatusEndpoint,
+    folderInfoShape,
     publicUserShape,
     UserRole,
     type PluginCallResponse,
 } from '@agent-storm/common';
+import {createFolderData, type AppContext} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
-import {removeNullishValues} from '@augment-vir/common';
+import {getObjectTypedEntries, removeNullishValues} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {threadShape, type buildApi} from '../build-api.js';
+import {RuntimeMode, threadShape, type buildApi} from '../build-api.js';
+import {buildMemory, toComposerDraftKey} from './build-memory.js';
 import {
+    buildActivityId,
     createBuildState,
     describeArchiveLoss,
     findBuildRedirect,
+    findThreadRepos,
     loadThreads,
+    openThreadDraft,
     removeThread,
     storeThread,
 } from './build-state.js';
@@ -203,5 +209,185 @@ describe(describeArchiveLoss.name, () => {
             }),
             'Archiving this thread also deletes its worktree, but its branch "feature" hasn\'t been merged yet.\n\n/repos/name/feature\n\nThe branch stays, and its commits are pushed. Archive anyway?',
         );
+    });
+});
+
+describe(openThreadDraft.name, () => {
+    const repoPath = '/repos/open-draft-fixture';
+    const draftKey = toComposerDraftKey({
+        threadId: undefined,
+        repoPath,
+    });
+    function openDraft({text, title}: Readonly<{text: string; title: string}>) {
+        openThreadDraft({
+            context: {
+                activityStates: {
+                    [buildActivityId]: createBuildState(),
+                },
+                navigate() {},
+            } satisfies unknown as Pick<AppContext, 'activityStates' | 'navigate'>,
+            repoPath,
+            text,
+            title,
+        });
+        return {
+            draft: buildMemory.composerDrafts.readFolder(draftKey),
+            title: buildMemory.newThreadSettings.readFolder(draftKey)?.title,
+        };
+    }
+    function clearDraft() {
+        buildMemory.composerDrafts.writeFolder({
+            folder: draftKey,
+            value: undefined,
+        });
+        buildMemory.newThreadSettings.writeFolder({
+            folder: draftKey,
+            value: undefined,
+        });
+    }
+
+    it('appends new text after a blank line, without repeating text already in the draft', () => {
+        try {
+            buildMemory.composerDrafts.writeFolder({
+                folder: draftKey,
+                value: 'Existing',
+            });
+            const first = openDraft({
+                text: 'Added',
+                title: 'Title',
+            });
+            const second = openDraft({
+                text: 'Added',
+                title: 'Title',
+            });
+            assert.deepEquals(
+                [
+                    first,
+                    second,
+                ],
+                [
+                    {
+                        draft: 'Existing\n\nAdded',
+                        title: 'Title',
+                    },
+                    {
+                        draft: 'Existing\n\nAdded',
+                        title: 'Title',
+                    },
+                ],
+            );
+        } finally {
+            clearDraft();
+        }
+    });
+    it('keeps a title the user already typed', () => {
+        try {
+            buildMemory.newThreadSettings.writeFolder({
+                folder: draftKey,
+                value: {
+                    title: 'Typed',
+                    runtimeMode: RuntimeMode.FullAccess,
+                    isPriority: false,
+                },
+            });
+            assert.deepEquals(
+                openDraft({
+                    text: 'Text',
+                    title: 'Generated',
+                }),
+                {
+                    draft: 'Text',
+                    title: 'Typed',
+                },
+            );
+        } finally {
+            clearDraft();
+        }
+    });
+});
+
+describe(findThreadRepos.name, () => {
+    function setRepoNames(
+        folderData: ReturnType<typeof createFolderData>,
+        names: Readonly<Record<string, string>>,
+    ) {
+        folderData.setValue({
+            ...folderData.value,
+            folderInfo: new Map(
+                getObjectTypedEntries(names).map(
+                    ([
+                        path,
+                        name,
+                    ]) => {
+                        return [
+                            path,
+                            {
+                                ...folderInfoShape.default,
+                                path,
+                                name,
+                            },
+                        ];
+                    },
+                ),
+            ),
+        });
+    }
+
+    it('keeps the same array while paths and names are unchanged', () => {
+        const folderData = createFolderData();
+        try {
+            setRepoNames(folderData, {
+                '/repo': 'repo',
+            });
+            const first = findThreadRepos({
+                folderData,
+            });
+            setRepoNames(folderData, {
+                '/repo': 'repo',
+            });
+
+            assert.strictEquals(
+                findThreadRepos({
+                    folderData,
+                }),
+                first,
+            );
+        } finally {
+            folderData.destroy();
+        }
+    });
+    it('returns a new array after a rename', () => {
+        const folderData = createFolderData();
+        try {
+            setRepoNames(folderData, {
+                '/repo': 'repo',
+            });
+            const first = findThreadRepos({
+                folderData,
+            });
+            setRepoNames(folderData, {
+                '/repo': 'renamed',
+            });
+
+            assert.deepEquals(
+                findThreadRepos({
+                    folderData,
+                }),
+                [
+                    {
+                        path: '/repo',
+                        name: 'renamed',
+                    },
+                ],
+            );
+            assert.notStrictEquals(
+                findThreadRepos({
+                    folderData,
+                }),
+                first,
+            );
+        } finally {
+            folderData.destroy();
+        }
     });
 });

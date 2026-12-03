@@ -66,23 +66,6 @@ const notifiesOnFinish: Readonly<Record<ThreadOrigin, boolean>> = {
     [ThreadOrigin.Bot]: false,
 };
 
-/** PR statuses after which the PR waiting on the viewer's review again is a new review. */
-const endsViewerReview: Readonly<Record<PrStatus, boolean>> = {
-    [PrStatus.None]: false,
-    [PrStatus.AwaitingReview]: false,
-    [PrStatus.ReviewStarted]: false,
-    [PrStatus.ReReviewRequested]: false,
-    [PrStatus.UnresolvedComments]: false,
-    [PrStatus.ChangesRequested]: true,
-    [PrStatus.Approved]: true,
-    [PrStatus.OthersRequestedChanges]: false,
-    [PrStatus.AwaitingOtherReviews]: false,
-    [PrStatus.ChecksFailed]: false,
-    [PrStatus.ReadyToMerge]: false,
-    [PrStatus.Merged]: true,
-    [PrStatus.Closed]: true,
-};
-
 /** The Review activity's route for the PR at `prUrl`, if it is a GitHub-style PR URL. */
 function findReviewPaths(prUrl: string | null | undefined) {
     const segments = prUrl ? URL.parse(prUrl)?.pathname.split('/').filter(Boolean) : undefined;
@@ -212,14 +195,28 @@ export function findThreadNotification({
  * Tracks every thread and folder to notify on their changes. Nothing notifies until `seed` gives
  * the state the app started with, so restoring that state stays silent.
  */
-export function createThreadNotifier(notify: (params: NotifyParams) => void) {
+export function createThreadNotifier({
+    notify,
+    rescind,
+}: Readonly<{
+    notify: (params: NotifyParams) => void;
+    /** Takes back the notifications of `type` that open `paths`. */
+    rescind: (params: Readonly<Pick<NotifyParams, 'type' | 'paths'>>) => void;
+}>) {
     const threads = new Map<string, NotifierThread>();
     const folders = new Map<string, NotifierFolder>();
     /**
-     * The PR each folder already notified a review of, so a review notifies once. Its threads
-     * working again or its status flickering between GitHub lookups doesn't end that review.
+     * The review each folder already notified of and the route that notification opens, so a review
+     * notifies once and is taken back once its PR stops being ready. Its threads working again or
+     * its status flickering to no PR between GitHub lookups doesn't take it back.
      */
-    const notifiedReviewUrls = new Map<string, string>();
+    const notifiedReviews = new Map<
+        string,
+        Readonly<{
+            prUrl: string;
+            paths: ReadonlyArray<string>;
+        }>
+    >();
     /** Threads with unfinished follow-up work and their working snapshot before a held finish. */
     const heldThreads = new Map<
         string,
@@ -344,18 +341,23 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
         threadsByFolder?: ReadonlyMap<string, ReadonlyArray<NotifierThread>> | undefined,
     ) {
         const folder = folders.get(path);
-        const notifiedUrl = notifiedReviewUrls.get(path);
+        const notified = notifiedReviews.get(path);
         if (
             folder &&
-            notifiedUrl &&
-            ((folder.prUrl && folder.prUrl !== notifiedUrl) || endsViewerReview[folder.prStatus])
+            notified &&
+            folder.prStatus !== PrStatus.None &&
+            (folder.prUrl !== notified.prUrl || folder.prStatus !== PrStatus.ReviewStarted)
         ) {
-            notifiedReviewUrls.delete(path);
+            notifiedReviews.delete(path);
+            rescind({
+                type: buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview],
+                paths: notified.paths,
+            });
         }
         if (
             !folder?.prUrl ||
             folder.prStatus !== PrStatus.ReviewStarted ||
-            notifiedReviewUrls.has(path)
+            notifiedReviews.has(path)
         ) {
             return;
         }
@@ -371,16 +373,20 @@ export function createThreadNotifier(notify: (params: NotifyParams) => void) {
             }
         }
         if (userThread) {
-            notifiedReviewUrls.set(path, folder.prUrl);
+            const paths = [
+                buildPluginId,
+                userThread.id,
+            ];
+            notifiedReviews.set(path, {
+                prUrl: folder.prUrl,
+                paths,
+            });
             if (notifierState.isSeeded) {
                 notify({
                     type: buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview],
                     title: userThread.title || 'Untitled thread',
                     reason: 'Ready for your review',
-                    paths: [
-                        buildPluginId,
-                        userThread.id,
-                    ],
+                    paths,
                     folder: folder.path,
                 });
             }

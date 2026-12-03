@@ -36,7 +36,8 @@ npx --yes --package=@agent-storm/config@latest agent-storm-config
     "configPaths": ["/repo/.agent-storm/agent-storm.config.yaml"],
     "postWorktreeCmd": "npm ci",
     "reviewSkill": "/review-branch local",
-    "skippedConfigPaths": []
+    "skippedConfigPaths": [],
+    "triageSkill": ""
 }
 ```
 

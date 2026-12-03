@@ -1,6 +1,6 @@
 ---
 name: start-worktree
-description: Start work in a fresh git worktree, without disturbing the checkout this session is in, then do the work and leave it uncommitted. It names the branch, checks that no open PR already does the work, puts the work in a worktree off the default branch (or a stacked base) through Agent Storm's `move_to_worktree`, or with `git worktree add` outside Agent Storm, writes `.not-committed/worktree-context.md` as the worktree's spec, starts any ticket the input names the way the repo's instructions say, then implements and validates the work and runs the repo's review skill when one is set. Use only when the user types /start-worktree. To also commit and open a PR, use `/open-worktree`.
+description: Start work in a fresh git worktree, without disturbing the checkout this session is in, then do the work and leave it uncommitted. It names the branch, checks that no open PR already does the work, puts the work in a worktree off the default branch (or a stacked base) through Agent Storm's `move_to_worktree`, or with `git worktree add` outside Agent Storm, writes `.not-committed/worktree-context.md` as the worktree's spec, starts any ticket the input names the way the repo's instructions say, or through the repo's triage skill when one is set, then implements and validates the work and runs the repo's review skill when one is set. Use only when the user types /start-worktree. To also commit and open a PR, use `/open-worktree`.
 argument-hint: '<description of the work> | <ticket the repo knows how to start>'
 disable-model-invocation: true
 ---
@@ -13,7 +13,7 @@ Only a person typing this skill's command, or a bot whose code sends it, may sta
 
 Do the steps in order. Stop and report if a precondition fails. The user invoking this skill is the explicit instruction to fetch `origin` and make one branch and one worktree, plus the git writes the repo's own instructions tie to starting a ticket. It sanctions no other git write.
 
-This runs in Agent Storm when the `AGENT_STORM_THREAD_ID` environment variable is set or Agent Storm's tools (`list_folders` and `move_to_worktree`) are listed. In Agent Storm, use those tools and never a "Without Agent Storm" part, even while a call to them fails: retry a call whose error says to retry (as a hook error does after Agent Storm reconnects), and when the tools stay unreachable, stop and tell the user to run the skill again once Agent Storm is back, since a worktree made with `git worktree add` leaves this thread behind in its old folder. Outside Agent Storm, follow each step's "Without Agent Storm" part, and read the repo's folder settings (`postWorktreeCmd`, `reviewSkill`) by running `npx --yes --package=@agent-storm/config@latest agent-storm-config` in the folder they apply to. It prints them as JSON, each empty when unset. It never runs a TS or JS config, listing it in `skippedConfigPaths` instead. When that list is not empty, tell the user those files were skipped.
+This runs in Agent Storm when the `AGENT_STORM_THREAD_ID` environment variable is set or Agent Storm's tools (`list_folders` and `move_to_worktree`) are listed. In Agent Storm, use those tools and never a "Without Agent Storm" part, even while a call to them fails: retry a call whose error says to retry (as a hook error does after Agent Storm reconnects), and when the tools stay unreachable, stop and tell the user to run the skill again once Agent Storm is back, since a worktree made with `git worktree add` leaves this thread behind in its old folder. Outside Agent Storm, follow each step's "Without Agent Storm" part, and read the repo's folder settings (`postWorktreeCmd`, `reviewSkill`, `triageSkill`) by running `npx --yes --package=@agent-storm/config@latest agent-storm-config` in the folder they apply to. It prints them as JSON, each empty when unset. It never runs a TS or JS config, listing it in `skippedConfigPaths` instead. When that list is not empty, tell the user those files were skipped.
 
 ## Step 1: Read the input and name the branch
 
@@ -29,7 +29,7 @@ Skip this step when the caller says it already searched. Otherwise run a few `gh
 
 Call `move_to_worktree` with `isRequestedByUser: true`, the branch as `branchName`, and a `continuationPrompt` that says to read and follow this skill's own `SKILL.md`, by its absolute path, from Step 4, followed by the user's input verbatim and anything the caller added to it. Pass `baseFolder` only when the work stacks on another worktree's branch. Then do what its `outcome` says:
 
--   `staysInFreshWorktree`: this thread is already in a worktree with no work yet. Continue with Step 4 here, in this same turn. The returned `branch` is the branch from here on.
+-   `staysInFreshWorktree`: this thread is already in a worktree with no work yet, or one that was on the default branch and is now on the new branch. Continue with Step 4 here, in this same turn. The returned `branch` is the branch from here on.
 -   `movesAfterTurn`: this thread moves into the new worktree once this turn ends, and the continuation prompt carries on there. Give the user the branch name and end the turn.
 -   `startedNewThread`: a new thread does the work in a new worktree. Give the user its `threadId`, `folder`, and branch, say that thread has taken over, and stop.
 
@@ -48,7 +48,7 @@ The work continues in a new session rather than this one because this session's 
 
 Write `.not-committed/worktree-context.md` in the worktree: the branch, the path of the checkout the work started from, the ticket's id and URL when there is one, and the user's input verbatim, since it often carries requirements a ticket lacks. When the file already exists, a caller wrote it: keep its contents and add only what is missing. It is the worktree's spec: read it before editing code, stay within the scope it sets, and update it when the ticket, scope, or plan changes. It is never committed. Never put secrets or personal data in it.
 
-When the input names a ticket, start it the way the repo's instructions say, and add what they surface (the ticket's description and comments especially) to the file.
+Find the repo's triage skill, a slash command with any arguments: the `triageSkill` of this thread's folder in `list_folders`, or without Agent Storm, the `triageSkill` read in the worktree. When it is set, invoke the skill it names with those arguments followed by `start` and the user's input verbatim. It files or starts the work's ticket, so start none yourself, and note in the file that triage ran. When it is empty and the input names a ticket, start it the way the repo's instructions say. Add what either surfaces (the ticket's id, URL, description, and comments especially) to the file.
 
 ## Do the work
 

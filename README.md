@@ -37,11 +37,11 @@ If you lose the secret, delete `~/.agent-storm/server-state/auth-secret` and res
 
 ## Config
 
-User settings live at `~/.agent-storm/settings.json` (YAML and TOML also work, and are converted to JSON on the first save). The settings modal (gear icon, top of the sidebar) edits it in place. A repo can add its own read-only defaults in `.agent-storm/agent-storm.config.ts` (or `.js`, `.json`, `.yaml`, `.toml`) in any folder from the repo up to your home folder. The same file at the repo root defines the repo's bots (see [`@agent-storm/bot`](packages/bot)). Type a TS config with `defineAgentStormConfig` from [`@agent-storm/config`](packages/config).
+User settings live at `~/.agent-storm/settings.json` (YAML and TOML also work, and are converted to JSON on the first save). The settings modal (gear icon, top of the sidebar) edits it in place. A repo can add its own read-only defaults in `.agent-storm/agent-storm.config.ts` (or `.js`, `.json`, `.yaml`, `.toml`) in any folder from the repo up to your home folder. The same file at the repo root defines the repo's bots (see [`@agent-storm/bot`](packages/bot)). Type a TS config with `defineAgentStormConfig` from [`@agent-storm/config`](packages/config). TS and JS configs, and the commands a config sets (`postWorktreeCmd` and `review.initCmd`), wait for your approval in Settings. Once you approve a repo's config file, later versions of it are trusted too: a changed TS or JS config, or a changed command, runs without asking again unless you denied that version.
 
 ## Built-in skills
 
-Every Agent Storm thread gets the `agent-storm` plugin's skills: `/agent-storm:start-worktree` (start work in a new worktree), `/agent-storm:open-worktree` (the same, then open a PR), and `/agent-storm:open-pr` (review, commit, and open a PR). They also work in plain Claude Code, making the worktree with `git worktree add` and reading the repo's `postWorktreeCmd` and `reviewSkill` with [`@agent-storm/config`](packages/config)'s `agent-storm-config` command.
+Every Agent Storm thread gets the `agent-storm` plugin's skills: `/agent-storm:start-worktree` (start work in a new worktree), `/agent-storm:open-worktree` (the same, then open a PR), and `/agent-storm:open-pr` (review, commit, and open a PR). They also work in plain Claude Code, making the worktree with `git worktree add` and reading the repo's `postWorktreeCmd`, `reviewSkill`, and `triageSkill` with [`@agent-storm/config`](packages/config)'s `agent-storm-config` command.
 
 To turn them on for everyone in a repo, including people who don't run Agent Storm, add this to the repo's `.claude/settings.json`:
 

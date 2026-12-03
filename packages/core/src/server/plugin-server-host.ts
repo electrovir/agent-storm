@@ -276,6 +276,11 @@ export type PluginServerHost = Readonly<{
      * it.
      */
     notify(params: NotifyParams): Promise<void>;
+    /**
+     * Takes back the saved toasts of `type` that open `paths`, in every open window. A push
+     * notification a device already shows stays.
+     */
+    rescindNotifications(params: Readonly<Pick<NotifyParams, 'type' | 'paths'>>): Promise<void>;
     /** Calls `listener` whenever a read of a folder's git state finds it changed. */
     listenToGitInfoChanges(
         listener: (

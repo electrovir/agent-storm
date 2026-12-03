@@ -75,5 +75,6 @@ export async function resolveAgentStormConfig(folder: string) {
         skippedConfigPaths: foundPaths.filter(isExecutableConfig),
         postWorktreeCmd: findNearestSetting(configs, (config) => config.postWorktreeCmd),
         reviewSkill: findNearestSetting(configs, (config) => config.reviewSkill),
+        triageSkill: findNearestSetting(configs, (config) => config.triageSkill),
     };
 }

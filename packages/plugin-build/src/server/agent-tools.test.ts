@@ -172,8 +172,11 @@ function createTestContext(
             });
             return Promise.resolve(request.path);
         },
-        findReviewSkill() {
-            return Promise.resolve('');
+        findFolderSkills() {
+            return Promise.resolve({
+                reviewSkill: '',
+                triageSkill: '',
+            });
         },
         readCheckoutState() {
             return Promise.resolve({
@@ -193,6 +196,13 @@ function createTestContext(
                 request,
             });
             return Promise.resolve(true);
+        },
+        createBranch(request) {
+            requests.push({
+                call: 'createBranch',
+                request,
+            });
+            return Promise.resolve();
         },
         runAfterTurn(threadId, action) {
             afterTurnActions.push(action);
@@ -655,7 +665,7 @@ describe('move_to_worktree', () => {
         ]);
     });
 
-    it("moves out of a bare layout's worktree on the default branch", async () => {
+    it('switches a worktree on the default branch to a new branch and stays in it', async () => {
         const devThread: Thread = {
             ...baseThread,
             repoPath: '/repos/bare-example',
@@ -667,7 +677,7 @@ describe('move_to_worktree', () => {
         const result = await runTool({
             name: 'move_to_worktree',
             input: {
-                isRequestedByUser: true,
+                branchName: 'eng-12-fix-login',
             },
             context: {
                 ...context,
@@ -687,23 +697,30 @@ describe('move_to_worktree', () => {
                         isLinkedWorktree: true,
                         branch: 'dev',
                         isOnDefaultBranch: true,
-                        hasUncommittedChanges: false,
+                        hasUncommittedChanges: true,
                         commitsPastDefaultBranch: 0,
                     });
                 },
             },
         });
-        await Promise.all(afterTurnActions.map(async (action) => await action()));
         assert.deepEquals(
             {
                 outcome: assertWrap.hasKey(result, 'outcome').outcome,
-                calls: requests.map(({call}) => call),
+                requests,
+                afterTurnActionCount: afterTurnActions.length,
             },
             {
-                outcome: MoveToWorktreeOutcome.MovesAfterTurn,
-                calls: [
-                    'moveToWorktree',
+                outcome: MoveToWorktreeOutcome.StaysInFreshWorktree,
+                requests: [
+                    {
+                        call: 'createBranch',
+                        request: {
+                            folder: devThread.cwd,
+                            branch: 'eng-12-fix-login',
+                        },
+                    },
                 ],
+                afterTurnActionCount: 0,
             },
         );
     });
