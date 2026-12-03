@@ -26,6 +26,7 @@ export const testReviewHost: PluginServerHost = {
     holdPrStatus: throwUnmocked,
     recordBranchPr: throwUnmocked,
     notify: throwUnmocked,
+    rescindNotifications: throwUnmocked,
     readGitHubPause: throwUnmocked,
     pauseGitHubForRateLimit: throwUnmocked,
     attachHostedProcess: throwUnmocked,

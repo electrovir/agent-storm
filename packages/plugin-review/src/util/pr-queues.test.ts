@@ -13,6 +13,7 @@ import {HttpMethod} from '@rest-vir/api';
 import {assertWrapValidShape, parseJsonWithShape} from 'object-shape-tester';
 import {reviewApi} from '../review-api.js';
 import {
+    countPendingReviewPrs,
     createPrQueues,
     getReviewablePrs,
     getShownPrQueues,
@@ -114,7 +115,7 @@ describe(getShownPrQueues.name, () => {
             },
         };
 
-        const shown = getShownPrQueues({
+        const inputs = {
             prQueues: createQueueValues({
                 review: createQueue({
                     pullRequests: [
@@ -128,10 +129,12 @@ describe(getShownPrQueues.name, () => {
                 }),
             }),
             prReviews,
-        });
+        };
+        const shown = getShownPrQueues(inputs);
 
         assert.deepEquals(
             {
+                pendingCount: countPendingReviewPrs(inputs),
                 waiting: shown[PrQueueKind.Review].queue?.pullRequests.map((pr) => pr.number),
                 reviewed: shown[PrQueueKind.Review].queue?.reviewedPullRequests?.map((pr) => {
                     return pr.number;
@@ -145,6 +148,7 @@ describe(getShownPrQueues.name, () => {
                 localReviewed: shown[PrQueueKind.Local].queue?.reviewedPullRequests,
             },
             {
+                pendingCount: 1,
                 waiting: [2],
                 reviewed: [
                     1,

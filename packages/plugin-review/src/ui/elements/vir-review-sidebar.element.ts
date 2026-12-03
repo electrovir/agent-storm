@@ -213,6 +213,9 @@ export const VirReviewSidebar = defineAppElement<{
                 groupByRepo(pullRequests),
                 (group) => group.repo,
                 (group) => {
+                    const shownBranchNames = new Set(
+                        group.pullRequests.map(({branchName}) => branchName),
+                    );
                     return html`
                         <${VirSidebarRepoHeader.assign({
                             name: group.repo,
@@ -238,21 +241,19 @@ export const VirReviewSidebar = defineAppElement<{
                             group.pullRequests,
                             (pr) => pullRequestRouteKey(pr),
                             (pr) => {
+                                /**
+                                 * The server stacks PRs across the whole queue, so a parent can be
+                                 * filtered out of the shown list.
+                                 */
                                 return html`
                                     <${VirReviewSidebarRow.assign({
                                         pr,
                                         queueKind: selectedQueue,
                                         isActive:
                                             pullRequestRouteKey(pr) === inputs.activePullRequest,
-                                        /**
-                                         * The server stacks PRs across the whole queue, so a parent
-                                         * can be filtered out of the shown list.
-                                         */
                                         isUnderParent:
                                             !!pr.chainDepth &&
-                                            group.pullRequests.some((other) => {
-                                                return other.branchName === pr.baseBranchName;
-                                            }),
+                                            shownBranchNames.has(pr.baseBranchName),
                                         mobileModal: inputs.mobileModal,
                                     })}
                                         data-sidebar-search-result

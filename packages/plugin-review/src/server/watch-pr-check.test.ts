@@ -859,6 +859,42 @@ describe(hasNewPrWork.name, () => {
             ],
         );
     });
+
+    it('marks a hand-off as the viewer question only while it mentions and waits on the viewer', () => {
+        assert.deepEquals(
+            classifyPrCheck({
+                trustedBotLogins: [],
+                pr: baseRawPr,
+                threads: [
+                    handOff,
+                    [
+                        ...handOff,
+                        {
+                            login: 'assignee',
+                            body: 'Keep it.',
+                        },
+                    ],
+                    [
+                        {
+                            login: 'assignee',
+                            body: 'Rename this.',
+                        },
+                        {
+                            login: 'viewer',
+                            body: 'AI: Renamed it.',
+                        },
+                    ],
+                ].map((comments) => createThread(comments)),
+                viewerLogin: 'assignee',
+                checkedAt: '2026-10-31T00:00:00Z',
+            }).unresolvedThreads.map((thread) => thread.viewerQuestionId),
+            [
+                'comment-2',
+                undefined,
+                undefined,
+            ],
+        );
+    });
 });
 
 describe(classifyThread.name, () => {

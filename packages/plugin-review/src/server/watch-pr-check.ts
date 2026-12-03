@@ -604,13 +604,37 @@ export function classifyPrCheck({
             );
         })
         .map((thread) => {
+            const status = classifyThread({
+                thread,
+                assignees,
+                trustedBotLogins,
+            });
+            const lastAiComment = thread.comments.nodes.findLast((comment) => {
+                return (
+                    isTrustedComment({
+                        comment,
+                        trustedBotLogins,
+                    }) && isAiBody(comment.body)
+                );
+            });
             return {
                 id: thread.id,
-                status: classifyThread({
-                    thread,
-                    assignees,
-                    trustedBotLogins,
-                }),
+                status,
+                /**
+                 * The id of the hand-off that `@`-mentions the viewer and still waits on their
+                 * answer, unset when the thread asks the viewer nothing.
+                 */
+                viewerQuestionId:
+                    threadStatusRoles[status].awaitsHumanAnswer &&
+                    lastAiComment &&
+                    mentionsAny({
+                        body: lastAiComment.body,
+                        logins: [
+                            viewerLogin,
+                        ],
+                    })
+                        ? lastAiComment.id
+                        : undefined,
                 openedBy: toLogin(thread.comments.nodes[0]?.author) || 'unknown',
                 participants: removeDuplicates(
                     thread.comments.nodes.map((comment) => toLogin(comment.author)),

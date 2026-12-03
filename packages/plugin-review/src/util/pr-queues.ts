@@ -7,7 +7,7 @@ import {
     mapObjectValues,
     type PartialWithUndefined,
 } from '@augment-vir/common';
-import {convertDuration} from 'date-vir';
+import {convertDuration, type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {checkValidShape} from 'object-shape-tester';
 import {createPollResponseOrder} from './poll-response-order.js';
@@ -80,6 +80,33 @@ export type PrQueues = Record<
 
 export type PrQueuesObservable = ReturnType<typeof createPrQueues>;
 
+function findDisplayQueue({queue, cachedQueue}: Readonly<PrQueues[PrQueueKind]>) {
+    return queue || cachedQueue;
+}
+
+/** The skill posts the review well after the click. */
+const reviewQueueVerdictWindow = {
+    minutes: 15,
+} as const satisfies AnyDuration;
+
+export function countPendingReviewPrs({
+    prQueues,
+    prReviews,
+}: Readonly<{
+    prQueues: Readonly<PrQueues>;
+    prReviews: Readonly<PrReviews>;
+}>) {
+    return findDisplayQueue(prQueues[PrQueueKind.Review])?.pullRequests.reduce((count, {url}) => {
+        return hasRecentVerdict({
+            prReviews,
+            url,
+            within: reviewQueueVerdictWindow,
+        })
+            ? count
+            : count + 1;
+    }, 0);
+}
+
 /**
  * Each queue as it should be shown: this page load's copy, else the cached one, with each PR's
  * status replaced by a just-sent verdict's. A Remote list PR with a just-sent verdict moves to its
@@ -92,18 +119,15 @@ export function getShownPrQueues({
     prQueues: Readonly<PrQueues>;
     prReviews: Readonly<PrReviews>;
 }>) {
-    return mapObjectValues(prQueues, (kind, {queue, cachedQueue, loadError}) => {
-        const shownQueue = queue || cachedQueue;
+    return mapObjectValues(prQueues, (kind, queueState) => {
+        const shownQueue = findDisplayQueue(queueState);
         const verdictSentPrs =
             kind === PrQueueKind.Review && shownQueue
                 ? shownQueue.pullRequests.filter((pr) => {
                       return hasRecentVerdict({
                           prReviews,
                           url: pr.url,
-                          /** The skill posts the review well after the click. */
-                          within: {
-                              minutes: 15,
-                          },
+                          within: reviewQueueVerdictWindow,
                       });
                   })
                 : [];
@@ -130,7 +154,7 @@ export function getShownPrQueues({
                         };
                     }),
             },
-            loadError,
+            loadError: queueState.loadError,
         };
     });
 }
@@ -151,8 +175,8 @@ export function getReviewablePrs(prQueues: Readonly<PrQueues>) {
 
 /** Every repo with a pull request in any queue, each once, sorted by `owner/repoName`. */
 export function listQueueRepos(prQueues: Readonly<PrQueues>) {
-    const repos = getObjectTypedValues(prQueues).flatMap(({queue, cachedQueue}) => {
-        const shownQueue = queue || cachedQueue;
+    const repos = getObjectTypedValues(prQueues).flatMap((queueState) => {
+        const shownQueue = findDisplayQueue(queueState);
         return [
             ...(shownQueue?.pullRequests || []),
             ...(shownQueue?.reviewedPullRequests || []),

@@ -1,9 +1,10 @@
-import {defineActivity, PaneAttention, type AppContext} from '@agent-storm/core/frontend';
+import {defineActivity, PaneAttention} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {getObjectTypedValues} from '@augment-vir/common';
 import {html} from 'element-vir';
 import {reviewActivityId} from '../../review-api.js';
 import {
+    countPendingReviewPrs,
     getReviewablePrs,
     getShownPrQueues,
     PrQueueKind,
@@ -12,7 +13,7 @@ import {
 } from '../../util/pr-queues.js';
 import {reviewMemory} from '../../util/review-memory.js';
 import {resolveReviewRoute, subPathsForPullRequest} from '../../util/review-route.js';
-import {createReviewState, findReviewState} from '../../util/review-state.js';
+import {createReviewState} from '../../util/review-state.js';
 import {VirReviewQueueSidebar} from './vir-review-queue-sidebar.element.js';
 import {VirReviewStage} from './vir-review-stage.element.js';
 
@@ -20,19 +21,6 @@ function resolveRoute(prQueues: Readonly<PrQueues>, subPaths: ReadonlyArray<stri
     return resolveReviewRoute({
         subPaths,
         reviewablePrs: getReviewablePrs(prQueues),
-    });
-}
-
-function findShownPrQueues({
-    context,
-    prQueues,
-}: Readonly<{
-    context: AppContext;
-    prQueues: Readonly<PrQueues>;
-}>) {
-    return getShownPrQueues({
-        prQueues,
-        prReviews: findReviewState(context).prReviews.value,
     });
 }
 
@@ -79,11 +67,11 @@ export const reviewActivity = defineActivity({
                   PaneAttention.Question,
               ];
     },
-    findCount({context, state}) {
-        return findShownPrQueues({
-            context,
+    findCount({state}) {
+        return countPendingReviewPrs({
             prQueues: state.prQueues.value,
-        })[PrQueueKind.Review].queue?.pullRequests.length;
+            prReviews: state.prReviews.value,
+        });
     },
     findRestoredSubPaths({context, state}) {
         const pullRequests = getReviewablePrs(state.prQueues.value);
@@ -106,9 +94,9 @@ export const reviewActivity = defineActivity({
         };
     },
     renderInDashboard({context, state, route}) {
-        const queues = findShownPrQueues({
-            context,
+        const queues = getShownPrQueues({
             prQueues: state.prQueues.value,
+            prReviews: state.prReviews.value,
         });
         return getObjectTypedValues(PrQueueKind)
             .filter((kind) => {
