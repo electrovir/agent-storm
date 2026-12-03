@@ -44,6 +44,15 @@ const paneTestCommands = (
     } satisfies Record<OperatingSystem, PaneTestCommands>
 )[currentOperatingSystem];
 
+/** The mode test types a POSIX `printf` that splits one escape sequence across two writes. */
+const itWithPrintf = (
+    {
+        [OperatingSystem.Mac]: it,
+        [OperatingSystem.Linux]: it,
+        [OperatingSystem.Windows]: it.skip,
+    } satisfies Record<OperatingSystem, typeof it.skip>
+)[currentOperatingSystem];
+
 /**
  * Node-pty on Windows reports the terminal's name as every pane's process, so a pane's foreground
  * command can't be detected there.
@@ -405,6 +414,65 @@ describe('pane sessions', () => {
 });
 
 describe(attachPane.name, () => {
+    itWithPrintf('replays mode settings that scrollback trimming dropped', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pty-pool-'));
+        try {
+            const output: string[] = [];
+            const first = attachPane({
+                folder,
+                kind: PaneKind.Shell,
+                onData(data) {
+                    output.push(data);
+                },
+                onExit() {},
+            });
+            writeToPane({
+                folder,
+                kind: PaneKind.Shell,
+                data: [
+                    String.raw`printf '\033[?25l\033[?2004h\033[?1004h\033[?20'`,
+                    String.raw`printf '04l\033[?1049h'`,
+                    'seq 1 50',
+                    paneTestCommands.printLine('modes-done'),
+                    `${paneTestCommands.waitForever}\n`,
+                ].join('; '),
+            });
+            try {
+                await waitUntil(() => hasOutputLine(output, 'modes-done'), {
+                    interval: {
+                        milliseconds: 20,
+                    },
+                    timeout: paneOutputTimeout,
+                });
+                const second = attachPane({
+                    folder,
+                    kind: PaneKind.Shell,
+                    scrollbackLimit: 5,
+                    onData() {},
+                    onExit() {},
+                });
+                second.detach();
+
+                // eslint-disable-next-line no-control-regex
+                const replayedModes = /^(?:\x1b\[\?\d+[hl])*/.exec(second.scrollback)?.[0] ?? '';
+                assert.isTrue(replayedModes.includes('\x1b[?25l'));
+                assert.isTrue(replayedModes.includes('\x1b[?2004l'));
+                assert.isTrue(replayedModes.includes('\x1b[?1004h'));
+                assert.isFalse(second.scrollback.includes('\x1b[?1049h'));
+            } finally {
+                first.detach();
+                killFolderPanes({
+                    folder,
+                });
+            }
+        } finally {
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
     it('drops device attributes queries from the replayed scrollback', async () => {
         const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pty-pool-'));
         try {
