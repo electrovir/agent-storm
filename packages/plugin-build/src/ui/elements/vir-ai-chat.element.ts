@@ -49,12 +49,12 @@ import {
     authScopesByOrigin,
     busyThreadStatuses,
     mcpControlProviders,
-    RuntimeMode,
     ThreadItemKind,
     ThreadStatus,
     type ApprovalRequest,
     type ComposerCommand,
     type ComposerPathEntry,
+    type RuntimeMode,
     type Thread,
     type ThreadItem,
 } from '../../build-api.js';
@@ -80,6 +80,10 @@ import {
     toAttachmentTag,
     type MessageAttachment,
 } from '../../util/message-attachments.js';
+import {
+    readRuntimeModeDefaults,
+    resolveRuntimeModeDefault,
+} from '../../util/model-default-settings.js';
 import {
     fillMissingModelDefaults,
     findModelDefaultsFolder,
@@ -312,8 +316,11 @@ export const VirAiChat = defineAppElement<{
             threadTitle: '',
             /** The model a new thread starts with. Unset to use the folder's or global default. */
             modelSelection: undefined as ModelSelection | undefined,
-            /** The runtime mode a new thread starts with. */
-            runtimeMode: RuntimeMode.FullAccess,
+            /**
+             * The runtime mode a new thread starts with. Unset to use the folder's or global
+             * default.
+             */
+            runtimeMode: undefined as RuntimeMode | undefined,
             /** Whether a new thread starts as a priority. */
             isPriority: false,
             /**
@@ -391,7 +398,7 @@ export const VirAiChat = defineAppElement<{
                           speedTier: savedSettings.modelSelection.speedTier || undefined,
                       }
                     : undefined,
-                runtimeMode: savedSettings.runtimeMode,
+                runtimeMode: savedSettings.runtimeMode || undefined,
                 isPriority: savedSettings.isPriority,
             });
         }
@@ -973,11 +980,17 @@ export const VirAiChat = defineAppElement<{
             effort: modelDefault?.effort || undefined,
             speedTier: undefined,
         };
+        const liveSettings = (
+            inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot
+        )?.settings;
+        const draftRuntimeMode =
+            state.runtimeMode ||
+            resolveRuntimeModeDefault({
+                defaults: readRuntimeModeDefaults(liveSettings),
+                folder: modelDefaultsFolder,
+            });
         const authCandidateIds = listAuthMethodCandidates({
-            defaults: readAuthDefaults(
-                (inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot)
-                    ?.settings,
-            ),
+            defaults: readAuthDefaults(liveSettings),
             folder: modelDefaultsFolder,
             provider: state.thread?.provider || draftSelection.provider,
             threadAuthMethodId: state.thread
@@ -1109,7 +1122,7 @@ export const VirAiChat = defineAppElement<{
             const isDefault =
                 !host.instanceState.threadTitle &&
                 !host.instanceState.modelSelection &&
-                host.instanceState.runtimeMode === RuntimeMode.FullAccess &&
+                !host.instanceState.runtimeMode &&
                 !host.instanceState.isPriority;
             buildMemory.newThreadSettings.writeFolder({
                 folder: toComposerDraftKey(inputs),
@@ -1382,7 +1395,7 @@ export const VirAiChat = defineAppElement<{
                             model: draftSelection.model,
                             effort: draftSelection.effort,
                             speedTier: draftSelection.speedTier,
-                            runtimeMode: state.runtimeMode,
+                            runtimeMode: draftRuntimeMode,
                             text: message,
                             shellCommand,
                             title: threadTitle || undefined,
@@ -1406,7 +1419,7 @@ export const VirAiChat = defineAppElement<{
                                         model: draftSelection.model,
                                         effort: draftSelection.effort,
                                         speedTier: draftSelection.speedTier,
-                                        runtimeMode: state.runtimeMode,
+                                        runtimeMode: draftRuntimeMode,
                                         title: createThreadTitle(message),
                                         status: shellCommand
                                             ? ThreadStatus.Idle
@@ -1778,7 +1791,7 @@ export const VirAiChat = defineAppElement<{
                 speedTier: state.thread
                     ? state.thread.speedTier || undefined
                     : draftSelection.speedTier,
-                runtimeMode: state.thread?.runtimeMode || state.runtimeMode,
+                runtimeMode: state.thread?.runtimeMode || draftRuntimeMode,
                 authCandidateIds,
                 authScope: authScopesByOrigin[state.thread?.origin || findNewThreadOrigin(inputs)],
                 threadId: state.thread?.id,
