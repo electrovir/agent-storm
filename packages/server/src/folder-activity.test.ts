@@ -25,9 +25,18 @@ const member: PublicUser = {
 
 function readEach(path: string) {
     return {
-        admin: getActivityLookup(admin)(ActivityKind.Folder, path),
-        member: getActivityLookup(member)(ActivityKind.Folder, path),
-        server: getActivityLookup(undefined)(ActivityKind.Folder, path),
+        admin: getActivityLookup({
+            user: admin,
+            kind: ActivityKind.Folder,
+        })(path),
+        member: getActivityLookup({
+            user: member,
+            kind: ActivityKind.Folder,
+        })(path),
+        server: getActivityLookup({
+            user: undefined,
+            kind: ActivityKind.Folder,
+        })(path),
     };
 }
 
@@ -131,7 +140,10 @@ describe(forgetActivity.name, () => {
             path: folder,
             user: admin,
         });
-        const afterAdminForgets = !!getActivityLookup(member)(ActivityKind.Repo, folder);
+        const afterAdminForgets = !!getActivityLookup({
+            user: member,
+            kind: ActivityKind.Repo,
+        })(folder);
         forgetActivity({
             kind: ActivityKind.Repo,
             path: folder,
@@ -141,7 +153,10 @@ describe(forgetActivity.name, () => {
         assert.deepEquals(
             {
                 afterAdminForgets,
-                afterServerForgets: getActivityLookup(undefined)(ActivityKind.Repo, folder),
+                afterServerForgets: getActivityLookup({
+                    user: undefined,
+                    kind: ActivityKind.Repo,
+                })(folder),
             },
             {
                 afterAdminForgets: true,

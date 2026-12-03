@@ -55,11 +55,14 @@ export const VirDashboard = defineAppElement<{
                         state: context.activityStates[activity.id],
                         route: {
                             subPaths: [],
-                            navigate(subPaths) {
-                                context.navigate([
-                                    activity.id,
-                                    ...subPaths,
-                                ]);
+                            navigate(subPaths, options) {
+                                context.navigate(
+                                    [
+                                        activity.id,
+                                        ...subPaths,
+                                    ],
+                                    options,
+                                );
                             },
                         },
                     })

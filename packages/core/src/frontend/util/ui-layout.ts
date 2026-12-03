@@ -4,6 +4,7 @@ import {
     rememberedSelectionSaveEndpoint,
     tabLayoutSaveEndpoint,
     uiLayoutEndpoint,
+    type SharedTabLayout,
     type TabSelection,
     type UiLayout,
 } from '@agent-storm/common';
@@ -51,6 +52,14 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
     const destroyObservable = observable.destroy.bind(observable);
     /** Saves go one at a time, so the server can't store an older layout after a newer one. */
     const writeQueue = new PromiseQueue();
+    const joinedLayouts = new WeakMap<
+        Readonly<SharedTabLayout>,
+        Readonly<{
+            windowSelection: Readonly<TabSelection> | undefined;
+            serverSelection: Readonly<TabSelection> | undefined;
+            layout: TabLayout;
+        }>
+    >();
     const tracking: {
         lastLoadRequest:
             | Readonly<{
@@ -219,13 +228,29 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
     function getTabLayout(folder: string) {
         const layout = observable.value.layout;
         const shared = layout?.tabLayouts[folder];
-        return (
-            shared &&
-            joinTabLayout(shared, [
-                readSelection(folder),
-                layout.tabSelections[folder],
-            ])
-        );
+        if (!shared) {
+            return undefined;
+        }
+        const windowSelection = readSelection(folder);
+        const serverSelection = layout.tabSelections[folder];
+        const cached = joinedLayouts.get(shared);
+        if (
+            cached &&
+            cached.windowSelection === windowSelection &&
+            cached.serverSelection === serverSelection
+        ) {
+            return cached.layout;
+        }
+        const joined = joinTabLayout(shared, [
+            windowSelection,
+            serverSelection,
+        ]);
+        joinedLayouts.set(shared, {
+            windowSelection,
+            serverSelection,
+            layout: joined,
+        });
+        return joined;
     }
 
     function updateTabLayout({
@@ -279,10 +304,12 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
         observable.setValue({
             layout: {
                 ...current,
-                tabLayouts: {
-                    ...current.tabLayouts,
-                    [folder]: shared,
-                },
+                tabLayouts: isSharedChanged
+                    ? {
+                          ...current.tabLayouts,
+                          [folder]: shared,
+                      }
+                    : current.tabLayouts,
                 tabSelections: isSelectionChanged
                     ? {
                           ...current.tabSelections,

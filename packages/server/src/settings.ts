@@ -72,15 +72,39 @@ export function migrateTerminalClickableLinks(
     };
 }
 
+const settingsPathCache: {
+    current: Readonly<{directoryRevision: string; path: string | undefined}> | undefined;
+} = {
+    current: undefined,
+};
+
 /**
  * The user's settings file, whichever format it's in. Undefined when there's none, and throws when
- * there's more than one.
+ * there's more than one. The path is reused until the data folder's entries change, so a settings
+ * file's contents are never cached here.
  */
 export async function findSettingsPath() {
-    return await findConfigFile({
+    const directory = await stat(userDataDir, {
+        bigint: true,
+    }).catch(() => undefined);
+    const directoryRevision = directory?.isDirectory()
+        ? `${directory.dev}:${directory.ino}:${directory.mtimeNs}:${directory.ctimeNs}`
+        : undefined;
+    const cached = settingsPathCache.current;
+    if (directoryRevision != undefined && cached?.directoryRevision === directoryRevision) {
+        return cached.path;
+    }
+    const path = await findConfigFile({
         directory: userDataDir,
         baseName: 'settings',
     });
+    if (directoryRevision != undefined) {
+        settingsPathCache.current = {
+            directoryRevision,
+            path,
+        };
+    }
+    return path;
 }
 
 /**

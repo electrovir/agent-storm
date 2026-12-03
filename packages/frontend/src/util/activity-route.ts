@@ -1,30 +1,59 @@
 import {
+    indexContributionsById,
     isActivityEnabled,
     type AnyActivityDefinition,
     type AppContext,
 } from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
+import {filterMap, getOrSetFromMap} from '@augment-vir/common';
+
+const indexesByActivityList = new WeakMap<
+    ReadonlyArray<AnyActivityDefinition>,
+    Readonly<{
+        byId: ReadonlyMap<string, AnyActivityDefinition>;
+        orders: WeakMap<ReadonlyArray<string>, ReadonlyArray<AnyActivityDefinition>>;
+    }>
+>();
+
+function getActivityListIndex(activities: ReadonlyArray<AnyActivityDefinition>) {
+    return getOrSetFromMap(indexesByActivityList, activities, () => {
+        return {
+            byId: indexContributionsById(activities),
+            orders: new WeakMap(),
+        };
+    });
+}
+
+export function findActivityById(
+    activities: ReadonlyArray<AnyActivityDefinition>,
+    id: string | undefined,
+) {
+    return id == undefined ? undefined : getActivityListIndex(activities).byId.get(id);
+}
 
 /** Every main tab, in the stored order: listed tabs first, then the rest in their default order. */
 export function orderMainTabs(
-    storedOrder: ReadonlyArray<string>,
+    storedOrder: ReadonlyArray<string> | undefined,
     activities: ReadonlyArray<AnyActivityDefinition>,
 ) {
-    const listed = storedOrder
-        .filter((id, index) => storedOrder.indexOf(id) === index)
-        .map((id) => activities.find((activity) => activity.id === id))
-        .filter((activity) => activity != undefined);
-    return [
-        ...listed,
-        ...activities.filter((activity) => !listed.includes(activity)),
-    ];
+    if (!storedOrder?.length) {
+        return activities;
+    }
+    const {byId, orders} = getActivityListIndex(activities);
+    return getOrSetFromMap(orders, storedOrder, () => {
+        const listed = new Set(filterMap(storedOrder, (id) => byId.get(id), check.isDefined));
+        return [
+            ...listed,
+            ...activities.filter((activity) => !listed.has(activity)),
+        ];
+    });
 }
 
 /** The first enabled main tab, in the order the user arranged the tabs. */
 function findFirstEnabledActivity(context: AppContext) {
-    return orderMainTabs(
-        context.uiLayout.value.layout?.mainTabOrder || [],
-        context.activities,
-    ).find((entry) => isActivityEnabled(context, entry));
+    return orderMainTabs(context.uiLayout.value.layout?.mainTabOrder, context.activities).find(
+        (entry) => isActivityEnabled(context, entry),
+    );
 }
 
 /**
@@ -41,9 +70,7 @@ export function resolveActivityRoute({
     paths: ReadonlyArray<string>;
     context: AppContext;
 }>) {
-    const activity: AnyActivityDefinition | undefined = context.activities.find((entry) => {
-        return entry.id === paths[0];
-    });
+    const activity = findActivityById(context.activities, paths[0]);
     if (!activity) {
         const fallback = findFirstEnabledActivity(context) || context.activities[0];
         return {
@@ -96,7 +123,7 @@ export function resolveActivityRoute({
                     activity.id,
                     ...invalidRedirect,
                 ],
-                replace: false,
+                replace: true,
             }
           : restoredSubPaths && {
                 paths: [

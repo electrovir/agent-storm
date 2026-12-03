@@ -213,6 +213,14 @@ export type FolderMenuSource = Readonly<{
     ): ReadonlyArray<ViraMenuItemEntry>;
 }>;
 
+export type NavigateOptions = PartialWithUndefined<{
+    /**
+     * Replaces the current history entry instead of adding one, so Back skips the route being left,
+     * such as a draft that no longer exists. An Activity tab keeps no history, so it ignores this.
+     */
+    replace: boolean;
+}>;
+
 /**
  * `vir-app`'s state, handed to every element below it. A new object on each `vir-app` render, so
  * elements given it re-render when any of its observables change.
@@ -227,7 +235,7 @@ export type AppContext = Readonly<{
      * Selects a route, starting with an activity id, in whatever shows this context: the window's
      * URL, or an Activity tab's own.
      */
-    navigate(paths: ReadonlyArray<string>): void;
+    navigate(paths: ReadonlyArray<string>, options?: Readonly<NavigateOptions> | undefined): void;
     /** Every activity, in the strip's default order. */
     activities: ReadonlyArray<AnyActivityDefinition>;
     /** Each activity's state, keyed by activity id. */
@@ -296,7 +304,10 @@ export type AppServices = Pick<
 export type ActivityRoute = Readonly<{
     subPaths: ReadonlyArray<string>;
     /** Selects `subPaths` within the activity, wherever this route is shown. */
-    navigate(subPaths: ReadonlyArray<string>): void;
+    navigate(
+        subPaths: ReadonlyArray<string>,
+        options?: Readonly<NavigateOptions> | undefined,
+    ): void;
 }>;
 
 export type ActivityParams<State> = Readonly<{

@@ -1,6 +1,12 @@
-import {PaneStatus, type PaneKind, type PaneSessionStatus} from '@agent-storm/common';
+import {PaneKind, PaneStatus, type FolderInfo, type PaneSessionStatus} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {filterMap, getObjectTypedEntries, groupArrayBy, mapObjectValues} from '@augment-vir/common';
+import {
+    filterMap,
+    getObjectTypedEntries,
+    groupArrayBy,
+    mapEnumToObject,
+    mapObjectValues,
+} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {fetchPaneStatuses} from './daemon/daemon-client.js';
 import {type StatusEntry} from './daemon/protocol.js';
@@ -9,8 +15,10 @@ const cacheTtl: AnyDuration = {
     milliseconds: 500,
 };
 
+const emptyPaneStatuses: FolderInfo['panes'] = mapEnumToObject(PaneKind, () => PaneStatus.None);
+
 const cacheState: {
-    statuses: Partial<Record<string, PaneStatus>>;
+    paneStatusesByFolder: ReadonlyMap<StatusEntry['folder'], FolderInfo['panes']>;
     sessionStatuses: Partial<Record<string, PaneSessionStatus[]>>;
     lastFetchAt: number;
     /** Shared by every caller while the daemon answers, so they don't each ask it. */
@@ -18,16 +26,12 @@ const cacheState: {
     /** Bumped by {@link invalidatePaneStatuses} so a fetch already in flight can't save stale data. */
     generation: number;
 } = {
-    statuses: {},
+    paneStatusesByFolder: new Map(),
     sessionStatuses: {},
     lastFetchAt: 0,
     inFlightRefresh: undefined,
     generation: 0,
 };
-
-function statusKey(folder: string, kind: PaneKind): string {
-    return `${folder}:${kind}`;
-}
 
 /**
  * Precedence used to collapse a folder+kind's sessions into the single status the sidebar renders.
@@ -44,18 +48,17 @@ const statusPriority: Record<PaneStatus, number> = {
 };
 
 function reduceStatuses(entries: ReadonlyArray<Readonly<StatusEntry>>) {
-    return mapObjectValues(
-        groupArrayBy(entries, (entry) => statusKey(entry.folder, entry.kind), {
-            useRequired: true,
-        }),
-        (_key, group) => {
-            return group.reduce((winner: PaneStatus, entry) => {
-                return statusPriority[entry.status] < statusPriority[winner]
-                    ? entry.status
-                    : winner;
-            }, PaneStatus.None);
-        },
-    );
+    const panesByFolder = new Map<StatusEntry['folder'], FolderInfo['panes']>();
+    entries.forEach(({folder, kind, status}) => {
+        const panes = panesByFolder.get(folder) ?? emptyPaneStatuses;
+        if (statusPriority[status] < statusPriority[panes[kind]]) {
+            panesByFolder.set(folder, {
+                ...panes,
+                [kind]: status,
+            });
+        }
+    });
+    return panesByFolder;
 }
 
 /**
@@ -94,7 +97,7 @@ async function refreshStatuses(): Promise<void> {
     if (generation !== cacheState.generation) {
         return refreshStatuses();
     }
-    cacheState.statuses = reduceStatuses(entries);
+    cacheState.paneStatusesByFolder = reduceStatuses(entries);
     cacheState.sessionStatuses = collectSessionStatuses(entries);
     cacheState.lastFetchAt = Date.now();
 }
@@ -139,15 +142,14 @@ export function invalidatePaneStatuses(): void {
 
 /**
  * Returns a lookup over a recent pane status snapshot. The daemon is queried at most once per
- * {@link cacheTtl} so a single `/folders` aggregation doesn't trigger one round-trip per pane.
- * Multiple sessions under the same folder+kind are reduced to one status via
+ * {@link cacheTtl}. Multiple sessions under the same folder and kind are reduced to one status via
  * {@link statusPriority}.
  */
 export async function getPaneStatusLookup(): Promise<
     (folder: string, kind: PaneKind) => PaneStatus
 > {
     await ensureFresh();
-    return (folder, kind) => cacheState.statuses[statusKey(folder, kind)] || PaneStatus.None;
+    return (folder, kind) => cacheState.paneStatusesByFolder.get(folder)?.[kind] ?? PaneStatus.None;
 }
 
 /**
@@ -159,6 +161,19 @@ export async function getPaneSessionStatusLookup(): Promise<
 > {
     await ensureFresh();
     return (folder) => cacheState.sessionStatuses[folder] || [];
+}
+
+/** Status fields for a folder response, from the same daemon snapshot. */
+export async function getFolderPaneStatusLookup() {
+    await ensureFresh();
+    return (folder: string) => {
+        return {
+            panes: {
+                ...(cacheState.paneStatusesByFolder.get(folder) ?? emptyPaneStatuses),
+            },
+            sessionStatuses: cacheState.sessionStatuses[folder]?.slice() ?? [],
+        };
+    };
 }
 
 /**
@@ -180,20 +195,35 @@ export async function getLivePaneSessionIds(
         : [];
 }
 
-/** Every session's own status in every folder, from the same snapshot as the lookups above. */
-export async function getAllPaneSessionStatuses() {
+const isPaneStatusLive: Record<PaneStatus, boolean> = {
+    [PaneStatus.None]: false,
+    [PaneStatus.Busy]: true,
+    [PaneStatus.Stalled]: true,
+    [PaneStatus.Idle]: true,
+    [PaneStatus.Exited]: false,
+};
+
+/** Live panes with a session id, from the same daemon snapshot as the sidebar statuses. */
+export async function getAllLivePaneSessions() {
     await ensureFresh();
     return getObjectTypedEntries(cacheState.sessionStatuses).flatMap(
         ([
             folder,
             statuses,
         ]) => {
-            return statuses.map((status) => {
-                return {
-                    ...status,
-                    folder,
-                };
-            });
+            return filterMap(
+                statuses,
+                ({kind, sessionId, status}) => {
+                    return isPaneStatusLive[status]
+                        ? {
+                              folder,
+                              kind,
+                              sessionId,
+                          }
+                        : undefined;
+                },
+                check.isDefined,
+            );
         },
     );
 }

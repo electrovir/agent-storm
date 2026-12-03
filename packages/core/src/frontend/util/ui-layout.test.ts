@@ -159,10 +159,14 @@ describe(createUiLayout.name, () => {
             await wait({
                 milliseconds: 1,
             });
-            folderData.setValue(folderDataWithLayoutRevision(3));
-            await wait({
-                milliseconds: 1,
+            const newerLayoutLoaded = new DeferredPromise<undefined>();
+            const stopWaiting = layout.listen(false, () => {
+                newerLayoutLoaded.resolve(undefined);
             });
+            folderData.setValue(folderDataWithLayoutRevision(3));
+            /** Waits on the layout itself: a fixed delay lost the race on a busy machine. */
+            await newerLayoutLoaded.promise;
+            stopWaiting();
 
             assert.deepEquals(
                 {

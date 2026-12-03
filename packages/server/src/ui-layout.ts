@@ -15,8 +15,7 @@ import {
     wrapInTry,
     type PartialWithUndefined,
 } from '@augment-vir/common';
-import {readFileIfExists} from '@augment-vir/node';
-import {writeFileAtomically} from 'agent-storm-util';
+import {readFileOrUndefined, writeFileAtomically} from 'agent-storm-util';
 import {createHash} from 'node:crypto';
 import {readdir, rm, stat} from 'node:fs/promises';
 import {basename, join} from 'node:path';
@@ -99,7 +98,7 @@ async function doesPathExist(path: string) {
 
 /** A malformed state file reads as missing rather than being replaced, so it can be inspected. */
 async function readFolderState(stateDir: string) {
-    const contents = await readFileIfExists(join(stateDir, folderStateFileName));
+    const contents = await readFileOrUndefined(join(stateDir, folderStateFileName));
     return contents == undefined
         ? undefined
         : wrapInTry(() => parseJsonWithShape(contents, folderStateShape), {
@@ -123,7 +122,7 @@ async function readFolderStates() {
 }
 
 export async function readAppLayout() {
-    const contents = await readFileIfExists(uiLayoutPath);
+    const contents = await readFileOrUndefined(uiLayoutPath);
     const appLayout =
         contents == undefined ? undefined : parseJsonWithShape(contents, appLayoutShape);
     return {
@@ -133,8 +132,36 @@ export async function readAppLayout() {
     };
 }
 
+/** Every change runs inside the queue, so concurrent saves can't drop each other. */
+const uiLayoutWriteQueue = new PromiseQueue();
+
+/**
+ * Concurrent loads share one read, and a write discards it so no load started before the write
+ * returns the layout from before it.
+ */
+const uiLayoutReadState: {pending: Promise<UiLayout> | undefined} = {
+    pending: undefined,
+};
+
 /** A missing app layout file is the default layout. A malformed one throws. */
 export async function loadUiLayout(): Promise<UiLayout> {
+    if (uiLayoutWriteQueue.size) {
+        return await readUiLayout();
+    } else if (uiLayoutReadState.pending) {
+        return await uiLayoutReadState.pending;
+    }
+    const reading = readUiLayout();
+    uiLayoutReadState.pending = reading;
+    try {
+        return await reading;
+    } finally {
+        if (uiLayoutReadState.pending === reading) {
+            uiLayoutReadState.pending = undefined;
+        }
+    }
+}
+
+async function readUiLayout() {
     const [
         appLayout,
         folderStates,
@@ -167,11 +194,9 @@ export async function loadUiLayout(): Promise<UiLayout> {
     };
 }
 
-/** Every change runs inside the queue, so concurrent saves can't drop each other. */
-const uiLayoutWriteQueue = new PromiseQueue();
-
 async function changeUiLayout(change: () => Promise<void>) {
     await uiLayoutWriteQueue.add(async () => {
+        uiLayoutReadState.pending = undefined;
         await change();
         revision.value++;
     });

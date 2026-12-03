@@ -5,7 +5,6 @@ import {
     type UpdateStatus,
 } from '@agent-storm/common';
 import {
-    type AppContext,
     defineAppElement,
     fetchApi,
     ScreenSize,
@@ -45,7 +44,8 @@ async function waitForUpdateStatus({
  * place. Renders nothing while up to date or while the update status is unknown.
  */
 export const VirUpdateBanner = defineAppElement<{
-    context: AppContext;
+    screenSize: ScreenSize;
+    updateStatus: Readonly<UpdateStatus> | undefined;
 }>()({
     tagName: 'vir-update-banner',
     state() {
@@ -62,7 +62,7 @@ export const VirUpdateBanner = defineAppElement<{
     },
     hostClasses: {
         'vir-update-banner-mobile'({inputs}) {
-            return inputs.context.screenSize === ScreenSize.Mobile;
+            return inputs.screenSize === ScreenSize.Mobile;
         },
     },
     styles({hostClasses}) {
@@ -133,8 +133,7 @@ export const VirUpdateBanner = defineAppElement<{
         `;
     },
     render({inputs, state, updateState}) {
-        const updateStatus =
-            state.preparedUpdateStatus || inputs.context.folderData.value.live?.updateStatus;
+        const updateStatus = state.preparedUpdateStatus || inputs.updateStatus;
         const latestVersion = updateStatus?.latestVersion;
         if (updateStatus?.isUpToDate !== false || !latestVersion) {
             return nothing;

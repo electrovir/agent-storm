@@ -37,6 +37,63 @@ function createListing({
 }
 
 describe(createFolderData.name, () => {
+    it('shares the settings read when overlapping listings report the same revisions', async () => {
+        const originalFetch = client.fetchOverride;
+        const originalSnapshot = localStorageClient.sidebarSnapshot.read();
+        const settingsRequested = new DeferredPromise<undefined>();
+        const releaseSettings = new DeferredPromise<undefined>();
+        const tracking = {
+            settingsRequests: 0,
+            folderPath: '/initial',
+        };
+        client.fetchOverride = (_url, _request, {path}) => {
+            if (path === foldersEndpoint.path) {
+                return Response.json(
+                    createListing({
+                        folderPath: tracking.folderPath,
+                        settingsRevision: 1,
+                        accountSettingsRevision: 1,
+                    }),
+                );
+            } else if (path === updateCheckEndpoint.path) {
+                return Response.json(
+                    updateCheckEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok]
+                        .responseData.default,
+                );
+            }
+            assert.strictEquals(path, settingsEndpoint.path);
+            tracking.settingsRequests++;
+            settingsRequested.resolve(undefined);
+            return releaseSettings.promise.then(() => Response.json(settingsShape.default));
+        };
+
+        const folderData = createFolderData();
+        try {
+            await settingsRequested.promise;
+            tracking.folderPath = '/latest';
+            const refresh = folderData.refresh();
+            await wait({
+                milliseconds: 1,
+            });
+            releaseSettings.resolve(undefined);
+            await refresh;
+            assert.deepEquals(
+                {
+                    requests: tracking.settingsRequests,
+                    paths: [...folderData.value.folderInfo.keys()],
+                },
+                {
+                    requests: 1,
+                    paths: ['/latest'],
+                },
+            );
+        } finally {
+            folderData.destroy();
+            client.fetchOverride = originalFetch;
+            localStorageClient.sidebarSnapshot.write(originalSnapshot);
+        }
+    });
+
     it('keeps the newer folder snapshot when an older settings request finishes late', async () => {
         const originalFetch = client.fetchOverride;
         const originalSnapshot = localStorageClient.sidebarSnapshot.read();

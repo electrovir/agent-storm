@@ -4,7 +4,13 @@ import {
     type clientDebugLogRequestShape,
     type PerfTiming,
 } from '@agent-storm/common';
-import {setGhCallLogger, startPerfTrace, takePerfTrace, type PerfTrace} from 'agent-storm-util';
+import {
+    hasErrorCode,
+    setGhCallLogger,
+    startPerfTrace,
+    takePerfTrace,
+    type PerfTrace,
+} from 'agent-storm-util';
 import {convertDuration, getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import {type FastifyInstance, type FastifyRequest} from 'fastify';
 import {appendFile, mkdir, readdir, rm, stat} from 'node:fs/promises';
@@ -67,23 +73,29 @@ export async function appendDebugLog({
     entries,
 }: Readonly<typeof clientDebugLogRequestShape.runtimeType>) {
     try {
-        await mkdir(debugLogDir, {
-            recursive: true,
-        });
         const loggedAt = toUtcIsoString(getNowInUtcTimezone());
         /** One file per hour, so pruning deletes whole files instead of rewriting one. */
-        await appendFile(
-            join(debugLogDir, `${loggedAt.slice(0, 13)}.jsonl`),
-            entries
-                .map((entry) => {
-                    return `${JSON.stringify({
-                        windowId,
-                        pageUrl,
-                        ...entry,
-                    })}\n`;
-                })
-                .join(''),
-        );
+        const filePath = join(debugLogDir, `${loggedAt.slice(0, 13)}.jsonl`);
+        const contents = entries
+            .map((entry) => {
+                return `${JSON.stringify({
+                    windowId,
+                    pageUrl,
+                    ...entry,
+                })}\n`;
+            })
+            .join('');
+        try {
+            await appendFile(filePath, contents);
+        } catch (error) {
+            if (!hasErrorCode(error, 'ENOENT')) {
+                return;
+            }
+            await mkdir(debugLogDir, {
+                recursive: true,
+            });
+            await appendFile(filePath, contents);
+        }
         await pruneDebugLogs();
     } catch {
         /* ignore debug log failures */
@@ -91,19 +103,24 @@ export async function appendDebugLog({
 }
 
 /** The `enableDebugLogs` setting, reread only when the settings file changes. */
-const debugLogSetting = {
-    revision: -1,
-    isEnabled: false,
+const debugLogSetting: {
+    revision: number | undefined;
+    isEnabledPromise: Promise<boolean>;
+} = {
+    revision: undefined,
+    isEnabledPromise: Promise.resolve(false),
 };
 
 async function isDebugLogEnabled() {
     const revision = await readSettingsRevision();
     if (revision !== debugLogSetting.revision) {
         debugLogSetting.revision = revision;
-        debugLogSetting.isEnabled = !!(await loadSettings().catch(() => undefined))
-            ?.enableDebugLogs;
+        debugLogSetting.isEnabledPromise = loadSettings().then(
+            (settings) => !!settings.enableDebugLogs,
+            () => false,
+        );
     }
-    return debugLogSetting.isEnabled;
+    return await debugLogSetting.isEnabledPromise;
 }
 
 /**
@@ -122,6 +139,7 @@ export async function logPluginCallDebug({
 }>) {
     /** Taken first, so {@link startRequestDebugLog} doesn't log this request a second time. */
     const trace = takePerfTrace();
+    const milliseconds = Date.now() - startedAt;
     if (!(await isDebugLogEnabled())) {
         return;
     }
@@ -135,7 +153,7 @@ export async function logPluginCallDebug({
                 details: {
                     pluginId,
                     call,
-                    milliseconds: Date.now() - startedAt,
+                    milliseconds,
                     ...summarizePerfTrace(trace),
                 },
             },

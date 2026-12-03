@@ -24,7 +24,7 @@ import {
 import {check} from '@augment-vir/assert';
 import {wait} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
-import {css, html, listen, nothing, Observable} from 'element-vir';
+import {css, guard, html, listen, nothing, Observable} from 'element-vir';
 import {themeDefaultKey} from 'theme-vir';
 import {viraTheme, ViraThemeClient} from 'vira';
 import {resolveActivityRoute} from '../../util/activity-route.js';
@@ -215,8 +215,13 @@ export const VirApp = defineAppElement()({
                         paths,
                     });
                 }),
-                state.folderData.listen(true, ({snapshot}) => {
-                    applyTypography(snapshot?.settings);
+                state.folderData.listen(true, ({snapshot}, previous) => {
+                    if (
+                        !previous ||
+                        snapshot?.settings.typography !== previous.snapshot?.settings.typography
+                    ) {
+                        applyTypography(snapshot?.settings);
+                    }
                 }),
                 state.isSettingsOpen.listen(true, (isOpen) => {
                     /** Settings lists every plugin's sections, which only a loaded plugin has. */
@@ -271,10 +276,15 @@ export const VirApp = defineAppElement()({
             hourCycle: state.hourCycle.value,
             folderData: state.folderData,
             themeClient: state.themeClient,
-            navigate(paths) {
-                router.setRoute({
-                    paths,
-                });
+            navigate(paths, options) {
+                router.setRoute(
+                    {
+                        paths,
+                    },
+                    {
+                        replace: options?.replace,
+                    },
+                );
             },
             ...state.plugins.value.contributions,
             activityStates: state.plugins.value.activityStates,
@@ -378,22 +388,30 @@ export const VirApp = defineAppElement()({
                   `}
             ${context.activities.map((activity) => {
                 const isShown = activity.id === activityId;
-                return html`
-                    <${VirActivityPanel.assign({
-                        context,
-                        activity,
-                        route: {
-                            subPaths: isShown ? resolved.subPaths : [],
-                            navigate(subPaths) {
-                                context.navigate([
-                                    activity.id,
-                                    ...subPaths,
-                                ]);
+                function renderPanel() {
+                    return html`
+                        <${VirActivityPanel.assign({
+                            context,
+                            activity,
+                            route: {
+                                subPaths: isShown ? resolved.subPaths : [],
+                                navigate(subPaths, options) {
+                                    context.navigate(
+                                        [
+                                            activity.id,
+                                            ...subPaths,
+                                        ],
+                                        options,
+                                    );
+                                },
                             },
-                        },
-                        isShown,
-                    })}></${VirActivityPanel}>
-                `;
+                            isShown,
+                        })}></${VirActivityPanel}>
+                    `;
+                }
+                return isShown || activity.isKeptMounted
+                    ? renderPanel()
+                    : guard([activity], renderPanel);
             })}
             ${isMobile && resolved.activity?.mobileMenuTitle != undefined
                 ? html`
@@ -410,7 +428,11 @@ export const VirApp = defineAppElement()({
                 isSettingsOpen: state.isSettingsOpen,
             })}></${VirAppModals}>
             <${VirNotificationToasts.assign({
-                notifications: state.notifications.value,
+                notifications: isMobile
+                    ? state.notifications.value.filter((notification) => {
+                          return !notification.isPersistent;
+                      })
+                    : state.notifications.value,
             })}
                 ${listen(VirNotificationToasts.events.open, (event) => {
                     dismissNotifications(state.notifications, [

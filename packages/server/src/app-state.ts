@@ -6,8 +6,7 @@ import {
     pushSubscriptionShape,
     savedRepoShape,
 } from '@agent-storm/common';
-import {readFileIfExists} from '@augment-vir/node';
-import {normalizePath, writeFileAtomically} from 'agent-storm-util';
+import {normalizePath, readFileOrUndefined, writeFileAtomically} from 'agent-storm-util';
 import {
     defineShape,
     enumShape,
@@ -75,7 +74,7 @@ export type AppState = typeof appStateShape.runtimeType;
 
 /** A missing file is the default state. A malformed one throws rather than being replaced. */
 export async function loadAppState(): Promise<AppState> {
-    const contents = await readFileIfExists(appStatePath);
+    const contents = await readFileOrUndefined(appStatePath);
     /** The shape hands out one shared default object, so its array isn't given to callers. */
     return contents == undefined
         ? {

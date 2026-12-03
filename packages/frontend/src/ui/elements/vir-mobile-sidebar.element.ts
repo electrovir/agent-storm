@@ -224,9 +224,9 @@ export const VirMobileSidebar = defineAppElement<{
         /** Selecting anything in the drawer, or opening Settings from it, closes it. */
         const context: AppContext = {
             ...inputs.context,
-            navigate(paths) {
+            navigate(paths, options) {
                 setOpen(false);
-                inputs.context.navigate(paths);
+                inputs.context.navigate(paths, options);
             },
             openSettings(target) {
                 setOpen(false);
@@ -352,16 +352,20 @@ export const VirMobileSidebar = defineAppElement<{
                                     state: context.activityStates[activity.id],
                                     route: {
                                         subPaths: isCurrent ? inputs.subPaths : [],
-                                        navigate(subPaths) {
-                                            context.navigate([
-                                                activity.id,
-                                                ...subPaths,
-                                            ]);
+                                        navigate(subPaths, options) {
+                                            context.navigate(
+                                                [
+                                                    activity.id,
+                                                    ...subPaths,
+                                                ],
+                                                options,
+                                            );
                                         },
                                     },
                                 })}
                                 <${VirUpdateBanner.assign({
-                                    context,
+                                    screenSize: context.screenSize,
+                                    updateStatus: context.folderData.value.live?.updateStatus,
                                 })}></${VirUpdateBanner}>
                             </div>
                         `;

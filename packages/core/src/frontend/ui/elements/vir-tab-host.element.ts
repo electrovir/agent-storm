@@ -7,6 +7,7 @@ import {
     type PartialWithUndefined,
 } from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
+import {convertDuration} from 'date-vir';
 import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
 import {
     LucidePanelRightIcon,
@@ -31,7 +32,7 @@ import {
     type ViraMenuItemEntry,
     type ViraTab,
 } from 'vira';
-import {logDebug} from '../../util/debug-log.js';
+import {isDebugLogEnabled, logDebug} from '../../util/debug-log.js';
 import {type NewTabRequest} from '../../util/plugin-api.js';
 import {staticTabRouter, toStaticTabRoute} from '../../util/static-tab-router.js';
 import {
@@ -96,12 +97,11 @@ const debugTabHosts = new Set<HTMLElement>();
 globalThis.addEventListener(
     'pointerdown',
     (event) => {
+        if (!isDebugLogEnabled()) {
+            return;
+        }
         const path = event.composedPath();
         debugTabHosts.forEach((tabHost) => {
-            if (!tabHost.isConnected) {
-                debugTabHosts.delete(tabHost);
-                return;
-            }
             tabHost.shadowRoot?.querySelectorAll('.strip-tabs').forEach((strip) => {
                 const rect = strip.getBoundingClientRect();
                 const isInside =
@@ -257,6 +257,12 @@ export const VirTabHost = defineAppElement<{
             stripMenuTabId: undefined as string | undefined,
         };
     },
+    init({host}) {
+        debugTabHosts.add(host);
+    },
+    cleanup({host}) {
+        debugTabHosts.delete(host);
+    },
     styles: css`
         :host {
             display: flex;
@@ -366,7 +372,6 @@ export const VirTabHost = defineAppElement<{
     `,
     render({inputs, state, updateState, dispatch, events, host}) {
         const layout = inputs.layout;
-        debugTabHosts.add(host);
 
         function isAvailable(tabId: string) {
             return !!host.instanceInputs.tabs[tabId]?.isAvailable;
@@ -375,10 +380,12 @@ export const VirTabHost = defineAppElement<{
         function changeLayout(update: (current: Readonly<TabLayout>) => Readonly<TabLayout>) {
             const current = host.instanceInputs.layout;
             const updated = update(current);
-            logTabDebug('changeLayout', {
-                isChanged: updated !== current,
-                selection: splitTabLayout(updated).selection,
-            });
+            if (isDebugLogEnabled()) {
+                logTabDebug('changeLayout', {
+                    isChanged: updated !== current,
+                    selection: splitTabLayout(updated).selection,
+                });
+            }
             if (updated !== current) {
                 dispatch(
                     new events.layoutChanged({
@@ -588,12 +595,14 @@ export const VirTabHost = defineAppElement<{
                 clientY: event.clientY,
             });
             const tabId = stripTabIds[tabIndex];
-            logTabDebug('strip pointerdown', {
-                tabIndex,
-                tabId,
-                stripTabIds,
-                target: describeElement(event.composedPath()[0]),
-            });
+            if (isDebugLogEnabled()) {
+                logTabDebug('strip pointerdown', {
+                    tabIndex,
+                    tabId,
+                    stripTabIds,
+                    target: describeElement(event.composedPath()[0]),
+                });
+            }
             if (!tabId || !isDraggable) {
                 return;
             }
@@ -679,7 +688,7 @@ export const VirTabHost = defineAppElement<{
                     };
                 });
             }
-            const newTabEntries = buildNewTabEntries(undefined);
+            const newTabMenu = renderMenuItemEntries(buildNewTabEntries(undefined));
             /**
              * `ViraTabs` gives its overflow dropdown no tab menus, so the strip's menu stands in:
              * the dropdown itself is the selected tab, and an item in its menu is that item's tab.
@@ -696,9 +705,9 @@ export const VirTabHost = defineAppElement<{
                 return isOnDropdown ? displayedTabId : undefined;
             }
             const stripMenuEntries =
-                (state.stripMenuTabId && tabIds.includes(state.stripMenuTabId)
+                state.stripMenuTabId && tabIds.includes(state.stripMenuTabId)
                     ? inputs.tabs[state.stripMenuTabId]?.menuEntries
-                    : undefined) || newTabEntries;
+                    : undefined;
             /**
              * The strip's menu opens on presses that miss every tab. Stopped at the tabs, before
              * they reach the menu's trigger, so a tab's own menu doesn't open with it.
@@ -765,16 +774,28 @@ export const VirTabHost = defineAppElement<{
                                 })}
                                 ${listen(ViraTabs.events.tabSelect, (event) => {
                                     const tabId = event.detail.paths.fullPaths[0];
-                                    logTabDebug('tabSelect', {
-                                        tabId,
-                                        groupId,
-                                        displayedTabId,
-                                        isAvailable: tabId ? isAvailable(tabId) : undefined,
-                                        activeGroupId: host.instanceInputs.layout.activeGroupId,
-                                    });
-                                    if (tabId) {
-                                        changeLayout((current) => selectTab(current, tabId));
-                                        setTimeout(() => {
+                                    const isDebugging = isDebugLogEnabled();
+                                    if (isDebugging) {
+                                        logTabDebug('tabSelect', {
+                                            tabId,
+                                            groupId,
+                                            displayedTabId,
+                                            isAvailable: tabId ? isAvailable(tabId) : undefined,
+                                            activeGroupId: host.instanceInputs.layout.activeGroupId,
+                                        });
+                                    }
+                                    if (!tabId) {
+                                        return;
+                                    }
+                                    changeLayout((current) => selectTab(current, tabId));
+                                    if (!isDebugging) {
+                                        return;
+                                    }
+                                    setTimeout(
+                                        () => {
+                                            if (!isDebugLogEnabled()) {
+                                                return;
+                                            }
                                             const afterLayout = host.instanceInputs.layout;
                                             logTabDebug('after select', {
                                                 tabId,
@@ -787,11 +808,21 @@ export const VirTabHost = defineAppElement<{
                                                       })
                                                     : undefined,
                                             });
-                                        }, 500);
-                                    }
+                                        },
+                                        convertDuration(
+                                            {
+                                                milliseconds: 500,
+                                            },
+                                            {
+                                                milliseconds: true,
+                                            },
+                                        ).milliseconds,
+                                    );
                                 })}
                             ></${ViraTabs}>
-                            ${renderMenuItemEntries(stripMenuEntries)}
+                            ${stripMenuEntries
+                                ? renderMenuItemEntries(stripMenuEntries)
+                                : newTabMenu}
                         </${ViraMenuTrigger}>
                     </div>
                     <div class="strip-actions">
@@ -805,7 +836,7 @@ export const VirTabHost = defineAppElement<{
                                 slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
                                 ${tooltip('New tab')}
                             ></${ViraButton}>
-                            ${renderMenuItemEntries(newTabEntries)}
+                            ${newTabMenu}
                         </${ViraMenuTrigger}>
                         ${hasSideBySideGroups || inputs.isMobile
                             ? nothing

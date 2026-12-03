@@ -11,6 +11,7 @@ import {check} from '@augment-vir/assert';
 import {
     awaitedBlockingMap,
     extractErrorMessage,
+    filterMap,
     log,
     mapObjectValuesSync,
     wait,
@@ -289,21 +290,27 @@ async function findChildCheckouts(folder: string) {
               .map(({name}) => name)
         : await readdir(folder).catch(() => []);
     const checkouts = await Promise.all(
-        names.map(async (name) => {
-            if (name.startsWith('.')) {
-                return undefined;
-            }
-            const path = join(folder, name);
-            const dotGitPath = join(path, '.git');
-            const dotGitStat = await lstat(dotGitPath).catch(() => undefined);
-            return dotGitStat
-                ? {
-                      path,
-                      dotGitPath,
-                      dotGitStat,
-                  }
-                : undefined;
-        }),
+        filterMap(
+            names,
+            (name) => {
+                if (name.startsWith('.')) {
+                    return undefined;
+                }
+                const path = join(folder, name);
+                const dotGitPath = join(path, '.git');
+                return lstat(dotGitPath).then(
+                    (dotGitStat) => {
+                        return {
+                            path,
+                            dotGitPath,
+                            dotGitStat,
+                        };
+                    },
+                    () => undefined,
+                );
+            },
+            check.isDefined,
+        ),
     );
     return checkouts.filter(check.isTruthy);
 }
@@ -351,16 +358,18 @@ async function listNonBareCheckouts(
 }
 
 async function isBareGitRepo(folder: string): Promise<boolean> {
+    const headStat = await stat(join(folder, 'HEAD')).catch(() => undefined);
+    if (!headStat?.isFile()) {
+        return false;
+    }
     const [
-        headStat,
         refsStat,
         objectsStat,
     ] = await Promise.all([
-        stat(join(folder, 'HEAD')).catch(() => undefined),
         stat(join(folder, 'refs')).catch(() => undefined),
         stat(join(folder, 'objects')).catch(() => undefined),
     ]);
-    return !!headStat?.isFile() && !!refsStat?.isDirectory() && !!objectsStat?.isDirectory();
+    return !!refsStat?.isDirectory() && !!objectsStat?.isDirectory();
 }
 
 /**
@@ -506,7 +515,7 @@ const ghAvailability: {statusCheck: Promise<boolean> | undefined} = {
     statusCheck: undefined,
 };
 
-export async function isGhAvailable(): Promise<boolean> {
+export function isGhAvailable() {
     ghAvailability.statusCheck ||= runCommand(
         'gh',
         [
@@ -523,7 +532,7 @@ export async function isGhAvailable(): Promise<boolean> {
             return false;
         },
     );
-    return await ghAvailability.statusCheck;
+    return ghAvailability.statusCheck;
 }
 
 export const prInfoShape = defineShape({

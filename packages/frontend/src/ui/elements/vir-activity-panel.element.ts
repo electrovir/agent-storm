@@ -119,7 +119,9 @@ export const VirActivityPanel = defineAppElement<{
                                     >
                                         ${definition.sidebar.render(params)}
                                         <${VirUpdateBanner.assign({
-                                            context: inputs.context,
+                                            screenSize: inputs.context.screenSize,
+                                            updateStatus:
+                                                inputs.context.folderData.value.live?.updateStatus,
                                         })}></${VirUpdateBanner}>
                                     </div>
                                 `}

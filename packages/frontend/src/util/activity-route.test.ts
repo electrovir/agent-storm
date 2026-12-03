@@ -7,7 +7,7 @@ import {
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {html} from 'element-vir';
-import {resolveActivityRoute} from './activity-route.js';
+import {orderMainTabs, resolveActivityRoute} from './activity-route.js';
 
 function createActivity(
     overrides: Readonly<Pick<AnyActivityDefinition, 'id'> & Partial<AnyActivityDefinition>>,
@@ -93,7 +93,7 @@ function findRedirect(
 }
 
 describe(resolveActivityRoute.name, () => {
-    it('pushes the redirect for segments that cannot be valid', () => {
+    it('replaces segments that cannot be valid with the redirect', () => {
         assert.deepEquals(
             findRedirect([
                 'picker',
@@ -102,7 +102,7 @@ describe(resolveActivityRoute.name, () => {
             ]),
             {
                 paths: ['picker'],
-                replace: false,
+                replace: true,
             },
         );
     });
@@ -179,6 +179,51 @@ describe(resolveActivityRoute.name, () => {
         );
     });
 
+    it('restores the selection from the latest definition of an activity', () => {
+        const context = createContext({
+            enabledActivities: {},
+            arePluginsLoading: false,
+        });
+        const replacement = createActivity({
+            id: 'picker',
+            findRestoredSubPaths() {
+                return ['replacement'];
+            },
+        });
+
+        assert.deepEquals(
+            [
+                resolveActivityRoute({
+                    paths: ['picker'],
+                    context,
+                }).redirect,
+                resolveActivityRoute({
+                    paths: ['picker'],
+                    context: {
+                        ...context,
+                        activities: [replacement],
+                    },
+                }).redirect,
+            ],
+            [
+                {
+                    paths: [
+                        'picker',
+                        'remembered',
+                    ],
+                    replace: true,
+                },
+                {
+                    paths: [
+                        'picker',
+                        'replacement',
+                    ],
+                    replace: true,
+                },
+            ],
+        );
+    });
+
     it('redirects to the first enabled main tab in the order the user arranged them', () => {
         assert.deepEquals(
             [
@@ -205,6 +250,38 @@ describe(resolveActivityRoute.name, () => {
                     replace: true,
                 },
                 undefined,
+            ],
+        );
+    });
+});
+
+describe(orderMainTabs.name, () => {
+    it('returns the default order when there is no stored order', () => {
+        assert.deepEquals(
+            [
+                orderMainTabs(undefined, activities),
+                orderMainTabs([], activities),
+            ],
+            [
+                activities,
+                activities,
+            ],
+        );
+    });
+
+    it('lists stored tabs first, once each, ignoring unknown ids', () => {
+        assert.deepEquals(
+            orderMainTabs(
+                [
+                    'picker',
+                    'missing',
+                    'picker',
+                ],
+                activities,
+            ).map((activity) => activity.id),
+            [
+                'picker',
+                'first',
             ],
         );
     });

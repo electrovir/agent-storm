@@ -3,12 +3,15 @@ import {
     PaneStatus,
     restartPaneEndpoint,
     toPaneGroupKey,
+    type FolderSessions,
+    type PaneSessionStatus,
     type PaneTab,
     type SharedTabLayout,
 } from '@agent-storm/common';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     arrayToObject,
+    filterMap,
     getEnumValues,
     getObjectTypedValues,
     getOrSetFromMap,
@@ -16,6 +19,7 @@ import {
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, listen, nothing, repeat} from 'element-vir';
+import {type Shape} from 'object-shape-tester';
 import {
     createSizedIcon,
     LucideCircleQuestionMarkIcon,
@@ -63,9 +67,51 @@ import {defineAppElement} from '../define-app-element.js';
 import {VirPaneTabLabel} from './vir-pane-tab-label.element.js';
 import {VirTabHost, type TabHostNewTabOption, type TabHostTab} from './vir-tab-host.element.js';
 
+const missingPaneIcon = createSizedIcon(LucideCircleQuestionMarkIcon, 14);
+const pendingPaneIcon = createSizedIcon(LucideTriangleExclamationPointIcon, 14);
+
 /** The last selection logged per pane group, so each render doesn't log an unchanged one. */
 const loggedSelections = new Map<string, string>();
 const sharedLayoutConsistency = new WeakMap<Readonly<SharedTabLayout>, boolean>();
+const syncedTabTablesBySessions = new WeakMap<
+    Readonly<FolderSessions>,
+    WeakSet<Readonly<TabLayout['tabs']>>
+>();
+const sessionTabsBySnapshot = new WeakMap<
+    Readonly<FolderSessions>,
+    ReadonlyMap<string, SessionTab>
+>();
+const resolvedTabStatesByShape = new WeakMap<
+    Shape,
+    WeakMap<Readonly<PaneTab>, ReturnType<typeof resolveTabState>>
+>();
+const sessionStatusesBySnapshot = new WeakMap<
+    ReadonlyArray<Readonly<PaneSessionStatus>>,
+    ReadonlyMap<string, PaneStatus>
+>();
+
+const paneDefinitionsBySnapshot = new WeakMap<
+    AppContext['panes'],
+    Readonly<Record<string, AnyPaneDefinition | undefined>>
+>();
+const shownTabIdsBySnapshot = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
+const tabListsByTable = new WeakMap<
+    Readonly<TabLayout['tabs']>,
+    ReadonlyArray<Readonly<PaneTab>>
+>();
+
+function resolvePaneTabState({
+    tab,
+    tabStateShape,
+}: Readonly<{tab: Readonly<PaneTab>; tabStateShape: Shape}>) {
+    const states = getOrSetFromMap(resolvedTabStatesByShape, tabStateShape, () => new WeakMap());
+    return getOrSetFromMap(states, tab, () => {
+        return resolveTabState({
+            tabStateShape,
+            tabState: tab.state,
+        });
+    });
+}
 
 /** Each extension's state for one pane group, re-rendering the pane group whenever one changes. */
 function startExtensionRuns({
@@ -269,14 +315,28 @@ export const VirPaneGroup = defineAppElement<{
             });
         }
 
+        const syncedTabTables = getOrSetFromMap(syncedTabTablesBySessions, sessions, () => {
+            return new WeakSet();
+        });
+
         function syncAllSessionTabs(layout: Readonly<TabLayout>) {
-            return getEnumValues(PaneKind).reduce((current: Readonly<TabLayout>, kind) => {
-                return syncSessionTabs(current, {
-                    kind,
-                    sessionIds: (sessions?.[kind] || []).map((session) => session.id),
-                    isNewKindInActiveGroup: inputs.isNewSessionKindInActiveGroup,
-                });
-            }, layout);
+            if (syncedTabTables.has(layout.tabs)) {
+                return layout;
+            }
+            const syncedLayout = getEnumValues(PaneKind).reduce(
+                (current: Readonly<TabLayout>, kind) => {
+                    return syncSessionTabs(current, {
+                        kind,
+                        sessionIds: (sessions?.[kind] || []).map((session) => session.id),
+                        isNewKindInActiveGroup: inputs.isNewSessionKindInActiveGroup,
+                    });
+                },
+                layout,
+            );
+            if (syncedLayout === layout) {
+                syncedTabTables.add(layout.tabs);
+            }
+            return syncedLayout;
         }
 
         /** A stored layout the reducers can't trust is replaced, as if the folder had none. */
@@ -364,33 +424,39 @@ export const VirPaneGroup = defineAppElement<{
         }
 
         /** A map keeps the last value for a key, so reverse both lists to keep their first matches. */
-        const sessionTabsById = new Map<string, SessionTab>(
-            getEnumValues(PaneKind).flatMap((kind) => {
-                return sessions[kind].toReversed().map((session) => {
-                    return [
-                        toSessionTabId({
-                            kind,
-                            sessionId: session.id,
-                        }),
-                        {
-                            kind,
-                            session,
-                        },
-                    ];
-                });
-            }),
-        );
-        const statusByTabId = new Map<string, PaneStatus>(
-            info?.sessionStatuses.toReversed().map(({kind, sessionId, status}) => {
-                return [
-                    toSessionTabId({
-                        kind,
-                        sessionId,
+        const sessionTabsById = getOrSetFromMap(sessionTabsBySnapshot, sessions, () => {
+            return new Map<string, SessionTab>(
+                getEnumValues(PaneKind).flatMap((kind) => {
+                    return sessions[kind].toReversed().map((session) => {
+                        return [
+                            toSessionTabId({
+                                kind,
+                                sessionId: session.id,
+                            }),
+                            {
+                                kind,
+                                session,
+                            },
+                        ];
+                    });
+                }),
+            );
+        });
+        const statusByTabId =
+            info &&
+            getOrSetFromMap(sessionStatusesBySnapshot, info.sessionStatuses, () => {
+                return new Map<string, PaneStatus>(
+                    info.sessionStatuses.toReversed().map(({kind, sessionId, status}) => {
+                        return [
+                            toSessionTabId({
+                                kind,
+                                sessionId,
+                            }),
+                            status,
+                        ];
                     }),
-                    status,
-                ];
-            }),
-        );
+                );
+            });
 
         /** A plugin that loads after this pane group mounted brings its extension then. */
         const lateExtensions = inputs.context.paneGroupExtensions.filter((extension) => {
@@ -437,21 +503,36 @@ export const VirPaneGroup = defineAppElement<{
             focusedTabId: state.focusedTabId,
         };
 
-        const panesById: Readonly<Record<string, AnyPaneDefinition | undefined>> = arrayToObject(
-            inputs.context.panes,
-            (pane) => {
+        const panesById = getOrSetFromMap(paneDefinitionsBySnapshot, inputs.context.panes, () => {
+            return arrayToObject(inputs.context.panes, (pane) => {
                 return {
                     key: pane.id,
                     value: pane,
                 };
-            },
-        );
+            });
+        });
+
+        const availabilityByPane = new Map<AnyPaneDefinition, boolean>();
+
+        function isPaneAvailable(pane: AnyPaneDefinition) {
+            const cached = availabilityByPane.get(pane);
+            if (cached != undefined) {
+                return cached;
+            }
+            const available = pane.isAvailable(view);
+            availabilityByPane.set(pane, available);
+            return available;
+        }
 
         function isAvailable(tabId: string) {
             const tab = layout.tabs[tabId];
+            if (!tab) {
+                return false;
+            }
+            const pane = panesById[tab.kind];
             return (
-                !!tab &&
-                !!panesById[tab.kind]?.isAvailable(view) &&
+                !!pane &&
+                isPaneAvailable(pane) &&
                 (!findSessionPaneKind(tab.kind) || sessionTabsById.has(tabId))
             );
         }
@@ -461,9 +542,10 @@ export const VirPaneGroup = defineAppElement<{
             isAvailable,
             isMobile,
         });
-        const newlyShownTabIds = displayedTabIds.filter(
-            (tabId) => !state.shownTabIds.includes(tabId),
-        );
+        const shownTabIdSet = getOrSetFromMap(shownTabIdsBySnapshot, state.shownTabIds, () => {
+            return new Set(state.shownTabIds);
+        });
+        const newlyShownTabIds = displayedTabIds.filter((tabId) => !shownTabIdSet.has(tabId));
         if (newlyShownTabIds.length) {
             updateState({
                 shownTabIds: [
@@ -483,6 +565,9 @@ export const VirPaneGroup = defineAppElement<{
                 branchName: info?.branch || undefined,
             });
         });
+        if (inputs.context.paneGroupExtensions.length) {
+            availabilityByPane.clear();
+        }
 
         async function restartSession({
             kind,
@@ -624,7 +709,7 @@ export const VirPaneGroup = defineAppElement<{
                     label: html`
                         <${VirPaneTabLabel.assign({
                             label: tab.name || tab.kind,
-                            icon: createSizedIcon(LucideCircleQuestionMarkIcon, 14),
+                            icon: missingPaneIcon,
                         })}></${VirPaneTabLabel}>
                     `,
                     isAvailable: false,
@@ -638,19 +723,23 @@ export const VirPaneGroup = defineAppElement<{
                     ],
                 };
             }
-            const tabState = resolveTabState({
+            const tabState = resolvePaneTabState({
+                tab,
                 tabStateShape: definition.tabStateShape,
-                tabState: tab.state,
             });
             const sessionTab = sessionTabsById.get(tab.id);
+            const name = sessionTab ? sessionTab.session.name : tab.name;
+            const kindLabel = definition.label({
+                tabState,
+                context: inputs.context,
+            });
+            const label = name || kindLabel;
+            const kindTooltip = renderKindTooltip({
+                name,
+                kindLabel,
+            });
             if (sessionTab) {
-                const label =
-                    sessionTab.session.name ||
-                    definition.label({
-                        tabState,
-                        context: inputs.context,
-                    });
-                const status = statusByTabId.get(tab.id) ?? PaneStatus.None;
+                const status = statusByTabId?.get(tab.id) ?? PaneStatus.None;
                 return {
                     label: html`
                         <${VirPaneTabLabel.assign({
@@ -658,13 +747,7 @@ export const VirPaneGroup = defineAppElement<{
                             icon: definition.icon,
                             status,
                         })}
-                            ${renderKindTooltip({
-                                name: sessionTab.session.name,
-                                kindLabel: definition.label({
-                                    tabState,
-                                    context: inputs.context,
-                                }),
-                            })}
+                            ${kindTooltip}
                         ></${VirPaneTabLabel}>
                     `,
                     isAvailable: true,
@@ -674,12 +757,6 @@ export const VirPaneGroup = defineAppElement<{
                     }),
                 };
             }
-            const label =
-                tab.name ||
-                definition.label({
-                    tabState,
-                    context: inputs.context,
-                });
             return {
                 label: html`
                     <${VirPaneTabLabel.assign({
@@ -696,13 +773,7 @@ export const VirPaneGroup = defineAppElement<{
                                   context: inputs.context,
                               }),
                     })}
-                        ${renderKindTooltip({
-                            name: tab.name,
-                            kindLabel: definition.label({
-                                tabState,
-                                context: inputs.context,
-                            }),
-                        })}
+                        ${kindTooltip}
                     ></${VirPaneTabLabel}>
                 `,
                 isAvailable: isAvailable(tab.id),
@@ -744,29 +815,27 @@ export const VirPaneGroup = defineAppElement<{
             };
         }
 
-        const newTabOptions = inputs.context.panes
-            .filter((pane) => pane.isAvailable(view))
-            .flatMap((pane) => {
-                return pane.newTabEntries(view).map((entry): TabHostNewTabOption => {
-                    return {
-                        label: html`
-                            <${VirPaneTabLabel.assign({
-                                label: entry.label,
-                                icon: pane.icon,
-                            })}></${VirPaneTabLabel}>
-                        `,
-                        kind: pane.id,
-                        state: entry.state,
-                    };
-                });
+        const newTabOptions = inputs.context.panes.filter(isPaneAvailable).flatMap((pane) => {
+            return pane.newTabEntries(view).map((entry): TabHostNewTabOption => {
+                return {
+                    label: html`
+                        <${VirPaneTabLabel.assign({
+                            label: entry.label,
+                            icon: pane.icon,
+                        })}></${VirPaneTabLabel}>
+                    `,
+                    kind: pane.id,
+                    state: entry.state,
+                };
             });
+        });
         const pendingPaneOptions = inputs.context.plugins.value.pendingPanes.map(
             (pane): TabHostNewTabOption => {
                 return {
                     label: html`
                         <${VirPaneTabLabel.assign({
                             label: `${pane.label} (needs approval)`,
-                            icon: createSizedIcon(LucideTriangleExclamationPointIcon, 14),
+                            icon: pendingPaneIcon,
                         })}
                             style=${css`
                                 opacity: 0.6;
@@ -784,18 +853,29 @@ export const VirPaneGroup = defineAppElement<{
             },
         );
 
-        const mountedTabs = getObjectTypedValues(layout.tabs)
-            .filter((tab) => {
-                const isDisplayed = displayedTabIds.includes(tab.id);
-                const isMountedBy: Readonly<Record<PaneMounting, boolean>> = {
-                    [PaneMounting.WhileDisplayed]: isDisplayed,
-                    [PaneMounting.OnceDisplayed]: isDisplayed || state.shownTabIds.includes(tab.id),
-                    [PaneMounting.Always]: isAvailable(tab.id),
-                };
+        const displayedTabIdSet = displayedTabIds.length > 1 ? new Set(displayedTabIds) : undefined;
+        function isTabDisplayed(tabId: PaneTab['id']) {
+            return displayedTabIdSet ? displayedTabIdSet.has(tabId) : displayedTabIds[0] === tabId;
+        }
+
+        const shouldMountByMode: Readonly<Record<PaneMounting, (tabId: PaneTab['id']) => boolean>> =
+            {
+                [PaneMounting.WhileDisplayed]: isTabDisplayed,
+                [PaneMounting.OnceDisplayed](tabId) {
+                    return isTabDisplayed(tabId) || shownTabIdSet.has(tabId);
+                },
+                [PaneMounting.Always]: isAvailable,
+            };
+        const tabs = getOrSetFromMap(tabListsByTable, layout.tabs, () => {
+            return getObjectTypedValues(layout.tabs);
+        });
+        const mountedTabs = filterMap(
+            tabs,
+            (tab) => {
                 const pane = panesById[tab.kind];
-                return !!pane && isMountedBy[pane.mounting];
-            })
-            .map((tab) => {
+                if (!pane || !shouldMountByMode[pane.mounting](tab.id)) {
+                    return undefined;
+                }
                 const sessionTab = sessionTabsById.get(tab.id);
                 const restartCount = sessionTab
                     ? (state.restartKeys[sessionTab.session.id] || 0) +
@@ -808,7 +888,7 @@ export const VirPaneGroup = defineAppElement<{
                     : 0;
                 return {
                     tab,
-                    pane: assertWrap.isDefined(panesById[tab.kind]),
+                    pane,
                     sessionTab,
                     /**
                      * Folds in both restart counters so either restart remounts the terminal; see
@@ -816,14 +896,16 @@ export const VirPaneGroup = defineAppElement<{
                      */
                     mountKey: `${tab.id}:${restartCount}`,
                 };
-            });
+            },
+            check.isDefined,
+        );
 
         return html`
             ${errorLine}
             <${VirTabHost.assign({
                 layout,
                 tabs: typedObjectFromEntries(
-                    getObjectTypedValues(layout.tabs).map((tab) => {
+                    tabs.map((tab) => {
                         return [
                             tab.id,
                             describeTab(tab),
@@ -876,11 +958,11 @@ export const VirPaneGroup = defineAppElement<{
                                     ...view,
                                     tabId: entry.tab.id,
                                     kind: entry.tab.kind,
-                                    tabState: resolveTabState({
+                                    tabState: resolvePaneTabState({
+                                        tab: entry.tab,
                                         tabStateShape: entry.pane.tabStateShape,
-                                        tabState: entry.tab.state,
                                     }),
-                                    isDisplayed: displayedTabIds.includes(entry.tab.id),
+                                    isDisplayed: isTabDisplayed(entry.tab.id),
                                     sessionTab: entry.sessionTab,
                                 })}
                             </div>

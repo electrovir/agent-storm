@@ -440,35 +440,39 @@ function createLazyPane({
     } satisfies PaneDefinition;
 }
 
-/** `pluginIds` and every plugin they depend on, directly or not. Annotated because it recurses. */
-function addDependencies({
+function collectRequestedPluginIds({
     pluginIds,
     plugins,
 }: Readonly<{
-    pluginIds: ReadonlyArray<string>;
+    pluginIds: ReadonlyArray<PluginEntry['id']>;
     plugins: ReadonlyArray<PluginEntry>;
-}>): ReadonlyArray<string> {
-    const dependencyIds = plugins
-        .filter((plugin) => pluginIds.includes(plugin.id))
-        .flatMap((plugin) => plugin.manifest?.dependencies || [])
-        .filter((dependencyId) => !pluginIds.includes(dependencyId));
-    return dependencyIds.length
-        ? addDependencies({
-              pluginIds: [
-                  ...pluginIds,
-                  ...dependencyIds,
-              ],
-              plugins,
-          })
-        : pluginIds;
+}>) {
+    const requestedIds = new Set(pluginIds);
+    if (!requestedIds.size) {
+        return requestedIds;
+    }
+    const pluginsById = Map.groupBy(plugins, (plugin) => plugin.id);
+    /** Set.forEach also visits IDs added during the walk. */
+    requestedIds.forEach((pluginId) => {
+        pluginsById.get(pluginId)?.forEach(({manifest}) => {
+            manifest?.dependencies?.forEach((dependencyId) => {
+                requestedIds.add(dependencyId);
+            });
+        });
+    });
+    return requestedIds;
 }
 
-function dropRepeatedIds<const Entry extends Readonly<{id: string}>>(
+export function indexContributionsById<const Entry extends Readonly<{id: string}>>(
     entries: ReadonlyArray<Entry>,
 ) {
-    return entries.filter((entry, index) => {
-        return entries.findIndex((other) => other.id === entry.id) === index;
+    const byId = new Map<Entry['id'], Entry>();
+    entries.forEach((entry) => {
+        if (!byId.has(entry.id)) {
+            byId.set(entry.id, entry);
+        }
     });
+    return byId;
 }
 
 const isStatusPending: Readonly<Record<PluginStatus, boolean>> = {
@@ -761,49 +765,32 @@ export function createPluginRegistry({
     }
 
     /**
-     * The plugins that run, in order, leaving out each one that reuses an id an earlier plugin
-     * already has.
+     * The plugins that run, in order, leaving out each one that reuses an id a host pane or an
+     * earlier plugin already has.
      */
     function dropCollisions(candidates: ReadonlyArray<PluginDefinition>) {
-        return candidates.reduce<{
-            plugins: ReadonlyArray<PluginDefinition>;
-            problems: Readonly<Record<string, string>>;
-        }>(
-            (accumulated, plugin) => {
-                const takenIds = accumulated.plugins.flatMap((running) => {
-                    return [
-                        running.id,
-                        ...(running.activities || []).map((activity) => activity.id),
-                        ...(running.panes || []).map((pane) => pane.id),
-                        ...hostPanes.map((pane) => pane.id),
-                    ];
-                });
-                const collision = [
-                    plugin.id,
-                    ...(plugin.activities || []).map((activity) => activity.id),
-                    ...(plugin.panes || []).map((pane) => pane.id),
-                ].find((id) => takenIds.includes(id));
-                return collision
-                    ? {
-                          ...accumulated,
-                          problems: {
-                              ...accumulated.problems,
-                              [plugin.id]: `Another plugin already uses the id '${collision}'.`,
-                          },
-                      }
-                    : {
-                          ...accumulated,
-                          plugins: [
-                              ...accumulated.plugins,
-                              plugin,
-                          ],
-                      };
-            },
-            {
-                plugins: [],
-                problems: {},
-            },
-        );
+        const takenIds = new Set<string>(hostPanes.map((pane) => pane.id));
+        const problems = new Map<PluginDefinition['id'], string>();
+        const plugins = candidates.filter((plugin) => {
+            const ids = [
+                plugin.id,
+                ...(plugin.activities || []).map((activity) => activity.id),
+                ...(plugin.panes || []).map((pane) => pane.id),
+            ];
+            const collision = ids.find((id) => takenIds.has(id));
+            if (collision) {
+                problems.set(plugin.id, `Another plugin already uses the id '${collision}'.`);
+                return false;
+            }
+            ids.forEach((id) => {
+                takenIds.add(id);
+            });
+            return true;
+        });
+        return {
+            plugins,
+            problems: typedObjectFromEntries([...problems]),
+        };
     }
 
     async function applyResponse(response: Readonly<PluginsResponse> | undefined) {
@@ -815,10 +802,10 @@ export function createPluginRegistry({
         const activePlugins = (response?.plugins || []).filter((plugin) => {
             return plugin.status === PluginStatus.Active;
         });
-        const requestedIds = addDependencies({
-            pluginIds: tracking.isAllRequested
-                ? activePlugins.map((plugin) => plugin.id)
-                : [
+        const requestedIds = tracking.isAllRequested
+            ? new Set(activePlugins.map((plugin) => plugin.id))
+            : collectRequestedPluginIds({
+                  pluginIds: [
                       ...tracking.requestedPluginIds,
                       ...activePlugins
                           .filter((plugin) => {
@@ -828,16 +815,15 @@ export function createPluginRegistry({
                           })
                           .map((plugin) => plugin.id),
                   ],
-            plugins: activePlugins,
-        });
-        const lazyPlugins = activePlugins.filter((plugin) => !requestedIds.includes(plugin.id));
+                  plugins: activePlugins,
+              });
         const [
             loaded,
             viraModule,
         ] = await Promise.all([
             Promise.all(
                 activePlugins
-                    .filter((plugin) => requestedIds.includes(plugin.id))
+                    .filter((plugin) => requestedIds.has(plugin.id))
                     .map(async (plugin) => {
                         const result = await loadPlugin({
                             plugin,
@@ -853,7 +839,9 @@ export function createPluginRegistry({
                         };
                     }),
             ),
-            lazyPlugins.some((plugin) => plugin.manifest?.panes.length)
+            activePlugins.some((plugin) => {
+                return !requestedIds.has(plugin.id) && plugin.manifest?.panes.length;
+            })
                 ? sharedModuleImports[SharedModuleName.Vira]()
                 : undefined,
         ]);
@@ -873,7 +861,7 @@ export function createPluginRegistry({
         );
         const byPlugin = activePlugins.map((plugin) => {
             const running = runningPlugins.find((entry) => entry.id === plugin.id);
-            const lazyManifest = lazyPlugins.includes(plugin) ? plugin.manifest : undefined;
+            const lazyManifest = requestedIds.has(plugin.id) ? undefined : plugin.manifest;
             function load() {
                 requestPlugins([
                     plugin.id,
@@ -907,16 +895,20 @@ export function createPluginRegistry({
                 ],
             };
         });
-        const lazyDefinitions: ReadonlyArray<unknown> = byPlugin.flatMap((entry) => entry.lazy);
-        const activities = dropRepeatedIds(byPlugin.flatMap((entry) => entry.activities));
-        const panes = dropRepeatedIds([
+        const lazyDefinitions = new Set<AnyActivityDefinition | AnyPaneDefinition>(
+            byPlugin.flatMap((entry) => entry.lazy),
+        );
+        const activitiesById = indexContributionsById(
+            byPlugin.flatMap((entry) => entry.activities),
+        );
+        const panesById = indexContributionsById([
             ...byPlugin.flatMap((entry) => entry.panes),
             ...hostPanes,
         ]);
         const pendingActivities = pendingPlugins.flatMap((plugin) => {
             return (plugin.manifest?.activities || [])
                 .filter((contribution) => {
-                    return !activities.some((activity) => activity.id === contribution.id);
+                    return !activitiesById.has(contribution.id);
                 })
                 .map((contribution) => {
                     return createPendingActivity({
@@ -937,20 +929,24 @@ export function createPluginRegistry({
             pendingPanes: pendingPlugins
                 .flatMap((plugin) => plugin.manifest?.panes || [])
                 .filter((contribution) => {
-                    return !panes.some((pane) => pane.id === contribution.id);
+                    return !panesById.has(contribution.id);
                 }),
-            unloadedIds: [
-                ...activities,
-                ...panes,
-            ]
-                .filter((entry) => lazyDefinitions.includes(entry))
-                .map((entry) => entry.id),
+            unloadedIds: lazyDefinitions.size
+                ? [
+                      ...activitiesById.values(),
+                      ...panesById.values(),
+                  ]
+                      .filter((entry) => lazyDefinitions.has(entry))
+                      .map((entry) => entry.id)
+                : [],
             contributions: {
                 activities: [
-                    ...activities,
+                    ...activitiesById.values(),
                     ...pendingActivities,
                 ],
-                panes,
+                panes: [
+                    ...panesById.values(),
+                ],
                 paneGroupExtensions: runningPlugins.flatMap(
                     (plugin) => plugin.paneGroupExtensions || [],
                 ),

@@ -6,6 +6,7 @@ import {
     getEnumValues,
     getObjectTypedEntries,
     getObjectTypedKeys,
+    getObjectTypedValues,
     log,
     mapEnumToObject,
     mapObjectValues,
@@ -271,33 +272,33 @@ function schedulePersist(): void {
  * the server's own work, sees every account's.
  */
 function listVisibleActivity(user: Readonly<PublicUser> | undefined) {
+    if (!user) {
+        return [
+            storeState.store.unowned,
+            ...getObjectTypedValues(storeState.store.byUser),
+        ];
+    }
     return [
-        ...(!user ||
         isOwnedByUser({
             ownerUserId: undefined,
             user,
         })
-            ? [
-                  storeState.store.unowned,
-              ]
-            : []),
-        ...filterMap(
-            getObjectTypedEntries(storeState.store.byUser),
-            ([
-                userId,
-                activity,
-            ]) => {
-                return !user ||
-                    isOwnedByUser({
-                        ownerUserId: userId,
-                        user,
-                    })
-                    ? activity
-                    : undefined;
-            },
-            check.isDefined,
-        ),
-    ];
+            ? storeState.store.unowned
+            : undefined,
+        ...getObjectTypedEntries(storeState.store.byUser)
+            .filter(([ownerUserId]) => {
+                return isOwnedByUser({
+                    ownerUserId,
+                    user,
+                });
+            })
+            .map(
+                ([
+                    ,
+                    activity,
+                ]) => activity,
+            ),
+    ].filter(check.isDefined);
 }
 
 /**
@@ -338,13 +339,34 @@ export function recordActivity({
     schedulePersist();
 }
 
-export function getActivityLookup(user: Readonly<PublicUser> | undefined) {
+function readActivityTimestamp(
+    visibleActivity: ReadonlyArray<Activity>,
+    kind: ActivityKind,
+    normalizedPath: string,
+) {
+    return visibleActivity.reduce((latest, activity) => {
+        return Math.max(latest, activity[kind][normalizedPath] || 0);
+    }, 0);
+}
+
+export function getActivityLookup({
+    user,
+    kind,
+    fallbackKind,
+}: Readonly<{
+    user: Readonly<PublicUser> | undefined;
+    kind: ActivityKind;
+    fallbackKind?: ActivityKind | undefined;
+}>) {
     const visibleActivity = listVisibleActivity(user);
-    return (kind: ActivityKind, path: string) => {
-        const folder = normalizePath(path);
-        return visibleActivity.reduce((latest, activity) => {
-            return Math.max(latest, activity[kind][folder] || 0);
-        }, 0);
+    return (path: string) => {
+        const normalizedPath = normalizePath(path);
+        return (
+            readActivityTimestamp(visibleActivity, kind, normalizedPath) ||
+            (fallbackKind == undefined
+                ? 0
+                : readActivityTimestamp(visibleActivity, fallbackKind, normalizedPath))
+        );
     };
 }
 
@@ -392,12 +414,17 @@ export function addRepoActivity({
     repos: ReadonlyArray<Readonly<Pick<SavedRepo, 'path'>>>;
     user: Readonly<PublicUser> | undefined;
 }>): SavedRepo[] {
-    const activityLookup = getActivityLookup(user);
-    return repos.map((repo) => {
+    const visibleActivity = listVisibleActivity(user);
+    return repos.map(({path}) => {
+        const normalizedPath = normalizePath(path);
         return {
-            path: repo.path,
-            lastInteractedAtMs: activityLookup(ActivityKind.Repo, repo.path) || undefined,
-            hiddenAtMs: activityLookup(ActivityKind.Hidden, repo.path) || undefined,
+            path,
+            lastInteractedAtMs:
+                readActivityTimestamp(visibleActivity, ActivityKind.Repo, normalizedPath) ||
+                undefined,
+            hiddenAtMs:
+                readActivityTimestamp(visibleActivity, ActivityKind.Hidden, normalizedPath) ||
+                undefined,
         };
     });
 }

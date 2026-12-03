@@ -71,19 +71,19 @@ export function createFolderData() {
         },
     });
     const destroyObservable = observable.destroy.bind(observable);
+    const ownFrontendBuild: {id: string | undefined} = {
+        id: undefined,
+    };
     const fetched: {
-        settings: Settings | undefined;
-        settingsRevision: number;
-        accountSettingsRevision: number | undefined;
+        settings: {revision: string; value: Settings} | undefined;
         updateStatus: UpdateStatus | undefined;
         updateCheckedAtMs: number;
     } = {
         settings: undefined,
-        settingsRevision: 0,
-        accountSettingsRevision: undefined,
         updateStatus: undefined,
         updateCheckedAtMs: 0,
     };
+    let pendingSettings: {revision: string; response: Promise<Settings>} | undefined;
     let startedRefreshCount = 0;
     let lastHandledRefresh = 0;
     let isDestroyed = false;
@@ -118,6 +118,27 @@ export function createFolderData() {
         }
     }
 
+    function readSettings(revision: string) {
+        if (pendingSettings?.revision !== revision) {
+            pendingSettings = undefined;
+        }
+        if (fetched.settings?.revision === revision) {
+            return fetched.settings.value;
+        } else if (pendingSettings) {
+            return pendingSettings.response;
+        }
+        const response = fetchApi(settingsEndpoint, HttpMethod.Get).finally(() => {
+            if (pendingSettings?.response === response) {
+                pendingSettings = undefined;
+            }
+        });
+        pendingSettings = {
+            revision,
+            response,
+        };
+        return response;
+    }
+
     function isStale(refreshNumber: number) {
         return isDestroyed || refreshNumber < lastHandledRefresh;
     }
@@ -135,39 +156,57 @@ export function createFolderData() {
                 return;
             } else if (
                 listing.frontendBuildId &&
-                listing.frontendBuildId !== readOwnFrontendBuildId()
+                listing.frontendBuildId !== (ownFrontendBuild.id ??= readOwnFrontendBuildId())
             ) {
                 lastHandledRefresh = refreshNumber;
                 reloadOnce();
                 return;
             }
-            /**
-             * Fetched after the listing, so a change landing in between shows up as a newer
-             * revision next poll.
-             */
-            const settings =
-                fetched.settings &&
-                fetched.settingsRevision === listing.settingsRevision &&
-                fetched.accountSettingsRevision === listing.accountSettingsRevision
-                    ? fetched.settings
-                    : await fetchApi(settingsEndpoint, HttpMethod.Get);
+            const revision = `${listing.settingsRevision}:${listing.accountSettingsRevision ?? ''}`;
+            const settings = await readSettings(revision);
             if (isStale(refreshNumber)) {
                 return;
             }
             lastHandledRefresh = refreshNumber;
-            fetched.settings = settings;
-            fetched.settingsRevision = listing.settingsRevision;
-            fetched.accountSettingsRevision = listing.accountSettingsRevision;
+            fetched.settings = {
+                revision,
+                value: settings,
+            };
             setDebugLogEnabled(!!settings.enableDebugLogs);
+            const previous = observable.value;
+            const previousSnapshot = previous.snapshot;
+            const isFolderListUnchanged =
+                check.isDefined(previousSnapshot) &&
+                check.deepEquals(previousSnapshot.folders, listing.folders);
+            const isRepoListUnchanged =
+                check.isDefined(previousSnapshot) &&
+                check.deepEquals(previousSnapshot.repos, listing.repos);
             const snapshot = {
-                folders: listing.folders,
-                repos: listing.repos,
+                folders: isFolderListUnchanged ? previousSnapshot.folders : listing.folders,
+                repos: isRepoListUnchanged ? previousSnapshot.repos : listing.repos,
                 settings,
             };
-            const isSnapshotUnchanged = check.deepEquals(observable.value.snapshot, snapshot);
-            if (!isSnapshotUnchanged) {
+            if (
+                !isFolderListUnchanged ||
+                !isRepoListUnchanged ||
+                !check.deepEquals(previousSnapshot, snapshot)
+            ) {
                 localStorageClient.sidebarSnapshot.write(snapshot);
             }
+            const folderInfo =
+                isFolderListUnchanged && previous.folderInfo.size === listing.folders.length
+                    ? previous.folderInfo
+                    : new Map(
+                          listing.folders.map((folder) => {
+                              const previousFolder = previous.folderInfo.get(folder.path);
+                              return [
+                                  folder.path,
+                                  previousFolder && check.deepEquals(previousFolder, folder)
+                                      ? previousFolder
+                                      : folder,
+                              ];
+                          }),
+                      );
             observable.setValue({
                 live: {
                     listing,
@@ -175,18 +214,7 @@ export function createFolderData() {
                     updateStatus: fetched.updateStatus,
                 },
                 snapshot,
-                folderInfo:
-                    isSnapshotUnchanged &&
-                    observable.value.folderInfo.size === listing.folders.length
-                        ? observable.value.folderInfo
-                        : new Map(
-                              listing.folders.map((folder) => {
-                                  return [
-                                      folder.path,
-                                      folder,
-                                  ];
-                              }),
-                          ),
+                folderInfo,
             });
         } catch (error) {
             if (isStale(refreshNumber)) {

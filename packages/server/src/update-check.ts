@@ -108,27 +108,40 @@ async function getCurrentSha(): Promise<string | undefined> {
     return sha && fullShaPattern.test(sha) ? sha : undefined;
 }
 
+const pendingAncestryChecks = new Map<string, Promise<boolean>>();
+
 /**
- * Resolve "is HEAD already at-or-ahead of the upstream tip?" via `git merge-base --is-ancestor`,
- * which exits 0 when the first arg is reachable from the second. That's exactly the relation we
- * want: HEAD is up-to-date iff every remote-`dev` commit is in HEAD's history (equal case →
- * trivially an ancestor; ahead case → HEAD has extra commits but still contains the remote tip).
- *
- * A non-zero exit means either "not an ancestor" (behind / diverged → banner is correct) OR the
- * object isn't in the local DB yet (user hasn't fetched since the most recent push). We can't tell
- * the two apart without a fetch, and fetching has side effects we don't want from a background
- * probe — so we conservatively treat both as "not up to date" and let the user `git fetch` if they
- * want the banner to update.
+ * Up to date when the upstream tip is in the checkout's history, so a checkout ahead of it still
+ * counts. A tip missing from the local object database counts as an update, since checking would
+ * need a fetch.
  */
-async function isRemoteShaAncestorOfHead(remoteSha: string) {
-    return (
-        (await runGitInMonorepo([
-            'merge-base',
-            '--is-ancestor',
-            remoteSha,
-            'HEAD',
-        ])) != undefined
-    );
+async function isCheckoutUpToDate({
+    currentSha,
+    remoteSha,
+}: Readonly<{
+    currentSha: string;
+    remoteSha: string;
+}>) {
+    if (currentSha === remoteSha) {
+        return true;
+    }
+    const key = `${currentSha}:${remoteSha}`;
+    const pending = pendingAncestryChecks.get(key);
+    if (pending) {
+        return await pending;
+    }
+    const checking = runGitInMonorepo([
+        'merge-base',
+        '--is-ancestor',
+        remoteSha,
+        currentSha,
+    ]).then((stdout) => stdout != undefined);
+    pendingAncestryChecks.set(key, checking);
+    try {
+        return await checking;
+    } finally {
+        pendingAncestryChecks.delete(key);
+    }
 }
 
 async function fetchRemoteSha(): Promise<string | undefined> {
@@ -209,11 +222,10 @@ async function getCheckoutUpdateStatus(): Promise<UpdateStatus> {
     }
     return {
         ...unknownUpdateStatus,
-        /**
-         * Ancestor check instead of plain equality so a local branch that has merged + committed
-         * past the remote tip ("ahead") still reads as up-to-date and the banner stays hidden.
-         */
-        isUpToDate: await isRemoteShaAncestorOfHead(remoteSha),
+        isUpToDate: await isCheckoutUpToDate({
+            currentSha,
+            remoteSha,
+        }),
         currentVersion: currentSha,
         latestVersion: remoteSha,
     };
@@ -270,20 +282,29 @@ async function getReleaseUpdateStatus(release: Readonly<ReleaseBuild>): Promise<
     const preparedCoreVersion = isUpToDate
         ? undefined
         : await readReleaseCoreVersion(latestVersionDir);
+    if (!preparedCoreVersion) {
+        return {
+            ...status,
+            isUpToDate,
+        };
+    }
+    const [
+        {plugins},
+        switchClosesTerminals,
+    ] = await Promise.all([
+        readPlugins(),
+        doesReleaseRestartDaemon(latestVersionDir),
+    ]);
     return {
         ...status,
         isUpToDate,
-        ...(preparedCoreVersion
-            ? {
-                  preparedVersion: latestVersion,
-                  preparedCoreVersion,
-                  pluginsToTurnOff: findPluginsTurnedOffByCore({
-                      plugins: (await readPlugins()).plugins,
-                      coreVersion: preparedCoreVersion,
-                  }),
-                  switchClosesTerminals: await doesReleaseRestartDaemon(latestVersionDir),
-              }
-            : {}),
+        preparedVersion: latestVersion,
+        preparedCoreVersion,
+        pluginsToTurnOff: findPluginsTurnedOffByCore({
+            plugins,
+            coreVersion: preparedCoreVersion,
+        }),
+        switchClosesTerminals,
     };
 }
 

@@ -1,4 +1,4 @@
-import {PaneKind, PaneStatus} from '@agent-storm/common';
+import {PaneKind} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
     awaitedForEach,
@@ -15,7 +15,7 @@ import {readFile} from 'node:fs/promises';
 import {defineShape, parseJsonWithShape} from 'object-shape-tester';
 import {livePanesPath} from './file-paths.js';
 import {spawnPane} from './pane-launch.js';
-import {getAllPaneSessionStatuses} from './pty.js';
+import {getAllLivePaneSessions} from './pty.js';
 import {hasFolderSession} from './sessions.js';
 
 /**
@@ -44,14 +44,6 @@ type PaneId = Pick<LivePane, 'folder' | 'kind' | 'sessionId'>;
 export type TrackedPane = PaneId & {
     /** When the pane was first seen gone. Undefined while it is running. */
     goneSinceMs: number | undefined;
-};
-
-const isPaneStatusLive: Record<PaneStatus, boolean> = {
-    [PaneStatus.None]: false,
-    [PaneStatus.Busy]: true,
-    [PaneStatus.Stalled]: true,
-    [PaneStatus.Idle]: true,
-    [PaneStatus.Exited]: false,
 };
 
 /**
@@ -172,18 +164,6 @@ async function readRecordedPanes() {
     return parseRecordedPanes(await readFile(livePanesPath, 'utf8').catch(() => ''));
 }
 
-async function fetchLivePanes() {
-    return (await getAllPaneSessionStatuses())
-        .filter((entry) => isPaneStatusLive[entry.status])
-        .map((entry): LivePane => {
-            return {
-                folder: entry.folder,
-                kind: entry.kind,
-                sessionId: entry.sessionId,
-            };
-        });
-}
-
 /** Starts each recorded pane that isn't running and whose tab still exists. */
 async function restorePanes({
     panes,
@@ -285,7 +265,7 @@ export async function startLivePaneTracking() {
                  * An unreachable daemon says nothing about which panes are running, so the pass is
                  * skipped.
                  */
-                fetchLivePanes()
+                getAllLivePaneSessions()
                     .then(runPass, () => undefined)
                     .catch((error: unknown) => {
                         log.warning(`Failed to record live tabs: ${extractErrorMessage(error)}`);
@@ -303,7 +283,7 @@ export async function startLivePaneTracking() {
         );
     }
     try {
-        await runPass(await fetchLivePanes());
+        await runPass(await getAllLivePaneSessions());
     } finally {
         scheduleNextPass();
     }
