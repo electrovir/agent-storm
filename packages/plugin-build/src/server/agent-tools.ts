@@ -96,6 +96,11 @@ export type AgentToolContext = Readonly<{
      */
     createBranch(params: Readonly<{folder: string; branch: string}>): Promise<void>;
     /**
+     * Moves the branch checked out at `folder` to `baseFolder`'s current commit, keeping its
+     * uncommitted changes. Rejects a move that would overwrite them.
+     */
+    resetBranch(params: Readonly<{folder: string; baseFolder: string}>): Promise<void>;
+    /**
      * Runs `action` once the thread's current turn ends. A tool that stops the thread's own session
      * waits for this, since stopping it mid-turn would end the very call running the tool.
      */
@@ -641,7 +646,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
         description: [
             "Starts this thread's work in a new git worktree, on a new branch, and runs the repo's post-worktree command there. Returns `outcome`, saying which of three cases happened, and a `message` to follow.",
             `${MoveToWorktreeOutcome.MovesAfterTurn}: from a checkout or a worktree root, this thread moves into the new worktree when your turn ends, then gets continuationPrompt, so call this last and then end your turn.`,
-            `${MoveToWorktreeOutcome.StaysInFreshWorktree}: from a worktree with no work yet (no commits past origin/HEAD, no uncommitted changes, and no PR), or a worktree on the default branch, which first switches to a new branch that keeps its uncommitted changes, and no baseFolder, nothing moves, so keep working right here in this same turn.`,
+            `${MoveToWorktreeOutcome.StaysInFreshWorktree}: from a worktree with no work yet (no commits past origin/HEAD, no uncommitted changes, and no PR), or a worktree on the default branch, which first switches to a new branch that keeps its uncommitted changes, nothing moves, so keep working right here in this same turn. With baseFolder, this thread's branch first moves to baseFolder's commit.`,
             `${MoveToWorktreeOutcome.StartedNewThread}: from a worktree that has work, a new thread starts in a new worktree with continuationPrompt as its first message, which this case requires. Returns its threadId and folder. End your turn.`,
             'Asks the user to approve making a worktree, unless they already asked for one, and fails if they decline.',
         ].join(' '),
@@ -702,7 +707,6 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                       });
             if (
                 isThreadInWorktree &&
-                !input.baseFolder &&
                 checkout &&
                 (checkout.isOnDefaultBranch ||
                     (!checkout.hasUncommittedChanges &&
@@ -715,12 +719,21 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                         folder: thread.cwd,
                         branch,
                     });
+                    if (input.baseFolder) {
+                        await context.resetBranch({
+                            folder: thread.cwd,
+                            baseFolder: input.baseFolder,
+                        });
+                    }
+                    const baseCommitNote = input.baseFolder
+                        ? `, at ${input.baseFolder}'s commit`
+                        : '';
                     return {
                         outcome: MoveToWorktreeOutcome.StaysInFreshWorktree,
                         folder: thread.cwd,
                         branch,
                         isBranchRenamed: false,
-                        message: `This thread's worktree at ${thread.cwd} was on the default branch, ${checkout.branch}, so it switched to the new branch ${branch} there, keeping its uncommitted changes. Do the work right here in this same turn: don't end your turn, and don't start another thread for it.`,
+                        message: `This thread's worktree at ${thread.cwd} was on the default branch, ${checkout.branch}, so it switched to the new branch ${branch} there${baseCommitNote}, keeping its uncommitted changes. Do the work right here in this same turn: don't end your turn, and don't start another thread for it.`,
                     };
                 }
                 const isBranchRenamed = input.branchName
@@ -729,15 +742,24 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                           branch: input.branchName,
                       })
                     : false;
+                if (input.baseFolder) {
+                    await context.resetBranch({
+                        folder: thread.cwd,
+                        baseFolder: input.baseFolder,
+                    });
+                }
                 const branch =
                     (await context.findThread(callerId)).worktreeBranch || checkout.branch;
+                const baseCommitNote = input.baseFolder
+                    ? `, with its branch moved to ${input.baseFolder}'s commit`
+                    : '';
                 return {
                     outcome: MoveToWorktreeOutcome.StaysInFreshWorktree,
                     folder: thread.cwd,
                     branch,
                     isBranchRenamed,
                     message: [
-                        `This thread is already in a worktree with no work yet, at ${thread.cwd}, so it stays there. Do the work right here in this same turn: don't end your turn, and don't start another thread for it.`,
+                        `This thread is already in a worktree with no work yet, at ${thread.cwd}, so it stays there${baseCommitNote}. Do the work right here in this same turn: don't end your turn, and don't start another thread for it.`,
                         input.branchName && branch && branch !== input.branchName
                             ? `Its branch keeps the name ${branch}, since only a placeholder name that hasn't been pushed gets renamed.`
                             : '',

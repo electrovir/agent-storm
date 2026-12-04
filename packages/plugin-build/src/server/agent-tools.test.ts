@@ -204,6 +204,13 @@ function createTestContext(
             });
             return Promise.resolve();
         },
+        resetBranch(request) {
+            requests.push({
+                call: 'resetBranch',
+                request,
+            });
+            return Promise.resolve();
+        },
         runAfterTurn(threadId, action) {
             afterTurnActions.push(action);
         },
@@ -805,6 +812,48 @@ describe('move_to_worktree', () => {
                             request: {
                                 threadId: skillThread.id,
                                 branch: 'eng-12-fix-login',
+                            },
+                        },
+                    ],
+                    afterTurnActionCount: 0,
+                },
+            );
+        });
+
+        it('stays in a worktree with no work yet when stacking on a base folder', async () => {
+            const {context, requests, afterTurnActions} = createWorktreeContext({
+                folders: [
+                    freshFolder,
+                    {
+                        ...folderInfoShape.default,
+                        path: '/repos/example-stacked',
+                        parentRepoPath: baseThread.repoPath,
+                    },
+                ],
+            });
+            const result = await runTool({
+                name: 'move_to_worktree',
+                input: {
+                    isRequestedByUser: true,
+                    continuationPrompt: 'Fix the login page.',
+                    baseFolder: '/repos/example-stacked',
+                },
+                context,
+            });
+            assert.deepEquals(
+                {
+                    outcome: assertWrap.hasKey(result, 'outcome').outcome,
+                    requests,
+                    afterTurnActionCount: afterTurnActions.length,
+                },
+                {
+                    outcome: MoveToWorktreeOutcome.StaysInFreshWorktree,
+                    requests: [
+                        {
+                            call: 'resetBranch',
+                            request: {
+                                folder: skillThread.cwd,
+                                baseFolder: '/repos/example-stacked',
                             },
                         },
                     ],
