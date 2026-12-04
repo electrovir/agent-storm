@@ -50,6 +50,7 @@ function renderInlineMarkdown(text: string) {
 /** The app's notifications, stacked in a corner. A click on one opens its route. */
 export const VirNotificationToasts = defineAppElement<{
     notifications: ReadonlyArray<AppNotification>;
+    shouldHidePersistent: boolean;
 }>()({
     tagName: 'vir-notification-toasts',
     events: {
@@ -116,7 +117,10 @@ export const VirNotificationToasts = defineAppElement<{
         }
     `,
     render({inputs, dispatch, events}) {
-        return inputs.notifications.map((notification) => {
+        const shownNotifications = inputs.shouldHidePersistent
+            ? inputs.notifications.filter(({isPersistent}) => !isPersistent)
+            : inputs.notifications;
+        return shownNotifications.map((notification) => {
             return html`
                 <div
                     class="toast"

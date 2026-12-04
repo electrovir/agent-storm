@@ -71,6 +71,9 @@ export const VirActivityPanel = defineAppElement<{
     render({inputs, state, updateState}) {
         const definition = inputs.activity;
         const isShown = inputs.isShown;
+        if (!isShown && !(definition.isKeptMounted && state.hasShown)) {
+            return '';
+        }
         const params = {
             context: inputs.context,
             state: inputs.context.activityStates[definition.id],
@@ -80,9 +83,6 @@ export const VirActivityPanel = defineAppElement<{
             updateState({
                 hasShown: true,
             });
-        }
-        if (!isShown && !(definition.isKeptMounted && state.hasShown)) {
-            return '';
         }
         /** An Activity tab has no room for the mobile menu, so it lays out as on desktop. */
         const isMobile =

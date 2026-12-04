@@ -8,7 +8,8 @@ import {
     isActivityEnabled,
     listInlineTabElements,
     PaneAttention,
-    resolveTabState,
+    paneAttentionPriority,
+    resolvePaneTabState,
     sidebarContextMenuOffset,
     trackPointerDrag,
     type AnyPaneDefinition,
@@ -17,12 +18,10 @@ import {
 import {check} from '@augment-vir/assert';
 import {
     filterMap,
-    getEnumValues,
     getObjectTypedEntries,
     getObjectTypedValues,
     getOrSet,
     getOrSetFromMap,
-    mapObjectValues,
 } from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {type FullSpaRoute} from 'spa-router-vir';
@@ -50,8 +49,19 @@ import {listActivityToggles, setActivityEnabled} from '../../util/activity-toggl
 import {router} from '../../util/router.js';
 
 const dropLineThicknessPx = 2;
-const brandMarkIcon = createSizedIcon(AgentStormMarkIcon, 16);
-const paneAttentionPriority = getEnumValues(PaneAttention);
+const brandMark = html`
+    <div class="brand-mark">
+        <${ViraIcon.assign({
+            icon: createSizedIcon(AgentStormMarkIcon, 16),
+        })}></${ViraIcon}>
+    </div>
+`;
+const pendingActivityIcon = createSizedIcon(LucideTriangleExclamationPointIcon, 14);
+const mainTabMenuTrigger = ViraMenuTrigger.assign({
+    trigger: PopoverTrigger.ContextMenu,
+    popoverAnchor: PopoverAnchor.Mouse,
+    popoverOffset: sidebarContextMenuOffset,
+});
 const attentionIcons: Record<PaneAttention, ViraIconSvg> = {
     [PaneAttention.Question]: createColoredIcon(
         createSizedIcon(LucideMessageCircleQuestionMarkIcon, 14),
@@ -64,6 +74,15 @@ const attentionIcons: Record<PaneAttention, ViraIconSvg> = {
         'vira-icon-fill-color': viraThemeByKeys.blue.foreground.body.foreground.value,
     }),
 };
+
+/** The enabled tabs per tab order, until the enabled activities setting changes. */
+const shownTabsByOrder = new WeakMap<
+    AppContext['activities'],
+    Readonly<{
+        enabledActivities: Readonly<UiLayout['enabledActivities']> | undefined;
+        tabs: AppContext['activities'];
+    }>
+>();
 
 type SavedTabLayouts = Readonly<UiLayout['tabLayouts']>;
 const panesByList = new WeakMap<
@@ -103,9 +122,9 @@ function collectPaneAttentionSources({
                         ? {
                               scope,
                               pane,
-                              tabState: resolveTabState({
+                              tabState: resolvePaneTabState({
                                   tabStateShape: pane.tabStateShape,
-                                  tabState: paneTab.state,
+                                  tab: paneTab,
                               }),
                           }
                         : undefined;
@@ -144,7 +163,7 @@ function groupPaneAttentionScopes(context: AppContext) {
             getOrSet(scopesByAttention, attention, () => new Set()).add(scope);
         }
     });
-    return mapObjectValues(scopesByAttention, (_attention, scopes) => [...scopes]);
+    return scopesByAttention;
 }
 
 /**
@@ -230,12 +249,26 @@ export const VirMainTabs = defineAppElement<{
         const context = inputs.context;
         const isVertical = !inputs.isHorizontal;
         host.toggleAttribute('data-horizontal', !isVertical);
-        const order = orderMainTabs(
-            context.uiLayout.value.layout?.mainTabOrder,
-            context.activities,
-        );
-        const shownTabs = order.filter((tab) => isActivityEnabled(context, tab));
-        const paneAttentionScopes = groupPaneAttentionScopes(context);
+        const layout = context.uiLayout.value.layout;
+        const order = orderMainTabs(layout?.mainTabOrder, context.activities);
+        const enabledActivities = layout?.enabledActivities;
+        const cachedShownTabs = shownTabsByOrder.get(order);
+        const shownTabs =
+            cachedShownTabs && cachedShownTabs.enabledActivities === enabledActivities
+                ? cachedShownTabs.tabs
+                : order.filter((tab) => isActivityEnabled(context, tab));
+        if (shownTabs !== cachedShownTabs?.tabs) {
+            shownTabsByOrder.set(order, {
+                enabledActivities,
+                tabs: shownTabs,
+            });
+        }
+        const pendingActivityIds = context.plugins.value.pendingActivityIds;
+        const paneAttentionScopes = shownTabs.some((tab) => {
+            return !!tab.findShownPaneAttentions && !pendingActivityIds.includes(tab.id);
+        })
+            ? groupPaneAttentionScopes(context)
+            : undefined;
         function renderVisibilityMenu() {
             return renderMenuItemEntries(
                 listActivityToggles({
@@ -321,21 +354,24 @@ export const VirMainTabs = defineAppElement<{
                               ? previousRect.bottom
                               : previousRect.right
                           : 0;
-                    updateState({
-                        dropLine: isVertical
-                            ? {
-                                  left: 0,
-                                  top: edge - hostRect.top - dropLineThicknessPx / 2,
-                                  width: hostRect.width,
-                                  height: dropLineThicknessPx,
-                              }
-                            : {
-                                  left: edge - hostRect.left - dropLineThicknessPx / 2,
-                                  top: 0,
-                                  width: dropLineThicknessPx,
-                                  height: hostRect.height,
-                              },
-                    });
+                    const nextDropLine = isVertical
+                        ? {
+                              left: 0,
+                              top: edge - hostRect.top - dropLineThicknessPx / 2,
+                              width: hostRect.width,
+                              height: dropLineThicknessPx,
+                          }
+                        : {
+                              left: edge - hostRect.left - dropLineThicknessPx / 2,
+                              top: 0,
+                              width: dropLineThicknessPx,
+                              height: hostRect.height,
+                          };
+                    if (!check.deepEquals(host.instanceState.dropLine, nextDropLine)) {
+                        updateState({
+                            dropLine: nextDropLine,
+                        });
+                    }
                 },
                 onEnd(endEvent) {
                     updateState({
@@ -345,13 +381,13 @@ export const VirMainTabs = defineAppElement<{
                         return;
                     }
                     const insertIndex = findInsertIndex(endEvent);
-                    const reorderedShown = shownTabs
+                    const reordered = shownTabs
                         .filter((tab) => tab !== draggedTab)
                         .toSpliced(insertIndex, 0, draggedTab);
                     context.uiLayout.setActivityBar({
                         order: [
-                            ...reorderedShown,
-                            ...order.filter((tab) => !reorderedShown.includes(tab)),
+                            ...reordered,
+                            ...order.filter((tab) => !shownTabs.includes(tab)),
                         ].map((tab) => tab.id),
                     });
                 },
@@ -361,15 +397,7 @@ export const VirMainTabs = defineAppElement<{
         const dropLine = state.dropLine;
 
         return html`
-            ${isVertical
-                ? html`
-                      <div class="brand-mark">
-                          <${ViraIcon.assign({
-                              icon: brandMarkIcon,
-                          })}></${ViraIcon}>
-                      </div>
-                  `
-                : nothing}
+            ${isVertical ? brandMark : nothing}
             <div
                 class="tabs"
                 role="tablist"
@@ -382,11 +410,7 @@ export const VirMainTabs = defineAppElement<{
                     event.preventDefault();
                 })}
             >
-                <${ViraMenuTrigger.assign({
-                    trigger: PopoverTrigger.ContextMenu,
-                    popoverAnchor: PopoverAnchor.Mouse,
-                    popoverOffset: sidebarContextMenuOffset,
-                })}
+                <${mainTabMenuTrigger}
                     ${listen(ViraMenuTrigger.events.openChange, (event) => {
                         if (event.target === event.currentTarget) {
                             updateState({
@@ -401,20 +425,22 @@ export const VirMainTabs = defineAppElement<{
                                 context,
                                 state: context.activityStates[tab.id],
                             });
-                            const isPending = context.plugins.value.pendingActivityIds.includes(
-                                tab.id,
-                            );
+                            const isPending = pendingActivityIds.includes(tab.id);
                             const label =
                                 count == undefined ? tab.label : `${tab.label} (${count})`;
                             const attention =
                                 isPending || !tab.findShownPaneAttentions
                                     ? undefined
                                     : paneAttentionPriority.find((candidate) => {
-                                          return paneAttentionScopes?.[candidate]?.some((scope) => {
-                                              return tab
-                                                  .findShownPaneAttentions?.(scope)
-                                                  .includes(candidate);
-                                          });
+                                          const scopes = paneAttentionScopes?.[candidate];
+                                          return (
+                                              !!scopes &&
+                                              [...scopes].some((scope) => {
+                                                  return tab
+                                                      .findShownPaneAttentions?.(scope)
+                                                      .includes(candidate);
+                                              })
+                                          );
                                       });
                             return {
                                 label: isPending
@@ -429,7 +455,7 @@ export const VirMainTabs = defineAppElement<{
                                       `
                                     : label,
                                 icon: isPending
-                                    ? createSizedIcon(LucideTriangleExclamationPointIcon, 14)
+                                    ? pendingActivityIcon
                                     : attention && attentionIcons[attention],
                                 paths: {
                                     path: tab.id,

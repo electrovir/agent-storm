@@ -263,8 +263,11 @@ export const VirOnboardingModal = defineAppElement<{
                     repoPaths: added.repos.map((repo) => repo.path),
                     folderPath: '',
                 });
-                await inputs.context.folderData.refresh();
-                return await fetchApi(onboardingEndpoint, HttpMethod.Get);
+                const [updatedStatus] = await Promise.all([
+                    fetchApi(onboardingEndpoint, HttpMethod.Get),
+                    inputs.context.folderData.refresh(),
+                ]);
+                return updatedStatus;
             });
         }
 

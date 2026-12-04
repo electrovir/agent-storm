@@ -428,11 +428,8 @@ export const VirApp = defineAppElement()({
                 isSettingsOpen: state.isSettingsOpen,
             })}></${VirAppModals}>
             <${VirNotificationToasts.assign({
-                notifications: isMobile
-                    ? state.notifications.value.filter((notification) => {
-                          return !notification.isPersistent;
-                      })
-                    : state.notifications.value,
+                notifications: state.notifications.value,
+                shouldHidePersistent: isMobile,
             })}
                 ${listen(VirNotificationToasts.events.open, (event) => {
                     dismissNotifications(state.notifications, [
