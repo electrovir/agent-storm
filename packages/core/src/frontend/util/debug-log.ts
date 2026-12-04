@@ -1,6 +1,6 @@
 import {TimedDebugLogEvent, type clientDebugLogRequestShape} from '@agent-storm/common';
 import {createArray, randomString, wrapInTry} from '@augment-vir/common';
-import {convertDuration, getNowInUtcTimezone, toUtcIsoString, type AnyDuration} from 'date-vir';
+import {convertDuration, createUtcIsoString, type AnyDuration} from 'date-vir';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 
 const windowId = randomString(8);
@@ -12,6 +12,8 @@ const pending: {
         event: string;
         details: unknown;
     }>;
+    /** Reused by entries logged in the same millisecond, so the ISO string is built once. */
+    lastLogTime: Readonly<{atMs: number; isoString: string}> | undefined;
     isSendScheduled: boolean;
     /** Follows the `enableDebugLogs` setting. */
     isEnabled: boolean;
@@ -21,6 +23,7 @@ const pending: {
         | undefined;
 } = {
     entries: [],
+    lastLogTime: undefined,
     isSendScheduled: false,
     isEnabled: false,
     send: undefined,
@@ -55,7 +58,7 @@ const freezeTrail: {
     hasStarted: boolean;
     trail: typeof freezeTrailShape.runtimeType;
     /** Other windows' trails this page already reported. */
-    reportedKeys: string[];
+    reportedKeys: Set<string>;
     /** `Date.now()` of this window's last trail write. */
     savedAt: number;
 } = {
@@ -65,7 +68,7 @@ const freezeTrail: {
         isVisible: false,
         entries: [],
     },
-    reportedKeys: [],
+    reportedKeys: new Set(),
     savedAt: 0,
 };
 
@@ -163,7 +166,7 @@ function reportStaleFreezeTrails() {
  * leftover trail slows down every `localStorage` write in Safari.
  */
 const hiddenFreezeTrailStaleness = {
-    minutes: 10,
+    milliseconds: 10 * 60_000,
 } as const satisfies AnyDuration;
 
 function readStaleFreezeTrails() {
@@ -174,7 +177,7 @@ function readStaleFreezeTrails() {
                 !!key &&
                 key.startsWith(freezeTrailKeyPrefix) &&
                 key !== ownFreezeTrailKey &&
-                !freezeTrail.reportedKeys.includes(key)
+                !freezeTrail.reportedKeys.has(key)
             );
         })
         .forEach((key) => {
@@ -189,25 +192,13 @@ function readStaleFreezeTrails() {
                 return;
             }
             const silentMilliseconds = now - trail.aliveAt;
-            if (
-                !trail.isVisible &&
-                silentMilliseconds >=
-                    convertDuration(hiddenFreezeTrailStaleness, {
-                        milliseconds: true,
-                    }).milliseconds
-            ) {
+            if (!trail.isVisible && silentMilliseconds >= hiddenFreezeTrailStaleness.milliseconds) {
                 globalThis.localStorage.removeItem(key);
                 return;
-            } else if (
-                !trail.isVisible ||
-                silentMilliseconds <
-                    convertDuration(freezeTrailStaleness, {
-                        milliseconds: true,
-                    }).milliseconds
-            ) {
+            } else if (!trail.isVisible || silentMilliseconds < freezeTrailStaleness.milliseconds) {
                 return;
             }
-            freezeTrail.reportedKeys.push(key);
+            freezeTrail.reportedKeys.add(key);
             globalThis.localStorage.removeItem(key);
             const lastAt = trail.entries.at(-1)?.at ?? trail.aliveAt;
             logDebug('freeze trail', {
@@ -430,8 +421,15 @@ export function logDebug(event: string, details: unknown) {
     if (!pending.isEnabled) {
         return;
     }
+    const loggedAt = Date.now();
+    if (pending.lastLogTime?.atMs !== loggedAt) {
+        pending.lastLogTime = {
+            atMs: loggedAt,
+            isoString: createUtcIsoString(loggedAt),
+        };
+    }
     pending.entries.push({
-        at: toUtcIsoString(getNowInUtcTimezone()),
+        at: pending.lastLogTime.isoString,
         event,
         details,
     });

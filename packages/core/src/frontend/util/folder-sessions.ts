@@ -7,7 +7,8 @@ import {
     sessionListEndpoint,
     sessionRenameEndpoint,
 } from '@agent-storm/common';
-import {extractErrorMessage, mapEnumToObject, PromiseQueue} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {extractErrorMessage, filterMap, mapEnumToObject, PromiseQueue} from '@augment-vir/common';
 import {type EndpointRequestType, HttpMethod} from '@rest-vir/api';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
@@ -36,13 +37,10 @@ export function createFolderSessions({
          */
         sessions: FolderSessions | undefined;
         error: string | undefined;
-        /** Live sessions already checked or waiting for a reload to finish. */
-        reloadedSessionIds: ReadonlyArray<string>;
     }>({
         defaultValue: {
             sessions: undefined,
             error: undefined,
-            reloadedSessionIds: [],
         },
     });
     const writeQueue = new PromiseQueue();
@@ -53,12 +51,15 @@ export function createFolderSessions({
             | {
                   all: FolderSessions;
                   idsByKind: Readonly<Record<PaneKind, ReadonlySet<string>>>;
+                  lastKnownStatuses: ReadonlyArray<Readonly<PaneSessionStatus>> | undefined;
               }
             | undefined;
         updateOrder: number;
         lastAppliedOrder: number;
         /** Pane group renders reuse each folder poll's status array. */
         lastDiscoveryStatuses: ReadonlyArray<Readonly<PaneSessionStatus>> | undefined;
+        /** Live sessions already checked or waiting for a reload to finish. */
+        reloadedSessionIds: ReadonlySet<string>;
         /** Watch mode's tab, which every pane group of the folder lists whatever its scope. */
         watchSessionId: string;
     } = {
@@ -66,6 +67,7 @@ export function createFolderSessions({
         updateOrder: 0,
         lastAppliedOrder: 0,
         lastDiscoveryStatuses: undefined,
+        reloadedSessionIds: new Set(),
         watchSessionId: '',
     };
 
@@ -93,7 +95,11 @@ export function createFolderSessions({
         });
     }
 
-    async function applySessions(request: Promise<FolderSessions>, reloadOrder?: number) {
+    async function applySessions(
+        request: Promise<FolderSessions>,
+        reloadOrder?: number,
+        discoveredSessionIds?: ReadonlyArray<string>,
+    ) {
         try {
             const allSessions = await request;
             const sessions = filterToScope(allSessions);
@@ -106,6 +112,7 @@ export function createFolderSessions({
                 idsByKind: mapEnumToObject(PaneKind, (kind) => {
                     return new Set(allSessions[kind].map(({id}) => id));
                 }),
+                lastKnownStatuses: undefined,
             };
             update({
                 sessions,
@@ -113,6 +120,14 @@ export function createFolderSessions({
             });
             return sessions;
         } catch (error) {
+            if (discoveredSessionIds?.length) {
+                const failedIds = new Set(discoveredSessionIds);
+                folderWide.reloadedSessionIds = new Set(
+                    [
+                        ...folderWide.reloadedSessionIds,
+                    ].filter((sessionId) => !failedIds.has(sessionId)),
+                );
+            }
             if (reloadOrder == undefined || reloadOrder >= folderWide.lastAppliedOrder) {
                 reportError(error);
             }
@@ -120,7 +135,7 @@ export function createFolderSessions({
         }
     }
 
-    function reload() {
+    function reload(discoveredSessionIds?: ReadonlyArray<string>) {
         const reloadOrder = ++folderWide.updateOrder;
         return applySessions(
             fetchApi(sessionListEndpoint, HttpMethod.Post, {
@@ -129,6 +144,7 @@ export function createFolderSessions({
                 },
             }),
             reloadOrder,
+            discoveredSessionIds,
         );
     }
 
@@ -155,42 +171,42 @@ export function createFolderSessions({
                     });
                 }
             }
-            if (!sessions || folderWide.lastDiscoveryStatuses === sessionStatuses) {
+            if (
+                !sessions ||
+                folderWide.lastDiscoveryStatuses === sessionStatuses ||
+                sessions.lastKnownStatuses === sessionStatuses
+            ) {
                 return;
             }
-            const {reloadedSessionIds} = observable.value;
             /**
              * A tab the server opened on its own, like watch mode's, appears as a live session
              * first.
              */
-            const unlistedSessionIds = sessionStatuses
-                .filter(({kind, sessionId}) => {
-                    return (
-                        !!sessionId &&
-                        !sessions.idsByKind[kind].has(sessionId) &&
-                        !reloadedSessionIds.includes(sessionId)
-                    );
-                })
-                .map(({sessionId}) => sessionId);
+            const missingSessionIds = filterMap(
+                sessionStatuses,
+                ({kind, sessionId}) => {
+                    return sessionId && !sessions.idsByKind[kind].has(sessionId)
+                        ? sessionId
+                        : undefined;
+                },
+                check.isDefined,
+            );
+            if (!missingSessionIds.length) {
+                sessions.lastKnownStatuses = sessionStatuses;
+                return;
+            }
+            const unlistedSessionIds = missingSessionIds.filter((sessionId) => {
+                return !folderWide.reloadedSessionIds.has(sessionId);
+            });
             if (!unlistedSessionIds.length) {
                 return;
             }
             folderWide.lastDiscoveryStatuses = sessionStatuses;
-            update({
-                reloadedSessionIds: [
-                    ...reloadedSessionIds,
-                    ...unlistedSessionIds,
-                ],
-            });
-            void reload().then((updatedSessions) => {
-                if (!updatedSessions) {
-                    update({
-                        reloadedSessionIds: observable.value.reloadedSessionIds.filter(
-                            (sessionId) => !unlistedSessionIds.includes(sessionId),
-                        ),
-                    });
-                }
-            });
+            folderWide.reloadedSessionIds = new Set([
+                ...folderWide.reloadedSessionIds,
+                ...unlistedSessionIds,
+            ]);
+            void reload(unlistedSessionIds);
         },
         create(kind: PaneKind) {
             return writeQueue.add(() => {

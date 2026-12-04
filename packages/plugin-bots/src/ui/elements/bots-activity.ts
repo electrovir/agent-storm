@@ -1,5 +1,9 @@
-import {defineActivity, PaneAttention, ScreenSize} from '@agent-storm/core/frontend';
-import {getEnumValues} from '@augment-vir/common';
+import {
+    defineActivity,
+    noPaneAttentions,
+    paneAttentionPriority,
+    ScreenSize,
+} from '@agent-storm/core/frontend';
 import {html} from 'element-vir';
 import {botsPluginId, isBotsScope} from '../../bots-api.js';
 import {botsMemory} from '../../util/bots-memory.js';
@@ -39,7 +43,7 @@ export const botsActivity = defineActivity({
         `;
     },
     findShownPaneAttentions(scope) {
-        return isBotsScope(scope) ? getEnumValues(PaneAttention) : [];
+        return isBotsScope(scope) ? paneAttentionPriority : noPaneAttentions;
     },
     /** The questions waiting on the user. */
     findCount({state}) {

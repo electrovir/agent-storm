@@ -94,6 +94,115 @@ describe(createFolderData.name, () => {
         }
     });
 
+    it('shares a pending settings read across a listing that uses cached settings', async () => {
+        const originalFetch = client.fetchOverride;
+        const originalSnapshot = localStorageClient.sidebarSnapshot.read();
+        const initialized = new DeferredPromise<undefined>();
+        const cachedListing = new DeferredPromise<Response>();
+        const settingsRequested = new DeferredPromise<undefined>();
+        const releaseSettings = new DeferredPromise<undefined>();
+        const listings = [
+            Response.json(
+                createListing({
+                    folderPath: '/initial',
+                    settingsRevision: 1,
+                    accountSettingsRevision: 1,
+                }),
+            ),
+            cachedListing.promise,
+            ...[
+                '/newer',
+                '/latest',
+            ].map((folderPath) => {
+                return Response.json(
+                    createListing({
+                        folderPath,
+                        settingsRevision: 1,
+                        accountSettingsRevision: 2,
+                    }),
+                );
+            }),
+        ];
+        let folderReads = 0;
+        let settingsReads = 0;
+        client.fetchOverride = (_url, _request, {path}) => {
+            if (path === foldersEndpoint.path) {
+                const listing = listings[folderReads++];
+                assert.isDefined(listing);
+                return listing;
+            } else if (path === updateCheckEndpoint.path) {
+                return Response.json(
+                    updateCheckEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok]
+                        .responseData.default,
+                );
+            } else {
+                assert.strictEquals(path, settingsEndpoint.path);
+                if (++settingsReads === 1) {
+                    return Response.json({
+                        ...settingsShape.default,
+                        onlyShowRecent: false,
+                    });
+                } else {
+                    settingsRequested.resolve(undefined);
+                    return releaseSettings.promise.then(() => {
+                        return Response.json({
+                            ...settingsShape.default,
+                            onlyShowRecent: true,
+                        });
+                    });
+                }
+            }
+        };
+        const folderData = createFolderData();
+        const stopListening = folderData.listen(false, () => {
+            initialized.resolve(undefined);
+        });
+        try {
+            await initialized.promise;
+            stopListening();
+            const cachedRefresh = folderData.refresh();
+            const newerRefresh = folderData.refresh();
+            await settingsRequested.promise;
+            cachedListing.resolve(
+                Response.json(
+                    createListing({
+                        folderPath: '/cached',
+                        settingsRevision: 1,
+                        accountSettingsRevision: 1,
+                    }),
+                ),
+            );
+            await cachedRefresh;
+
+            const latestRefresh = folderData.refresh();
+            await wait({
+                milliseconds: 1,
+            });
+            releaseSettings.resolve(undefined);
+            await Promise.all([
+                newerRefresh,
+                latestRefresh,
+            ]);
+
+            assert.deepEquals(
+                {
+                    settingsReads,
+                    paths: [...folderData.value.folderInfo.keys()],
+                    onlyShowRecent: folderData.value.live?.settings.onlyShowRecent,
+                },
+                {
+                    settingsReads: 2,
+                    paths: ['/latest'],
+                    onlyShowRecent: true,
+                },
+            );
+        } finally {
+            folderData.destroy();
+            client.fetchOverride = originalFetch;
+            localStorageClient.sidebarSnapshot.write(originalSnapshot);
+        }
+    });
+
     it('keeps the newer folder snapshot when an older settings request finishes late', async () => {
         const originalFetch = client.fetchOverride;
         const originalSnapshot = localStorageClient.sidebarSnapshot.read();

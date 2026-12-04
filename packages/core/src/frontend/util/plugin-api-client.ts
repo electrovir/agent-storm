@@ -7,7 +7,7 @@ import {
     type PluginCallResponse,
     type PluginEventData,
 } from '@agent-storm/common';
-import {extractErrorMessage, log, wait} from '@augment-vir/common';
+import {extractErrorMessage, getOrSetFromMap, log, wait} from '@augment-vir/common';
 import {HttpMethod, type ClientWebSocket} from '@rest-vir/api';
 import {type AnyDuration} from 'date-vir';
 import {assertValidShape} from 'object-shape-tester';
@@ -26,7 +26,7 @@ type PluginEventsSocket = ClientWebSocket<typeof pluginEventsWebSocket>;
 
 /** The one events socket every plugin's listeners share, open only while any listener is. */
 const pluginEvents: {
-    listeners: ReadonlyArray<PluginEventListener>;
+    listenersByPlugin: Map<string, Map<string, ReadonlyArray<PluginEventListener['callback']>>>;
     socket: Promise<PluginEventsSocket | undefined> | undefined;
     /** Run each time the socket opens again after having been closed. */
     reconnectListeners: ReadonlyArray<() => void>;
@@ -35,15 +35,15 @@ const pluginEvents: {
     connectionCount: number;
     /** `Date.now()` of the current socket's last message, or of its connection attempt. */
     lastMessageAt: number;
-    hasSilenceCheck: boolean;
+    silenceCheckTimer: ReturnType<typeof setInterval> | undefined;
 } = {
-    listeners: [],
+    listenersByPlugin: new Map(),
     socket: undefined,
     reconnectListeners: [],
     hasConnected: false,
     connectionCount: 0,
     lastMessageAt: 0,
-    hasSilenceCheck: false,
+    silenceCheckTimer: undefined,
 };
 
 /** Several missed server heartbeats in a row. */
@@ -55,7 +55,6 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
     pluginEvents.connectionCount += 1;
     const connection = pluginEvents.connectionCount;
     pluginEvents.lastMessageAt = Date.now();
-    startSilenceCheck();
     function isCurrent() {
         return connection === pluginEvents.connectionCount;
     }
@@ -63,7 +62,7 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
         const csrfToken = await ensureLoggedIn();
         if (!isCurrent()) {
             return undefined;
-        } else if (!pluginEvents.listeners.length) {
+        } else if (!pluginEvents.listenersByPlugin.size) {
             pluginEvents.socket = undefined;
             return undefined;
         }
@@ -77,14 +76,10 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
                         return;
                     }
                     pluginEvents.lastMessageAt = Date.now();
-                    pluginEvents.listeners
-                        .filter((listener) => {
-                            return (
-                                listener.pluginId === message.pluginId &&
-                                listener.event === message.event
-                            );
-                        })
-                        .forEach((listener) => listener.callback(message.data));
+                    pluginEvents.listenersByPlugin
+                        .get(message.pluginId)
+                        ?.get(message.event)
+                        ?.forEach((callback) => callback(message.data));
                 },
                 async close() {
                     if (!isCurrent()) {
@@ -119,7 +114,7 @@ async function reconnectPluginEvents() {
     await wait({
         seconds: 2,
     });
-    if (pluginEvents.listeners.length && !pluginEvents.socket) {
+    if (pluginEvents.listenersByPlugin.size && !pluginEvents.socket) {
         pluginEvents.socket = connectPluginEvents();
     }
 }
@@ -129,20 +124,10 @@ async function reconnectPluginEvents() {
  * and until it does the page gets no events and never reconnects. The server's heartbeat keeps a
  * working socket from going this quiet, so silence means the socket is gone.
  */
-function startSilenceCheck() {
-    if (pluginEvents.hasSilenceCheck) {
-        return;
-    }
-    pluginEvents.hasSilenceCheck = true;
-    setInterval(() => {
-        void replaceSilentSocket();
-    }, pluginEventsHeartbeatInterval.milliseconds);
-}
-
 async function replaceSilentSocket() {
     const silentSocket = pluginEvents.socket;
     if (
-        !pluginEvents.listeners.length ||
+        !pluginEvents.listenersByPlugin.size ||
         !silentSocket ||
         Date.now() - pluginEvents.lastMessageAt < silentSocketLimit.milliseconds
     ) {
@@ -153,23 +138,47 @@ async function replaceSilentSocket() {
     await (await silentSocket)?.close();
 }
 
-async function addPluginEventListener(listener: PluginEventListener) {
-    pluginEvents.listeners = [
-        ...pluginEvents.listeners,
-        listener,
-    ];
+async function addPluginEventListener({pluginId, event, callback}: PluginEventListener) {
+    const listenersByEvent = getOrSetFromMap(
+        pluginEvents.listenersByPlugin,
+        pluginId,
+        () => new Map(),
+    );
+    listenersByEvent.set(event, [
+        ...(listenersByEvent.get(event) || []),
+        callback,
+    ]);
     pluginEvents.socket ||= connectPluginEvents();
+    pluginEvents.silenceCheckTimer ??= setInterval(() => {
+        void replaceSilentSocket();
+    }, pluginEventsHeartbeatInterval.milliseconds);
     await pluginEvents.socket;
 }
 
-async function removePluginEventListener(listener: PluginEventListener) {
-    pluginEvents.listeners = pluginEvents.listeners.filter((entry) => entry !== listener);
+async function removePluginEventListener({pluginId, event, callback}: PluginEventListener) {
+    const listenersByEvent = pluginEvents.listenersByPlugin.get(pluginId);
+    if (listenersByEvent) {
+        const remaining = listenersByEvent.get(event)?.filter((entry) => entry !== callback);
+        if (remaining?.length) {
+            listenersByEvent.set(event, remaining);
+        } else {
+            listenersByEvent.delete(event);
+            if (!listenersByEvent.size) {
+                pluginEvents.listenersByPlugin.delete(pluginId);
+            }
+        }
+    }
+    if (pluginEvents.listenersByPlugin.size) {
+        return;
+    }
+    clearInterval(pluginEvents.silenceCheckTimer);
+    pluginEvents.silenceCheckTimer = undefined;
     const socketPromise = pluginEvents.socket;
-    if (pluginEvents.listeners.length || !socketPromise) {
+    if (!socketPromise) {
         return;
     }
     const socket = await socketPromise;
-    if (!pluginEvents.listeners.length && pluginEvents.socket === socketPromise) {
+    if (!pluginEvents.listenersByPlugin.size && pluginEvents.socket === socketPromise) {
         pluginEvents.socket = undefined;
         await socket?.close();
     }

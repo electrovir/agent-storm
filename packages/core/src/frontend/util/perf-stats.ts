@@ -1,4 +1,5 @@
 import {type ClientFreezeRequest, type PerfTiming} from '@agent-storm/common';
+import {mapEnumToObject} from '@augment-vir/common';
 
 /** What the page sends this worker every second while its main thread is running. */
 export type FreezeWatchdogPing = Readonly<{
@@ -16,12 +17,18 @@ export enum PerfCategory {
     Stall = 'stall',
 }
 
+function createPerfWindow() {
+    return mapEnumToObject(PerfCategory, () => {
+        return new Map<string, PerfTiming>();
+    });
+}
+
 /**
  * Mutated in place: renders are recorded on every element update, so a render loop would otherwise
  * copy these maps thousands of times a second, which is the very slowdown being measured.
  */
 const currentWindow = {
-    timings: new Map<PerfCategory, Map<string, PerfTiming>>(),
+    timings: createPerfWindow(),
 };
 
 /** Adds one timed run of `name` to the current window. */
@@ -34,8 +41,7 @@ export function recordPerf({
     name: string;
     milliseconds: number;
 }>) {
-    const byName = currentWindow.timings.get(category) || new Map<string, PerfTiming>();
-    currentWindow.timings.set(category, byName);
+    const byName = currentWindow.timings[category];
     const existing = byName.get(name);
     byName.set(name, {
         name,
@@ -45,10 +51,12 @@ export function recordPerf({
     });
 }
 
-function createCategoryReader(timings: ReadonlyMap<PerfCategory, ReadonlyMap<string, PerfTiming>>) {
+function createCategoryReader(
+    timings: Readonly<Record<PerfCategory, ReadonlyMap<string, PerfTiming>>>,
+) {
     return function readCategory(category: PerfCategory) {
         return [
-            ...(timings.get(category)?.values() || []),
+            ...timings[category].values(),
         ];
     };
 }
@@ -61,6 +69,6 @@ export function peekPerfWindow() {
 /** Same as {@link peekPerfWindow}, but also starts a new window. */
 export function takePerfWindow() {
     const taken = currentWindow.timings;
-    currentWindow.timings = new Map();
+    currentWindow.timings = createPerfWindow();
     return createCategoryReader(taken);
 }

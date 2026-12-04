@@ -1,4 +1,5 @@
 import {clientPerfEndpoint, type PerfTiming} from '@agent-storm/common';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {fetchApi} from './api-client.js';
@@ -24,11 +25,10 @@ const listedEntryCount = 15;
 
 /** Counts elements inside every shadow root too, which `querySelectorAll` alone skips. */
 function countElements(root: Readonly<Document | ShadowRoot>): number /* recursive */ {
-    return [
-        ...root.querySelectorAll('*'),
-    ].reduce((count, element) => {
-        return count + 1 + (element.shadowRoot ? countElements(element.shadowRoot) : 0);
-    }, 0);
+    const elements = root.querySelectorAll('*');
+    return [...elements].reduce((count, {shadowRoot}) => {
+        return shadowRoot ? count + countElements(shadowRoot) : count;
+    }, elements.length);
 }
 
 function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
@@ -40,31 +40,46 @@ function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
 }
 
 /** Sums timings with the same name, across the windows they came from. */
-function mergeTimings(timings: ReadonlyArray<Readonly<PerfTiming>>) {
+function mergeTimings({
+    previous,
+    current,
+}: Readonly<{
+    previous: ReadonlyArray<Readonly<PerfTiming>>;
+    current: ReadonlyArray<Readonly<PerfTiming>>;
+}>) {
+    if (!previous.length || !current.length) {
+        return previous.length ? previous : current;
+    }
+    const previousByName = previous.reduce((byName, timing) => {
+        return byName.set(timing.name, timing);
+    }, new Map<string, Readonly<PerfTiming>>());
+    const merged = current.reduce((byName, timing) => {
+        const existing = byName.get(timing.name);
+        if (!existing) {
+            return byName.set(timing.name, timing);
+        }
+        return byName.set(timing.name, {
+            name: timing.name,
+            count: existing.count + timing.count,
+            totalMilliseconds: (existing.totalMilliseconds || 0) + timing.totalMilliseconds,
+            maxMilliseconds: Math.max(existing.maxMilliseconds || 0, timing.maxMilliseconds),
+        });
+    }, previousByName);
     return [
-        ...timings
-            .reduce((merged, timing) => {
-                const existing = merged.get(timing.name);
-                return merged.set(timing.name, {
-                    name: timing.name,
-                    count: (existing?.count || 0) + timing.count,
-                    totalMilliseconds:
-                        (existing?.totalMilliseconds || 0) + timing.totalMilliseconds,
-                    maxMilliseconds: Math.max(
-                        existing?.maxMilliseconds || 0,
-                        timing.maxMilliseconds,
-                    ),
-                });
-            }, new Map<string, PerfTiming>())
-            .values(),
+        ...merged.values(),
     ];
 }
 
+/** The sorted result per timings array, so the same array is never sorted twice. */
+const slowestByTimings = new WeakMap<ReadonlyArray<Readonly<PerfTiming>>, PerfTiming[]>();
+
 function listSlowest(timings: ReadonlyArray<Readonly<PerfTiming>>) {
-    return timings
-        .toSorted((first, second) => second.totalMilliseconds - first.totalMilliseconds)
-        .slice(0, listedEntryCount)
-        .map(roundTiming);
+    return getOrSetFromMap(slowestByTimings, timings, () => {
+        return timings
+            .toSorted((first, second) => second.totalMilliseconds - first.totalMilliseconds)
+            .slice(0, listedEntryCount)
+            .map(roundTiming);
+    });
 }
 
 /**
@@ -116,6 +131,7 @@ export function installClientPerfLog() {
     ).milliseconds;
     const tracking: {
         lastStallCheckAt: number;
+        stallCheckTimer: ReturnType<typeof globalThis.setInterval> | undefined;
         windowStartedAt: number;
         quietWindowCount: number;
         /** The last finished window, so a freeze report covers more than the current one. */
@@ -123,6 +139,7 @@ export function installClientPerfLog() {
         previousRequests: ReadonlyArray<PerfTiming>;
     } = {
         lastStallCheckAt: performance.now(),
+        stallCheckTimer: undefined,
         windowStartedAt: performance.now(),
         quietWindowCount: 0,
         previousRenders: [],
@@ -138,10 +155,10 @@ export function installClientPerfLog() {
 
     function pingWatchdog() {
         const readCategory = peekPerfWindow();
-        const renders = mergeTimings([
-            ...tracking.previousRenders,
-            ...readCategory(PerfCategory.Render),
-        ]);
+        const renders = mergeTimings({
+            previous: tracking.previousRenders,
+            current: readCategory(PerfCategory.Render),
+        });
         watchdog.postMessage({
             isVisible: document.visibilityState === 'visible',
             backendUrl: getBackendBaseUrl(),
@@ -151,10 +168,10 @@ export function installClientPerfLog() {
                 totalRenderCount: renders.reduce((sum, render) => sum + render.count, 0),
                 renders: listSlowest(renders),
                 requests: listSlowest(
-                    mergeTimings([
-                        ...tracking.previousRequests,
-                        ...readCategory(PerfCategory.Request),
-                    ]),
+                    mergeTimings({
+                        previous: tracking.previousRequests,
+                        current: readCategory(PerfCategory.Request),
+                    }),
                 ),
                 pageAgeSeconds: Math.round(performance.now() / 1000),
                 pageUrl: globalThis.location.href,
@@ -165,6 +182,7 @@ export function installClientPerfLog() {
     globalThis.addEventListener('visibilitychange', () => {
         /** Hidden windows have their timers throttled, which would read as stalls. */
         tracking.lastStallCheckAt = performance.now();
+        syncStallCheckTimer();
         pingWatchdog();
     });
     globalThis.setInterval(
@@ -179,22 +197,30 @@ export function installClientPerfLog() {
         ).milliseconds,
     );
 
-    globalThis.setInterval(() => {
-        const now = performance.now();
-        const blockedMilliseconds = now - tracking.lastStallCheckAt - stallCheckMilliseconds;
-        tracking.lastStallCheckAt = now;
-        if (
-            blockedMilliseconds >= stallMilliseconds &&
-            blockedMilliseconds < suspendedMilliseconds &&
-            document.visibilityState === 'visible'
-        ) {
-            recordPerf({
-                category: PerfCategory.Stall,
-                name: 'main thread',
-                milliseconds: blockedMilliseconds,
-            });
+    function syncStallCheckTimer() {
+        if (document.visibilityState !== 'visible') {
+            globalThis.clearInterval(tracking.stallCheckTimer);
+            tracking.stallCheckTimer = undefined;
+            return;
         }
-    }, stallCheckMilliseconds);
+        tracking.stallCheckTimer ??= globalThis.setInterval(() => {
+            const now = performance.now();
+            const blockedMilliseconds = now - tracking.lastStallCheckAt - stallCheckMilliseconds;
+            tracking.lastStallCheckAt = now;
+            if (
+                blockedMilliseconds >= stallMilliseconds &&
+                blockedMilliseconds < suspendedMilliseconds &&
+                document.visibilityState === 'visible'
+            ) {
+                recordPerf({
+                    category: PerfCategory.Stall,
+                    name: 'main thread',
+                    milliseconds: blockedMilliseconds,
+                });
+            }
+        }, stallCheckMilliseconds);
+    }
+    syncStallCheckTimer();
 
     globalThis.setInterval(
         () => {

@@ -9,7 +9,7 @@ import {
     type TabState,
 } from '@agent-storm/common';
 import {assertWrap} from '@augment-vir/assert';
-import {type PartialWithUndefined} from '@augment-vir/common';
+import {getEnumValues, type PartialWithUndefined} from '@augment-vir/common';
 import {type HtmlInterpolation, type ObservableBase} from 'element-vir';
 import {defineShape, type Shape} from 'object-shape-tester';
 import {type ViraIconSvg, type ViraMenuItemEntry, type ViraThemeClient} from 'vira';
@@ -559,6 +559,9 @@ export enum PaneAttention {
     Question = 'question',
     NewReply = 'newReply',
 }
+
+export const paneAttentionPriority = Object.freeze(getEnumValues(PaneAttention));
+export const noPaneAttentions = Object.freeze([]);
 
 /** Which end of its group a pane's default tab goes at. */
 export enum DefaultTabPosition {

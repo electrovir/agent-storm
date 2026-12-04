@@ -189,7 +189,54 @@ describe(createFolderSessions.name, () => {
         });
     });
 
-    it('retries a failed session discovery on the next folder poll', async () => {
+    it('checks the same live statuses again after the saved session list changes', async () => {
+        const originalFetch = client.fetchOverride;
+        client.fetchOverride = () => Response.json(initialSessions);
+        const folderSessions = createFolderSessions({
+            folder: '/repo',
+        });
+        try {
+            await folderSessions.reload();
+            const syncInput = {
+                sessionStatuses: [
+                    {
+                        kind: PaneKind.Shell,
+                        sessionId: 'original',
+                        status: PaneStatus.Idle,
+                    },
+                ],
+                watchSessionId: '',
+            };
+            folderSessions.sync(syncInput);
+
+            let sessionReads = 0;
+            client.fetchOverride = (_url, _request, {path}) => {
+                assert.strictEquals(path, sessionListEndpoint.path);
+                return Response.json(
+                    ++sessionReads === 1
+                        ? {
+                              [PaneKind.Shell]: [],
+                          }
+                        : initialSessions,
+                );
+            };
+            await folderSessions.reload();
+            const beforeDiscovery = folderSessions.value;
+            folderSessions.sync(syncInput);
+            assert.strictEquals(folderSessions.value, beforeDiscovery);
+            await waitUntil(() => {
+                return (
+                    sessionReads === 2 && !!folderSessions.value.sessions?.[PaneKind.Shell].length
+                );
+            });
+            assert.deepEquals(folderSessions.value.sessions, initialSessions);
+        } finally {
+            folderSessions.destroy();
+            client.fetchOverride = originalFetch;
+        }
+    });
+
+    it('retries a failed session discovery when a newer folder poll arrives as the error publishes', async () => {
         const newSession = {
             id: 'discovered',
             name: 'Discovered tab',
@@ -227,19 +274,27 @@ describe(createFolderSessions.name, () => {
                       })
                     : Response.json(updatedSessions);
             };
-            folderSessions.sync(syncInput);
-            folderSessions.sync(syncInput);
-            await waitUntil(() => !!folderSessions.value.error);
-            folderSessions.sync(syncInput);
-            const readsBeforeNextPoll = discoveryReads;
-
-            folderSessions.sync({
+            const newerStatuses = {
                 ...syncInput,
                 sessionStatuses: [
-                    liveStatus,
+                    {
+                        ...liveStatus,
+                        status: PaneStatus.Busy,
+                    },
                 ],
+            };
+            let readsBeforeNextPoll = 0;
+            const stopListening = folderSessions.listen(false, () => {
+                if (folderSessions.value.error) {
+                    folderSessions.sync(syncInput);
+                    readsBeforeNextPoll ||= discoveryReads;
+                    folderSessions.sync(newerStatuses);
+                }
             });
+            folderSessions.sync(syncInput);
+            folderSessions.sync(syncInput);
             await waitUntil(() => discoveryReads === 2 && !folderSessions.value.error);
+            stopListening();
             assert.deepEquals(
                 {
                     readsBeforeNextPoll,

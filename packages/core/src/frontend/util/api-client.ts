@@ -1,5 +1,6 @@
 import {agentStormService, clientDebugLogEndpoint, pluginCallEndpoint} from '@agent-storm/common';
-import {type BivariantFunction, HttpStatus} from '@augment-vir/common';
+import {assertWrap} from '@augment-vir/assert';
+import {type BivariantFunction, getOrSetFromMap, HttpStatus} from '@augment-vir/common';
 import {
     type ClientFetch,
     type DefinableHttpMethod,
@@ -24,13 +25,17 @@ import {getBackendBaseUrl} from './service-origin.js';
 const authFetch: ClientFetch = async (url, requestInit) => {
     const headers = new Headers(requestInit.headers);
     headers.set(csrfHeaderName, await ensureLoggedIn());
-    const response = await fetch(url, {
+    const pendingResponse = fetch(url, {
         ...requestInit,
         headers,
-    }).catch((error: unknown) => {
+    });
+    let response: Response;
+    try {
+        response = await pendingResponse;
+    } catch (error) {
         notifyBackendFailure();
         throw error;
-    });
+    }
     notifyBackendSuccess();
     return response;
 };
@@ -41,6 +46,12 @@ const authFetch: ClientFetch = async (url, requestInit) => {
  * the same client (and thus the same base URL derivation).
  */
 export const client = new RestVirClient(agentStormService, getBackendBaseUrl(), authFetch);
+
+/** The client's fetch methods per endpoint definition, so a call does not rebuild them. */
+const methodsByEndpoint = new WeakMap<
+    EndpointDefinition,
+    Partial<ReturnType<typeof client.fetch>>
+>();
 
 /** Unwraps the `Ok` response data and starts a fresh login check on `401`. */
 export async function fetchApi<
@@ -58,15 +69,17 @@ export async function fetchApi<
      * this endpoint's fetch with its own params is asserted once here. The signature above is what
      * callers are checked against.
      */
-    const runFetch = client.fetch(endpoint)[method] satisfies BivariantFunction<
+    const methods = getOrSetFromMap(methodsByEndpoint, endpoint, () => client.fetch(endpoint));
+    const runFetch = assertWrap.isDefined(methods[method]) satisfies BivariantFunction<
         any,
         Promise<unknown>
     > as (...fetchParams: typeof params) => Promise<EndpointFetchOutput<any, any, true>>;
     const startedAt = performance.now();
     const result = await runFetch(...params).finally(() => {
+        const name = `${method} ${endpoint.path}`;
         recordPerf({
             category: PerfCategory.Request,
-            name: `${method} ${endpoint.path}`,
+            name,
             milliseconds: performance.now() - startedAt,
         });
         /**
@@ -78,7 +91,7 @@ export async function fetchApi<
             endpoint.path !== clientDebugLogEndpoint.path
         ) {
             logRequestTiming({
-                name: `${method} ${endpoint.path}`,
+                name,
                 startedAt,
             });
         }
@@ -93,8 +106,8 @@ export async function fetchApi<
     throw new Error(`${method} ${endpoint.path} failed: ${String(errorOutput?.responseData)}`);
 }
 
-setDebugLogSender(async (requestData) => {
-    return await fetchApi(clientDebugLogEndpoint, HttpMethod.Post, {
+setDebugLogSender((requestData) => {
+    return fetchApi(clientDebugLogEndpoint, HttpMethod.Post, {
         requestData,
     });
 });

@@ -8,25 +8,22 @@ import {defineShape, enumShape, nullableShape} from 'object-shape-tester';
 
 export {botsPluginId} from '@agent-storm/common';
 
+const botScopePrefix = `${botsPluginId}:`;
+const botsConfigScopePrefix = `${botsPluginId}-config:`;
+
 /** The pane group a bot's shell and AI Chat tabs live in, as `VirPaneGroup`'s `scope`. */
 export function toBotScope(botId: string) {
-    return `${botsPluginId}:${botId}`;
+    return `${botScopePrefix}${botId}`;
 }
 
 /** The pane group scope of a repo's `agent-storm.config` review, before the repo has bots to show. */
 export function toBotsConfigScope(repoId: string) {
-    return `${botsPluginId}-config:${repoId}`;
+    return `${botsConfigScopePrefix}${repoId}`;
 }
 
 /** Whether a pane group's scope is one of the Bots activity's. */
 export function isBotsScope(scope: string | undefined) {
-    return (
-        !!scope &&
-        [
-            toBotScope(''),
-            toBotsConfigScope(''),
-        ].some((prefix) => scope.startsWith(prefix))
-    );
+    return !!scope && (scope.startsWith(botScopePrefix) || scope.startsWith(botsConfigScopePrefix));
 }
 
 /** The kind of a bots pane group's Bot tab: a bot's controls and history, or its repo's config. */

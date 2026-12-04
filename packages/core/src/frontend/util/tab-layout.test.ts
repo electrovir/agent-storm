@@ -14,6 +14,7 @@ import {
     createDefaultTabLayout,
     createTabLayout,
     findActiveTabId,
+    findMobileDisplayedTabId,
     findShownTabIdOfKind,
     findTabGroupId,
     isTabLayoutConsistent,
@@ -271,6 +272,40 @@ describe(closeTab.name, () => {
             },
         );
     });
+    it('keeps the surviving group attached when a nested split collapses', () => {
+        const start = createTwoGroups();
+        const nested = splitTab(start, {
+            tabId: 'b',
+            groupId: start.activeGroupId,
+            edge: SplitEdge.Bottom,
+        });
+        const layout = closeTab(nested, 'b');
+
+        assert.deepEquals(
+            {
+                groupTabs: listGroupTabs(layout),
+                activeTabId: findActiveTabId(layout),
+                sizes: layout.splits[layout.rootId]?.sizes,
+                isConsistent: isTabLayoutConsistent(layout),
+            },
+            {
+                groupTabs: [
+                    [
+                        'a',
+                    ],
+                    [
+                        'c',
+                    ],
+                ],
+                activeTabId: 'a',
+                sizes: [
+                    0.5,
+                    0.5,
+                ],
+                isConsistent: true,
+            },
+        );
+    });
 });
 
 describe(moveTab.name, () => {
@@ -479,6 +514,42 @@ describe(syncSessionTabs.name, () => {
             },
         );
     });
+    it('keeps a replacement in its surviving group when another group is farther right', () => {
+        const start = createTabLayout([
+            [
+                createTab('left'),
+            ],
+            [
+                {
+                    id: 'shell:old',
+                    kind: PaneKind.Shell,
+                },
+                createTab('middle'),
+            ],
+            [
+                createTab('right'),
+            ],
+        ]);
+        const updated = syncSessionTabs(start, {
+            kind: PaneKind.Shell,
+            sessionIds: [
+                'replacement',
+            ],
+        });
+
+        assert.deepEquals(listGroupTabs(updated), [
+            [
+                'left',
+            ],
+            [
+                'middle',
+                'shell:replacement',
+            ],
+            [
+                'right',
+            ],
+        ]);
+    });
     it('adds a session to its group without changing the tab the group shows', () => {
         const layout = syncSessionTabs(createFolderLayout(), {
             kind: PaneKind.Shell,
@@ -646,6 +717,44 @@ describe(syncSessionTabs.name, () => {
     });
 });
 
+describe(findShownTabIdOfKind.name, () => {
+    it('prefers the active tab, then shown tabs, then the first tab of the kind', () => {
+        const layout = createTabLayout([
+            [
+                {
+                    id: 'notes',
+                    kind: 'notes',
+                },
+                createTab('first-chat'),
+            ],
+            [
+                createTab('second-chat'),
+                {
+                    id: 'more-notes',
+                    kind: 'notes',
+                },
+            ],
+        ]);
+        assert.deepEquals(
+            {
+                active: findShownTabIdOfKind(
+                    selectTab(selectTab(layout, 'first-chat'), 'second-chat'),
+                    'chat',
+                ),
+                shownElsewhere: findShownTabIdOfKind(layout, 'chat'),
+                firstInOrder: findShownTabIdOfKind(selectTab(layout, 'more-notes'), 'chat'),
+                missing: findShownTabIdOfKind(layout, 'missing'),
+            },
+            {
+                active: 'second-chat',
+                shownElsewhere: 'second-chat',
+                firstInOrder: 'first-chat',
+                missing: undefined,
+            },
+        );
+    });
+});
+
 describe(showTabKind.name, () => {
     it('shows the session the user last looked at, and adds a missing tab of a kind', () => {
         const start = closeTab(selectTab(createFolderLayout(), 'chat2'), firstPaneId);
@@ -679,6 +788,35 @@ describe(showTabKind.name, () => {
                     ],
                 ],
             },
+        );
+    });
+});
+
+describe(findMobileDisplayedTabId.name, () => {
+    it('stops reading tab IDs after the first available match', () => {
+        const layout = selectTab(createTwoGroups(), 'c');
+        const lastGroup = assertWrap.isDefined(layout.groups[layout.activeGroupId]);
+        assert.strictEquals(
+            findMobileDisplayedTabId(
+                {
+                    ...layout,
+                    groups: {
+                        ...layout.groups,
+                        [layout.activeGroupId]: new Proxy(lastGroup, {
+                            get(group, property, receiver) {
+                                if (property === 'tabIds') {
+                                    throw new Error(
+                                        'Mobile fallback read tabs after finding an available tab.',
+                                    );
+                                }
+                                return Reflect.get(group, property, receiver);
+                            },
+                        }),
+                    },
+                },
+                (tabId) => tabId === 'a',
+            ),
+            'a',
         );
     });
 });

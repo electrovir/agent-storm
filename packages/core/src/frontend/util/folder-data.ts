@@ -51,9 +51,9 @@ function readOwnFrontendBuildId() {
 export type FolderDataObservable = ReturnType<typeof createFolderData>;
 
 /** The server re-checks for updates on its own schedule, so asking more often finds nothing new. */
-const updateCheckInterval: AnyDuration = {
-    minutes: 5,
-};
+const updateCheckInterval = {
+    milliseconds: 5 * 60_000,
+} as const satisfies AnyDuration;
 
 /**
  * Polls the server's folder list, settings, and update status for the whole app, so every sidebar
@@ -88,16 +88,7 @@ export function createFolderData() {
     let lastHandledRefresh = 0;
     let isDestroyed = false;
 
-    async function refreshUpdateStatus() {
-        const checkedAtMs = Date.now();
-        if (
-            checkedAtMs - fetched.updateCheckedAtMs <
-            convertDuration(updateCheckInterval, {
-                milliseconds: true,
-            }).milliseconds
-        ) {
-            return;
-        }
+    async function refreshUpdateStatus(checkedAtMs: number) {
         fetched.updateCheckedAtMs = checkedAtMs;
         const updateStatus = await fetchApi(updateCheckEndpoint, HttpMethod.Get).catch(
             () => undefined,
@@ -119,12 +110,9 @@ export function createFolderData() {
     }
 
     function readSettings(revision: string) {
-        if (pendingSettings?.revision !== revision) {
-            pendingSettings = undefined;
-        }
         if (fetched.settings?.revision === revision) {
             return fetched.settings.value;
-        } else if (pendingSettings) {
+        } else if (pendingSettings?.revision === revision) {
             return pendingSettings.response;
         }
         const response = fetchApi(settingsEndpoint, HttpMethod.Get).finally(() => {
@@ -150,7 +138,10 @@ export function createFolderData() {
         const refreshNumber = ++startedRefreshCount;
         try {
             const listingRead = fetchApi(foldersEndpoint, HttpMethod.Get);
-            void refreshUpdateStatus();
+            const checkedAtMs = Date.now();
+            if (checkedAtMs - fetched.updateCheckedAtMs >= updateCheckInterval.milliseconds) {
+                void refreshUpdateStatus(checkedAtMs);
+            }
             const listing = await listingRead;
             if (isStale(refreshNumber)) {
                 return;
@@ -163,7 +154,8 @@ export function createFolderData() {
                 return;
             }
             const revision = `${listing.settingsRevision}:${listing.accountSettingsRevision ?? ''}`;
-            const settings = await readSettings(revision);
+            const settingsRead = readSettings(revision);
+            const settings = check.isPromise(settingsRead) ? await settingsRead : settingsRead;
             if (isStale(refreshNumber)) {
                 return;
             }
@@ -181,32 +173,38 @@ export function createFolderData() {
             const isRepoListUnchanged =
                 check.isDefined(previousSnapshot) &&
                 check.deepEquals(previousSnapshot.repos, listing.repos);
-            const snapshot = {
-                folders: isFolderListUnchanged ? previousSnapshot.folders : listing.folders,
-                repos: isRepoListUnchanged ? previousSnapshot.repos : listing.repos,
-                settings,
-            };
+            const snapshot =
+                isFolderListUnchanged &&
+                isRepoListUnchanged &&
+                previousSnapshot.settings === settings
+                    ? previousSnapshot
+                    : {
+                          folders: isFolderListUnchanged
+                              ? previousSnapshot.folders
+                              : listing.folders,
+                          repos: isRepoListUnchanged ? previousSnapshot.repos : listing.repos,
+                          settings,
+                      };
             if (
-                !isFolderListUnchanged ||
-                !isRepoListUnchanged ||
-                !check.deepEquals(previousSnapshot, snapshot)
+                snapshot !== previousSnapshot &&
+                (!isFolderListUnchanged ||
+                    !isRepoListUnchanged ||
+                    !check.deepEquals(previousSnapshot, snapshot))
             ) {
                 localStorageClient.sidebarSnapshot.write(snapshot);
             }
             const folderInfo =
                 isFolderListUnchanged && previous.folderInfo.size === listing.folders.length
                     ? previous.folderInfo
-                    : new Map(
-                          listing.folders.map((folder) => {
-                              const previousFolder = previous.folderInfo.get(folder.path);
-                              return [
-                                  folder.path,
-                                  previousFolder && check.deepEquals(previousFolder, folder)
-                                      ? previousFolder
-                                      : folder,
-                              ];
-                          }),
-                      );
+                    : listing.folders.reduce((folderInfoByPath, folder) => {
+                          const previousFolder = previous.folderInfo.get(folder.path);
+                          return folderInfoByPath.set(
+                              folder.path,
+                              previousFolder && check.deepEquals(previousFolder, folder)
+                                  ? previousFolder
+                                  : folder,
+                          );
+                      }, new Map<FolderInfo['path'], FolderInfo>());
             observable.setValue({
                 live: {
                     listing,

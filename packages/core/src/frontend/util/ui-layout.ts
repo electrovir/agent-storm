@@ -21,7 +21,13 @@ import {fetchApi} from './api-client.js';
 import {isDebugLogEnabled, logDebug} from './debug-log.js';
 import {type FolderDataObservable} from './folder-data.js';
 import {localStorageClient, type RememberedSelection} from './local-storage-client.js';
-import {joinTabLayout, showTabKind, splitTabLayout, type TabLayout} from './tab-layout.js';
+import {
+    extractTabSelection,
+    joinTabLayout,
+    showTabKind,
+    splitTabLayout,
+    type TabLayout,
+} from './tab-layout.js';
 
 export type UiLayoutObservable = ReturnType<typeof createUiLayout>;
 
@@ -276,7 +282,7 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
         }
         const {shared, selection} = splitTabLayout(updated);
         const isSharedChanged = !check.deepEquals(current.tabLayouts[folder], shared);
-        const existingSelection = existing && splitTabLayout(existing).selection;
+        const existingSelection = existing && extractTabSelection(existing);
         /**
          * Compared with what's shown rather than with this window's own selection, so a window
          * following the folder's latest selection keeps following it through layout changes.
@@ -330,7 +336,7 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                 folder,
                 windowSelection: observable.value.selections[folder],
                 serverSelection: observable.value.layout?.tabSelections[folder],
-                joinedSelection: joinedAfter && splitTabLayout(joinedAfter).selection,
+                joinedSelection: joinedAfter && extractTabSelection(joinedAfter),
                 sharedGroups: observable.value.layout?.tabLayouts[folder]?.groups,
                 sharedRootId: observable.value.layout?.tabLayouts[folder]?.rootId,
             });

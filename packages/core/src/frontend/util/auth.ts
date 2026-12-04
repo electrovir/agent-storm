@@ -29,14 +29,14 @@ export type LoginState = Readonly<{
 const login: {
     state: LoginState;
     listeners: Set<(state: LoginState) => void>;
-    check: Promise<void> | undefined;
+    pendingCheck: Promise<void> | undefined;
 } = {
     state: {
         hasUsers: undefined,
         user: undefined,
     },
     listeners: new Set(),
-    check: undefined,
+    pendingCheck: undefined,
 };
 
 /**
@@ -106,10 +106,11 @@ async function checkLogin() {
  * Checks the login again, after a request was refused for having none. The login modal opens if
  * it's gone.
  */
-export async function recheckLogin() {
-    const check = checkLogin();
-    login.check = check;
-    await check;
+export function recheckLogin() {
+    login.pendingCheck ??= checkLogin().finally(() => {
+        login.pendingCheck = undefined;
+    });
+    return login.pendingCheck;
 }
 
 /**
@@ -117,8 +118,9 @@ export async function recheckLogin() {
  * login: logging in or out reloads it, so nothing opened for one account stays open for the next.
  */
 export async function ensureLoggedIn() {
-    login.check ||= checkLogin();
-    await login.check;
+    if (login.pendingCheck || !login.state.hasUsers) {
+        await recheckLogin();
+    }
     const csrfToken = login.state.user ? readCsrfToken() : undefined;
     if (csrfToken) {
         return csrfToken;
