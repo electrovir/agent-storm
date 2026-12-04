@@ -1,7 +1,12 @@
 import {PaneKind} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {parseRecordedPanes, trackLivePanes, type TrackedPane} from './live-panes.js';
+import {
+    parseRecordedPanes,
+    toRecordedPanes,
+    trackLivePanes,
+    type TrackedPane,
+} from './live-panes.js';
 
 const trackedPane: TrackedPane = {
     folder: '/repo',
@@ -11,6 +16,24 @@ const trackedPane: TrackedPane = {
 };
 
 describe(trackLivePanes.name, () => {
+    it('reuses the tracked list when the same panes are still live in order', () => {
+        const tracked = [
+            trackedPane,
+            {
+                ...trackedPane,
+                sessionId: 'tab-2',
+            },
+        ];
+        assert.strictEquals(
+            trackLivePanes({
+                tracked,
+                live: toRecordedPanes(tracked),
+                nowMs: 2000,
+            }),
+            tracked,
+        );
+    });
+
     it('keeps a pane that just went away and forgets it once the grace period passes', () => {
         const afterGone = trackLivePanes({
             tracked: [

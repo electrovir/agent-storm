@@ -5,11 +5,17 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 const requestUserStorage = new AsyncLocalStorage<PublicUser>();
 
 /** Runs `callback` on behalf of `user`, so the tabs, threads, and activity it makes are theirs. */
-export async function runAsUser<Result>(
+export function runAsUser<Result>(
     user: Readonly<PublicUser> | undefined,
     callback: () => MaybePromise<Result>,
 ) {
-    return user ? await requestUserStorage.run(user, callback) : await callback();
+    try {
+        return Promise.resolve(user ? requestUserStorage.run(user, callback) : callback());
+    } catch (error) {
+        return new Promise<never>(() => {
+            throw error;
+        });
+    }
 }
 
 /**

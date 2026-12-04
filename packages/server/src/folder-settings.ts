@@ -65,6 +65,34 @@ function hashText(text: string) {
     return createHash('sha256').update(text).digest('hex');
 }
 
+/** Settings file reads still running, shared so concurrent callers read each file once. */
+const folderSettingsTextReads = new Map<
+    string,
+    Promise<Pick<FolderSettingsFile, 'text' | 'contentHash'>>
+>();
+
+function readFolderSettingsText(path: string) {
+    const pending = folderSettingsTextReads.get(path);
+    if (pending) {
+        return pending;
+    }
+    const read = readFile(path, 'utf8')
+        .catch(() => '')
+        .then((text) => {
+            return {
+                text,
+                contentHash: text ? hashText(text) : '',
+            };
+        })
+        .finally(() => {
+            if (folderSettingsTextReads.get(path) === read) {
+                folderSettingsTextReads.delete(path);
+            }
+        });
+    folderSettingsTextReads.set(path, read);
+    return read;
+}
+
 /**
  * Each TS or JS settings file is run once per text, so a change to a file it imports isn't seen
  * until its own text changes. A failed run is cached too, so it sticks until the file's text
@@ -154,8 +182,7 @@ async function readFolderSettingsFile({
         return needsRemoteUrl ? await readRemoteUrl(dirname(dirname(path))) : '';
     }
     const executableRemoteUrl = isExecutable ? await readApprovalRemoteUrl() : undefined;
-    const text = await readFile(path, 'utf8').catch(() => '');
-    const contentHash = text ? hashText(text) : '';
+    const {text, contentHash} = await readFolderSettingsText(path);
     function findApproval(remoteUrl: string) {
         function matchesRepo(decision: Readonly<DecidedFolderSettings>) {
             return isSameRepo({
@@ -627,6 +654,7 @@ export async function saveFolderSettingsApproval({
         };
     });
     folderSettingsCache.clear();
+    folderSettingsTextReads.clear();
 }
 
 /** `code` isn't on the PATH of every Mac install, so macOS opens VS Code by its bundle id. */

@@ -41,9 +41,10 @@ const tracedPluginServerHost = mapObjectValues(pluginServerHost, (name, value) =
     if (!check.isFunction(value)) {
         return value;
     }
+    const spanName = `host.${name}`;
     return (...args: unknown[]) => {
         const result: unknown = Reflect.apply(value, pluginServerHost, args);
-        return check.isPromise(result) ? tracePerfSpan(`host.${name}`, () => result) : result;
+        return check.isPromise(result) ? tracePerfSpan(spanName, () => result) : result;
     };
 }) satisfies Record<keyof PluginServerHost, unknown> as PluginServerHost;
 
@@ -410,6 +411,10 @@ function waitForPluginStarts(starts: typeof pluginServers.starts) {
     );
 }
 
+/**
+ * The plugin list for one set of starts, so later calls reuse it instead of waiting on every start
+ * again.
+ */
 const runningPluginsByStarts = new WeakMap<
     typeof pluginServers.starts,
     ReturnType<typeof waitForPluginStarts>
@@ -417,7 +422,9 @@ const runningPluginsByStarts = new WeakMap<
 
 /** Every running plugin's setup steps, once each active plugin has finished starting. */
 export async function readPluginOnboardingSteps() {
-    await pluginServers.sync;
+    if (pluginServers.sync !== idlePluginSync) {
+        await pluginServers.sync;
+    }
     const starts = pluginServers.starts;
     const cached = runningPluginsByStarts.get(starts);
     const running = cached ?? waitForPluginStarts(starts);
@@ -428,14 +435,14 @@ export async function readPluginOnboardingSteps() {
         return getObjectTypedEntries(server?.onboardingSteps || {}).map(
             ([
                 name,
-                step,
+                {isDone},
             ]) => {
                 return {
                     id: buildPluginOnboardingStepId({
                         pluginId,
                         name,
                     }),
-                    isDone: step.isDone,
+                    isDone,
                 };
             },
         );

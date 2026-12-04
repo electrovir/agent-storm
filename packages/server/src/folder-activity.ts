@@ -285,19 +285,20 @@ function listVisibleActivity(user: Readonly<PublicUser> | undefined) {
         })
             ? storeState.store.unowned
             : undefined,
-        ...getObjectTypedEntries(storeState.store.byUser)
-            .filter(([ownerUserId]) => {
-                return isOwnedByUser({
-                    ownerUserId,
-                    user,
-                });
+        ...[
+            '',
+            user.id,
+        ]
+            .filter((ownerUserId) => {
+                return (
+                    Object.hasOwn(storeState.store.byUser, ownerUserId) &&
+                    isOwnedByUser({
+                        ownerUserId,
+                        user,
+                    })
+                );
             })
-            .map(
-                ([
-                    ,
-                    activity,
-                ]) => activity,
-            ),
+            .map((ownerUserId) => storeState.store.byUser[ownerUserId]),
     ].filter(check.isDefined);
 }
 
@@ -317,25 +318,29 @@ export function recordActivity({
     const activity = user
         ? storeState.store.byUser[user.id] || createEmptyActivity()
         : storeState.store.unowned;
-    const updated: Activity = {
-        ...activity,
-        [kind]: {
-            ...activity[kind],
-            [normalizePath(path)]: Date.now(),
-        },
-    };
-    storeState.store = user
-        ? {
-              ...storeState.store,
-              byUser: {
-                  ...storeState.store.byUser,
-                  [user.id]: updated,
-              },
-          }
-        : {
-              ...storeState.store,
-              unowned: updated,
-          };
+    const normalizedPath = normalizePath(path);
+    const recordedAt = Date.now();
+    if (activity[kind][normalizedPath] !== recordedAt) {
+        const updated: Activity = {
+            ...activity,
+            [kind]: {
+                ...activity[kind],
+                [normalizedPath]: recordedAt,
+            },
+        };
+        storeState.store = user
+            ? {
+                  ...storeState.store,
+                  byUser: {
+                      ...storeState.store.byUser,
+                      [user.id]: updated,
+                  },
+              }
+            : {
+                  ...storeState.store,
+                  unowned: updated,
+              };
+    }
     schedulePersist();
 }
 

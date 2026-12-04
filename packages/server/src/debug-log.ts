@@ -11,36 +11,54 @@ import {
     takePerfTrace,
     type PerfTrace,
 } from 'agent-storm-util';
-import {convertDuration, getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
+import {convertDuration, createUtcIsoString, type AnyDuration} from 'date-vir';
 import {type FastifyInstance, type FastifyRequest} from 'fastify';
 import {appendFile, mkdir, readdir, rm, stat} from 'node:fs/promises';
 import {join} from 'node:path';
 import {debugLogDir} from './file-paths.js';
 import {loadSettings, readSettingsRevision} from './settings.js';
 
-const tracking = {
+const logFileDuration = {
+    milliseconds: 60 * 60_000,
+} as const satisfies AnyDuration;
+
+const pruneInterval = {
+    milliseconds: 60 * 60_000,
+} as const satisfies AnyDuration;
+
+const tracking: {
+    lastPrunedAt: number;
+    lastLogTime: Readonly<{atMs: number; isoString: string}> | undefined;
+    logFile: Readonly<{hour: number; path: string}> | undefined;
+} = {
     lastPrunedAt: 0,
+    lastLogTime: undefined,
+    logFile: undefined,
 };
 /** Spans listed per entry, the ones that took the most time. */
 const listedSpanCount = 12;
 
+function formatDebugLogTime(atMs: number) {
+    if (tracking.lastLogTime?.atMs !== atMs) {
+        tracking.lastLogTime = {
+            atMs,
+            isoString: createUtcIsoString(atMs),
+        };
+    }
+    return tracking.lastLogTime.isoString;
+}
+
 /** Deletes debug log files older than a day. Runs at most once an hour; later calls return early. */
-export async function pruneDebugLogs() {
+export function pruneDebugLogs() {
     const now = Date.now();
-    if (
-        now - tracking.lastPrunedAt <
-        convertDuration(
-            {
-                hours: 1,
-            },
-            {
-                milliseconds: true,
-            },
-        ).milliseconds
-    ) {
-        return;
+    if (now - tracking.lastPrunedAt < pruneInterval.milliseconds) {
+        return undefined;
     }
     tracking.lastPrunedAt = now;
+    return pruneExpiredDebugLogs(now);
+}
+
+async function pruneExpiredDebugLogs(now: number) {
     const maxAgeMilliseconds = convertDuration(
         {
             days: 1,
@@ -73,9 +91,17 @@ export async function appendDebugLog({
     entries,
 }: Readonly<typeof clientDebugLogRequestShape.runtimeType>) {
     try {
-        const loggedAt = toUtcIsoString(getNowInUtcTimezone());
+        const loggedAt = Date.now();
+        const hour = Math.floor(loggedAt / logFileDuration.milliseconds);
         /** One file per hour, so pruning deletes whole files instead of rewriting one. */
-        const filePath = join(debugLogDir, `${loggedAt.slice(0, 13)}.jsonl`);
+        const logFile =
+            tracking.logFile?.hour === hour
+                ? tracking.logFile
+                : {
+                      hour,
+                      path: join(debugLogDir, `${formatDebugLogTime(loggedAt).slice(0, 13)}.jsonl`),
+                  };
+        tracking.logFile = logFile;
         const contents = entries
             .map((entry) => {
                 return `${JSON.stringify({
@@ -86,7 +112,7 @@ export async function appendDebugLog({
             })
             .join('');
         try {
-            await appendFile(filePath, contents);
+            await appendFile(logFile.path, contents);
         } catch (error) {
             if (!hasErrorCode(error, 'ENOENT')) {
                 return;
@@ -94,7 +120,7 @@ export async function appendDebugLog({
             await mkdir(debugLogDir, {
                 recursive: true,
             });
-            await appendFile(filePath, contents);
+            await appendFile(logFile.path, contents);
         }
         await pruneDebugLogs();
     } catch {
@@ -148,7 +174,7 @@ export async function logPluginCallDebug({
         pageUrl: '',
         entries: [
             {
-                at: toUtcIsoString(getNowInUtcTimezone()),
+                at: formatDebugLogTime(Date.now()),
                 event: TimedDebugLogEvent.PluginCall,
                 details: {
                     pluginId,
@@ -219,14 +245,16 @@ function summarizePerfTrace(trace: Readonly<PerfTrace> | undefined) {
 const requestTraces = new WeakMap<FastifyRequest, PerfTrace>();
 
 /**
- * While the `enableDebugLogs` setting is on, traces every request (see `startPerfTrace`) and logs
- * how long it took with what its time went to. Plugin calls are logged by {@link logPluginCallDebug}
- * instead, with their call's name. Call before the API attaches, so the hooks cover every route.
+ * Logs request timing and trace spans while `enableDebugLogs` is on. {@link logPluginCallDebug}
+ * names each plugin call in its log entry. Call before the API attaches to cover its routes.
  */
 export function startRequestDebugLog(server: Readonly<Pick<FastifyInstance, 'addHook'>>) {
     server.addHook('onRequest', (request, reply, done) => {
-        /** A WebSocket's request lasts as long as the socket, which isn't request time. */
-        if (request.headers.upgrade) {
+        /**
+         * A WebSocket's request lasts as long as the socket, which isn't request time. Logging the
+         * debug log's own requests would log a request for every batch it writes.
+         */
+        if (request.headers.upgrade || request.routeOptions.url === clientDebugLogEndpoint.path) {
             done();
             return;
         }
@@ -246,15 +274,14 @@ export function startRequestDebugLog(server: Readonly<Pick<FastifyInstance, 'add
         );
     });
     server.addHook('onResponse', (request, reply, done) => {
-        const trace = takePerfTrace(requestTraces.get(request));
-        /** Logging the debug log's own requests would log a request for every batch it writes. */
-        if (trace && request.routeOptions.url !== clientDebugLogEndpoint.path) {
+        const trace = requestTraces.get(request);
+        if (trace && takePerfTrace(trace)) {
             void appendDebugLog({
                 windowId: 'server',
                 pageUrl: '',
                 entries: [
                     {
-                        at: toUtcIsoString(getNowInUtcTimezone()),
+                        at: formatDebugLogTime(Date.now()),
                         event: TimedDebugLogEvent.Request,
                         details: {
                             name: `${request.method} ${request.routeOptions.url || request.url.split('?')[0]}`,
@@ -282,7 +309,7 @@ export function startGhCallDebugLog() {
                 pageUrl: '',
                 entries: [
                     {
-                        at: toUtcIsoString(getNowInUtcTimezone()),
+                        at: formatDebugLogTime(Date.now()),
                         event: 'gh-call',
                         details: {
                             ...call,

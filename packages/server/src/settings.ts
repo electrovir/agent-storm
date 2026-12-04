@@ -10,6 +10,7 @@ import {
 import {check} from '@augment-vir/assert';
 import {
     extractExtension,
+    filterMap,
     getObjectTypedEntries,
     getObjectTypedKeys,
     log,
@@ -17,6 +18,7 @@ import {
     omitObjectKeys,
     pickObjectKeys,
     typedObjectFromEntries,
+    type MaybePromise,
     type UnknownObject,
 } from '@augment-vir/common';
 import {type EndpointRequestType, type HttpMethod} from '@rest-vir/api';
@@ -73,7 +75,9 @@ export function migrateTerminalClickableLinks(
 }
 
 const settingsPathCache: {
-    current: Readonly<{directoryRevision: string; path: string | undefined}> | undefined;
+    current:
+        | Readonly<{directoryRevision: string; path: MaybePromise<string | undefined>}>
+        | undefined;
 } = {
     current: undefined,
 };
@@ -94,17 +98,33 @@ export async function findSettingsPath() {
     if (directoryRevision != undefined && cached?.directoryRevision === directoryRevision) {
         return cached.path;
     }
-    const path = await findConfigFile({
+    const pathRead = findConfigFile({
         directory: userDataDir,
         baseName: 'settings',
     });
-    if (directoryRevision != undefined) {
-        settingsPathCache.current = {
-            directoryRevision,
-            path,
-        };
+    if (directoryRevision == undefined) {
+        return await pathRead;
     }
-    return path;
+    const pending = {
+        directoryRevision,
+        path: pathRead,
+    };
+    settingsPathCache.current = pending;
+    try {
+        const path = await pathRead;
+        if (settingsPathCache.current === pending) {
+            settingsPathCache.current = {
+                directoryRevision,
+                path,
+            };
+        }
+        return path;
+    } catch (error) {
+        if (settingsPathCache.current === pending) {
+            settingsPathCache.current = undefined;
+        }
+        throw error;
+    }
 }
 
 /**
@@ -185,22 +205,32 @@ export function stripSettingsDefaults({
 function normalizeSettings(settings: Readonly<Settings>): Settings {
     return {
         ...settings,
-        folderPostWorktreeCmds: settings.folderPostWorktreeCmds
-            .filter((entry) => entry.postWorktreeCmd.trim())
-            .map((entry) => {
+        folderPostWorktreeCmds: filterMap(
+            settings.folderPostWorktreeCmds,
+            (entry) => {
+                if (!entry.postWorktreeCmd.trim()) {
+                    return undefined;
+                }
                 return {
                     ...entry,
                     folder: normalizePath(entry.folder),
                 };
-            }),
-        folderReviewSkills: settings.folderReviewSkills
-            .filter((entry) => entry.reviewSkill.trim())
-            .map((entry) => {
+            },
+            check.isDefined,
+        ),
+        folderReviewSkills: filterMap(
+            settings.folderReviewSkills,
+            (entry) => {
+                if (!entry.reviewSkill.trim()) {
+                    return undefined;
+                }
                 return {
                     ...entry,
                     folder: normalizePath(entry.folder),
                 };
-            }),
+            },
+            check.isDefined,
+        ),
     };
 }
 

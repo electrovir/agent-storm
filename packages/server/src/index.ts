@@ -111,6 +111,7 @@ import {
     failedPaneInputsPath,
     folderActivityPath,
     frontendDir,
+    frontendIndexPath,
     legacyFolderActivityPath,
     legacyReviewsDir,
     legacySessionStorePath,
@@ -1739,7 +1740,7 @@ await server.register(fastifyStatic, {
 server.setNotFoundHandler(async (request, reply) => {
     if (request.method !== 'GET' || request.url.startsWith('/assets/')) {
         return await reply.code(HttpStatus.NotFound).send();
-    } else if (await stat(join(frontendDir, 'index.html')).catch(() => undefined)) {
+    } else if (await stat(frontendIndexPath).catch(() => undefined)) {
         return await reply.sendFile('index.html');
     } else {
         /** `npm start` is still writing its first frontend build. */

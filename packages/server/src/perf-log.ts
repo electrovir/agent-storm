@@ -1,5 +1,6 @@
 import {type PerfTiming} from '@agent-storm/common';
-import {convertDuration, getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
+import {PromiseQueue} from '@augment-vir/common';
+import {convertDuration, getNowInUtcTimezone, toUtcIsoString, type AnyDuration} from 'date-vir';
 import {type FastifyInstance} from 'fastify';
 import {appendFile, rename, stat} from 'node:fs/promises';
 import {monitorEventLoopDelay, performance} from 'node:perf_hooks';
@@ -12,26 +13,41 @@ const heartbeatWindowCount = 30;
 /** Entries kept per list in a window, the ones that took the most total time. */
 const listedEntryCount = 15;
 
+const perfLogWrites = new PromiseQueue();
+
+const slowRequestThreshold = {
+    milliseconds: 2000,
+} as const satisfies AnyDuration;
+
+function hasSlowRequest(timings: Iterable<Readonly<PerfTiming>>) {
+    for (const timing of timings) {
+        if (timing.maxMilliseconds >= slowRequestThreshold.milliseconds) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
  * Appends one JSON line to the perf log. Failures are swallowed: perf logging that itself throws
  * would add an error to whatever slowdown it was recording.
  */
-export async function appendPerfLog(entry: Readonly<Record<string, unknown>>) {
-    try {
-        const size = (await stat(perfLogPath).catch(() => undefined))?.size || 0;
-        if (size > maxLogBytes) {
-            await rename(perfLogPath, `${perfLogPath}.old`);
-        }
-        await appendFile(
-            perfLogPath,
-            `${JSON.stringify({
-                at: toUtcIsoString(getNowInUtcTimezone()),
-                ...entry,
-            })}\n`,
-        );
-    } catch {
-        /* ignore perf log failures */
-    }
+export function appendPerfLog(entry: Readonly<Record<string, unknown>>) {
+    return perfLogWrites
+        .add(async () => {
+            const size = (await stat(perfLogPath).catch(() => undefined))?.size || 0;
+            if (size > maxLogBytes) {
+                await rename(perfLogPath, `${perfLogPath}.old`);
+            }
+            await appendFile(
+                perfLogPath,
+                `${JSON.stringify({
+                    at: toUtcIsoString(getNowInUtcTimezone()),
+                    ...entry,
+                })}\n`,
+            );
+        })
+        .catch(() => undefined);
 }
 
 /**
@@ -61,14 +77,6 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
             milliseconds: true,
         },
     ).milliseconds;
-    const slowRequestMilliseconds = convertDuration(
-        {
-            seconds: 2,
-        },
-        {
-            milliseconds: true,
-        },
-    ).milliseconds;
 
     server.addHook('onResponse', (request, reply, done) => {
         /** A WebSocket's request lasts as long as the socket, which isn't request time. */
@@ -78,11 +86,12 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
         }
         const name = `${request.method} ${request.routeOptions.url || request.url.split('?')[0]}`;
         const existing = requestTimings.get(name);
+        const elapsedMilliseconds = reply.elapsedTime;
         requestTimings.set(name, {
             name,
             count: (existing?.count || 0) + 1,
-            totalMilliseconds: (existing?.totalMilliseconds || 0) + reply.elapsedTime,
-            maxMilliseconds: Math.max(existing?.maxMilliseconds || 0, reply.elapsedTime),
+            totalMilliseconds: (existing?.totalMilliseconds || 0) + elapsedMilliseconds,
+            maxMilliseconds: Math.max(existing?.maxMilliseconds || 0, elapsedMilliseconds),
         });
         done();
     });
@@ -90,10 +99,6 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
     setInterval(
         () => {
             const now = performance.now();
-            const requests = [
-                ...requestTimings.values(),
-            ];
-            requestTimings.clear();
             /** The histogram is in nanoseconds. */
             const eventLoop = {
                 maxMilliseconds: Math.round(eventLoopDelay.max / 1_000_000),
@@ -103,11 +108,14 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
             eventLoopDelay.reset();
             const isSlow =
                 eventLoop.maxMilliseconds >= slowEventLoopMilliseconds ||
-                requests.some((timing) => timing.maxMilliseconds >= slowRequestMilliseconds);
+                hasSlowRequest(requestTimings.values());
             const windowMilliseconds = Math.round(now - tracking.windowStartedAt);
             tracking.windowStartedAt = now;
             tracking.quietWindowCount = isSlow ? 0 : tracking.quietWindowCount + 1;
-            if (!isSlow && tracking.quietWindowCount < heartbeatWindowCount) {
+            const shouldLog = isSlow || tracking.quietWindowCount >= heartbeatWindowCount;
+            const requests = shouldLog ? [...requestTimings.values()] : undefined;
+            requestTimings.clear();
+            if (!requests) {
                 return;
             }
             tracking.quietWindowCount = 0;

@@ -103,18 +103,20 @@ export const coldRepoPrTtl: AnyDuration = {
 };
 
 /** How long after the user last activated a repo it still counts as hot. */
-const recentInteraction: AnyDuration = {
-    minutes: 10,
-};
+const recentInteraction = {
+    milliseconds: 10 * 60_000,
+} as const satisfies AnyDuration;
 
 /**
  * Recency window for the sidebar's "Hide Inactive" filter, mirroring `recencyWindow` in
  * `vir-sidebar.element.ts`. A standalone repo outside this window with no live pane isn't rendered
  * while the filter is on, so there's no marker for a PR fetch to feed.
  */
-const sidebarRecencyWindow: AnyDuration = {
-    days: 7,
-};
+const sidebarRecencyWindow = {
+    milliseconds: 7 * 24 * 60 * 60_000,
+} as const satisfies AnyDuration;
+
+const paneKinds = getEnumValues(PaneKind);
 
 /** Whether a pane in this state counts as the user working in its repo. */
 const livePaneStatuses: Readonly<Record<PaneStatus, boolean>> = {
@@ -124,6 +126,10 @@ const livePaneStatuses: Readonly<Record<PaneStatus, boolean>> = {
     [PaneStatus.Exited]: false,
     [PaneStatus.None]: false,
 };
+
+function hasLivePaneInFolder(folder: string, statusLookup: PaneStatusLookup) {
+    return paneKinds.some((kind) => livePaneStatuses[statusLookup(folder, kind)]);
+}
 
 /**
  * Repo paths (the {@link repoActivityKey} group key) that have produced at least one PR at some
@@ -961,9 +967,9 @@ const sweepIdle: AnyDuration = {
  * editor, another terminal) changes such a folder, so its markers may lag a little in exchange for
  * not running git in every configured folder on every sweep.
  */
-const idleFolderRefreshInterval: AnyDuration = {
-    minutes: 2,
-};
+const idleFolderRefreshInterval = {
+    milliseconds: 2 * 60_000,
+} as const satisfies AnyDuration;
 
 /**
  * Whether a sweep re-reads this folder's git state: always for a folder never read yet, one with a
@@ -988,20 +994,12 @@ export function isFolderRefreshDue({
     if (lastRefreshedAtMs == undefined) {
         return true;
     }
-    const hasLivePane = getEnumValues(PaneKind).some(
-        (kind) => livePaneStatuses[statusLookup(target.folder, kind)],
-    );
+    const hasLivePane = hasLivePaneInFolder(target.folder, statusLookup);
     const lastInteractedAtMs = repoActivityLookup(repoActivityKey(target));
     return (
         hasLivePane ||
-        nowMs - Math.max(folderActivityAtMs, lastInteractedAtMs) <
-            convertDuration(recentInteraction, {
-                milliseconds: true,
-            }).milliseconds ||
-        nowMs - lastRefreshedAtMs >=
-            convertDuration(idleFolderRefreshInterval, {
-                milliseconds: true,
-            }).milliseconds
+        nowMs - Math.max(folderActivityAtMs, lastInteractedAtMs) < recentInteraction.milliseconds ||
+        nowMs - lastRefreshedAtMs >= idleFolderRefreshInterval.milliseconds
     );
 }
 
@@ -1259,29 +1257,19 @@ export function computeRepoPrRefreshTtlByRepo({
                 groupTargets,
             ]) => {
                 const hasLivePane = groupTargets.some((target) => {
-                    return getEnumValues(PaneKind).some(
-                        (kind) => livePaneStatuses[statusLookup(target.folder, kind)],
-                    );
+                    return hasLivePaneInFolder(target.folder, statusLookup);
                 });
                 const isWorktreeGroup = groupTargets.some(
                     (target) => target.isWorktreeRoot || !!target.parentRepoPath,
                 );
                 const msSinceInteraction = nowMs - repoActivityLookup(key);
-                const isActive =
-                    hasLivePane ||
-                    msSinceInteraction <
-                        convertDuration(recentInteraction, {
-                            milliseconds: true,
-                        }).milliseconds;
+                const isActive = hasLivePane || msSinceInteraction < recentInteraction.milliseconds;
                 const isEligible = isActive || isWorktreeGroup || everHadPrPaths.has(key);
                 const isVisible =
                     !onlyShowRecent ||
                     isWorktreeGroup ||
                     hasLivePane ||
-                    msSinceInteraction <
-                        convertDuration(sidebarRecencyWindow, {
-                            milliseconds: true,
-                        }).milliseconds;
+                    msSinceInteraction < sidebarRecencyWindow.milliseconds;
                 if (!isEligible || !isVisible) {
                     return [
                         key,
@@ -1430,18 +1418,20 @@ async function refreshSweepFolders({
 }
 
 function pruneAndPersistFolderCache() {
+    const previousCacheSize = cache.size;
     /** An overlapping sweep can publish a changed worktree layout during the folder reads. */
-    const stale = Array.from(cache.keys()).filter((path) => {
-        return !refreshState.layout.targetsByNormalizedPath.has(normalizePath(path));
-    });
-    stale.forEach((path) => {
+    const currentTargets = refreshState.layout.targetsByNormalizedPath;
+    cache.forEach((_info, path) => {
+        if (currentTargets.has(path) || currentTargets.has(normalizePath(path))) {
+            return;
+        }
         cache.delete(path);
         publishedFolderInfoRequestIdByPath.delete(path);
         lastRefreshedAtMsByFolder.delete(path);
         forgetGitInfo(path);
     });
     /** Once per sweep rather than per folder: each write is the whole cache. */
-    if (stale.length > 0 || refreshState.hasUnsavedChanges) {
+    if (cache.size !== previousCacheSize || refreshState.hasUnsavedChanges) {
         refreshState.hasUnsavedChanges = false;
         persistCache();
     }

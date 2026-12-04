@@ -48,14 +48,17 @@ export async function applyPluginPrStatusOverrides({
     branchName: string;
     url?: string | undefined;
 }>) {
-    return await pluginFolderHooks.orderedHooks.reduce(async (statusRead, hooks) => {
-        const status = await statusRead;
-        return hooks.overridePrStatus
-            ? await hooks.overridePrStatus({
-                  ...branch,
-                  prStatus: status,
-              })
-            : status;
+    return await pluginFolderHooks.orderedHooks.reduce((statusRead, hooks) => {
+        const {overridePrStatus} = hooks;
+        if (!overridePrStatus) {
+            return statusRead;
+        }
+        return statusRead.then((status) => {
+            return overridePrStatus.call(hooks, {
+                ...branch,
+                prStatus: status,
+            });
+        });
     }, Promise.resolve(prStatus));
 }
 

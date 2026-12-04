@@ -157,23 +157,48 @@ export async function finishEditedNotificationsStep(settings: Readonly<Settings>
 export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
     const pluginStepsRead = readPluginOnboardingSteps();
     const isStartAtLoginAvailable = canStartAtLogin();
-    const appStateRead = loadAppState();
+    const onboardingStateRead = loadAppState().then((appState) => {
+        return {
+            appState,
+            finishedStepIds: new Set(appState.finishedOnboardingSteps),
+        };
+    });
+    const checkedPluginStepsRead = Promise.all([
+        onboardingStateRead,
+        pluginStepsRead,
+    ]).then(
+        ([
+            {finishedStepIds},
+            pluginSteps,
+        ]) => {
+            return Promise.all(
+                pluginSteps
+                    .filter((step) => !finishedStepIds.has(step.id))
+                    .map(async (step) => {
+                        return {
+                            id: step.id,
+                            isDone: await step.isDone(),
+                        };
+                    }),
+            );
+        },
+    );
     const [
-        appState,
+        {appState, finishedStepIds},
         isGitHubConnected,
         isStartAtLoginEnabled,
         settings,
-        pluginSteps,
+        checkedPluginSteps,
     ] = await Promise.all([
-        appStateRead,
+        onboardingStateRead,
         isGhAvailable(),
         isStartAtLoginAvailable && isLoginItemInstalled(),
-        appStateRead.then(async ({finishedOnboardingSteps}) => {
-            return finishedOnboardingSteps?.includes(OnboardingStep.Notifications)
+        onboardingStateRead.then(({finishedStepIds}) => {
+            return finishedStepIds.has(OnboardingStep.Notifications)
                 ? undefined
-                : await loadSettings().catch(() => undefined);
+                : loadSettings().catch(() => undefined);
         }),
-        pluginStepsRead,
+        checkedPluginStepsRead,
     ]);
     const facts: OnboardingFacts = {
         appState,
@@ -182,30 +207,19 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
         canStartAtLogin: isStartAtLoginAvailable,
         isStartAtLoginEnabled,
     };
-    const finishedStepIds = new Set(appState.finishedOnboardingSteps);
-    const checkedCoreSteps = getEnumValues(OnboardingStep)
-        .filter((id) => !finishedStepIds.has(id) && onboardingStepChecks[id].isAvailable(facts))
-        .map((id) => {
-            return {
-                id,
-                isDone: onboardingStepChecks[id].isDone(facts),
-            };
-        });
-    const unfinishedPluginSteps = pluginSteps.filter(({id}) => !finishedStepIds.has(id));
-    const checkedSteps = unfinishedPluginSteps.length
-        ? [
-              ...checkedCoreSteps,
-              ...(await Promise.all(
-                  unfinishedPluginSteps.map(async (step) => {
-                      return {
-                          id: step.id,
-                          isDone: await step.isDone(),
-                      };
-                  }),
-              )),
-          ]
-        : checkedCoreSteps;
-    const doneSteps = checkedSteps.filter((step) => step.isDone).map((step) => step.id);
+    const checkedSteps = [
+        ...getEnumValues(OnboardingStep)
+            .filter((id) => !finishedStepIds.has(id) && onboardingStepChecks[id].isAvailable(facts))
+            .map((id) => {
+                return {
+                    id,
+                    isDone: onboardingStepChecks[id].isDone(facts),
+                };
+            }),
+        ...checkedPluginSteps,
+    ];
+    const doneSteps = checkedSteps.filter(({isDone}) => isDone).map(({id}) => id);
+    const pendingSteps = checkedSteps.filter(({isDone}) => !isDone).map(({id}) => id);
     if (doneSteps.length) {
         await finishOnboardingSteps(doneSteps);
     }
@@ -214,7 +228,7 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
             'appState',
             'settings',
         ]),
-        pendingSteps: checkedSteps.filter((step) => !step.isDone).map((step) => step.id),
+        pendingSteps,
     };
 }
 

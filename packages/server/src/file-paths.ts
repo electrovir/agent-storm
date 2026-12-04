@@ -234,6 +234,8 @@ export const frontendDir = releaseBuild
     ? resolve(import.meta.dirname, '..', ReleaseDir.Frontend)
     : resolve(checkoutStateDir, 'frontend');
 
+export const frontendIndexPath = resolve(frontendDir, 'index.html');
+
 /** The folder a built-in plugin's manifest and bundles are in. */
 export function findBuiltInPluginDir(pluginId: string) {
     return releaseBuild

@@ -64,6 +64,25 @@ function isWithinGracePeriod({sinceMs, nowMs}: Readonly<{sinceMs: number; nowMs:
     );
 }
 
+function haveSamePaneOrder({
+    first,
+    second,
+}: Readonly<{
+    first: ReadonlyArray<Readonly<PaneId>>;
+    second: ReadonlyArray<Readonly<PaneId>>;
+}>) {
+    return (
+        first.length === second.length &&
+        first.every((pane, index) => {
+            const secondPane = second[index];
+            return (
+                check.isDefined(secondPane) &&
+                recordedPaneKeys.every((key) => pane[key] === secondPane[key])
+            );
+        })
+    );
+}
+
 function paneKey({folder, kind, sessionId}: Readonly<PaneId>) {
     return JSON.stringify([
         folder,
@@ -91,7 +110,16 @@ export function trackLivePanes({
     tracked: ReadonlyArray<Readonly<TrackedPane>>;
     live: ReadonlyArray<Readonly<LivePane>>;
     nowMs: number;
-}>): TrackedPane[] {
+}>) {
+    if (
+        haveSamePaneOrder({
+            first: live,
+            second: tracked,
+        }) &&
+        tracked.every(({goneSinceMs}) => goneSinceMs == undefined)
+    ) {
+        return tracked;
+    }
     const livePanes = live.map(withPaneKey);
     const trackedPanes = tracked.map(withPaneKey);
     const liveKeys = new Set(livePanes.map(({key}) => key));
@@ -206,7 +234,7 @@ async function restorePanes({
  */
 export async function startLivePaneTracking() {
     const state: {
-        tracked: TrackedPane[] | undefined;
+        tracked: ReturnType<typeof trackLivePanes> | undefined;
         written: ReadonlyArray<Readonly<LivePane>> | undefined;
     } = {
         tracked: undefined,
@@ -234,13 +262,10 @@ export async function startLivePaneTracking() {
         });
         state.tracked = tracked;
         if (
-            state.written?.length === tracked.length &&
-            state.written.every((pane, index) => {
-                const current = tracked[index];
-                return (
-                    check.isDefined(current) &&
-                    recordedPaneKeys.every((key) => pane[key] === current[key])
-                );
+            state.written &&
+            haveSamePaneOrder({
+                first: state.written,
+                second: tracked,
             })
         ) {
             return;

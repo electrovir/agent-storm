@@ -6,12 +6,19 @@ import {
     type PluginDecisionRecord,
     type PluginEntry,
 } from '@agent-storm/common';
-import {extractErrorMessage, getOrSetFromMap, log} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {
+    awaitedFilter,
+    extractErrorMessage,
+    filterMap,
+    getOrSetFromMap,
+    log,
+} from '@augment-vir/common';
 import {builtInPlugins} from 'agent-storm';
 import {tryGit} from 'agent-storm-util';
 import {createHash} from 'node:crypto';
-import {watch, type FSWatcher} from 'node:fs';
-import {lstat, mkdir, readdir, readFile, realpath, stat} from 'node:fs/promises';
+import {watch, type Dirent, type FSWatcher} from 'node:fs';
+import {lstat, mkdir, readdir, readFile, realpath} from 'node:fs/promises';
 import {dirname, isAbsolute, join, relative} from 'node:path';
 import {parseJsonWithShape} from 'object-shape-tester';
 import {loadAppState, updateAppState} from './app-state.js';
@@ -24,13 +31,16 @@ type PluginFolder = Readonly<{
     plugin: Readonly<Omit<PluginEntry, 'status'>>;
     /** The browser entry's text, exactly as `contentHash` hashed it. */
     code: string | undefined;
-    /** The server entry's file, when the plugin has one. */
-    serverPath: string | undefined;
-    /**
-     * Hashes only what the server part runs, so rebuilding the browser bundle doesn't restart it
-     * and end its in-flight work.
-     */
-    serverHash: string;
+    server:
+        | Readonly<{
+              /**
+               * Hashes only what the server part runs, so rebuilding the browser bundle doesn't
+               * restart it and end its in-flight work.
+               */
+              serverHash: string;
+              serverPath: string;
+          }>
+        | undefined;
     /** The folders holding the manifest and the entries, which changes are watched in. */
     watchedDirs: ReadonlyArray<string>;
 }>;
@@ -143,12 +153,14 @@ async function readPluginFolderContents(realPath: string) {
                 .digest('hex'),
             problem: '',
             code: browser.code,
-            serverPath: server?.path,
-            serverHash: createHash('sha256')
-                .update(manifestText)
-                .update('\0')
-                .update(server?.code || '')
-                .digest('hex'),
+            server: server && {
+                serverHash: createHash('sha256')
+                    .update(manifestText)
+                    .update('\0')
+                    .update(server.code)
+                    .digest('hex'),
+                serverPath: server.path,
+            },
             watchedDirs: [
                 realPath,
                 dirname(browser.path),
@@ -161,8 +173,7 @@ async function readPluginFolderContents(realPath: string) {
             contentHash: '',
             problem: extractErrorMessage(error),
             code: undefined,
-            serverPath: undefined,
-            serverHash: '',
+            server: undefined,
             watchedDirs: [
                 realPath,
             ],
@@ -170,30 +181,34 @@ async function readPluginFolderContents(realPath: string) {
     }
 }
 
-async function readExternalPluginFolders() {
+function isPluginFolderEntry(entry: Readonly<Pick<Dirent, 'isDirectory' | 'isSymbolicLink'>>) {
+    /** A broken symlink still lists, so its problem shows. */
+    return entry.isDirectory() || entry.isSymbolicLink();
+}
+
+async function readExternalPluginFolders(includeGitRemote: boolean) {
     await mkdir(pluginsDir, {
         recursive: true,
     });
-    const names = (await readdir(pluginsDir)).filter((name) => !name.startsWith('.')).toSorted();
+    const entries = await readdir(pluginsDir, {
+        withFileTypes: true,
+    }).catch(() => undefined);
     const directoryNames = (
-        await Promise.all(
-            names.map(async (name) => {
-                const isDirectory = (
-                    await stat(join(pluginsDir, name)).catch(() => undefined)
-                )?.isDirectory();
-                /** A broken symlink still lists, so its problem shows. */
-                const isBrokenLink =
-                    !isDirectory && (await lstat(join(pluginsDir, name))).isSymbolicLink();
-                return isDirectory || isBrokenLink ? [name] : [];
-            }),
-        )
-    ).flat();
+        entries
+            ? entries
+                  .filter((entry) => !entry.name.startsWith('.') && isPluginFolderEntry(entry))
+                  .map(({name}) => name)
+            : await awaitedFilter(
+                  (await readdir(pluginsDir)).filter((name) => !name.startsWith('.')),
+                  async (name) => isPluginFolderEntry(await lstat(join(pluginsDir, name))),
+              )
+    ).toSorted();
     return await Promise.all(
         directoryNames.map(async (name) => {
             return await readPluginFolder({
                 folderPath: join(pluginsDir, name),
                 isBuiltIn: false,
-                includeGitRemote: true,
+                includeGitRemote,
                 name,
             });
         }),
@@ -204,7 +219,7 @@ async function readExternalPluginFolders() {
  * Every plugin folder: the built-in ones in order, then the plugins folder's by name. A later
  * folder with an id an earlier one has is invalid.
  */
-async function readPluginFolders() {
+async function readPluginFolders(includeGitRemote: boolean) {
     const [
         builtInFolders,
         externalFolders,
@@ -214,42 +229,33 @@ async function readPluginFolders() {
                 return await readPluginFolder({
                     folderPath: findBuiltInPluginDir(builtIn.id),
                     isBuiltIn: true,
-                    includeGitRemote: true,
+                    includeGitRemote,
                     name: builtIn.id,
                 });
             }),
         ),
-        readExternalPluginFolders(),
+        readExternalPluginFolders(includeGitRemote),
     ]);
-    const allFolders = [
+    const foldersById = new Map<PluginEntry['id'], PluginFolder>();
+    const folders = [
         ...builtInFolders,
         ...externalFolders,
-    ];
-    const folders = allFolders.map((folder, index): PluginFolder => {
-        const earlier = allFolders
-            .slice(0, index)
-            .find((other) => other.plugin.id === folder.plugin.id);
-        return earlier
-            ? {
-                  ...folder,
-                  plugin: {
-                      ...folder.plugin,
-                      problem: `The plugin in ${earlier.plugin.folderName} already has the id '${folder.plugin.id}'.`,
-                  },
-                  code: undefined,
-                  serverPath: undefined,
-              }
-            : folder;
+    ].map((folder): PluginFolder => {
+        const firstFolder = foldersById.get(folder.plugin.id);
+        if (!firstFolder) {
+            foldersById.set(folder.plugin.id, folder);
+            return folder;
+        }
+        return {
+            ...folder,
+            plugin: {
+                ...folder.plugin,
+                problem: `The plugin in ${firstFolder.plugin.folderName} already has the id '${folder.plugin.id}'.`,
+            },
+            code: undefined,
+            server: undefined,
+        };
     });
-    /** Reversed so the first folder with an id is the one that stays in the map. */
-    const foldersById = new Map(
-        allFolders.toReversed().map((folder) => {
-            return [
-                folder.plugin.id,
-                folder,
-            ] as const;
-        }),
-    );
     return {
         folders,
         foldersById,
@@ -348,24 +354,30 @@ function applyDependencies(plugins: ReadonlyArray<Readonly<PluginEntry>>) {
     });
 }
 
-async function readPluginsNow() {
+async function readPluginsNow({
+    includeGitRemote = false,
+}: Readonly<{includeGitRemote?: boolean | undefined}> = {}) {
     const [
         {folders, foldersById},
         appState,
         coreVersion,
     ] = await Promise.all([
-        readPluginFolders(),
+        readPluginFolders(includeGitRemote),
         loadAppState(),
         readRunningCoreVersion(),
     ]);
     const decisions = appState.pluginDecisions || [];
+    const decisionsByPluginId = new Map<PluginDecisionRecord['pluginId'], PluginDecisionRecord>();
+    decisions.forEach((decision) => {
+        getOrSetFromMap(decisionsByPluginId, decision.pluginId, () => decision);
+    });
     const plugins = applyDependencies(
         folders.map((folder) => {
             return {
                 ...folder.plugin,
                 status: findOwnPluginStatus({
                     plugin: folder.plugin,
-                    decision: decisions.find(({pluginId}) => pluginId === folder.plugin.id),
+                    decision: decisionsByPluginId.get(folder.plugin.id),
                     coreVersion,
                 }),
             };
@@ -458,9 +470,11 @@ export function listenToPluginChanges(listener: () => void) {
     ];
 }
 
-async function readPluginsCached() {
+function readPluginsCached() {
     if (!pluginsCache.read) {
-        const reading = readPluginsNow().then((read) => {
+        const reading = readPluginsNow({
+            includeGitRemote: true,
+        }).then((read) => {
             const revision = createHash('sha256')
                 .update(JSON.stringify(read.response))
                 .digest('hex');
@@ -483,7 +497,7 @@ async function readPluginsCached() {
             }
         });
     }
-    return await pluginsCache.read;
+    return pluginsCache.read;
 }
 
 /** Every plugin and every stored decision. */
@@ -542,20 +556,25 @@ export async function readActivePluginCode(pluginId: string) {
  */
 export async function readActivePluginServers() {
     const {folders, pluginsById} = await readPluginsNow();
-    return folders.flatMap((folder) => {
-        const plugin = pluginsById.get(folder.plugin.id);
-        return folder.serverPath && plugin?.status === PluginStatus.Active
-            ? [
-                  {
-                      pluginId: plugin.id,
-                      serverHash: folder.serverHash,
-                      serverPath: folder.serverPath,
-                      dependencies: plugin.manifest?.dependencies || [],
-                      optionalDependencies: plugin.manifest?.optionalDependencies || [],
-                  },
-              ]
-            : [];
-    });
+    return filterMap(
+        folders,
+        ({server, plugin: {id}}) => {
+            if (!server) {
+                return undefined;
+            }
+            const plugin = pluginsById.get(id);
+            if (plugin?.status !== PluginStatus.Active) {
+                return undefined;
+            }
+            return {
+                pluginId: plugin.id,
+                ...server,
+                dependencies: plugin.manifest?.dependencies || [],
+                optionalDependencies: plugin.manifest?.optionalDependencies || [],
+            };
+        },
+        check.isDefined,
+    );
 }
 
 /**

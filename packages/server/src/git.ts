@@ -41,6 +41,7 @@ import {
     utcTimezone,
     type AnyDuration,
 } from 'date-vir';
+import {type Dirent} from 'node:fs';
 import {lstat, readdir, realpath, stat} from 'node:fs/promises';
 import {basename, dirname, join} from 'node:path';
 import {
@@ -280,20 +281,21 @@ async function readGitInfoFromGit(folder: string): Promise<GitInfo> {
 
 /** The folder's visible subfolders that hold a `.git`, file or folder alike. */
 async function findChildCheckouts(folder: string) {
-    const entries = await readdir(folder, {
-        withFileTypes: true,
-    }).catch(() => undefined);
     /** Node can fail the typed listing if an entry disappears before it can read its type. */
-    const names = entries
-        ? entries
-              .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-              .map(({name}) => name)
-        : await readdir(folder).catch(() => []);
+    const entries: ReadonlyArray<Dirent | string> =
+        (await readdir(folder, {
+            withFileTypes: true,
+        }).catch(() => undefined)) || (await readdir(folder).catch(() => []));
     const checkouts = await Promise.all(
         filterMap(
-            names,
-            (name) => {
-                if (name.startsWith('.')) {
+            entries,
+            (entry) => {
+                const name = check.isString(entry)
+                    ? entry
+                    : entry.isDirectory() || entry.isSymbolicLink()
+                      ? entry.name
+                      : undefined;
+                if (!name || name.startsWith('.')) {
                     return undefined;
                 }
                 const path = join(folder, name);
