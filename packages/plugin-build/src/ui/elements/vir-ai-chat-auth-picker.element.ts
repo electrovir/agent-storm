@@ -197,6 +197,7 @@ export const VirAiChatAuthPicker = defineAppElement<
             }
 
             ${ViraMenuItem} {
+                /* TODO: remove this font pin once agent-storm uses a vira version whose ViraMenu sets its own font. */
                 font-size: 14px;
 
                 & .dot {

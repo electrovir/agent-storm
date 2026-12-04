@@ -4,6 +4,7 @@ import {type PopoverOffset, ViraMenuItem, viraThemeByKeys} from 'vira';
 /** Styles for the context menus that sidebar rows and headers render. */
 export const sidebarFolderMenuStyles = css`
     /* Menu items inherit the font from where their trigger sits, so pin it to the sidebar list's. */
+    /* TODO: remove this font pin once agent-storm uses a vira version whose ViraMenu sets its own font. */
     ${ViraMenuItem} {
         font-size: 13px;
         font-weight: 300;
