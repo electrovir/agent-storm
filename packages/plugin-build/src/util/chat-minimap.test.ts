@@ -2,6 +2,7 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {ThreadItemKind, ThreadItemStatus, type ThreadItem} from '../build-api.js';
 import {buildMinimapTurns, getMinimapViewport} from './chat-minimap.js';
+import {applyItemDelta} from './thread-timeline.js';
 
 function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
     return {
@@ -61,6 +62,70 @@ describe(buildMinimapTurns.name, () => {
             ],
         );
     });
+    it('reuses earlier turns and the user preview while a reply streams', () => {
+        const userTextReads = {
+            count: 0,
+        };
+        const items = [
+            createItem({
+                id: 'earlier-message',
+                kind: ThreadItemKind.UserMessage,
+                text: 'Check the tests.',
+            }),
+            createItem({
+                id: 'earlier-reply',
+                kind: ThreadItemKind.AssistantMessage,
+                text: 'The tests pass.',
+            }),
+            {
+                ...createItem({
+                    id: 'user-message',
+                    kind: ThreadItemKind.UserMessage,
+                }),
+                get text() {
+                    userTextReads.count++;
+                    return 'Fix the build.';
+                },
+            },
+            createItem({
+                id: 'assistant-reply',
+                kind: ThreadItemKind.AssistantMessage,
+                text: 'The build',
+            }),
+        ];
+        const initialTurns = buildMinimapTurns(items);
+        const turns = buildMinimapTurns(
+            applyItemDelta(items, {
+                itemId: 'assistant-reply',
+                delta: ' passes.',
+            }),
+        );
+
+        assert.deepEquals(
+            {
+                turns,
+                reusedEarlierTurn: turns[0] === initialTurns[0],
+                userTextReads: userTextReads.count,
+            },
+            {
+                turns: [
+                    {
+                        id: 'earlier-message',
+                        userText: 'Check the tests.',
+                        replyText: 'The tests pass.',
+                    },
+                    {
+                        id: 'user-message',
+                        userText: 'Fix the build.',
+                        replyText: 'The build passes.',
+                    },
+                ],
+                reusedEarlierTurn: true,
+                userTextReads: 1,
+            },
+        );
+    });
+
     it('drops attachment paths and ignores items before the first user message', () => {
         assert.deepEquals(
             buildMinimapTurns([
@@ -105,11 +170,12 @@ describe(getMinimapViewport.name, () => {
     it('highlights a partly visible turn and picks the turn at the jump offset', () => {
         assert.deepEquals(
             getMinimapViewport({
-                entries: [
-                    createTurnEntry('first', 0),
-                    createTurnEntry('second', 100),
-                    createTurnEntry('third', 210),
-                ],
+                entries: {
+                    0: createTurnEntry('first', 0),
+                    1: createTurnEntry('second', 100),
+                    2: createTurnEntry('third', 210),
+                    length: 3,
+                },
                 view: {
                     top: 90,
                     bottom: 210,

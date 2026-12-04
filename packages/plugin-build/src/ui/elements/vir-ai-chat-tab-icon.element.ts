@@ -11,8 +11,23 @@ import {
 import {findActiveThread, type ActiveThreadLists} from '../../util/build-state.js';
 import {isThreadWorking} from '../../util/thread-activity.js';
 
-const workingIcon = createSizedIcon(LucideLoaderIcon, 14);
-const questionIcon = createSizedIcon(LucideMessageCircleQuestionMarkIcon, 14);
+const workingTabIcon = html`
+    <${ViraIcon.assign({
+        icon: createSizedIcon(LucideLoaderIcon, 14),
+    })}
+        class="working"
+    ></${ViraIcon}>
+`;
+const questionTabIcon = html`
+    <${ViraIcon.assign({
+        icon: createSizedIcon(LucideMessageCircleQuestionMarkIcon, 14),
+    })}
+        class="question"
+    ></${ViraIcon}>
+`;
+const unreadTabIcon = html`
+    <span class="unread-dot" role="img" aria-label="New reply"></span>
+`;
 
 /** An AI Chat tab's icon: its thread's spinner, question, or new-reply dot, else `icon`. */
 export const VirAiChatTabIcon = defineAppElement<
@@ -53,25 +68,11 @@ export const VirAiChatTabIcon = defineAppElement<
         const thread = findActiveThread(inputs, inputs.threadId);
 
         if (thread && isThreadWorking(thread)) {
-            return html`
-                <${ViraIcon.assign({
-                    icon: workingIcon,
-                })}
-                    class="working"
-                ></${ViraIcon}>
-            `;
+            return workingTabIcon;
         } else if (thread?.isAskingQuestion) {
-            return html`
-                <${ViraIcon.assign({
-                    icon: questionIcon,
-                })}
-                    class="question"
-                ></${ViraIcon}>
-            `;
+            return questionTabIcon;
         } else if (thread?.hasUnreadReply) {
-            return html`
-                <span class="unread-dot" role="img" aria-label="New reply"></span>
-            `;
+            return unreadTabIcon;
         } else {
             return html`
                 <${ViraIcon.assign({

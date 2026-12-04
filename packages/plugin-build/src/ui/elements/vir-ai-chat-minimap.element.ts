@@ -200,10 +200,10 @@ export const VirAiChatMinimap = defineAppElement<{
     `,
     render({inputs, state, updateState, host}) {
         function findTurnEntries() {
-            return Array.from(
+            return (
                 host.instanceState.scroller
                     ?.querySelector(VirAiChatTimeline.tagName)
-                    ?.shadowRoot?.querySelectorAll<HTMLElement>('[data-turn-id]') || [],
+                    ?.shadowRoot?.querySelectorAll<HTMLElement>('[data-turn-id]') || []
             );
         }
 
@@ -220,13 +220,9 @@ export const VirAiChatMinimap = defineAppElement<{
                 jumpOffset,
             });
             if (
-                !check.deepEquals(next, {
-                    inViewIds: [
-                        ...host.instanceState.inViewIds,
-                    ],
-                    currentId: host.instanceState.currentId,
-                    isAtEnd: host.instanceState.isAtEnd,
-                })
+                next.currentId !== host.instanceState.currentId ||
+                next.isAtEnd !== host.instanceState.isAtEnd ||
+                !check.deepEquals(host.instanceState.inViewIds, next.inViewIds)
             ) {
                 updateState(next);
             }
@@ -261,19 +257,21 @@ export const VirAiChatMinimap = defineAppElement<{
 
         function jumpTo(turnId: string | undefined) {
             const scroller = host.instanceState.scroller;
-            const entry = findTurnEntries().find((turnEntry) => {
-                return turnEntry.dataset.turnId === turnId;
-            });
-            if (!scroller || !entry) {
+            if (!scroller) {
                 return;
             }
-            scroller.scrollBy({
-                top:
-                    entry.getBoundingClientRect().top -
-                    scroller.getBoundingClientRect().top -
-                    jumpOffset,
-                behavior: 'smooth',
-            });
+            for (const entry of findTurnEntries()) {
+                if (entry.dataset.turnId === turnId) {
+                    scroller.scrollBy({
+                        top:
+                            entry.getBoundingClientRect().top -
+                            scroller.getBoundingClientRect().top -
+                            jumpOffset,
+                        behavior: 'smooth',
+                    });
+                    return;
+                }
+            }
         }
 
         function toTopPercent(index: number) {
@@ -320,7 +318,29 @@ export const VirAiChatMinimap = defineAppElement<{
         }
 
         const inViewIdSet = new Set(state.inViewIds);
-        const currentIndex = inputs.turns.findIndex((turn) => turn.id === state.currentId);
+        let currentIndex = -1;
+        const ticks = inputs.turns.map(({id}, index) => {
+            if (currentIndex < 0 && id === state.currentId) {
+                currentIndex = index;
+            }
+            const distance =
+                state.activeIndex == undefined
+                    ? tickScales.length - 1
+                    : Math.abs(index - state.activeIndex);
+            return html`
+                <span
+                    class=${classMap({
+                        tick: true,
+                        'in-view': inViewIdSet.has(id),
+                        active: distance === 0,
+                    })}
+                    style=${css`
+                        top: ${toTopPercent(index)}%;
+                        transform: translateY(-50%) scaleX(${tickScales[distance] ?? tickScales[3]});
+                    `}
+                ></span>
+            `;
+        });
         const previousTurn = currentIndex > 0 ? inputs.turns[currentIndex - 1] : undefined;
         const nextTurn =
             currentIndex >= 0 && !state.isAtEnd ? inputs.turns[currentIndex + 1] : undefined;
@@ -442,26 +462,7 @@ export const VirAiChatMinimap = defineAppElement<{
                         }
                     })}
                 >
-                    ${inputs.turns.map((turn, index) => {
-                        const distance =
-                            state.activeIndex == undefined
-                                ? tickScales.length - 1
-                                : Math.abs(index - state.activeIndex);
-                        return html`
-                            <span
-                                class=${classMap({
-                                    tick: true,
-                                    'in-view': inViewIdSet.has(turn.id),
-                                    active: distance === 0,
-                                })}
-                                style=${css`
-                                    top: ${toTopPercent(index)}%;
-                                    transform: translateY(-50%)
-                                        scaleX(${tickScales[distance] ?? tickScales[3]});
-                                `}
-                            ></span>
-                        `;
-                    })}
+                    ${ticks}
                 </button>
                 ${preview && state.activeIndex != undefined
                     ? html`

@@ -149,18 +149,18 @@ const timelineEntryKinds: Record<ThreadItemKind, TimelineEntryKind> = {
 };
 
 /** One row of the chat timeline. Only a work entry holds more than one item. */
-export type TimelineEntry = {
+export type TimelineEntry = Readonly<{
     kind: TimelineEntryKind;
     /** The first item's id, which stays the same as the entry grows. */
     key: string;
     items: ReadonlyArray<Readonly<ThreadItem>>;
-};
+}>;
 
 /**
- * Unchanged runs keep the same array so guards and caches keyed on `TimelineEntry['items']` still
- * match.
+ * Skips rebuilding a timeline entry, and keeps its `items` array identity, while the run starting
+ * at the same first item is unchanged.
  */
-const entryItemsByFirstItem = new WeakMap<Readonly<ThreadItem>, TimelineEntry['items']>();
+const entriesByFirstItem = new WeakMap<Readonly<ThreadItem>, TimelineEntry>();
 
 /** Splits a thread's ordered items into timeline rows, folding each run of work items into one. */
 export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): TimelineEntry[] {
@@ -177,31 +177,35 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
                 return undefined;
             }
             return {
+                item,
                 itemIndex,
                 kind,
-                key: item.id,
             };
         },
         check.isDefined,
     );
-    return entryStarts.map(({itemIndex, ...entry}, entryIndex) => {
+    return entryStarts.map(({item, itemIndex, kind}, entryIndex) => {
         const endIndex = entryStarts[entryIndex + 1]?.itemIndex ?? items.length;
-        const firstItem = items[itemIndex];
-        const cachedItems = firstItem && entryItemsByFirstItem.get(firstItem);
-        const entryItems =
-            cachedItems?.length === endIndex - itemIndex &&
-            (cachedItems.length === 1 ||
+        const cachedEntry = entriesByFirstItem.get(item);
+        if (
+            cachedEntry?.kind === kind &&
+            cachedEntry.key === item.id &&
+            cachedEntry.items.length === endIndex - itemIndex &&
+            (cachedEntry.items.length === 1 ||
                 // eslint-disable-next-line unicorn/prefer-array-some -- some skips gaps in sparse timelines
-                cachedItems.findIndex((item, offset) => items[itemIndex + offset] !== item) < 0)
-                ? cachedItems
-                : items.slice(itemIndex, endIndex);
-        if (firstItem && entryItems !== cachedItems) {
-            entryItemsByFirstItem.set(firstItem, entryItems);
+                cachedEntry.items.findIndex(
+                    (cachedItem, offset) => items[itemIndex + offset] !== cachedItem,
+                ) < 0)
+        ) {
+            return cachedEntry;
         }
-        return {
-            ...entry,
-            items: entryItems,
+        const entry = {
+            kind,
+            key: item.id,
+            items: items.slice(itemIndex, endIndex),
         };
+        entriesByFirstItem.set(item, entry);
+        return entry;
     });
 }
 

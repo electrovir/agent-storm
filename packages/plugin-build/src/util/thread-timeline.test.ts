@@ -320,7 +320,7 @@ describe(buildTimeline.name, () => {
         );
     });
 
-    it('reuses unchanged row item lists when another item receives a delta', () => {
+    it('reuses unchanged rows when another item receives a delta', () => {
         const items = [
             createItem({
                 id: 'think',
@@ -348,8 +348,8 @@ describe(buildTimeline.name, () => {
                 delta: ' checks',
             }),
         );
-        assert.strictEquals(afterReplyDelta[0]?.items, assertWrap.isDefined(original[0]).items);
-        assert.strictEquals(afterWorkDelta[1]?.items, assertWrap.isDefined(original[1]).items);
+        assert.strictEquals(afterReplyDelta[0], assertWrap.isDefined(original[0]));
+        assert.strictEquals(afterWorkDelta[1], assertWrap.isDefined(original[1]));
         assert.deepEquals(
             {
                 work: afterWorkDelta[0]?.items.map(({text}) => text),

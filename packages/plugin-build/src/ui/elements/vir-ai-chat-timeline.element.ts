@@ -6,7 +6,7 @@ import {
     type HourCycle,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {filterMap, getOrSetFromMap} from '@augment-vir/common';
+import {filterMap, getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {convertDuration, formatDuration} from 'date-vir';
 import {
     classMap,
@@ -17,7 +17,7 @@ import {
     listen,
     nothing,
     type HtmlInterpolation,
-    type TemplateResult,
+    type HTMLTemplateResult,
 } from 'element-vir';
 import {
     LucideChevronRightIcon,
@@ -76,6 +76,42 @@ function isFailedStatus(status: ThreadItemStatus) {
     return status === ThreadItemStatus.Failed || status === ThreadItemStatus.Declined;
 }
 
+function renderNotice(item: Readonly<ThreadItem>) {
+    const message = item.title || item.text;
+    const detail = item.title && item.text !== item.title ? item.text : '';
+
+    return isFailedStatus(item.status)
+        ? html`
+              <div class="notice-error">
+                  <div class="row">
+                      <div class="work-line wrapped">
+                          <span class="icon-cell">
+                              <${ViraIcon.assign({
+                                  icon: LucideCircleExclamationPointIcon,
+                                  fitContainer: true,
+                              })}
+                                  class="row-icon destructive"
+                              ></${ViraIcon}>
+                          </span>
+                          <span class="line-label">${message}</span>
+                      </div>
+                      ${detail
+                          ? html`
+                                <p class="notice-detail">${detail}</p>
+                            `
+                          : nothing}
+                  </div>
+              </div>
+          `
+        : html`
+              <div class="notice-separator" role="separator" ${detail ? tooltip(detail) : nothing}>
+                  <span class="rule"></span>
+                  <span class="notice-text">${message}</span>
+                  <span class="rule"></span>
+              </div>
+          `;
+}
+
 function describeLiveWorkItem(item: Readonly<ThreadItem>) {
     if (item.kind === ThreadItemKind.Reasoning) {
         const text = item.text.trim();
@@ -86,29 +122,39 @@ function describeLiveWorkItem(item: Readonly<ThreadItem>) {
     return workItemDisplays[item.kind].describe(item);
 }
 
+/** Reuses one rendered icon template per icon instead of rebuilding it for every row. */
+const workIconTemplates = {
+    normal: new WeakMap<Readonly<ViraIconSvg>, HTMLTemplateResult>(),
+    failed: new WeakMap<Readonly<ViraIconSvg>, HTMLTemplateResult>(),
+};
+
 function renderIcon({icon, isFailed}: Readonly<{icon: ViraIconSvg; isFailed?: boolean}>) {
-    return html`
-        <${ViraIcon.assign({
-            icon,
-            fitContainer: true,
-        })}
-            class=${classMap({
-                'row-icon': true,
-                failed: !!isFailed,
-            })}
-        ></${ViraIcon}>
-    `;
+    return getOrSetFromMap(
+        isFailed ? workIconTemplates.failed : workIconTemplates.normal,
+        icon,
+        () => {
+            return html`
+                <${ViraIcon.assign({
+                    icon,
+                    fitContainer: true,
+                })}
+                    class=${classMap({
+                        'row-icon': true,
+                        failed: !!isFailed,
+                    })}
+                ></${ViraIcon}>
+            `;
+        },
+    );
 }
 
-function renderSpinner() {
-    return html`
-        <${ViraIcon.assign({
-            icon: workingIcon,
-        })}
-            class="spinner"
-        ></${ViraIcon}>
-    `;
-}
+const spinnerMarkup = html`
+    <${ViraIcon.assign({
+        icon: workingIcon,
+    })}
+        class="spinner"
+    ></${ViraIcon}>
+`;
 
 function renderWorkLogLine({
     icon,
@@ -123,7 +169,7 @@ function renderWorkLogLine({
 }>) {
     return html`
         <div class="work-line">
-            ${isWorking ? renderSpinner() : nothing}
+            ${isWorking ? spinnerMarkup : nothing}
             <span class="icon-cell">${icon}</span>
             <span class="line-label">${label}</span>
             ${trailing}
@@ -151,6 +197,21 @@ function renderChevron({
         </span>
     `;
 }
+
+const workItemChevrons = {
+    expanded: renderChevron({
+        isExpanded: true,
+        isVisible: true,
+    }),
+    collapsed: renderChevron({
+        isExpanded: false,
+        isVisible: true,
+    }),
+    hidden: renderChevron({
+        isExpanded: false,
+        isVisible: false,
+    }),
+};
 
 function renderTurnTiming(timing: Readonly<TurnTiming>, hourCycle: HourCycle | undefined) {
     return guard(
@@ -682,6 +743,9 @@ export const VirAiChatTimeline = defineAppElement<{
                 items: inputs.items,
                 isLatestTurnOpen: inputs.isTurnOpen,
             });
+            if (!getObjectTypedKeys(timingsByItem).length) {
+                return new Map();
+            }
             return new Map(
                 filterMap(
                     timeline,
@@ -702,14 +766,14 @@ export const VirAiChatTimeline = defineAppElement<{
                 ),
             );
         });
-        const lastEntry = timeline.at(-1);
+        const lastEntryIndex = timeline.length - 1;
         /**
          * Like T3 Code, a running turn's trailing work log is one line that names the current step
          * or says it's working between steps. Swapping between that line and a separate
          * "Working..." row changes the timeline's height, which jumps everything above it.
          */
-        const liveWorkEntry =
-            inputs.isRunning && lastEntry?.kind === TimelineEntryKind.Work ? lastEntry : undefined;
+        const isLastEntryWorking =
+            inputs.isRunning && timeline[lastEntryIndex]?.kind === TimelineEntryKind.Work;
 
         function isExpanded(key: string, defaultValue: boolean) {
             return state.expanded[key] ?? defaultValue;
@@ -841,10 +905,11 @@ export const VirAiChatTimeline = defineAppElement<{
                             isFailed,
                         }),
                         label,
-                        trailing: renderChevron({
-                            isExpanded: isOpen,
-                            isVisible: canExpand,
-                        }),
+                        trailing: canExpand
+                            ? isOpen
+                                ? workItemChevrons.expanded
+                                : workItemChevrons.collapsed
+                            : workItemChevrons.hidden,
                         isWorking: item.status === ThreadItemStatus.InProgress,
                     })}
                     ${body}
@@ -852,8 +917,8 @@ export const VirAiChatTimeline = defineAppElement<{
             `;
         }
 
-        function renderWork(entry: Readonly<TimelineEntry>) {
-            const liveItem = entry === lastEntry ? lastLiveItem : undefined;
+        function renderWork(entry: Readonly<TimelineEntry>, isLastEntry: boolean) {
+            const liveItem = isLastEntry ? lastLiveItem : undefined;
             /**
              * Like T3 Code, a group only opens when clicked. Opening it while a step runs and
              * closing it between steps makes the whole timeline jump.
@@ -875,7 +940,7 @@ export const VirAiChatTimeline = defineAppElement<{
                         toggle(entry.key, isOpen);
                     })}
                 >
-                    ${liveItem || entry === liveWorkEntry
+                    ${liveItem || (isLastEntry && isLastEntryWorking)
                         ? html`
                               <div class="live-row">
                                   ${renderWorkLogLine({
@@ -999,39 +1064,50 @@ export const VirAiChatTimeline = defineAppElement<{
 
         const entryRenderers: Record<
             TimelineEntryKind,
-            (entry: Readonly<TimelineEntry>) => HtmlInterpolation
+            (entry: Readonly<TimelineEntry>, isLastEntry: boolean) => HtmlInterpolation
         > = {
-            [TimelineEntryKind.UserMessage](entry) {
-                return entry.items.map((item) => {
-                    return html`
-                        <div class="user-entry" data-turn-id=${item.id}>
-                            <h3 hidden>You</h3>
-                            ${guard(
-                                [
-                                    item.text,
-                                    inputs.commands,
-                                ],
-                                () => renderUserMessageBody(item.text),
-                            )}
-                            ${renderSentTime(item, inputs.hourCycle)}
-                        </div>
-                    `;
-                });
+            [TimelineEntryKind.UserMessage]({items}) {
+                return guard(
+                    [
+                        items,
+                        inputs.commands,
+                        inputs.hourCycle,
+                    ],
+                    () => {
+                        return items.map((item) => {
+                            return html`
+                                <div class="user-entry" data-turn-id=${item.id}>
+                                    <h3 hidden>You</h3>
+                                    ${guard(
+                                        [
+                                            item.text,
+                                            inputs.commands,
+                                        ],
+                                        () => renderUserMessageBody(item.text),
+                                    )}
+                                    ${renderSentTime(item, inputs.hourCycle)}
+                                </div>
+                            `;
+                        });
+                    },
+                );
             },
-            [TimelineEntryKind.AssistantMessage](entry) {
-                return entry.items.map(({imagePaths, text}) => {
-                    return html`
-                        <div class="assistant-entry">
-                            ${text
-                                ? renderChatMarkdown({
-                                      text,
-                                  })
-                                : nothing}
-                            ${imagePaths.length
-                                ? guard([imagePaths], () => renderChatImages(imagePaths))
-                                : nothing}
-                        </div>
-                    `;
+            [TimelineEntryKind.AssistantMessage]({items}) {
+                return guard([items], () => {
+                    return items.map(({imagePaths, text}) => {
+                        return html`
+                            <div class="assistant-entry">
+                                ${text
+                                    ? renderChatMarkdown({
+                                          text,
+                                      })
+                                    : nothing}
+                                ${imagePaths.length
+                                    ? guard([imagePaths], () => renderChatImages(imagePaths))
+                                    : nothing}
+                            </div>
+                        `;
+                    });
                 });
             },
             [TimelineEntryKind.QuestionAnswer](entry) {
@@ -1041,16 +1117,20 @@ export const VirAiChatTimeline = defineAppElement<{
                             <h3 hidden>You</h3>
                             ${guard([item.text], () => {
                                 /** Each question's answer ends with its own upload paths. */
-                                const lines = item.text.split('\n');
+                                const attachments: MessageAttachment[] = [];
+                                const textLines: string[] = [];
+                                item.text.split('\n').forEach((line) => {
+                                    if (isUploadPath(line)) {
+                                        attachments.push(toMessageAttachment(line));
+                                    } else {
+                                        textLines.push(line);
+                                    }
+                                });
                                 return html`
-                                    ${renderSentAttachments(
-                                        lines.filter(isUploadPath).map(toMessageAttachment),
-                                    )}
+                                    ${renderSentAttachments(attachments)}
                                     <div class="user-bubble">
                                         ${renderChatMarkdown({
-                                            text: lines
-                                                .filter((line) => !isUploadPath(line))
-                                                .join('\n'),
+                                            text: textLines.join('\n'),
                                             hasLineBreaks: true,
                                         })}
                                     </div>
@@ -1074,46 +1154,8 @@ export const VirAiChatTimeline = defineAppElement<{
                 });
             },
             [TimelineEntryKind.Work]: renderWork,
-            [TimelineEntryKind.Notice](entry) {
-                return entry.items.map((item): TemplateResult => {
-                    const message = item.title || item.text;
-                    const detail = item.title && item.text !== item.title ? item.text : '';
-
-                    return isFailedStatus(item.status)
-                        ? html`
-                              <div class="notice-error">
-                                  <div class="row">
-                                      <div class="work-line wrapped">
-                                          <span class="icon-cell">
-                                              <${ViraIcon.assign({
-                                                  icon: LucideCircleExclamationPointIcon,
-                                                  fitContainer: true,
-                                              })}
-                                                  class="row-icon destructive"
-                                              ></${ViraIcon}>
-                                          </span>
-                                          <span class="line-label">${message}</span>
-                                      </div>
-                                      ${detail
-                                          ? html`
-                                                <p class="notice-detail">${detail}</p>
-                                            `
-                                          : nothing}
-                                  </div>
-                              </div>
-                          `
-                        : html`
-                              <div
-                                  class="notice-separator"
-                                  role="separator"
-                                  ${detail ? tooltip(detail) : nothing}
-                              >
-                                  <span class="rule"></span>
-                                  <span class="notice-text">${message}</span>
-                                  <span class="rule"></span>
-                              </div>
-                          `;
-                });
+            [TimelineEntryKind.Notice]({items}) {
+                return guard([items], () => items.map(renderNotice));
             },
         };
 
@@ -1133,21 +1175,21 @@ export const VirAiChatTimeline = defineAppElement<{
                     : html`
                           <p class="empty">Send a message to start the conversation.</p>
                       `}
-                ${timeline.map((entry) => {
+                ${timeline.map((entry, entryIndex) => {
                     return html`
-                        ${entryRenderers[entry.kind](entry)}
+                        ${entryRenderers[entry.kind](entry, entryIndex === lastEntryIndex)}
                         ${timingsByEntry
                             .get(entry)
                             ?.map((timing) => renderTurnTiming(timing, inputs.hourCycle))}
                     `;
                 })}
-                ${(inputs.isRunning && !lastLiveItem && !liveWorkEntry) ||
+                ${(inputs.isRunning && !lastLiveItem && !isLastEntryWorking) ||
                 (!inputs.isRunning && inputs.backgroundTaskCount)
                     ? html`
                           <div class="working">
                               <div class="working-inner">
                                   <div class="working-text">
-                                      ${renderSpinner()}
+                                      ${spinnerMarkup}
                                       ${inputs.backgroundTaskCount
                                           ? `Waiting on ${inputs.backgroundTaskCount} background ${inputs.backgroundTaskCount === 1 ? 'task' : 'tasks'}...`
                                           : 'Working...'}
