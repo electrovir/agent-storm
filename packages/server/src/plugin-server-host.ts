@@ -8,6 +8,7 @@ import {
     fetchPaneStatuses,
     killFolderPanes,
     killHostedProcess,
+    killPaneSession,
     listHostedProcessIds,
 } from './daemon/daemon-client.js';
 import {monorepoRoot} from './file-paths.js';
@@ -88,6 +89,7 @@ export const pluginServerHost: PluginServerHost = {
         return (await fetchPaneStatuses()).map((pane) => pane.folder);
     },
     killFolderPanes,
+    killPaneSession,
     getPaneSessionStatusLookup,
     getLivePaneSessionIds,
     deleteFolderState,

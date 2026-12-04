@@ -189,6 +189,8 @@ export type PluginServerHost = Readonly<{
     /** Every folder the pty daemon holds a pane in. */
     listPaneFolders(): Promise<string[]>;
     killFolderPanes(params: Readonly<{folder: string}>): Promise<void>;
+    /** Kills the tab's process and everything it started, keeping the tab. */
+    killPaneSession(params: PaneSessionTarget): Promise<void>;
     getPaneSessionStatusLookup(): Promise<(folder: string) => ReadonlyArray<PaneSessionStatus>>;
     /** The tabs of the folder's pane the daemon holds a running process for. */
     getLivePaneSessionIds(folder: string, kind: PaneKind): Promise<ReadonlyArray<string>>;

@@ -2,6 +2,7 @@ import {
     type BuildServerExports,
     findNearestFolderSetting,
     findNewThreadOrigin,
+    PaneKind,
     type PluginThreadsTarget,
     type PluginThreadTarget,
     ViewerFileStatus,
@@ -25,6 +26,7 @@ import {
     awaitedForEach,
     createCuid2,
     extractErrorMessage,
+    getEnumValues,
     log,
     type MaybePromise,
     omitObjectKeys,
@@ -1295,6 +1297,13 @@ export default definePluginServer({
                     }
                     sessionActivity.set(threadId, Date.now());
                     const isTurnEnding = !busyThreadStatuses[status];
+                    if (isTurnEnding && (await store.findThread(threadId)).status === status) {
+                        /**
+                         * Codex taken over after a restart reports its turn over whether or not one
+                         * ran.
+                         */
+                        return;
+                    }
                     if (isTurnEnding) {
                         /** A provider that reconnected mid-turn can miss an item's end. */
                         await store.failUnfinishedItems(threadId);
@@ -1597,16 +1606,23 @@ export default definePluginServer({
                 'provider' | 'repoPath' | 'authMethodId' | 'origin'
             >
         >) {
+            const [
+                settings,
+                authMethods,
+            ] = await Promise.all([
+                host.loadSettings(),
+                authMethodStore.listWithSecrets(),
+            ]);
             return findLoginAuthMethod({
                 candidateIds: listAuthMethodCandidates({
-                    defaults: readAuthDefaults(await host.loadSettings()),
+                    defaults: readAuthDefaults(settings),
                     folder: repoPath,
                     provider,
                     threadAuthMethodId: authMethodId || undefined,
                     origin,
                 }),
                 authMethods: filterUsableAuthMethods({
-                    authMethods: await authMethodStore.listWithSecrets(),
+                    authMethods,
                     provider,
                     scope: authScopesByOrigin[origin],
                 }),
@@ -3585,22 +3601,40 @@ export default definePluginServer({
                 };
             },
             async archiveThread({threadId, deleteWorktree}) {
-                const worktreeThread = deleteWorktree
-                    ? await store.findThread(threadId)
-                    : undefined;
+                const thread = await store.findThread(threadId);
                 await tracePerfSpan('stop session', () => stopSession(threadId));
+                await tracePerfSpan('kill shells', async () => {
+                    try {
+                        const sessions = await host.getFolderSessions(thread.cwd);
+                        await Promise.all(
+                            getEnumValues(PaneKind).flatMap((kind) => {
+                                return sessions[kind]
+                                    .filter((session) => session.scope === toThreadScope(threadId))
+                                    .map((session) => {
+                                        return host.killPaneSession({
+                                            folder: thread.cwd,
+                                            kind,
+                                            sessionId: session.id,
+                                        });
+                                    });
+                            }),
+                        );
+                    } catch (error) {
+                        log.warning(
+                            `Killing the shells of archived thread ${threadId} failed: ${extractErrorMessage(error)}`,
+                        );
+                    }
+                });
                 await store.archiveThread(threadId);
-                if (worktreeThread?.worktreeBranch) {
-                    const isWorktreeShared = await store.hasSidebarThreadInFolder(
-                        worktreeThread.cwd,
-                    );
+                if (deleteWorktree && thread.worktreeBranch) {
+                    const isWorktreeShared = await store.hasSidebarThreadInFolder(thread.cwd);
                     /**
                      * Not awaited: removing a worktree kills its panes and runs `git worktree
                      * remove`, which takes seconds, and the caller only needs the thread archived.
                      */
                     if (!isWorktreeShared) {
                         host.deleteWorktree({
-                            worktreePath: worktreeThread.cwd,
+                            worktreePath: thread.cwd,
                         }).catch((error: unknown) => {
                             log.warning(
                                 `Deleting the worktree of archived thread ${threadId} failed: ${extractErrorMessage(error)}`,
@@ -3855,6 +3889,31 @@ export default definePluginServer({
                             'switch',
                             '--create',
                             branch,
+                        ],
+                        {
+                            cwd: folder,
+                            timeout: gitTimeout,
+                        },
+                    );
+                },
+                async resetBranch({folder, baseFolder}) {
+                    const {stdout} = await runCommand(
+                        'git',
+                        [
+                            'rev-parse',
+                            'HEAD',
+                        ],
+                        {
+                            cwd: baseFolder,
+                            timeout: gitTimeout,
+                        },
+                    );
+                    await runCommand(
+                        'git',
+                        [
+                            'reset',
+                            '--keep',
+                            stdout.trim(),
                         ],
                         {
                             cwd: folder,
@@ -4248,9 +4307,16 @@ export default definePluginServer({
                 },
                 [BuildOnboardingStep.BackgroundAuth]: {
                     async isDone() {
+                        const [
+                            settings,
+                            authMethods,
+                        ] = await Promise.all([
+                            host.loadSettings(),
+                            authMethodStore.list(),
+                        ]);
                         return isBackgroundAuthPicked({
-                            settings: await host.loadSettings(),
-                            authMethodIds: (await authMethodStore.list()).map(({id}) => id),
+                            settings,
+                            authMethodIds: authMethods.map(({id}) => id),
                         });
                     },
                 },

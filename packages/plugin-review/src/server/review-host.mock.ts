@@ -34,6 +34,7 @@ export const testReviewHost: PluginServerHost = {
     killHostedProcess: throwUnmocked,
     listPaneFolders: throwUnmocked,
     killFolderPanes: throwUnmocked,
+    killPaneSession: throwUnmocked,
     getPaneSessionStatusLookup: throwUnmocked,
     getLivePaneSessionIds: throwUnmocked,
     deleteFolderState: throwUnmocked,
