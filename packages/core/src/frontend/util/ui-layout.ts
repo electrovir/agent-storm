@@ -1,7 +1,9 @@
 import {
     activityBarSaveEndpoint,
+    namedTabLayoutSaveEndpoint,
     parsePaneGroupKey,
     rememberedSelectionSaveEndpoint,
+    tabLayoutChoiceSaveEndpoint,
     tabLayoutSaveEndpoint,
     uiLayoutEndpoint,
     type SharedTabLayout,
@@ -21,7 +23,14 @@ import {fetchApi} from './api-client.js';
 import {isDebugLogEnabled, logDebug} from './debug-log.js';
 import {type FolderDataObservable} from './folder-data.js';
 import {localStorageClient, type RememberedSelection} from './local-storage-client.js';
-import {joinTabLayout, showTabKind, splitTabLayout, type TabLayout} from './tab-layout.js';
+import {
+    isTabLayoutConsistent,
+    joinTabLayout,
+    showTabKind,
+    splitTabLayout,
+    toTabLayoutTemplate,
+    type TabLayout,
+} from './tab-layout.js';
 
 export type UiLayoutObservable = ReturnType<typeof createUiLayout>;
 
@@ -183,6 +192,8 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                         mainTabOrder: [],
                         enabledActivities: {},
                         rememberedSelections: {},
+                        namedTabLayouts: {},
+                        tabLayoutChoices: {},
                     },
                     'load fallback',
                 );
@@ -442,6 +453,110 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                     requestData: {
                         key: memory.key,
                         value: value || '',
+                    },
+                });
+            });
+        },
+        /**
+         * The layout saved as `name`, as made by {@link toTabLayoutTemplate}. Undefined when none is
+         * saved or the saved one is broken.
+         */
+        getNamedTabLayout(name: string) {
+            const template = observable.value.layout?.namedTabLayouts[name];
+            return template && isTabLayoutConsistent(template) ? template : undefined;
+        },
+        /** The names of the saved layouts, in alphabetical order. */
+        listNamedTabLayoutNames() {
+            return Object.keys(observable.value.layout?.namedTabLayouts || {}).toSorted(
+                (nameA, nameB) => nameA.localeCompare(nameB),
+            );
+        },
+        /**
+         * Saves `layout`, without its terminal tabs or any tab's state, as `name`. `undefined`
+         * deletes `name`, along with every choice of it.
+         */
+        setNamedTabLayout({
+            name,
+            layout,
+        }: Readonly<{
+            name: string;
+            layout: Readonly<TabLayout> | undefined;
+        }>) {
+            const current = observable.value.layout;
+            if (!current) {
+                return;
+            }
+            const template = layout && toTabLayoutTemplate(layout);
+            setLayout(
+                template
+                    ? {
+                          ...current,
+                          namedTabLayouts: {
+                              ...current.namedTabLayouts,
+                              [name]: template,
+                          },
+                      }
+                    : {
+                          ...current,
+                          namedTabLayouts: omitObjectKeys(current.namedTabLayouts, [
+                              name,
+                          ]),
+                          tabLayoutChoices: Object.fromEntries(
+                              Object.entries(current.tabLayoutChoices).filter(
+                                  ([
+                                      ,
+                                      choice,
+                                  ]) => choice !== name,
+                              ),
+                          ),
+                      },
+                'setNamedTabLayout',
+            );
+            void save(() => {
+                return fetchApi(namedTabLayoutSaveEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        name,
+                        layout: template,
+                    },
+                });
+            });
+        },
+        /** The named layout `key` starts new pane groups from, while that layout is saved. */
+        getTabLayoutChoice(key: string) {
+            const name = observable.value.layout?.tabLayoutChoices[key];
+            return name && observable.value.layout?.namedTabLayouts[name] ? name : undefined;
+        },
+        /** Chooses the named layout `key` starts new pane groups from. An empty `name` removes it. */
+        setTabLayoutChoice({
+            key,
+            name,
+        }: Readonly<{
+            key: string;
+            name: string;
+        }>) {
+            const current = observable.value.layout;
+            if (!current || (current.tabLayoutChoices[key] || '') === name) {
+                return;
+            }
+            setLayout(
+                {
+                    ...current,
+                    tabLayoutChoices: name
+                        ? {
+                              ...current.tabLayoutChoices,
+                              [key]: name,
+                          }
+                        : omitObjectKeys(current.tabLayoutChoices, [
+                              key,
+                          ]),
+                },
+                'setTabLayoutChoice',
+            );
+            void save(() => {
+                return fetchApi(tabLayoutChoiceSaveEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        key,
+                        name,
                     },
                 });
             });

@@ -27,6 +27,7 @@ import {
     hideRepoEndpoint,
     installUpdateEndpoint,
     isOwnedByUser,
+    namedTabLayoutSaveEndpoint,
     notificationsWebSocket,
     onboardingEndpoint,
     paneInputEndpoint,
@@ -56,6 +57,7 @@ import {
     settingsEndpoint,
     startAtLoginEndpoint,
     switchUpdateEndpoint,
+    tabLayoutChoiceSaveEndpoint,
     tabLayoutSaveEndpoint,
     touchRepoEndpoint,
     uiLayoutEndpoint,
@@ -197,8 +199,10 @@ import {
     pruneFolderStates,
     readUiLayoutRevision,
     saveActivityBar,
+    saveNamedTabLayout,
     saveRememberedSelection,
     saveTabLayout,
+    saveTabLayoutChoice,
 } from './ui-layout.js';
 import {getUpdateStatus, startUpdateInstall, switchToPreparedUpdate} from './update-check.js';
 import {recordUserInput} from './user-input.js';
@@ -901,6 +905,29 @@ const activityBarSaveImplementation = implementor.implementEndpoint(activityBarS
         };
     },
 });
+
+const namedTabLayoutSaveImplementation = implementor.implementEndpoint(namedTabLayoutSaveEndpoint, {
+    async [HttpMethod.Put]({requestData}) {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: await saveNamedTabLayout(requestData),
+            },
+        };
+    },
+});
+
+const tabLayoutChoiceSaveImplementation = implementor.implementEndpoint(
+    tabLayoutChoiceSaveEndpoint,
+    {
+        async [HttpMethod.Put]({requestData}) {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: await saveTabLayoutChoice(requestData),
+                },
+            };
+        },
+    },
+);
 
 const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
     rememberedSelectionSaveEndpoint,
@@ -1640,6 +1667,8 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         tabLayoutSaveImplementation,
         activityBarSaveImplementation,
         rememberedSelectionSaveImplementation,
+        namedTabLayoutSaveImplementation,
+        tabLayoutChoiceSaveImplementation,
         foldersImplementation,
         updateCheckImplementation,
         installUpdateImplementation,

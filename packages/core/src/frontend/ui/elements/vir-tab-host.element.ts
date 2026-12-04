@@ -10,6 +10,7 @@ import {extractEventTarget} from '@augment-vir/web';
 import {convertDuration} from 'date-vir';
 import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
 import {
+    LucideLayoutDashboardIcon,
     LucidePanelRightIcon,
     LucidePlusIcon,
     PopoverAnchor,
@@ -44,6 +45,7 @@ import {
 import {
     findDisplayedTabId,
     findMobileDisplayedTabId,
+    listGroupIds,
     listTabIds,
     moveTab,
     resizeSplit,
@@ -222,6 +224,11 @@ export const VirTabHost = defineAppElement<{
     tabs: Readonly<Record<string, Readonly<TabHostTab>>>;
     newTabOptions: ReadonlyArray<Readonly<TabHostNewTabOption>>;
     isMobile: boolean;
+    /**
+     * The menu of a layout button beside the first group's tabs, in groups split by dividers. No
+     * button when every group is empty.
+     */
+    layoutMenuGroups?: ReadonlyArray<ReadonlyArray<ViraMenuItemEntry>> | undefined;
 }>()({
     tagName: 'vir-tab-host',
     events: {
@@ -264,6 +271,12 @@ export const VirTabHost = defineAppElement<{
         debugTabHosts.delete(host);
     },
     styles: css`
+        .menu-divider {
+            margin: 4px 0;
+            border-top: 1px solid
+                ${viraTheme.colors['vira-grey-foreground-decoration'].foreground.value};
+        }
+
         :host {
             display: flex;
             flex-direction: column;
@@ -637,6 +650,7 @@ export const VirTabHost = defineAppElement<{
             });
         }
 
+        const layoutMenuGroups = (inputs.layoutMenuGroups || []).filter((group) => group.length);
         const hasSideBySideGroups = getObjectTypedValues(inputs.layout.splits).some(
             (split) => split.direction === SplitDirection.Row,
         );
@@ -826,6 +840,37 @@ export const VirTabHost = defineAppElement<{
                         </${ViraMenuTrigger}>
                     </div>
                     <div class="strip-actions">
+                        ${layoutMenuGroups.length &&
+                        (!groupId || groupId === listGroupIds(inputs.layout)[0])
+                            ? html`
+                                  <${ViraMenuTrigger.assign({})}>
+                                      <${ViraButton.assign({
+                                          buttonSize: ViraSize.Small,
+                                          buttonEmphasis: ViraEmphasis.Subtle,
+                                          color: ViraColorVariant.Neutral,
+                                          icon: LucideLayoutDashboardIcon,
+                                      })}
+                                          slot=${ViraMenuTrigger.slotNames[
+                                              'vira-menu-trigger-trigger'
+                                          ]}
+                                          ${tooltip('Layouts')}
+                                      ></${ViraButton}>
+                                      ${layoutMenuGroups.map((group, index) => {
+                                          return html`
+                                              ${index
+                                                  ? html`
+                                                        <div
+                                                            class="menu-divider"
+                                                            role="separator"
+                                                        ></div>
+                                                    `
+                                                  : nothing}
+                                              ${renderMenuItemEntries(group)}
+                                          `;
+                                      })}
+                                  </${ViraMenuTrigger}>
+                              `
+                            : nothing}
                         <${ViraMenuTrigger.assign({})}>
                             <${ViraButton.assign({
                                 buttonSize: ViraSize.Small,

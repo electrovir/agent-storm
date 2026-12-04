@@ -192,6 +192,16 @@ export const VirPaneGroup = defineAppElement<{
         | ReadonlyArray<ReadonlyArray<Readonly<Pick<PaneTab, 'kind' | 'state'>>>>
         | undefined;
     /**
+     * Makes the layout a pane group with no saved layout starts with. Takes precedence over
+     * `defaultTabs`.
+     */
+    createDefaultLayout?: (() => Readonly<TabLayout>) | undefined;
+    /**
+     * The menu of the layout button beside the first group's tabs, in groups split by dividers. No
+     * button when every group is empty.
+     */
+    layoutMenuGroups?: ReadonlyArray<ReadonlyArray<ViraMenuItemEntry>> | undefined;
+    /**
      * Puts the first tab of a terminal kind in the active group, instead of a new group split off
      * to its right.
      */
@@ -362,22 +372,24 @@ export const VirPaneGroup = defineAppElement<{
             baseLayout ||
             uiLayout.takeShowRequests(layoutKey).reduce(
                 (layout: Readonly<TabLayout>, kind) => showTabKind(layout, kind),
-                inputs.defaultTabs
-                    ? createTabLayout(
-                          inputs.defaultTabs.map((groupTabs) => {
-                              return groupTabs.map((tab) => {
-                                  return {
-                                      ...tab,
-                                      id: createTabId(tab.kind),
-                                  };
-                              });
-                          }),
-                      )
-                    : createDefaultTabLayout({
-                          sessions,
-                          panes: inputs.context.panes,
-                          extensionInputs,
-                      }),
+                inputs.createDefaultLayout
+                    ? inputs.createDefaultLayout()
+                    : inputs.defaultTabs
+                      ? createTabLayout(
+                            inputs.defaultTabs.map((groupTabs) => {
+                                return groupTabs.map((tab) => {
+                                    return {
+                                        ...tab,
+                                        id: createTabId(tab.kind),
+                                    };
+                                });
+                            }),
+                        )
+                      : createDefaultTabLayout({
+                            sessions,
+                            panes: inputs.context.panes,
+                            extensionInputs,
+                        }),
             );
         if (!baseLayout) {
             if (isDebugLogEnabled()) {
@@ -917,6 +929,7 @@ export const VirPaneGroup = defineAppElement<{
                     ...pendingPaneOptions,
                 ],
                 isMobile,
+                layoutMenuGroups: inputs.layoutMenuGroups,
             })}
                 ${listen(VirTabHost.events.layoutChanged, (event) => {
                     if (isDebugLogEnabled()) {

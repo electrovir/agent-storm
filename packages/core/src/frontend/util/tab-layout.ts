@@ -228,18 +228,22 @@ function removeGroup(layout: Readonly<TabLayout>, groupId: string): TabLayout {
             },
         },
     };
-    const collapsed: TabLayout =
+    const replaced =
         childIds.length === 1
-            ? {
-                  ...replaceNode(withoutGroup, {
-                      nodeId: parentId,
-                      replacementId: neighborId,
-                  }),
-                  splits: omitObjectKeys(withoutGroup.splits, [
-                      parentId,
-                  ]),
-              }
-            : withoutGroup;
+            ? replaceNode(withoutGroup, {
+                  nodeId: parentId,
+                  replacementId: neighborId,
+              })
+            : undefined;
+    /** Built from `replaced`'s splits, which point the grandparent split at the neighbor. */
+    const collapsed: TabLayout = replaced
+        ? {
+              ...replaced,
+              splits: omitObjectKeys(replaced.splits, [
+                  parentId,
+              ]),
+          }
+        : withoutGroup;
     return {
         ...collapsed,
         activeGroupId:
@@ -997,4 +1001,60 @@ export function splitTabLayout(layout: Readonly<TabLayout>) {
         shared,
         selection,
     };
+}
+
+/**
+ * `layout` as a starting point for new pane groups: the same groups and splits, without terminal
+ * tabs (which need sessions of their own), any tab's state, the selection, or the name of the
+ * layout it was set to. A group the terminal tabs leave empty closes.
+ */
+export function toTabLayoutTemplate(layout: Readonly<TabLayout>): SharedTabLayout {
+    const withoutSessions = getObjectTypedValues(layout.tabs)
+        .filter((tab) => findSessionPaneKind(tab.kind))
+        .reduce((current: Readonly<TabLayout>, tab) => closeTab(current, tab.id), layout);
+    const {shared} = splitTabLayout(withoutSessions);
+    return {
+        ...omitObjectKeys(shared, [
+            'layoutName',
+        ]),
+        tabs: mapObjectValues(shared.tabs, (tabId, tab) => {
+            return omitObjectKeys(tab, [
+                'state',
+            ]);
+        }),
+    };
+}
+
+/**
+ * A new layout from a {@link toTabLayoutTemplate} template, with new tab ids so it shares none with
+ * any other pane group. Each group shows its first tab and the first group is active.
+ */
+export function createTabLayoutFromTemplate(template: Readonly<SharedTabLayout>): TabLayout {
+    const newTabIds = mapObjectValues(template.tabs, (tabId, tab) => createTabId(tab.kind));
+    function toNewTabId(tabId: string) {
+        return assertWrap.isDefined(newTabIds[tabId]);
+    }
+    return joinTabLayout(
+        {
+            ...template,
+            tabs: typedObjectFromEntries(
+                getObjectTypedValues(template.tabs).map((tab) => {
+                    const id = toNewTabId(tab.id);
+                    return [
+                        id,
+                        {
+                            ...tab,
+                            id,
+                        },
+                    ];
+                }),
+            ),
+            groups: mapObjectValues(template.groups, (groupId, group) => {
+                return {
+                    tabIds: group.tabIds.map(toNewTabId),
+                };
+            }),
+        },
+        [],
+    );
 }

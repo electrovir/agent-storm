@@ -1737,6 +1737,10 @@ export const sharedTabLayoutShape = defineShape({
     rootId: '',
     /** Counter for new node ids, so creating one never needs randomness. */
     nextNodeId: 0,
+    /** The named layout this layout was last set to, so it can be reset back to it. */
+    layoutName: optionalShape('', {
+        alsoUndefined: true,
+    }),
 });
 
 export type SharedTabLayout = typeof sharedTabLayoutShape.runtimeType;
@@ -1824,6 +1828,19 @@ export const uiLayoutShape = defineShape({
         keys: '',
         values: '',
     }),
+    /** Tab layouts saved by name, which any pane group can be set to. Their tabs hold no state. */
+    namedTabLayouts: recordShape({
+        keys: '',
+        values: sharedTabLayoutShape,
+    }),
+    /**
+     * The named layout new pane groups start from, keyed by whoever chose it (such as the Build
+     * activity's new threads in one sidebar group).
+     */
+    tabLayoutChoices: recordShape({
+        keys: '',
+        values: '',
+    }),
 });
 
 export type UiLayout = typeof uiLayoutShape.runtimeType;
@@ -1877,6 +1894,44 @@ export const rememberedSelectionSaveEndpoint = defineEndpoint({
             requestData: defineShape({
                 key: '',
                 value: '',
+            }),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: uiLayoutShape,
+                },
+            },
+        },
+    },
+});
+
+/** Saves the tab layout named `name`. An omitted `layout` deletes it, along with every choice of it. */
+export const namedTabLayoutSaveEndpoint = defineEndpoint({
+    path: '/ui-layout/named-tab-layout',
+    requests: {
+        [HttpMethod.Put]: {
+            requestData: defineShape({
+                name: '',
+                layout: optionalShape(sharedTabLayoutShape, {
+                    alsoUndefined: true,
+                }),
+            }),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: uiLayoutShape,
+                },
+            },
+        },
+    },
+});
+
+/** Saves which named layout `key` starts new pane groups from. An empty `name` removes the choice. */
+export const tabLayoutChoiceSaveEndpoint = defineEndpoint({
+    path: '/ui-layout/tab-layout-choice',
+    requests: {
+        [HttpMethod.Put]: {
+            requestData: defineShape({
+                key: '',
+                name: '',
             }),
             responses: {
                 [HttpStatus.Ok]: {
@@ -2567,6 +2622,8 @@ export const agentStormService = defineApi({
         tabLayoutSaveEndpoint,
         activityBarSaveEndpoint,
         rememberedSelectionSaveEndpoint,
+        namedTabLayoutSaveEndpoint,
+        tabLayoutChoiceSaveEndpoint,
         foldersEndpoint,
         updateCheckEndpoint,
         installUpdateEndpoint,
