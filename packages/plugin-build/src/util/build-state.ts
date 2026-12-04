@@ -1,8 +1,8 @@
 // cspell:words unpushed
 import {PrStatus, sidebarThreadOrigins, type PluginCallResponse} from '@agent-storm/common';
-import {type AppContext} from '@agent-storm/core/frontend';
+import {indexContributionsById, type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, filterMap} from '@augment-vir/common';
+import {extractErrorMessage, filterMap, getOrSetFromMap} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {
     buildPluginId,
@@ -356,8 +356,30 @@ export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread
     }
 }
 
-export function findStateThread(state: Readonly<BuildState>, threadId: string) {
-    return state.threads.value?.find((thread) => thread.id === threadId);
+/** Skips re-indexing a thread list by id on every lookup while the same list is current. */
+const threadIndexesByList = new WeakMap<
+    ReadonlyArray<Readonly<Thread>>,
+    ReadonlyMap<Thread['id'], Readonly<Thread>>
+>();
+
+function findListedThread(
+    threads: ReadonlyArray<Readonly<Thread>> | undefined,
+    threadId: Thread['id'],
+) {
+    if (!threads?.length) {
+        return undefined;
+    }
+    const firstThread = threads[0];
+    if (firstThread?.id === threadId) {
+        return firstThread;
+    }
+    return getOrSetFromMap(threadIndexesByList, threads, () => {
+        return indexContributionsById(threads);
+    }).get(threadId);
+}
+
+export function findStateThread(state: Readonly<BuildState>, threadId: Thread['id']) {
+    return findListedThread(state.threads.value, threadId);
 }
 
 export function findBuildRedirect({
@@ -379,15 +401,12 @@ export function findBuildRedirect({
 
 export function findActiveThread(
     {threads, sideChats, paneThreads}: Readonly<ActiveThreadLists>,
-    threadId: string,
+    threadId: Thread['id'],
 ) {
-    function matchesThread(thread: Readonly<Thread>) {
-        return thread.id === threadId;
-    }
     return (
-        threads.value?.find(matchesThread) ||
-        sideChats.value.find(matchesThread) ||
-        paneThreads.value.find(matchesThread)
+        findListedThread(threads.value, threadId) ||
+        findListedThread(sideChats.value, threadId) ||
+        findListedThread(paneThreads.value, threadId)
     );
 }
 

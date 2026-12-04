@@ -371,6 +371,31 @@ describe(arrangeRepoGroups.name, () => {
             ],
         );
     });
+    it('reuses sorted results when a narrower search matches the same threads', () => {
+        const params = {
+            groups,
+            folderInfo: new Map(),
+            repos: [],
+            sorting: SidebarSorting.Activity,
+            onlyShowRecent: true,
+            showHidden: false,
+            searchQuery: 'fix',
+        };
+        const results = arrangeRepoGroups(params);
+        assert.strictEquals(
+            arrangeRepoGroups({
+                ...params,
+                searchQuery: 'fix login',
+            }),
+            results,
+        );
+        assert.isEmpty(
+            arrangeRepoGroups({
+                ...params,
+                searchQuery: 'fix login redirect',
+            }),
+        );
+    });
     it('sorts folders by name with folders lacking threads last', () => {
         assert.deepEquals(
             arrangedNames({

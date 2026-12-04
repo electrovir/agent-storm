@@ -1,7 +1,12 @@
 import {SidebarSorting, type FolderInfo, type SavedRepo} from '@agent-storm/common';
 import {getPrRingRank} from '@agent-storm/core/frontend';
-import {assertWrap} from '@augment-vir/assert';
-import {getOrSetFromMap, pickObjectKeys, type PartialWithUndefined} from '@augment-vir/common';
+import {assertWrap, check} from '@augment-vir/assert';
+import {
+    filterMap,
+    getOrSetFromMap,
+    pickObjectKeys,
+    type PartialWithUndefined,
+} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {type Thread} from '../build-api.js';
 import {type ThreadRepoGroup} from './thread-timeline.js';
@@ -184,33 +189,36 @@ function filterBySearch(
     function matchesNeedle(texts: ReadonlyArray<string | null | undefined>) {
         return texts.some((text) => !!text && text.toLowerCase().includes(needle));
     }
-    const matches = candidates.flatMap((group) => {
-        if (
-            matchesNeedle([
-                group.repo.name,
-                ...getFolderSearchTexts(folderInfo.get(group.repo.path)),
-            ])
-        ) {
-            return [
-                group,
-            ];
-        }
-        const threads = group.threads.filter((thread) => {
-            return matchesNeedle([
-                thread.title,
-                thread.worktreeBranch,
-                ...getFolderSearchTexts(folderInfo.get(thread.cwd)),
-            ]);
-        });
-        return threads.length
-            ? [
-                  {
+    const matches = filterMap(
+        candidates,
+        (group) => {
+            if (
+                matchesNeedle([
+                    group.repo.name,
+                    ...getFolderSearchTexts(folderInfo.get(group.repo.path)),
+                ])
+            ) {
+                return group;
+            }
+            const threads = group.threads.filter((thread) => {
+                return matchesNeedle([
+                    thread.title,
+                    thread.worktreeBranch,
+                    ...getFolderSearchTexts(folderInfo.get(thread.cwd)),
+                ]);
+            });
+            if (!threads.length) {
+                return undefined;
+            }
+            return threads.length === group.threads.length
+                ? group
+                : {
                       ...group,
                       threads,
-                  },
-              ]
-            : [];
-    });
+                  };
+        },
+        check.isDefined,
+    );
     searchMatchesByList.set(groups, {
         needle,
         folderInfo,
@@ -257,45 +265,36 @@ function filterByVisibility({
         return cachedVisibility.groups;
     }
     const reposByPath = getOrSetFromMap(reposByPathCache, repos, () => {
-        return new Map(
-            repos.toReversed().map((repo) => {
-                return [
-                    repo.path,
-                    repo,
-                ] as const;
-            }),
-        );
+        const firstRepoByPath = new Map<SavedRepo['path'], Readonly<SavedRepo>>();
+        repos.forEach((repo) => {
+            if (!firstRepoByPath.has(repo.path)) {
+                firstRepoByPath.set(repo.path, repo);
+            }
+        });
+        return firstRepoByPath;
     });
-    const evaluatedGroups = groups.map((group) => {
+    let nextExpiryCutoffMs = Infinity;
+    const shownGroups = groups.filter((group) => {
         const repo = reposByPath.get(group.repo.path);
         if (repo?.hiddenAtMs) {
-            return {
-                group,
-                isShown: showHidden,
-            };
+            return showHidden;
         } else if (cutoffMs == undefined || group.threads.length) {
-            return {
-                group,
-                isShown: true,
-            };
+            return true;
         }
         const activityMs =
             repo?.lastInteractedAtMs == undefined ? undefined : Math.trunc(repo.lastInteractedAtMs);
-        return {
-            group,
-            isShown: activityMs != undefined && activityMs > cutoffMs,
-            expiryMs: activityMs,
-        };
+        const isShown = activityMs != undefined && activityMs > cutoffMs;
+        if (isShown) {
+            nextExpiryCutoffMs = Math.min(nextExpiryCutoffMs, activityMs);
+        }
+        return isShown;
     });
-    const shownGroups = evaluatedGroups.filter(({isShown}) => isShown).map(({group}) => group);
     visibleGroupsByList.set(groups, {
         groups: shownGroups,
         repos,
         showHidden,
         cutoffMs,
-        nextExpiryCutoffMs: evaluatedGroups.reduce((earliest, {isShown, expiryMs}) => {
-            return isShown && expiryMs != undefined ? Math.min(earliest, expiryMs) : earliest;
-        }, Infinity),
+        nextExpiryCutoffMs,
     });
     return shownGroups;
 }

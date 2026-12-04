@@ -10,13 +10,15 @@ import {createFolderData, type AppContext} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
 import {getObjectTypedEntries, removeNullishValues} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {RuntimeMode, threadShape, type buildApi} from '../build-api.js';
+import {RuntimeMode, ThreadOrigin, threadShape, type buildApi} from '../build-api.js';
 import {buildMemory, toComposerDraftKey} from './build-memory.js';
 import {
     buildActivityId,
     createBuildState,
     describeArchiveLoss,
+    findActiveThread,
     findBuildRedirect,
+    findStateThread,
     findThreadRepos,
     loadThreads,
     openThreadDraft,
@@ -84,6 +86,84 @@ async function withThreadListResponse({
         Reflect.deleteProperty(globalThis.document, 'cookie');
     }
 }
+
+describe(findActiveThread.name, () => {
+    it('finds the first match in the current thread lists', () => {
+        const state = createBuildState();
+        const thread = {
+            ...baseThread,
+            id: 'shared',
+            title: 'Sidebar thread',
+            origin: ThreadOrigin.User,
+        };
+        const sideChat = {
+            ...thread,
+            title: 'Side chat',
+            origin: ThreadOrigin.SideChat,
+        };
+        const paneThread = {
+            ...thread,
+            title: 'Pane thread',
+            origin: ThreadOrigin.PaneChat,
+        };
+        state.paneThreads.setValue([
+            paneThread,
+        ]);
+        const fromPane = findActiveThread(state, thread.id);
+        state.sideChats.setValue([
+            sideChat,
+        ]);
+        const fromSideChat = findActiveThread(state, thread.id);
+        const unloadedSidebar = findStateThread(state, thread.id);
+        state.threads.setValue([
+            {
+                ...thread,
+                id: 'other',
+            },
+            thread,
+            {
+                ...thread,
+                title: 'Duplicate',
+            },
+        ]);
+        assert.deepEquals(
+            {
+                fromPane,
+                fromSideChat,
+                unloadedSidebar,
+                fromSidebar: findActiveThread(state, thread.id),
+                fromBuild: findStateThread(state, thread.id),
+            },
+            {
+                fromPane: paneThread,
+                fromSideChat: sideChat,
+                unloadedSidebar: undefined,
+                fromSidebar: thread,
+                fromBuild: thread,
+            },
+        );
+
+        const updated = {
+            ...thread,
+            title: 'Updated sidebar thread',
+        };
+        storeThread(state, updated);
+        const afterUpdate = findActiveThread(state, thread.id);
+        removeThread(state, thread.id);
+        assert.deepEquals(
+            {
+                afterUpdate,
+                afterRemove: findActiveThread(state, thread.id),
+                fromBuild: findStateThread(state, thread.id),
+            },
+            {
+                afterUpdate: updated,
+                afterRemove: undefined,
+                fromBuild: undefined,
+            },
+        );
+    });
+});
 
 describe(loadThreads.name, () => {
     it('keeps live updates and archives received during a list request', async () => {
