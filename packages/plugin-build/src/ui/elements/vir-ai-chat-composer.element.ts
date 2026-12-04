@@ -7,12 +7,13 @@ import {
     type HourCycle,
     type KeyboardShortcut,
 } from '@agent-storm/core/frontend';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {extractEventTarget} from '@augment-vir/web';
 import {
     classMap,
     css,
     defineElementEvent,
+    guard,
     html,
     listen,
     nothing,
@@ -54,8 +55,7 @@ import {
 import {
     composerCommandSigns,
     describeComposerCommandOrigin,
-    detectComposerPathTrigger,
-    detectComposerTrigger,
+    detectComposerMenuTrigger,
     findComposerCompletionHint,
     formatComposerPathEntry,
     insertComposerCommand,
@@ -64,6 +64,8 @@ import {
     listComposerMenuPaths,
     measureShellCommandPrefix,
     splitComposerCommandMentions,
+    type ComposerPathTrigger,
+    type ComposerTrigger,
 } from '../../util/composer-commands.js';
 import {type composerShortcutActions} from '../../util/composer-shortcuts.js';
 import {collectDroppedFiles} from '../../util/file-drop.js';
@@ -95,6 +97,45 @@ const uploadingIcon = createSizedIcon(LucideLoaderCircleIcon, 20);
 const folderIcon = createSizedIcon(LucideFolderIcon, 14);
 const fileIcon = createSizedIcon(LucideFileIcon, 14);
 
+type CachedMenu<Trigger, Item> = Readonly<{
+    trigger: Trigger;
+    items: ReadonlyArray<Readonly<Item>>;
+    rows: ReadonlyArray<Readonly<ComposerMenuRow>>;
+}>;
+
+/** Skips listing and mapping the menu rows again while the same source list and trigger repeat. */
+function getCachedMenu<Source extends object, Trigger, Item>({
+    cache,
+    source,
+    trigger,
+    list,
+    toRow,
+}: Readonly<{
+    cache: WeakMap<Source, CachedMenu<Trigger, Item>>;
+    source: Source;
+    trigger: Trigger;
+    list: (source: Source) => ReadonlyArray<Readonly<Item>>;
+    toRow: (item: Readonly<Item>) => ComposerMenuRow;
+}>) {
+    const cached = cache.get(source);
+    if (cached && check.deepEquals(cached.trigger, trigger)) {
+        return cached;
+    }
+    const items = list(source);
+    const menu = {
+        trigger,
+        items,
+        rows: items.map(toRow),
+    };
+    cache.set(source, menu);
+    return menu;
+}
+
+const commandMenusByList = new WeakMap<
+    ReadonlyArray<Readonly<ComposerCommand>>,
+    CachedMenu<ComposerTrigger, ComposerCommand>
+>();
+
 function toCommandMenuRow(command: Readonly<ComposerCommand>): ComposerMenuRow {
     return {
         label: `${composerCommandSigns[command.kind]}${command.name}`,
@@ -105,6 +146,11 @@ function toCommandMenuRow(command: Readonly<ComposerCommand>): ComposerMenuRow {
         },
     };
 }
+
+const pathMenusByList = new WeakMap<
+    ReadonlyArray<Readonly<ComposerPathEntry>>,
+    CachedMenu<ComposerPathTrigger, ComposerPathEntry>
+>();
 
 function toPathMenuRow(entry: Readonly<ComposerPathEntry>): ComposerMenuRow {
     return {
@@ -663,22 +709,17 @@ export const VirAiChatComposer = defineAppElement<{
             const isSteppingHistory = state.historyIndex != undefined;
             const canOpen = isFocused && !inputs.questionAction && !isSteppingHistory;
             const found = canOpen
-                ? detectComposerTrigger({
+                ? detectComposerMenuTrigger({
                       text,
                       cursor: caret,
                   })
                 : undefined;
-            const pathFound = canOpen
-                ? detectComposerPathTrigger({
-                      text,
-                      cursor: caret,
-                  })
-                : undefined;
-            const rangeStart = (found || pathFound)?.rangeStart;
+            const foundTrigger = found && ('trigger' in found ? found.trigger : found.pathTrigger);
             return {
-                trigger: found,
-                pathTrigger: pathFound,
-                isDismissed: rangeStart != undefined && rangeStart === state.dismissedTriggerStart,
+                trigger: found && 'trigger' in found ? found.trigger : undefined,
+                pathTrigger: found && 'pathTrigger' in found ? found.pathTrigger : undefined,
+                isDismissed:
+                    !!foundTrigger && foundTrigger.rangeStart === state.dismissedTriggerStart,
             };
         }
 
@@ -695,11 +736,19 @@ export const VirAiChatComposer = defineAppElement<{
         const trigger = isMenuBlocked ? undefined : caretTrigger.trigger;
         const pathTrigger = isMenuBlocked ? undefined : caretTrigger.pathTrigger;
         const menuTrigger = trigger || pathTrigger;
-        const menuCommands =
+        const commandMenu =
             trigger && inputs.commands
-                ? listComposerMenuCommands({
-                      commands: inputs.commands,
+                ? getCachedMenu({
+                      cache: commandMenusByList,
+                      source: inputs.commands,
                       trigger,
+                      list(commands) {
+                          return listComposerMenuCommands({
+                              commands,
+                              trigger,
+                          });
+                      },
+                      toRow: toCommandMenuRow,
                   })
                 : undefined;
         /** A listing of another folder stays out, and the menu shows it loading. */
@@ -707,16 +756,22 @@ export const VirAiChatComposer = defineAppElement<{
             inputs.pathListing?.folder === pathTrigger?.folder
                 ? inputs.pathListing?.entries
                 : undefined;
-        const menuPaths =
+        const pathMenu =
             pathTrigger && pathEntries
-                ? listComposerMenuPaths({
-                      entries: pathEntries,
+                ? getCachedMenu({
+                      cache: pathMenusByList,
+                      source: pathEntries,
                       trigger: pathTrigger,
+                      list(entries) {
+                          return listComposerMenuPaths({
+                              entries,
+                              trigger: pathTrigger,
+                          });
+                      },
+                      toRow: toPathMenuRow,
                   })
                 : undefined;
-        const menuRows = trigger
-            ? menuCommands?.map(toCommandMenuRow)
-            : menuPaths?.map(toPathMenuRow);
+        const menuRows = trigger ? commandMenu?.rows : pathMenu?.rows;
         const menuKey = trigger
             ? `${trigger.rangeStart}:${trigger.kind}:${trigger.query}`
             : pathTrigger
@@ -726,8 +781,8 @@ export const VirAiChatComposer = defineAppElement<{
             state.activeMenuRow.menuKey === menuKey
                 ? Math.min(state.activeMenuRow.index, (menuRows?.length || 1) - 1)
                 : 0;
-        const activeMenuCommand = trigger ? menuCommands?.[activeMenuIndex] : undefined;
-        const activeMenuPath = pathTrigger ? menuPaths?.[activeMenuIndex] : undefined;
+        const activeMenuCommand = commandMenu?.items[activeMenuIndex];
+        const activeMenuPath = pathMenu?.items[activeMenuIndex];
         const activeMenuWord = activeMenuCommand
             ? {
                   prefix: composerCommandSigns[activeMenuCommand.kind],
@@ -826,8 +881,8 @@ export const VirAiChatComposer = defineAppElement<{
          * folder ends the `@` word instead of opening the folder in the menu.
          */
         function pickMenuRow({index, isEnter}: Readonly<{index: number; isEnter: boolean}>) {
-            const command = menuCommands?.[index];
-            const entry = menuPaths?.[index];
+            const command = commandMenu?.items[index];
+            const entry = pathMenu?.items[index];
             if (trigger && command) {
                 const text = applyInsertion(
                     insertComposerCommand({
@@ -953,7 +1008,7 @@ export const VirAiChatComposer = defineAppElement<{
             );
         }
 
-        const attachmentCards = inputs.attachments.map((attachment) => {
+        function renderAttachmentCard(attachment: Readonly<ComposerAttachment>) {
             return html`
                 <div
                     class=${classMap({
@@ -1001,7 +1056,7 @@ export const VirAiChatComposer = defineAppElement<{
                     ></${ViraButton}>
                 </div>
             `;
-        });
+        }
 
         /**
          * Painted behind the message box, which has no background, so the tags' colors show through
@@ -1009,21 +1064,30 @@ export const VirAiChatComposer = defineAppElement<{
          * be reformatted onto its own lines.
          */
         function renderHighlights(text: string) {
-            return splitComposerCommandMentions({
-                text,
-                commands: inputs.commands || [],
-            }).map((part) => {
-                if (!part.command) {
-                    return part.text;
-                }
-                const color = findCommandMentionColor(part.command);
-                const style = css`
-                    background-color: ${color};
-                    box-shadow: 0 0 0 2px ${color};
-                `;
-                // prettier-ignore
-                return html`<mark style=${style}>${part.text}</mark>`;
-            });
+            const commands = inputs.commands;
+            return guard(
+                [
+                    text,
+                    commands,
+                ],
+                () => {
+                    return splitComposerCommandMentions({
+                        text,
+                        commands: commands || [],
+                    }).map((part) => {
+                        if (!part.command) {
+                            return part.text;
+                        }
+                        const color = findCommandMentionColor(part.command);
+                        const style = css`
+                            background-color: ${color};
+                            box-shadow: 0 0 0 2px ${color};
+                        `;
+                        // prettier-ignore
+                        return html`<mark style=${style}>${part.text}</mark>`;
+                    });
+                },
+            );
         }
 
         /**
@@ -1041,13 +1105,15 @@ export const VirAiChatComposer = defineAppElement<{
                   ]
                 : completionHint && menuTrigger
                   ? [
-                        ...renderHighlights(inputs.text.slice(0, menuTrigger.rangeStart)),
+                        renderHighlights(inputs.text.slice(0, menuTrigger.rangeStart)),
                         completionHint.kept,
                         // prettier-ignore
                         html`<span class="completion-hint">${completionHint.completion}</span>`,
-                        ...renderHighlights(inputs.text.slice(menuTrigger.rangeEnd)),
+                        renderHighlights(inputs.text.slice(menuTrigger.rangeEnd)),
                     ]
-                  : renderHighlights(inputs.text)),
+                  : [
+                        renderHighlights(inputs.text),
+                    ]),
             /** Gives a trailing newline its own line, as the message box does. */
             ' ',
         ];
@@ -1121,9 +1187,13 @@ export const VirAiChatComposer = defineAppElement<{
                 })}
             >
                 ${inputs.attachments.length
-                    ? html`
-                          <div class="attachments">${attachmentCards}</div>
-                      `
+                    ? guard([inputs.attachments], () => {
+                          return html`
+                              <div class="attachments">
+                                  ${inputs.attachments.map(renderAttachmentCard)}
+                              </div>
+                          `;
+                      })
                     : nothing}
                 <div
                     class=${classMap({
@@ -1236,6 +1306,18 @@ export const VirAiChatComposer = defineAppElement<{
                                 })
                             ) {
                                 event.preventDefault();
+                                return;
+                            }
+                            /**
+                             * An on-screen keyboard's return key reports itself as a plain Enter,
+                             * indistinguishable from a hardware one, so touch devices leave it to
+                             * start a new line and send only from the send button.
+                             */
+                            const isTouchReturn =
+                                event.key === 'Enter' &&
+                                !hasModifier &&
+                                globalThis.matchMedia('(pointer: coarse)').matches;
+                            if (isTouchReturn) {
                                 return;
                             }
                             const isWorktreeShortcut = matchesShortcut({

@@ -1,4 +1,10 @@
-import {escapeStringForRegExp, getObjectTypedValues} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {
+    escapeStringForRegExp,
+    filterMap,
+    getObjectTypedValues,
+    getOrSetFromMap,
+} from '@augment-vir/common';
 import {
     ComposerCommandKind,
     ComposerCommandSource,
@@ -17,43 +23,6 @@ export type ComposerTrigger = Readonly<{
     rangeEnd: number;
 }>;
 
-/**
- * The menu trigger at `cursor` in `text`: a `/` or currency sign starting the word that ends at the
- * caret. A `/` word with another slash in it is a path, and a `$` followed by a number is an
- * amount, so neither opens the menu.
- */
-export function detectComposerTrigger({
-    text,
-    cursor,
-}: Readonly<{
-    text: string;
-    cursor: number;
-}>): ComposerTrigger | undefined {
-    const word = text.slice(0, cursor).split(/\s/).at(-1) || '';
-    const rangeStart = cursor - word.length;
-    const wordEnd = cursor + (text.slice(cursor).split(/\s/)[0] || '').length;
-    const sign = /^\p{Sc}/u.exec(word)?.[0];
-    if (word.startsWith('/')) {
-        return /[/\\]/.test(text.slice(rangeStart + 1, wordEnd))
-            ? undefined
-            : {
-                  kind: ComposerCommandKind.Command,
-                  query: word.slice(1),
-                  rangeStart,
-                  rangeEnd: cursor,
-              };
-    } else if (sign && !/^\.?\d/.test(word.slice(sign.length))) {
-        return {
-            kind: ComposerCommandKind.Skill,
-            query: word.slice(sign.length),
-            rangeStart,
-            rangeEnd: cursor,
-        };
-    } else {
-        return undefined;
-    }
-}
-
 /** The `@` word at the caret, which opens the menu of files and folders. */
 export type ComposerPathTrigger = Readonly<{
     /**
@@ -68,25 +37,64 @@ export type ComposerPathTrigger = Readonly<{
     rangeEnd: number;
 }>;
 
-/** The `@` path trigger at `cursor` in `text`: an `@` starting the word that ends at the caret. */
-export function detectComposerPathTrigger({
+/**
+ * The command, skill, or `@` path typed through `cursor`, if the word opens a menu: `trigger` for a
+ * command or skill, `pathTrigger` for a path. A `/` word with another slash in it is a path, and a
+ * currency sign followed by a number is an amount, so neither opens the menu.
+ */
+export function detectComposerMenuTrigger({
     text,
     cursor,
 }: Readonly<{
     text: string;
     cursor: number;
-}>): ComposerPathTrigger | undefined {
-    const word = text.slice(0, cursor).split(/\s/).at(-1) || '';
-    if (!word.startsWith('@')) {
-        return undefined;
+}>):
+    | Readonly<{trigger: ComposerTrigger}>
+    | Readonly<{pathTrigger: ComposerPathTrigger}>
+    | undefined {
+    const beforeCaret = text.slice(0, cursor);
+    const whitespace = /\s/;
+    let wordStart = beforeCaret.length;
+    while (wordStart > 0 && !whitespace.test(beforeCaret.charAt(wordStart - 1))) {
+        wordStart--;
     }
-    const folderEnd = word.lastIndexOf('/') + 1 || 1;
-    return {
-        folder: word.slice(1, folderEnd),
-        query: word.slice(folderEnd),
-        rangeStart: cursor - word.length,
-        rangeEnd: cursor,
-    };
+    const word = beforeCaret.slice(wordStart);
+    const rangeStart = cursor - word.length;
+    if (word.startsWith('@')) {
+        const folderEnd = word.lastIndexOf('/') + 1 || 1;
+        return {
+            pathTrigger: {
+                folder: word.slice(1, folderEnd),
+                query: word.slice(folderEnd),
+                rangeStart,
+                rangeEnd: cursor,
+            },
+        };
+    } else if (word.startsWith('/')) {
+        const wordEnd = cursor + (/^\S*/.exec(text.slice(cursor))?.[0].length || 0);
+        return /[/\\]/.test(text.slice(rangeStart + 1, wordEnd))
+            ? undefined
+            : {
+                  trigger: {
+                      kind: ComposerCommandKind.Command,
+                      query: word.slice(1),
+                      rangeStart,
+                      rangeEnd: cursor,
+                  },
+              };
+    } else {
+        const sign = /^\p{Sc}/u.exec(word)?.[0];
+        return sign && !/^\.?\d/.test(word.slice(sign.length))
+            ? {
+                  trigger: {
+                      kind: ComposerCommandKind.Skill,
+                      query: word.slice(sign.length),
+                      rangeStart,
+                      rangeEnd: cursor,
+                  },
+              }
+            : undefined;
+    }
 }
 
 /**
@@ -105,13 +113,30 @@ export function measureShellCommandPrefix(text: string) {
     return /^\s*!/.exec(text)?.[0].length || 0;
 }
 
+function createMatchQuery(query: string) {
+    const text = query.toLowerCase();
+    if (!text) {
+        return undefined;
+    }
+    let boundaryPattern: RegExp | undefined;
+    return {
+        text,
+        findBoundary(value: string) {
+            boundaryPattern ??= new RegExp(`[-_/: ]${escapeStringForRegExp(text)}`);
+            return value.search(boundaryPattern);
+        },
+    };
+}
+
+type MatchQuery = NonNullable<ReturnType<typeof createMatchQuery>>;
+
 function scoreMatch({
     value,
-    query,
+    query: {text: query, findBoundary},
     tiers,
 }: Readonly<{
     value: string;
-    query: string;
+    query: Readonly<MatchQuery>;
     /** Lower ranks higher. A match type without a tier doesn't match. */
     tiers: Readonly<{
         exact: number;
@@ -130,10 +155,7 @@ function scoreMatch({
     } else if (value.startsWith(query)) {
         return tiers.prefix + lengthPenalty;
     }
-    const boundaryIndex =
-        tiers.boundary == undefined
-            ? -1
-            : value.search(new RegExp(`[-_/: ]${escapeStringForRegExp(query)}`));
+    const boundaryIndex = tiers.boundary == undefined ? -1 : findBoundary(value);
     if (tiers.boundary != undefined && boundaryIndex !== -1) {
         return tiers.boundary + (boundaryIndex + 1) * 2 + lengthPenalty;
     }
@@ -143,20 +165,19 @@ function scoreMatch({
     } else if (tiers.fuzzy == undefined) {
         return undefined;
     }
-    const matchIndexes = value.split('').reduce<number[]>((indexes, character, index) => {
-        return indexes.length < query.length && character === query[indexes.length]
-            ? [
-                  ...indexes,
-                  index,
-              ]
-            : indexes;
-    }, []);
-    if (matchIndexes.length !== query.length) {
+    const firstMatch = value.indexOf(query.charAt(0));
+    if (firstMatch === -1) {
         return undefined;
     }
-    const firstMatch = matchIndexes[0] ?? 0;
+    let lastMatch = firstMatch;
+    for (let queryIndex = 1; queryIndex < query.length; queryIndex++) {
+        lastMatch = value.indexOf(query.charAt(queryIndex), lastMatch + 1);
+        if (lastMatch === -1) {
+            return undefined;
+        }
+    }
     /** The characters the fuzzy match skips between its first and last matched character. */
-    const skipped = (matchIndexes.at(-1) ?? 0) - firstMatch + 1 - query.length;
+    const skipped = lastMatch - firstMatch + 1 - query.length;
     return tiers.fuzzy + firstMatch * 2 + skipped * 4 + lengthPenalty;
 }
 
@@ -187,9 +208,14 @@ export const composerCommandSigns: Readonly<Record<ComposerCommandKind, string>>
 };
 
 const mentionSigns = getObjectTypedValues(composerCommandSigns);
+/** Skips regrouping the same command list by name on every call that splits a message into words. */
+const commandNameIndexes = new WeakMap<
+    ReadonlyArray<Readonly<ComposerCommand>>,
+    ReadonlyMap<string, ReadonlyArray<Readonly<ComposerCommand>>>
+>();
 
-function scoreCommand(command: Readonly<ComposerCommand>, query: string) {
-    const scores = [
+function scoreCommand(command: Readonly<ComposerCommand>, query: Readonly<MatchQuery>) {
+    const score = Math.min(
         scoreMatch({
             value: command.name.toLowerCase(),
             query,
@@ -200,7 +226,7 @@ function scoreCommand(command: Readonly<ComposerCommand>, query: string) {
                 includes: 6,
                 fuzzy: 100,
             },
-        }),
+        }) ?? Infinity,
         scoreMatch({
             value: command.description.toLowerCase(),
             query,
@@ -210,7 +236,7 @@ function scoreCommand(command: Readonly<ComposerCommand>, query: string) {
                 boundary: 24,
                 includes: 26,
             },
-        }),
+        }) ?? Infinity,
         scoreMatch({
             value: describeComposerCommandOrigin(command).toLowerCase(),
             query,
@@ -219,9 +245,9 @@ function scoreCommand(command: Readonly<ComposerCommand>, query: string) {
                 prefix: 42,
                 includes: 44,
             },
-        }),
-    ].filter((score) => score != undefined);
-    return scores.length ? Math.min(...scores) : undefined;
+        }) ?? Infinity,
+    );
+    return score === Infinity ? undefined : score;
 }
 
 /**
@@ -250,26 +276,25 @@ export function listComposerMenuCommands({
     commands: ReadonlyArray<Readonly<ComposerCommand>>;
     trigger: ComposerTrigger;
 }>) {
-    const query = trigger.query.toLowerCase();
-    return commands
-        .filter((command) => {
-            return (
-                command.kind === ComposerCommandKind.Skill ||
-                (trigger.kind === ComposerCommandKind.Command && !trigger.rangeStart)
-            );
-        })
-        .flatMap((command) => {
+    const query = createMatchQuery(trigger.query);
+    const includesCommands = trigger.kind === ComposerCommandKind.Command && !trigger.rangeStart;
+    return filterMap(
+        commands,
+        (command) => {
+            if (!includesCommands && command.kind !== ComposerCommandKind.Skill) {
+                return undefined;
+            }
             const score = query ? scoreCommand(command, query) : 0;
             return score == undefined
-                ? []
-                : [
-                      {
-                          command,
-                          score,
-                          group: sourceOrder[command.source],
-                      },
-                  ];
-        })
+                ? undefined
+                : {
+                      command,
+                      score,
+                      group: sourceOrder[command.source],
+                  };
+        },
+        check.isDefined,
+    )
         .sort((left, right) => {
             return (
                 left.score - right.score ||
@@ -296,10 +321,14 @@ export function listComposerMenuPaths({
     entries: ReadonlyArray<Readonly<ComposerPathEntry>>;
     trigger: ComposerPathTrigger;
 }>) {
-    const query = trigger.query.toLowerCase();
-    return entries
-        .filter((entry) => query.startsWith('.') || !entry.name.startsWith('.'))
-        .flatMap((entry) => {
+    const query = createMatchQuery(trigger.query);
+    const showsDotEntries = query?.text.startsWith('.');
+    return filterMap(
+        entries,
+        (entry) => {
+            if (!showsDotEntries && entry.name.startsWith('.')) {
+                return undefined;
+            }
             const score = query
                 ? scoreMatch({
                       value: entry.name.toLowerCase(),
@@ -314,14 +343,14 @@ export function listComposerMenuPaths({
                   })
                 : 0;
             return score == undefined
-                ? []
-                : [
-                      {
-                          entry,
-                          score,
-                      },
-                  ];
-        })
+                ? undefined
+                : {
+                      entry,
+                      score,
+                  };
+        },
+        check.isDefined,
+    )
         .sort((left, right) => {
             return (
                 left.score - right.score ||
@@ -353,12 +382,18 @@ export function splitComposerCommandMentions({
         ];
     }
     const parts = text.split(/(\s+)/).map((part, index) => {
-        const command = mentionSigns.some((sign) => part.startsWith(sign))
-            ? commands.find(({kind, name}) => {
-                  return kind === ComposerCommandKind.Skill
-                      ? mentionSigns.some((sign) => part === `${sign}${name}`)
-                      : !index && part === `${composerCommandSigns[kind]}${name}`;
+        const sign = mentionSigns.find((candidate) => part.startsWith(candidate));
+        const command = sign
+            ? getOrSetFromMap(commandNameIndexes, commands, () => {
+                  return Map.groupBy(commands, ({name}) => name);
               })
+                  .get(part.slice(sign.length))
+                  ?.find(({kind}) => {
+                      return (
+                          kind === ComposerCommandKind.Skill ||
+                          (!index && sign === composerCommandSigns[kind])
+                      );
+                  })
             : undefined;
         return {
             text: part,

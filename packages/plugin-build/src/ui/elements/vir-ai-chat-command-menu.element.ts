@@ -1,7 +1,7 @@
 // cspell:words listbox
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {type PartialWithUndefined} from '@augment-vir/common';
-import {classMap, css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {classMap, css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
     ViraEmphasis,
     ViraIcon,
@@ -41,6 +41,8 @@ export type ComposerMenuRow = {
         color: ViraThemeColorName;
     }>;
 }>;
+
+const menusWithPendingScroll = new WeakSet<HTMLElement>();
 
 /**
  * The rows matching the word typed at the composer's caret, such as its commands and skills, shown
@@ -123,17 +125,21 @@ export const VirAiChatCommandMenu = defineAppElement<{
         }
     `,
     render({inputs, dispatch, events, host}) {
-        /** This render is what moves `.active`, so the row to scroll to exists only after it. */
-        requestAnimationFrame(() => {
-            host.shadowRoot.querySelector('.active')?.scrollIntoView({
-                block: 'nearest',
-            });
-        });
-
         if (!inputs.rows?.length) {
             return html`
                 <div class="empty">${inputs.rows ? inputs.emptyText : inputs.loadingText}</div>
             `;
+        }
+
+        if (!menusWithPendingScroll.has(host)) {
+            menusWithPendingScroll.add(host);
+            /** This render is what moves `.active`, so the row to scroll to exists only after it. */
+            requestAnimationFrame(() => {
+                menusWithPendingScroll.delete(host);
+                host.shadowRoot.querySelector('.active')?.scrollIntoView({
+                    block: 'nearest',
+                });
+            });
         }
 
         return html`
@@ -164,25 +170,29 @@ export const VirAiChatCommandMenu = defineAppElement<{
                                 );
                             })}
                         >
-                            ${row.icon
-                                ? html`
-                                      <${ViraIcon.assign({
-                                          icon: row.icon,
-                                      })}></${ViraIcon}>
-                                  `
-                                : nothing}
-                            <span class="name">${row.label}</span>
-                            <span class="description">${row.description}</span>
-                            ${row.tag
-                                ? html`
-                                      <${ViraTag.assign({
-                                          text: row.tag.text,
-                                          size: ViraSize.Small,
-                                          color: row.tag.color,
-                                          emphasis: ViraEmphasis.Subtle,
-                                      })}></${ViraTag}>
-                                  `
-                                : nothing}
+                            ${guard([row], () => {
+                                return html`
+                                    ${row.icon
+                                        ? html`
+                                              <${ViraIcon.assign({
+                                                  icon: row.icon,
+                                              })}></${ViraIcon}>
+                                          `
+                                        : nothing}
+                                    <span class="name">${row.label}</span>
+                                    <span class="description">${row.description}</span>
+                                    ${row.tag
+                                        ? html`
+                                              <${ViraTag.assign({
+                                                  text: row.tag.text,
+                                                  size: ViraSize.Small,
+                                                  color: row.tag.color,
+                                                  emphasis: ViraEmphasis.Subtle,
+                                              })}></${ViraTag}>
+                                          `
+                                        : nothing}
+                                `;
+                            })}
                         </div>
                     `;
                 })}

@@ -2,8 +2,7 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {ComposerCommandKind, ComposerCommandSource} from '../build-api.js';
 import {
-    detectComposerPathTrigger,
-    detectComposerTrigger,
+    detectComposerMenuTrigger,
     findComposerCompletionHint,
     insertComposerCommand,
     insertComposerPath,
@@ -28,31 +27,35 @@ function createCommand(
     };
 }
 
-describe(detectComposerTrigger.name, () => {
+describe(`${detectComposerMenuTrigger.name} commands and skills`, () => {
     it('finds the word at the caret', () => {
         assert.deepEquals(
             [
-                detectComposerTrigger({
+                detectComposerMenuTrigger({
                     text: 'run /rev now',
                     cursor: 8,
                 }),
-                detectComposerTrigger({
-                    text: 'use $dep',
+                detectComposerMenuTrigger({
+                    text: 'use\u00a0$dep',
                     cursor: 8,
                 }),
             ],
             [
                 {
-                    kind: ComposerCommandKind.Command,
-                    query: 'rev',
-                    rangeStart: 4,
-                    rangeEnd: 8,
+                    trigger: {
+                        kind: ComposerCommandKind.Command,
+                        query: 'rev',
+                        rangeStart: 4,
+                        rangeEnd: 8,
+                    },
                 },
                 {
-                    kind: ComposerCommandKind.Skill,
-                    query: 'dep',
-                    rangeStart: 4,
-                    rangeEnd: 8,
+                    trigger: {
+                        kind: ComposerCommandKind.Skill,
+                        query: 'dep',
+                        rangeStart: 4,
+                        rangeEnd: 8,
+                    },
                 },
             ],
         );
@@ -61,16 +64,21 @@ describe(detectComposerTrigger.name, () => {
     it('ignores paths and amounts', () => {
         assert.deepEquals(
             [
-                detectComposerTrigger({
+                detectComposerMenuTrigger({
                     text: '/usr/bin',
                     cursor: 3,
                 }),
-                detectComposerTrigger({
+                detectComposerMenuTrigger({
+                    text: 'load /config\\example',
+                    cursor: 10,
+                }),
+                detectComposerMenuTrigger({
                     text: 'costs $10k',
                     cursor: 10,
                 }),
             ],
             [
+                undefined,
                 undefined,
                 undefined,
             ],
@@ -178,6 +186,48 @@ describe(splitComposerCommandMentions.name, () => {
                     text: ' /clear\n$nope',
                     command: undefined,
                 },
+            ],
+        );
+    });
+
+    it('keeps list order for commands and skills with the same name', () => {
+        const command = createCommand('review', ComposerCommandKind.Command);
+        const repoSkill = createCommand(
+            'review',
+            ComposerCommandKind.Skill,
+            ComposerCommandSource.Repo,
+        );
+        const personalSkill = createCommand('review', ComposerCommandKind.Skill);
+        const commands = [
+            command,
+            repoSkill,
+            personalSkill,
+        ];
+
+        assert.deepEquals(
+            [
+                commands,
+                [
+                    personalSkill,
+                    ...commands,
+                ],
+            ].map((commandList) => {
+                return splitComposerCommandMentions({
+                    text: '/review $review /review',
+                    commands: commandList,
+                }).flatMap(({command}) => (command ? [command] : []));
+            }),
+            [
+                [
+                    command,
+                    repoSkill,
+                    repoSkill,
+                ],
+                [
+                    personalSkill,
+                    personalSkill,
+                    personalSkill,
+                ],
             ],
         );
     });
@@ -291,31 +341,35 @@ describe(findComposerCompletionHint.name, () => {
     });
 });
 
-describe(detectComposerPathTrigger.name, () => {
+describe(`${detectComposerMenuTrigger.name} file suggestions`, () => {
     it('splits the `@` word at the caret into its folder and the name being typed', () => {
         assert.deepEquals(
             [
-                detectComposerPathTrigger({
-                    text: 'see @../app/src/ut',
+                detectComposerMenuTrigger({
+                    text: 'see\t@../app/src/ut',
                     cursor: 18,
                 }),
-                detectComposerPathTrigger({
+                detectComposerMenuTrigger({
                     text: '@',
                     cursor: 1,
                 }),
             ],
             [
                 {
-                    folder: '../app/src/',
-                    query: 'ut',
-                    rangeStart: 4,
-                    rangeEnd: 18,
+                    pathTrigger: {
+                        folder: '../app/src/',
+                        query: 'ut',
+                        rangeStart: 4,
+                        rangeEnd: 18,
+                    },
                 },
                 {
-                    folder: '',
-                    query: '',
-                    rangeStart: 0,
-                    rangeEnd: 1,
+                    pathTrigger: {
+                        folder: '',
+                        query: '',
+                        rangeStart: 0,
+                        rangeEnd: 1,
+                    },
                 },
             ],
         );
@@ -323,7 +377,7 @@ describe(detectComposerPathTrigger.name, () => {
 
     it('ignores an `@` inside a word', () => {
         assert.isUndefined(
-            detectComposerPathTrigger({
+            detectComposerMenuTrigger({
                 text: 'mail me@example.com',
                 cursor: 19,
             }),
@@ -405,6 +459,33 @@ describe(listComposerMenuPaths.name, () => {
                 'util',
                 'utils.ts',
                 'test-utils',
+            ],
+        );
+    });
+
+    it('ranks fuzzy matches and requires each repeated letter', () => {
+        assert.deepEquals(
+            listComposerMenuPaths({
+                entries: [
+                    'report.ts',
+                    'append-report.ts',
+                    'prep-report.ts',
+                    'paper-report.ts',
+                ].map((name) => {
+                    return {
+                        name,
+                        isFolder: false,
+                    };
+                }),
+                trigger: {
+                    ...trigger,
+                    query: 'PPR',
+                },
+            }).map((entry) => entry.name),
+            [
+                'paper-report.ts',
+                'prep-report.ts',
+                'append-report.ts',
             ],
         );
     });
