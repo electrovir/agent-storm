@@ -554,113 +554,124 @@ export const buildActivity = defineActivity({
             shownLayoutName && uiLayout.getNamedTabLayout(shownLayoutName)
                 ? shownLayoutName
                 : undefined;
-        const layoutMenuEntries: ViraMenuItemEntry[] = [
-            ...uiLayout.listNamedTabLayoutNames().map((layoutName): ViraMenuItemEntry => {
-                return {
-                    content: layoutName,
-                    selected: layoutName === appliedName,
+        /** Split by dividers: picking a layout, saving layouts, and choosing new threads' layout. */
+        const layoutMenuGroups: ViraMenuItemEntry[][] = [
+            [
+                ...uiLayout.listNamedTabLayoutNames().map((layoutName): ViraMenuItemEntry => {
+                    return {
+                        content: layoutName,
+                        selected: layoutName === appliedName,
+                        onClick() {
+                            applyNamedLayout(layoutName);
+                        },
+                    };
+                }),
+                ...(appliedName
+                    ? [
+                          {
+                              content: `Reset to ${appliedName}`,
+                              onClick() {
+                                  applyNamedLayout(appliedName);
+                              },
+                          },
+                      ]
+                    : []),
+            ],
+            [
+                ...(appliedName
+                    ? [
+                          {
+                              content: `Save over ${appliedName}`,
+                              onClick() {
+                                  saveNamedLayout(appliedName);
+                              },
+                          },
+                      ]
+                    : []),
+                {
+                    content: 'Save as new layout…',
                     onClick() {
-                        applyNamedLayout(layoutName);
+                        const layoutName = window.prompt('Layout name:')?.trim();
+                        if (
+                            layoutName &&
+                            (!uiLayout.getNamedTabLayout(layoutName) ||
+                                window.confirm(`Replace the saved ${layoutName} layout?`))
+                        ) {
+                            saveNamedLayout(layoutName);
+                        }
                     },
-                };
-            }),
-            ...(appliedName
-                ? [
-                      {
-                          content: `Reset to ${appliedName}`,
-                          onClick() {
-                              applyNamedLayout(appliedName);
-                          },
-                      },
-                      {
-                          content: `Save over ${appliedName}`,
-                          onClick() {
-                              saveNamedLayout(appliedName);
-                          },
-                      },
-                  ]
-                : []),
-            {
-                content: 'Save as new layout…',
-                onClick() {
-                    const layoutName = window.prompt('Layout name:')?.trim();
-                    if (
-                        layoutName &&
-                        (!uiLayout.getNamedTabLayout(layoutName) ||
-                            window.confirm(`Replace the saved ${layoutName} layout?`))
-                    ) {
-                        saveNamedLayout(layoutName);
-                    }
                 },
-            },
-            ...(appliedName && groupChoice !== appliedName
-                ? [
-                      {
-                          content: `Use ${appliedName} for new threads in ${groupName}`,
-                          onClick() {
-                              chooseNewThreadLayout({
-                                  key: groupLayoutKey,
-                                  layoutName: appliedName,
-                              });
+                ...(appliedName
+                    ? [
+                          {
+                              content: `Delete ${appliedName}…`,
+                              onClick() {
+                                  if (window.confirm(`Delete the ${appliedName} layout?`)) {
+                                      uiLayout.setNamedTabLayout({
+                                          name: appliedName,
+                                          layout: undefined,
+                                      });
+                                      resetOtherDrafts();
+                                  }
+                              },
                           },
-                      },
-                  ]
-                : []),
-            ...(appliedName && sharedChoice !== appliedName
-                ? [
-                      {
-                          content: `Use ${appliedName} for all new threads`,
-                          onClick() {
-                              chooseNewThreadLayout({
-                                  key: defaultThreadLayoutKey,
-                                  layoutName: appliedName,
-                              });
-                          },
-                      },
-                  ]
-                : []),
-            ...(groupChoice
-                ? [
-                      {
-                          content: `Stop using ${groupChoice} for new threads in ${groupName}`,
-                          onClick() {
-                              chooseNewThreadLayout({
-                                  key: groupLayoutKey,
-                                  layoutName: '',
-                              });
-                          },
-                      },
-                  ]
-                : []),
-            ...(sharedChoice
-                ? [
-                      {
-                          content: `Stop using ${sharedChoice} for all new threads`,
-                          onClick() {
-                              chooseNewThreadLayout({
-                                  key: defaultThreadLayoutKey,
-                                  layoutName: '',
-                              });
-                          },
-                      },
-                  ]
-                : []),
-            ...(appliedName
-                ? [
-                      {
-                          content: `Delete ${appliedName}…`,
-                          onClick() {
-                              if (window.confirm(`Delete the ${appliedName} layout?`)) {
-                                  uiLayout.setNamedTabLayout({
-                                      name: appliedName,
-                                      layout: undefined,
+                      ]
+                    : []),
+            ],
+            [
+                ...(appliedName && groupChoice !== appliedName
+                    ? [
+                          {
+                              content: `Use ${appliedName} for new threads in ${groupName}`,
+                              onClick() {
+                                  chooseNewThreadLayout({
+                                      key: groupLayoutKey,
+                                      layoutName: appliedName,
                                   });
-                                  resetOtherDrafts();
-                              }
+                              },
                           },
-                      },
-                  ]
-                : []),
+                      ]
+                    : []),
+                ...(appliedName && sharedChoice !== appliedName
+                    ? [
+                          {
+                              content: `Use ${appliedName} for all new threads`,
+                              onClick() {
+                                  chooseNewThreadLayout({
+                                      key: defaultThreadLayoutKey,
+                                      layoutName: appliedName,
+                                  });
+                              },
+                          },
+                      ]
+                    : []),
+                ...(groupChoice
+                    ? [
+                          {
+                              content: `Stop using ${groupChoice} for new threads in ${groupName}`,
+                              onClick() {
+                                  chooseNewThreadLayout({
+                                      key: groupLayoutKey,
+                                      layoutName: '',
+                                  });
+                              },
+                          },
+                      ]
+                    : []),
+                ...(sharedChoice
+                    ? [
+                          {
+                              content: `Stop using ${sharedChoice} for all new threads`,
+                              onClick() {
+                                  chooseNewThreadLayout({
+                                      key: defaultThreadLayoutKey,
+                                      layoutName: '',
+                                  });
+                              },
+                          },
+                      ]
+                    : []),
+            ],
         ];
 
         return keyed(
@@ -678,7 +689,7 @@ export const buildActivity = defineActivity({
                             repoPath: groupPath,
                         });
                     },
-                    layoutMenuEntries,
+                    layoutMenuGroups,
                 })}
                     ${listen(VirAiChat.events.threadCreated, async (event) => {
                         const newThreadId = event.detail.thread.id;

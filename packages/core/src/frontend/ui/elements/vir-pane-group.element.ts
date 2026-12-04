@@ -196,8 +196,11 @@ export const VirPaneGroup = defineAppElement<{
      * `defaultTabs`.
      */
     createDefaultLayout?: (() => Readonly<TabLayout>) | undefined;
-    /** The menu of the layout button beside the first group's tabs. No button when empty. */
-    layoutMenuEntries?: ReadonlyArray<ViraMenuItemEntry> | undefined;
+    /**
+     * The menu of the layout button beside the first group's tabs, in groups split by dividers. No
+     * button when every group is empty.
+     */
+    layoutMenuGroups?: ReadonlyArray<ReadonlyArray<ViraMenuItemEntry>> | undefined;
     /**
      * Puts the first tab of a terminal kind in the active group, instead of a new group split off
      * to its right.
@@ -926,7 +929,7 @@ export const VirPaneGroup = defineAppElement<{
                     ...pendingPaneOptions,
                 ],
                 isMobile,
-                layoutMenuEntries: inputs.layoutMenuEntries,
+                layoutMenuGroups: inputs.layoutMenuGroups,
             })}
                 ${listen(VirTabHost.events.layoutChanged, (event) => {
                     if (isDebugLogEnabled()) {
