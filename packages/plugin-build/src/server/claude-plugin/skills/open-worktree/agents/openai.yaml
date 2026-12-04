@@ -1,4 +1,2 @@
 interface:
     display_name: 'Open Worktree'
-policy:
-    allow_implicit_invocation: false

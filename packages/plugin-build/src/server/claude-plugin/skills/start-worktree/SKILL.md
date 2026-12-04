@@ -1,15 +1,14 @@
 ---
 name: start-worktree
-description: Start work in a fresh git worktree, without disturbing the checkout this session is in, then do the work and leave it uncommitted. It names the branch, checks that no open PR already does the work, puts the work in a worktree off the default branch (or a stacked base) through Agent Storm's `move_to_worktree`, or with `git worktree add` outside Agent Storm, writes `.not-committed/worktree-context.md` as the worktree's spec, starts any ticket the input names the way the repo's instructions say, or through the repo's triage skill when one is set, then implements and validates the work and runs the repo's review skill when one is set. Use only when the user types /start-worktree. To also commit and open a PR, use `/open-worktree`.
+description: Start work in a fresh git worktree, without disturbing the checkout this session is in, then do the work and leave it uncommitted. It names the branch, checks that no open PR already does the work, puts the work in a worktree off the default branch (or a stacked base) through Agent Storm's `move_to_worktree`, or with `git worktree add` outside Agent Storm, writes `.not-committed/worktree-context.md` as the worktree's spec, starts any ticket the input names the way the repo's instructions say, or through the repo's triage skill when one is set, then implements and validates the work and runs the repo's review skill when one is set. Use only when the user types /start-worktree or tells you to run it. To also commit and open a PR, use `/open-worktree`.
 argument-hint: '<description of the work> | <ticket the repo knows how to start>'
-disable-model-invocation: true
 ---
 
 <!-- cspell:word toplevel -->
 
 # Start Worktree
 
-Only a person typing this skill's command, or a bot whose code sends it, may start this skill. Never start it on your own judgment, even when the work looks like a fit: do the work without it and leave worktrees, commits, and PRs to the user. A continuation prompt or thread message that a run of these skills wrote carries on that run, so following it is fine.
+Start this skill only when the user types its command or tells you to run it, or when a bot's code sends it. Never start it on your own judgment, even when the work looks like a fit: do the work without it and leave worktrees, commits, and PRs to the user. A continuation prompt or thread message that a run of these skills wrote carries on that run, so following it is fine.
 
 Do the steps in order. Stop and report if a precondition fails. The user invoking this skill is the explicit instruction to fetch `origin` and make one branch and one worktree, plus the git writes the repo's own instructions tie to starting a ticket. It sanctions no other git write.
 

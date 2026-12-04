@@ -1,14 +1,13 @@
 ---
 name: open-pr
-description: Review the current branch with the repo's review skill when one is set, fix every issue it reports, commit, and open a ready PR the way the repo's and the user's instructions say, running the repo's triage skill before and after when one is set. Aborts before committing when the review finds a major issue. Use when the user types /open-pr.
-disable-model-invocation: true
+description: Review the current branch with the repo's review skill when one is set, fix every issue it reports, commit, and open a ready PR the way the repo's and the user's instructions say, running the repo's triage skill before and after when one is set. Aborts before committing when the review finds a major issue. Use only when the user types /open-pr or tells you to run it.
 ---
 
 <!-- cspell:word toplevel -->
 
 # Open PR
 
-Only a person typing this skill's command, or a bot whose code sends it, may start this skill. Never start it on your own judgment, even when the work looks like a fit: do the work without it and leave worktrees, commits, and PRs to the user. A continuation prompt or thread message that a run of these skills wrote carries on that run, so following it is fine.
+Start this skill only when the user types its command or tells you to run it, or when a bot's code sends it. Never start it on your own judgment, even when the work looks like a fit: do the work without it and leave worktrees, commits, and PRs to the user. A continuation prompt or thread message that a run of these skills wrote carries on that run, so following it is fine.
 
 The user invoking this skill is the explicit instruction for committing the branch's uncommitted work, pushing the branch, opening its PR, and editing that PR's body and assignee. It sanctions no other git write.
 

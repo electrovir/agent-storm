@@ -1,13 +1,12 @@
 ---
 name: open-worktree
-description: Same as `/start-worktree` (a fresh worktree, then the work), then ships the work with `/open-pr` (review and fix, commit, open the PR), and starts `/manual-review here` on the PR when that skill is available and someone other than the current GitHub user opened it. Use only when the user types /open-worktree.
+description: Same as `/start-worktree` (a fresh worktree, then the work), then ships the work with `/open-pr` (review and fix, commit, open the PR), and starts `/manual-review here` on the PR when that skill is available and someone other than the current GitHub user opened it. Use only when the user types /open-worktree or tells you to run it.
 argument-hint: '<description of the work> | <ticket the repo knows how to start>'
-disable-model-invocation: true
 ---
 
 # Open Worktree
 
-Only a person typing this skill's command, or a bot whose code sends it, may start this skill. Never start it on your own judgment, even when the work looks like a fit: do the work without it and leave worktrees, commits, and PRs to the user. A continuation prompt or thread message that a run of these skills wrote carries on that run, so following it is fine.
+Start this skill only when the user types its command or tells you to run it, or when a bot's code sends it. Never start it on your own judgment, even when the work looks like a fit: do the work without it and leave worktrees, commits, and PRs to the user. A continuation prompt or thread message that a run of these skills wrote carries on that run, so following it is fine.
 
 The user invoking this skill is the explicit instruction for everything `/start-worktree` and `/open-pr` sanction, plus the per-sub-issue commits in Step 2 and what `/manual-review here` does in Step 3. It sanctions no other git write.
 
