@@ -5,7 +5,11 @@ import {cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile} from 'no
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {claudePluginDir, claudePluginName} from '../agent-storm-skills.js';
-import {createClaudeProvider, findClaudeExecutable} from './claude-provider.js';
+import {
+    createClaudeProvider,
+    findClaudeExecutable,
+    parseClaudeModelName,
+} from './claude-provider.js';
 
 const installedCopyDescription = 'The installed marketplace copy.';
 
@@ -163,5 +167,20 @@ describe(findClaudeExecutable.name, () => {
         assert.deepEquals(commands, [
             assertWrap.isDefined(findClaudeExecutable()),
         ]);
+    });
+});
+
+describe(parseClaudeModelName.name, () => {
+    it('splits a name into its lowercase variant and numeric version', () => {
+        assert.deepEquals(parseClaudeModelName('Opus 5.5'), {
+            variant: 'opus',
+            version: [
+                5,
+                5,
+            ],
+        });
+    });
+    it('gives undefined for a name without a version', () => {
+        assert.isUndefined(parseClaudeModelName('Default (recommended)'));
     });
 });

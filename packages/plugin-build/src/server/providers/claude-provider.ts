@@ -73,6 +73,7 @@ import {
 } from './claude-items.js';
 import {restoreClaudeTranscript} from './claude-transcript.js';
 import {spawnHostedClaudeProcess} from './hosted-claude-process.js';
+import {sortModelsByCapability} from './model-capability.js';
 import {
     filterStringEnv,
     type McpControl,
@@ -351,6 +352,28 @@ const olderClaudeModels: ReadonlyArray<ProviderModel> = [
         isLegacy: true,
     };
 });
+
+/**
+ * Claude's model variants from most to least capable, going by Claude Code's own model
+ * descriptions. Claude Code lists Fable after Opus, but its descriptions rank Fable higher.
+ */
+const claudeVariantsByCapability = [
+    'fable',
+    'opus',
+    'sonnet',
+    'haiku',
+];
+
+/** Splits a model name like `Opus 5.5` into its lowercase variant and its numeric version. */
+export function parseClaudeModelName(name: string) {
+    const match = /^(\S+) (\d+(?:\.\d+)*)$/.exec(name);
+    return match?.[1] && match[2]
+        ? {
+              variant: match[1].toLowerCase(),
+              version: match[2].split('.').map(Number),
+          }
+        : undefined;
+}
 
 /**
  * Claude Code names a model by family alone ("Opus") and starts its description with the version
@@ -732,23 +755,29 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     );
                 });
                 const defaultModel = coveringModel || defaultAliasModel;
-                return [
-                    ...reportedModels
-                        .filter((model) => !coveringModel || model !== defaultAliasModel)
-                        .map((model): ProviderModel => {
-                            return {
-                                id: model.value,
-                                ...splitClaudeModelVersion(model),
-                                isDefault: model === defaultModel,
-                                isLegacy: false,
-                                supportedEfforts: model.supportsEffort
-                                    ? parseReasoningEfforts(model.supportedEffortLevels)
-                                    : [],
-                                speedTiers: model.supportsFastMode ? claudeFastSpeedTiers : [],
-                            };
-                        }),
-                    ...olderClaudeModels.filter((model) => !reportedIds.includes(model.id)),
-                ];
+                return sortModelsByCapability({
+                    models: [
+                        ...reportedModels
+                            .filter((model) => !coveringModel || model !== defaultAliasModel)
+                            .map((model): ProviderModel => {
+                                return {
+                                    id: model.value,
+                                    ...splitClaudeModelVersion(model),
+                                    isDefault: model === defaultModel,
+                                    isLegacy: false,
+                                    supportedEfforts: model.supportsEffort
+                                        ? parseReasoningEfforts(model.supportedEffortLevels)
+                                        : [],
+                                    speedTiers: model.supportsFastMode ? claudeFastSpeedTiers : [],
+                                };
+                            }),
+                        ...olderClaudeModels.filter((model) => !reportedIds.includes(model.id)),
+                    ],
+                    variantsByCapability: claudeVariantsByCapability,
+                    parseModel(model) {
+                        return parseClaudeModelName(model.name);
+                    },
+                });
             } finally {
                 prompt.close();
                 claudeQuery.close();

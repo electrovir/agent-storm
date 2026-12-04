@@ -34,8 +34,13 @@ import {agentToolServerName, agentToolTimeout} from '../agent-tool-server.js';
 import {syncedSkillsFolder} from './claude-commands.js';
 import {codexCliUpdater} from './codex-cli-updater.js';
 import {codexDecisions, describeCodexItem, readCodexTokenUsage} from './codex-items.js';
-import {findLegacyCodexModelIds} from './codex-models.js';
+import {
+    codexVariantsByCapability,
+    findLegacyCodexModelIds,
+    parseCodexModelId,
+} from './codex-models.js';
 import {startCodexRpc, type CodexRpc} from './codex-rpc.js';
+import {sortModelsByCapability} from './model-capability.js';
 import {
     type ProviderAdapter,
     type ProviderItem,
@@ -51,6 +56,15 @@ const threadResponseShape = defineShape({
     model: optionalShape(nullableShape(''), {
         alsoUndefined: true,
     }),
+});
+
+const threadReadResponseShape = defineShape({
+    thread: {
+        status: {
+            /** `active` while a turn runs. */
+            type: '',
+        },
+    },
 });
 
 const turnResponseShape = defineShape({
@@ -326,24 +340,30 @@ export const codexProvider: ProviderAdapter = {
             const legacyModelIds = findLegacyCodexModelIds(
                 visibleModels.map((model) => model.model),
             );
-            return visibleModels.map((model) => {
-                return {
-                    id: model.model,
-                    name: model.displayName,
-                    description: model.description,
-                    isDefault: model.isDefault,
-                    isLegacy: legacyModelIds.includes(model.model),
-                    supportedEfforts: parseReasoningEfforts(
-                        model.supportedReasoningEfforts.map((option) => option.reasoningEffort),
-                    ),
-                    defaultEffort: parseReasoningEffort(model.defaultReasoningEffort),
-                    speedTiers: (model.serviceTiers || []).map((tier) => {
-                        return {
-                            id: tier.id,
-                            name: tier.name,
-                        };
-                    }),
-                };
+            return sortModelsByCapability({
+                models: visibleModels.map((model) => {
+                    return {
+                        id: model.model,
+                        name: model.displayName,
+                        description: model.description,
+                        isDefault: model.isDefault,
+                        isLegacy: legacyModelIds.includes(model.model),
+                        supportedEfforts: parseReasoningEfforts(
+                            model.supportedReasoningEfforts.map((option) => option.reasoningEffort),
+                        ),
+                        defaultEffort: parseReasoningEffort(model.defaultReasoningEffort),
+                        speedTiers: (model.serviceTiers || []).map((tier) => {
+                            return {
+                                id: tier.id,
+                                name: tier.name,
+                            };
+                        }),
+                    };
+                }),
+                variantsByCapability: codexVariantsByCapability,
+                parseModel(model) {
+                    return parseCodexModelId(model.id);
+                },
             });
         } finally {
             rpc.stop();
@@ -725,9 +745,36 @@ export const codexProvider: ProviderAdapter = {
                     },
                 );
                 await recordEarlyUsage();
+                /**
+                 * The daemon hands what Codex wrote while no server was attached to the next server
+                 * that attaches, and a server restarted again before handling it loses it,
+                 * `turn/completed` included.
+                 */
+                const threadRead = await wrapInTry(
+                    async () => {
+                        return await rpc.request('thread/read', {
+                            threadId: providerSessionId,
+                        });
+                    },
+                    {
+                        fallbackValue: undefined,
+                    },
+                );
+                if (
+                    checkValidShape(threadRead, threadReadResponseShape) &&
+                    threadRead.thread.status.type !== 'active'
+                ) {
+                    await sink.setStatus(ThreadStatus.Idle);
+                }
                 return createSession(providerSessionId);
             }
-            await initializeCodexRpc(rpc);
+            /**
+             * A process the server before a restart started, but didn't save a thread id from, is
+             * already initialized, and Codex rejects a second `initialize`.
+             */
+            if (rpc.isNew) {
+                await initializeCodexRpc(rpc);
+            }
             /** `codex app-server` ignores `CODEX_API_KEY` and `OPENAI_API_KEY`. */
             if (apiKey) {
                 await rpc.request('account/login/start', {

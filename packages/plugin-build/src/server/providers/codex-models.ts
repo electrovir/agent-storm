@@ -1,10 +1,10 @@
-import {createArray} from '@augment-vir/common';
+import {isNewerVersion} from './version.js';
 
 /**
  * Splits a Codex model id like `gpt-6.2-sol` into its numeric version and its variant. Ids that
  * don't follow that pattern give `undefined`.
  */
-function parseCodexModelId(id: string) {
+export function parseCodexModelId(id: string) {
     const match = /^gpt-(\d+(?:\.\d+)*)(?:-(.+))?$/.exec(id);
     if (!match?.[1]) {
         return undefined;
@@ -13,24 +13,6 @@ function parseCodexModelId(id: string) {
         version: match[1].split('.').map(Number),
         variant: match[2],
     };
-}
-
-/** Whether `version` is newer than `than`. A missing part counts as `0`. */
-export function isNewerVersion({
-    version,
-    than,
-}: Readonly<{
-    version: ReadonlyArray<number>;
-    than: ReadonlyArray<number>;
-}>) {
-    const length = Math.max(version.length, than.length);
-    const firstDifference = createArray(length, (index) => index).find((index) => {
-        return (version[index] ?? 0) !== (than[index] ?? 0);
-    });
-    return (
-        firstDifference != undefined &&
-        (version[firstDifference] ?? 0) > (than[firstDifference] ?? 0)
-    );
 }
 
 /**
@@ -61,3 +43,14 @@ export function findLegacyCodexModelIds(modelIds: ReadonlyArray<string>) {
         })
         .map(({id}) => id);
 }
+
+/**
+ * Codex's model variants from most to least capable, going by Codex's own model descriptions. Codex
+ * itself lists its models in an unrelated priority order.
+ */
+export const codexVariantsByCapability = [
+    'astra',
+    'sol',
+    'terra',
+    'luna',
+];

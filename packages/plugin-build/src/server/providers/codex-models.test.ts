@@ -1,6 +1,11 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {findLegacyCodexModelIds} from './codex-models.js';
+import {
+    codexVariantsByCapability,
+    findLegacyCodexModelIds,
+    parseCodexModelId,
+} from './codex-models.js';
+import {sortModelsByCapability} from './model-capability.js';
 
 describe(findLegacyCodexModelIds.name, () => {
     it('keeps the newest version of each variant', () => {
@@ -36,6 +41,36 @@ describe(findLegacyCodexModelIds.name, () => {
                 'codex-mini',
             ]),
             [],
+        );
+    });
+});
+
+describe('codex model ranking', () => {
+    it('ranks real Codex ids by variant, then newest version', () => {
+        assert.deepEquals(
+            sortModelsByCapability({
+                models: [
+                    'gpt-6.1-luna',
+                    'gpt-6.2-sol',
+                    'gpt-6-sol',
+                    'gpt-6.2-astra',
+                ].map((id) => {
+                    return {
+                        id,
+                        isLegacy: false,
+                    };
+                }),
+                variantsByCapability: codexVariantsByCapability,
+                parseModel({id}) {
+                    return parseCodexModelId(id);
+                },
+            }).map(({id}) => id),
+            [
+                'gpt-6.2-astra',
+                'gpt-6.2-sol',
+                'gpt-6-sol',
+                'gpt-6.1-luna',
+            ],
         );
     });
 });

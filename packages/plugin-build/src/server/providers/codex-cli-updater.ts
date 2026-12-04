@@ -2,8 +2,8 @@ import {assertWrap} from '@augment-vir/assert';
 import {runCommand} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {defineShape, parseJsonWithShape} from 'object-shape-tester';
-import {isNewerVersion} from './codex-models.js';
 import {type ProviderAdapter} from './provider-session.js';
+import {isNewerVersion} from './version.js';
 
 const npmLatestVersionShape = defineShape({
     version: '',
