@@ -1924,6 +1924,27 @@ export const namedTabLayoutSaveEndpoint = defineEndpoint({
     },
 });
 
+/**
+ * Renames the tab layout named `name` to `newName`, along with every choice of it and every pane
+ * group set to it. Does nothing when `newName` is empty or already taken.
+ */
+export const namedTabLayoutRenameEndpoint = defineEndpoint({
+    path: '/ui-layout/named-tab-layout/rename',
+    requests: {
+        [HttpMethod.Put]: {
+            requestData: defineShape({
+                name: '',
+                newName: '',
+            }),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: uiLayoutShape,
+                },
+            },
+        },
+    },
+});
+
 /** Saves which named layout `key` starts new pane groups from. An empty `name` removes the choice. */
 export const tabLayoutChoiceSaveEndpoint = defineEndpoint({
     path: '/ui-layout/tab-layout-choice',
@@ -2623,6 +2644,7 @@ export const agentStormService = defineApi({
         activityBarSaveEndpoint,
         rememberedSelectionSaveEndpoint,
         namedTabLayoutSaveEndpoint,
+        namedTabLayoutRenameEndpoint,
         tabLayoutChoiceSaveEndpoint,
         foldersEndpoint,
         updateCheckEndpoint,

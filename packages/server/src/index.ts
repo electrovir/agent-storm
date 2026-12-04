@@ -27,6 +27,7 @@ import {
     hideRepoEndpoint,
     installUpdateEndpoint,
     isOwnedByUser,
+    namedTabLayoutRenameEndpoint,
     namedTabLayoutSaveEndpoint,
     notificationsWebSocket,
     onboardingEndpoint,
@@ -198,6 +199,7 @@ import {
     loadUiLayout,
     pruneFolderStates,
     readUiLayoutRevision,
+    renameNamedTabLayout,
     saveActivityBar,
     saveNamedTabLayout,
     saveRememberedSelection,
@@ -915,6 +917,19 @@ const namedTabLayoutSaveImplementation = implementor.implementEndpoint(namedTabL
         };
     },
 });
+
+const namedTabLayoutRenameImplementation = implementor.implementEndpoint(
+    namedTabLayoutRenameEndpoint,
+    {
+        async [HttpMethod.Put]({requestData}) {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: await renameNamedTabLayout(requestData),
+                },
+            };
+        },
+    },
+);
 
 const tabLayoutChoiceSaveImplementation = implementor.implementEndpoint(
     tabLayoutChoiceSaveEndpoint,
@@ -1668,6 +1683,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         activityBarSaveImplementation,
         rememberedSelectionSaveImplementation,
         namedTabLayoutSaveImplementation,
+        namedTabLayoutRenameImplementation,
         tabLayoutChoiceSaveImplementation,
         foldersImplementation,
         updateCheckImplementation,

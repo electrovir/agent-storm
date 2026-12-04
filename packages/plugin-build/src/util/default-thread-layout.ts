@@ -1,42 +1,169 @@
-import {aiChatPaneId, type SharedTabLayout} from '@agent-storm/common';
+import {
+    aiChatPaneId,
+    parsePaneGroupKey,
+    type SharedTabLayout,
+    type UiLayout,
+} from '@agent-storm/common';
 import {
     addTab,
     createTabId,
     createTabLayoutFromTemplate,
     listTabIds,
     selectTab,
+    toThreadLayoutChoiceKey,
     updateTabState,
     type TabLayout,
+    type ThreadLayoutMode,
+    type UiLayoutObservable,
 } from '@agent-storm/core/frontend';
-
-/** The key of the named layout new threads in every sidebar group start from. */
-export const defaultThreadLayoutKey = 'build-new-thread';
-
-/**
- * The key of the named layout new threads in one sidebar group start from. A group is keyed by its
- * folder, so groups that are checkouts of the same repo keep separate choices.
- */
-export function toGroupThreadLayoutKey(repoPath: string) {
-    return `${defaultThreadLayoutKey}:${repoPath}`;
-}
+import {check} from '@augment-vir/assert';
+import {getObjectTypedEntries} from '@augment-vir/common';
+import {newThreadScope} from './build-state.js';
 
 /**
- * The named layout a new thread in `repoPath`'s group starts from: the group's own choice, else the
- * one for every group.
+ * The named layout a thread in `repoPath`'s folder uses in `mode`: the folder's own choice, else
+ * the one for every folder.
  */
 export function findThreadLayoutName({
     repoPath,
+    mode,
     readChoice,
 }: Readonly<{
     repoPath: string;
+    mode: ThreadLayoutMode;
     readChoice: (key: string) => string | undefined;
 }>) {
-    return readChoice(toGroupThreadLayoutKey(repoPath)) || readChoice(defaultThreadLayoutKey);
+    return (
+        readChoice(
+            toThreadLayoutChoiceKey({
+                mode,
+                folder: repoPath,
+            }),
+        ) ||
+        readChoice(
+            toThreadLayoutChoiceKey({
+                mode,
+            }),
+        )
+    );
 }
 
-/** The name a sidebar group shows: its folder's name. */
-export function toGroupName(repoPath: string) {
-    return repoPath.split(/[\\/]/).findLast(Boolean) || repoPath;
+/** The saved layouts and choices new-thread drafts start from. */
+export type ThreadLayoutDefaults = Readonly<Pick<UiLayout, 'namedTabLayouts' | 'tabLayoutChoices'>>;
+
+function toChoiceReader(defaults: ThreadLayoutDefaults) {
+    return (key: string) => {
+        const name = defaults.tabLayoutChoices[key];
+        return name && defaults.namedTabLayouts[name] ? name : undefined;
+    };
+}
+
+/**
+ * Whether a draft in `folder` should start over because its default changed from `previous` to
+ * `next`. Only a draft still showing `previous`'s default does, so one the user set to another
+ * layout keeps it.
+ */
+export function isDraftDefaultChanged({
+    previous,
+    next,
+    folder,
+    mode,
+    draftLayoutName,
+}: Readonly<{
+    previous: ThreadLayoutDefaults;
+    next: ThreadLayoutDefaults;
+    folder: string;
+    mode: ThreadLayoutMode;
+    /** Undefined for a draft on the built-in layout. */
+    draftLayoutName: string | undefined;
+}>) {
+    const previousName = findThreadLayoutName({
+        repoPath: folder,
+        mode,
+        readChoice: toChoiceReader(previous),
+    });
+    if (draftLayoutName !== previousName) {
+        return false;
+    }
+    const nextName = findThreadLayoutName({
+        repoPath: folder,
+        mode,
+        readChoice: toChoiceReader(next),
+    });
+    return (
+        previousName !== nextName ||
+        (!!nextName &&
+            !check.deepEquals(previous.namedTabLayouts[nextName], next.namedTabLayouts[nextName]))
+    );
+}
+
+/** The defaults this window last saw, so a change to them can be found. */
+const seenDefaults: {value: ThreadLayoutDefaults | undefined} = {
+    value: undefined,
+};
+
+/**
+ * Starts every new-thread draft over whose default changed since the last call (see
+ * {@link isDraftDefaultChanged}), such as from Settings or the layouts modal. A draft keeps its tabs
+ * until it becomes a thread, so it would otherwise keep showing the old default. Only the window
+ * the user is in writes the change.
+ */
+export function restartFollowingDrafts({
+    uiLayout,
+    findDraftMode,
+    createDraftLayout,
+}: Readonly<{
+    uiLayout: UiLayoutObservable;
+    /** A draft is in review mode while its folder's PR waits on the viewer. */
+    findDraftMode: (folder: string) => ThreadLayoutMode;
+    createDraftLayout: (folder: string) => Readonly<TabLayout>;
+}>) {
+    const layout = uiLayout.value.layout;
+    if (!layout) {
+        return;
+    }
+    const previous = seenDefaults.value;
+    const next: ThreadLayoutDefaults = {
+        namedTabLayouts: layout.namedTabLayouts,
+        tabLayoutChoices: layout.tabLayoutChoices,
+    };
+    if (
+        previous &&
+        previous.namedTabLayouts === next.namedTabLayouts &&
+        previous.tabLayoutChoices === next.tabLayoutChoices
+    ) {
+        return;
+    }
+    seenDefaults.value = next;
+    if (!previous || check.deepEquals(previous, next) || document.visibilityState !== 'visible') {
+        return;
+    }
+    getObjectTypedEntries(layout.tabLayouts).forEach(
+        ([
+            draftKey,
+            draftLayout,
+        ]) => {
+            const {folder, scope} = parsePaneGroupKey(draftKey);
+            if (
+                scope !== newThreadScope ||
+                !isDraftDefaultChanged({
+                    previous,
+                    next,
+                    folder,
+                    mode: findDraftMode(folder),
+                    draftLayoutName: draftLayout.layoutName,
+                })
+            ) {
+                return;
+            }
+            uiLayout.updateTabLayout({
+                folder: draftKey,
+                update() {
+                    return createDraftLayout(folder);
+                },
+            });
+        },
+    );
 }
 
 /**

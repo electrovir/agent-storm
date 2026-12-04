@@ -1,5 +1,6 @@
 import {
     activityBarSaveEndpoint,
+    namedTabLayoutRenameEndpoint,
     namedTabLayoutSaveEndpoint,
     parsePaneGroupKey,
     rememberedSelectionSaveEndpoint,
@@ -12,6 +13,7 @@ import {
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
+    mapObjectValues,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
@@ -33,6 +35,54 @@ import {
 } from './tab-layout.js';
 
 export type UiLayoutObservable = ReturnType<typeof createUiLayout>;
+
+/** What a thread is doing, which decides the named layout it uses. */
+export enum ThreadLayoutMode {
+    /** A new thread. */
+    Build = 'build',
+    /** A thread whose PR started waiting on the viewer's review. */
+    Review = 'review',
+}
+
+/** How Settings names and describes each mode's layout choice. */
+export const threadLayoutRowText: Readonly<
+    Record<
+        ThreadLayoutMode,
+        Readonly<{
+            rowTitle: string;
+            description: string;
+            /** The option for using no saved layout. */
+            builtInLabel: string;
+        }>
+    >
+> = {
+    [ThreadLayoutMode.Build]: {
+        rowTitle: 'Layout for new threads',
+        description: 'The saved layout new Build threads start with.',
+        builtInLabel: 'Built-in',
+    },
+    [ThreadLayoutMode.Review]: {
+        rowTitle: 'Layout for threads in review',
+        description:
+            "The saved layout a Build thread switches to when its PR starts waiting on your review. Built-in adds Diff and Review tabs to the thread's tabs.",
+        builtInLabel: 'Built-in',
+    },
+};
+
+/**
+ * The {@link UiLayout.tabLayoutChoices} key of the named layout threads in `mode` use: in `folder`,
+ * or in every folder when it's omitted. A folder's choice comes first. A worktree's threads use
+ * their repo's folder.
+ */
+export function toThreadLayoutChoiceKey({
+    mode,
+    folder,
+}: Readonly<{
+    mode: ThreadLayoutMode;
+    folder?: string | undefined;
+}>) {
+    return folder ? `${mode}-thread:${folder}` : `${mode}-thread`;
+}
 
 /**
  * The server's copy of the tab layouts and main tab order, so every window shows the same tabs in
@@ -517,6 +567,65 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                     requestData: {
                         name,
                         layout: template,
+                    },
+                });
+            });
+        },
+        /**
+         * Renames the layout named `name` to `newName`, along with every choice of it and every
+         * pane group set to it. Does nothing when `newName` is empty or already taken.
+         */
+        renameNamedTabLayout({
+            name,
+            newName,
+        }: Readonly<{
+            name: string;
+            newName: string;
+        }>) {
+            const current = observable.value.layout;
+            if (
+                !current ||
+                !newName ||
+                !current.namedTabLayouts[name] ||
+                current.namedTabLayouts[newName]
+            ) {
+                return;
+            }
+            setLayout(
+                {
+                    ...current,
+                    namedTabLayouts: Object.fromEntries(
+                        Object.entries(current.namedTabLayouts).map(
+                            ([
+                                layoutName,
+                                layout,
+                            ]) => {
+                                return [
+                                    layoutName === name ? newName : layoutName,
+                                    layout,
+                                ];
+                            },
+                        ),
+                    ),
+                    tabLayoutChoices: mapObjectValues(current.tabLayoutChoices, (key, choice) => {
+                        return choice === name ? newName : choice;
+                    }),
+                    tabLayouts: mapObjectValues(current.tabLayouts, (key, layout) => {
+                        return layout.layoutName === name
+                            ? {
+                                  ...layout,
+                                  layoutName: newName,
+                              }
+                            : layout;
+                    }),
+                },
+                'renameNamedTabLayout',
+            );
+            void save(() => {
+                return fetchApi(namedTabLayoutRenameEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        name,
+                        newName,
                     },
                 });
             });

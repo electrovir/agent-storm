@@ -13,9 +13,13 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {changeAppLayout, loadUiLayout, saveNamedTabLayout, saveTabLayoutChoice} = await import(
-    './ui-layout.js'
-);
+const {
+    changeAppLayout,
+    loadUiLayout,
+    renameNamedTabLayout,
+    saveNamedTabLayout,
+    saveTabLayoutChoice,
+} = await import('./ui-layout.js');
 
 describe(loadUiLayout.name, () => {
     it('loads the layout a save made while another load was reading', async () => {
@@ -88,6 +92,43 @@ describe(saveNamedTabLayout.name, () => {
         ]);
         assert.deepEquals(loaded.tabLayoutChoices, {
             'new-review': 'Review',
+        });
+    });
+
+    it('renames a layout along with its choices, and refuses a taken name', async () => {
+        await saveNamedTabLayout({
+            name: 'Build',
+            layout,
+        });
+        await saveTabLayoutChoice({
+            key: 'new-thread',
+            name: 'Review',
+        });
+        await renameNamedTabLayout({
+            name: 'Review',
+            newName: 'Code review',
+        });
+        const renamed = await loadUiLayout();
+        assert.deepEquals(Object.keys(renamed.namedTabLayouts), [
+            'Code review',
+            'Build',
+        ]);
+        assert.deepEquals(renamed.tabLayoutChoices, {
+            'new-review': 'Code review',
+            'new-thread': 'Code review',
+        });
+
+        await renameNamedTabLayout({
+            name: 'Build',
+            newName: 'Code review',
+        });
+        assert.deepEquals(Object.keys((await loadUiLayout()).namedTabLayouts), [
+            'Code review',
+            'Build',
+        ]);
+        await saveTabLayoutChoice({
+            key: 'new-thread',
+            name: '',
         });
     });
 

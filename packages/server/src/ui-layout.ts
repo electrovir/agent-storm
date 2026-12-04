@@ -9,6 +9,7 @@ import {
 import {type PaneGroupState} from '@agent-storm/core/server';
 import {
     getObjectTypedEntries,
+    mapObjectValues,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
@@ -270,20 +271,29 @@ export async function changeAppLayout(
     ) => Partial<typeof appLayoutShape.runtimeType>,
 ) {
     await changeUiLayout(async () => {
-        const existing = await readAppLayout();
-        await writeFileAtomically({
-            path: uiLayoutPath,
-            contents: JSON.stringify(
-                {
-                    ...existing,
-                    ...change(existing),
-                } satisfies typeof appLayoutShape.runtimeType,
-                undefined,
-                4,
-            ),
-        });
+        await writeAppLayoutChange(change);
     });
     return await loadUiLayout();
+}
+
+/** Writes the app layout file with `change`'s fields replacing the stored ones. Run it in the queue. */
+async function writeAppLayoutChange(
+    change: (
+        existing: Readonly<Awaited<ReturnType<typeof readAppLayout>>>,
+    ) => Partial<typeof appLayoutShape.runtimeType>,
+) {
+    const existing = await readAppLayout();
+    await writeFileAtomically({
+        path: uiLayoutPath,
+        contents: JSON.stringify(
+            {
+                ...existing,
+                ...change(existing),
+            } satisfies typeof appLayoutShape.runtimeType,
+            undefined,
+            4,
+        ),
+    });
 }
 
 /** Saves whichever of `order` and `enabledActivities` is given, keeping the other as stored. */
@@ -360,6 +370,61 @@ export async function saveNamedTabLayout({
                   ),
               };
     });
+}
+
+/**
+ * Renames the layout named `name` to `newName`, along with every choice of it and every pane group
+ * set to it. Does nothing when `newName` is empty or already taken.
+ */
+export async function renameNamedTabLayout({
+    name,
+    newName,
+}: Readonly<{
+    name: string;
+    newName: string;
+}>) {
+    await changeUiLayout(async () => {
+        const existing = await readAppLayout();
+        if (!newName || !existing.namedTabLayouts[name] || existing.namedTabLayouts[newName]) {
+            return;
+        }
+        await writeAppLayoutChange(() => {
+            return {
+                /** Rebuilt in order, so the renamed layout keeps its place. */
+                namedTabLayouts: typedObjectFromEntries(
+                    getObjectTypedEntries(existing.namedTabLayouts).map(
+                        ([
+                            layoutName,
+                            layout,
+                        ]) => {
+                            return [
+                                layoutName === name ? newName : layoutName,
+                                layout,
+                            ];
+                        },
+                    ),
+                ),
+                tabLayoutChoices: mapObjectValues(existing.tabLayoutChoices, (key, choice) => {
+                    return choice === name ? newName : choice;
+                }),
+            };
+        });
+        const states = await readFolderStates();
+        await Promise.all(
+            states
+                .filter((state) => state.tabLayout.layoutName === name)
+                .map(async (state) => {
+                    await writeFolderState({
+                        ...state,
+                        tabLayout: {
+                            ...state.tabLayout,
+                            layoutName: newName,
+                        },
+                    });
+                }),
+        );
+    });
+    return await loadUiLayout();
 }
 
 /** An empty `name` removes `key`'s choice. */

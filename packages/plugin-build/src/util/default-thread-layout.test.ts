@@ -3,17 +3,17 @@ import {
     createTabLayout,
     findActiveTabId,
     listTabIds,
+    ThreadLayoutMode,
     toTabLayoutTemplate,
+    toThreadLayoutChoiceKey,
     type TabLayout,
 } from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {
     createThreadLayoutFromTemplate,
-    defaultThreadLayoutKey,
     findThreadLayoutName,
-    toGroupName,
-    toGroupThreadLayoutKey,
+    isDraftDefaultChanged,
 } from './default-thread-layout.js';
 
 const diffTab: PaneTab = {
@@ -94,9 +94,14 @@ describe(findThreadLayoutName.name, () => {
     const workGroup = '/repos/app.work';
     const quickGroup = '/repos/app.quick';
 
-    function findFor(repoPath: string, templates: Readonly<Record<string, string>>) {
+    function findFor(
+        repoPath: string,
+        templates: Readonly<Record<string, string>>,
+        mode = ThreadLayoutMode.Build,
+    ) {
         return findThreadLayoutName({
             repoPath,
+            mode,
             readChoice(key) {
                 return templates[key];
             },
@@ -105,12 +110,21 @@ describe(findThreadLayoutName.name, () => {
 
     it("prefers the group's own default, else the shared one", () => {
         const templates = {
-            [defaultThreadLayoutKey]: 'shared',
-            [toGroupThreadLayoutKey(workGroup)]: 'work',
+            [toThreadLayoutChoiceKey({
+                mode: ThreadLayoutMode.Build,
+            })]: 'shared',
+            [toThreadLayoutChoiceKey({
+                mode: ThreadLayoutMode.Build,
+                folder: workGroup,
+            })]: 'work',
+            [toThreadLayoutChoiceKey({
+                mode: ThreadLayoutMode.Review,
+            })]: 'review',
         };
 
         assert.strictEquals(findFor(workGroup, templates), 'work');
         assert.strictEquals(findFor(quickGroup, templates), 'shared');
+        assert.strictEquals(findFor(workGroup, templates, ThreadLayoutMode.Review), 'review');
     });
 
     it('finds nothing when neither is saved', () => {
@@ -118,9 +132,102 @@ describe(findThreadLayoutName.name, () => {
     });
 });
 
-describe(toGroupName.name, () => {
-    it("names a group by its folder's name", () => {
-        assert.strictEquals(toGroupName('/repos/app.work/'), 'app.work');
-        assert.strictEquals(toGroupName(String.raw`C:\repos\app.quick`), 'app.quick');
+describe(isDraftDefaultChanged.name, () => {
+    const folder = '/repos/app.work';
+    const template = toTabLayoutTemplate(
+        createTabLayout([
+            [
+                diffTab,
+            ],
+        ]),
+    );
+    const otherTemplate = toTabLayoutTemplate(
+        createTabLayout([
+            [
+                diffTab,
+            ],
+            [
+                {
+                    id: 'files',
+                    kind: 'files',
+                },
+            ],
+        ]),
+    );
+    const noDefault = {
+        namedTabLayouts: {
+            Build: template,
+        },
+        tabLayoutChoices: {},
+    };
+    const buildForFolder = {
+        namedTabLayouts: {
+            Build: template,
+        },
+        tabLayoutChoices: {
+            [toThreadLayoutChoiceKey({
+                mode: ThreadLayoutMode.Build,
+                folder,
+            })]: 'Build',
+        },
+    };
+
+    it('restarts a draft that still shows the old default', () => {
+        assert.isTrue(
+            isDraftDefaultChanged({
+                previous: noDefault,
+                next: buildForFolder,
+                folder,
+                mode: ThreadLayoutMode.Build,
+                draftLayoutName: undefined,
+            }),
+        );
+    });
+
+    it('keeps a draft the user set to another layout', () => {
+        assert.isFalse(
+            isDraftDefaultChanged({
+                previous: noDefault,
+                next: buildForFolder,
+                folder,
+                mode: ThreadLayoutMode.Build,
+                draftLayoutName: 'Review',
+            }),
+        );
+    });
+
+    it("restarts a draft whose default's saved tabs changed", () => {
+        assert.isTrue(
+            isDraftDefaultChanged({
+                previous: buildForFolder,
+                next: {
+                    ...buildForFolder,
+                    namedTabLayouts: {
+                        Build: otherTemplate,
+                    },
+                },
+                folder,
+                mode: ThreadLayoutMode.Build,
+                draftLayoutName: 'Build',
+            }),
+        );
+    });
+
+    it('keeps a draft whose default stayed the same', () => {
+        assert.isFalse(
+            isDraftDefaultChanged({
+                previous: buildForFolder,
+                next: {
+                    ...buildForFolder,
+                    namedTabLayouts: {
+                        ...buildForFolder.namedTabLayouts,
+                        Review: otherTemplate,
+                    },
+                },
+                folder,
+                mode: ThreadLayoutMode.Build,
+                draftLayoutName: 'Build',
+            }),
+        );
     });
 });

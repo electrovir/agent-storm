@@ -22,9 +22,13 @@ import {
     PaneAttention,
     selectTab,
     splitTab,
+    TabLayoutsModalMode,
+    ThreadLayoutMode,
     updateTabState,
     VirPaneGroup,
+    VirTabLayoutsModal,
     type TabLayout,
+    type UiLayoutObservable,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {
@@ -52,10 +56,8 @@ import {
 } from '../../util/build-state.js';
 import {
     createThreadLayoutFromTemplate,
-    defaultThreadLayoutKey,
     findThreadLayoutName,
-    toGroupName,
-    toGroupThreadLayoutKey,
+    restartFollowingDrafts,
 } from '../../util/default-thread-layout.js';
 import {isReviewTabsWanted} from '../../util/thread-activity.js';
 import {findChatTab, showViewerTab} from '../../util/viewer-placement.js';
@@ -146,6 +148,38 @@ function showReviewTabs(layout: Readonly<TabLayout>) {
 }
 
 /**
+ * A thread's tabs once its PR starts waiting on the viewer: the review layout its folder uses, else
+ * the Diff and Review tabs added to the tabs it has.
+ */
+function enterReviewMode({
+    layout,
+    uiLayout,
+    repoPath,
+    threadId,
+}: Readonly<{
+    layout: Readonly<TabLayout>;
+    uiLayout: UiLayoutObservable;
+    repoPath: string;
+    threadId: string;
+}>) {
+    const layoutName = findThreadLayoutName({
+        repoPath,
+        mode: ThreadLayoutMode.Review,
+        readChoice(key) {
+            return uiLayout.getTabLayoutChoice(key);
+        },
+    });
+    const template = layoutName && uiLayout.getNamedTabLayout(layoutName);
+    return layoutName && template
+        ? createThreadLayoutFromTemplate({
+              template,
+              threadId,
+              layoutName,
+          })
+        : showReviewTabs(layout);
+}
+
+/**
  * Chat threads with Claude and Codex, listed by repo, one open at a time. Each thread has its own
  * tabs, starting with just its chat, and its own terminals.
  */
@@ -228,7 +262,15 @@ export const buildActivity = defineActivity({
                 context.uiLayout.updateTabLayout({
                     folder: threadLayoutKey,
                     update(current) {
-                        return current && showReviewTabs(current);
+                        return (
+                            current &&
+                            enterReviewMode({
+                                layout: current,
+                                uiLayout: context.uiLayout,
+                                repoPath: sidebarThread.repoPath,
+                                threadId: sidebarThread.id,
+                            })
+                        );
                     },
                 });
             });
@@ -326,7 +368,12 @@ export const buildActivity = defineActivity({
                 update() {
                     const previousLayout = context.uiLayout.getTabLayout(previousFolderLayoutKey);
                     return previousLayout && isReviewWanted
-                        ? showReviewTabs(previousLayout)
+                        ? enterReviewMode({
+                              layout: previousLayout,
+                              uiLayout: context.uiLayout,
+                              repoPath: thread?.repoPath || folder,
+                              threadId: threadId || '',
+                          })
                         : previousLayout;
                 },
             });
@@ -435,11 +482,10 @@ export const buildActivity = defineActivity({
 
         /** The sidebar group the shown thread or draft is in. */
         const groupPath = thread?.repoPath || folder;
-        const groupName = toGroupName(groupPath);
         const uiLayout = context.uiLayout;
         /**
-         * A new thread starts from the named layout its sidebar group uses, else the one every
-         * group uses, unless its PR waits on the viewer, which keeps its review tabs.
+         * A new thread starts from the named layout its folder uses in its mode, else the one every
+         * folder uses, else the built-in tabs for that mode.
          */
         function createThreadLayout(
             params: Readonly<{
@@ -448,14 +494,13 @@ export const buildActivity = defineActivity({
                 repoPath: string;
             }>,
         ) {
-            const layoutName = params.isReview
-                ? undefined
-                : findThreadLayoutName({
-                      repoPath: params.repoPath,
-                      readChoice(key) {
-                          return uiLayout.getTabLayoutChoice(key);
-                      },
-                  });
+            const layoutName = findThreadLayoutName({
+                repoPath: params.repoPath,
+                mode: params.isReview ? ThreadLayoutMode.Review : ThreadLayoutMode.Build,
+                readChoice(key) {
+                    return uiLayout.getTabLayoutChoice(key);
+                },
+            });
             const template = layoutName && uiLayout.getNamedTabLayout(layoutName);
             return layoutName && template
                 ? createThreadLayoutFromTemplate({
@@ -465,33 +510,27 @@ export const buildActivity = defineActivity({
                   })
                 : createTabLayout(listBuiltInTabs(params));
         }
-        /**
-         * Every other new-thread draft starts over, since a draft keeps its tabs until it becomes a
-         * thread and the layout it should start from just changed.
-         */
-        function resetOtherDrafts() {
-            getObjectTypedKeys(uiLayout.value.layout?.tabLayouts || {})
-                .filter((key) => {
-                    return key !== layoutKey && parsePaneGroupKey(key).scope === newThreadScope;
-                })
-                .forEach((draftKey) => {
-                    uiLayout.updateTabLayout({
-                        folder: draftKey,
-                        update() {
-                            /** A draft's folder is its sidebar group's. */
-                            const draftFolder = parsePaneGroupKey(draftKey).folder;
-                            return createThreadLayout({
-                                layoutThreadId: '',
-                                isReview: isReviewTabsWanted({
-                                    thread: undefined,
-                                    folder: folderInfo.get(draftFolder),
-                                }),
-                                repoPath: draftFolder,
-                            });
-                        },
-                    });
-                });
+        function isReviewDraft(draftFolder: string) {
+            return isReviewTabsWanted({
+                thread: undefined,
+                folder: folderInfo.get(draftFolder),
+            });
         }
+        restartFollowingDrafts({
+            uiLayout,
+            findDraftMode(draftFolder) {
+                return isReviewDraft(draftFolder)
+                    ? ThreadLayoutMode.Review
+                    : ThreadLayoutMode.Build;
+            },
+            createDraftLayout(draftFolder) {
+                return createThreadLayout({
+                    layoutThreadId: '',
+                    isReview: isReviewDraft(draftFolder),
+                    repoPath: draftFolder,
+                });
+            },
+        });
         /** Sets this thread's tabs to exactly the named layout's, closing every other tab. */
         function applyNamedLayout(layoutName: string) {
             const template = uiLayout.getNamedTabLayout(layoutName);
@@ -530,143 +569,33 @@ export const buildActivity = defineActivity({
                     );
                 },
             });
-            resetOtherDrafts();
         }
-        function chooseNewThreadLayout({
-            key,
-            layoutName,
-        }: Readonly<{
-            key: string;
-            layoutName: string;
-        }>) {
-            uiLayout.setTabLayoutChoice({
-                key,
-                name: layoutName,
-            });
-            resetOtherDrafts();
-        }
-        const groupLayoutKey = toGroupThreadLayoutKey(groupPath);
-        const groupChoice = uiLayout.getTabLayoutChoice(groupLayoutKey);
-        const sharedChoice = uiLayout.getTabLayoutChoice(defaultThreadLayoutKey);
+        const layoutNames = uiLayout.listNamedTabLayoutNames();
         const shownLayoutName = uiLayout.getTabLayout(layoutKey)?.layoutName;
-        /** The named layout this thread was last set to, while it's still saved. */
-        const appliedName =
-            shownLayoutName && uiLayout.getNamedTabLayout(shownLayoutName)
-                ? shownLayoutName
-                : undefined;
-        /** Split by dividers: picking a layout, saving layouts, and choosing new threads' layout. */
+        /** Split by a divider: picking a layout, then saving and editing layouts. */
         const layoutMenuGroups: ViraMenuItemEntry[][] = [
-            [
-                ...uiLayout.listNamedTabLayoutNames().map((layoutName): ViraMenuItemEntry => {
-                    return {
-                        content: layoutName,
-                        selected: layoutName === appliedName,
-                        onClick() {
-                            applyNamedLayout(layoutName);
-                        },
-                    };
-                }),
-                ...(appliedName
-                    ? [
-                          {
-                              content: `Reset to ${appliedName}`,
-                              onClick() {
-                                  applyNamedLayout(appliedName);
-                              },
-                          },
-                      ]
-                    : []),
-            ],
-            [
-                ...(appliedName
-                    ? [
-                          {
-                              content: `Save over ${appliedName}`,
-                              onClick() {
-                                  saveNamedLayout(appliedName);
-                              },
-                          },
-                      ]
-                    : []),
-                {
-                    content: 'Save as new layout…',
+            layoutNames.map((layoutName): ViraMenuItemEntry => {
+                return {
+                    content: layoutName,
+                    selected: layoutName === shownLayoutName,
                     onClick() {
-                        const layoutName = window.prompt('Layout name:')?.trim();
-                        if (
-                            layoutName &&
-                            (!uiLayout.getNamedTabLayout(layoutName) ||
-                                window.confirm(`Replace the saved ${layoutName} layout?`))
-                        ) {
-                            saveNamedLayout(layoutName);
-                        }
+                        applyNamedLayout(layoutName);
+                    },
+                };
+            }),
+            [
+                {
+                    content: 'Save layout…',
+                    onClick() {
+                        state.layoutsModalMode.setValue(TabLayoutsModalMode.Save);
                     },
                 },
-                ...(appliedName
+                ...(layoutNames.length
                     ? [
                           {
-                              content: `Delete ${appliedName}…`,
+                              content: 'Edit layouts…',
                               onClick() {
-                                  if (window.confirm(`Delete the ${appliedName} layout?`)) {
-                                      uiLayout.setNamedTabLayout({
-                                          name: appliedName,
-                                          layout: undefined,
-                                      });
-                                      resetOtherDrafts();
-                                  }
-                              },
-                          },
-                      ]
-                    : []),
-            ],
-            [
-                ...(appliedName && groupChoice !== appliedName
-                    ? [
-                          {
-                              content: `Use ${appliedName} for new threads in ${groupName}`,
-                              onClick() {
-                                  chooseNewThreadLayout({
-                                      key: groupLayoutKey,
-                                      layoutName: appliedName,
-                                  });
-                              },
-                          },
-                      ]
-                    : []),
-                ...(appliedName && sharedChoice !== appliedName
-                    ? [
-                          {
-                              content: `Use ${appliedName} for all new threads`,
-                              onClick() {
-                                  chooseNewThreadLayout({
-                                      key: defaultThreadLayoutKey,
-                                      layoutName: appliedName,
-                                  });
-                              },
-                          },
-                      ]
-                    : []),
-                ...(groupChoice
-                    ? [
-                          {
-                              content: `Stop using ${groupChoice} for new threads in ${groupName}`,
-                              onClick() {
-                                  chooseNewThreadLayout({
-                                      key: groupLayoutKey,
-                                      layoutName: '',
-                                  });
-                              },
-                          },
-                      ]
-                    : []),
-                ...(sharedChoice
-                    ? [
-                          {
-                              content: `Stop using ${sharedChoice} for all new threads`,
-                              onClick() {
-                                  chooseNewThreadLayout({
-                                      key: defaultThreadLayoutKey,
-                                      layoutName: '',
-                                  });
+                                  state.layoutsModalMode.setValue(TabLayoutsModalMode.Edit);
                               },
                           },
                       ]
@@ -782,6 +711,26 @@ export const buildActivity = defineActivity({
                         }
                     })}
                 ></${VirPaneGroup}>
+                <${VirTabLayoutsModal.assign({
+                    mode: state.layoutsModalMode.value,
+                    names: layoutNames,
+                })}
+                    ${listen(VirTabLayoutsModal.events.close, () => {
+                        state.layoutsModalMode.setValue(undefined);
+                    })}
+                    ${listen(VirTabLayoutsModal.events.save, (event) => {
+                        saveNamedLayout(event.detail);
+                    })}
+                    ${listen(VirTabLayoutsModal.events.rename, (event) => {
+                        uiLayout.renameNamedTabLayout(event.detail);
+                    })}
+                    ${listen(VirTabLayoutsModal.events.delete, (event) => {
+                        uiLayout.setNamedTabLayout({
+                            name: event.detail,
+                            layout: undefined,
+                        });
+                    })}
+                ></${VirTabLayoutsModal}>
             `,
         );
     },

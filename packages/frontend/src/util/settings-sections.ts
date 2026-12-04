@@ -127,6 +127,7 @@ const coreSettingsSections: Readonly<
             'worktree',
             'init command',
             'review skill',
+            'layout',
             'override',
         ],
         schemaKeys: [
