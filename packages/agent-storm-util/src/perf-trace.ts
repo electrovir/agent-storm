@@ -1,3 +1,4 @@
+import {check} from '@augment-vir/assert';
 import {type MaybePromise} from '@augment-vir/common';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {performance} from 'node:perf_hooks';
@@ -48,6 +49,8 @@ function getPerfTraceStorage() {
     return created;
 }
 
+const perfTraceStorage = getPerfTraceStorage();
+
 /**
  * Runs `callback` in a new trace: every {@link tracePerfSpan} its async work reaches, in this
  * process and in plugin bundles, records into that trace until {@link takePerfTrace} ends it.
@@ -61,7 +64,7 @@ export function startPerfTrace<Result>(callback: (trace: PerfTrace) => Result) {
         droppedSpanCount: 0,
         isEnded: false,
     };
-    return getPerfTraceStorage().run(trace, () => callback(trace));
+    return perfTraceStorage.run(trace, () => callback(trace));
 }
 
 /**
@@ -70,7 +73,7 @@ export function startPerfTrace<Result>(callback: (trace: PerfTrace) => Result) {
  *
  * @category Util
  */
-export function takePerfTrace(trace = getPerfTraceStorage().getStore()) {
+export function takePerfTrace(trace = perfTraceStorage.getStore()) {
     if (!trace || trace.isEnded) {
         return undefined;
     }
@@ -79,20 +82,37 @@ export function takePerfTrace(trace = getPerfTraceStorage().getStore()) {
 }
 
 /**
- * Same as awaiting `callback()`, but records how long it took as a span of the current trace (see
- * {@link startPerfTrace}). Outside a trace it only runs `callback`, so it costs nothing while
- * tracing is off.
+ * Runs `callback` and records how long it takes in the current trace (see {@link startPerfTrace}). A
+ * function passed as `name` runs before the callback, only while a trace is recording. Outside a
+ * trace, a native promise from `callback` is returned directly.
  *
  * @category Util
  */
-export async function tracePerfSpan<Result>(name: string, callback: () => MaybePromise<Result>) {
-    const trace = getPerfTraceStorage().getStore();
-    if (!trace || trace.isEnded) {
-        return await callback();
+export function tracePerfSpan<Result>(
+    name: string | (() => string),
+    callback: () => MaybePromise<Result>,
+) {
+    try {
+        const trace = perfTraceStorage.getStore();
+        if (!trace || trace.isEnded) {
+            return Promise.resolve(callback());
+        }
+        return runTracedSpan(trace, check.isFunction(name) ? name() : name, callback);
+    } catch (error) {
+        return new Promise<never>(() => {
+            throw error;
+        });
     }
+}
+
+async function runTracedSpan<Result>(
+    trace: PerfTrace,
+    name: string,
+    callback: () => MaybePromise<Result>,
+) {
     const startedAt = performance.now();
     function recordSpan(isFailed: boolean) {
-        if (!trace || trace.isEnded) {
+        if (trace.isEnded) {
             return;
         } else if (trace.spans.length >= maxSpanCount) {
             trace.droppedSpanCount++;
@@ -107,9 +127,10 @@ export async function tracePerfSpan<Result>(name: string, callback: () => MaybeP
         });
     }
     try {
-        const result = await callback();
+        const result = callback();
+        const resolvedResult = result == undefined ? result : await result;
         recordSpan(false);
-        return result;
+        return resolvedResult;
     } catch (error) {
         recordSpan(true);
         throw error;

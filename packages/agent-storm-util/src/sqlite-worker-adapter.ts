@@ -203,22 +203,29 @@ export function createSqliteWorkerAdapter({
                     return Promise.reject(workerState.exitError);
                 }
                 const id = randomUUID();
-                const sql = params && 'query' in params ? params.query.sql : undefined;
-                return tracePerfSpan(sql ? describeSql(sql) : `sqlite ${method}`, () => {
-                    return new Promise<SqliteWorkerCalls[Method]['result']>((resolve, reject) => {
-                        pendingCalls.set(id, {
-                            resolve: resolve satisfies (
-                                result: SqliteWorkerCalls[Method]['result'],
-                            ) => void as (result: unknown) => void,
-                            reject,
-                        });
-                        worker.postMessage({
-                            id,
-                            method,
-                            params,
-                        } satisfies SqliteWorkerRequest<Method>);
-                    });
-                });
+                return tracePerfSpan(
+                    () => {
+                        const sql = params && 'query' in params ? params.query.sql : undefined;
+                        return sql ? describeSql(sql) : `sqlite ${method}`;
+                    },
+                    () => {
+                        return new Promise<SqliteWorkerCalls[Method]['result']>(
+                            (resolve, reject) => {
+                                pendingCalls.set(id, {
+                                    resolve: resolve satisfies (
+                                        result: SqliteWorkerCalls[Method]['result'],
+                                    ) => void as (result: unknown) => void,
+                                    reject,
+                                });
+                                worker.postMessage({
+                                    id,
+                                    method,
+                                    params,
+                                } satisfies SqliteWorkerRequest<Method>);
+                            },
+                        );
+                    },
+                );
             }
 
             function createQueryable(transactionId: string | undefined) {

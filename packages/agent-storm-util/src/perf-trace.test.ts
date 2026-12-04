@@ -57,6 +57,55 @@ describe(tracePerfSpan.name, () => {
         );
     });
 
+    it('returns the existing promise when no trace is active', () => {
+        const pending = Promise.resolve('result');
+        const result = tracePerfSpan('pending', () => pending);
+
+        assert.tsType(result).equals<Promise<string>>();
+        assert.strictEquals(result, pending);
+    });
+
+    it('returns a rejected promise when an untraced callback throws', async () => {
+        await assert.throws(
+            tracePerfSpan('failure', () => {
+                throw new Error('Callback failed.');
+            }),
+            {
+                matchMessage: 'Callback failed.',
+            },
+        );
+    });
+
+    it('only builds a dynamic span name for an active trace', async () => {
+        const calls: string[] = [];
+        function nameSpan() {
+            calls.push('name');
+            return 'dynamic span';
+        }
+        function runSpan() {
+            calls.push('callback');
+        }
+
+        await tracePerfSpan(nameSpan, runSpan);
+        const trace = await startPerfTrace(async () => {
+            await tracePerfSpan(nameSpan, runSpan);
+            const taken = takePerfTrace();
+            await tracePerfSpan(nameSpan, runSpan);
+            return taken;
+        });
+
+        assert.deepEquals(calls, [
+            'callback',
+            'name',
+            'callback',
+            'callback',
+        ]);
+        assert.deepEquals(
+            trace?.spans.map(({name}) => name),
+            ['dynamic span'],
+        );
+    });
+
     it('stops recording once the trace is taken', async () => {
         const trace = await startPerfTrace(async () => {
             const taken = takePerfTrace();

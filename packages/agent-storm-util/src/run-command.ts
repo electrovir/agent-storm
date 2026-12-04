@@ -31,20 +31,28 @@ export async function runCommand(
         }
     >,
 ) {
-    /** Only plain words like `worktree add`, so paths, refs, and long queries stay out of names. */
-    const subcommand = args
-        .filter((arg) => /^[a-z][a-z-]*$/.test(arg))
-        .slice(0, 2)
-        .join(' ');
-    return await tracePerfSpan(`${basename(command)} ${subcommand}`.trim(), async () => {
-        return await runCommandUntraced({
-            command,
-            args,
-            timeout,
-            stdin,
-            options,
-        });
-    });
+    return await tracePerfSpan(
+        () => {
+            /**
+             * Only plain words like `worktree add`, so paths, refs, and long queries stay out of
+             * names.
+             */
+            const subcommand = args
+                .filter((arg) => /^[a-z][a-z-]*$/.test(arg))
+                .slice(0, 2)
+                .join(' ');
+            return `${basename(command)} ${subcommand}`.trim();
+        },
+        () => {
+            return runCommandUntraced({
+                command,
+                args,
+                timeout,
+                stdin,
+                options,
+            });
+        },
+    );
 }
 
 async function runCommandUntraced({
