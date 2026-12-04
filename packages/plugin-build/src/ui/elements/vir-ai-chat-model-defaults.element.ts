@@ -6,16 +6,19 @@ import {
     type AppContext,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
-import {omitObjectKeys} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {getEnumValues, omitObjectKeys} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {ViraDropdown} from 'vira';
-import {AiProvider, authScopesByOrigin} from '../../build-api.js';
+import {AiProvider, authScopesByOrigin, RuntimeMode} from '../../build-api.js';
 import {readAuthDefaults, writeAuthDefaults} from '../../util/auth-default-settings.js';
 import {findThreadRepos} from '../../util/build-state.js';
 import {
     pluginThreadModelLabels,
     readModelDefaults,
+    readRuntimeModeDefaults,
     writeModelDefaults,
+    writeRuntimeModeDefaults,
     type ModelDefault,
     type ModelDefaults,
 } from '../../util/model-default-settings.js';
@@ -23,11 +26,12 @@ import {loadProviderModels} from '../../util/provider-models.js';
 import {findPathName} from '../../util/thread-timeline.js';
 import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
 import {VirAiChatModelPicker, type ProviderModelList} from './vir-ai-chat-model-picker.element.js';
+import {runtimeModeDisplays} from './vir-ai-chat-permissions.element.js';
 
 /**
- * The Settings modal's editor for the model and effort new AI chats start with: the global default,
- * with `folderPicker` set a folder's, or with `origin` set the model and auth method a plugin's
- * threads run on.
+ * The Settings modal's editor for the model, effort, and runtime mode new AI chats start with: the
+ * global default, with `folderPicker` set a folder's, or with `origin` set the model and auth
+ * method a plugin's threads run on.
  */
 export const VirAiChatModelDefaults = defineAppElement<{
     context: AppContext;
@@ -315,8 +319,83 @@ export const VirAiChatModelDefaults = defineAppElement<{
                       ${authRow}
                   `;
 
+        const runtimeModeDefaults = readRuntimeModeDefaults(inputs.settings);
+        const runtimeModeValue = folder
+            ? runtimeModeDefaults.folders[folder]
+            : runtimeModeDefaults.global || undefined;
+
+        function changeRuntimeModeDefault(newValue: RuntimeMode | undefined) {
+            dispatch(
+                new events.settingsChange({
+                    detail(current) {
+                        const currentDefaults = readRuntimeModeDefaults(current);
+                        return writeRuntimeModeDefaults({
+                            settings: current,
+                            defaults: folder
+                                ? {
+                                      ...currentDefaults,
+                                      folders: newValue
+                                          ? {
+                                                ...currentDefaults.folders,
+                                                [folder]: newValue,
+                                            }
+                                          : omitObjectKeys(currentDefaults.folders, [
+                                                folder,
+                                            ]),
+                                  }
+                                : {
+                                      ...currentDefaults,
+                                      global: newValue,
+                                  },
+                        });
+                    },
+                }),
+            );
+        }
+
+        /** Background threads keep their own modes, so only chat defaults get this row. */
+        const runtimeModeRow =
+            origin || (inputs.folderPicker && !folder)
+                ? nothing
+                : html`
+                      <${VirSettingsRow.assign({
+                          rowTitle: 'Runtime mode',
+                          description: runtimeModeValue
+                              ? 'What a new AI chat may do without asking.'
+                              : inputs.folderPicker
+                                ? 'Unset, new chats here use the global default.'
+                                : 'Unset, new chats start with full access.',
+                          isModified: !!runtimeModeValue,
+                      })}
+                          ${listen(VirSettingsRow.events.reset, () => {
+                              changeRuntimeModeDefault(undefined);
+                          })}
+                      >
+                          <${ViraDropdown.assign({
+                              options: getEnumValues(RuntimeMode).map((mode) => {
+                                  return {
+                                      value: mode,
+                                      label: runtimeModeDisplays[mode].label,
+                                  };
+                              }),
+                              selected: [
+                                  runtimeModeValue ||
+                                      (folder ? runtimeModeDefaults.global : undefined) ||
+                                      RuntimeMode.FullAccess,
+                              ],
+                          })}
+                              ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                                  const mode = event.detail[0];
+                                  if (mode && check.isEnumValue(mode, RuntimeMode)) {
+                                      changeRuntimeModeDefault(mode);
+                                  }
+                              })}
+                          ></${ViraDropdown}>
+                      </${VirSettingsRow}>
+                  `;
+
         return html`
-            <div class="card">${folderRow} ${modelRows}</div>
+            <div class="card">${folderRow} ${modelRows} ${runtimeModeRow}</div>
         `;
     },
 });
