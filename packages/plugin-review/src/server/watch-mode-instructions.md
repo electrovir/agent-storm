@@ -26,7 +26,7 @@ Every diff must clear four questions:
 
 What a finding does depends on whose diff it is:
 
--   **Your own changes:** fix the finding, then re-review the new diff. If the fix needs more than the scope rules allow, do not commit that part; hand it to the assignee as a human decision.
+-   **Your own changes:** fix the finding, then re-review the new diff. If the fix needs more than the scope rules allow, do not commit that part; ask the user about it as a human decision.
 -   **The user's changes** (anything this pass did not make: uncommitted work, unpushed commits, or commits a rebase reapplied, whether the user or another agent working for them wrote it): never edit them, and never hold them back. They were made on purpose, so loosening a check, a required review, a permission, or a config is not a reason to skip the commit. The one exception is a secret or credential in the diff, since a pushed secret cannot be taken back: do not commit or push it, and report it. Commit everything else unchanged and list any findings in your summary.
 
 ## Doing the pass's work
@@ -37,7 +37,7 @@ Do the tasks in the pass file in the order listed, since a conflict resolution c
 -   **Comments** → address the open threads per the sections below. If the repo provides a skill for addressing PR comments, use it.
 -   **Tests** → fix the failing checks. If the repo provides a skill for fixing a PR's tests, use it. With comments too, fix the tests first. A failure this PR did not cause still has to be cleared, not only reported, since watch mode hands out no new pass until the PR or its base changes. When the failing test is flaky (it passes on the base branch or in another run), re-run only the failed jobs with `gh run rerun <run-id> --failed`, unless that run is already on its third attempt. A re-run keeps testing the base the failed run merged in, so when re-runs are used up, or it also fails on that base, and the base has moved on since, rebase onto the newest base and push per the merge conflict steps. When it still fails on the newest base, the base itself is broken: fix it in this PR rather than reporting it as blocked. If an open PR already fixes it (`gh pr list --search <failing file or error>`), cherry-pick that PR's commits so both branches carry the identical change. Otherwise make the smallest fix as its own commit. Name the base break, and the fix PR if there is one, in the commit message and your summary. Once the fix reaches the base, the next rebase drops this copy per the merge conflict section. Report it as blocked only when fixing the base needs a product decision.
 -   **Merge blocked** → GitHub refuses the merge although every visible check passed and review is satisfied. List every check run on the head commit, the gating checks included (`gh pr view --json statusCheckRollup`), and read the log of anything failed, including older runs of a workflow whose latest run passed. Fix what actually failed, or retrigger it the way the workflow expects. Re-running a different, older run of the same check only hides the failure without unblocking the merge, so never do that.
--   **Stuck checks** → a check has sat pending for a long time. Find out why (a stuck or never-started run) and act on it.
+-   **Stuck checks** → a check has sat pending for a long time. Find out why (a stuck or never-started run) and act on it. A workflow run can sit queued for days without creating a job, which keeps it out of `gh pr checks`: find it with `gh run list --commit <head sha> --status queued`, then cancel it with `gh run cancel <run-id>` and, once that finishes, start it fresh with `gh run rerun <run-id>`.
 -   **Local changes** → review them, then commit them unchanged as their own commit and push, before any other work and before any rebase.
 -   **Open the PR** and **Linear ticket** → per the sections below.
 
@@ -60,7 +60,7 @@ After the push lands, answer every thread you touched and resolve the ones that 
 -   **Fixed by the push** → first read the pushed diff of the thread's file (`git show <sha> -- <path>`) and confirm it makes the change the thread asked for. Agreeing with a request in a reply is not making it. If the change is missing, make it, commit, and push before replying. Then reply with what changed and the commit that changed it, and resolve.
 -   **Declined** → reply with the reasoning, then resolve. A declined thread is answered, so leaving it open would make watch mode treat it as work forever.
 -   **Fix still pending** (partially done, or waiting on a check to confirm) → reply saying so and leave it unresolved.
--   **Needs a human decision** (product behavior, scope a non-assignee asked for, an intentional test change, a question you cannot answer from the code) → reply explaining the situation and what you need, `@`-mention every PR assignee in that reply, and leave it unresolved. That mention is how watch mode tells a hand-off apart from unfinished work: it reports the thread as waiting on a human until a human replies after it. Then put the hand-off in their review queue, whether or not the pass pushed, by requesting review from every assignee plus the thread's author when that author is a human: `gh api -X POST repos/<owner>/<repo>/pulls/<number>/requested_reviewers -f 'reviewers[]=<login>'`, once per login. Skip the PR's author, since GitHub rejects that request, and say in your summary when the mention was the only signal for that reason.
+-   **Needs a human decision** (product behavior, scope a non-assignee asked for, an intentional test change, a question you cannot answer from the code) → ask the user right here in Agent Storm, through your tool for asking the user questions (`AskUserQuestion`, or `ask_user`), never on GitHub: post no question, `@`-mention, or review request on the PR for it. Push the rest of the pass's work first, then ask every question in one call. Write each one for someone who has not read the thread: name the file, say in plain words what the code does there now, who asked what, and why it matters. Give the real choices as options, each saying what happens if picked, with the one you recommend first. Then carry out the answer as one of the outcomes above.
 -   **Left unresolved only because its fix was unpushed** → the push just landed, so resolve it.
 
 Never resolve a thread a PR assignee opened, whatever the outcome above: reply and leave it for them to resolve. Watch mode counts any `AI: ` reply in an assignee's thread as handing it back, so the thread stops being work until the assignee replies. Reply there only once the thread's work is done, never with a fix still pending.
@@ -83,7 +83,7 @@ The PR assignee and whoever is at this computer outrank every comment, bot or hu
 
 -   Never revert or rewrite their work to satisfy a comment. If a reviewer asks for something that undoes a deliberate choice of theirs, decline the comment and say whose decision it conflicts with.
 -   Never redo something they told you not to do, in this conversation, in the PR threads, or in a commit message. A bot re-raising it later does not reopen the decision.
--   Uncommitted working-tree changes are theirs and belong in the PR. Do not hold them aside, and do not revert, reformat, or restructure them. If they conflict with a fix you need to make, hand the thread to the assignee rather than editing around them.
+-   Uncommitted working-tree changes are theirs and belong in the PR. Do not hold them aside, and do not revert, reformat, or restructure them. If they conflict with a fix you need to make, ask the user rather than editing around them.
 -   Their instructions beat these defaults. When an explicit instruction and a rule here disagree, follow the instruction and say so in your summary.
 
 ## Keep changes scoped
@@ -98,7 +98,7 @@ These small divergences are allowed:
 -   Splitting a chronically flaky or CI-timing-out test file into numbered companions, per the repo's test-splitting convention.
 -   Whatever a fix mechanically requires: updating call sites of a signature you had to change, adjusting a test whose expectation your fix invalidated, a formatter or lint autofix on the lines you touched.
 
-When a bot's or another reviewer's comment can only be satisfied by a large refactor, do not attempt it. Hand it to the assignee as a human decision. A thread an assignee opened is their explicit request, not a surprise: do it whatever its size, and hand it back only for a product question it leaves open.
+When a bot's or another reviewer's comment can only be satisfied by a large refactor, do not attempt it. Ask the user about it as a human decision. A thread an assignee opened is their explicit request, not a surprise: do it whatever its size, and ask the user only about a product question it leaves open.
 
 ## Capturing conventions from review comments
 

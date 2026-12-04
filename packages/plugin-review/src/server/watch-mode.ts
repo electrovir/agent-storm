@@ -194,8 +194,6 @@ const watchEntryShape = defineShape({
     viewerReviewOwedReason: '',
     /** The `viewerReviewOwedAt` whose review request already left its note on the PR. */
     viewerReviewNotedAt: '',
-    /** Hand-offs already sent to the AI Review thread to ask the viewer, by `viewerQuestionId`. */
-    askedQuestionIds: [''],
     /** The Watch pass being run or checked. */
     pass: nullableShape({
         /** Unix milliseconds. */
@@ -244,7 +242,6 @@ const maxPendingPolls = 36;
 const defaultEntry: WatchEntry = {
     ...watchEntryShape.default,
     pushLog: [],
-    askedQuestionIds: [],
     pass: undefined,
 };
 
@@ -1447,69 +1444,6 @@ async function canStartGit() {
     );
 }
 
-/**
- * Sends each hand-off that asks the viewer something to the folder's AI Review thread, which asks
- * the viewer in the app and posts their answer on the thread. A hand-off waits while that thread is
- * busy or already waiting on the viewer, so one question never lands on top of another.
- */
-async function askViewerQuestions({
-    folder,
-    prCheck,
-    askedQuestionIds,
-}: Readonly<{
-    folder: string;
-    prCheck: Readonly<PrCheck>;
-    askedQuestionIds: ReadonlyArray<string>;
-}>) {
-    const questionThreads = prCheck.unresolvedThreads.flatMap((thread) => {
-        return thread.viewerQuestionId
-            ? [
-                  {
-                      id: thread.id,
-                      questionId: thread.viewerQuestionId,
-                  },
-              ]
-            : [];
-    });
-    const newThreads = questionThreads.filter((thread) => {
-        return !askedQuestionIds.includes(thread.questionId);
-    });
-    if (
-        !newThreads.length ||
-        busyPaneStatuses[
-            await readReviewThreadStatus({
-                folder,
-                origin: ThreadOrigin.Review,
-            })
-        ]
-    ) {
-        return;
-    }
-    await (
-        await readReviewBuild()
-    ).sendToPluginThread({
-        cwd: folder,
-        origin: ThreadOrigin.Review,
-        prUrl: prCheck.url,
-        text: [
-            `Watch mode handed ${newThreads.length} review ${newThreads.length === 1 ? 'thread' : 'threads'} on ${prCheck.url} to me, and only I can answer.`,
-            `Review thread node ids: ${newThreads.map((thread) => thread.id).join(', ')}.`,
-            'Read each whole thread with `gh api graphql` and the code it points at in this checkout, so you understand the decision yourself before asking it.',
-            'Then ask me through your tool for asking the user questions (AskUserQuestion), one question per thread and up to four questions per call.',
-            'Write each question for someone who has not read the thread: name the file, say in plain words what the code does there now, who asked what, and why it matters, then ask for the decision in one short sentence.',
-            'Explain any term from the thread the first time you use it.',
-            'Give the real choices as options, each saying what happens if I pick it. Put the one you recommend first and say why in its description.',
-            'After I answer, reply on each thread with the `addPullRequestReviewThreadReply` GraphQL mutation: my own words verbatim when I typed them, otherwise the option I picked as a short first-person decision.',
-            'Do not start that reply with `AI: `: watch mode only takes the thread back up once a reply without it lands.',
-            'Post nothing on a thread I skip, and do not change code or resolve threads.',
-        ].join(' '),
-    });
-    /** Answered hand-offs drop out, so the list only ever holds the PR's open questions. */
-    await updateEntry(folder, {
-        askedQuestionIds: questionThreads.map((thread) => thread.questionId),
-    });
-}
-
 async function checkFolder({
     folder,
     entry,
@@ -1763,12 +1697,6 @@ async function checkFolder({
         lastHumanActivityAt: hasNewHumanActivity
             ? prCheck.humanActivityAt
             : entry.lastHumanActivityAt,
-    });
-    signal.throwIfAborted();
-    await askViewerQuestions({
-        folder,
-        prCheck,
-        askedQuestionIds: entry.askedQuestionIds,
     });
     signal.throwIfAborted();
     /** Someone who hasn't reviewed the PR yet will read all of it anyway, pushes included. */

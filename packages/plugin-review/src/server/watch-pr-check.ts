@@ -40,7 +40,6 @@ import {
 } from 'object-shape-tester';
 import {
     findOwnPr,
-    mentionsAny,
     prStatusFields,
     rawPrStatusFields,
     runGraphql,
@@ -243,6 +242,23 @@ const rawWatchedPrFields = {
                         state: enumShape(RawCheckResult),
                         contexts: rawCheckContextPageShape,
                     }),
+                    /** The rollup lists a workflow run only once the run has created a job. */
+                    checkSuites: {
+                        nodes: [
+                            {
+                                status: enumShape(RawCheckStatus),
+                                checkRuns: {
+                                    totalCount: 0,
+                                },
+                                workflowRun: nullableShape({
+                                    url: '',
+                                    workflow: {
+                                        name: '',
+                                    },
+                                }),
+                            },
+                        ],
+                    },
                 },
             },
         ],
@@ -405,10 +421,9 @@ function hasViewerThumbsUp(comment: Readonly<RawThreadComment>) {
 /**
  * Only comments from repo collaborators and trusted review bots can make a thread work, so a
  * stranger's comment on a public repo never steers the AI. Anything else waits for the viewer's 👍.
- * A hand-off is an `AI: ` reply that @-mentions an assignee, or any `AI: ` reply in a thread an
- * assignee opened, since only the assignee resolves their own threads: the thread waits on a human
- * until a collaborator replies after it. An assignee's own reply in a thread, whoever opened it,
- * also makes it work.
+ * Any `AI: ` reply in a thread an assignee opened hands it back, since only the assignee resolves
+ * their own threads: the thread waits on a human until a collaborator replies after it. An
+ * assignee's own reply in a thread, whoever opened it, also makes it work.
  */
 export function classifyThread({
     thread,
@@ -423,20 +438,16 @@ export function classifyThread({
     const first = comments[0];
     const isAssigneeThread =
         !!first && !isAiBody(first.body) && assignees.includes(toLogin(first.author));
-    const lastHandOffIndex = comments.findLastIndex((comment) => {
-        return (
-            isTrustedComment({
-                comment,
-                trustedBotLogins,
-            }) &&
-            isAiBody(comment.body) &&
-            (isAssigneeThread ||
-                mentionsAny({
-                    body: comment.body,
-                    logins: assignees,
-                }))
-        );
-    });
+    const lastHandOffIndex = isAssigneeThread
+        ? comments.findLastIndex((comment) => {
+              return (
+                  isTrustedComment({
+                      comment,
+                      trustedBotLogins,
+                  }) && isAiBody(comment.body)
+              );
+          })
+        : -1;
     if (lastHandOffIndex >= 0) {
         return comments.slice(lastHandOffIndex + 1).some(isHumanComment)
             ? ThreadStatus.HumanReplied
@@ -609,32 +620,9 @@ export function classifyPrCheck({
                 assignees,
                 trustedBotLogins,
             });
-            const lastAiComment = thread.comments.nodes.findLast((comment) => {
-                return (
-                    isTrustedComment({
-                        comment,
-                        trustedBotLogins,
-                    }) && isAiBody(comment.body)
-                );
-            });
             return {
                 id: thread.id,
                 status,
-                /**
-                 * The id of the hand-off that `@`-mentions the viewer and still waits on their
-                 * answer, unset when the thread asks the viewer nothing.
-                 */
-                viewerQuestionId:
-                    threadStatusRoles[status].awaitsHumanAnswer &&
-                    lastAiComment &&
-                    mentionsAny({
-                        body: lastAiComment.body,
-                        logins: [
-                            viewerLogin,
-                        ],
-                    })
-                        ? lastAiComment.id
-                        : undefined,
                 openedBy: toLogin(thread.comments.nodes[0]?.author) || 'unknown',
                 participants: removeDuplicates(
                     thread.comments.nodes.map((comment) => toLogin(comment.author)),
@@ -925,7 +913,7 @@ const watchedPrQuery = [
     '  reviewRequests(first: 100) { totalCount nodes { requestedReviewer { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { name slug } } } }',
     '}',
     'fragment WatchedOpenPr on PullRequest {',
-    `  commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { ${checkContextFields} } } } } }`,
+    `  commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { ${checkContextFields} } } checkSuites(first: 100) { nodes { status checkRuns { totalCount } workflowRun { url workflow { name } } } } } } }`,
     '  reviewThreads(first: 100) {',
     '    nodes {',
     '      id isResolved',
@@ -1294,6 +1282,30 @@ export async function runGhIn(
     ).stdout;
 }
 
+type RawCheckSuite = {
+    status: RawCheckStatus;
+    checkRuns: {
+        totalCount: number;
+    };
+    workflowRun?: {url: string; workflow: {name: string}} | null | undefined;
+};
+
+/** The suites of workflow runs that are queued without any job, as pending checks. */
+export function findQueuedSuiteChecks(suites: ReadonlyArray<Readonly<RawCheckSuite>>) {
+    return suites.flatMap(({status, checkRuns, workflowRun}): RawStatusCheck[] => {
+        return workflowRun && !checkRuns.totalCount && isStatusRunning(status)
+            ? [
+                  {
+                      name: workflowRun.workflow.name,
+                      workflowName: workflowRun.workflow.name,
+                      status,
+                      detailsUrl: workflowRun.url,
+                  },
+              ]
+            : [];
+    });
+}
+
 /** The current GitHub login and the PR of `branch`. `prCheck` is undefined when there is no PR. */
 export async function fetchPrCheck({
     folder,
@@ -1411,19 +1423,28 @@ export async function fetchPrCheck({
             reviewRequests: pr.reviewRequests.nodes
                 .map((request) => request.requestedReviewer)
                 .filter(check.isTruthy),
-            statusCheckRollup: checkContexts.map((checkContext) => {
-                return {
-                    name: checkContext.name || '',
-                    context: checkContext.context || '',
-                    workflowName: checkContext.checkSuite?.workflowRun?.workflow.name || '',
-                    status: checkContext.status || '',
-                    conclusion: checkContext.conclusion || '',
-                    state: checkContext.state || '',
-                    startedAt: checkContext.startedAt || '',
-                    createdAt: checkContext.createdAt || '',
-                    detailsUrl: checkContext.detailsUrl || '',
-                };
-            }),
+            statusCheckRollup: [
+                ...checkContexts.map((checkContext): RawStatusCheck => {
+                    return {
+                        name: checkContext.name || '',
+                        context: checkContext.context || '',
+                        workflowName: checkContext.checkSuite?.workflowRun?.workflow.name || '',
+                        status: checkContext.status || '',
+                        conclusion: checkContext.conclusion || '',
+                        state: checkContext.state || '',
+                        startedAt: checkContext.startedAt || '',
+                        createdAt: checkContext.createdAt || '',
+                        detailsUrl: checkContext.detailsUrl || '',
+                    };
+                }),
+                /**
+                 * A rerun can sit queued for days without creating a job, which leaves it out of
+                 * the rollup, so it counts as pending here until the stuck-checks pass clears it.
+                 * Apps other than Actions leave suites with no run queued forever, so only workflow
+                 * runs count.
+                 */
+                ...findQueuedSuiteChecks(headCommit?.checkSuites.nodes || []),
+            ],
         },
         threads: pr.reviewThreads.nodes,
         viewerLogin: viewer.login,

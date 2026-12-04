@@ -16,6 +16,7 @@ import {describe, it} from '@augment-vir/test';
 import {
     classifyPrCheck,
     classifyThread,
+    findQueuedSuiteChecks,
     hasNewPrWork,
     PrNeed,
     reviewRequestNoteMarker,
@@ -110,10 +111,13 @@ const copilotComment: TestComment = {
 };
 
 const handOff: ReadonlyArray<TestComment> = [
-    copilotComment,
+    {
+        login: 'assignee',
+        body: 'Rename this.',
+    },
     {
         login: 'viewer',
-        body: 'AI: @assignee should this keep its name?',
+        body: 'AI: Renamed it.',
     },
 ];
 
@@ -859,107 +863,15 @@ describe(hasNewPrWork.name, () => {
             ],
         );
     });
-
-    it('marks a hand-off as the viewer question only while it mentions and waits on the viewer', () => {
-        assert.deepEquals(
-            classifyPrCheck({
-                trustedBotLogins: [],
-                pr: baseRawPr,
-                threads: [
-                    handOff,
-                    [
-                        ...handOff,
-                        {
-                            login: 'assignee',
-                            body: 'Keep it.',
-                        },
-                    ],
-                    [
-                        {
-                            login: 'assignee',
-                            body: 'Rename this.',
-                        },
-                        {
-                            login: 'viewer',
-                            body: 'AI: Renamed it.',
-                        },
-                    ],
-                ].map((comments) => createThread(comments)),
-                viewerLogin: 'assignee',
-                checkedAt: '2026-10-31T00:00:00Z',
-            }).unresolvedThreads.map((thread) => thread.viewerQuestionId),
-            [
-                'comment-2',
-                undefined,
-                undefined,
-            ],
-        );
-    });
 });
 
 describe(classifyThread.name, () => {
-    it('matches the full assignee login in hand-off mentions', () => {
-        assert.deepEquals(
-            [
-                'AI: @assignee2 could you take a look?',
-                'AI: @assignee-helper could you take a look?',
-                'AI: @assignee/team could you take a look?',
-                'AI: @assignee[bot] could you take a look?',
-                'AI: Please check with @assignee-helper first, then (@ASSIGNEE).',
-            ].map((body) => {
-                return classify([
-                    copilotComment,
-                    {
-                        login: 'viewer',
-                        body,
-                    },
-                ]);
-            }),
-            [
-                ThreadStatus.Actionable,
-                ThreadStatus.Actionable,
-                ThreadStatus.Actionable,
-                ThreadStatus.Actionable,
-                ThreadStatus.AwaitingHuman,
-            ],
-        );
-    });
-
-    it('waits on a human after a hand-off until a collaborator replies', () => {
+    it("waits on the assignee after any AI reply in the assignee's own thread", () => {
         assert.deepEquals(
             [
                 handOff,
                 [
                     ...handOff,
-                    {
-                        login: 'assignee',
-                        body: 'Keep it.',
-                    },
-                ],
-            ].map(classify),
-            [
-                ThreadStatus.AwaitingHuman,
-                ThreadStatus.HumanReplied,
-            ],
-        );
-    });
-
-    it("waits on the assignee after any AI reply in the assignee's own thread", () => {
-        const assigneeThread: ReadonlyArray<TestComment> = [
-            {
-                login: 'assignee',
-                body: 'Rename this.',
-            },
-            {
-                login: 'viewer',
-                body: 'AI: Renamed it.',
-            },
-        ];
-        assert.deepEquals(
-            [
-                assigneeThread,
-                [
-                    ...assigneeThread,
                     {
                         login: 'assignee',
                         body: 'Use a shorter name.',
@@ -1278,6 +1190,59 @@ describe(toBranchChangeKeys.name, () => {
             [
                 '',
             ],
+        );
+    });
+});
+
+describe(findQueuedSuiteChecks.name, () => {
+    const queuedSuite = {
+        status: RawCheckStatus.Queued,
+        checkRuns: {
+            totalCount: 0,
+        },
+        workflowRun: {
+            url: 'https://github.com/owner/name/actions/runs/1',
+            workflow: {
+                name: 'CI',
+            },
+        },
+    };
+
+    it('lists a queued workflow suite with no check runs as a pending check', () => {
+        assert.deepEquals(
+            findQueuedSuiteChecks([
+                queuedSuite,
+            ]),
+            [
+                {
+                    name: 'CI',
+                    workflowName: 'CI',
+                    status: RawCheckStatus.Queued,
+                    detailsUrl: 'https://github.com/owner/name/actions/runs/1',
+                },
+            ],
+        );
+    });
+
+    it('skips suites with check runs, no workflow run, or that completed', () => {
+        assert.isLengthExactly(
+            findQueuedSuiteChecks([
+                {
+                    ...queuedSuite,
+                    checkRuns: {
+                        totalCount: 1,
+                    },
+                },
+                {
+                    ...queuedSuite,
+                    workflowRun: null,
+                },
+                {
+                    ...queuedSuite,
+                    status: RawCheckStatus.Completed,
+                },
+            ]),
+            0,
         );
     });
 });
