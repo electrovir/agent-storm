@@ -1,15 +1,13 @@
-import {defineActivity, PaneAttention} from '@agent-storm/core/frontend';
+import {defineActivity, noPaneAttentions, PaneAttention} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {getObjectTypedValues} from '@augment-vir/common';
 import {html} from 'element-vir';
 import {reviewActivityId} from '../../review-api.js';
 import {
     countPendingReviewPrs,
-    getReviewablePrs,
+    getReviewablePrsByRouteKey,
     getShownPrQueues,
     PrQueueKind,
-    pullRequestRouteKey,
-    type PrQueues,
 } from '../../util/pr-queues.js';
 import {reviewMemory} from '../../util/review-memory.js';
 import {resolveReviewRoute, subPathsForPullRequest} from '../../util/review-route.js';
@@ -17,12 +15,9 @@ import {createReviewState} from '../../util/review-state.js';
 import {VirReviewQueueSidebar} from './vir-review-queue-sidebar.element.js';
 import {VirReviewStage} from './vir-review-stage.element.js';
 
-function resolveRoute(prQueues: Readonly<PrQueues>, subPaths: ReadonlyArray<string>) {
-    return resolveReviewRoute({
-        subPaths,
-        reviewablePrs: getReviewablePrs(prQueues),
-    });
-}
+const questionPaneAttentions = Object.freeze([
+    PaneAttention.Question,
+]);
 
 /** Pull requests waiting on the user, each reviewed in its own folder's panes. */
 export const reviewActivity = defineActivity({
@@ -38,8 +33,10 @@ export const reviewActivity = defineActivity({
                 <${VirReviewQueueSidebar.assign({
                     context,
                     route,
-                    activePullRequest: resolveRoute(state.prQueues.value, route.subPaths)
-                        .activePullRequest,
+                    activePullRequest: resolveReviewRoute({
+                        subPaths: route.subPaths,
+                        prQueues: state.prQueues.value,
+                    }).activePullRequest,
                     prQueues: state.prQueues,
                     queue: state.queue,
                     retry: state.retry,
@@ -53,7 +50,10 @@ export const reviewActivity = defineActivity({
             <${VirReviewStage.assign({
                 context,
                 subPaths: route.subPaths,
-                ...resolveRoute(state.prQueues.value, route.subPaths),
+                ...resolveReviewRoute({
+                    subPaths: route.subPaths,
+                    prQueues: state.prQueues.value,
+                }),
                 isShown,
                 retry: state.retry,
             })}></${VirReviewStage}>
@@ -61,24 +61,21 @@ export const reviewActivity = defineActivity({
     },
     /** Each pull request's review folder has its own unscoped pane group. */
     findShownPaneAttentions(scope) {
-        return scope
-            ? []
-            : [
-                  PaneAttention.Question,
-              ];
+        return scope ? noPaneAttentions : questionPaneAttentions;
     },
     findCount({state}) {
         return countPendingReviewPrs({
             prQueues: state.prQueues.value,
             prReviews: state.prReviews.value,
+            hiddenPullRequests: state.hiddenPullRequests.value,
         });
     },
     findRestoredSubPaths({context, state}) {
-        const pullRequests = getReviewablePrs(state.prQueues.value);
+        const reviewablePrs = getReviewablePrsByRouteKey(state.prQueues.value);
         const pullRequest = context.uiLayout
             .readRemembered(reviewMemory.selectedPullRequest)
             .map((rememberedKey) => {
-                return pullRequests?.find((pr) => pullRequestRouteKey(pr) === rememberedKey);
+                return reviewablePrs?.get(rememberedKey);
             })
             .find(check.isDefined);
         return pullRequest ? subPathsForPullRequest(pullRequest) : undefined;

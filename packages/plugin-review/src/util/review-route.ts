@@ -1,6 +1,6 @@
 import {type ReviewQueuePr} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {pullRequestRouteKey} from './pr-queues.js';
+import {getReviewablePrsByRouteKey, type PrQueues} from './pr-queues.js';
 
 type PullRequestRef = Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number'>;
 
@@ -14,20 +14,17 @@ export function subPathsForPullRequest(pullRequest: Readonly<PullRequestRef>) {
 }
 
 /**
- * The pull request the Review activity's segments select, keyed by `pullRequestRouteKey`, and the
- * keys of every PR that can be selected.
- *
- * `reviewablePrs` is undefined until the review queue loads, and while it is no pull request can be
- * selected.
+ * The pull request the Review activity's segments select and the PRs that can be selected, keyed by
+ * `pullRequestRouteKey`. Both are undefined until the Review queue loads.
  */
 export function resolveReviewRoute({
     subPaths,
-    reviewablePrs,
+    prQueues,
 }: Readonly<{
     subPaths: ReadonlyArray<string>;
-    reviewablePrs: ReadonlyArray<Readonly<PullRequestRef>> | undefined;
+    prQueues: Readonly<PrQueues>;
 }>) {
-    const reviewQueueKeys = reviewablePrs?.map((pr) => pullRequestRouteKey(pr));
+    const reviewablePrs = getReviewablePrsByRouteKey(prQueues);
     const routedPullRequest = check.isLengthExactly(subPaths, 3) ? subPaths.join('/') : undefined;
     return {
         /**
@@ -36,9 +33,9 @@ export function resolveReviewRoute({
          * pane.
          */
         activePullRequest:
-            routedPullRequest && reviewQueueKeys?.includes(routedPullRequest)
+            routedPullRequest && reviewablePrs?.has(routedPullRequest)
                 ? routedPullRequest
                 : undefined,
-        reviewQueueKeys,
+        reviewablePrs,
     };
 }

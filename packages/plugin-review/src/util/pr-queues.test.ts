@@ -1,26 +1,17 @@
-import {
-    PaneStatus,
-    pluginCallEndpoint,
-    PrStatus,
-    type ReviewQueue,
-    type ReviewQueuePr,
-} from '@agent-storm/common';
-import {client} from '@agent-storm/core/frontend';
+import {PaneStatus, PrStatus, type ReviewQueue, type ReviewQueuePr} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
-import {DeferredPromise, getObjectTypedValues, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {HttpMethod} from '@rest-vir/api';
-import {assertWrapValidShape, parseJsonWithShape} from 'object-shape-tester';
-import {reviewApi} from '../review-api.js';
+import {convertDuration} from 'date-vir';
 import {
     countPendingReviewPrs,
-    createPrQueues,
-    getReviewablePrs,
+    getReviewablePrsByRouteKey,
     getShownPrQueues,
+    listQueueRepos,
     PrQueueKind,
+    pullRequestRouteKey,
     type PrQueues,
 } from './pr-queues.js';
-import {ReviewVerdict, type PrReviews} from './pr-reviews.js';
+import {ReviewVerdict, toRepoKey, type PrReviews} from './pr-reviews.js';
 
 function createPr(overrides: Partial<ReviewQueuePr>): ReviewQueuePr {
     return {
@@ -81,6 +72,128 @@ function createQueueValues({
     };
 }
 
+describe(countPendingReviewPrs.name, () => {
+    it('checks the current queue, verdicts, and time on later draws', () => {
+        const reviewedPr = createPr({});
+        const firstQueue = createQueueValues({
+            review: createQueue({
+                pullRequests: [
+                    reviewedPr,
+                ],
+            }),
+            local: undefined,
+        });
+        const nextQueue = createQueueValues({
+            review: createQueue({
+                pullRequests: [
+                    createPr({
+                        number: 2,
+                        url: 'https://example.com/acme/widgets/pull/2',
+                    }),
+                ],
+            }),
+            local: undefined,
+        });
+        const originalNow = Date.now;
+        const requestedAt = Date.now();
+        const noVerdicts: PrReviews = {
+            reviewPrs: {},
+            verdicts: {},
+        };
+        const withVerdict: PrReviews = {
+            ...noVerdicts,
+            verdicts: {
+                [reviewedPr.url]: {
+                    verdict: ReviewVerdict.Approve,
+                    prStatus: PrStatus.Approved,
+                    requestedAt,
+                },
+            },
+        };
+        try {
+            Date.now = () => requestedAt;
+            const firstDraw = countPendingReviewPrs({
+                prQueues: firstQueue,
+                prReviews: noVerdicts,
+                hiddenPullRequests: [],
+            });
+            const afterVerdict = countPendingReviewPrs({
+                prQueues: firstQueue,
+                prReviews: withVerdict,
+                hiddenPullRequests: [],
+            });
+            const afterQueueChange = countPendingReviewPrs({
+                prQueues: nextQueue,
+                prReviews: withVerdict,
+                hiddenPullRequests: [],
+            });
+            Date.now = () => {
+                return (
+                    requestedAt +
+                    convertDuration(
+                        {
+                            hours: 1,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds
+                );
+            };
+            const afterExpiry = countPendingReviewPrs({
+                prQueues: firstQueue,
+                prReviews: withVerdict,
+                hiddenPullRequests: [],
+            });
+            assert.deepEquals(
+                [
+                    firstDraw,
+                    afterVerdict,
+                    afterQueueChange,
+                    afterExpiry,
+                ],
+                [
+                    1,
+                    0,
+                    1,
+                    1,
+                ],
+            );
+        } finally {
+            Date.now = originalNow;
+        }
+    });
+
+    it('leaves hidden PRs out of the count', () => {
+        const hiddenPr = createPr({});
+        const shownPr = createPr({
+            number: 2,
+            url: 'https://example.com/acme/widgets/pull/2',
+        });
+        assert.strictEquals(
+            countPendingReviewPrs({
+                prQueues: createQueueValues({
+                    review: createQueue({
+                        pullRequests: [
+                            hiddenPr,
+                            shownPr,
+                        ],
+                    }),
+                    local: undefined,
+                }),
+                prReviews: {
+                    reviewPrs: {},
+                    verdicts: {},
+                },
+                hiddenPullRequests: [
+                    pullRequestRouteKey(hiddenPr),
+                ],
+            }),
+            1,
+        );
+    });
+});
+
 describe(getShownPrQueues.name, () => {
     it('moves a verdict-sent Reviewer PR to the reviewed list and overlays the status', () => {
         const sentPr = createPr({
@@ -134,7 +247,10 @@ describe(getShownPrQueues.name, () => {
 
         assert.deepEquals(
             {
-                pendingCount: countPendingReviewPrs(inputs),
+                pendingCount: countPendingReviewPrs({
+                    ...inputs,
+                    hiddenPullRequests: [],
+                }),
                 waiting: shown[PrQueueKind.Review].queue?.pullRequests.map((pr) => pr.number),
                 reviewed: shown[PrQueueKind.Review].queue?.reviewedPullRequests?.map((pr) => {
                     return pr.number;
@@ -166,36 +282,38 @@ describe(getShownPrQueues.name, () => {
     });
 });
 
-describe(getReviewablePrs.name, () => {
+describe(getReviewablePrsByRouteKey.name, () => {
     it('includes reviewed and viewer-authored PRs', () => {
-        assert.deepEquals(
-            getReviewablePrs(
-                createQueueValues({
-                    review: createQueue({
-                        pullRequests: [
-                            createPr({
-                                number: 1,
-                            }),
-                        ],
-                        reviewedPullRequests: [
-                            createPr({
-                                number: 4,
-                            }),
-                        ],
-                    }),
-                    local: createQueue({
-                        pullRequests: [
-                            createPr({
-                                number: 2,
-                                isViewerAuthor: true,
-                            }),
-                            createPr({
-                                number: 3,
-                            }),
-                        ],
-                    }),
+        const reviewablePrs = getReviewablePrsByRouteKey(
+            createQueueValues({
+                review: createQueue({
+                    pullRequests: [
+                        createPr({
+                            number: 1,
+                        }),
+                    ],
+                    reviewedPullRequests: [
+                        createPr({
+                            number: 4,
+                        }),
+                    ],
                 }),
-            )?.map((pr) => pr.number),
+                local: createQueue({
+                    pullRequests: [
+                        createPr({
+                            number: 2,
+                            isViewerAuthor: true,
+                        }),
+                        createPr({
+                            number: 3,
+                        }),
+                    ],
+                }),
+            }),
+        );
+        assert.isDefined(reviewablePrs);
+        assert.deepEquals(
+            Array.from(reviewablePrs.values(), (pr) => pr.number),
             [
                 1,
                 4,
@@ -204,9 +322,68 @@ describe(getReviewablePrs.name, () => {
             ],
         );
     });
+    it('refreshes selection after changes to either queue', () => {
+        const waitingPr = createPr({
+            number: 1,
+        });
+        const localCopy = createPr({
+            number: 1,
+            title: 'Local copy',
+        });
+        const localPr = createPr({
+            number: 2,
+        });
+        const initial = createQueueValues({
+            review: createQueue({
+                pullRequests: [
+                    waitingPr,
+                ],
+            }),
+            local: undefined,
+        });
+        const withLocal = {
+            ...initial,
+            [PrQueueKind.Local]: {
+                ...initial[PrQueueKind.Local],
+                queue: createQueue({
+                    pullRequests: [
+                        localCopy,
+                        localPr,
+                    ],
+                }),
+            },
+        };
+        const withEmptyReview = {
+            ...withLocal,
+            [PrQueueKind.Review]: {
+                ...withLocal[PrQueueKind.Review],
+                queue: createQueue({}),
+            },
+        };
+        const initialIndex = getReviewablePrsByRouteKey(initial);
+        const withLocalIndex = getReviewablePrsByRouteKey(withLocal);
+        const withEmptyReviewIndex = getReviewablePrsByRouteKey(withEmptyReview);
+
+        assert.strictEquals(getReviewablePrsByRouteKey(initial), initialIndex);
+        assert.deepEquals(
+            {
+                beforeLocal: initialIndex?.get('acme/widgets/2'),
+                fromLocal: withLocalIndex?.get('acme/widgets/2'),
+                beforeReviewRemoval: withLocalIndex?.get('acme/widgets/1'),
+                afterReviewRemoval: withEmptyReviewIndex?.get('acme/widgets/1'),
+            },
+            {
+                beforeLocal: undefined,
+                fromLocal: localPr,
+                beforeReviewRemoval: waitingPr,
+                afterReviewRemoval: localCopy,
+            },
+        );
+    });
+
     it('is undefined until the Review queue answers', () => {
         assert.isUndefined(
-            getReviewablePrs(
+            getReviewablePrsByRouteKey(
                 createQueueValues({
                     review: undefined,
                     local: createQueue({}),
@@ -216,77 +393,50 @@ describe(getReviewablePrs.name, () => {
     });
 });
 
-describe(createPrQueues.name, () => {
-    it('keeps the refreshed queue when an earlier poll answers late', async () => {
-        const pollStarted = new DeferredPromise<undefined>();
-        const pollResponse = new DeferredPromise<Response>();
-        const refreshedQueue = createQueue({
-            pullRequests: [
-                createPr({
-                    number: 2,
-                }),
+describe(listQueueRepos.name, () => {
+    it('lists each repo once across live and cached queues, in order', () => {
+        assert.deepEquals(
+            listQueueRepos({
+                [PrQueueKind.Review]: {
+                    queue: createQueue({
+                        pullRequests: [
+                            createPr({
+                                repoName: 'workflows',
+                            }),
+                        ],
+                        reviewedPullRequests: [
+                            createPr({}),
+                        ],
+                    }),
+                    cachedQueue: createQueue({
+                        pullRequests: [
+                            createPr({
+                                repoName: 'stale',
+                            }),
+                        ],
+                    }),
+                    loadError: undefined,
+                },
+                [PrQueueKind.Local]: {
+                    queue: undefined,
+                    cachedQueue: createQueue({
+                        pullRequests: [
+                            createPr({
+                                owner: 'fixtures',
+                            }),
+                            createPr({
+                                number: 2,
+                            }),
+                        ],
+                    }),
+                    loadError: undefined,
+                },
+            }).map(toRepoKey),
+            [
+                'acme/widgets',
+                'acme/workflows',
+                'fixtures/widgets',
             ],
-            reviewedPullRequests: [],
-        });
-        const originalFetch = client.fetchOverride;
-        const savedCaches = getObjectTypedValues(PrQueueKind).map((kind) => {
-            const key = `agent-storm:review:${kind}-queue-cache`;
-            return {
-                key,
-                value: localStorage.getItem(key),
-            };
-        });
-        client.fetchOverride = (_url, {body}) => {
-            assert.isString(body);
-            const {call, request} = parseJsonWithShape(
-                body,
-                pluginCallEndpoint.requests[HttpMethod.Post].requestData,
-            );
-            if (call === 'readLocalQueue') {
-                return Response.json({
-                    response: createQueue({}),
-                });
-            }
-            assert.strictEquals(call, 'readReviewQueue');
-            if (
-                assertWrapValidShape(request, reviewApi.calls.readReviewQueue.requestShape)
-                    .forceRefresh
-            ) {
-                return Response.json({
-                    response: refreshedQueue,
-                });
-            }
-            pollStarted.resolve(undefined);
-            return pollResponse.promise;
-        };
-        const prQueues = createPrQueues();
-        const stopPolling = prQueues.startPolling();
-        try {
-            await pollStarted.promise;
-            await prQueues.forceRefresh(PrQueueKind.Review);
-            pollResponse.resolve(
-                Response.json({
-                    response: createQueue({}),
-                }),
-            );
-            await wait({
-                milliseconds: 1,
-            });
-            assert.deepEquals(prQueues.value[PrQueueKind.Review], {
-                queue: refreshedQueue,
-                cachedQueue: refreshedQueue,
-                loadError: undefined,
-            });
-        } finally {
-            stopPolling();
-            client.fetchOverride = originalFetch;
-            savedCaches.forEach(({key, value}) => {
-                if (value == undefined) {
-                    localStorage.removeItem(key);
-                } else {
-                    localStorage.setItem(key, value);
-                }
-            });
-        }
+        );
     });
 });

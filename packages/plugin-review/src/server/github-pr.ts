@@ -201,6 +201,7 @@ const threadPrStatusFields = [
     '  baseRepository { name owner { login } }',
     '  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }',
     `  reviewThreads(first: ${maxThreads}) { nodes { isResolved } }`,
+    '  reviewRequests { totalCount }',
     '} }',
 ].join('\n');
 
@@ -254,6 +255,9 @@ const threadMutationResponseShape = defineShape({
                             isResolved: false,
                         },
                     ],
+                },
+                reviewRequests: {
+                    totalCount: 0,
                 },
             },
         },

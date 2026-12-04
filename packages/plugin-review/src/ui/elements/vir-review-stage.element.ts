@@ -16,6 +16,7 @@ import {colorCss} from '@electrovir/color';
 import {css, html, nothing, repeat, type Observable} from 'element-vir';
 import {themeDefaultKey} from 'theme-vir';
 import {viraTheme, viraThemeByKeys} from 'vira';
+import {type getReviewablePrsByRouteKey} from '../../util/pr-queues.js';
 import {reviewClient} from '../../util/review-client.js';
 import {createReviewExtensionInputs} from '../../util/review-extension.js';
 import {reviewMemory} from '../../util/review-memory.js';
@@ -34,7 +35,7 @@ export const VirReviewStage = defineAppElement<{
     /** Keyed by `pullRequestRouteKey`. Only set for a PR that's still in a review queue. */
     activePullRequest: string | undefined;
     /** Undefined until the review queue has loaded. */
-    reviewQueueKeys: ReadonlyArray<string> | undefined;
+    reviewablePrs: ReturnType<typeof getReviewablePrsByRouteKey>;
     isShown: boolean;
     /**
      * Set to a new object each time the user selects a PR, which clears that PR's review folder
@@ -131,7 +132,7 @@ export const VirReviewStage = defineAppElement<{
          */
         if (
             reviewRoutePaths &&
-            inputs.reviewQueueKeys &&
+            inputs.reviewablePrs &&
             inputs.activePullRequest &&
             !state.requestedReviewKeys.includes(inputs.activePullRequest) &&
             !reviewFolderErrors[inputs.activePullRequest]
@@ -213,7 +214,7 @@ export const VirReviewStage = defineAppElement<{
         const renderedReviewTargets = state.reviewTargets.filter((target) => {
             return isMobile
                 ? target.key === inputs.activePullRequest
-                : !inputs.reviewQueueKeys || inputs.reviewQueueKeys.includes(target.key);
+                : !inputs.reviewablePrs || inputs.reviewablePrs.has(target.key);
         });
 
         return html`

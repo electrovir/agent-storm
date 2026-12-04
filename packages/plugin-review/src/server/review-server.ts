@@ -17,8 +17,6 @@ import {
     readLocalQueue,
     readReviewPr,
     readReviewQueue,
-    refreshLocalQueue,
-    refreshReviewQueue,
     resolveReviewFolder,
     runReviewInitCmd,
     startPostedVerdictWatch,
@@ -151,11 +149,11 @@ export default definePluginServer({
                         }),
                     };
                 },
-                async readReviewQueue({forceRefresh}) {
-                    return forceRefresh ? await refreshReviewQueue() : await readReviewQueue();
+                async readReviewQueue() {
+                    return await readReviewQueue();
                 },
-                async readLocalQueue({forceRefresh}) {
-                    return forceRefresh ? await refreshLocalQueue() : await readLocalQueue();
+                async readLocalQueue() {
+                    return await readLocalQueue();
                 },
                 async resolveReviewFolder(request) {
                     return await resolveReviewFolder(request);

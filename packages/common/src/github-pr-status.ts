@@ -158,6 +158,7 @@ export function toOpenPrStatus({
     viewerLatestReviewRequest,
     viewerDidAuthor,
     reviewThreads,
+    reviewRequests,
 }: Readonly<
     Overwrite<
         Pick<
@@ -169,6 +170,7 @@ export function toOpenPrStatus({
             | 'headRef'
             | 'viewerLatestReviewRequest'
             | 'viewerDidAuthor'
+            | 'reviewRequests'
         >,
         {
             latestOpinionatedReviews: Readonly<{
@@ -219,7 +221,13 @@ export function toOpenPrStatus({
          * Pull-request-vir enforces code-owner review with a CI check rather than GitHub's own
          * rule, which leaves `reviewDecision` at `APPROVED` while a code owner still hasn't.
          */
-        (reviewDecision === RawReviewDecision.ReviewRequired || hasUnapprovedCodeOwner)
+        (reviewDecision === RawReviewDecision.ReviewRequired ||
+            hasUnapprovedCodeOwner ||
+            /**
+             * Re-requesting a review leaves that reviewer's old approval in
+             * `latestOpinionatedReviews`, while pull-request-vir counts them as not approved.
+             */
+            reviewRequests.totalCount > 0)
     ) {
         return PrStatus.AwaitingOtherReviews;
     } else if (

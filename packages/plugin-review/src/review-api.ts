@@ -34,14 +34,6 @@ const okResponseShape = defineShape({
     ok: true,
 });
 
-const queueRequestShape = defineShape({
-    /**
-     * False answers from the server's cache, starting its auto-refresh on the first call. True
-     * fetches from GitHub first and answers once that lands.
-     */
-    forceRefresh: false,
-});
-
 const reviewCommentsResponseShape = defineShape({
     comments: [
         reviewCommentShape,
@@ -169,7 +161,7 @@ export const reviewApi = definePluginApi({
          * leaves out, except its own. PRs review-vir greys out are left out.
          */
         readReviewQueue: {
-            requestShape: queueRequestShape,
+            requestShape: defineShape({}),
             responseShape: reviewQueueResponseShape,
         },
         /**
@@ -178,7 +170,7 @@ export const reviewApi = definePluginApi({
          * order. Cached and refreshed separately from the review queue.
          */
         readLocalQueue: {
-            requestShape: queueRequestShape,
+            requestShape: defineShape({}),
             responseShape: reviewQueueResponseShape,
         },
         /**

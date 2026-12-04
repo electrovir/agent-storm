@@ -16,6 +16,7 @@ import {ViraCollapsibleCard, viraThemeByKeys, type ViraThemeClient} from 'vira';
 import {PrQueueKind, pullRequestRouteKey} from '../../util/pr-queues.js';
 import {type ReviewedRepo} from '../../util/pr-reviews.js';
 import {reviewClient} from '../../util/review-client.js';
+import {reviewMemory} from '../../util/review-memory.js';
 import {reviewSettingsSection} from './review-settings-section.js';
 import {
     filterPullRequestsBySearch,
@@ -47,7 +48,6 @@ export const VirReviewSidebar = defineAppElement<{
     tagName: 'vir-review-sidebar',
     events: {
         pullRequestActivated: defineElementEvent<ReviewQueuePr>(),
-        refreshRequested: defineElementEvent<PrQueueKind>(),
         queueSelected: defineElementEvent<PrQueueKind>(),
         /** Emitted after a pane restart succeeds so the mounted terminal can reconnect. */
         paneRestarted: defineElementEvent<PaneRestartedEvent>(),
@@ -60,7 +60,23 @@ export const VirReviewSidebar = defineAppElement<{
             actionError: undefined as string | undefined,
             searchQuery: '',
             openMenuRepo: undefined as string | undefined,
+            hiddenPullRequests: reviewMemory.hiddenPullRequests.read(),
+            removeHiddenListener: undefined as (() => void) | undefined,
         };
+    },
+    init({updateState}) {
+        updateState({
+            removeHiddenListener: reviewMemory.hiddenPullRequests.subscribe(
+                (hiddenPullRequests) => {
+                    updateState({
+                        hiddenPullRequests,
+                    });
+                },
+            ),
+        });
+    },
+    cleanup({state}) {
+        state.removeHiddenListener?.();
     },
     styles: css`
         :host {
@@ -138,6 +154,7 @@ export const VirReviewSidebar = defineAppElement<{
 
         const selectedQueue = inputs.fixedQueue || inputs.selectedQueue || PrQueueKind.Review;
         const shownQueue = inputs.queues?.[selectedQueue];
+        const hasLoadedQueue = !!shownQueue?.queue?.updatedAt;
         function activatePullRequest(pr: Readonly<ReviewQueuePr>) {
             dispatch(
                 new events.pullRequestActivated({
@@ -146,18 +163,49 @@ export const VirReviewSidebar = defineAppElement<{
             );
         }
         const isSearching = !!state.searchQuery.trim();
+        function isHidden(pr: Readonly<ReviewQueuePr>) {
+            return state.hiddenPullRequests.includes(pullRequestRouteKey(pr));
+        }
+        function toggleHidden(pr: Readonly<ReviewQueuePr>) {
+            const key = pullRequestRouteKey(pr);
+            reviewMemory.hiddenPullRequests.write(
+                state.hiddenPullRequests.includes(key)
+                    ? state.hiddenPullRequests.filter((hiddenKey) => hiddenKey !== key)
+                    : [
+                          ...state.hiddenPullRequests,
+                          key,
+                      ],
+            );
+        }
+        const queuedPullRequests = shownQueue?.queue?.pullRequests || [];
+        const queuedByHidden = state.hiddenPullRequests.length
+            ? Map.groupBy(queuedPullRequests, isHidden)
+            : undefined;
         const pullRequests = filterPullRequestsBySearch(
-            shownQueue?.queue?.pullRequests || [],
+            queuedByHidden ? queuedByHidden.get(false) || [] : queuedPullRequests,
             state.searchQuery,
         );
         const reviewedPullRequests = filterPullRequestsBySearch(
-            (selectedQueue === PrQueueKind.Review && shownQueue?.queue?.reviewedPullRequests) || [],
+            [
+                ...((selectedQueue === PrQueueKind.Review &&
+                    shownQueue?.queue?.reviewedPullRequests) ||
+                    []),
+                ...(queuedByHidden?.get(true) || []),
+            ],
             state.searchQuery,
         );
+        const pullRequestGroups =
+            pullRequests.length && (hasLoadedQueue || isSearching)
+                ? groupByRepo(pullRequests)
+                : undefined;
+        const reviewedPullRequestGroups =
+            reviewedPullRequests.length && (hasLoadedQueue || (isSearching && !pullRequestGroups))
+                ? groupByRepo(reviewedPullRequests)
+                : undefined;
         /** Enter opens the top row as rendered, so it follows the repo grouping. */
         const firstSearchResult = isSearching
-            ? (groupByRepo(pullRequests)[0]?.pullRequests[0] ??
-              groupByRepo(reviewedPullRequests)[0]?.pullRequests[0])
+            ? (pullRequestGroups?.[0]?.pullRequests[0] ??
+              reviewedPullRequestGroups?.[0]?.pullRequests[0])
             : undefined;
 
         const errorMessage = state.actionError || shownQueue?.loadError || shownQueue?.queue?.error;
@@ -208,14 +256,14 @@ export const VirReviewSidebar = defineAppElement<{
             }
         }
 
-        function renderRepoGroups(pullRequests: ReadonlyArray<ReviewQueuePr>) {
+        function renderRepoGroups(groups: Readonly<ReturnType<typeof groupByRepo>>) {
             return repeat(
-                groupByRepo(pullRequests),
+                groups,
                 (group) => group.repo,
                 (group) => {
-                    const shownBranchNames = new Set(
-                        group.pullRequests.map(({branchName}) => branchName),
-                    );
+                    const shownBranchNames = group.pullRequests.some(({chainDepth}) => chainDepth)
+                        ? new Set(group.pullRequests.map(({branchName}) => branchName))
+                        : undefined;
                     return html`
                         <${VirSidebarRepoHeader.assign({
                             name: group.repo,
@@ -253,7 +301,8 @@ export const VirReviewSidebar = defineAppElement<{
                                             pullRequestRouteKey(pr) === inputs.activePullRequest,
                                         isUnderParent:
                                             !!pr.chainDepth &&
-                                            shownBranchNames.has(pr.baseBranchName),
+                                            !!shownBranchNames?.has(pr.baseBranchName),
+                                        isHidden: isHidden(pr),
                                         mobileModal: inputs.mobileModal,
                                     })}
                                         data-sidebar-search-result
@@ -266,6 +315,12 @@ export const VirReviewSidebar = defineAppElement<{
                                                 await restartPullRequestPanes(event.detail);
                                             },
                                         )}
+                                        ${listen(
+                                            VirReviewSidebarRow.events.hiddenToggled,
+                                            (event) => {
+                                                toggleHidden(event.detail);
+                                            },
+                                        )}
                                     ></${VirReviewSidebarRow}>
                                 `;
                             },
@@ -275,10 +330,10 @@ export const VirReviewSidebar = defineAppElement<{
             );
         }
 
-        const listContents = shownQueue?.queue?.updatedAt
+        const listContents = hasLoadedQueue
             ? html`
-                  ${pullRequests.length
-                      ? renderRepoGroups(pullRequests)
+                  ${pullRequestGroups
+                      ? renderRepoGroups(pullRequestGroups)
                       : html`
                             <div class="empty">
                                 ${isSearching
@@ -286,7 +341,7 @@ export const VirReviewSidebar = defineAppElement<{
                                     : prQueueTabs[selectedQueue].emptyMessage}
                             </div>
                         `}
-                  ${reviewedPullRequests.length
+                  ${reviewedPullRequestGroups
                       ? html`
                             <${ViraCollapsibleCard.assign({
                                 rawCollapsible: true,
@@ -309,7 +364,7 @@ export const VirReviewSidebar = defineAppElement<{
                                     Already reviewed
                                     <span class="count">(${reviewedPullRequests.length})</span>
                                 </div>
-                                ${renderRepoGroups(reviewedPullRequests)}
+                                ${renderRepoGroups(reviewedPullRequestGroups)}
                             </${ViraCollapsibleCard}>
                         `
                       : nothing}
@@ -339,14 +394,6 @@ export const VirReviewSidebar = defineAppElement<{
                     if (firstSearchResult) {
                         activatePullRequest(firstSearchResult);
                     }
-                })}
-                ${listen(VirReviewSidebarHeader.events.refreshRequested, (event) => {
-                    event.stopImmediatePropagation();
-                    dispatch(
-                        new events.refreshRequested({
-                            detail: event.detail,
-                        }),
-                    );
                 })}
                 ${listen(VirReviewSidebarHeader.events.queueSelected, (event) => {
                     event.stopImmediatePropagation();

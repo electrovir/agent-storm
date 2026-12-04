@@ -33,6 +33,21 @@ export const reviewMemory = {
             return value;
         },
     }),
+    /**
+     * `pullRequestRouteKey`s of the PRs the user hid, which the sidebar moves under "Already
+     * reviewed".
+     */
+    hiddenPullRequests: defineSetting<ReadonlyArray<string>>({
+        key: 'agent-storm:review:hidden-pull-requests',
+        defaultValue: [],
+        parse(raw) {
+            const parsed: unknown = JSON.parse(raw);
+            return check.isArray(parsed) ? parsed.filter((entry) => check.isString(entry)) : [];
+        },
+        serialize(value) {
+            return value.length ? JSON.stringify(value) : undefined;
+        },
+    }),
     /** Shared by every PR's Review pane. */
     conversationSortOrder: defineSetting<ConversationSortOrder>({
         key: 'agent-storm:review:conversation-sort-order',

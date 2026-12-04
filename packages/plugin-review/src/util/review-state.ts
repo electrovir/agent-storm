@@ -4,10 +4,19 @@ import {Observable} from 'element-vir';
 import {reviewActivityId} from '../review-api.js';
 import {createPrQueues, type PrQueueKind} from './pr-queues.js';
 import {createPrReviews} from './pr-reviews.js';
+import {reviewMemory} from './review-memory.js';
 
 /** Everything the Review plugin keeps for the app's whole life. */
 export function createReviewState() {
+    const hiddenPullRequests = new Observable<ReadonlyArray<string>>({
+        defaultValue: reviewMemory.hiddenPullRequests.read(),
+    });
+    reviewMemory.hiddenPullRequests.subscribe((hidden) => {
+        hiddenPullRequests.setValue(hidden);
+    });
     return {
+        /** The Review tab's count reads this, since the app only re-renders on an `Observable`. */
+        hiddenPullRequests,
         prQueues: createPrQueues(),
         /** PR details and sent verdicts, shared by every tab that reviews a PR. */
         prReviews: createPrReviews(),

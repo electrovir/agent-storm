@@ -13,6 +13,8 @@ import {
 import {colorCss} from '@electrovir/color';
 import {css, defineElementEvent, html, listen, nothing, unsafeHTML} from 'element-vir';
 import {
+    LucideEyeIcon,
+    LucideEyeOffIcon,
     LucideRotateCwIcon,
     PopoverAnchor,
     PopoverTrigger,
@@ -35,12 +37,15 @@ export const VirReviewSidebarRow = defineAppElement<{
     isActive: boolean;
     /** The PR this one is stacked on is listed too, which draws the connector to it. */
     isUnderParent: boolean;
+    /** The user hid the PR, so its menu offers to unhide it. */
+    isHidden: boolean;
     mobileModal?: boolean | undefined;
 }>()({
     tagName: 'vir-review-sidebar-row',
     events: {
         rowClicked: defineElementEvent<ReviewQueuePr>(),
         restartPanesRequested: defineElementEvent<ReviewQueuePr>(),
+        hiddenToggled: defineElementEvent<ReviewQueuePr>(),
     },
     state() {
         return {
@@ -261,6 +266,17 @@ export const VirReviewSidebarRow = defineAppElement<{
                                 Open PR
                             </${ViraLink}>
                         `,
+                    },
+                    {
+                        content: inputs.isHidden ? 'Unhide PR' : 'Hide PR',
+                        iconOverride: inputs.isHidden ? LucideEyeIcon : LucideEyeOffIcon,
+                        onClick() {
+                            dispatch(
+                                new events.hiddenToggled({
+                                    detail: inputs.pr,
+                                }),
+                            );
+                        },
                     },
                     {
                         content: 'Restart panes',

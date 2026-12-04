@@ -77,9 +77,6 @@ export const VirReviewQueueSidebar = defineAppElement<{
                 ${listen(VirReviewSidebar.events.queueSelected, (event) => {
                     selectQueue(event.detail);
                 })}
-                ${listen(VirReviewSidebar.events.refreshRequested, async (event) => {
-                    await inputs.prQueues.forceRefresh(event.detail);
-                })}
                 ${listen(VirReviewSidebar.events.pullRequestActivated, (event) => {
                     inputs.route.navigate(subPathsForPullRequest(event.detail));
                     inputs.retry.setValue({

@@ -1,6 +1,5 @@
 import {
     GitHubReviewState,
-    ManualReviewStatus,
     PrStatus,
     RawActorType,
     RawAuthorAssociation,
@@ -12,14 +11,12 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {
     combineReviewerQueues,
-    createPostedReviewLookup,
     organizeAssigneeQueue,
     organizeReviewQueue,
     toReviewers,
     toViewerReviewRequests,
     type RawReviewPr,
 } from './github-review-queue.js';
-import {toReviewFolder} from './manual-review-state.js';
 
 const login = 'reviewer';
 
@@ -95,6 +92,9 @@ function createPr({
         },
         viewerLatestReview: null,
         viewerLatestReviewRequest: null,
+        reviewRequests: {
+            totalCount: 0,
+        },
         viewerDidAuthor: false,
         author: {
             __typename: RawActorType.User,
@@ -574,103 +574,6 @@ describe(combineReviewerQueues.name, () => {
                     reviewed.url,
                 ],
             ],
-        );
-    });
-});
-
-describe(createPostedReviewLookup.name, () => {
-    const target = {
-        owner: 'acme',
-        repoName: 'app',
-        number: 7,
-    };
-    const folder = toReviewFolder(target);
-    const lookupKey = {
-        owner: target.owner,
-        repoName: target.repoName,
-        folder,
-    };
-
-    function createEntry({
-        status,
-        lastUpdatedAt,
-        isPending = false,
-        entryFolder = folder,
-    }: Readonly<{
-        status: ManualReviewStatus;
-        lastUpdatedAt: number;
-        isPending?: boolean;
-        entryFolder?: string;
-    }>) {
-        return {
-            owner: target.owner,
-            repoName: target.repoName,
-            branchName: 'branch',
-            entry: {
-                status,
-                isPending,
-                lastUpdatedAt,
-                folder: entryFolder,
-            },
-        };
-    }
-
-    it('is true when the latest record for the folder is a submitted review', () => {
-        assert.isTrue(
-            createPostedReviewLookup([
-                createEntry({
-                    status: ManualReviewStatus.Approved,
-                    lastUpdatedAt: 1,
-                }),
-            ])(lookupKey),
-        );
-    });
-
-    it('is false when a newer record has not submitted a review', () => {
-        assert.isFalse(
-            createPostedReviewLookup([
-                createEntry({
-                    status: ManualReviewStatus.Approved,
-                    lastUpdatedAt: 1,
-                }),
-                createEntry({
-                    status: ManualReviewStatus.Started,
-                    lastUpdatedAt: 2,
-                }),
-            ])(lookupKey),
-        );
-    });
-
-    it('is false while the latest submitted record is still pending', () => {
-        assert.isFalse(
-            createPostedReviewLookup([
-                createEntry({
-                    status: ManualReviewStatus.Approved,
-                    lastUpdatedAt: 1,
-                    isPending: true,
-                }),
-            ])(lookupKey),
-        );
-    });
-
-    it('matches a record by its PR number when it recorded a different folder', () => {
-        assert.isTrue(
-            createPostedReviewLookup([
-                {
-                    ...createEntry({
-                        status: ManualReviewStatus.Commented,
-                        lastUpdatedAt: 1,
-                        entryFolder: '/elsewhere/checkout',
-                    }),
-                    entry: {
-                        status: ManualReviewStatus.Commented,
-                        isPending: false,
-                        lastUpdatedAt: 1,
-                        folder: '/elsewhere/checkout',
-                        prNumber: target.number,
-                    },
-                },
-            ])(lookupKey),
         );
     });
 });

@@ -284,6 +284,36 @@ describe(buildPrsByBranch.name, () => {
                     },
                 },
                 {
+                    url: 'https://github.com/owner/name/pull/10',
+                    headRefName: 'code-owner-re-requested-failing',
+                    state: RawPrState.Open,
+                    mergeStateStatus: 'BLOCKED',
+                    reviewDecision: 'APPROVED',
+                    latestOpinionatedReviews: {
+                        nodes: [
+                            {
+                                state: 'APPROVED',
+                                viewerDidAuthor: true,
+                            },
+                            {
+                                state: 'APPROVED',
+                                viewerDidAuthor: false,
+                            },
+                        ],
+                    },
+                    viewerLatestReviewRequest: null,
+                    reviewRequests: {
+                        totalCount: 1,
+                    },
+                    headRef: {
+                        target: {
+                            statusCheckRollup: {
+                                state: 'FAILURE',
+                            },
+                        },
+                    },
+                },
+                {
                     url: 'https://github.com/owner/name/pull/11',
                     headRefName: 'approved-others-requested-changes',
                     state: RawPrState.Open,
@@ -384,6 +414,7 @@ describe(buildPrsByBranch.name, () => {
                 PrStatus.AwaitingOtherReviews,
                 PrStatus.AwaitingOtherReviews,
                 PrStatus.ChecksFailed,
+                PrStatus.AwaitingOtherReviews,
                 PrStatus.OthersRequestedChanges,
                 PrStatus.ChecksFailed,
                 PrStatus.UnresolvedComments,

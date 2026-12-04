@@ -29,7 +29,7 @@ import {
     type ReviewQueue,
     type ReviewQueuePr,
 } from '@agent-storm/common';
-import {assertWrap, check} from '@augment-vir/assert';
+import {assertWrap} from '@augment-vir/assert';
 import {
     arrayToObject,
     awaitedBlockingMap,
@@ -45,14 +45,7 @@ import {
     type MaybePromise,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
-import {
-    listManualReviewEntries,
-    manualReviewSkillDir,
-    manualReviewStatePath,
-    packGraphqlParts,
-    readManualReviewFile,
-    tryGit,
-} from 'agent-storm-util';
+import {manualReviewSkillDir, packGraphqlParts} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdir, readdir} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -86,13 +79,11 @@ import {
 } from './github-pr.js';
 import {
     listenToManualReviewState,
-    manualReviewEntryShape,
     postedVerdictStatuses,
     readManualReviewEntry,
     readManualReviewState,
     readManualReviewStateLookup,
     toReviewFolder,
-    type ListedManualReviewEntry,
 } from './manual-review-state.js';
 import {deleteReviewFolder} from './review-folders.js';
 import {readReviewHost} from './review-host.js';
@@ -154,6 +145,9 @@ const rawReviewPrShape = defineShape({
     viewerLatestReviewRequest: nullableShape({
         id: '',
     }),
+    reviewRequests: {
+        totalCount: 0,
+    },
     /** Each reviewer's latest approval or change request. Comment-only reviews aren't listed. */
     latestOpinionatedReviews: {
         nodes: [
@@ -221,6 +215,8 @@ const searchPageFields = [
     '        number url title titleHTML body bodyHTML bodyText createdAt isDraft reviewDecision mergeStateStatus viewerDidAuthor authorAssociation headRefOid',
     '        viewerLatestReview { submittedAt }',
     '        viewerLatestReviewRequest { id }',
+    /** Only the count: listing the requested reviewers would add a nested list to every PR. */
+    '        reviewRequests { totalCount }',
     '        reviewThreads(first: 100) { nodes { isResolved } }',
     '        timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) { nodes { ... on ReadyForReviewEvent { createdAt } } }',
     `        author { __typename ${userFields} }`,
@@ -652,17 +648,6 @@ function createPrQueue({
         return snapshot();
     }
 
-    /**
-     * Fetches now, or joins the fetch already running, and answers with the result. A fetch that
-     * just landed answers instead, so every window refreshing at once costs one GitHub call.
-     */
-    async function refresh() {
-        if (cache.inFlightUpdate || !canReuseForForcedRefresh(cache.fetchStartedAt)) {
-            await update();
-        }
-        return snapshot();
-    }
-
     /** Ends the auto-refresh loop until the next `read`. */
     function stop() {
         clearTimeout(cache.scheduledUpdate);
@@ -675,7 +660,6 @@ function createPrQueue({
         cache,
         update,
         read,
-        refresh,
         stop,
     };
 }
@@ -782,13 +766,6 @@ function listReviewablePrs() {
         ...reviewedQueue.cache.pullRequests,
         ...assigneeQueue.cache.pullRequests,
     ];
-}
-
-function listOwedReviewFolders() {
-    return [
-        ...reviewQueue.cache.pullRequests,
-        ...assigneeQueue.cache.pullRequests,
-    ].map(toReviewFolder);
 }
 
 /** PRs the viewer has reviewed that no longer wait on that review. */
@@ -942,25 +919,6 @@ export async function readReviewQueue() {
     });
 }
 
-export async function refreshReviewQueue() {
-    const [
-        queue,
-        reviewed,
-        assigned,
-    ] = await Promise.all([
-        reviewQueue.refresh(),
-        reviewedQueue.refresh(),
-        assigneeQueue.refresh(),
-    ]);
-    return await resolvePrQueue({
-        queue,
-        reviewer: {
-            reviewed,
-            assigned: (await splitAssignedPrs(assigned)).remote,
-        },
-    });
-}
-
 /** Ends every queue's auto-refresh loop. */
 export function stopPrQueues() {
     [
@@ -973,12 +931,6 @@ export function stopPrQueues() {
 export async function readLocalQueue() {
     return await resolvePrQueue({
         queue: (await splitAssignedPrs(assigneeQueue.read())).local,
-    });
-}
-
-export async function refreshLocalQueue() {
-    return await resolvePrQueue({
-        queue: (await splitAssignedPrs(await assigneeQueue.refresh())).local,
     });
 }
 
@@ -1000,10 +952,7 @@ async function handleDroppedReviewFolders() {
         paneFolders,
         queuedFolders,
     });
-    await deleteFinishedReviewFolders({
-        queuedFolders,
-        owedFolders: new Set(listOwedReviewFolders()),
-    });
+    await deleteClosedReviewFolders(queuedFolders);
 }
 
 /**
@@ -1045,95 +994,14 @@ const reviewFolderCleanup = {
     lastRunAt: 0,
 };
 
-function toReviewFolderKey({
-    owner,
-    repoName,
-    folder,
-}: Readonly<Pick<PullRequestRef, 'owner' | 'repoName'> & {folder: string}>) {
-    return JSON.stringify([
-        owner,
-        repoName,
-        folder,
-    ]);
-}
-
-/** Looks up whether the skill's latest record for a checkout was a submitted review. */
-export function createPostedReviewLookup(
-    entries: ReadonlyArray<Readonly<ListedManualReviewEntry>>,
-) {
-    const entriesByFolder = Map.groupBy(
-        entries.flatMap(({owner, repoName, entry}) => {
-            return [
-                entry.folder,
-                entry.prNumber == undefined
-                    ? undefined
-                    : toReviewFolder({
-                          owner,
-                          repoName,
-                          number: entry.prNumber,
-                      }),
-            ]
-                .filter(check.isDefined)
-                .map((folder) => {
-                    return {
-                        key: toReviewFolderKey({
-                            owner,
-                            repoName,
-                            folder,
-                        }),
-                        entry,
-                    };
-                });
-        }),
-        ({key}) => key,
-    );
-    return (folder: Parameters<typeof toReviewFolderKey>[0]) => {
-        const latest = entriesByFolder
-            .get(toReviewFolderKey(folder))
-            ?.reduce((newest, candidate) => {
-                return (candidate.entry.lastUpdatedAt ?? 0) > (newest.entry.lastUpdatedAt ?? 0)
-                    ? candidate
-                    : newest;
-            }).entry;
-        return !!latest?.status && !latest.isPending && submittedReviewStatuses[latest.status];
-    };
-}
-
-function readPaneFolderSet() {
-    return readReviewHost()
-        .listPaneFolders()
-        .then((folders) => new Set(folders))
-        .catch(() => undefined);
-}
-
-/** False when git can't answer, so a folder that can't be checked is kept. */
-async function isWorktreeClean(folder: string) {
-    return (
-        (
-            await tryGit(folder, [
-                'status',
-                '--porcelain',
-            ])
-        )?.trim() === ''
-    );
-}
-
 /**
- * Deletes the review folders whose PR is no longer open, and the ones whose review the viewer
- * already posted. Each folder holds a full install, so keeping every reviewed PR's folder until it
- * merges fills the disk. A posted review's folder is kept while the PR waits on the viewer again,
- * while any pane runs in it, or while it has uncommitted changes, which may be review comments that
- * were never posted. A folder is also kept whenever GitHub can't answer for it.
+ * Deletes the review folders whose PR is no longer open. A folder is kept whenever GitHub can't
+ * answer for it.
  */
-async function deleteFinishedReviewFolders({
-    queuedFolders,
-    owedFolders,
-}: Readonly<{
+async function deleteClosedReviewFolders(
     /** Every listed PR's folder. A PR can leave every list while still open, as a draft. */
-    queuedFolders: ReadonlySet<string>;
-    /** The folders of PRs waiting on the viewer's review or assigned to the viewer. */
-    owedFolders: ReadonlySet<string>;
-}>) {
+    queuedFolders: ReadonlySet<string>,
+) {
     const now = Date.now();
     if (
         now - reviewFolderCleanup.lastRunAt <
@@ -1145,74 +1013,25 @@ async function deleteFinishedReviewFolders({
     }
     reviewFolderCleanup.lastRunAt = now;
     try {
-        const reviewFolders = await listReviewFolders();
-        if (!reviewFolders.length) {
-            return;
-        }
-        const [
-            entries,
-            paneFolders,
-        ] = await Promise.all([
-            readManualReviewFile(manualReviewStatePath)
-                .then((file) => {
-                    return listManualReviewEntries({
-                        file,
-                        entryShape: manualReviewEntryShape,
-                    });
-                })
-                .catch(() => []),
-            /** Undefined when the daemon can't answer, which keeps every posted review's folder. */
-            readPaneFolderSet(),
-        ]);
-        const hasPostedReview = createPostedReviewLookup(paneFolders ? entries : []);
         /** One PR at a time, so a big backlog doesn't spend the rate limit in a burst. */
-        const candidates = (
-            await awaitedBlockingMap(reviewFolders, async (reviewFolder) => {
+        const closedFolders = (
+            await awaitedBlockingMap(await listReviewFolders(), async (reviewFolder) => {
                 const folder = toReviewFolder(reviewFolder);
-                if (owedFolders.has(folder)) {
-                    return [];
-                }
-                const isPostedReviewIdle =
-                    !!paneFolders &&
-                    !paneFolders.has(folder) &&
-                    hasPostedReview({
-                        ...reviewFolder,
-                        folder,
-                    }) &&
-                    (await isWorktreeClean(folder));
-                const isFinished =
-                    isPostedReviewIdle ||
-                    (!queuedFolders.has(folder) && (await isPrClosed(reviewFolder)));
-                return isFinished
+                return !queuedFolders.has(folder) && (await isPrClosed(reviewFolder))
                     ? [
-                          {
-                              folder,
-                              isPostedReviewIdle,
-                          },
+                          folder,
                       ]
                     : [];
             })
         ).flat();
-        if (!candidates.length) {
+        if (!closedFolders.length) {
             return;
         }
-        /** A review pane can open while the scan checks other folders. */
-        const currentPaneFolders = candidates.some(({isPostedReviewIdle}) => isPostedReviewIdle)
-            ? await readPaneFolderSet()
-            : undefined;
-        /** A queue can publish new work for a folder while Git or GitHub checks are in progress. */
-        const currentOwedFolders = new Set(listOwedReviewFolders());
+        /** A queue can publish new work for a folder while the GitHub checks are in progress. */
         const currentQueuedFolders = new Set(listReviewablePrs().map(toReviewFolder));
-        const finishedFolders = candidates
-            .filter(({folder, isPostedReviewIdle}) => {
-                return (
-                    !currentOwedFolders.has(folder) &&
-                    (isPostedReviewIdle
-                        ? !!currentPaneFolders && !currentPaneFolders.has(folder)
-                        : !currentQueuedFolders.has(folder))
-                );
-            })
-            .map(({folder}) => folder);
+        const finishedFolders = closedFolders.filter((folder) => {
+            return !currentQueuedFolders.has(folder);
+        });
         await Promise.all(finishedFolders.map(deleteReviewFolder));
         await Promise.all(
             finishedFolders.map(async (folder) => {
@@ -1222,7 +1041,7 @@ async function deleteFinishedReviewFolders({
         if (finishedFolders.length) {
             log.info(
                 [
-                    'Deleted review folders whose PR closed or whose review was posted:',
+                    'Deleted review folders whose PR closed:',
                     ...finishedFolders,
                 ].join('\n'),
             );
@@ -1524,7 +1343,7 @@ function createReviewPrGraphql(number: number) {
         '  viewer { login avatarUrl }',
         '  repository(owner: $owner, name: $name) {',
         `    pullRequest(number: ${number}) {`,
-        '      title titleHTML url bodyHTML headRefName updatedAt',
+        '      title titleHTML url bodyHTML headRefName baseRefName updatedAt',
         '      assignees(first: 10) { nodes { login } }',
         `      reviewThreads(first: ${maxReviewPrThreads}) {`,
         '        nodes {',
@@ -1661,6 +1480,7 @@ const reviewPrPageShape = defineShape({
             url: '',
             bodyHTML: '',
             headRefName: '',
+            baseRefName: '',
             updatedAt: '',
             assignees: {
                 nodes: [
@@ -1823,6 +1643,7 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
             url: pullRequest.url,
             bodyHtml: pullRequest.bodyHTML,
             branchName: pullRequest.headRefName,
+            baseBranchName: pullRequest.baseRefName,
             threads: (
                 await addReactionGroups({
                     threads: pullRequest.reviewThreads.nodes.filter((rawThread) => {
@@ -1867,7 +1688,8 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
                 .filter((rawReview) => {
                     return (
                         rawReview.author?.login === page.viewer.login ||
-                        rawReview.state === RawReviewState.Approved
+                        rawReview.state === RawReviewState.Approved ||
+                        rawReview.state === RawReviewState.ChangesRequested
                     );
                 })
                 .map(toReview)
