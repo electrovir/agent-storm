@@ -767,15 +767,16 @@ export function attachPane({
     };
     entry.subscribers.add(subscriber);
     /**
-     * The attaching xterm answers every Device Attributes query (`CSI c`, `CSI > c`, `CSI = c`) it
-     * parses, including stale ones in the replay. Those answers reach the pty as typed input, and
-     * an idle shell prints them at the prompt as `1;2c`.
+     * The attaching xterm answers every Device Attributes query (`CSI c`, `CSI > c`, `CSI = c`) and
+     * mode query (`CSI ? Ps $ p`, `CSI Ps $ p`) it parses, including stale ones in the replay.
+     * Those answers reach the pty as typed input, and an idle shell prints them at the prompt as
+     * `1;2c` or `2026;2$y`.
      */
     const scrollback =
         privateModesReplay(entry) +
         limitScrollbackLines(entry.scrollbackChunks, scrollbackLimit).replaceAll(
             // eslint-disable-next-line no-control-regex
-            /\x1b\[[>=]?0?c/g,
+            /\x1b\[(?:[>=]?0?c|\??\d+\$p)/g,
             '',
         );
     return {

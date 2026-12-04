@@ -37,7 +37,7 @@ const paneTestCommands = (
         [OperatingSystem.Linux]: unixPaneTestCommands,
         [OperatingSystem.Windows]: {
             printLine(text) {
-                return `Write-Output "${text.replaceAll('\x1b', '$([char]27)')}"`;
+                return `Write-Output "${text.replaceAll('$', '`$').replaceAll('\x1b', '$([char]27)')}"`;
             },
             waitForever: 'while ($true) { Start-Sleep 1 }',
         },
@@ -473,7 +473,7 @@ describe(attachPane.name, () => {
         }
     });
 
-    it('drops device attributes queries from the replayed scrollback', async () => {
+    it('drops device attributes and mode queries from the replayed scrollback', async () => {
         const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pty-pool-'));
         try {
             const output: string[] = [];
@@ -488,15 +488,18 @@ describe(attachPane.name, () => {
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
-                data: `${paneTestCommands.printLine('start\x1b[c\x1b[>0c end')}\n`,
+                data: `${paneTestCommands.printLine('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end')}\n`,
             });
             try {
-                await waitUntil(() => output.join('').includes('start\x1b[c\x1b[>0c end'), {
-                    interval: {
-                        milliseconds: 20,
+                await waitUntil(
+                    () => output.join('').includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end'),
+                    {
+                        interval: {
+                            milliseconds: 20,
+                        },
+                        timeout: paneOutputTimeout,
                     },
-                    timeout: paneOutputTimeout,
-                });
+                );
                 const second = attachPane({
                     folder,
                     kind: PaneKind.Shell,
@@ -505,7 +508,9 @@ describe(attachPane.name, () => {
                 });
                 second.detach();
 
-                assert.isTrue(output.join('').includes('start\x1b[c\x1b[>0c end'));
+                assert.isTrue(
+                    output.join('').includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end'),
+                );
                 assert.isTrue(second.scrollback.includes('start end'));
             } finally {
                 first.detach();

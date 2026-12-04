@@ -76,13 +76,14 @@ export class FrameDecoder {
  * reports {@link StatusEntry.isRunningCommand}, without which the review init command could be typed
  * into a shell that's busy running something else. Version 6 applies a requested environment to the
  * PTYs it spawns. Version 7 hosts the AI Chat's provider processes
- * ({@link DaemonAction.ProcessAttach}), which an earlier daemon rejects as unknown actions.
+ * ({@link DaemonAction.ProcessAttach}), which an earlier daemon rejects as unknown actions. Version
+ * 8 strips Device Attributes and mode queries from the scrollback it replays on attach.
  *
  * The version is reported on {@link StatusResponse} rather than through a dedicated action because
  * `Status` is the only introspection action every historical daemon understands — see
  * {@link DaemonAction.Shutdown} for why probing with a new action would be destructive.
  */
-export const daemonProtocolVersion = 7;
+export const daemonProtocolVersion = 8;
 
 export enum DaemonAction {
     Attach = 'attach',
