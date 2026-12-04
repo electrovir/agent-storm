@@ -59,7 +59,7 @@ async function withThreadDatabase(callback: (prismaClient: PrismaClient) => Prom
 }
 
 describe(createThreadStore.name, () => {
-    it('finds the newest active plugin thread per checkout in request order', async () => {
+    it('finds the newest active plugin thread per checkout in request order, waiting while it asks a question', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({
                 prismaClient,
@@ -107,6 +107,14 @@ describe(createThreadStore.name, () => {
                     },
                 ],
             });
+            await store.addRequest({
+                threadId: other.id,
+                kind: ApprovalKind.Question,
+                title: 'Question',
+                detail: '',
+                reason: '',
+                questions: [],
+            });
             assert.deepEquals(
                 await store.findNewestThreads({
                     folders: [
@@ -120,7 +128,10 @@ describe(createThreadStore.name, () => {
                 [
                     newest,
                     undefined,
-                    other,
+                    {
+                        ...other,
+                        status: ThreadStatus.NeedsApproval,
+                    },
                     newest,
                 ].map((thread) => {
                     return (

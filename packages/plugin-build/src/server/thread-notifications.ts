@@ -15,7 +15,7 @@ import {
     ThreadStatus,
 } from '../build-api.js';
 import {BuildNotificationName, buildNotificationTypes} from '../notification-types.js';
-import {isThreadWorking} from '../util/thread-activity.js';
+import {isThreadWorking, readShownThreadStatus} from '../util/thread-activity.js';
 
 /** The parts of a thread its notifications depend on. */
 export type NotifierThread = Readonly<
@@ -160,12 +160,15 @@ export function findThreadNotification({
     thread: NotifierThread;
     threads: Iterable<NotifierThread>;
 }>) {
+    const status = readShownThreadStatus(thread);
     const attentionReason =
-        previous?.status === thread.status ? undefined : attentionReasons[thread.status]?.(thread);
+        previous && readShownThreadStatus(previous) === status
+            ? undefined
+            : attentionReasons[status]?.(thread);
     const isFinished =
         !!previous &&
         notifiesOnFinish[thread.origin] &&
-        thread.status === ThreadStatus.Idle &&
+        status === ThreadStatus.Idle &&
         isThreadWorking(previous) &&
         !isThreadWorking(thread);
     const type = attentionReason

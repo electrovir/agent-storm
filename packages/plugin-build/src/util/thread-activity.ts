@@ -9,6 +9,16 @@ export function isThreadWorking(thread: Readonly<Pick<Thread, 'status' | 'backgr
     );
 }
 
+/**
+ * `thread`'s status, but `NeedsApproval` while it has a question open. An `ask_user` question
+ * outlasts the turn that asked it, so the thread's own status says nothing about it.
+ */
+export function readShownThreadStatus(
+    thread: Readonly<Pick<Thread, 'status' | 'isAskingQuestion'>>,
+) {
+    return thread.isAskingQuestion ? ThreadStatus.NeedsApproval : thread.status;
+}
+
 /** PR statuses that wait on the viewer's own review. */
 export const isAwaitingViewerReview: Readonly<Record<PrStatus, boolean>> = {
     [PrStatus.None]: false,

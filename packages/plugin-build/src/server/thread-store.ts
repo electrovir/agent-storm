@@ -615,13 +615,32 @@ export function createThreadStore({
                           JOIN "Thread" USING ("id")
                       `;
             assertValidShape(rows, pluginThreadRowsShape);
+            /**
+             * Any open request shows its thread as needing approval, since an `ask_user` question
+             * leaves the stored status unchanged.
+             */
+            const threadIdsWithOpenRequests = (
+                await prismaClient.approvalRequest.findMany({
+                    where: {
+                        resolvedAt: null,
+                        threadId: {
+                            in: rows.map(({id}) => id),
+                        },
+                    },
+                    select: {
+                        threadId: true,
+                    },
+                })
+            ).map(({threadId}) => threadId);
             const newestByFolder = new Map<string, PluginThread>(
                 rows.map(({cwd, id, status, origin}) => {
                     return [
                         cwd,
                         {
                             id,
-                            status,
+                            status: threadIdsWithOpenRequests.includes(id)
+                                ? ThreadStatus.NeedsApproval
+                                : status,
                             origin,
                         },
                     ];

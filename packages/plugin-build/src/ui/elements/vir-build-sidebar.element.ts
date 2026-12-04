@@ -26,7 +26,7 @@ import {
 } from '@agent-storm/core/frontend';
 import {reviewClient} from '@agent-storm/plugin-review';
 import {check} from '@augment-vir/assert';
-import {arrayToObject, extractErrorMessage, filterMap, getOrSetFromMap} from '@augment-vir/common';
+import {arrayToObject, extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {HttpMethod, type EndpointRequestType} from '@rest-vir/api';
 import {classMap, css, html, listen, nothing} from 'element-vir';
@@ -87,9 +87,10 @@ const sideChatActivityByList = new WeakMap<
     BuildState['sideChats']['value'],
     ReturnType<typeof collectSideChatActivity>
 >();
-const workingPaneFoldersByList = new WeakMap<
+/** Skips recollecting the folders with working or asking panes while the pane list is unchanged. */
+const paneActivityByList = new WeakMap<
     BuildState['paneThreads']['value'],
-    ReadonlySet<Thread['cwd']>
+    ReturnType<typeof collectPaneActivity>
 >();
 const groupsByRepos = new WeakMap<
     ReturnType<typeof findThreadRepos>,
@@ -103,6 +104,7 @@ const folderDotByThreads = new WeakMap<
 
 function collectSideChatActivity(sideChats: BuildState['sideChats']['value']) {
     const workingParentIds = new Set<Thread['id']>();
+    const askingParentIds = new Set<Thread['id']>();
     const unreadParentIds = new Set<Thread['id']>();
     sideChats.forEach((sideChat) => {
         const parentThreadId = sideChat.parentThreadId;
@@ -112,13 +114,26 @@ function collectSideChatActivity(sideChats: BuildState['sideChats']['value']) {
         if (isThreadWorking(sideChat)) {
             workingParentIds.add(parentThreadId);
         }
+        if (sideChat.isAskingQuestion) {
+            askingParentIds.add(parentThreadId);
+        }
         if (sideChat.hasUnreadReply) {
             unreadParentIds.add(parentThreadId);
         }
     });
     return {
         workingParentIds,
+        askingParentIds,
         unreadParentIds,
+    };
+}
+
+function collectPaneActivity(paneThreads: BuildState['paneThreads']['value']) {
+    return {
+        workingFolders: new Set(paneThreads.filter(isThreadWorking).map(({cwd}) => cwd)),
+        askingFolders: new Set(
+            paneThreads.filter(({isAskingQuestion}) => isAskingQuestion).map(({cwd}) => cwd),
+        ),
     };
 }
 
@@ -178,6 +193,8 @@ export const VirBuildSidebar = defineAppElement<{
                 query: '',
             },
             isAddFolderModalOpen: false,
+            /** Lit reuses folder menu triggers by list position when the sidebar reorders. */
+            openFolderMenuIndexes: [] satisfies ReadonlyArray<number> as ReadonlyArray<number>,
             archivingThreadIds: [] satisfies ReadonlyArray<string> as ReadonlyArray<string>,
             /** Undefined while the archived threads modal is closed. */
             archivedThreadsModal: undefined as
@@ -469,14 +486,8 @@ export const VirBuildSidebar = defineAppElement<{
             return collectSideChatActivity(sideChats);
         });
         const paneThreads = inputs.buildState.paneThreads.value;
-        const workingPaneFolders = getOrSetFromMap(workingPaneFoldersByList, paneThreads, () => {
-            return new Set(
-                filterMap(
-                    paneThreads,
-                    (thread) => (isThreadWorking(thread) ? thread.cwd : undefined),
-                    check.isDefined,
-                ),
-            );
+        const paneActivity = getOrSetFromMap(paneActivityByList, paneThreads, () => {
+            return collectPaneActivity(paneThreads);
         });
         const loadError = inputs.buildState.loadError.value;
         const draftRepoPath = inputs.buildState.draftRepoPath.value;
@@ -495,7 +506,7 @@ export const VirBuildSidebar = defineAppElement<{
                 });
             },
         );
-        const snapshot = inputs.context.folderData.value.snapshot;
+        const {folderInfo: folderInfoByPath, snapshot} = inputs.context.folderData.value;
         const repos = snapshot?.repos || emptySavedRepos;
         const showHidden = inputs.buildState.showHiddenRepos.value;
         const hiddenRepoPaths = getOrSetFromMap(hiddenRepoPathsByList, repos, () => {
@@ -503,7 +514,7 @@ export const VirBuildSidebar = defineAppElement<{
         });
         const groups = arrangeRepoGroups({
             groups: allGroups,
-            folderInfo: inputs.context.folderData.value.folderInfo,
+            folderInfo: folderInfoByPath,
             repos,
             sorting: snapshot?.settings.sidebarSorting,
             folderOrder: snapshot?.settings.sidebarFolderOrder,
@@ -512,6 +523,13 @@ export const VirBuildSidebar = defineAppElement<{
             showHidden,
             searchQuery: search.query,
         });
+        if (state.openFolderMenuIndexes.some((index) => index >= groups.length)) {
+            updateState({
+                openFolderMenuIndexes: state.openFolderMenuIndexes.filter(
+                    (index) => index < groups.length,
+                ),
+            });
+        }
         const isManualSorting = snapshot?.settings.sidebarSorting === SidebarSorting.Manual;
         const isSearching = !!search.query.trim();
         /** A collapsed folder would hide the threads a search matched. */
@@ -612,12 +630,6 @@ export const VirBuildSidebar = defineAppElement<{
                     }
                 },
             });
-        }
-
-        /** A worktree root's changes show on each worktree's thread instead. */
-        function isRepoDirty(repoPath: string) {
-            const info = inputs.context.folderData.value.folderInfo.get(repoPath);
-            return !!info && !info.isWorktreeRoot && info.git.dirty;
         }
 
         /**
@@ -800,7 +812,13 @@ export const VirBuildSidebar = defineAppElement<{
                           </div>
                       `}
                 <ul>
-                    ${groups.map((group) => {
+                    ${groups.map((group, groupIndex) => {
+                        const repoFolderInfo = folderInfoByPath.get(group.repo.path);
+                        /** A worktree root's changes show on each worktree's thread instead. */
+                        const isRepoDirty =
+                            !!repoFolderInfo &&
+                            !repoFolderInfo.isWorktreeRoot &&
+                            repoFolderInfo.git.dirty;
                         const isCollapsed = collapsedRepoPaths?.has(group.repo.path) ?? false;
                         const isDrafting =
                             draftRepoPath === group.repo.path &&
@@ -821,6 +839,118 @@ export const VirBuildSidebar = defineAppElement<{
                         /** Counted before search filtering. */
                         const threadCount = allThreads.length;
                         const isHidden = hiddenRepoPaths.has(group.repo.path);
+                        const menuItems = state.openFolderMenuIndexes.includes(groupIndex)
+                            ? renderMenuItemEntries([
+                                  {
+                                      content: 'New thread',
+                                      async onClick() {
+                                          await startDraft(group.repo.path);
+                                      },
+                                  },
+                                  {
+                                      content: 'Settings…',
+                                      onClick() {
+                                          inputs.context.openSettings(
+                                              createSettingsTarget({
+                                                  section: folderSettingsSection,
+                                                  details: {
+                                                      folder: group.repo.path,
+                                                  },
+                                              }),
+                                          );
+                                      },
+                                  },
+                                  {
+                                      content: 'Archived threads…',
+                                      onClick() {
+                                          updateState({
+                                              archivedThreadsModal: {
+                                                  repoPath: group.repo.path,
+                                              },
+                                          });
+                                      },
+                                  },
+                                  {
+                                      content: isHidden ? 'Unhide folder' : 'Hide folder',
+                                      async onClick() {
+                                          await runAction(async () => {
+                                              await fetchApi(
+                                                  isHidden ? unhideRepoEndpoint : hideRepoEndpoint,
+                                                  HttpMethod.Post,
+                                                  {
+                                                      requestData: {
+                                                          folder: group.repo.path,
+                                                      },
+                                                  },
+                                              );
+                                              await inputs.context.folderData.refresh();
+                                          });
+                                      },
+                                  },
+                                  ...inputs.context.folderMenuSources
+                                      .flatMap((source) => {
+                                          return source.findEntries({
+                                              folder: group.repo.path,
+                                              context: inputs.context,
+                                          });
+                                      })
+                                      .map((entry): ViraMenuItemEntry => {
+                                          return {
+                                              ...entry,
+                                              async onClick(params) {
+                                                  await runAction(async () => {
+                                                      await entry.onClick?.(params);
+                                                  });
+                                              },
+                                          };
+                                      }),
+                                  {
+                                      content: 'Remove folder',
+                                      async onClick() {
+                                          if (
+                                              !globalThis.confirm(
+                                                  [
+                                                      `Remove ${group.repo.name} from Agent Storm?`,
+                                                      ...(allThreads.length
+                                                          ? [
+                                                                allThreads.length === 1
+                                                                    ? 'Its thread will be stopped and archived.'
+                                                                    : `Its ${allThreads.length} threads will be stopped and archived.`,
+                                                            ]
+                                                          : []),
+                                                      'Nothing is deleted from disk.',
+                                                  ].join('\n\n'),
+                                              )
+                                          ) {
+                                              return;
+                                          }
+                                          await runAction(async () => {
+                                              await Promise.all(
+                                                  allThreads.map(async (thread) => {
+                                                      await buildClient.call('archiveThread', {
+                                                          threadId: thread.id,
+                                                      });
+                                                      removeThread(inputs.buildState, thread.id);
+                                                  }),
+                                              );
+                                              await fetchApi(removeRepoEndpoint, HttpMethod.Post, {
+                                                  requestData: {
+                                                      folder: group.repo.path,
+                                                  },
+                                              });
+                                              await inputs.context.folderData.refresh();
+                                              if (
+                                                  allThreads.some((thread) => {
+                                                      return thread.id === inputs.route.subPaths[0];
+                                                  })
+                                              ) {
+                                                  inputs.route.navigate([]);
+                                              }
+                                          });
+                                      },
+                                  },
+                              ])
+                            : nothing;
                         return html`
                             <li class="project">
                                 <${ViraCollapsibleWrapper.assign({
@@ -847,6 +977,24 @@ export const VirBuildSidebar = defineAppElement<{
                                         slot=${ViraCollapsibleWrapper.slotNames[
                                             'vira-collapsible-wrapper-header'
                                         ]}
+                                        ${listen(ViraMenuTrigger.events.openChange, (event) => {
+                                            if (
+                                                event.target === event.currentTarget &&
+                                                state.openFolderMenuIndexes.includes(groupIndex) !==
+                                                    event.detail
+                                            ) {
+                                                updateState({
+                                                    openFolderMenuIndexes: event.detail
+                                                        ? [
+                                                              ...state.openFolderMenuIndexes,
+                                                              groupIndex,
+                                                          ]
+                                                        : state.openFolderMenuIndexes.filter(
+                                                              (index) => index !== groupIndex,
+                                                          ),
+                                                });
+                                            }
+                                        })}
                                         ${listen('click', async (event) => {
                                             /**
                                              * The menu and the whole header sit inside the
@@ -920,9 +1068,7 @@ export const VirBuildSidebar = defineAppElement<{
                                                         'hidden-folder': isHidden,
                                                     })}
                                                 >
-                                                    ${group.repo.name}${isRepoDirty(group.repo.path)
-                                                        ? '*'
-                                                        : ''}
+                                                    ${group.repo.name}${isRepoDirty ? '*' : ''}
                                                 </span>
                                                 ${threadCount > 1
                                                     ? html`
@@ -963,142 +1109,18 @@ export const VirBuildSidebar = defineAppElement<{
                                                   `
                                                 : nothing}
                                         </div>
-                                        ${renderMenuItemEntries([
-                                            {
-                                                content: 'New thread',
-                                                async onClick() {
-                                                    await startDraft(group.repo.path);
-                                                },
-                                            },
-                                            {
-                                                content: 'Settings…',
-                                                onClick() {
-                                                    inputs.context.openSettings(
-                                                        createSettingsTarget({
-                                                            section: folderSettingsSection,
-                                                            details: {
-                                                                folder: group.repo.path,
-                                                            },
-                                                        }),
-                                                    );
-                                                },
-                                            },
-                                            {
-                                                content: 'Archived threads…',
-                                                onClick() {
-                                                    updateState({
-                                                        archivedThreadsModal: {
-                                                            repoPath: group.repo.path,
-                                                        },
-                                                    });
-                                                },
-                                            },
-                                            {
-                                                content: isHidden ? 'Unhide folder' : 'Hide folder',
-                                                async onClick() {
-                                                    await runAction(async () => {
-                                                        await fetchApi(
-                                                            isHidden
-                                                                ? unhideRepoEndpoint
-                                                                : hideRepoEndpoint,
-                                                            HttpMethod.Post,
-                                                            {
-                                                                requestData: {
-                                                                    folder: group.repo.path,
-                                                                },
-                                                            },
-                                                        );
-                                                        await inputs.context.folderData.refresh();
-                                                    });
-                                                },
-                                            },
-                                            ...inputs.context.folderMenuSources
-                                                .flatMap((source) => {
-                                                    return source.findEntries({
-                                                        folder: group.repo.path,
-                                                        context: inputs.context,
-                                                    });
-                                                })
-                                                .map((entry): ViraMenuItemEntry => {
-                                                    return {
-                                                        ...entry,
-                                                        async onClick(params) {
-                                                            await runAction(async () => {
-                                                                await entry.onClick?.(params);
-                                                            });
-                                                        },
-                                                    };
-                                                }),
-                                            {
-                                                content: 'Remove folder',
-                                                async onClick() {
-                                                    if (
-                                                        !globalThis.confirm(
-                                                            [
-                                                                `Remove ${group.repo.name} from Agent Storm?`,
-                                                                ...(allThreads.length
-                                                                    ? [
-                                                                          allThreads.length === 1
-                                                                              ? 'Its thread will be stopped and archived.'
-                                                                              : `Its ${allThreads.length} threads will be stopped and archived.`,
-                                                                      ]
-                                                                    : []),
-                                                                'Nothing is deleted from disk.',
-                                                            ].join('\n\n'),
-                                                        )
-                                                    ) {
-                                                        return;
-                                                    }
-                                                    await runAction(async () => {
-                                                        await Promise.all(
-                                                            allThreads.map(async (thread) => {
-                                                                await buildClient.call(
-                                                                    'archiveThread',
-                                                                    {
-                                                                        threadId: thread.id,
-                                                                    },
-                                                                );
-                                                                removeThread(
-                                                                    inputs.buildState,
-                                                                    thread.id,
-                                                                );
-                                                            }),
-                                                        );
-                                                        await fetchApi(
-                                                            removeRepoEndpoint,
-                                                            HttpMethod.Post,
-                                                            {
-                                                                requestData: {
-                                                                    folder: group.repo.path,
-                                                                },
-                                                            },
-                                                        );
-                                                        await inputs.context.folderData.refresh();
-                                                        if (
-                                                            allThreads.some((thread) => {
-                                                                return (
-                                                                    thread.id ===
-                                                                    inputs.route.subPaths[0]
-                                                                );
-                                                            })
-                                                        ) {
-                                                            inputs.route.navigate([]);
-                                                        }
-                                                    });
-                                                },
-                                            },
-                                        ])}
+                                        ${menuItems}
                                     </${ViraMenuTrigger}>
                                     <ul>
                                         ${group.threads.map((thread) => {
                                             const folderInfo =
-                                                inputs.context.folderData.value.folderInfo.get(
-                                                    thread.cwd,
-                                                );
+                                                thread.cwd === group.repo.path
+                                                    ? repoFolderInfo
+                                                    : folderInfoByPath.get(thread.cwd);
                                             const companionSpinner =
                                                 sideChatActivity.workingParentIds.has(thread.id)
                                                     ? sideChatSidebarStatus
-                                                    : workingPaneFolders.has(thread.cwd)
+                                                    : paneActivity.workingFolders.has(thread.cwd)
                                                       ? paneThreadSidebarStatus
                                                       : undefined;
                                             return html`
@@ -1159,6 +1181,13 @@ export const VirBuildSidebar = defineAppElement<{
                                                                 thread.id,
                                                             ),
                                                         companionSpinner,
+                                                        isCompanionAsking:
+                                                            sideChatActivity.askingParentIds.has(
+                                                                thread.id,
+                                                            ) ||
+                                                            paneActivity.askingFolders.has(
+                                                                thread.cwd,
+                                                            ),
                                                         mobileModal:
                                                             inputs.context.screenSize ===
                                                             ScreenSize.Mobile,

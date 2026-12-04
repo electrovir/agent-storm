@@ -42,6 +42,7 @@ import {
 import {type Thread, ThreadStatus} from '../../build-api.js';
 import {
     backgroundTaskSidebarStatusDisplay,
+    companionQuestionSidebarStatusDisplay,
     type paneThreadSidebarStatus,
     questionSidebarStatusDisplay,
     sidebarStatusDisplays,
@@ -59,6 +60,20 @@ const sidebarStatusMarkup = new WeakMap<SidebarStatus, HTMLTemplateResult>();
 const emptyTrailingStatus = html`
     <span class="status"></span>
 `;
+const unreadReplyStatus = html`
+    <span class="leading">
+        <span class="unread-dot" role="img" aria-label="New reply"></span>
+    </span>
+`;
+
+const threadTitleClasses = {
+    normal: classMap({
+        receded: false,
+    }),
+    receded: classMap({
+        receded: true,
+    }),
+};
 
 function renderSidebarStatus(status: SidebarStatus) {
     return getOrSetFromMap(sidebarStatusMarkup, status, () => {
@@ -153,6 +168,14 @@ const threadMenuTrigger = ViraMenuTrigger.assign({
     popoverOffset: sidebarContextMenuOffset,
 });
 
+const settingsApprovalTooltip = tooltip(
+    "This folder's Agent Storm settings file waits on your approval. Click to review it.",
+    sidebarTooltipOptions,
+);
+const settingsApprovalIcon = ViraIcon.assign({
+    icon: unapprovedSettingsIcons.file,
+});
+
 /** One thread in the Build sidebar: its title, status, and latest activity. */
 export const VirBuildThreadRow = defineAppElement<{
     thread: Readonly<Thread>;
@@ -170,6 +193,11 @@ export const VirBuildThreadRow = defineAppElement<{
      * folder's working AI Review or AI Watch thread.
      */
     companionSpinner: typeof sideChatSidebarStatus | typeof paneThreadSidebarStatus | undefined;
+    /**
+     * Whether one of the thread's side chats, or its folder's AI Review or AI Watch thread, asks a
+     * question.
+     */
+    isCompanionAsking: boolean;
     /** Sizes the row for fingers, inside the mobile drawer. */
     mobileModal: boolean;
 }>()({
@@ -412,9 +440,11 @@ export const VirBuildThreadRow = defineAppElement<{
     render({inputs, state, updateState, dispatch, events}) {
         const display = inputs.thread.isAskingQuestion
             ? questionSidebarStatusDisplay
-            : inputs.thread.status === ThreadStatus.Idle && inputs.thread.backgroundTaskCount
-              ? backgroundTaskSidebarStatusDisplay
-              : sidebarStatusDisplays[inputs.thread.status];
+            : inputs.isCompanionAsking
+              ? companionQuestionSidebarStatusDisplay
+              : inputs.thread.status === ThreadStatus.Idle && inputs.thread.backgroundTaskCount
+                ? backgroundTaskSidebarStatusDisplay
+                : sidebarStatusDisplays[inputs.thread.status];
         /** Spinning statuses sit in the row's left padding so they never shift the title. */
         const ownSpinnerStatus = display.status?.isSpinning ? display.status : undefined;
         const spinnerStatus = ownSpinnerStatus || inputs.companionSpinner;
@@ -482,10 +512,9 @@ export const VirBuildThreadRow = defineAppElement<{
             state.renameText == undefined
                 ? html`
                       <span
-                          class=${classMap({
-                              title: true,
-                              receded: shouldRecede,
-                          })}
+                          class="title ${shouldRecede
+                              ? threadTitleClasses.receded
+                              : threadTitleClasses.normal}"
                       >
                           ${inputs.thread.title || 'New thread'}${inputs.thread.cwd !==
                               inputs.thread.repoPath && inputs.folderInfo?.git.dirty
@@ -533,6 +562,7 @@ export const VirBuildThreadRow = defineAppElement<{
                       />
                   `;
 
+        const priorityTooltip = inputs.priorityTooltip;
         return html`
             <${threadMenuTrigger}
                 ${listen(ViraMenuTrigger.events.openChange, (event) => {
@@ -572,28 +602,22 @@ export const VirBuildThreadRow = defineAppElement<{
                     ${spinnerStatus
                         ? renderSidebarStatus(spinnerStatus)
                         : inputs.hasUnreadReply && (!inputs.isActive || inputs.isMarkedUnread)
-                          ? html`
-                                <span class="leading">
-                                    <span
-                                        class="unread-dot"
-                                        role="img"
-                                        aria-label="New reply"
-                                    ></span>
-                                </span>
-                            `
+                          ? unreadReplyStatus
                           : nothing}
                     <div class="top">
-                        ${check.isDefined(inputs.priorityTooltip)
-                            ? html`
-                                  <span
-                                      class="priority-status"
-                                      ${tooltip(inputs.priorityTooltip, sidebarTooltipOptions)}
-                                  >
-                                      <${ViraIcon.assign({
-                                          icon: priorityIcon,
-                                      })}></${ViraIcon}>
-                                  </span>
-                              `
+                        ${check.isDefined(priorityTooltip)
+                            ? guard([priorityTooltip], () => {
+                                  return html`
+                                      <span
+                                          class="priority-status"
+                                          ${tooltip(priorityTooltip, sidebarTooltipOptions)}
+                                      >
+                                          <${ViraIcon.assign({
+                                              icon: priorityIcon,
+                                          })}></${ViraIcon}>
+                                      </span>
+                                  `;
+                              })
                             : nothing}
                         ${inputs.folderInfo?.hasUnapprovedSettings
                             ? html`
@@ -601,10 +625,7 @@ export const VirBuildThreadRow = defineAppElement<{
                                       type="button"
                                       class="settings-approval"
                                       aria-label="Review this folder's Agent Storm settings file"
-                                      ${tooltip(
-                                          "This folder's Agent Storm settings file waits on your approval. Click to review it.",
-                                          sidebarTooltipOptions,
-                                      )}
+                                      ${settingsApprovalTooltip}
                                       ${listen('click', (event) => {
                                           event.stopPropagation();
                                           dispatch(
@@ -617,9 +638,7 @@ export const VirBuildThreadRow = defineAppElement<{
                                           event.stopPropagation();
                                       })}
                                   >
-                                      <${ViraIcon.assign({
-                                          icon: unapprovedSettingsIcons.file,
-                                      })}></${ViraIcon}>
+                                      <${settingsApprovalIcon}></${ViraIcon}>
                                   </button>
                               `
                             : nothing}

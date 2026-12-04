@@ -114,6 +114,32 @@ describe(findThreadNotification.name, () => {
             ],
         );
     });
+
+    it("asks for attention when an ask_user question opens and doesn't report its turn ending", () => {
+        const askingThread: NotifierThread = {
+            ...runningThread,
+            isAskingQuestion: true,
+        };
+        assert.deepEquals(
+            [
+                findTypeId({
+                    previous: runningThread,
+                    thread: askingThread,
+                }),
+                findTypeId({
+                    previous: askingThread,
+                    thread: {
+                        ...askingThread,
+                        status: ThreadStatus.Idle,
+                    },
+                }),
+            ],
+            [
+                buildNotificationTypes[BuildNotificationName.NeedsAttention].id,
+                undefined,
+            ],
+        );
+    });
 });
 
 describe(createThreadNotifier.name, () => {

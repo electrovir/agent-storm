@@ -18,7 +18,8 @@ import {
     findTabGroupId,
     listGroupIds,
     moveTab,
-    PaneAttention,
+    noPaneAttentions,
+    paneAttentionPriority,
     selectTab,
     splitTab,
     updateTabState,
@@ -27,7 +28,6 @@ import {
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {
-    getEnumValues,
     getObjectTypedEntries,
     getObjectTypedKeys,
     getObjectTypedValues,
@@ -49,7 +49,7 @@ import {
     startThreadSync,
     type BuildState,
 } from '../../util/build-state.js';
-import {isReviewTabsWanted} from '../../util/thread-activity.js';
+import {isReviewTabsWanted, readShownThreadStatus} from '../../util/thread-activity.js';
 import {findChatTab, showViewerTab} from '../../util/viewer-placement.js';
 import {aiChatPane} from './ai-chat-pane.js';
 import {VirAiChat} from './vir-ai-chat.element.js';
@@ -527,7 +527,7 @@ export const buildActivity = defineActivity({
         return threadId ? findStateThread(state, threadId)?.title : undefined;
     },
     findShownPaneAttentions(scope) {
-        return scope?.startsWith(toThreadScope('')) ? getEnumValues(PaneAttention) : [];
+        return scope?.startsWith(toThreadScope('')) ? paneAttentionPriority : noPaneAttentions;
     },
     findCount({state}) {
         const threads = state.threads.value;
@@ -535,10 +535,11 @@ export const buildActivity = defineActivity({
             return undefined;
         }
         const approvalCount = getOrSetFromMap(approvalCountsByThreadList, threads, () => {
-            return threads.reduce(
-                (count, {status}) => count + (status === ThreadStatus.NeedsApproval ? 1 : 0),
-                0,
-            );
+            return threads.reduce((count, thread) => {
+                return (
+                    count + (readShownThreadStatus(thread) === ThreadStatus.NeedsApproval ? 1 : 0)
+                );
+            }, 0);
         });
         return approvalCount || undefined;
     },
@@ -549,7 +550,7 @@ export const buildActivity = defineActivity({
             ];
         }
         const rememberedId = buildMemory.selectedThread.read();
-        return rememberedId && state.threads.value?.some((thread) => thread.id === rememberedId)
+        return rememberedId && findStateThread(state, rememberedId)
             ? [
                   rememberedId,
               ]

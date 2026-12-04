@@ -303,6 +303,13 @@ export const backgroundTaskSidebarStatusDisplay: (typeof sidebarStatusDisplays)[
     },
 };
 
+const questionStatusFields = {
+    label: 'Question',
+    icon: questionIcon,
+    isSpinning: false,
+    color: 'yellow',
+} as const;
+
 /**
  * Replaces the approval status in the sidebar for a thread whose every pending request is a
  * question.
@@ -310,11 +317,21 @@ export const backgroundTaskSidebarStatusDisplay: (typeof sidebarStatusDisplays)[
 export const questionSidebarStatusDisplay: (typeof sidebarStatusDisplays)[ThreadStatus] = {
     ...sidebarStatusDisplays[ThreadStatus.NeedsApproval],
     status: {
-        label: 'Question',
+        ...questionStatusFields,
         tooltip: 'The AI asked you a question and is waiting for your answer.',
-        icon: questionIcon,
-        isSpinning: false,
-        color: 'yellow',
+    },
+};
+
+/**
+ * Replaces the sidebar status of a thread one of whose side chats, or whose folder's AI Review or
+ * AI Watch thread, asks a question.
+ */
+export const companionQuestionSidebarStatusDisplay: (typeof sidebarStatusDisplays)[ThreadStatus] = {
+    ...sidebarStatusDisplays[ThreadStatus.NeedsApproval],
+    status: {
+        ...questionStatusFields,
+        tooltip:
+            "An AI Chat tab in this thread, or this folder's AI Review or AI Watch tab, asked you a question.",
     },
 };
 
