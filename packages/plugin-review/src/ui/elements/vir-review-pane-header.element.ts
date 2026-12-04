@@ -28,7 +28,9 @@ const copiedIcon = createSizedIcon(LucideCopyCheckIcon, 14);
 export const VirReviewPaneHeader = defineAppElement<{
     author: ReviewQueuePr['author'];
     authorAvatarUrl: ReviewQueuePr['authorAvatarUrl'];
-    pullRequest: Readonly<Pick<ReviewQueuePr, 'title' | 'titleHtml' | 'url' | 'branchName'>>;
+    pullRequest: Readonly<
+        Pick<ReviewQueuePr, 'title' | 'titleHtml' | 'url' | 'branchName' | 'baseBranchName'>
+    >;
     isRefreshing: boolean;
 }>()({
     tagName: 'vir-review-pane-header',
@@ -145,7 +147,11 @@ export const VirReviewPaneHeader = defineAppElement<{
                         ? unsafeHTML(sanitizeGitHubHtml(inputs.pullRequest.titleHtml))
                         : inputs.pullRequest.title}
                 </h2>
-                <span class="branch-name">${inputs.pullRequest.branchName}</span>
+                <span class="branch-name">
+                    ${inputs.pullRequest.branchName}${inputs.pullRequest.baseBranchName
+                        ? ` → ${inputs.pullRequest.baseBranchName}`
+                        : ''}
+                </span>
                 <div class="pr-url">
                     <${ViraLink.assign({
                         link: {

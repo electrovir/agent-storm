@@ -5,14 +5,16 @@ export const skipEditorInstruction =
     'Run the runner with CODE_REVIEW_SKIP_EDITOR=1 in its environment so it does not open an editor; Agent Storm opens its Diff tab instead.';
 
 /**
- * A `/manual-review` subcommand pinned to `folder`. For a Build folder the skill finds the folder's
- * `/manual-review here` copy itself, so the folder is all it needs.
+ * A `/manual-review` subcommand pinned to `folder`, the review's own copy. A Build folder's review
+ * thread sits in the Build folder, and Agent Storm's tool instructions tell agents to change files
+ * only in their thread's folder, so the prompt says working in the copy from this thread is
+ * expected.
  */
 export function createFolderReviewPrompt({
     command,
     folder,
 }: Readonly<{command: string; folder: string}>) {
-    return `/manual-review ${command} Run it in ${folder} rather than in any other checkout.`;
+    return `/manual-review ${command} Run it in ${folder} rather than in any other checkout. Run it from this thread: that folder is this review's own copy, so working there is expected, and don't hand it to another thread.`;
 }
 
 /**

@@ -1,5 +1,6 @@
 import {
     aiChatPaneId,
+    createFolderReviewPrompt,
     diffPaneId,
     ManualReviewStatus,
     ThreadOrigin,
@@ -53,6 +54,7 @@ export type ReviewPanePr = Pick<
     | 'url'
     | 'bodyHtml'
     | 'branchName'
+    | 'baseBranchName'
     | 'author'
     | 'authorAvatarUrl'
 >;
@@ -254,6 +256,7 @@ export function createPaneReview({
                     ? {
                           ...pr,
                           branchName: pr.headRefName,
+                          baseBranchName: pr.baseRefName,
                       }
                     : undefined,
                 isBuildPrMissing: !pr,
@@ -685,9 +688,12 @@ export function createPaneReview({
                 pullRequest,
                 verdict,
                 refreshFolders: folderData.refresh,
-                sendPrompt(prompt) {
+                sendVerdictPrompt() {
                     return sendPrompt({
-                        prompt,
+                        prompt: createFolderReviewPrompt({
+                            command: verdict,
+                            folder: review.folder || folder,
+                        }),
                         isMobile,
                     });
                 },

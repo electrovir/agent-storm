@@ -25,6 +25,7 @@ describe(readManualReviewStateLookup.name, () => {
             isPending: false,
             lastUpdatedAt: 123,
             headSha: 'reviewed-head',
+            folder: '/review-copy',
         };
         const originalPrUrl = 'https://github.com/owner/repo/pull/17';
         try {
@@ -91,6 +92,7 @@ describe(readManualReviewStateLookup.name, () => {
             isPending: true,
             lastUpdatedAt: 456,
             headSha: 'current-head',
+            folder: '/review-copy',
         };
         const previousReview = {
             ...review,

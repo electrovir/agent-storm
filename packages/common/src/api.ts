@@ -1213,6 +1213,7 @@ export const reviewPrShape = defineShape({
     },
     ...pullRequestTextShape.default,
     branchName: '',
+    baseBranchName: '',
     /**
      * Only the inline and file-level threads the `gh` account started, plus every unresolved thread
      * when that account is assigned to the PR.
@@ -1242,6 +1243,10 @@ export const manualReviewStateShape = defineShape({
      * before the skill recorded it.
      */
     headSha: optionalShape('', {
+        alsoUndefined: true,
+    }),
+    /** Top of the checkout the review runs in. */
+    folder: optionalShape('', {
         alsoUndefined: true,
     }),
 });

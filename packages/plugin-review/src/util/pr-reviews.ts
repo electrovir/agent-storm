@@ -13,8 +13,6 @@ export enum ReviewVerdict {
 export const reviewVerdicts: Record<
     ReviewVerdict,
     {
-        /** Sent to the review thread, where the manual-review skill posts the review. */
-        prompt: string;
         /** What the PR's rings show as soon as the verdict is sent. */
         prStatus: PrStatus;
         /** The viewer's review the Review pane shows until GitHub returns the posted one. */
@@ -22,12 +20,10 @@ export const reviewVerdicts: Record<
     }
 > = {
     [ReviewVerdict.Approve]: {
-        prompt: '/manual-review approve',
         prStatus: PrStatus.Approved,
         reviewState: GitHubReviewState.Approved,
     },
     [ReviewVerdict.RequestChanges]: {
-        prompt: '/manual-review request-changes',
         prStatus: PrStatus.ChangesRequested,
         reviewState: GitHubReviewState.ChangesRequested,
     },
@@ -310,11 +306,15 @@ export function createPrReviews() {
          * prompt was sent.
          */
         async requestVerdict({
-            sendPrompt,
+            sendVerdictPrompt,
             ...verdictRequest
         }: Readonly<
             Parameters<typeof recordVerdict>[0] & {
-                sendPrompt: (prompt: string) => Promise<boolean>;
+                /**
+                 * Sends the review thread the prompt that has the manual-review skill post the
+                 * review.
+                 */
+                sendVerdictPrompt: () => Promise<boolean>;
             }
         >) {
             const [
@@ -322,7 +322,7 @@ export function createPrReviews() {
                 isSent,
             ] = await Promise.all([
                 recordVerdict(verdictRequest),
-                sendPrompt(reviewVerdicts[verdictRequest.verdict].prompt),
+                sendVerdictPrompt(),
             ]);
             if (!isSent) {
                 clearVerdict(verdictRequest.pullRequest.url);

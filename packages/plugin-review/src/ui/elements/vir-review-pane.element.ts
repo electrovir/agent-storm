@@ -138,6 +138,7 @@ export const VirReviewPane = defineAppElement<{
         const isRefreshing = !!loadedPr?.isRefreshing;
         const shownPr = prDetails || inputs.pullRequest;
 
+        const reviewFolder = inputs.review?.folder || inputs.folder;
         const actionHandlers: Record<ReviewPaneAction, () => void> = {
             [ReviewPaneAction.Start]() {
                 dispatch(
@@ -161,7 +162,7 @@ export const VirReviewPane = defineAppElement<{
                             prompt: [
                                 createFolderReviewPrompt({
                                     command: 'reset',
-                                    folder: inputs.folder,
+                                    folder: reviewFolder,
                                 }),
                                 skipEditorInstruction,
                             ].join(' '),
@@ -181,7 +182,7 @@ export const VirReviewPane = defineAppElement<{
                         detail: {
                             prompt: createFolderReviewPrompt({
                                 command: 'abort',
-                                folder: inputs.folder,
+                                folder: reviewFolder,
                             }),
                             isStart: false,
                         },

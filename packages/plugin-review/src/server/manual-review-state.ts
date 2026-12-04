@@ -79,8 +79,6 @@ export const manualReviewEntryShape = defineShape(
         partialShape({
             prNumber: 0,
             prUrl: '',
-            /** Top of the checkout the review runs in. */
-            folder: '',
             /** Only while `status` is `postFailed`: the verdict whose post failed. */
             failedVerdict: enumShape(ManualReviewVerdict),
             comments: [
@@ -142,6 +140,7 @@ function toManualReviewState(entry: Readonly<ManualReviewEntry> | undefined) {
               isPending: entry.isPending,
               lastUpdatedAt: entry.lastUpdatedAt,
               headSha: entry.headSha,
+              folder: entry.folder,
           } satisfies ManualReviewState)
         : undefined;
 }
