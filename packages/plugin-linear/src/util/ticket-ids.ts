@@ -1,10 +1,13 @@
-import {removeDuplicates} from '@augment-vir/common';
+import {getOrSetFromMap, removeDuplicates} from '@augment-vir/common';
 
 /**
  * A team key, a dash, and a number, as in `ENG-123`. Underscores, slashes, and dashes around it
  * still count as edges, since branch and folder names join words with them.
  */
 const ticketIdPattern = /(?<![a-z0-9])([a-z][a-z0-9]*)-(\d+)(?![a-z0-9])/gi;
+
+/** Spares `findTicketIds` from rebuilding the team key set on every call with the same list. */
+const teamKeySets = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
 
 /** Splits an identifier such as `ENG-123` into its team key and number. */
 export function parseTicketId(identifier: string) {
@@ -31,17 +34,49 @@ export function findTicketIds({
     names: ReadonlyArray<string>;
     teamKeys: ReadonlyArray<string>;
 }>) {
-    const ticketIds = names.flatMap((name) => {
-        return [
-            ...name.matchAll(ticketIdPattern),
-        ].flatMap((match) => {
-            const teamKey = String(match[1]).toUpperCase();
-            return teamKeys.includes(teamKey)
-                ? [
-                      `${teamKey}-${match[2]}`,
-                  ]
-                : [];
-        });
-    });
-    return removeDuplicates(ticketIds);
+    if (!teamKeys.length) {
+        return [];
+    }
+    const knownTeamKeys = getOrSetFromMap(teamKeySets, teamKeys, () => new Set(teamKeys));
+    return removeDuplicates(
+        names.flatMap((name) => {
+            return [...name.matchAll(ticketIdPattern)].flatMap((match) => {
+                const teamKey = String(match[1]).toUpperCase();
+                return knownTeamKeys.has(teamKey) ? [`${teamKey}-${match[2]}`] : [];
+            });
+        }),
+    );
+}
+
+/**
+ * Matches names that contain exactly `identifier` as a ticket id, with the same edge rules as
+ * {@link findTicketIds}. Undefined when `identifier` is not an upper-case ticket id of one of
+ * `teamKeys`.
+ */
+export function createTicketIdMatcher({
+    identifier,
+    teamKeys,
+}: Readonly<{
+    identifier: string;
+    teamKeys: ReadonlyArray<string>;
+}>) {
+    const ticket = identifier.matchAll(ticketIdPattern).next().value;
+    if (
+        !ticket ||
+        ticket[0].toUpperCase() !== identifier ||
+        !teamKeys.includes(String(ticket[1]).toUpperCase())
+    ) {
+        return undefined;
+    }
+    return (name: string | null | undefined) => {
+        if (!name) {
+            return false;
+        }
+        for (const match of name.matchAll(ticketIdPattern)) {
+            if (match[0].toUpperCase() === identifier) {
+                return true;
+            }
+        }
+        return false;
+    };
 }

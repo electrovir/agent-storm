@@ -5,6 +5,7 @@ import {
     css,
     type CSSResult,
     defineElementEvent,
+    guard,
     html,
     type HtmlInterpolation,
     listen,
@@ -294,15 +295,30 @@ export const VirLinearIssueRows = defineAppElement<{
         }
 
         function renderDate(label: string, epochMilliseconds: number) {
-            return html`
-                <span class="date" ${tooltip(label)}>
-                    ${formatLocalTime(epochMilliseconds, {
-                        hourCycle: inputs.context.hourCycle,
-                        month: 'short',
-                        day: 'numeric',
-                    })}
-                </span>
-            `;
+            function renderLabel() {
+                return html`
+                    <span class="date" ${tooltip(label)}>
+                        ${formatLocalTime(epochMilliseconds, {
+                            hourCycle: inputs.context.hourCycle,
+                            month: 'short',
+                            day: 'numeric',
+                        })}
+                    </span>
+                `;
+            }
+
+            /** Lit runs guards outside the element's render error handler. */
+            if (!Number.isFinite(epochMilliseconds)) {
+                return renderLabel();
+            }
+            return guard(
+                [
+                    label,
+                    epochMilliseconds,
+                    inputs.context.hourCycle,
+                ],
+                renderLabel,
+            );
         }
 
         function renderIssue(issue: Readonly<LinearIssueRow>, depth: number) {

@@ -23,7 +23,7 @@ import {
 } from 'vira';
 import {type LinearIssue} from '../../linear-api.js';
 import {type LinearState} from '../../util/linear-state.js';
-import {findTicketIds} from '../../util/ticket-ids.js';
+import {createTicketIdMatcher} from '../../util/ticket-ids.js';
 
 const threadIcon = createSizedIcon(LucideMessageSquareIcon, 14);
 
@@ -103,27 +103,22 @@ export const VirLinearCommands = defineAppElement<{
             return nothing;
         }
         const folderInfo = inputs.context.folderData.value.folderInfo;
-        const teamKeys = [
-            ...(inputs.linearState.workspace.value?.teamKeys || []),
-            inputs.issue.team.key,
-        ];
-
-        function namesIssue(names: ReadonlyArray<string | null | undefined>) {
-            return findTicketIds({
-                names: names.filter(check.isTruthy),
-                teamKeys,
-            }).includes(inputs.issue.identifier);
-        }
-
-        const threads = (buildState.threads.value || []).filter((thread) => {
-            const folder = folderInfo.get(thread.cwd);
-            return namesIssue([
-                thread.title,
-                thread.worktreeBranch,
-                folder?.name,
-                folder?.branch,
-            ]);
+        const matchesTicket = createTicketIdMatcher({
+            identifier: inputs.issue.identifier,
+            teamKeys: [
+                ...(inputs.linearState.workspace.value?.teamKeys || []),
+                inputs.issue.team.key,
+            ],
         });
+        const threads = matchesTicket
+            ? (buildState.threads.value || []).filter((thread) => {
+                  if (matchesTicket(thread.title) || matchesTicket(thread.worktreeBranch)) {
+                      return true;
+                  }
+                  const folder = folderInfo.get(thread.cwd);
+                  return matchesTicket(folder?.name) || matchesTicket(folder?.branch);
+              })
+            : [];
         const hiddenRepoPaths = (inputs.context.folderData.value.snapshot?.repos || [])
             .filter((repo) => repo.hiddenAtMs)
             .map((repo) => repo.path);
