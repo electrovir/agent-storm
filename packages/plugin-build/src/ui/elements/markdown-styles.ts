@@ -72,6 +72,23 @@ function markWords({
     ).html;
 }
 
+/**
+ * Opens every link except in-page `#` ones (footnotes) outside the app, so following one doesn't
+ * navigate it away, or drops their `href` so they're plain text when links aren't clickable.
+ * `micromark` escapes raw HTML, so every `<a` here is one it generated.
+ */
+function prepareLinks({
+    markupHtml,
+    areLinksClickable,
+}: Readonly<{markupHtml: string; areLinksClickable: boolean}>) {
+    return areLinksClickable
+        ? markupHtml.replaceAll(
+              /<a href="(?!#)/g,
+              '<a target="_blank" rel="noopener noreferrer" href="',
+          )
+        : markupHtml.replaceAll(/<a href="(?!#)[^"]*"/g, '<a');
+}
+
 function wrapCodeBlocks(markupHtml: string) {
     return markupHtml.replaceAll(codeBlockPattern, (_match, language = 'text', code) => {
         return [
@@ -352,25 +369,31 @@ export function renderChatMarkdown({
     isInline,
     hasLineBreaks,
     marks,
+    areLinksClickable = true,
 }: Readonly<{
     text: string;
     className?: string;
     isInline?: boolean;
     hasLineBreaks?: boolean;
     marks?: ReadonlyArray<Readonly<ChatMarkdownMark>> | undefined;
+    /** Off makes links plain text, for the app's `clickableLinks` setting. */
+    areLinksClickable?: boolean;
 }>) {
     function renderMarkdownContent() {
         const quotedText = endBlockQuotesAtUnquotedLines(
             hasLineBreaks ? splitTrailingFences(text) : text,
         );
-        const markupHtml = replaceLocalImages(
-            wrapCodeBlocks(
-                micromark(
-                    hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText,
-                    markdownOptions,
+        const markupHtml = prepareLinks({
+            areLinksClickable,
+            markupHtml: replaceLocalImages(
+                wrapCodeBlocks(
+                    micromark(
+                        hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText,
+                        markdownOptions,
+                    ),
                 ),
             ),
-        );
+        });
         return unsafeHTML(
             marks?.length
                 ? markWords({
@@ -397,6 +420,7 @@ export function renderChatMarkdown({
                 [
                     text,
                     hasLineBreaks,
+                    areLinksClickable,
                     ...(marks?.flatMap(({text: markText, color}) => {
                         return [
                             markText,

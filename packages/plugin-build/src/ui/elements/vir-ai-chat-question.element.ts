@@ -93,6 +93,8 @@ export const VirAiChatQuestion = defineAppElement<{
     draft: QuestionDraft;
     /** While the answers are being sent. */
     isBusy: boolean;
+    /** The app's `clickableLinks` setting. */
+    areLinksClickable: boolean;
 }>()({
     tagName: 'vir-ai-chat-question',
     events: {
@@ -491,6 +493,7 @@ export const VirAiChatQuestion = defineAppElement<{
                           <div class="body">
                               <div class="question">
                                   ${renderChatMarkdown({
+                                      areLinksClickable: inputs.areLinksClickable,
                                       text: question.question,
                                       hasLineBreaks: true,
                                   })}
@@ -558,6 +561,8 @@ export const VirAiChatQuestion = defineAppElement<{
                                               ? html`
                                                     <div class="preview">
                                                         ${renderChatMarkdown({
+                                                            areLinksClickable:
+                                                                inputs.areLinksClickable,
                                                             text: option.preview,
                                                             hasLineBreaks: true,
                                                         })}
