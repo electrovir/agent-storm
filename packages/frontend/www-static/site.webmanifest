@@ -1,5 +1,5 @@
 {
-    "background_color": "#ffffff",
+    "background_color": "#1E1E1E",
     "display": "standalone",
     "icons": [
         {
@@ -19,5 +19,5 @@
     "scope": "/",
     "short_name": "AGS",
     "start_url": "/",
-    "theme_color": "#ffffff"
+    "theme_color": "#1E1E1E"
 }
