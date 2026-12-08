@@ -51,13 +51,13 @@ const authDefaultsShape = defineShape({
 
 export type AuthDefaults = typeof authDefaultsShape.runtimeType;
 
-/** Outside the plugin's own `pluginSettings` entry for the same reason as the model defaults. */
+/** In `accountPluginSettings`, since each account picks its own, like the model defaults. */
 const authDefaultsKey = `${buildPluginId}:auth-defaults`;
 
 export function readAuthDefaults(
-    settings: Readonly<Pick<Settings, 'pluginSettings'>> | undefined,
+    settings: Readonly<Pick<Settings, 'accountPluginSettings'>> | undefined,
 ): AuthDefaults {
-    const stored: unknown = settings?.pluginSettings?.[authDefaultsKey];
+    const stored: unknown = settings?.accountPluginSettings?.[authDefaultsKey];
     return checkValidShape(stored, authDefaultsShape)
         ? stored
         : {
@@ -101,7 +101,7 @@ export function isBackgroundAuthPicked({
     settings,
     authMethodIds,
 }: Readonly<{
-    settings: Readonly<Pick<Settings, 'pluginSettings'>> | undefined;
+    settings: Readonly<Pick<Settings, 'accountPluginSettings'>> | undefined;
     authMethodIds: ReadonlyArray<string>;
 }>) {
     const modelDefaults = readModelDefaults(settings);
@@ -116,25 +116,48 @@ export function isBackgroundAuthPicked({
 
 /**
  * The saved methods a thread of `provider` in `scope` may log in with. Unset `scope` keeps every
- * tab's, as for a default any tab can follow.
+ * tab's, as for a default any tab can follow. Leaves out disabled ones unless `includesDisabled`.
  */
 export function filterUsableAuthMethods<
-    const Method extends Readonly<Pick<AuthMethod, 'kind' | 'scopes'>>,
+    const Method extends Readonly<Pick<AuthMethod, 'kind' | 'scopes' | 'isDisabled'>>,
 >({
     authMethods,
     provider,
     scope,
-}: Readonly<{
-    authMethods: ReadonlyArray<Method>;
-    provider: AiProvider;
-    scope: AuthScope | undefined;
-}>) {
-    return authMethods.filter(({kind, scopes}) => {
+    includesDisabled,
+}: Readonly<
+    {
+        authMethods: ReadonlyArray<Method>;
+        provider: AiProvider;
+        scope: AuthScope | undefined;
+    } & PartialWithUndefined<{
+        includesDisabled: boolean;
+    }>
+>) {
+    return authMethods.filter(({kind, scopes, isDisabled}) => {
         return (
+            (includesDisabled || !isDisabled) &&
             authMethodKinds[kind].provider === provider &&
             (!scope || !scopes || scopes.includes(scope))
         );
     });
+}
+
+function findAuthCandidate<Match>(
+    candidateIds: ReadonlyArray<string | undefined>,
+    findById: (id: string) => Match | undefined,
+) {
+    /** Stops at the first match, so later candidates are never looked up. */
+    for (const candidateId of candidateIds) {
+        if (!candidateId) {
+            continue;
+        }
+        const match = findById(candidateId);
+        if (match != undefined) {
+            return match;
+        }
+    }
+    return undefined;
 }
 
 /**
@@ -149,7 +172,9 @@ export function pickAuthMethodId({
     /** The ids of the provider's saved methods. */
     availableIds: ReadonlyArray<string>;
 }>) {
-    return candidateIds.find((id) => !!id && availableIds.includes(id));
+    return findAuthCandidate(candidateIds, (id) => {
+        return availableIds.includes(id) ? id : undefined;
+    });
 }
 
 /** The plan login reached its plan limit, which hasn't reset yet. */
@@ -210,11 +235,10 @@ export function findLoginAuthMethod<
     /** Only the ones the thread may use, as `filterUsableAuthMethods` lists them. */
     authMethods: ReadonlyArray<Method>;
 }>) {
-    const pickedId = pickAuthMethodId({
-        candidateIds,
-        availableIds: authMethods.map(({id}) => id),
-    });
-    const authMethod = authMethods.find(({id}) => id === pickedId) || authMethods[0];
+    const authMethod =
+        findAuthCandidate(candidateIds, (candidateId) => {
+            return authMethods.find(({id}) => id === candidateId);
+        }) || authMethods[0];
     return authMethod
         ? skipSpentPlans({
               authMethod,
@@ -232,8 +256,8 @@ export function writeAuthDefaults({
 }>) {
     return {
         ...settings,
-        pluginSettings: {
-            ...settings.pluginSettings,
+        accountPluginSettings: {
+            ...settings.accountPluginSettings,
             [authDefaultsKey]: defaults,
         },
     };

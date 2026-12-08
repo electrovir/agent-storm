@@ -56,16 +56,13 @@ const modelDefaultsShape = defineShape({
 
 export type ModelDefaults = typeof modelDefaultsShape.runtimeType;
 
-/**
- * Not inside the plugin's own `pluginSettings` entry: `writePluginSetting` rebuilds that entry from
- * the plugin's declared fields, so it would drop this.
- */
+/** In `accountPluginSettings`, since each account picks its own. */
 const modelDefaultsKey = `${buildPluginId}:model-defaults`;
 
 export function readModelDefaults(
-    settings: Readonly<Pick<Settings, 'pluginSettings'>> | undefined,
+    settings: Readonly<Pick<Settings, 'accountPluginSettings'>> | undefined,
 ): ModelDefaults {
-    const stored: unknown = settings?.pluginSettings?.[modelDefaultsKey];
+    const stored: unknown = settings?.accountPluginSettings?.[modelDefaultsKey];
     return checkValidShape(stored, modelDefaultsShape)
         ? stored
         : {
@@ -110,8 +107,8 @@ export function writeModelDefaults({
 }>): Settings {
     return {
         ...settings,
-        pluginSettings: {
-            ...settings.pluginSettings,
+        accountPluginSettings: {
+            ...settings.accountPluginSettings,
             [modelDefaultsKey]: defaults,
         },
     };

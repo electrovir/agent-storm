@@ -12,6 +12,7 @@ import {
     filterMap,
     getEnumValues,
     getObjectTypedEntries,
+    getOrSetFromMap,
     mapEnumToObject,
     mapObjectValues,
     omitObjectKeys,
@@ -26,7 +27,7 @@ import {checkValidShape} from 'object-shape-tester';
 import {defaultSessionId} from './daemon/protocol.js';
 import {sessionStorePath} from './file-paths.js';
 import {findRequestUser} from './request-user.js';
-import {unknownObjectShape} from './settings.js';
+import {unknownObjectShape} from './unknown-object-shape.js';
 
 /**
  * On-disk shape: folder path → per-kind ordered session lists. Folder keys are always normalized
@@ -53,20 +54,33 @@ function createSessionMeta(id: string): SessionMeta {
 }
 
 /** Whether the running request may see the tab. The server's own work sees every tab. */
-function isVisibleToRequestUser(session: Readonly<SessionMeta>) {
-    const user = findRequestUser();
+function isVisibleToRequestUser(
+    {ownerUserId}: Readonly<SessionMeta>,
+    user: Readonly<PublicUser> | undefined,
+) {
     return (
         !user ||
         isOwnedByUser({
-            ownerUserId: session.ownerUserId,
+            ownerUserId,
             user,
         })
     );
 }
 
+function findVisibleSession(
+    sessions: ReadonlyArray<Readonly<SessionMeta>> | undefined,
+    sessionId: string,
+) {
+    const user = findRequestUser();
+    return sessions?.find(
+        (session) => session.id === sessionId && isVisibleToRequestUser(session, user),
+    );
+}
+
 function filterForRequestUser(sessions: Readonly<FolderSessions>): FolderSessions {
+    const user = findRequestUser();
     return mapEnumToObject(PaneKind, (kind) => {
-        return sessions[kind].filter(isVisibleToRequestUser);
+        return sessions[kind].filter((session) => isVisibleToRequestUser(session, user));
     });
 }
 
@@ -184,12 +198,14 @@ export async function hasFolderSession({
     sessionId: string;
 }>) {
     await loadStore();
-    return !!storeState.sessions[normalizePath(folder)]?.[kind].some((session) => {
-        return session.id === sessionId && isVisibleToRequestUser(session);
-    });
+    return !!findVisibleSession(storeState.sessions[normalizePath(folder)]?.[kind], sessionId);
 }
 
-/** Throws when the tab exists but belongs to an account other than the running request's. */
+/**
+ * Throws when the tab belongs to an account other than the running request's. A tab the store
+ * doesn't list counts as ownerless, as {@link reconcileFolderSessions} stores a live one, so only
+ * admins reach it.
+ */
 export async function assertSessionVisible({
     folder,
     kind,
@@ -201,16 +217,17 @@ export async function assertSessionVisible({
     sessionId: string | undefined;
 }>) {
     await loadStore();
-    const session = storeState.sessions[normalizePath(folder)]?.[kind].find((session) => {
-        return session.id === (sessionId || defaultSessionId);
-    });
-    if (session && !isVisibleToRequestUser(session)) {
+    const id = sessionId || defaultSessionId;
+    const session =
+        storeState.sessions[normalizePath(folder)]?.[kind].find((session) => session.id === id) ||
+        createSessionMeta(id);
+    if (!isVisibleToRequestUser(session, findRequestUser())) {
         throw new Error('That tab belongs to another account.');
     }
 }
 
 export async function findFolderSession({
-    folder,
+    folder: folderPath,
     kind,
     sessionId,
 }: Readonly<{
@@ -218,8 +235,9 @@ export async function findFolderSession({
     kind: PaneKind;
     sessionId: string;
 }>): Promise<SessionMeta | undefined> {
-    const sessions = await getFolderSessions(folder);
-    return sessions[kind].find((session) => session.id === sessionId);
+    const folder = normalizePath(folderPath);
+    await loadStore();
+    return findVisibleSession(getOrCreateFolderSessions(folder)[kind], sessionId);
 }
 
 function updateFolderSession({
@@ -234,10 +252,11 @@ function updateFolderSession({
     update: (session: Readonly<SessionMeta>) => SessionMeta;
 }>): FolderSessions {
     const sessions = getOrCreateFolderSessions(folder);
+    const user = findRequestUser();
     const updated: FolderSessions = {
         ...sessions,
         [kind]: sessions[kind].map((session) => {
-            return session.id === sessionId && isVisibleToRequestUser(session)
+            return session.id === sessionId && isVisibleToRequestUser(session, user)
                 ? update(session)
                 : session;
         }),
@@ -335,9 +354,10 @@ export async function removeFolderSession({
     const folder = normalizePath(folderPath);
     await loadStore();
     const current = getOrCreateFolderSessions(folder);
+    const user = findRequestUser();
     if (
         !current[kind].some((session) => {
-            return session.id === sessionId && isVisibleToRequestUser(session);
+            return session.id === sessionId && isVisibleToRequestUser(session, user);
         })
     ) {
         return {
@@ -422,9 +442,10 @@ export async function moveFolderSessionScope({
     const folder = normalizePath(folderPath);
     await loadStore();
     const current = getOrCreateFolderSessions(folder);
+    const user = findRequestUser();
     const updated = mapEnumToObject(PaneKind, (kind) => {
         return current[kind].map((session) => {
-            return session.scope === fromScope && isVisibleToRequestUser(session)
+            return session.scope === fromScope && isVisibleToRequestUser(session, user)
                 ? {
                       ...session,
                       scope: toScope,
@@ -457,6 +478,11 @@ export async function renameSessionScopes(renameScope: (scope: string) => string
     }
 }
 
+const knownSessionIdsByList = new WeakMap<
+    ReadonlyArray<Readonly<SessionMeta>>,
+    ReadonlySet<SessionMeta['id']>
+>();
+
 /**
  * Merge live daemon sessions into the stored list so a running PTY can never be missing a tab. The
  * store is authoritative for order and names, but if the two ever diverge — a store write that
@@ -481,22 +507,30 @@ export async function reconcileFolderSessions({
             continue;
         }
         const stored = getOrCreateFolderSessions(folder);
-        const merged = mapEnumToObject(PaneKind, (kind) => {
-            if (!liveSessionIds[kind].length) {
-                return stored[kind];
+        const merged = getEnumValues(PaneKind).reduce((current, kind) => {
+            const liveIds = liveSessionIds[kind];
+            if (!liveIds.length) {
+                return current;
             }
-            const knownIds = new Set(stored[kind].map(({id}) => id));
-            const addedSessions = liveSessionIds[kind]
-                .filter((id) => !knownIds.has(id))
-                .map(createSessionMeta);
+            const knownIds = getOrSetFromMap(knownSessionIdsByList, stored[kind], () => {
+                return new Set(stored[kind].map(({id}) => id));
+            });
+            const addedSessions = filterMap(
+                liveIds,
+                (id) => (knownIds.has(id) ? undefined : createSessionMeta(id)),
+                check.isDefined,
+            );
             return addedSessions.length
-                ? [
-                      ...stored[kind],
-                      ...addedSessions,
-                  ]
-                : stored[kind];
-        });
-        if (getEnumValues(PaneKind).some((kind) => merged[kind].length !== stored[kind].length)) {
+                ? {
+                      ...current,
+                      [kind]: [
+                          ...stored[kind],
+                          ...addedSessions,
+                      ],
+                  }
+                : current;
+        }, stored);
+        if (merged !== stored) {
             writeFolder(folder, merged);
         }
         return filterForRequestUser(merged);
@@ -516,7 +550,10 @@ export async function findOrCreateFirstSession({
 }>) {
     const folder = normalizePath(folderPath);
     await loadStore();
-    const firstId = filterForRequestUser(getOrCreateFolderSessions(folder))[kind][0]?.id;
+    const user = findRequestUser();
+    const firstId = getOrCreateFolderSessions(folder)[kind].find((session) => {
+        return isVisibleToRequestUser(session, user);
+    })?.id;
     if (firstId) {
         return firstId;
     }
@@ -532,7 +569,7 @@ export async function findOrCreateFirstSession({
  * session. With `requireRequestedSession`, a supplied id must match a visible tab.
  */
 export async function resolveSessionId({
-    folder,
+    folder: folderPath,
     kind,
     sessionId,
     requireRequestedSession,
@@ -545,16 +582,18 @@ export async function resolveSessionId({
         requireRequestedSession: boolean;
     }>
 >): Promise<string> {
-    const sessions = await getFolderSessions(folder);
-    const known = sessions[kind];
-    if (sessionId && known.some((session) => session.id === sessionId)) {
+    const folder = normalizePath(folderPath);
+    await loadStore();
+    const known = getOrCreateFolderSessions(folder)[kind];
+    if (sessionId && findVisibleSession(known, sessionId)) {
         return sessionId;
     } else if (sessionId && requireRequestedSession) {
         throw new Error('That terminal tab is no longer available.');
     } else {
+        const user = findRequestUser();
         return (
-            known[0]?.id ||
-            (isVisibleToRequestUser(createSessionMeta(defaultSessionId))
+            known.find((session) => isVisibleToRequestUser(session, user))?.id ||
+            (isVisibleToRequestUser(createSessionMeta(defaultSessionId), user)
                 ? defaultSessionId
                 : await findOrCreateFirstSession({
                       folder,

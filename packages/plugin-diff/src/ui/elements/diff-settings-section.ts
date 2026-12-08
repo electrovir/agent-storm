@@ -6,6 +6,7 @@ export const diffSettingsSection = defineSettingsSection({
     pluginId: diffPaneId,
     name: 'settings',
     label: 'Diff',
+    isPerAccount: true,
     searchTerms: [],
     schemaCardTitle: undefined,
     schemaKeys: [

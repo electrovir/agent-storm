@@ -1,12 +1,19 @@
-import {type PublicUser, UserRole, type UserSettings} from '@agent-storm/common';
-import {PrismaClient} from '@agent-storm/common/src/generated/client.js';
-import {omitObjectKeys, randomString} from '@augment-vir/common';
+import {UserRole, type PublicUser, type UserSettings} from '@agent-storm/common';
+import {PrismaClient, type Prisma} from '@agent-storm/common/src/generated/client.js';
+import {
+    omitObjectKeys,
+    randomString,
+    type MaybePromise,
+    type UnknownObject,
+} from '@augment-vir/common';
 import {applySqliteMigrations, createSqliteWorkerAdapter} from 'agent-storm-util';
 import {doesPasswordMatchHash, hashPassword} from 'auth-vir';
 import {getNowInUtcTimezone, toJsDate} from 'date-vir';
 import {mkdir} from 'node:fs/promises';
 import {dirname} from 'node:path';
+import {checkValidShape} from 'object-shape-tester';
 import {sqliteWorkerPath, usersDatabasePath, usersMigrationsDir} from './file-paths.js';
+import {unknownObjectShape} from './unknown-object-shape.js';
 
 const publicUserSelect = {
     id: true,
@@ -24,6 +31,11 @@ export function normalizeUsername(username: string) {
 /** Thrown for a request the store rejects, with a message the user can act on. */
 export class UserInputError extends Error {
     public override readonly name = 'UserInputError';
+}
+
+function parseSavedSettings(json: string) {
+    const parsed: unknown = JSON.parse(json);
+    return checkValidShape(parsed, unknownObjectShape) ? parsed : {};
 }
 
 function assertValidPassword(password: string) {
@@ -69,6 +81,23 @@ export function createUserStore(database: Readonly<PrismaClient>) {
      */
     const dummyHash = hashPassword(randomString(32));
 
+    async function readActiveAccount<const SelectedFields extends Readonly<Prisma.UserSelect>>(
+        userId: PublicUser['id'],
+        select: SelectedFields,
+    ) {
+        const user = await database.user.findUnique({
+            where: {
+                id: userId,
+                deactivatedAt: null,
+            },
+            select,
+        });
+        if (!user) {
+            throw new UserInputError('That account no longer exists.');
+        }
+        return user;
+    }
+
     async function countActiveAdmins() {
         return await database.user.count({
             where: {
@@ -96,11 +125,14 @@ export function createUserStore(database: Readonly<PrismaClient>) {
     async function insertUser({
         username,
         password,
+        accountSettingsJson,
         ...settings
     }: Readonly<
         UserSettings & {
             username: string;
             password: string;
+            /** The account's own settings, as the `settings` column holds them. */
+            accountSettingsJson?: string | undefined;
         }
     >): Promise<PublicUser> {
         const trimmedUsername = username.trim();
@@ -116,6 +148,7 @@ export function createUserStore(database: Readonly<PrismaClient>) {
                 normalizedUsername,
                 password: await hashPassword(password),
                 role: settings.role,
+                settings: accountSettingsJson || '{}',
             },
             select: publicUserSelect,
         });
@@ -157,6 +190,22 @@ export function createUserStore(database: Readonly<PrismaClient>) {
         );
     }
 
+    /** The first admin account made that is still active, which inherits ownerless records. */
+    async function findOldestActiveAdmin(): Promise<PublicUser | undefined> {
+        return (
+            (await database.user.findFirst({
+                where: {
+                    deactivatedAt: null,
+                    role: UserRole.Admin,
+                },
+                orderBy: {
+                    createdAt: 'asc',
+                },
+                select: publicUserSelect,
+            })) || undefined
+        );
+    }
+
     async function setPassword({
         userId,
         password,
@@ -184,54 +233,56 @@ export function createUserStore(database: Readonly<PrismaClient>) {
         hasActiveUsers,
         findActiveUser,
         setPassword,
-        /** The first admin account made that is still active, which inherits ownerless records. */
-        async findOldestActiveAdmin(): Promise<PublicUser | undefined> {
-            return (
-                (await database.user.findFirst({
-                    where: {
-                        deactivatedAt: null,
-                        role: UserRole.Admin,
-                    },
-                    orderBy: {
-                        createdAt: 'asc',
-                    },
-                    select: publicUserSelect,
-                })) || undefined
-            );
-        },
-        /** The account's Hide Inactive toggle, and when its row last changed in Unix milliseconds. */
-        async readOnlyShowRecent(userId: PublicUser['id']) {
-            const user = await database.user.findFirst({
+        /** Ends every login the account has, on every device. */
+        async resetSessions(userId: PublicUser['id']) {
+            await database.user.update({
                 where: {
                     id: userId,
-                    deactivatedAt: null,
+                },
+                data: {
+                    sessionsResetAt: toJsDate(getNowInUtcTimezone()),
                 },
                 select: {
-                    onlyShowRecent: true,
-                    updatedAt: true,
+                    id: true,
                 },
             });
-            if (!user) {
-                throw new UserInputError('That account no longer exists.');
-            }
-            return {
-                onlyShowRecent: user.onlyShowRecent,
-                updatedAtMs: user.updatedAt.getTime(),
-            };
         },
-        async setOnlyShowRecent({
+        findOldestActiveAdmin,
+        /**
+         * The active account that owns a record: `ownerUserId`'s, or, for an ownerless record, the
+         * oldest active admin's. Undefined when the owner no longer exists.
+         */
+        async findOwner(ownerUserId: string | undefined) {
+            return ownerUserId
+                ? await findActiveUser(ownerUserId satisfies string as PublicUser['id'])
+                : await findOldestActiveAdmin();
+        },
+        /** The settings the account set for itself, without defaults. */
+        async readAccountSettings(userId: PublicUser['id']) {
+            const user = await readActiveAccount(userId, {
+                settings: true,
+            });
+            return parseSavedSettings(user.settings);
+        },
+        async readAccountSettingsRevision(userId: PublicUser['id']) {
+            const user = await readActiveAccount(userId, {
+                updatedAt: true,
+            });
+            return user.updatedAt.getTime();
+        },
+        async writeAccountSettings({
             userId,
-            onlyShowRecent,
+            savedSettings,
         }: Readonly<{
             userId: PublicUser['id'];
-            onlyShowRecent: boolean;
+            savedSettings: Readonly<UnknownObject>;
         }>) {
             await database.user.update({
                 where: {
                     id: userId,
                 },
                 data: {
-                    onlyShowRecent,
+                    settings: JSON.stringify(savedSettings),
                 },
                 select: {
                     id: true,
@@ -240,24 +291,30 @@ export function createUserStore(database: Readonly<PrismaClient>) {
         },
         /** Whether there are accounts and every one of them hides inactive repos. */
         async doAllActiveUsersOnlyShowRecent() {
-            const {_min} = await database.user.aggregate({
+            const users = await database.user.findMany({
                 where: {
                     deactivatedAt: null,
                 },
-                _min: {
-                    onlyShowRecent: true,
+                select: {
+                    settings: true,
                 },
             });
-            return _min.onlyShowRecent ?? false;
+            return (
+                !!users.length &&
+                users.every((user) => parseSavedSettings(user.settings).onlyShowRecent === true)
+            );
         },
         /** The active user a login belongs to, unless their password changed after it started. */
         async findSessionUser({
             userId,
-            sessionStartedAt,
+            readSessionStartedAt,
         }: Readonly<{
             userId: PublicUser['id'];
-            /** Unix milliseconds. */
-            sessionStartedAt: number | undefined;
+            /**
+             * Reads the start time in Unix milliseconds when the account has had its sessions
+             * reset.
+             */
+            readSessionStartedAt: () => MaybePromise<number | undefined>;
         }>): Promise<PublicUser | undefined> {
             const user = await database.user.findFirst({
                 where: {
@@ -271,7 +328,8 @@ export function createUserStore(database: Readonly<PrismaClient>) {
             });
             if (
                 !user ||
-                (user.sessionsResetAt && (sessionStartedAt ?? 0) < user.sessionsResetAt.getTime())
+                (user.sessionsResetAt &&
+                    ((await readSessionStartedAt()) ?? 0) < user.sessionsResetAt.getTime())
             ) {
                 return undefined;
             }
@@ -290,15 +348,30 @@ export function createUserStore(database: Readonly<PrismaClient>) {
                 select: publicUserSelect,
             });
         },
-        async createUser(
-            params: Readonly<
-                UserSettings & {
-                    username: string;
-                    password: string;
-                }
-            >,
-        ) {
-            return await insertUser(params);
+        /** Creates an account that starts with a copy of `settingsSourceUserId`'s own settings. */
+        async createUser({
+            settingsSourceUserId,
+            ...params
+        }: Readonly<
+            UserSettings & {
+                username: string;
+                password: string;
+                settingsSourceUserId: PublicUser['id'];
+            }
+        >) {
+            const source = await database.user.findFirst({
+                where: {
+                    id: settingsSourceUserId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    settings: true,
+                },
+            });
+            return await insertUser({
+                ...params,
+                accountSettingsJson: source?.settings,
+            });
         },
         /** Creates the first account, an admin. Fails once any account exists. */
         async createFirstAdmin({
@@ -427,14 +500,19 @@ const userStoreState: {
     store: undefined,
 };
 
+/** Points {@link getUserStore} at `store`, such as one tests opened on a temp database. */
+export function setUserStore(store: Readonly<UserStore>) {
+    userStoreState.store = Promise.resolve(store);
+}
+
 /** The server's own user store, opened on first use. */
-export async function getUserStore() {
-    userStoreState.store ||= openUsersDatabase().then(createUserStore);
-    try {
-        return await userStoreState.store;
-    } catch (error) {
-        /** Lets the next request try again instead of failing forever. */
-        userStoreState.store = undefined;
-        throw error;
-    }
+export function getUserStore() {
+    userStoreState.store ??= openUsersDatabase()
+        .then(createUserStore)
+        .catch((error: unknown) => {
+            /** Lets the next request try again instead of failing forever. */
+            userStoreState.store = undefined;
+            throw error;
+        });
+    return userStoreState.store;
 }

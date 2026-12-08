@@ -52,7 +52,7 @@ describe(readModelDefaults.name, () => {
     it('reads defaults stored before origins existed', () => {
         assert.deepEquals(
             readModelDefaults({
-                pluginSettings: {
+                accountPluginSettings: {
                     [`${buildPluginId}:model-defaults`]: {
                         global: defaults.global,
                         folders: {},
@@ -69,7 +69,7 @@ describe(readModelDefaults.name, () => {
     it('falls back to no defaults when the stored value is malformed', () => {
         assert.deepEquals(
             readModelDefaults({
-                pluginSettings: {
+                accountPluginSettings: {
                     [`${buildPluginId}:model-defaults`]: {
                         global: 'claude',
                     },

@@ -1,8 +1,8 @@
-import {defaultSettings, type PublicUser} from '@agent-storm/common';
+import {type PublicUser} from '@agent-storm/common';
 import {adoptUnownedActivity} from './folder-activity.js';
 import {adoptOwnerlessSessions} from './sessions.js';
-import {loadSettings, updateSettings} from './settings.js';
-import {getUserStore} from './users-database.js';
+import {adoptOwnerlessSettings} from './settings.js';
+import {adoptOwnerlessUiLayout} from './ui-layout.js';
 
 const firstAdmin: {
     /** Undefined until {@link adoptOwnerlessRecords} has run. */
@@ -33,27 +33,15 @@ export function listenToFirstAdmin(listener: (adminUserId: PublicUser['id']) => 
 }
 
 /**
- * Gives `adminUserId` the folder activity, tabs, and Hide Inactive setting kept without an owner,
- * such as from before accounts existed, then tells every {@link listenToFirstAdmin} listener so
- * plugins adopt their own records. Safe to run again: only what is still ownerless changes.
+ * Gives `adminUserId` the folder activity, tabs, UI layout, and account settings kept without an
+ * owner, such as from before accounts existed, then tells every {@link listenToFirstAdmin} listener
+ * so plugins adopt their own records. Safe to run again: only what is still ownerless changes.
  */
 export async function adoptOwnerlessRecords(adminUserId: PublicUser['id']) {
     adoptUnownedActivity(adminUserId);
     await adoptOwnerlessSessions(adminUserId);
-    if ((await loadSettings().catch(() => undefined))?.onlyShowRecent) {
-        await (
-            await getUserStore()
-        ).setOnlyShowRecent({
-            userId: adminUserId,
-            onlyShowRecent: true,
-        });
-        await updateSettings((settings) => {
-            return {
-                ...settings,
-                onlyShowRecent: defaultSettings.onlyShowRecent,
-            };
-        });
-    }
+    await adoptOwnerlessUiLayout(adminUserId);
+    await adoptOwnerlessSettings(adminUserId);
     firstAdmin.userId = adminUserId;
     const listeners = firstAdmin.listeners;
     firstAdmin.listeners = [];

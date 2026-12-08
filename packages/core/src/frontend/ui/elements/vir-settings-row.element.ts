@@ -1,5 +1,5 @@
 import {type PartialWithUndefined} from '@augment-vir/common';
-import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {css, defineElementEvent, html, type HtmlInterpolation, listen, nothing} from 'element-vir';
 import {
     LucideRotateCcwIcon,
     tooltip,
@@ -46,7 +46,7 @@ export const settingsCardCss = css`
  */
 export const VirSettingsRow = defineAppElement<
     {
-        rowTitle: string;
+        rowTitle: HtmlInterpolation;
     } & PartialWithUndefined<{
         description: string;
         isModified: boolean;

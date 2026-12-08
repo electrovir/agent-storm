@@ -1,6 +1,7 @@
 // cspell:words forgejo, gitea
 
 import {
+    accountSettingKeys,
     checkPathEndpoint,
     defaultSettings,
     ForgeType,
@@ -16,6 +17,7 @@ import {
     defineAppElement,
     fetchApi,
     HourCycle,
+    isAdminLoggedIn,
     localStorageClient,
     readLoginState,
     restoreShortcuts,
@@ -76,6 +78,7 @@ import {
     findSettingsSection,
     groupPluginSettingsSections,
     listSettingsSections,
+    listVisiblePluginSections,
     type SettingsSectionPage,
 } from '../../util/settings-sections.js';
 import {VirSettingsAccount} from './vir-settings-account.element.js';
@@ -408,13 +411,12 @@ export const VirSettingsModal = defineAppElement<{
     `,
     render({inputs, state, updateState, host}) {
         const target = inputs.settingsTarget.value;
-        const sections = listSettingsSections(
-            inputs.context.settingsSections,
-            readLoginState().user?.role,
-        );
+        const role = readLoginState().user?.role;
+        const isAdmin = isAdminLoggedIn();
+        const sections = listSettingsSections(inputs.context.settingsSections, role);
         const pluginGroups = groupPluginSettingsSections({
             plugins: inputs.context.plugins.value.runningPlugins,
-            sections: inputs.context.settingsSections,
+            sections: listVisiblePluginSections(inputs.context.settingsSections, role),
         });
         const isOpen = inputs.isSettingsOpen.value;
         if (isOpen !== state.wasOpen) {
@@ -449,9 +451,13 @@ export const VirSettingsModal = defineAppElement<{
                         return fetchApi(settingsEndpoint, HttpMethod.Get);
                     },
                     write(requestData) {
-                        return fetchApi(settingsEndpoint, HttpMethod.Put, {
-                            requestData,
-                        });
+                        return isAdmin
+                            ? fetchApi(settingsEndpoint, HttpMethod.Put, {
+                                  requestData,
+                              })
+                            : fetchApi(settingsEndpoint, HttpMethod.Patch, {
+                                  requestData: pickObjectKeys(requestData, accountSettingKeys),
+                              });
                     },
                     async onSaved({previous, saved, pending}) {
                         updateState({
@@ -793,35 +799,42 @@ export const VirSettingsModal = defineAppElement<{
                     };
                 }),
                 ...sections.flatMap((section) => {
-                    return section.schemaKeys.map((key): SettingsEntry => {
-                        const schema = settingsJsonSchema.properties[key];
-                        return {
-                            section: section.id,
-                            cardTitle: section.schemaCardTitle,
-                            searchText: [
-                                schema.title,
-                                schema.description,
-                            ],
-                            template: html`
-                                <${VirSettingsSchemaRow.assign({
-                                    schema,
-                                    value: settings[key],
-                                    defaultValue: defaultSettings[key],
-                                    errorMessage:
-                                        key === 'tlsCertPath' ? state.tlsCertPathError : undefined,
-                                })}
-                                    ${listen(VirSettingsSchemaRow.events.valueChange, (event) => {
-                                        changeSettings((current) => {
-                                            return {
-                                                ...current,
-                                                [key]: event.detail,
-                                            };
-                                        });
+                    return section.schemaKeys
+                        .filter((key) => isAdmin || check.isIn(key, accountSettingKeys))
+                        .map((key): SettingsEntry => {
+                            const schema = settingsJsonSchema.properties[key];
+                            return {
+                                section: section.id,
+                                cardTitle: section.schemaCardTitle,
+                                searchText: [
+                                    schema.title,
+                                    schema.description,
+                                ],
+                                template: html`
+                                    <${VirSettingsSchemaRow.assign({
+                                        schema,
+                                        value: settings[key],
+                                        defaultValue: defaultSettings[key],
+                                        errorMessage:
+                                            key === 'tlsCertPath'
+                                                ? state.tlsCertPathError
+                                                : undefined,
                                     })}
-                                ></${VirSettingsSchemaRow}>
-                            `,
-                        };
-                    });
+                                        ${listen(
+                                            VirSettingsSchemaRow.events.valueChange,
+                                            (event) => {
+                                                changeSettings((current) => {
+                                                    return {
+                                                        ...current,
+                                                        [key]: event.detail,
+                                                    };
+                                                });
+                                            },
+                                        )}
+                                    ></${VirSettingsSchemaRow}>
+                                `,
+                            };
+                        });
                 }),
                 ...forgeCards.flatMap((card) => {
                     return card.properties.map(
@@ -862,7 +875,7 @@ export const VirSettingsModal = defineAppElement<{
                         },
                     );
                 }),
-                ...(onboardingStatus?.canStartAtLogin
+                ...(isAdmin && onboardingStatus?.canStartAtLogin
                     ? [
                           {
                               section: SettingsSection.General,
@@ -893,30 +906,36 @@ export const VirSettingsModal = defineAppElement<{
                           } satisfies SettingsEntry,
                       ]
                     : []),
-                {
-                    section: SettingsSection.Maintenance,
-                    cardTitle: undefined,
-                    searchText: [
-                        'Restart PTY daemon',
-                        restartDescription,
-                    ],
-                    template: html`
-                        <${VirSettingsRow.assign({
-                            rowTitle: 'Restart PTY daemon',
-                            description: restartDescription,
-                            errorMessage: state.daemonRestartError,
-                        })}>
-                            <${ViraButton.assign({
-                                text: state.isRestartingDaemon ? 'Restarting...' : 'Restart',
-                                color: ViraColorVariant.Danger,
-                                buttonSize: ViraSize.Small,
-                                isDisabled: state.isRestartingDaemon,
-                            })}
-                                ${listen('click', restartDaemon)}
-                            ></${ViraButton}>
-                        </${VirSettingsRow}>
-                    `,
-                },
+                ...(isAdmin
+                    ? [
+                          {
+                              section: SettingsSection.Maintenance,
+                              cardTitle: undefined,
+                              searchText: [
+                                  'Restart PTY daemon',
+                                  restartDescription,
+                              ],
+                              template: html`
+                                  <${VirSettingsRow.assign({
+                                      rowTitle: 'Restart PTY daemon',
+                                      description: restartDescription,
+                                      errorMessage: state.daemonRestartError,
+                                  })}>
+                                      <${ViraButton.assign({
+                                          text: state.isRestartingDaemon
+                                              ? 'Restarting...'
+                                              : 'Restart',
+                                          color: ViraColorVariant.Danger,
+                                          buttonSize: ViraSize.Small,
+                                          isDisabled: state.isRestartingDaemon,
+                                      })}
+                                          ${listen('click', restartDaemon)}
+                                      ></${ViraButton}>
+                                  </${VirSettingsRow}>
+                              `,
+                          } satisfies SettingsEntry,
+                      ]
+                    : []),
             ];
         }
 
@@ -1014,21 +1033,25 @@ export const VirSettingsModal = defineAppElement<{
                 /** Plugins' folder defaults go beside the core ones, above the per-folder overrides. */
                 return html`
                     ${renderEntries(entries)} ${hosted}
-                    <${VirSettingsFolders.assign({
-                        settings,
-                        folderInfo: inputs.context.folderData.value.folderInfo,
-                        folder: target.folder,
-                    })}
-                        ${listen(VirSettingsFolders.events.settingsChange, (event) => {
-                            changeSettings(event.detail);
-                        })}
-                        ${listen(VirSettingsFolders.events.folderSelect, (event) => {
-                            inputs.settingsTarget.setValue({
-                                section: SettingsSection.Folders,
-                                folder: event.detail,
-                            });
-                        })}
-                    ></${VirSettingsFolders}>
+                    ${isAdmin
+                        ? html`
+                              <${VirSettingsFolders.assign({
+                                  settings,
+                                  folderInfo: inputs.context.folderData.value.folderInfo,
+                                  folder: target.folder,
+                              })}
+                                  ${listen(VirSettingsFolders.events.settingsChange, (event) => {
+                                      changeSettings(event.detail);
+                                  })}
+                                  ${listen(VirSettingsFolders.events.folderSelect, (event) => {
+                                      inputs.settingsTarget.setValue({
+                                          section: SettingsSection.Folders,
+                                          folder: event.detail,
+                                      });
+                                  })}
+                              ></${VirSettingsFolders}>
+                          `
+                        : nothing}
                 `;
             },
             [SettingsSection.Notifications]({settings, hosted}) {

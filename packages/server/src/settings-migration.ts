@@ -23,7 +23,8 @@ import {
     legacyReviewConfigPath,
     settingsJsonPath,
 } from './file-paths.js';
-import {findSettingsPath, parseSettings, saveSettings, unknownObjectShape} from './settings.js';
+import {findSettingsPath, parseSettings, saveSettings} from './settings.js';
+import {unknownObjectShape} from './unknown-object-shape.js';
 
 /**
  * Keys that older builds wrote at the top level of the config, before they moved to

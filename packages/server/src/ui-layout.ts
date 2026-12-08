@@ -2,6 +2,7 @@ import {
     sharedTabLayoutShape,
     tabSelectionShape,
     toPaneGroupKey,
+    type PublicUser,
     type SharedTabLayout,
     type TabSelection,
     type UiLayout,
@@ -15,12 +16,12 @@ import {
     wrapInTry,
     type PartialWithUndefined,
 } from '@augment-vir/common';
-import {readFileOrUndefined, writeFileAtomically} from 'agent-storm-util';
+import {hasErrorCode, readFileOrUndefined, writeFileAtomically} from 'agent-storm-util';
 import {createHash} from 'node:crypto';
-import {readdir, rm, stat} from 'node:fs/promises';
-import {basename, join} from 'node:path';
+import {mkdir, readdir, rename, rm, stat} from 'node:fs/promises';
+import {basename, dirname, join} from 'node:path';
 import {defineShape, optionalShape, parseJsonWithShape, recordShape} from 'object-shape-tester';
-import {folderStatesDir, uiLayoutPath} from './file-paths.js';
+import {getUiLayoutPaths, uiLayoutsDir} from './file-paths.js';
 
 const appLayoutShape = defineShape({
     mainTabOrder: [''],
@@ -74,9 +75,12 @@ export function readUiLayoutRevision() {
 
 /** A pane group's UI state lives in its own directory, so deleting it deletes just that. */
 function toFolderStateDir({
+    statesDir,
     folder,
     scope,
 }: Readonly<{
+    /** The account's `folderStatesDir` from {@link getUiLayoutPaths}. */
+    statesDir: string;
     folder: string;
     scope?: string | undefined;
 }>) {
@@ -89,7 +93,7 @@ function toFolderStateDir({
         )
         .digest('hex')
         .slice(0, 12);
-    return join(folderStatesDir, `${basename(folder)}-${hash}`);
+    return join(statesDir, `${basename(folder)}-${hash}`);
 }
 
 async function doesPathExist(path: string) {
@@ -106,23 +110,48 @@ async function readFolderState(stateDir: string) {
           });
 }
 
-async function writeFolderState(state: Readonly<typeof folderStateShape.runtimeType>) {
+async function writeFolderState({
+    statesDir,
+    state,
+}: Readonly<{
+    statesDir: string;
+    state: Readonly<typeof folderStateShape.runtimeType>;
+}>) {
     await writeFileAtomically({
-        path: join(toFolderStateDir(state), folderStateFileName),
+        path: join(
+            toFolderStateDir({
+                ...state,
+                statesDir,
+            }),
+            folderStateFileName,
+        ),
         contents: JSON.stringify(state, undefined, 4),
     });
 }
 
-async function readFolderStates() {
-    const dirNames = await readdir(folderStatesDir).catch((): string[] => []);
+async function readFolderStates(statesDir: string) {
+    const dirNames = await readdir(statesDir).catch((): string[] => []);
     const states = await Promise.all(
-        dirNames.map((dirName) => readFolderState(join(folderStatesDir, dirName))),
+        dirNames.map((dirName) => readFolderState(join(statesDir, dirName))),
     );
     return states.filter((state) => state != undefined);
 }
 
-export async function readAppLayout() {
-    const contents = await readFileOrUndefined(uiLayoutPath);
+/**
+ * Every account's directory of folder states, and the one kept from before accounts existed, for
+ * changes that follow a folder rather than an account.
+ */
+async function listFolderStatesDirs() {
+    const userIds = await readdir(uiLayoutsDir).catch((): string[] => []);
+    return [
+        undefined,
+        ...userIds,
+    ].map((userId) => getUiLayoutPaths(userId).folderStatesDir);
+}
+
+/** Undefined `userId` reads the layout kept from before accounts existed. */
+export async function readAppLayout(userId: PublicUser['id'] | undefined) {
+    const contents = await readFileOrUndefined(getUiLayoutPaths(userId).appLayoutPath);
     const appLayout =
         contents == undefined ? undefined : parseJsonWithShape(contents, appLayoutShape);
     return {
@@ -136,38 +165,37 @@ export async function readAppLayout() {
 const uiLayoutWriteQueue = new PromiseQueue();
 
 /**
- * Concurrent loads share one read, and a write discards it so no load started before the write
- * returns the layout from before it.
+ * Each account's in-flight read. Concurrent loads share one read, and a write discards them all so
+ * no load started before the write returns the layout from before it.
  */
-const uiLayoutReadState: {pending: Promise<UiLayout> | undefined} = {
-    pending: undefined,
-};
+const pendingUiLayoutReads = new Map<PublicUser['id'], Promise<UiLayout>>();
 
-/** A missing app layout file is the default layout. A malformed one throws. */
-export async function loadUiLayout(): Promise<UiLayout> {
+/** An account's layout. A missing app layout file is the default layout. A malformed one throws. */
+export async function loadUiLayout(userId: PublicUser['id']): Promise<UiLayout> {
+    const pending = pendingUiLayoutReads.get(userId);
     if (uiLayoutWriteQueue.size) {
-        return await readUiLayout();
-    } else if (uiLayoutReadState.pending) {
-        return await uiLayoutReadState.pending;
+        return await readUiLayout(userId);
+    } else if (pending) {
+        return await pending;
     }
-    const reading = readUiLayout();
-    uiLayoutReadState.pending = reading;
+    const reading = readUiLayout(userId);
+    pendingUiLayoutReads.set(userId, reading);
     try {
         return await reading;
     } finally {
-        if (uiLayoutReadState.pending === reading) {
-            uiLayoutReadState.pending = undefined;
+        if (pendingUiLayoutReads.get(userId) === reading) {
+            pendingUiLayoutReads.delete(userId);
         }
     }
 }
 
-async function readUiLayout() {
+async function readUiLayout(userId: PublicUser['id']) {
     const [
         appLayout,
         folderStates,
     ] = await Promise.all([
-        readAppLayout(),
-        readFolderStates(),
+        readAppLayout(userId),
+        readFolderStates(getUiLayoutPaths(userId).folderStatesDir),
     ]);
     return {
         tabLayouts: typedObjectFromEntries(
@@ -196,7 +224,7 @@ async function readUiLayout() {
 
 async function changeUiLayout(change: () => Promise<void>) {
     await uiLayoutWriteQueue.add(async () => {
-        uiLayoutReadState.pending = undefined;
+        pendingUiLayoutReads.clear();
         await change();
         revision.value++;
     });
@@ -204,6 +232,7 @@ async function changeUiLayout(change: () => Promise<void>) {
 
 /** Saves whichever of `layout` and `selection` is given, keeping the other as stored. */
 export async function saveTabLayout({
+    userId,
     folder,
     scope,
     layout,
@@ -214,6 +243,7 @@ export async function saveTabLayout({
         layout: Readonly<SharedTabLayout>;
         selection: Readonly<TabSelection>;
     }> & {
+        userId: PublicUser['id'];
         folder: string;
     }
 >) {
@@ -222,36 +252,46 @@ export async function saveTabLayout({
         if (!(await doesPathExist(folder))) {
             return;
         }
-        const stateDir = toFolderStateDir({
-            folder,
-            scope,
-        });
-        const existing = await readFolderState(stateDir);
+        const statesDir = getUiLayoutPaths(userId).folderStatesDir;
+        const existing = await readFolderState(
+            toFolderStateDir({
+                statesDir,
+                folder,
+                scope,
+            }),
+        );
         const tabLayout = layout || existing?.tabLayout;
         /** A selection means nothing without the layout it selects in. */
         if (!tabLayout) {
             return;
         }
         await writeFolderState({
-            folder,
-            scope: scope || undefined,
-            tabLayout,
-            tabSelection: selection || existing?.tabSelection,
+            statesDir,
+            state: {
+                folder,
+                scope: scope || undefined,
+                tabLayout,
+                tabSelection: selection || existing?.tabSelection,
+            },
         });
     });
-    return await loadUiLayout();
+    return await loadUiLayout(userId);
 }
 
-/** Rewrites the app layout file with `change`'s fields replacing the stored ones. */
+/**
+ * Rewrites an account's app layout file with `change`'s fields replacing the stored ones. Undefined
+ * `userId` changes the layout kept from before accounts existed.
+ */
 export async function changeAppLayout(
+    userId: PublicUser['id'] | undefined,
     change: (
         existing: Readonly<Awaited<ReturnType<typeof readAppLayout>>>,
     ) => Partial<typeof appLayoutShape.runtimeType>,
 ) {
     await changeUiLayout(async () => {
-        const existing = await readAppLayout();
+        const existing = await readAppLayout(userId);
         await writeFileAtomically({
-            path: uiLayoutPath,
+            path: getUiLayoutPaths(userId).appLayoutPath,
             contents: JSON.stringify(
                 {
                     ...existing,
@@ -262,20 +302,22 @@ export async function changeAppLayout(
             ),
         });
     });
-    return await loadUiLayout();
 }
 
 /** Saves whichever of `order` and `enabledActivities` is given, keeping the other as stored. */
 export async function saveActivityBar({
+    userId,
     order,
     enabledActivities,
 }: Readonly<
     PartialWithUndefined<{
         order: ReadonlyArray<string>;
         enabledActivities: Readonly<Record<string, boolean>>;
-    }>
+    }> & {
+        userId: PublicUser['id'];
+    }
 >) {
-    return await changeAppLayout((existing) => {
+    await changeAppLayout(userId, (existing) => {
         return {
             mainTabOrder: [
                 ...(order || existing.mainTabOrder),
@@ -285,17 +327,20 @@ export async function saveActivityBar({
             },
         };
     });
+    return await loadUiLayout(userId);
 }
 
 /** An empty `value` removes `key`'s entry. */
 export async function saveRememberedSelection({
+    userId,
     key,
     value,
 }: Readonly<{
+    userId: PublicUser['id'];
     key: string;
     value: string;
 }>) {
-    return await changeAppLayout((existing) => {
+    await changeAppLayout(userId, (existing) => {
         return {
             rememberedSelections: value
                 ? {
@@ -307,25 +352,39 @@ export async function saveRememberedSelection({
                   ]),
         };
     });
+    return await loadUiLayout(userId);
 }
 
-/** Deletes the state of the folder's own pane group and of every scoped one in it. */
+/**
+ * Deletes, in every account's layout, the state of the folder's own pane group and of every scoped
+ * one in it.
+ */
 export async function deleteFolderState(folder: string) {
     await changeUiLayout(async () => {
-        const scopedStates = (await readFolderStates()).filter((state) => {
-            return state.folder === folder;
-        });
         await Promise.all(
-            [
-                {
-                    folder,
-                },
-                ...scopedStates,
-            ].map(async (state) => {
-                await rm(toFolderStateDir(state), {
-                    recursive: true,
-                    force: true,
+            (await listFolderStatesDirs()).map(async (statesDir) => {
+                const scopedStates = (await readFolderStates(statesDir)).filter((state) => {
+                    return state.folder === folder;
                 });
+                await Promise.all(
+                    [
+                        {
+                            folder,
+                        },
+                        ...scopedStates,
+                    ].map(async (state) => {
+                        await rm(
+                            toFolderStateDir({
+                                ...state,
+                                statesDir,
+                            }),
+                            {
+                                recursive: true,
+                                force: true,
+                            },
+                        );
+                    }),
+                );
             }),
         );
     });
@@ -333,7 +392,11 @@ export async function deleteFolderState(folder: string) {
 
 /** Deletes the state of folders that are gone, such as ones deleted while the server was down. */
 export async function pruneFolderStates() {
-    const states = removeDuplicates(await readFolderStates(), ({folder}) => folder);
+    const statesDirs = await listFolderStatesDirs();
+    const states = removeDuplicates(
+        (await Promise.all(statesDirs.map(readFolderStates))).flat(),
+        ({folder}) => folder,
+    );
     await Promise.all(
         states.map(async ({folder}) => {
             if (!(await doesPathExist(folder))) {
@@ -349,29 +412,41 @@ export async function pruneFolderStates() {
  */
 export async function renameFolderStateScopes(renameScope: (scope: string) => string) {
     await changeUiLayout(async () => {
-        const states = await readFolderStates();
         await Promise.all(
-            states.map(async (state) => {
-                const scope = state.scope && renameScope(state.scope);
-                if (scope === state.scope) {
-                    return;
-                }
-                await writeFolderState({
-                    ...state,
-                    scope,
-                });
-                await rm(toFolderStateDir(state), {
-                    recursive: true,
-                    force: true,
-                });
+            (await listFolderStatesDirs()).map(async (statesDir) => {
+                await Promise.all(
+                    (await readFolderStates(statesDir)).map(async (state) => {
+                        const scope = state.scope && renameScope(state.scope);
+                        if (scope === state.scope) {
+                            return;
+                        }
+                        await writeFolderState({
+                            statesDir,
+                            state: {
+                                ...state,
+                                scope,
+                            },
+                        });
+                        await rm(
+                            toFolderStateDir({
+                                ...state,
+                                statesDir,
+                            }),
+                            {
+                                recursive: true,
+                                force: true,
+                            },
+                        );
+                    }),
+                );
             }),
         );
     });
 }
 
 /**
- * Moves the state of the folder's own pane group to the pane group `scope`, as `changeLayout`
- * changes it. Undefined from `changeLayout` drops the state instead.
+ * Moves the state of the folder's own pane group to the pane group `scope` in every account's
+ * layout, as `changeLayout` changes it. Undefined from `changeLayout` drops the state instead.
  */
 export async function moveFolderState({
     folder,
@@ -383,26 +458,76 @@ export async function moveFolderState({
     changeLayout(state: Readonly<PaneGroupState>): PaneGroupState | undefined;
 }>) {
     await changeUiLayout(async () => {
-        const stateDir = toFolderStateDir({
-            folder,
-        });
-        const state = await readFolderState(stateDir);
-        const changed =
-            state &&
-            changeLayout({
-                tabLayout: state.tabLayout,
-                tabSelection: state.tabSelection,
-            });
-        if (changed) {
-            await writeFolderState({
-                ...changed,
-                folder,
-                scope,
-            });
-        }
-        await rm(stateDir, {
+        await Promise.all(
+            (await listFolderStatesDirs()).map(async (statesDir) => {
+                const stateDir = toFolderStateDir({
+                    statesDir,
+                    folder,
+                });
+                const state = await readFolderState(stateDir);
+                const changed =
+                    state &&
+                    changeLayout({
+                        tabLayout: state.tabLayout,
+                        tabSelection: state.tabSelection,
+                    });
+                if (changed) {
+                    await writeFolderState({
+                        statesDir,
+                        state: {
+                            ...changed,
+                            folder,
+                            scope,
+                        },
+                    });
+                }
+                await rm(stateDir, {
+                    recursive: true,
+                    force: true,
+                });
+            }),
+        );
+    });
+}
+
+/**
+ * Gives `adminUserId` the layout kept from before accounts existed, each file of it only when they
+ * have none of their own. Safe to run again.
+ */
+export async function adoptOwnerlessUiLayout(adminUserId: PublicUser['id']) {
+    const ownerless = getUiLayoutPaths(undefined);
+    const adopted = getUiLayoutPaths(adminUserId);
+    await changeUiLayout(async () => {
+        await mkdir(dirname(adopted.appLayoutPath), {
             recursive: true,
-            force: true,
         });
+        await Promise.all(
+            (
+                [
+                    [
+                        ownerless.appLayoutPath,
+                        adopted.appLayoutPath,
+                    ],
+                    [
+                        ownerless.folderStatesDir,
+                        adopted.folderStatesDir,
+                    ],
+                ] as const
+            ).map(
+                async ([
+                    from,
+                    to,
+                ]) => {
+                    if (await doesPathExist(to)) {
+                        return;
+                    }
+                    await rename(from, to).catch((error: unknown) => {
+                        if (!hasErrorCode(error, 'ENOENT')) {
+                            throw error;
+                        }
+                    });
+                },
+            ),
+        );
     });
 }

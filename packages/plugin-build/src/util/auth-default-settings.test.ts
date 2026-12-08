@@ -208,13 +208,19 @@ describe(filterUsableAuthMethods.name, () => {
             ],
         },
         {
+            id: 'disabled',
+            kind: AuthMethodKind.ClaudeApiKey,
+            scopes: undefined,
+            isDisabled: true,
+        },
+        {
             id: 'codex',
             kind: AuthMethodKind.CodexApiKey,
             scopes: undefined,
         },
     ];
 
-    it("keeps the provider's methods allowed in the scope, or all of them without one", () => {
+    it("keeps the provider's enabled methods allowed in the scope, or all of them without one", () => {
         assert.deepEquals(
             [
                 AuthScope.Build,
@@ -239,6 +245,20 @@ describe(filterUsableAuthMethods.name, () => {
                     'everywhere',
                     'bots-only',
                 ],
+            ],
+        );
+    });
+    it('keeps disabled ones when asked', () => {
+        assert.deepEquals(
+            filterUsableAuthMethods({
+                authMethods,
+                provider: AiProvider.Claude,
+                scope: AuthScope.Build,
+                includesDisabled: true,
+            }).map(({id}) => id),
+            [
+                'everywhere',
+                'disabled',
             ],
         );
     });
@@ -296,6 +316,28 @@ describe(findLoginAuthMethod.name, () => {
                 'backup',
                 undefined,
             ],
+        );
+    });
+    it('stays on a spent plan whose fallback is disabled', () => {
+        assert.strictEquals(
+            findLoginAuthMethod({
+                candidateIds: [
+                    'team',
+                ],
+                authMethods: filterUsableAuthMethods({
+                    authMethods: authMethods.map((authMethod) => {
+                        return {
+                            ...authMethod,
+                            kind: AuthMethodKind.ClaudePlan,
+                            scopes: undefined,
+                            isDisabled: authMethod.id === 'backup',
+                        };
+                    }),
+                    provider: AiProvider.Claude,
+                    scope: undefined,
+                }),
+            })?.id,
+            'team',
         );
     });
 });

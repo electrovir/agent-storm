@@ -1,6 +1,7 @@
 import {
+    accountSettingKeys,
+    accountSettingsShape,
     defaultSettings,
-    settingsPatchKeys,
     settingsShape,
     terminalPluginId,
     type PublicUser,
@@ -22,28 +23,22 @@ import {
     type UnknownObject,
 } from '@augment-vir/common';
 import {type EndpointRequestType, type HttpMethod} from '@rest-vir/api';
-import {normalizePath, userDataDir, writeFileAtomically} from 'agent-storm-util';
+import {
+    createSingleFlight,
+    normalizePath,
+    userDataDir,
+    writeFileAtomically,
+} from 'agent-storm-util';
 import {findConfigFile, parseConfigContents} from 'config-vir';
+import {type BigIntStats} from 'node:fs';
 import {mkdir, rename, stat} from 'node:fs/promises';
 import {join} from 'node:path';
-import {
-    assertValidShape,
-    checkValidShape,
-    defineShape,
-    recordShape,
-    unknownShape,
-} from 'object-shape-tester';
+import {assertValidShape, checkValidShape} from 'object-shape-tester';
 import {configBackupDir, settingsJsonPath} from './file-paths.js';
 import {createQueuedFile} from './queued-file.js';
+import {findRequestUser} from './request-user.js';
+import {unknownObjectShape} from './unknown-object-shape.js';
 import {getUserStore} from './users-database.js';
-
-/** Any plain JSON-style object, whatever it holds. */
-export const unknownObjectShape = defineShape(
-    recordShape({
-        keys: '',
-        values: unknownShape(),
-    }),
-);
 
 /**
  * Moves the top-level `terminalClickableLinks` to the terminal plugin's `clickableLinks` setting. A
@@ -82,15 +77,23 @@ const settingsPathCache: {
     current: undefined,
 };
 
+const settingsPathRead = createSingleFlight(async () => {
+    const directory = await stat(userDataDir, {
+        bigint: true,
+    }).catch(() => undefined);
+    return await findSettingsPathForDirectory(directory);
+});
+
 /**
  * The user's settings file, whichever format it's in. Undefined when there's none, and throws when
  * there's more than one. The path is reused until the data folder's entries change, so a settings
  * file's contents are never cached here.
  */
-export async function findSettingsPath() {
-    const directory = await stat(userDataDir, {
-        bigint: true,
-    }).catch(() => undefined);
+export function findSettingsPath() {
+    return settingsPathRead.run();
+}
+
+function findSettingsPathForDirectory(directory: Readonly<BigIntStats> | undefined) {
     const directoryRevision = directory?.isDirectory()
         ? `${directory.dev}:${directory.ino}:${directory.mtimeNs}:${directory.ctimeNs}`
         : undefined;
@@ -103,28 +106,30 @@ export async function findSettingsPath() {
         baseName: 'settings',
     });
     if (directoryRevision == undefined) {
-        return await pathRead;
+        return pathRead;
     }
     const pending = {
         directoryRevision,
-        path: pathRead,
+        path: pathRead.then(
+            (path) => {
+                if (settingsPathCache.current === pending) {
+                    settingsPathCache.current = {
+                        directoryRevision,
+                        path,
+                    };
+                }
+                return path;
+            },
+            (error: unknown) => {
+                if (settingsPathCache.current === pending) {
+                    settingsPathCache.current = undefined;
+                }
+                throw error;
+            },
+        ),
     };
     settingsPathCache.current = pending;
-    try {
-        const path = await pathRead;
-        if (settingsPathCache.current === pending) {
-            settingsPathCache.current = {
-                directoryRevision,
-                path,
-            };
-        }
-        return path;
-    } catch (error) {
-        if (settingsPathCache.current === pending) {
-            settingsPathCache.current = undefined;
-        }
-        throw error;
-    }
+    return pending.path;
 }
 
 /**
@@ -166,38 +171,36 @@ export function stripSettingsDefaults({
     settings: Readonly<UnknownObject>;
 }>): UnknownObject {
     return typedObjectFromEntries(
-        getObjectTypedEntries(settings).flatMap(
+        filterMap(
+            getObjectTypedEntries(settings),
             ([
                 key,
                 value,
             ]) => {
                 const defaultValue = defaults[key];
                 if (check.deepEquals(value, defaultValue)) {
-                    return [];
+                    return undefined;
                 } else if (
                     !checkValidShape(defaultValue, unknownObjectShape) ||
                     !checkValidShape(value, unknownObjectShape)
                 ) {
                     return [
-                        [
-                            key,
-                            value,
-                        ],
-                    ];
+                        key,
+                        value,
+                    ] as const;
                 }
                 const stripped = stripSettingsDefaults({
                     defaults: defaultValue,
                     settings: value,
                 });
                 return getObjectTypedKeys(stripped).length
-                    ? [
-                          [
-                              key,
-                              stripped,
-                          ],
-                      ]
-                    : [];
+                    ? ([
+                          key,
+                          stripped,
+                      ] as const)
+                    : undefined;
             },
+            check.isDefined,
         ),
     );
 }
@@ -234,10 +237,23 @@ function normalizeSettings(settings: Readonly<Settings>): Settings {
     };
 }
 
+const settingsRevisionRead = createSingleFlight(() => {
+    return findSettingsPath().then(
+        (settingsPath) => {
+            return settingsPath
+                ? stat(settingsPath).then(
+                      ({mtimeMs}) => mtimeMs || 0,
+                      () => 0,
+                  )
+                : 0;
+        },
+        () => 0,
+    );
+});
+
 /** Changes whenever the settings file does. 0 while there's no settings file. */
-export async function readSettingsRevision() {
-    const settingsPath = await findSettingsPath().catch(() => undefined);
-    return (settingsPath && (await stat(settingsPath).catch(() => undefined))?.mtimeMs) || 0;
+export function readSettingsRevision() {
+    return settingsRevisionRead.run();
 }
 
 /**
@@ -280,6 +296,8 @@ export async function loadSettings(): Promise<Settings> {
     });
 }
 
+const userSettingsFileRead = createSingleFlight(loadSettings);
+
 /**
  * Always writes `settings.json`, atomically: a non-atomic write leaves a brief empty-file window,
  * and a concurrent {@link loadSettings} that reads it would throw instead of seeing the previous
@@ -287,6 +305,8 @@ export async function loadSettings(): Promise<Settings> {
  */
 async function writeSettings(settings: Readonly<Settings>): Promise<void> {
     const normalized = normalizeSettings(settings);
+    settingsPathRead.discard();
+    userSettingsFileRead.discard();
     try {
         const existingPath = await findSettingsPath().catch(() => undefined);
         await writeFileAtomically({
@@ -316,6 +336,11 @@ async function writeSettings(settings: Readonly<Settings>): Promise<void> {
     } catch (error) {
         log.warning(`Failed to save settings: ${String(error)}`);
         throw error;
+    } finally {
+        /** Reads that started while the write ran may hold the pre-write contents. */
+        settingsPathRead.discard();
+        settingsRevisionRead.discard();
+        userSettingsFileRead.discard();
     }
 }
 
@@ -335,27 +360,89 @@ export const saveSettings = settingsFile.save;
  */
 export const updateSettings = settingsFile.update;
 
+const accountSettingsDefaults = pickObjectKeys(defaultSettings, accountSettingKeys);
+
+/** Plugin settings the settings file held before each account had its own. */
+const legacyAccountPluginSettingKeys = [
+    'build:model-defaults',
+    'build:auth-defaults',
+];
+
+async function loadAccountSettings(userId: PublicUser['id']) {
+    const savedSettings = await (await getUserStore()).readAccountSettings(userId);
+    const settings = withSettingsDefaults({
+        defaults: accountSettingsDefaults,
+        saved: savedSettings,
+    });
+    assertValidShape(settings, accountSettingsShape, {}, `Account ${userId} has invalid settings.`);
+    return settings;
+}
+
+const accountSettingsWrites: {
+    /** Settles once every queued account settings write has. */
+    last: Promise<unknown>;
+} = {
+    last: Promise.resolve(),
+};
+
 /**
- * {@link loadSettings}, with the account's own `onlyShowRecent`, which the settings file never
- * holds.
+ * Load, modify, and save the account's settings as one queued step, so concurrent changes can't
+ * overwrite each other.
  */
-export async function loadUserSettings(userId: PublicUser['id']): Promise<Settings> {
+function updateAccountSettings({
+    userId,
+    update,
+}: Readonly<{
+    userId: PublicUser['id'];
+    update: (savedSettings: Readonly<UnknownObject>) => UnknownObject;
+}>) {
+    const write = accountSettingsWrites.last
+        .catch(() => undefined)
+        .then(async () => {
+            const userStore = await getUserStore();
+            await userStore.writeAccountSettings({
+                userId,
+                savedSettings: stripSettingsDefaults({
+                    defaults: accountSettingsDefaults,
+                    settings: update(await userStore.readAccountSettings(userId)),
+                }),
+            });
+        });
+    accountSettingsWrites.last = write;
+    return write;
+}
+
+/**
+ * {@link loadSettings}, with the account's own value for each of `accountSettingKeys`, which the
+ * settings file never holds. Without an account, just {@link loadSettings}.
+ */
+export async function loadUserSettings(userId: PublicUser['id'] | undefined): Promise<Settings> {
     const [
         settings,
-        account,
+        accountSettings,
     ] = await Promise.all([
-        loadSettings(),
-        getUserStore().then((userStore) => userStore.readOnlyShowRecent(userId)),
+        userSettingsFileRead.run(),
+        userId ? loadAccountSettings(userId) : undefined,
     ]);
     return {
         ...settings,
-        onlyShowRecent: account.onlyShowRecent,
+        ...accountSettings,
     };
 }
 
 /**
- * {@link saveSettings}, except `onlyShowRecent` is saved to the account and left out of the settings
- * file. Settings without `onlyShowRecent` leave the account's value as it is.
+ * {@link loadUserSettings} for the request's user, or, for the app's own work, for the admin who
+ * inherits ownerless records.
+ */
+export async function loadRequestUserSettings() {
+    return await loadUserSettings(
+        findRequestUser()?.id || (await (await getUserStore()).findOldestActiveAdmin())?.id,
+    );
+}
+
+/**
+ * {@link saveSettings}, except each of `accountSettingKeys` is saved to the account and left out of
+ * the settings file.
  */
 export async function saveUserSettings({
     userId,
@@ -364,17 +451,18 @@ export async function saveUserSettings({
     userId: PublicUser['id'];
     settings: Readonly<Settings>;
 }>) {
-    if (settings.onlyShowRecent != undefined) {
-        await (
-            await getUserStore()
-        ).setOnlyShowRecent({
-            userId,
-            onlyShowRecent: settings.onlyShowRecent,
-        });
-    }
+    await updateAccountSettings({
+        userId,
+        update(savedSettings) {
+            return {
+                ...savedSettings,
+                ...pickObjectKeys(settings, accountSettingKeys),
+            };
+        },
+    });
     await saveSettings({
         ...settings,
-        onlyShowRecent: defaultSettings.onlyShowRecent,
+        ...accountSettingsDefaults,
     });
 }
 
@@ -382,19 +470,20 @@ export async function saveUserSettings({
 export async function readSettingsRevisions(userId: PublicUser['id'] | undefined) {
     const [
         settingsRevision,
-        account,
+        accountSettingsRevision,
     ] = await Promise.all([
         readSettingsRevision(),
         userId
-            ? getUserStore().then((userStore) => userStore.readOnlyShowRecent(userId))
-            : undefined,
+            ? getUserStore().then((userStore) => userStore.readAccountSettingsRevision(userId))
+            : 0,
     ]);
     return {
         settingsRevision,
-        accountSettingsRevision: account?.updatedAtMs ?? 0,
+        accountSettingsRevision,
     };
 }
 
+/** Changes only the account's own settings. */
 export async function patchUserSettings({
     userId,
     patch,
@@ -402,27 +491,57 @@ export async function patchUserSettings({
     userId: PublicUser['id'];
     patch: Readonly<EndpointRequestType<typeof settingsEndpoint, typeof HttpMethod.Patch>>;
 }>) {
-    const {onlyShowRecent, ...settingsChanges} = pickObjectKeys(patch, settingsPatchKeys);
-    const settings = getObjectTypedKeys(settingsChanges).length
-        ? await updateSettings((current) => {
-              return {
-                  ...current,
-                  ...settingsChanges,
-              };
-          })
-        : await loadSettings();
+    await updateAccountSettings({
+        userId,
+        update(savedSettings) {
+            return {
+                ...savedSettings,
+                ...pickObjectKeys(patch, accountSettingKeys),
+            };
+        },
+    });
+    return await loadUserSettings(userId);
+}
+
+/**
+ * Moves the account settings the settings file still holds, such as from before accounts existed,
+ * to `adminUserId`'s account. A value the account already has wins.
+ */
+export async function adoptOwnerlessSettings(adminUserId: PublicUser['id']) {
+    const settings = await loadSettings().catch(() => undefined);
     if (!settings) {
-        throw new Error('Could not read settings to apply the changes.');
+        return;
     }
-    const userStore = await getUserStore();
-    if (onlyShowRecent != undefined) {
-        await userStore.setOnlyShowRecent({
-            userId,
-            onlyShowRecent,
-        });
+    const ownerless = stripSettingsDefaults({
+        defaults: accountSettingsDefaults,
+        settings: {
+            ...pickObjectKeys(settings, accountSettingKeys),
+            accountPluginSettings: {
+                ...settings.accountPluginSettings,
+                ...pickObjectKeys(settings.pluginSettings ?? {}, legacyAccountPluginSettingKeys),
+            },
+        },
+    });
+    if (!getObjectTypedKeys(ownerless).length) {
+        return;
     }
-    return {
-        ...settings,
-        onlyShowRecent: (await userStore.readOnlyShowRecent(userId)).onlyShowRecent,
-    };
+    await updateAccountSettings({
+        userId: adminUserId,
+        update(savedSettings) {
+            return withSettingsDefaults({
+                defaults: ownerless,
+                saved: savedSettings,
+            });
+        },
+    });
+    await updateSettings((current) => {
+        return {
+            ...current,
+            ...accountSettingsDefaults,
+            pluginSettings: omitObjectKeys(
+                current.pluginSettings ?? {},
+                legacyAccountPluginSettingKeys,
+            ),
+        };
+    });
 }

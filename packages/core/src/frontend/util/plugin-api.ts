@@ -69,6 +69,11 @@ export type SettingsSectionContribution<Details = undefined> = Readonly<{
 }> &
     PartialWithUndefined<{
         /**
+         * The section only changes settings each account owns, so a member sees it too. Omitted,
+         * only an admin does.
+         */
+        isPerAccount: boolean;
+        /**
          * Shows the section below that core page's own settings instead of in the Plugins section.
          * That page's "Restore defaults" button ignores the section's `defaults`.
          */
@@ -638,8 +643,9 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
             }>,
         ): PaneAttention | undefined;
         /**
-         * Runs when the user closes the tab from its menu. Returning false keeps the tab open, such
-         * as when the user declines to throw away unsaved work.
+         * Runs before the tab's content is thrown away: when the user closes the tab from its menu,
+         * or another pane opens something else in it. Returning false keeps the content, such as
+         * when the user declines to throw away unsaved work.
          */
         confirmClose(
             params: Readonly<{

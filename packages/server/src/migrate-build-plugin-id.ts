@@ -145,7 +145,7 @@ export async function migrateBuildPluginId() {
               }
             : undefined;
     });
-    const appLayout = await readAppLayout();
+    const appLayout = await readAppLayout(undefined);
     const mainTabOrder = replaceLegacyEntries({
         entries: appLayout.mainTabOrder,
         readId(id) {
@@ -158,7 +158,7 @@ export async function migrateBuildPluginId() {
     const enabledActivities = replaceLegacyKeys(appLayout.enabledActivities);
     const rememberedSelections = replaceLegacyKeys(appLayout.rememberedSelections);
     if (mainTabOrder || enabledActivities || rememberedSelections) {
-        await changeAppLayout((existing) => {
+        await changeAppLayout(undefined, (existing) => {
             return {
                 mainTabOrder: mainTabOrder || existing.mainTabOrder,
                 enabledActivities: enabledActivities || existing.enabledActivities,

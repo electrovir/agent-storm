@@ -65,7 +65,7 @@ describe(listSettingsSections.name, () => {
                 [
                     botsSection,
                 ],
-                UserRole.Restricted,
+                UserRole.Admin,
             )
                 .map((section) => section.id)
                 .filter((id) => {
@@ -84,21 +84,26 @@ describe(listSettingsSections.name, () => {
             ],
         );
     });
-    it('leaves out the Users section for a member', () => {
+    it('lists only the sections a member can change something in', () => {
+        const perAccountSection = defineSettingsSection({
+            ...hostedSection,
+            name: 'per-account',
+            isPerAccount: true,
+        });
         assert.deepEquals(
-            listSettingsSections([], UserRole.Restricted).map((section) => section.id),
+            listSettingsSections(
+                [
+                    pluginSection,
+                    hostedSection,
+                    perAccountSection,
+                ],
+                UserRole.Restricted,
+            ).map((section) => section.id),
             [
-                SettingsSection.General,
                 SettingsSection.Typography,
-                SettingsSection.Terminal,
                 SettingsSection.KeyboardShortcuts,
-                SettingsSection.Activities,
-                SettingsSection.Plugins,
                 SettingsSection.Ai,
-                SettingsSection.Folders,
-                SettingsSection.Notifications,
-                SettingsSection.Forges,
-                SettingsSection.Maintenance,
+                'example:per-account',
                 SettingsSection.Account,
             ],
         );
@@ -183,6 +188,15 @@ describe(findSettingsSection.name, () => {
                 SettingsSection.General,
                 SettingsSection.General,
             ],
+        );
+    });
+    it('falls back to the first section when General is hidden, like before the login is known', () => {
+        assert.strictEquals(
+            findSettingsSection({
+                sections: listSettingsSections([], undefined),
+                id: SettingsSection.General,
+            })?.id,
+            SettingsSection.Typography,
         );
     });
 });

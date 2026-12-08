@@ -83,6 +83,10 @@ export type PluginServerHost = Readonly<{
      * through `npx agent-storm`.
      */
     readAgentStormCheckoutPath(): string | undefined;
+    /**
+     * Resolves the settings, with the request user's own value for each of `accountSettingKeys`.
+     * For the app's own work, those are the values of the admin who inherits ownerless records.
+     */
     loadSettings(): Promise<Settings>;
     /** The folder's settings files, nearest first. Only the ones the user approved. */
     loadFolderSettings(folder: string): Promise<AgentStormConfig[]>;
@@ -90,7 +94,7 @@ export type PluginServerHost = Readonly<{
     listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
     /** Cached PR states for the sidebar's discovered folders. */
     listFolderPrStatuses(): ReadonlyArray<
-        Readonly<Pick<FolderInfo, 'path' | 'prUrl' | 'prStatus'>>
+        Readonly<Pick<FolderInfo, 'path' | 'prUrl' | 'prStatus' | 'prBaseBranch'>>
     >;
     /** The repo a discovered folder belongs to. Undefined for an unlisted folder. */
     findFolderRepoPath(folder: string): string | undefined;
@@ -152,6 +156,11 @@ export type PluginServerHost = Readonly<{
     ): Promise<void>;
     /** Whether any running plugin's `isFolderBusy` says an agent it runs is mid-turn in the folder. */
     isFolderBusyInPlugins(folder: string): Promise<boolean>;
+    /**
+     * Turns the folder's watch mode on or off through the running plugin with a `setWatchMode`
+     * folder hook. Rejects when none is running.
+     */
+    setWatchMode(params: Readonly<{folder: string; isEnabled: boolean}>): Promise<void>;
     /** Undefined unless the app has paused its GitHub calls, as after a rate limit. */
     readGitHubPause(): {reason: GitHubPollingDisableReason; resumeAtMs: number} | undefined;
     /**
@@ -307,6 +316,16 @@ export type PluginServerHost = Readonly<{
      */
     findRequestUser(): PublicUser | undefined;
     /**
+     * Runs `callback` as the account that owns a record, such as the thread whose agent called a
+     * tool, so it sees only what that account can. An ownerless record's work runs as the admin
+     * that inherits ownerless records. Rejects when the owner's account was deleted.
+     */
+    runAsOwner<Result>(
+        /** A string rather than a user id, as plugins store owners outside the users database. */
+        ownerUserId: string | undefined,
+        callback: () => MaybePromise<Result>,
+    ): Promise<Result>;
+    /**
      * Calls `listener` once with the admin account that inherits records kept without an owner,
      * such as from before accounts existed: right away when there is one, otherwise once setup
      * creates the first admin. A plugin gives that admin its own ownerless records from it.
@@ -332,6 +351,10 @@ export type PluginFolderHooks = Readonly<{
         | undefined;
     /** The folder's watch mode state. */
     readWatchMode?: ((folder: string) => FolderInfo['watchMode']) | undefined;
+    /** Turns the folder's watch mode on, starting from a fresh PR check, or off. */
+    setWatchMode?:
+        | ((params: Readonly<{folder: string; isEnabled: boolean}>) => Promise<void>)
+        | undefined;
     /**
      * Whether an agent the plugin runs outside the folder's terminal tabs is mid-turn in the
      * folder, so automation that commits or pushes there, like watch mode, waits for it.

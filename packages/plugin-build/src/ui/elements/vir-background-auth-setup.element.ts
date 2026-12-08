@@ -1,6 +1,6 @@
 import {settingsEndpoint, type Settings} from '@agent-storm/common';
 import {defineAppElement, fetchApi, type AppContext} from '@agent-storm/core/frontend';
-import {extractErrorMessage, getObjectTypedKeys} from '@augment-vir/common';
+import {extractErrorMessage, getObjectTypedKeys, pickObjectKeys} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {pluginThreadModelLabels} from '../../util/model-default-settings.js';
@@ -66,9 +66,12 @@ export const VirBackgroundAuthSetup = defineAppElement<{
                             error: '',
                         });
                         try {
-                            await fetchApi(settingsEndpoint, HttpMethod.Put, {
-                                requestData: event.detail(
-                                    await fetchApi(settingsEndpoint, HttpMethod.Get),
+                            await fetchApi(settingsEndpoint, HttpMethod.Patch, {
+                                requestData: pickObjectKeys(
+                                    event.detail(await fetchApi(settingsEndpoint, HttpMethod.Get)),
+                                    [
+                                        'accountPluginSettings',
+                                    ],
                                 ),
                             });
                             dispatch(

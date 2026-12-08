@@ -1,6 +1,7 @@
 import {UserRole} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
+import {startPerfTrace} from 'agent-storm-util';
 import {bundleSqliteWorker} from 'agent-storm-util/src/sqlite-worker.mock.js';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -12,7 +13,12 @@ import {
     type UserStore,
 } from './users-database.js';
 
-async function withUserStore(callback: (store: UserStore) => Promise<void>) {
+async function withUserStore(
+    callback: (
+        store: UserStore,
+        database: Awaited<ReturnType<typeof openUsersDatabase>>,
+    ) => Promise<void>,
+) {
     const dir = await mkdtemp(join(tmpdir(), 'users-database-'));
     const database = await openUsersDatabase({
         databasePath: join(dir, 'users.db'),
@@ -20,7 +26,7 @@ async function withUserStore(callback: (store: UserStore) => Promise<void>) {
         workerPath: await bundleSqliteWorker(dir),
     });
     try {
-        await callback(createUserStore(database));
+        await callback(createUserStore(database), database);
     } finally {
         await database.$disconnect();
         await rm(dir, {
@@ -88,12 +94,14 @@ describe(createUserStore.name, () => {
             const bob = await store.createUser({
                 ...bobLogin,
                 role: UserRole.Restricted,
+                settingsSourceUserId: admin.id,
             });
             await store.deactivateUser(bob.id);
             assert.isUndefined(await store.verifyLogin(bobLogin));
             await store.createUser({
                 ...bobLogin,
                 role: UserRole.Restricted,
+                settingsSourceUserId: admin.id,
             });
             assert.deepEquals(
                 (await store.listActiveUsers()).map((user) => user.username),
@@ -111,7 +119,9 @@ describe(createUserStore.name, () => {
             const sessionStartedAt = Date.now() - 1000;
             const beforeChange = await store.findSessionUser({
                 userId: admin.id,
-                sessionStartedAt,
+                readSessionStartedAt() {
+                    throw new Error('The session start time was read before a password change.');
+                },
             });
             await store.setPassword({
                 userId: admin.id,
@@ -122,15 +132,122 @@ describe(createUserStore.name, () => {
                     beforeChange,
                     oldLogin: await store.findSessionUser({
                         userId: admin.id,
-                        sessionStartedAt,
+                        readSessionStartedAt() {
+                            return sessionStartedAt;
+                        },
+                    }),
+                    legacyLogin: await store.findSessionUser({
+                        userId: admin.id,
+                        readSessionStartedAt() {
+                            return undefined;
+                        },
                     }),
                     newLogin: await store.findSessionUser({
                         userId: admin.id,
-                        sessionStartedAt: Date.now(),
+                        readSessionStartedAt: Date.now,
                     }),
                 },
                 {
                     beforeChange: admin,
+                    oldLogin: undefined,
+                    legacyLogin: undefined,
+                    newLogin: admin,
+                },
+            );
+        });
+    });
+
+    it("starts a new account with a copy of its creator's settings", async () => {
+        await withUserStore(async (store) => {
+            const admin = await store.createFirstAdmin(adminLogin);
+            const adminSettings = {
+                onlyShowRecent: true,
+                keyboardShortcuts: {
+                    'open-settings': {
+                        key: 'k',
+                    },
+                },
+            };
+            await store.writeAccountSettings({
+                userId: admin.id,
+                savedSettings: adminSettings,
+            });
+            const member = await store.createUser({
+                username: 'Bob',
+                password: 'battery staple',
+                role: UserRole.Restricted,
+                settingsSourceUserId: admin.id,
+            });
+            assert.deepEquals(await store.readAccountSettings(member.id), adminSettings);
+        });
+    });
+
+    it('batches settings revision reads for an active account with malformed settings JSON', async () => {
+        await withUserStore(async (store, database) => {
+            const admin = await store.createFirstAdmin(adminLogin);
+            const member = await store.createUser({
+                username: 'Bob',
+                password: 'battery staple',
+                role: UserRole.Restricted,
+                settingsSourceUserId: admin.id,
+            });
+            const {updatedAt} = await database.user.update({
+                where: {
+                    id: member.id,
+                },
+                data: {
+                    settings: '{',
+                },
+                select: {
+                    updatedAt: true,
+                },
+            });
+            await startPerfTrace(async (trace) => {
+                assert.deepEquals(
+                    await Promise.all([
+                        store.readAccountSettingsRevision(member.id),
+                        store.readAccountSettingsRevision(member.id),
+                    ]),
+                    [
+                        updatedAt.getTime(),
+                        updatedAt.getTime(),
+                    ],
+                );
+                assert.deepEquals(
+                    trace.spans.map(({name}) => name),
+                    ['sqlite SELECT User'],
+                );
+            });
+            await assert.throws(store.readAccountSettings(member.id), {
+                matchConstructor: SyntaxError,
+            });
+            await store.deactivateUser(member.id);
+            await assert.throws(store.readAccountSettingsRevision(member.id), {
+                matchConstructor: UserInputError,
+                matchMessage: 'That account no longer exists.',
+            });
+        });
+    });
+
+    it('logs out every login of an account when its sessions reset', async () => {
+        await withUserStore(async (store) => {
+            const admin = await store.createFirstAdmin(adminLogin);
+            const sessionStartedAt = Date.now() - 1000;
+            await store.resetSessions(admin.id);
+            assert.deepEquals(
+                {
+                    oldLogin: await store.findSessionUser({
+                        userId: admin.id,
+                        readSessionStartedAt() {
+                            return sessionStartedAt;
+                        },
+                    }),
+                    newLogin: await store.findSessionUser({
+                        userId: admin.id,
+                        readSessionStartedAt: Date.now,
+                    }),
+                },
+                {
                     oldLogin: undefined,
                     newLogin: admin,
                 },
@@ -138,7 +255,7 @@ describe(createUserStore.name, () => {
         });
     });
 
-    it("keeps each account's Hide Inactive and hides repos only when every account does", async () => {
+    it("keeps each account's settings and hides repos only when every account does", async () => {
         await withUserStore(async (store) => {
             const noAccounts = {
                 oldestAdmin: await store.findOldestActiveAdmin(),
@@ -149,24 +266,29 @@ describe(createUserStore.name, () => {
                 username: 'Bob',
                 password: 'battery staple',
                 role: UserRole.Restricted,
+                settingsSourceUserId: admin.id,
             });
-            await store.setOnlyShowRecent({
+            await store.writeAccountSettings({
                 userId: admin.id,
-                onlyShowRecent: true,
+                savedSettings: {
+                    onlyShowRecent: true,
+                },
             });
             const adminOnly = {
-                admin: (await store.readOnlyShowRecent(admin.id)).onlyShowRecent,
-                member: (await store.readOnlyShowRecent(member.id)).onlyShowRecent,
+                admin: await store.readAccountSettings(admin.id),
+                member: await store.readAccountSettings(member.id),
                 allOnlyShowRecent: await store.doAllActiveUsersOnlyShowRecent(),
             };
-            await store.setOnlyShowRecent({
+            await store.writeAccountSettings({
                 userId: member.id,
-                onlyShowRecent: true,
+                savedSettings: {
+                    onlyShowRecent: true,
+                },
             });
             const allOnlyShowRecent = await store.doAllActiveUsersOnlyShowRecent();
-            await store.setOnlyShowRecent({
+            await store.writeAccountSettings({
                 userId: member.id,
-                onlyShowRecent: false,
+                savedSettings: {},
             });
             await store.deactivateUser(member.id);
 
@@ -185,8 +307,10 @@ describe(createUserStore.name, () => {
                     },
                     oldestAdmin: admin,
                     adminOnly: {
-                        admin: true,
-                        member: false,
+                        admin: {
+                            onlyShowRecent: true,
+                        },
+                        member: {},
                         allOnlyShowRecent: false,
                     },
                     allOnlyShowRecent: true,

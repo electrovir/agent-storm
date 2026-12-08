@@ -1,6 +1,6 @@
 import {settingsEndpoint} from '@agent-storm/common';
 import {fetchApi, type AppContext} from '@agent-storm/core/frontend';
-import {omitObjectKeys} from '@augment-vir/common';
+import {omitObjectKeys, pickObjectKeys} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {
     readModelDefaults,
@@ -111,11 +111,16 @@ export async function saveFolderModelDefault({
     if (!isChanged(defaults)) {
         return;
     }
-    await fetchApi(settingsEndpoint, HttpMethod.Put, {
-        requestData: writeModelDefaults({
-            settings,
-            defaults: applyDefault(defaults),
-        }),
+    await fetchApi(settingsEndpoint, HttpMethod.Patch, {
+        requestData: pickObjectKeys(
+            writeModelDefaults({
+                settings,
+                defaults: applyDefault(defaults),
+            }),
+            [
+                'accountPluginSettings',
+            ],
+        ),
     });
 }
 
@@ -157,17 +162,22 @@ export async function fillMissingModelDefaults({
     if (!isMissing(defaults)) {
         return;
     }
-    await fetchApi(settingsEndpoint, HttpMethod.Put, {
-        requestData: writeModelDefaults({
-            settings,
-            defaults: {
-                ...defaults,
-                global: pickDefault(defaults.global),
-                folders: {
-                    ...defaults.folders,
-                    [folder]: pickDefault(defaults.folders[folder]),
+    await fetchApi(settingsEndpoint, HttpMethod.Patch, {
+        requestData: pickObjectKeys(
+            writeModelDefaults({
+                settings,
+                defaults: {
+                    ...defaults,
+                    global: pickDefault(defaults.global),
+                    folders: {
+                        ...defaults.folders,
+                        [folder]: pickDefault(defaults.folders[folder]),
+                    },
                 },
-            },
-        }),
+            }),
+            [
+                'accountPluginSettings',
+            ],
+        ),
     });
 }

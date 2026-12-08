@@ -1,11 +1,13 @@
-import {PaneKind, type PublicUser, type SessionMeta} from '@agent-storm/common';
+import {PaneKind, UserRole, type PublicUser, type SessionMeta} from '@agent-storm/common';
 import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
+import {runAsUser} from './request-user.js';
 import {
     adoptOwnerlessSessionsInStore,
+    assertSessionVisible,
     createFolderSession,
     findOrCreateFirstSession,
     forgetFolderSessions,
@@ -361,6 +363,45 @@ describe(resolveSessionId.name, () => {
         });
     });
 
+    it('rejects a required tab the account cannot see and falls back to its own tab', async () => {
+        await withTempFolder(async (folder) => {
+            const kind = PaneKind.Shell;
+            const sessionId = assertWrap.isDefined((await getFolderSessions(folder))[kind][0]).id;
+            await runAsUser(
+                {
+                    id: 'sessions-test-member' satisfies string as PublicUser['id'],
+                    username: 'sessions-test-member',
+                    role: UserRole.Restricted,
+                },
+                async () => {
+                    const ownSession = assertWrap.isDefined(
+                        (
+                            await createFolderSession({
+                                folder,
+                                kind,
+                            })
+                        )[kind][0],
+                    );
+                    const request = {
+                        folder,
+                        kind,
+                        sessionId,
+                    };
+                    await assert.throws(
+                        resolveSessionId({
+                            ...request,
+                            requireRequestedSession: true,
+                        }),
+                        {
+                            matchMessage: 'That terminal tab is no longer available.',
+                        },
+                    );
+                    assert.strictEquals(await resolveSessionId(request), ownSession.id);
+                },
+            );
+        });
+    });
+
     it('keeps an id that exists', async () => {
         await withTempFolder(async (folder) => {
             const created = await createFolderSession({
@@ -376,6 +417,79 @@ describe(resolveSessionId.name, () => {
                     sessionId: secondId,
                 }),
                 secondId,
+            );
+        });
+    });
+});
+
+describe(assertSessionVisible.name, () => {
+    it("lets an account reach only its own tabs, and only admins reach a tab the store doesn't list", async () => {
+        await withTempFolder(async (folder) => {
+            const kind = PaneKind.Shell;
+            const member = {
+                id: 'member-1' satisfies string as PublicUser['id'],
+                username: 'member',
+                role: UserRole.Restricted,
+            };
+            const admin = {
+                id: 'admin-1' satisfies string as PublicUser['id'],
+                username: 'admin',
+                role: UserRole.Admin,
+            };
+            const memberSessionId = assertWrap.isDefined(
+                (
+                    await runAsUser(member, () => {
+                        return createFolderSession({
+                            folder,
+                            kind,
+                        });
+                    })
+                )[kind].at(-1),
+            ).id;
+
+            async function isVisible({
+                user,
+                sessionId,
+            }: Readonly<{user: Readonly<PublicUser>; sessionId: string}>) {
+                try {
+                    await runAsUser(user, () => {
+                        return assertSessionVisible({
+                            folder,
+                            kind,
+                            sessionId,
+                        });
+                    });
+                    return true;
+                } catch {
+                    return false;
+                }
+            }
+
+            assert.deepEquals(
+                {
+                    memberOwn: await isVisible({
+                        user: member,
+                        sessionId: memberSessionId,
+                    }),
+                    memberUnlisted: await isVisible({
+                        user: member,
+                        sessionId: 'unlisted',
+                    }),
+                    adminMembers: await isVisible({
+                        user: admin,
+                        sessionId: memberSessionId,
+                    }),
+                    adminUnlisted: await isVisible({
+                        user: admin,
+                        sessionId: 'unlisted',
+                    }),
+                },
+                {
+                    memberOwn: true,
+                    memberUnlisted: false,
+                    adminMembers: false,
+                    adminUnlisted: true,
+                },
             );
         });
     });

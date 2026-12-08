@@ -36,6 +36,7 @@ export const aiChatSettingsSection = defineSettingsSection({
         ...searchTerms,
         ...authSearchTerms,
     ],
+    isPerAccount: true,
     schemaCardTitle: undefined,
     schemaKeys: [],
     render({context, settings, changeSettings}) {
@@ -121,6 +122,7 @@ export const authDefaultsSettingsSection = defineSettingsSection({
         ...authSearchTerms,
         'default',
     ],
+    isPerAccount: true,
     schemaCardTitle: undefined,
     schemaKeys: [],
     render({settings, changeSettings}) {
@@ -165,6 +167,7 @@ export const reviewModelSettingsSection = defineSettingsSection({
         'manual review',
         'watch mode',
     ],
+    isPerAccount: true,
     schemaCardTitle: undefined,
     schemaKeys: [],
     render({context, settings, changeSettings}) {

@@ -109,8 +109,21 @@ export const folderActivityPath = resolve(userDataDir, 'folder-state', 'folder-a
 /** Where {@link folderActivityPath} was kept before it moved, read only to migrate it. */
 export const legacyFolderActivityPath = resolve(checkoutStateDir, 'folder-activity.json');
 
+/**
+ * Where the server's throwaway files go. `os.tmpdir()` is already private to the user on macOS and
+ * Windows, but on Linux it's the shared `/tmp`, where another account could read these files or
+ * claim their fixed names first.
+ */
+export const userTempDir = (
+    {
+        [OperatingSystem.Mac]: tmpdir(),
+        [OperatingSystem.Linux]: resolve(userDataDir, 'tmp'),
+        [OperatingSystem.Windows]: tmpdir(),
+    } satisfies Record<OperatingSystem, string>
+)[currentOperatingSystem];
+
 const unixDaemonSocket = {
-    path: resolve(tmpdir(), `agent-storm${instanceSuffix}-pty.sock`),
+    path: resolve(userTempDir, `agent-storm${instanceSuffix}-pty.sock`),
     isFile: true,
 };
 
@@ -130,14 +143,14 @@ export const daemonSocket = (
 )[currentOperatingSystem];
 
 /** Where the pty daemon's stdout/stderr is redirected (it runs detached from the server). */
-export const daemonLogPath = resolve(tmpdir(), `agent-storm${instanceSuffix}-pty-daemon.log`);
+export const daemonLogPath = resolve(userTempDir, `agent-storm${instanceSuffix}-pty-daemon.log`);
 
 /**
  * Mirror of the backend's stdout/stderr written from `index.ts`. Lets the assistant tail a file
  * instead of asking the user to copy/paste console output, especially when debugging WS / proxy
  * flows where the relevant log lines are dense and time-ordered.
  */
-export const serverLogPath = resolve(tmpdir(), `agent-storm${instanceSuffix}-server.log`);
+export const serverLogPath = resolve(userTempDir, `agent-storm${instanceSuffix}-server.log`);
 
 /**
  * Browser-side errors, shipped to the backend by the frontend's error reporter. The app is used as
@@ -145,7 +158,7 @@ export const serverLogPath = resolve(tmpdir(), `agent-storm${instanceSuffix}-ser
  * frontend stack can be read after the fact.
  */
 export const clientErrorLogPath = resolve(
-    tmpdir(),
+    userTempDir,
     `agent-storm${instanceSuffix}-client-errors.log`,
 );
 
@@ -154,14 +167,14 @@ export const clientErrorLogPath = resolve(
  * older than a day are deleted, so search them all with `cat <dir>/*.jsonl | jq ...` and never
  * clean up by hand.
  */
-export const debugLogDir = resolve(tmpdir(), `agent-storm${instanceSuffix}-debug-logs`);
+export const debugLogDir = resolve(userTempDir, `agent-storm${instanceSuffix}-debug-logs`);
 
 /**
  * One JSON object per line from both sides: the browser's slow windows (`side: 'client'`) and the
  * server's slow windows and startups (`side: 'server'`). The PWA has no devtools to profile in, so
  * this file is where a slowdown gets diagnosed.
  */
-export const perfLogPath = resolve(tmpdir(), `agent-storm${instanceSuffix}-perf.log`);
+export const perfLogPath = resolve(userTempDir, `agent-storm${instanceSuffix}-perf.log`);
 
 /**
  * A script the server spawns, from its source path. A release bundles each one into a `.js` file of
@@ -247,15 +260,26 @@ export function findBuiltInPluginDir(pluginId: string) {
 export const pluginDataDir = resolve(userDataDir, 'plugin-data');
 
 /** Each plugin's own folder of throwaway files, by plugin id. */
-export const pluginTempDir = resolve(tmpdir(), `agent-storm${instanceSuffix}-plugins`);
+export const pluginTempDir = resolve(userTempDir, `agent-storm${instanceSuffix}-plugins`);
 
 /** Held the Review tab's settings before they moved into the settings file. */
 export const legacyReviewConfigPath = resolve(userDataDir, 'review-config.json');
 
-/** The main tab order, shared by every window. */
-export const uiLayoutPath = resolve(userDataDir, 'ui-layout.json');
-/** Each folder's UI state, one directory per folder, deleted with the folder. */
-export const folderStatesDir = resolve(userDataDir, 'folders');
+/** Each account's UI layout, in a directory named by its user id. */
+export const uiLayoutsDir = resolve(userDataDir, 'ui-layouts');
+
+/**
+ * An account's main tab order file, and its directory of each folder's UI state, one directory per
+ * folder that is deleted with the folder. Undefined for the layout kept from before accounts
+ * existed, which the first admin adopts.
+ */
+export function getUiLayoutPaths(userId: string | undefined) {
+    const dir = userId ? resolve(uiLayoutsDir, userId) : userDataDir;
+    return {
+        appLayoutPath: resolve(dir, 'ui-layout.json'),
+        folderStatesDir: resolve(dir, 'folders'),
+    };
+}
 
 /**
  * Where daily snapshots of the user's settings file are written. Lives alongside the config (not in

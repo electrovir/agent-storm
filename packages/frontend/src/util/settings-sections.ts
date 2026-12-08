@@ -45,6 +45,7 @@ const coreSettingsSections: Readonly<
     [SettingsSection.Typography]: {
         label: 'Typography',
         group: 'App',
+        isPerAccount: true,
         searchTerms: [
             'font',
             'family',
@@ -73,6 +74,7 @@ const coreSettingsSections: Readonly<
     [SettingsSection.KeyboardShortcuts]: {
         label: 'Keyboard shortcuts',
         group: 'App',
+        isPerAccount: true,
         searchTerms: [
             'keyboard',
             'shortcut',
@@ -132,6 +134,7 @@ const coreSettingsSections: Readonly<
         schemaKeys: [
             'postWorktreeCmd',
             'reviewSkill',
+            'allowPlainCheckoutWorktrees',
         ],
     },
     [SettingsSection.Notifications]: {
@@ -184,6 +187,7 @@ const coreSettingsSections: Readonly<
     [SettingsSection.Account]: {
         label: 'Your account',
         group: 'Accounts',
+        isPerAccount: true,
         searchTerms: [
             'password',
             'log out',
@@ -219,32 +223,46 @@ export const coreSettingsSectionPages: ReadonlyArray<CoreSettingsSectionPage> = 
     };
 });
 
+/** The plugin sections `role` can change something in: all of them for an admin. */
+export function listVisiblePluginSections(
+    pluginSections: ReadonlyArray<AnySettingsSectionContribution>,
+    role: UserRole | undefined,
+) {
+    return role === UserRole.Admin
+        ? pluginSections
+        : pluginSections.filter((section) => section.isPerAccount);
+}
+
 /**
  * Every section in the order search lists them: core's in their own order, each followed by the
  * plugin sections it shows, with every other plugin section after the Plugins section, in the order
  * the plugins were registered. Only an admin gets the Users section, since only an admin can manage
- * accounts. The Bots section has nothing of its own, so it's left out until a plugin's section
- * shows in it.
+ * accounts. A member gets only the sections where they can change something: a per-account core
+ * section, and a core section that shows a per-account plugin section. The Bots section has nothing
+ * of its own, so it's left out until a plugin's section shows in it.
  */
 export function listSettingsSections(
     pluginSections: ReadonlyArray<AnySettingsSectionContribution>,
     role: UserRole | undefined,
 ): ReadonlyArray<SettingsSectionPage> {
+    const isAdmin = role === UserRole.Admin;
+    const visiblePluginSections = listVisiblePluginSections(pluginSections, role);
     return coreSettingsSectionPages.flatMap((page) => {
+        const hostedSections = visiblePluginSections.filter((section) => {
+            return page.id === SettingsSection.Plugins
+                ? !section.coreSection
+                : section.coreSection === page.id;
+        });
         if (
-            (page.id === SettingsSection.Users && role !== UserRole.Admin) ||
-            (page.id === SettingsSection.Bots &&
-                !pluginSections.some((section) => section.coreSection === SettingsSection.Bots))
+            (page.id === SettingsSection.Users && !isAdmin) ||
+            (page.id === SettingsSection.Bots && !hostedSections.length) ||
+            (!isAdmin && !page.isPerAccount && !hostedSections.length)
         ) {
             return [];
         }
         return [
             page,
-            ...pluginSections.filter((section) => {
-                return page.id === SettingsSection.Plugins
-                    ? !section.coreSection
-                    : section.coreSection === page.id;
-            }),
+            ...hostedSections,
         ];
     });
 }
@@ -273,8 +291,8 @@ export function groupPluginSettingsSections({
 }
 
 /**
- * The section `id` names, or the core page it shows in, or the General section when none does, like
- * a plugin's section from before that plugin was turned off.
+ * The section `id` names, or the core page it shows in, or the first section when none does, like a
+ * plugin's section from before that plugin was turned off, or General before the login is known.
  */
 export function findSettingsSection({
     sections,
@@ -284,6 +302,6 @@ export function findSettingsSection({
     id: string;
 }>) {
     const section = sections.find((entry) => entry.id === id);
-    const pageId = section?.coreSection || section?.id || SettingsSection.General;
-    return sections.find((entry) => entry.id === pageId);
+    const pageId = section?.coreSection || section?.id;
+    return sections.find((entry) => entry.id === pageId) || sections[0];
 }

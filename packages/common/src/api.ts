@@ -6,6 +6,7 @@ import {
     defineShape,
     enumShape,
     exactShape,
+    intersectShape,
     nullableShape,
     optionalShape,
     partialShape,
@@ -246,6 +247,13 @@ export const settingsJsonSchema = {
                 ],
             },
         },
+        allowPlainCheckoutWorktrees: {
+            type: 'boolean',
+            default: false,
+            title: 'Allow worktrees of plain checkouts',
+            description:
+                "When on, a folder that isn't a worktree root can get worktrees too, each made in the folder's parent folder, beside it. When off, only worktree roots and their worktrees get new worktrees.",
+        },
         reviewSkill: {
             type: 'string',
             default: '',
@@ -401,6 +409,19 @@ export const settingsJsonSchema = {
             },
         },
         /**
+         * Same as `pluginSettings`, but each account has its own, so one account's choices never
+         * change another's.
+         */
+        accountPluginSettings: {
+            type: 'object',
+            default: {},
+            title: 'Account plugin settings',
+            additionalProperties: {
+                type: 'object',
+                additionalProperties: true,
+            },
+        },
+        /**
          * The user's own keyboard shortcuts, by shortcut action id and then by keyboard platform.
          * An action or platform left out uses the action's defaults. Like `pluginSettings`, the
          * frontend validates these when it reads them, since external plugins define the actions.
@@ -438,11 +459,19 @@ export const settingsJsonSchema = {
             default: SidebarSorting.Name,
             title: 'Sidebar sorting',
             description:
-                'How the sidebar orders folders. "name" sorts alphabetically; "date" puts the most recently created repos and worktrees first; "activity" puts the ones you most recently typed into first; "status" puts the highest-precedence PR status ring first; "manual" uses the order you dragged folders and threads into. Selectable from the filter icon next to the Add button in the sidebar as well.',
+                'How the sidebar orders folders and their threads. Folders follow it only while "sortSidebarFolders" is on, and are listed by name otherwise. "name" sorts alphabetically; "date" puts the most recently created repos and worktrees first; "activity" puts the ones you most recently typed into first; "status" puts the highest-precedence PR status ring first; "manual" uses the order you dragged folders and threads into. Selectable from the filter icon next to the Add button in the sidebar as well.',
+        },
+        /** Intentionally absent from `required` so configs written by older builds still load. */
+        sortSidebarFolders: {
+            type: 'boolean',
+            default: false,
+            title: 'Sort sidebar folders',
+            description:
+                'When on, "sidebarSorting" orders the sidebar\'s folders too, not just the threads in each. When off, folders are listed by name. Toggled from the filter icon next to the Add button in the sidebar.',
         },
         /**
-         * Written by dragging a folder in the sidebar while `sidebarSorting` is `manual`. Absent
-         * from `required` so older configs load.
+         * Written by dragging a folder in the sidebar while `sidebarSorting` is `manual` and
+         * `sortSidebarFolders` is on. Absent from `required` so older configs load.
          */
         sidebarFolderOrder: {
             type: 'array',
@@ -558,7 +587,7 @@ export const settingsJsonSchema = {
             default: false,
             title: 'Debug logging',
             description:
-                "When on, the app records detailed traces of UI behavior (such as tab selection) and the GitHub rate-limit cost of every `gh` call to the server's debug log, under `agent-storm-debug-logs` in the system temp directory. Entries older than a day are deleted.",
+                "When on, the app records detailed traces of UI behavior (such as tab selection) and the GitHub rate-limit cost of every `gh` call to the server's debug log, under `agent-storm-debug-logs` in the system temp directory, or in the data folder's `tmp` folder on Linux. Entries older than a day are deleted.",
         },
         /** Intentionally absent from `required` so configs written by older builds still load. */
         disableAutoWatchMode: {
@@ -672,6 +701,7 @@ export const settingsJsonSchema = {
     required: [
         'postWorktreeCmd',
         'folderPostWorktreeCmds',
+        'allowPlainCheckoutWorktrees',
         'reviewSkill',
         'folderReviewSkills',
         'review',
@@ -684,19 +714,26 @@ export const settingsJsonSchema = {
 
 export const settingsShape = mapSchemaToShape(settingsJsonSchema);
 
-const settingsPatchSelection = {
+/** The settings each account has its own value for, which the settings file never holds. */
+const accountSettingsSelection = {
     diffLayout: true,
     diffHideWhitespace: true,
     diffCollapseUnchanged: true,
     diffSoftWrap: true,
     diffHideAiExplanations: true,
     sidebarSorting: true,
+    sortSidebarFolders: true,
     sidebarFolderOrder: true,
     sidebarThreadOrder: true,
     onlyShowRecent: true,
+    accountPluginSettings: true,
+    typography: true,
+    keyboardShortcuts: true,
 } as const;
 
-export const settingsPatchKeys = getObjectTypedKeys(settingsPatchSelection);
+export const accountSettingKeys = getObjectTypedKeys(accountSettingsSelection);
+
+export const accountSettingsShape = pickShape(settingsShape, accountSettingsSelection);
 
 /** Setting keys that a settings section's own element renders instead of a generic schema row. */
 export const customSettingKeys = [
@@ -706,6 +743,7 @@ export const customSettingKeys = [
     'typography',
     'forges',
     'pluginSettings',
+    'accountPluginSettings',
     'keyboardShortcuts',
     'muteNotifications',
     'notifications',
@@ -801,6 +839,13 @@ export const folderInfoShape = defineShape({
      * lists that didn't check.
      */
     hasUnapprovedSettings: optionalShape(false, {
+        alsoUndefined: true,
+    }),
+    /**
+     * The trusted folder that covers this one: itself or a parent. Missing when the folder isn't
+     * trusted, so Agent Storm won't run its code.
+     */
+    trustedFolder: optionalShape('', {
         alsoUndefined: true,
     }),
 });
@@ -1305,7 +1350,7 @@ export const settingsEndpoint = defineEndpoint({
             },
         },
         [HttpMethod.Patch]: {
-            requestData: partialShape(pickShape(settingsShape, settingsPatchSelection)),
+            requestData: partialShape(accountSettingsShape),
             responses: {
                 [HttpStatus.Ok]: {
                     responseData: settingsShape,
@@ -1337,6 +1382,13 @@ export const folderSettingsEndpoint = defineEndpoint({
                                 problem: '',
                             },
                         ],
+                        /**
+                         * The trusted folder that covers `folder`: itself or a parent. Missing when
+                         * it isn't trusted, so its settings files are ignored.
+                         */
+                        trustedFolder: optionalShape('', {
+                            alsoUndefined: true,
+                        }),
                     }),
                 },
             },
@@ -1357,6 +1409,29 @@ export const folderSettingsApprovalEndpoint = defineEndpoint({
                 /** The `contentHash` of the text the user saw. */
                 contentHash: '',
                 decision: enumShape(FolderSettingsDecision),
+            }),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: defineShape({
+                        ok: true,
+                    }),
+                },
+            },
+        },
+    },
+});
+
+/**
+ * Trusts a folder and every folder beneath it, letting Agent Storm run their code, or forgets that
+ * trust. Forgetting a folder that a trusted parent covers changes nothing.
+ */
+export const folderTrustEndpoint = defineEndpoint({
+    path: '/folders/trust',
+    requests: {
+        [HttpMethod.Put]: {
+            requestData: defineShape({
+                folder: '',
+                isTrusted: false,
             }),
             responses: {
                 [HttpStatus.Ok]: {
@@ -1525,6 +1600,8 @@ export const coreEventsApi = definePluginApi({
 /** Whether the user is looking at a window, and the route it shows. */
 export const notificationWindowStateShape = defineShape({
     isActive: false,
+    /** The browser the window is in, which push notifications follow. */
+    deviceId: '',
     /** The route the window shows. */
     paths: [
         '',
@@ -1579,7 +1656,10 @@ export const pushSubscribeEndpoint = defineEndpoint({
     path: '/push/subscribe',
     requests: {
         [HttpMethod.Post]: {
-            requestData: pushSubscriptionShape,
+            requestData: intersectShape(pushSubscriptionShape, {
+                /** The browser that subscribed, as its windows report it. */
+                deviceId: '',
+            }),
             responses: {
                 [HttpStatus.Ok]: {
                     responseData: defineShape({
@@ -1673,6 +1753,25 @@ export const diffTabStateShape = defineShape({
 });
 
 export type DiffTabState = typeof diffTabStateShape.runtimeType;
+
+/** A Files tab's own state. */
+export const filesTabStateShape = defineShape({
+    /** Folder-relative path of the open file, `''` for none. */
+    openPath: '',
+    /**
+     * Folder-relative paths of the expanded folders. A folder inside a collapsed one stays listed,
+     * so it is still open when its parent opens again.
+     */
+    expandedPaths: [
+        '',
+    ],
+    isTreeHidden: false,
+    /** Shows a Markdown, HTML, or SVG file rendered instead of its source. */
+    isPreviewShown: false,
+    isSoftWrapped: false,
+});
+
+export type FilesTabState = typeof filesTabStateShape.runtimeType;
 
 /** An Activity tab's own state. */
 export const activityTabStateShape = defineShape({
@@ -2573,6 +2672,7 @@ export const agentStormService = defineApi({
         activityBarSaveEndpoint,
         rememberedSelectionSaveEndpoint,
         foldersEndpoint,
+        folderTrustEndpoint,
         updateCheckEndpoint,
         installUpdateEndpoint,
         switchUpdateEndpoint,
