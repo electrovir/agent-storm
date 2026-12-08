@@ -14,7 +14,14 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {adoptOwnerlessUiLayout, changeAppLayout, loadUiLayout} = await import('./ui-layout.js');
+const {
+    adoptOwnerlessUiLayout,
+    changeAppLayout,
+    loadUiLayout,
+    renameNamedTabLayout,
+    saveNamedTabLayout,
+    saveTabLayoutChoice,
+} = await import('./ui-layout.js');
 
 const adminId = 'admin-1' satisfies string as PublicUser['id'];
 const laterAdminId = 'admin-2' satisfies string as PublicUser['id'];
@@ -75,5 +82,114 @@ describe(loadUiLayout.name, () => {
                 ],
             },
         );
+    });
+});
+
+describe(saveNamedTabLayout.name, () => {
+    const layout = {
+        tabs: {
+            chat: {
+                id: 'chat',
+                kind: 'ai-chat',
+            },
+        },
+        groups: {
+            n0: {
+                tabIds: [
+                    'chat',
+                ],
+            },
+        },
+        splits: {},
+        rootId: 'n0',
+        nextNodeId: 1,
+    };
+
+    /** Each test saves into its own account, so tests don't depend on each other. */
+    async function saveLayouts(userId: PublicUser['id']) {
+        await saveNamedTabLayout({
+            userId,
+            name: 'Build',
+            layout,
+        });
+        await saveNamedTabLayout({
+            userId,
+            name: 'Review',
+            layout,
+        });
+        await saveTabLayoutChoice({
+            userId,
+            key: 'new-thread',
+            name: 'Build',
+        });
+        await saveTabLayoutChoice({
+            userId,
+            key: 'new-review',
+            name: 'Review',
+        });
+    }
+
+    it('saves named layouts per account, and deleting one removes every choice of it', async () => {
+        const userId = 'layouts-delete' satisfies string as PublicUser['id'];
+        await saveLayouts(userId);
+        assert.deepEquals((await loadUiLayout(userId)).namedTabLayouts, {
+            Build: layout,
+            Review: layout,
+        });
+        assert.deepEquals((await loadUiLayout(memberId)).namedTabLayouts, {});
+
+        await saveNamedTabLayout({
+            userId,
+            name: 'Build',
+        });
+        const loaded = await loadUiLayout(userId);
+        assert.deepEquals(Object.keys(loaded.namedTabLayouts), [
+            'Review',
+        ]);
+        assert.deepEquals(loaded.tabLayoutChoices, {
+            'new-review': 'Review',
+        });
+    });
+
+    it('renames a layout along with its choices, and refuses a taken name', async () => {
+        const userId = 'layouts-rename' satisfies string as PublicUser['id'];
+        await saveLayouts(userId);
+        await renameNamedTabLayout({
+            userId,
+            name: 'Review',
+            newName: 'Code review',
+        });
+        const renamed = await loadUiLayout(userId);
+        assert.deepEquals(Object.keys(renamed.namedTabLayouts), [
+            'Build',
+            'Code review',
+        ]);
+        assert.deepEquals(renamed.tabLayoutChoices, {
+            'new-thread': 'Build',
+            'new-review': 'Code review',
+        });
+
+        await renameNamedTabLayout({
+            userId,
+            name: 'Build',
+            newName: 'Code review',
+        });
+        assert.deepEquals(Object.keys((await loadUiLayout(userId)).namedTabLayouts), [
+            'Build',
+            'Code review',
+        ]);
+    });
+
+    it('removes a choice saved with an empty name', async () => {
+        const userId = 'layouts-choice' satisfies string as PublicUser['id'];
+        await saveLayouts(userId);
+        await saveTabLayoutChoice({
+            userId,
+            key: 'new-review',
+            name: '',
+        });
+        assert.deepEquals((await loadUiLayout(userId)).tabLayoutChoices, {
+            'new-thread': 'Build',
+        });
     });
 });

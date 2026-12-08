@@ -13,6 +13,7 @@ import {
     closeTab,
     createDefaultTabLayout,
     createTabLayout,
+    createTabLayoutFromTemplate,
     findActiveTabId,
     findMobileDisplayedTabId,
     findShownTabIdOfKind,
@@ -30,6 +31,7 @@ import {
     splitTab,
     splitTabLayout,
     syncSessionTabs,
+    toTabLayoutTemplate,
     updateTabState,
     type TabLayout,
 } from './tab-layout.js';
@@ -1098,5 +1100,133 @@ describe(renameTab.name, () => {
                 missing: start,
             },
         );
+    });
+});
+
+/** A chat beside a split holding a named, stateful pane tab and a shell. */
+function createTemplateSource() {
+    const layout = splitTab(
+        createTabLayout([
+            [
+                createTab('chat1'),
+            ],
+            [
+                {
+                    id: 'pane1',
+                    kind: firstPaneId,
+                    name: 'Notes',
+                    state: {
+                        threadId: 'thread1',
+                    },
+                },
+                {
+                    id: `${PaneKind.Shell}:sh1`,
+                    kind: PaneKind.Shell,
+                },
+                createTab('chat2'),
+            ],
+        ]),
+        {
+            tabId: 'chat2',
+            groupId: 'n1',
+            edge: SplitEdge.Bottom,
+        },
+    );
+    return selectTab(layout, 'pane1');
+}
+
+describe(toTabLayoutTemplate.name, () => {
+    it('keeps groups, splits, and names, and drops terminals, state, and selection', () => {
+        const template = toTabLayoutTemplate({
+            ...createTemplateSource(),
+            layoutName: 'Build',
+        });
+
+        assert.isTrue(isTabLayoutConsistent(template));
+        assert.deepEquals(
+            listGroupIds(template).map((groupId) => template.groups[groupId]?.tabIds),
+            [
+                [
+                    'chat1',
+                ],
+                [
+                    'pane1',
+                ],
+                [
+                    'chat2',
+                ],
+            ],
+        );
+        assert.deepEquals(template.tabs.pane1, {
+            id: 'pane1',
+            kind: firstPaneId,
+            name: 'Notes',
+        });
+        assert.isFalse('activeGroupId' in template);
+        assert.isFalse('layoutName' in template);
+    });
+
+    it('closes a group that held only terminals', () => {
+        const template = toTabLayoutTemplate(
+            createTabLayout([
+                [
+                    createTab('chat1'),
+                ],
+                [
+                    {
+                        id: `${PaneKind.Shell}:sh1`,
+                        kind: PaneKind.Shell,
+                    },
+                ],
+            ]),
+        );
+
+        assert.deepEquals(
+            listGroupIds(template).map((groupId) => template.groups[groupId]?.tabIds),
+            [
+                [
+                    'chat1',
+                ],
+            ],
+        );
+        assert.isTrue(isTabLayoutConsistent(template));
+    });
+});
+
+describe(createTabLayoutFromTemplate.name, () => {
+    it('copies the template with new tab ids and the first tab of each group shown', () => {
+        const template = toTabLayoutTemplate(createTemplateSource());
+        const layout = createTabLayoutFromTemplate(template);
+        const tabIds = listTabIds(layout);
+
+        assert.isTrue(isTabLayoutConsistent(splitTabLayout(layout).shared));
+        assert.deepEquals(
+            listGroupTabs(layout).map((groupTabIds) => {
+                return groupTabIds?.map((tabId) => layout.tabs[tabId]?.kind);
+            }),
+            [
+                [
+                    'chat',
+                ],
+                [
+                    firstPaneId,
+                ],
+                [
+                    'chat',
+                ],
+            ],
+        );
+        assert.isFalse(tabIds.some((tabId) => Object.hasOwn(template.tabs, tabId)));
+        assert.deepEquals(layout.splits, template.splits);
+        assert.strictEquals(layout.activeGroupId, assertWrap.isDefined(listGroupIds(layout)[0]));
+    });
+
+    it('gives each copy its own tab ids', () => {
+        const template = toTabLayoutTemplate(createTwoGroups());
+
+        const firstIds = listTabIds(createTabLayoutFromTemplate(template));
+        const secondIds = listTabIds(createTabLayoutFromTemplate(template));
+
+        assert.isFalse(firstIds.some((tabId) => secondIds.includes(tabId)));
     });
 });

@@ -28,6 +28,8 @@ import {
     hideRepoEndpoint,
     installUpdateEndpoint,
     isInAudience,
+    namedTabLayoutRenameEndpoint,
+    namedTabLayoutSaveEndpoint,
     notificationsWebSocket,
     onboardingEndpoint,
     paneInputEndpoint,
@@ -57,6 +59,7 @@ import {
     settingsEndpoint,
     startAtLoginEndpoint,
     switchUpdateEndpoint,
+    tabLayoutChoiceSaveEndpoint,
     tabLayoutSaveEndpoint,
     touchRepoEndpoint,
     uiLayoutEndpoint,
@@ -212,9 +215,12 @@ import {
     loadUiLayout,
     pruneFolderStates,
     readUiLayoutRevision,
+    renameNamedTabLayout,
     saveActivityBar,
+    saveNamedTabLayout,
     saveRememberedSelection,
     saveTabLayout,
+    saveTabLayoutChoice,
 } from './ui-layout.js';
 import {getUpdateStatus, startUpdateInstall, switchToPreparedUpdate} from './update-check.js';
 import {recordUserInput} from './user-input.js';
@@ -1021,6 +1027,51 @@ const activityBarSaveImplementation = implementor.implementEndpoint(activityBarS
     },
 });
 
+const namedTabLayoutSaveImplementation = implementor.implementEndpoint(namedTabLayoutSaveEndpoint, {
+    async [HttpMethod.Put]({requestData, context}) {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: await saveNamedTabLayout({
+                    ...requestData,
+                    userId: requireUser(context).id,
+                }),
+            },
+        };
+    },
+});
+
+const namedTabLayoutRenameImplementation = implementor.implementEndpoint(
+    namedTabLayoutRenameEndpoint,
+    {
+        async [HttpMethod.Put]({requestData, context}) {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: await renameNamedTabLayout({
+                        ...requestData,
+                        userId: requireUser(context).id,
+                    }),
+                },
+            };
+        },
+    },
+);
+
+const tabLayoutChoiceSaveImplementation = implementor.implementEndpoint(
+    tabLayoutChoiceSaveEndpoint,
+    {
+        async [HttpMethod.Put]({requestData, context}) {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: await saveTabLayoutChoice({
+                        ...requestData,
+                        userId: requireUser(context).id,
+                    }),
+                },
+            };
+        },
+    },
+);
+
 const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
     rememberedSelectionSaveEndpoint,
     {
@@ -1787,6 +1838,9 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         tabLayoutSaveImplementation,
         activityBarSaveImplementation,
         rememberedSelectionSaveImplementation,
+        namedTabLayoutSaveImplementation,
+        namedTabLayoutRenameImplementation,
+        tabLayoutChoiceSaveImplementation,
         foldersImplementation,
         updateCheckImplementation,
         installUpdateImplementation,

@@ -10,12 +10,16 @@ import {
     defineAppElement,
     fetchApi,
     settingsCardCss,
+    ThreadLayoutMode,
+    threadLayoutRowText,
+    toThreadLayoutChoiceKey,
     VirFolderTrust,
     VirSettingsRow,
+    type UiLayoutObservable,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {ViraButton, ViraColorVariant, ViraDropdown, ViraEmphasis, ViraInput, ViraSize} from 'vira';
@@ -39,6 +43,8 @@ function toFolderLabel(folder: Readonly<FolderInfo>, folderInfo: ReadonlyMap<str
  */
 export const VirSettingsFolders = defineAppElement<{
     settings: Readonly<Settings>;
+    /** Holds the saved layouts and which one each folder's new threads start from. */
+    uiLayout: UiLayoutObservable;
     folderInfo: ReadonlyMap<string, FolderInfo>;
     /** The folder being edited. */
     folder: string | undefined;
@@ -307,9 +313,69 @@ export const VirSettingsFolders = defineAppElement<{
                 });
             }
 
+            const uiLayout = inputs.uiLayout;
+
+            /** A row choosing the saved layout this folder's threads use in `mode`. */
+            function renderLayoutRow(mode: ThreadLayoutMode) {
+                const key = toThreadLayoutChoiceKey({
+                    mode,
+                    folder: repoPath,
+                });
+                const choice = uiLayout.getTabLayoutChoice(key) || '';
+                const sharedChoice = uiLayout.getTabLayoutChoice(
+                    toThreadLayoutChoiceKey({
+                        mode,
+                    }),
+                );
+                const {rowTitle, description, builtInLabel} = threadLayoutRowText[mode];
+
+                /** An empty name falls back to the layout every folder uses. */
+                function choose(name: string) {
+                    uiLayout.setTabLayoutChoice({
+                        key,
+                        name,
+                    });
+                }
+
+                return html`
+                    <${VirSettingsRow.assign({
+                        rowTitle,
+                        description: `${description} Applies to ${repoName || 'this folder'} and its worktrees.`,
+                        isModified: !!choice,
+                    })}
+                        ${listen(VirSettingsRow.events.reset, () => {
+                            choose('');
+                        })}
+                    >
+                        <${ViraDropdown.assign({
+                            options: [
+                                {
+                                    value: '',
+                                    label: `Default: ${sharedChoice || builtInLabel}`,
+                                },
+                                ...uiLayout.listNamedTabLayoutNames().map((name) => {
+                                    return {
+                                        value: name,
+                                        label: name,
+                                    };
+                                }),
+                            ],
+                            selected: [
+                                choice,
+                            ],
+                        })}
+                            ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                                choose(event.detail[0] || '');
+                            })}
+                        ></${ViraDropdown}>
+                    </${VirSettingsRow}>
+                `;
+            }
+
             return html`
                 <span class="card-title">${toFolderLabel(selected, inputs.folderInfo)}</span>
                 <div class="card">
+                    ${getEnumValues(ThreadLayoutMode).map(renderLayoutRow)}
                     <${VirSettingsRow.assign({
                         rowTitle: 'Init command',
                         description: repoName

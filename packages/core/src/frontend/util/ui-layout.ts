@@ -1,7 +1,10 @@
 import {
     activityBarSaveEndpoint,
+    namedTabLayoutRenameEndpoint,
+    namedTabLayoutSaveEndpoint,
     parsePaneGroupKey,
     rememberedSelectionSaveEndpoint,
+    tabLayoutChoiceSaveEndpoint,
     tabLayoutSaveEndpoint,
     uiLayoutEndpoint,
     type SharedTabLayout,
@@ -12,6 +15,7 @@ import {check} from '@augment-vir/assert';
 import {
     filterMap,
     getOrSetFromMap,
+    mapObjectValues,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
@@ -25,13 +29,63 @@ import {type FolderDataObservable} from './folder-data.js';
 import {localStorageClient, type RememberedSelection} from './local-storage-client.js';
 import {
     extractTabSelection,
+    isTabLayoutConsistent,
     joinTabLayout,
     showTabKind,
     splitTabLayout,
+    toTabLayoutTemplate,
     type TabLayout,
 } from './tab-layout.js';
 
 export type UiLayoutObservable = ReturnType<typeof createUiLayout>;
+
+/** What a thread is doing, which decides the named layout it uses. */
+export enum ThreadLayoutMode {
+    /** A new thread. */
+    Build = 'build',
+    /** A thread whose PR started waiting on the viewer's review. */
+    Review = 'review',
+}
+
+/** How Settings names and describes each mode's layout choice. */
+export const threadLayoutRowText: Readonly<
+    Record<
+        ThreadLayoutMode,
+        Readonly<{
+            rowTitle: string;
+            description: string;
+            /** The option for using no saved layout. */
+            builtInLabel: string;
+        }>
+    >
+> = {
+    [ThreadLayoutMode.Build]: {
+        rowTitle: 'Layout for new threads',
+        description: 'The saved layout new Build threads start with.',
+        builtInLabel: 'Built-in',
+    },
+    [ThreadLayoutMode.Review]: {
+        rowTitle: 'Layout for threads in review',
+        description:
+            "The saved layout a Build thread switches to when its PR starts waiting on your review. Built-in adds Diff and Review tabs to the thread's tabs.",
+        builtInLabel: 'Built-in',
+    },
+};
+
+/**
+ * The {@link UiLayout.tabLayoutChoices} key of the named layout threads in `mode` use: in `folder`,
+ * or in every folder when it's omitted. A folder's choice comes first. A worktree's threads use
+ * their repo's folder.
+ */
+export function toThreadLayoutChoiceKey({
+    mode,
+    folder,
+}: Readonly<{
+    mode: ThreadLayoutMode;
+    folder?: string | undefined;
+}>) {
+    return folder ? `${mode}-thread:${folder}` : `${mode}-thread`;
+}
 
 /**
  * The server's copy of the tab layouts and main tab order, so every window shows the same tabs in
@@ -190,6 +244,8 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                         mainTabOrder: [],
                         enabledActivities: {},
                         rememberedSelections: {},
+                        namedTabLayouts: {},
+                        tabLayoutChoices: {},
                     },
                     'load fallback',
                 );
@@ -449,6 +505,169 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                     requestData: {
                         key: memory.key,
                         value: value || '',
+                    },
+                });
+            });
+        },
+        /**
+         * The layout saved as `name`, as made by {@link toTabLayoutTemplate}. Undefined when none is
+         * saved or the saved one is broken.
+         */
+        getNamedTabLayout(name: string) {
+            const template = observable.value.layout?.namedTabLayouts[name];
+            return template && isTabLayoutConsistent(template) ? template : undefined;
+        },
+        /** The names of the saved layouts, in alphabetical order. */
+        listNamedTabLayoutNames() {
+            return Object.keys(observable.value.layout?.namedTabLayouts || {}).toSorted(
+                (nameA, nameB) => nameA.localeCompare(nameB),
+            );
+        },
+        /**
+         * Saves `layout`, without its terminal tabs or any tab's state, as `name`. `undefined`
+         * deletes `name`, along with every choice of it.
+         */
+        setNamedTabLayout({
+            name,
+            layout,
+        }: Readonly<{
+            name: string;
+            layout: Readonly<TabLayout> | undefined;
+        }>) {
+            const current = observable.value.layout;
+            if (!current) {
+                return;
+            }
+            const template = layout && toTabLayoutTemplate(layout);
+            setLayout(
+                template
+                    ? {
+                          ...current,
+                          namedTabLayouts: {
+                              ...current.namedTabLayouts,
+                              [name]: template,
+                          },
+                      }
+                    : {
+                          ...current,
+                          namedTabLayouts: omitObjectKeys(current.namedTabLayouts, [
+                              name,
+                          ]),
+                          tabLayoutChoices: Object.fromEntries(
+                              Object.entries(current.tabLayoutChoices).filter(
+                                  ([
+                                      ,
+                                      choice,
+                                  ]) => choice !== name,
+                              ),
+                          ),
+                      },
+                'setNamedTabLayout',
+            );
+            void save(() => {
+                return fetchApi(namedTabLayoutSaveEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        name,
+                        layout: template,
+                    },
+                });
+            });
+        },
+        /**
+         * Renames the layout named `name` to `newName`, along with every choice of it and every
+         * pane group set to it. Does nothing when `newName` is empty or already taken.
+         */
+        renameNamedTabLayout({
+            name,
+            newName,
+        }: Readonly<{
+            name: string;
+            newName: string;
+        }>) {
+            const current = observable.value.layout;
+            if (
+                !current ||
+                !newName ||
+                !current.namedTabLayouts[name] ||
+                current.namedTabLayouts[newName]
+            ) {
+                return;
+            }
+            setLayout(
+                {
+                    ...current,
+                    namedTabLayouts: Object.fromEntries(
+                        Object.entries(current.namedTabLayouts).map(
+                            ([
+                                layoutName,
+                                layout,
+                            ]) => {
+                                return [
+                                    layoutName === name ? newName : layoutName,
+                                    layout,
+                                ];
+                            },
+                        ),
+                    ),
+                    tabLayoutChoices: mapObjectValues(current.tabLayoutChoices, (key, choice) => {
+                        return choice === name ? newName : choice;
+                    }),
+                    tabLayouts: mapObjectValues(current.tabLayouts, (key, layout) => {
+                        return layout.layoutName === name
+                            ? {
+                                  ...layout,
+                                  layoutName: newName,
+                              }
+                            : layout;
+                    }),
+                },
+                'renameNamedTabLayout',
+            );
+            void save(() => {
+                return fetchApi(namedTabLayoutRenameEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        name,
+                        newName,
+                    },
+                });
+            });
+        },
+        /** The named layout `key` starts new pane groups from, while that layout is saved. */
+        getTabLayoutChoice(key: string) {
+            const name = observable.value.layout?.tabLayoutChoices[key];
+            return name && observable.value.layout?.namedTabLayouts[name] ? name : undefined;
+        },
+        /** Chooses the named layout `key` starts new pane groups from. An empty `name` removes it. */
+        setTabLayoutChoice({
+            key,
+            name,
+        }: Readonly<{
+            key: string;
+            name: string;
+        }>) {
+            const current = observable.value.layout;
+            if (!current || (current.tabLayoutChoices[key] || '') === name) {
+                return;
+            }
+            setLayout(
+                {
+                    ...current,
+                    tabLayoutChoices: name
+                        ? {
+                              ...current.tabLayoutChoices,
+                              [key]: name,
+                          }
+                        : omitObjectKeys(current.tabLayoutChoices, [
+                              key,
+                          ]),
+                },
+                'setTabLayoutChoice',
+            );
+            void save(() => {
+                return fetchApi(tabLayoutChoiceSaveEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        key,
+                        name,
                     },
                 });
             });

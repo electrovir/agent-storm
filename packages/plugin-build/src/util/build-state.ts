@@ -1,6 +1,10 @@
 // cspell:words unpushed
 import {PrStatus, sidebarThreadOrigins, type PluginCallResponse} from '@agent-storm/common';
-import {indexContributionsById, type AppContext} from '@agent-storm/core/frontend';
+import {
+    indexContributionsById,
+    type AppContext,
+    type TabLayoutsModalMode,
+} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, filterMap, getOrSetFromMap} from '@augment-vir/common';
 import {Observable} from 'element-vir';
@@ -55,6 +59,10 @@ export function createBuildState() {
         /** Whether the sidebar shows the folders the user hid. */
         showHiddenRepos: new Observable<boolean>({
             defaultValue: false,
+        }),
+        /** Which layouts modal the shown thread has open, if any. */
+        layoutsModalMode: new Observable<TabLayoutsModalMode | undefined>({
+            defaultValue: undefined,
         }),
         loadError: new Observable<string | undefined>({
             defaultValue: undefined,
