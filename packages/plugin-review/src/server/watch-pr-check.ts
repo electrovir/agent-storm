@@ -17,11 +17,11 @@ import {
     RawReviewState,
     runningCheckStatuses,
 } from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     fromAsyncIterable,
+    getOrSetFromMap,
     omitObjectKeys,
-    removeDuplicates,
     typedObjectFromEntries,
     wait,
 } from '@augment-vir/common';
@@ -381,10 +381,18 @@ function isAiBody(body: string) {
 }
 
 /**
- * Marks the file comment that says why watch mode re-requested a review. Only the reviewer resolves
- * it, so it is never work for a pass and never holds up the merge.
+ * Marks a file comment watch mode leaves for a human to read: why it re-requested a review, or what
+ * it changed in the PR's title or description. Only a human resolves it, so it is never work for a
+ * pass and never holds up the merge.
  */
 export const reviewRequestNoteMarker = '<!-- watch-mode-review-request -->';
+
+/**
+ * Marks an `AI: ` reply that leaves its thread for a human to resolve, such as a merge guard
+ * holding the PR until another one deploys. The thread waits on a human, as an assignee's thread
+ * does after any `AI: ` reply, and still keeps watch mode from merging.
+ */
+export const leftForHumanMarker = '<!-- watch-mode-left-for-human -->';
 
 /** Written by someone GitHub lists as having access to the repo, or by a trusted review bot. */
 function isTrustedComment({
@@ -421,9 +429,10 @@ function hasViewerThumbsUp(comment: Readonly<RawThreadComment>) {
 /**
  * Only comments from repo collaborators and trusted review bots can make a thread work, so a
  * stranger's comment on a public repo never steers the AI. Anything else waits for the viewer's 👍.
- * Any `AI: ` reply in a thread an assignee opened hands it back, since only the assignee resolves
- * their own threads: the thread waits on a human until a collaborator replies after it. An
- * assignee's own reply in a thread, whoever opened it, also makes it work.
+ * The latest `AI: ` reply hands a thread back when an assignee opened it, since only the assignee
+ * resolves their own threads, or when it carries {@link leftForHumanMarker}: the thread waits on a
+ * human until a collaborator replies after it. An assignee's own reply in a thread, whoever opened
+ * it, also makes it work.
  */
 export function classifyThread({
     thread,
@@ -438,21 +447,28 @@ export function classifyThread({
     const first = comments[0];
     const isAssigneeThread =
         !!first && !isAiBody(first.body) && assignees.includes(toLogin(first.author));
-    const lastHandOffIndex = isAssigneeThread
-        ? comments.findLastIndex((comment) => {
-              return (
-                  isTrustedComment({
-                      comment,
-                      trustedBotLogins,
-                  }) && isAiBody(comment.body)
-              );
-          })
-        : -1;
-    if (lastHandOffIndex >= 0) {
-        return comments.slice(lastHandOffIndex + 1).some(isHumanComment)
-            ? ThreadStatus.HumanReplied
-            : ThreadStatus.AwaitingHuman;
-    } else if (
+    /**
+     * Walks back from the newest reply and stops at the AI's last reply, with no slice of the
+     * comments.
+     */
+    let hasHumanReply = false;
+    for (let replyIndex = comments.length - 1; replyIndex > 0; replyIndex--) {
+        const reply = assertWrap.isDefined(comments[replyIndex]);
+        if (
+            isAiBody(reply.body) &&
+            isTrustedComment({
+                comment: reply,
+                trustedBotLogins,
+            })
+        ) {
+            if (isAssigneeThread || reply.body.includes(leftForHumanMarker)) {
+                return hasHumanReply ? ThreadStatus.HumanReplied : ThreadStatus.AwaitingHuman;
+            }
+            break;
+        }
+        hasHumanReply ||= isHumanComment(reply);
+    }
+    if (
         comments.some((comment) => {
             return isHumanComment(comment) && assignees.includes(toLogin(comment.author));
         }) ||
@@ -484,36 +500,6 @@ function checkStartedAt(statusCheck: Readonly<RawStatusCheck>) {
     return statusCheck.startedAt || statusCheck.createdAt || '9999';
 }
 
-function workflowRunId(statusCheck: Readonly<RawStatusCheck>) {
-    const runId = /\/actions\/runs\/(\d+)/.exec(statusCheck.detailsUrl || '')?.[1];
-    return runId ? Number(runId) : undefined;
-}
-
-/**
- * A newer workflow run's job can start before an older run's job does, which made a stale pass look
- * like the latest run while GitHub blocked the merge on the newer failure. GitHub hands out run ids
- * in creation order, so those decide. A re-run attempt keeps its run id, so start time breaks ties
- * between attempts of the same job.
- */
-function isNewerCheck({
-    statusCheck,
-    than,
-}: Readonly<{
-    statusCheck: Readonly<RawStatusCheck>;
-    than: Readonly<RawStatusCheck>;
-}>) {
-    const runId = workflowRunId(statusCheck);
-    const otherRunId = workflowRunId(than);
-    if (runId != undefined && otherRunId != undefined) {
-        if (runId !== otherRunId) {
-            return runId > otherRunId;
-        } else if (checkName(statusCheck) !== checkName(than)) {
-            return false;
-        }
-    }
-    return checkStartedAt(statusCheck) > checkStartedAt(than);
-}
-
 /**
  * A `CheckRun` reports `conclusion` and a `StatusContext` reports `state`. A cancelled run is
  * usually one a newer run superseded and has nothing for a pass to fix; when it does block the
@@ -535,19 +521,81 @@ function isRunning(statusCheck: Readonly<RawStatusCheck>) {
     );
 }
 
-/** A rerun leaves the superseded run in the rollup, so only the latest run of each check counts. */
-function latestChecks(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) {
-    const latestByCheck = new Map<string, Readonly<RawStatusCheck>>();
+/**
+ * Groups the rollup by workflow, keeping only the latest run of each check (a rerun leaves the
+ * superseded run in the rollup) and collecting the workflow's running jobs. Also returns the
+ * `isNewerCheck` comparison it used, so callers rank runs the same way.
+ */
+function groupChecksByWorkflow(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) {
+    const runIdsByUrl = new Map<string, number | undefined>();
+    function workflowRunId({detailsUrl}: Readonly<RawStatusCheck>) {
+        if (!detailsUrl) {
+            return undefined;
+        } else if (runIdsByUrl.has(detailsUrl)) {
+            return runIdsByUrl.get(detailsUrl);
+        }
+        const runIdText = /\/actions\/runs\/(\d+)/.exec(detailsUrl)?.[1];
+        const runId = runIdText ? Number(runIdText) : undefined;
+        runIdsByUrl.set(detailsUrl, runId);
+        return runId;
+    }
+
+    /**
+     * A newer workflow run's job can start before an older run's job does, which made a stale pass
+     * look like the latest run while GitHub blocked the merge on the newer failure. GitHub hands
+     * out run ids in creation order, so those decide. A re-run attempt keeps its run id, so start
+     * time breaks ties between attempts of the same job.
+     */
+    function isNewerCheck({
+        statusCheck,
+        than,
+    }: Readonly<{
+        statusCheck: Readonly<RawStatusCheck>;
+        than: Readonly<RawStatusCheck>;
+    }>) {
+        const runId = workflowRunId(statusCheck);
+        const otherRunId = workflowRunId(than);
+        if (runId != undefined && otherRunId != undefined) {
+            if (runId !== otherRunId) {
+                return runId > otherRunId;
+            } else if (checkName(statusCheck) !== checkName(than)) {
+                return false;
+            }
+        }
+        return checkStartedAt(statusCheck) > checkStartedAt(than);
+    }
+
+    const checksByWorkflow = new Map<
+        string,
+        {
+            latestByName: Map<string, Readonly<RawStatusCheck>>;
+            runningChecks: Readonly<RawStatusCheck>[];
+        }
+    >();
     rollup.forEach((statusCheck) => {
+        const workflowName = statusCheck.workflowName || '';
         const name = checkName(statusCheck);
+        const isRunningWorkflowJob = !!workflowName && isStatusRunning(statusCheck.status);
+        if (!name && !isRunningWorkflowJob) {
+            return;
+        }
+        const {latestByName, runningChecks} = getOrSetFromMap(
+            checksByWorkflow,
+            workflowName,
+            () => {
+                return {
+                    latestByName: new Map(),
+                    runningChecks: [],
+                };
+            },
+        );
+        if (isRunningWorkflowJob) {
+            runningChecks.push(statusCheck);
+        }
         if (!name) {
             return;
         }
-        const checkKey = JSON.stringify([
-            statusCheck.workflowName || '',
-            name,
-        ]);
-        const latest = latestByCheck.get(checkKey);
+        const latest = latestByName.get(name);
         if (
             !latest ||
             isNewerCheck({
@@ -555,10 +603,13 @@ function latestChecks(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) {
                 than: latest,
             })
         ) {
-            latestByCheck.set(checkKey, statusCheck);
+            latestByName.set(name, statusCheck);
         }
     });
-    return [...latestByCheck.values()];
+    return {
+        workflows: checksByWorkflow.values(),
+        isNewerCheck,
+    };
 }
 
 export type PrCheck = ReturnType<typeof classifyPrCheck>;
@@ -570,6 +621,20 @@ export const watchPrWorkShape = defineShape({
     actionableHumanReplyIds: nullableShape(['']),
 });
 
+function hasNewValue({
+    current,
+    previous,
+}: Readonly<{
+    current: ReadonlyArray<string>;
+    previous: ReadonlyArray<string>;
+}>) {
+    if (!current.length || !previous.length) {
+        return !!current.length;
+    }
+    const previousValues = new Set(previous);
+    return current.some((value) => !previousValues.has(value));
+}
+
 export function hasNewPrWork({
     previous: {actionableThreadIds, failingChecks, actionableHumanReplyIds},
     current,
@@ -577,18 +642,21 @@ export function hasNewPrWork({
     previous: Readonly<typeof watchPrWorkShape.runtimeType>;
     current: Readonly<PrCheck>;
 }>) {
-    const previousThreadIds = new Set(actionableThreadIds);
-    const previousCheckNames = new Set(failingChecks);
-    if (
-        current.actionableThreadIds.some((id) => !previousThreadIds.has(id)) ||
-        current.failingChecks.some((name) => !previousCheckNames.has(name))
-    ) {
-        return true;
-    } else if (actionableHumanReplyIds == undefined) {
-        return false;
-    }
-    const previousReplyIds = new Set(actionableHumanReplyIds);
-    return current.actionableHumanReplyIds.some((id) => !previousReplyIds.has(id));
+    return (
+        hasNewValue({
+            current: current.actionableThreadIds,
+            previous: actionableThreadIds,
+        }) ||
+        hasNewValue({
+            current: current.failingChecks,
+            previous: failingChecks,
+        }) ||
+        (actionableHumanReplyIds != undefined &&
+            hasNewValue({
+                current: current.actionableHumanReplyIds,
+                previous: actionableHumanReplyIds,
+            }))
+    );
 }
 
 /** Pure half of {@link fetchPrCheck}: everything `check-pr.sh` derives from GitHub's answers. */
@@ -620,58 +688,87 @@ export function classifyPrCheck({
                 assignees,
                 trustedBotLogins,
             });
+            const participants = new Set<string>();
+            const humanReplyIds: string[] = [];
+            thread.comments.nodes.forEach((comment, index) => {
+                const login = toLogin(comment.author);
+                if (login) {
+                    participants.add(login);
+                }
+                if (index > 0 && isHumanComment(comment)) {
+                    humanReplyIds.push(comment.id);
+                }
+            });
             return {
                 id: thread.id,
                 status,
                 openedBy: toLogin(thread.comments.nodes[0]?.author) || 'unknown',
-                participants: removeDuplicates(
-                    thread.comments.nodes.map((comment) => toLogin(comment.author)),
-                ).filter(check.isTruthy),
-                humanReplyIds: thread.comments.nodes
-                    .filter((comment, index) => index > 0 && isHumanComment(comment))
-                    .map((comment) => comment.id),
+                participants: [...participants],
+                humanReplyIds,
             };
         });
-    const actionableThreads = unresolvedThreads.filter(
-        (thread) => threadStatusRoles[thread.status].isWork,
-    );
-    const actionableThreadIds = actionableThreads.map((thread) => thread.id);
-    const thumbsUpWaitCount = unresolvedThreads.filter((thread) => {
-        return threadStatusRoles[thread.status].awaitsViewerThumbsUp;
-    }).length;
+    const actionableThreadIds: string[] = [];
+    const actionableHumanReplyIds: string[] = [];
+    const openThreadAuthors = new Set<string>();
+    let isAwaitingViewerThumbsUp = false;
+    let isAwaitingHumanAnswer = false;
+    let isAwaitingViewerThreadAnswer = false;
+    for (const {id, status, openedBy, humanReplyIds} of unresolvedThreads) {
+        const roles = threadStatusRoles[status];
+        openThreadAuthors.add(openedBy);
+        if (roles.isWork) {
+            actionableThreadIds.push(id);
+            humanReplyIds.forEach((replyId) => {
+                actionableHumanReplyIds.push(replyId);
+            });
+        }
+        isAwaitingViewerThumbsUp ||= roles.awaitsViewerThumbsUp;
+        if (roles.awaitsHumanAnswer) {
+            isAwaitingHumanAnswer = true;
+            isAwaitingViewerThreadAnswer ||= openedBy === viewerLogin;
+        }
+    }
 
-    const rollup = pr.statusCheckRollup || [];
-    const runningChecksByWorkflow = Map.groupBy(
-        rollup.filter(({workflowName, status}) => !!workflowName && isStatusRunning(status)),
-        ({workflowName}) => workflowName,
-    );
-    const latest = latestChecks(rollup);
-    const visibleChecks = latest.filter((statusCheck) => {
-        return !gatingCheckNames.includes(checkName(statusCheck));
-    });
-    const gatingChecks = latest.filter((statusCheck) => {
-        return gatingCheckNames.includes(checkName(statusCheck));
-    });
     /**
-     * A workflow run creates its later jobs only once earlier ones finish, so while a newer run of
-     * the same workflow is still going, an older failure of a job it hasn't created yet is stale.
+     * One pass over the checks accumulates every count and flag, with no intermediate array per
+     * count.
      */
-    const failingChecks = removeDuplicates(
-        visibleChecks
-            .filter(isFailed)
-            .filter((statusCheck) => {
-                return !runningChecksByWorkflow.get(statusCheck.workflowName)?.some((running) => {
+    const failingCheckNames = new Set<string>();
+    let pendingCount = 0;
+    let gatingPendingCount = 0;
+    let hasGatingFailure = false;
+    const {workflows, isNewerCheck} = groupChecksByWorkflow(pr.statusCheckRollup || []);
+    for (const {latestByName, runningChecks} of workflows) {
+        for (const [
+            name,
+            statusCheck,
+        ] of latestByName) {
+            const pending = isRunning(statusCheck) ? 1 : 0;
+            if (gatingCheckNames.includes(name)) {
+                gatingPendingCount += pending;
+                hasGatingFailure ||= isFailed(statusCheck);
+                continue;
+            }
+            pendingCount += pending;
+            /**
+             * A workflow run creates its later jobs only once earlier ones finish, so while a newer
+             * run of the same workflow is still going, an older failure of a job it hasn't created
+             * yet is stale.
+             */
+            if (
+                isFailed(statusCheck) &&
+                !runningChecks.some((running) => {
                     return isNewerCheck({
                         statusCheck: running,
                         than: statusCheck,
                     });
-                });
-            })
-            .map(checkName),
-    ).toSorted();
-    const pendingCount = visibleChecks.filter(isRunning).length;
-    const gatingPendingCount = gatingChecks.filter(isRunning).length;
-    const gatingFailingCount = gatingChecks.filter(isFailed).length;
+                })
+            ) {
+                failingCheckNames.add(name);
+            }
+        }
+    }
+    const failingChecks = [...failingCheckNames].toSorted();
 
     const mergeState = pr.mergeStateStatus || RawMergeState.Unknown;
     const mergeable = pr.mergeable || RawMergeable.Unknown;
@@ -683,7 +780,6 @@ export function classifyPrCheck({
     const collaboratorReviews = pr.latestReviews.filter((review) => {
         return collaboratorAssociations[review.authorAssociation];
     });
-    const openThreadAuthors = new Set(unresolvedThreads.map((thread) => thread.openedBy));
     /**
      * A changes-requested review whose threads are all resolved has been answered, so it belongs
      * back in the reviewer's queue whether or not a pass pushed anything for it.
@@ -749,7 +845,7 @@ export function classifyPrCheck({
     const isBlockedWithNothingOpen =
         isNothingOpen && !gatingPendingCount && mergeState === RawMergeState.Blocked;
     const isAwaitingRequestedReview =
-        isBlockedWithNothingOpen && gatingFailingCount > 0 && requestedReviewers.length > 0;
+        isBlockedWithNothingOpen && hasGatingFailure && requestedReviewers.length > 0;
     const needs = [
         ...baseNeeds,
         isBlockedWithNothingOpen && !isAwaitingRequestedReview && PrNeed.MergeBlocked,
@@ -792,7 +888,7 @@ export function classifyPrCheck({
         requestedReviewers,
         unresolvedThreads,
         actionableThreadIds,
-        actionableHumanReplyIds: actionableThreads.flatMap((thread) => thread.humanReplyIds),
+        actionableHumanReplyIds,
         pendingCount,
         gatingPendingCount,
         failingChecks,
@@ -824,21 +920,14 @@ export function classifyPrCheck({
          * hasn't approved the head since.
          */
         isViewerThreadAnswerDue:
-            unresolvedThreads.some((thread) => {
-                return (
-                    thread.openedBy === viewerLogin &&
-                    threadStatusRoles[thread.status].awaitsHumanAnswer
-                );
-            }) &&
+            isAwaitingViewerThreadAnswer &&
             !(
                 viewerVerdict?.state === RawReviewState.Approved &&
                 viewerVerdict.commit?.oid === pr.headRefOid
             ),
-        isBlockedOnHuman: thumbsUpWaitCount > 0 || isAwaitingRequestedReview,
+        isBlockedOnHuman: isAwaitingViewerThumbsUp || isAwaitingRequestedReview,
         /** A review thread waits on a human's answer or the viewer's 👍. */
-        isAwaitingThreadAnswer:
-            thumbsUpWaitCount > 0 ||
-            unresolvedThreads.some((thread) => threadStatusRoles[thread.status].awaitsHumanAnswer),
+        isAwaitingThreadAnswer: isAwaitingViewerThumbsUp || isAwaitingHumanAnswer,
         /** ISO time of the latest collaborator review or comment, empty when there is none. */
         humanActivityAt,
     };

@@ -13,6 +13,7 @@ import {
     type FolderInfo,
     type ReviewQueuePr,
 } from '@agent-storm/common';
+import {type PluginServerHost} from '@agent-storm/core/server';
 import {assertWrap, check, waitUntil} from '@augment-vir/assert';
 import {
     awaitedBlockingMap,
@@ -23,7 +24,6 @@ import {
     getEnumValues,
     getObjectTypedEntries,
     getObjectTypedKeys,
-    groupArrayBy,
     log,
     omitObjectKeys,
     pickObjectKeys,
@@ -37,6 +37,7 @@ import {
     extractCommandStderr,
     gitTimeout,
     instanceName,
+    isFolderTrusted,
     isReviewFolder,
     looksRateLimited,
     normalizePath,
@@ -72,7 +73,7 @@ import {
 } from './manual-review-state.js';
 import {hasReviewableChanges} from './push-review.js';
 import {isManualReviewHereCopy} from './review-folders.js';
-import {readReviewBuild, readReviewHost} from './review-host.js';
+import {buildNotRunningMessage, readReviewBuild, readReviewHost} from './review-host.js';
 import {readReviewThreadStatus} from './review-threads.js';
 import {findReviewedCheckouts} from './reviewed-checkouts.js';
 import {
@@ -208,13 +209,10 @@ const watchEntryShape = defineShape({
 
 type WatchEntry = typeof watchEntryShape.runtimeType;
 
-export type WatchModeDeps = {
-    /** The sidebar's folders. */
-    listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
-};
+export type WatchModeDeps = Pick<PluginServerHost, 'listFolders' | 'listFolderPrStatuses'>;
 
 const watchState: {
-    entries: Readonly<Record<string, WatchEntry>>;
+    entries: Readonly<Record<string, Readonly<WatchEntry>>>;
     lastSavedContents: string | undefined;
     /** Folders with a run in progress, so a slow run is never overlapped by the next one. */
     runningFolders: Map<string, AbortController>;
@@ -239,7 +237,7 @@ const maxPendingPolls = 36;
  * The shape's default, minus the placeholders a shape default carries for its array and nullable
  * fields.
  */
-const defaultEntry: WatchEntry = {
+const defaultEntry: Readonly<WatchEntry> = {
     ...watchEntryShape.default,
     pushLog: [],
     pass: undefined,
@@ -257,16 +255,25 @@ export function isWatchModeBusy(folder: string) {
     );
 }
 
+/** Spares each sidebar read from rebuilding a folder's info while its entry is unchanged. */
+const watchModeInfoByEntry = new WeakMap<Readonly<WatchEntry>, Readonly<FolderInfo['watchMode']>>();
+
 /** What the sidebar shows for a folder. */
 export function getWatchModeInfo(folder: string) {
-    const entry = watchState.entries[folder];
-    const status = entry?.isEnabled ? entry.status : WatchModeStatus.Off;
-    const message = status === entry?.status ? entry.message : '';
-    return {
+    const entry = watchState.entries[folder] || defaultEntry;
+    const cached = watchModeInfoByEntry.get(entry);
+    if (cached) {
+        return cached;
+    }
+    const status = entry.isEnabled ? entry.status : WatchModeStatus.Off;
+    const message = status === entry.status ? entry.message : '';
+    const watchMode = Object.freeze({
         status,
         message: status === WatchModeStatus.Off && isSettledStop(message) ? '' : message,
         sessionId: '',
-    };
+    });
+    watchModeInfoByEntry.set(entry, watchMode);
+    return watchMode;
 }
 
 /**
@@ -304,7 +311,7 @@ async function saveEntries() {
 }
 
 async function updateEntry(folder: string, update: Readonly<Partial<WatchEntry>>) {
-    const nextEntry = {
+    const nextEntry: Readonly<WatchEntry> = {
         ...(watchState.entries[folder] || defaultEntry),
         ...update,
     };
@@ -366,16 +373,28 @@ async function resumeFoldersWithNewPr(deps: Readonly<WatchModeDeps>) {
     if (!stoppedEntries.length) {
         return;
     }
-    const foldersByPath = groupArrayBy(await deps.listFolders(), (folder) => {
-        return normalizePath(folder.path);
-    });
+    const remainingPaths = new Set(stoppedEntries.map(([folder]) => folder));
+    const foldersByPath = new Map<
+        string,
+        ReturnType<WatchModeDeps['listFolderPrStatuses']>[number]
+    >();
+    /** Stops scanning the folder list as soon as every stopped folder has its status. */
+    for (const info of deps.listFolderPrStatuses()) {
+        const path = normalizePath(info.path);
+        if (remainingPaths.delete(path)) {
+            foldersByPath.set(path, info);
+            if (!remainingPaths.size) {
+                break;
+            }
+        }
+    }
     await Promise.all(
         stoppedEntries.map(
             async ([
                 folder,
                 entry,
             ]) => {
-                const info = foldersByPath[folder]?.[0];
+                const info = foldersByPath.get(folder);
                 const prNumber = Number(info?.prUrl?.split('/').at(-1));
                 if (
                     watchState.entries[folder] === entry &&
@@ -514,7 +533,7 @@ async function applyPostedVerdicts({
     if (!verdictEntries.length) {
         return;
     }
-    const foldersByPrUrl = Map.groupBy(await deps.listFolders(), ({prUrl}) => prUrl);
+    const foldersByPrUrl = Map.groupBy(deps.listFolderPrStatuses(), ({prUrl}) => prUrl);
     await Promise.all(
         verdictEntries.flatMap(({owner, repoName, branchName, prUrl, status}) => {
             return (foldersByPrUrl.get(prUrl) || []).map(async ({path, prStatus, prBaseBranch}) => {
@@ -1458,6 +1477,13 @@ async function checkFolder({
     isPassExited: boolean;
     signal: AbortSignal;
 }>) {
+    if (!(await isFolderTrusted(folder))) {
+        await stopWatching({
+            folder,
+            message: "This folder isn't trusted, so its Watch thread can't run.",
+        });
+        return;
+    }
     const branch = await readReviewHost().getCurrentBranch(folder);
     const slug = await readReviewHost().getRepoSlug(folder);
     if ((!branch || !slug) && !(await canStartGit())) {
@@ -1959,6 +1985,7 @@ async function checkFolder({
         if (!mergeEntry?.isEnabled) {
             return;
         }
+        const defaultBranch = await readDefaultBranch(folder);
         /**
          * The review runs in its own checkout, so passes can keep pushing fixes under it. Only the
          * merge waits for the verdict, and only while the PR still needs it: once GitHub counts the
@@ -1977,6 +2004,13 @@ async function checkFolder({
                   })
                 : undefined;
         if (watchState.entries[folder] !== mergeEntry) {
+            return;
+        } else if (defaultBranch && prCheck.baseBranch !== defaultBranch) {
+            /** Merging a stacked PR would land it in its parent's branch instead. */
+            await updateEntry(folder, {
+                status: WatchModeStatus.Watching,
+                message: `Ready to merge once its base branch ${prCheck.baseBranch} merges.`,
+            });
             return;
         } else if (
             manualReview &&
@@ -2192,6 +2226,9 @@ async function runFolder(
             return;
         } else if (message === gitCannotStartMessage) {
             /** Neither does git failing to start. */
+            return;
+        } else if (message === buildNotRunningMessage) {
+            /** Nor does Build being down, such as after its server part failed to start. */
             return;
         } else if (failureCount >= 2) {
             await stopWatching({

@@ -13,11 +13,14 @@ import {
 import {assert} from '@augment-vir/assert';
 import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {readFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
 import {
     classifyPrCheck,
     classifyThread,
     findQueuedSuiteChecks,
     hasNewPrWork,
+    leftForHumanMarker,
     PrNeed,
     reviewRequestNoteMarker,
     ThreadStatus,
@@ -885,6 +888,44 @@ describe(classifyThread.name, () => {
         );
     });
 
+    it('leaves any thread to a human after an AI reply that says so, until they answer', () => {
+        const mergeGuard: ReadonlyArray<TestComment> = [
+            {
+                login: 'flax-bot',
+                body: 'AI: Do not merge until #12 deploys.',
+                actorType: RawActorType.Bot,
+            },
+            {
+                login: 'viewer',
+                body: `AI: Left for you to resolve once #12 deploys.\n\n${leftForHumanMarker}`,
+            },
+        ];
+        assert.deepEquals(
+            [
+                mergeGuard,
+                [
+                    ...mergeGuard,
+                    {
+                        login: 'viewer',
+                        body: '#12 deployed, resolve it.',
+                    },
+                ],
+                [
+                    ...mergeGuard,
+                    {
+                        login: 'viewer',
+                        body: 'AI: Still waiting on #12.',
+                    },
+                ],
+            ].map(classify),
+            [
+                ThreadStatus.AwaitingHuman,
+                ThreadStatus.HumanReplied,
+                ThreadStatus.Actionable,
+            ],
+        );
+    });
+
     it('takes no reply from a stranger or a bot as an answer to a hand-off', () => {
         assert.deepEquals(
             [
@@ -1243,6 +1284,24 @@ describe(findQueuedSuiteChecks.name, () => {
                 },
             ]),
             0,
+        );
+    });
+
+    it('keeps the markers in the watch mode instructions in sync', async () => {
+        const instructions = await readFile(
+            resolve(import.meta.dirname, 'watch-mode-instructions.md'),
+            'utf8',
+        );
+
+        assert.deepEquals(
+            [
+                instructions.includes(reviewRequestNoteMarker),
+                instructions.includes(leftForHumanMarker),
+            ],
+            [
+                true,
+                true,
+            ],
         );
     });
 });
