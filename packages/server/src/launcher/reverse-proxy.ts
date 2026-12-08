@@ -2,11 +2,13 @@ import {chunkArray, HttpStatus} from '@augment-vir/common';
 import {type IncomingMessage, request, type ServerResponse} from 'node:http';
 import {connect} from 'node:net';
 import {type Duplex} from 'node:stream';
+import {forwardedForHeader} from '../login-throttle.js';
 
 const targetHost = '127.0.0.1';
 
 /**
- * Forwards one HTTP request to the server on `targetPort`, streaming both bodies. Without a target,
+ * Forwards one HTTP request to the server on `targetPort`, streaming both bodies, and tells it the
+ * browser's address in `X-Forwarded-For`, replacing any value the browser sent. Without a target,
  * answers 503 so the browser retries.
  */
 export function proxyRequest({
@@ -28,7 +30,10 @@ export function proxyRequest({
             port: targetPort,
             method: incoming.method,
             path: incoming.url,
-            headers: incoming.headers,
+            headers: {
+                ...incoming.headers,
+                [forwardedForHeader]: incoming.socket.remoteAddress,
+            },
         },
         (targetResponse) => {
             response.writeHead(
@@ -55,7 +60,8 @@ export function proxyRequest({
 
 /**
  * Forwards a WebSocket upgrade to the server on `targetPort` by replaying the request on a raw
- * connection, then piping both directions, so frames pass through untouched.
+ * connection, then piping both directions, so frames pass through untouched. Sets `X-Forwarded-For`
+ * the same way {@link proxyRequest} does.
  */
 export function proxyUpgrade({
     incoming,
@@ -79,7 +85,10 @@ export function proxyUpgrade({
                 `${incoming.method || 'GET'} ${incoming.url || '/'} HTTP/${incoming.httpVersion}`,
                 ...chunkArray(incoming.rawHeaders, {
                     chunkSize: 2,
-                }).map((nameAndValue) => nameAndValue.join(': ')),
+                })
+                    .filter(([name]) => name?.toLowerCase() !== forwardedForHeader)
+                    .map((nameAndValue) => nameAndValue.join(': ')),
+                `${forwardedForHeader}: ${incoming.socket.remoteAddress}`,
                 '',
                 '',
             ].join('\r\n'),

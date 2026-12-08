@@ -101,10 +101,10 @@ export const VirSettingsAccount = defineAppElement()({
                     description:
                         user.role === UserRole.Admin
                             ? 'Admin: can also manage accounts.'
-                            : 'Member: can do everything but manage accounts.',
+                            : "Member: can't manage accounts or change settings and actions shared by every account.",
                 })}>
                     <${ViraButton.assign({
-                        text: 'Log out',
+                        text: 'Log out of all devices',
                         color: ViraColorVariant.Neutral,
                     })}
                         ${listen('click', logOut)}

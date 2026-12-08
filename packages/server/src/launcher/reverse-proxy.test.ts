@@ -2,7 +2,7 @@ import {assert} from '@augment-vir/assert';
 import {HttpStatus} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {once} from 'node:events';
-import {createServer, request, type Server} from 'node:http';
+import {createServer, type IncomingMessage, request, type Server} from 'node:http';
 import {type AddressInfo} from 'node:net';
 import {type Duplex} from 'node:stream';
 import {proxyRequest, proxyUpgrade} from './reverse-proxy.js';
@@ -17,12 +17,15 @@ async function listenOnFreePort(server: Server) {
 function createEchoServer() {
     const server = createServer(async (incoming, response) => {
         const body = Buffer.concat(await incoming.toArray()).toString();
-        response.end(`${incoming.method} ${incoming.url} ${body}`);
+        response.end(
+            `${incoming.method} ${incoming.url} ${body} ${String(incoming.headers['x-forwarded-for'])}`,
+        );
     });
     server.on('upgrade', (incoming, socket: Duplex) => {
         socket.write(
             [
                 'HTTP/1.1 101 Switching Protocols',
+                `X-Seen-Forwarded-For: ${String(incoming.headers['x-forwarded-for'])}`,
                 `Upgrade: ${incoming.headers.upgrade}`,
                 'Connection: Upgrade',
                 '',
@@ -90,7 +93,18 @@ describe(proxyRequest.name, () => {
                 body: 'hello',
             });
 
-            assert.strictEquals(await response.text(), 'POST /some/path?query=1 hello');
+            assert.strictEquals(await response.text(), 'POST /some/path?query=1 hello 127.0.0.1');
+        });
+    });
+    it('replaces a client-supplied X-Forwarded-For', async () => {
+        await withServers(async (proxyPort) => {
+            const response = await fetch(`http://127.0.0.1:${proxyPort}/`, {
+                headers: {
+                    'x-forwarded-for': '203.0.113.9',
+                },
+            });
+
+            assert.strictEquals(await response.text(), 'GET /  127.0.0.1');
         });
     });
     it('answers 502 when the target is down', async () => {
@@ -134,21 +148,31 @@ describe(proxyUpgrade.name, () => {
                 headers: {
                     connection: 'Upgrade',
                     upgrade: 'echo',
+                    'x-forwarded-for': '203.0.113.9',
                 },
             });
             upgradeRequest.end();
             const [
-                ,
+                upgradeResponse,
                 socket,
             ] = (await once(upgradeRequest, 'upgrade')) satisfies unknown[] as [
-                unknown,
+                IncomingMessage,
                 Duplex,
             ];
             socket.write('ping');
             const [data] = (await once(socket, 'data')) satisfies unknown[] as [Buffer];
             socket.destroy();
 
-            assert.strictEquals(data.toString(), 'ping');
+            assert.deepEquals(
+                {
+                    echoed: data.toString(),
+                    forwardedFor: upgradeResponse.headers['x-seen-forwarded-for'],
+                },
+                {
+                    echoed: 'ping',
+                    forwardedFor: '127.0.0.1',
+                },
+            );
         });
     });
 });

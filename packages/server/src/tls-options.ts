@@ -23,9 +23,16 @@ export async function readTlsOptions() {
         newExtension: '.key',
     });
     try {
+        const [
+            cert,
+            key,
+        ] = await Promise.all([
+            readFile(certPath),
+            readFile(keyPath),
+        ]);
         return {
-            cert: await readFile(certPath),
-            key: await readFile(keyPath),
+            cert,
+            key,
         };
     } catch (error) {
         log.warning(

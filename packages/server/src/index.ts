@@ -23,10 +23,11 @@ import {
     folderSettingsApprovalEndpoint,
     folderSettingsEndpoint,
     folderSettingsOpenEndpoint,
+    folderTrustEndpoint,
     githubLoginEndpoint,
     hideRepoEndpoint,
     installUpdateEndpoint,
-    isOwnedByUser,
+    isInAudience,
     notificationsWebSocket,
     onboardingEndpoint,
     paneInputEndpoint,
@@ -77,9 +78,22 @@ import {
 } from '@augment-vir/common';
 import fastifyStatic from '@fastify/static';
 import {type WebSocketHostMessageType} from '@rest-vir/api';
-import {attachApi, createApiImplementor, implementApi, silentServerLogger} from '@rest-vir/host';
+import {
+    attachApi,
+    createApiImplementor,
+    implementApi,
+    silentServerLogger,
+    type ServerRequest,
+} from '@rest-vir/host';
 import {defaultPorts, PortEnvVar, readEnvPort} from 'agent-storm';
-import {manualReviewSkillDir, normalizePath} from 'agent-storm-util';
+import {
+    createPrivateUserDataDir,
+    findTrustingFolder,
+    manualReviewSkillDir,
+    normalizePath,
+    readTrustedFolders,
+    saveFolderTrust,
+} from 'agent-storm-util';
 import {resolveCsrfHeaderName} from 'auth-vir';
 import {getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import fastify, {type FastifyInstance} from 'fastify';
@@ -87,7 +101,7 @@ import {appendFileSync, renameSync, statSync} from 'node:fs';
 import {appendFile, mkdir, stat} from 'node:fs/promises';
 import {join, sep} from 'node:path';
 import {EndpointAccess, findRouteAccess, isRouteAllowed} from './access.js';
-import {loadAppState, updateAppState} from './app-state.js';
+import {addSavedRepo, hasSavedRepoPath, loadAppStateSnapshot, updateAppState} from './app-state.js';
 import {initAuth, removeSetupCode, verifySetupCode} from './auth.js';
 import {startConfigBackupLoop} from './config-backup.js';
 import {
@@ -117,6 +131,7 @@ import {
     legacySessionStorePath,
     serverLogPath,
     sessionStorePath,
+    userTempDir,
 } from './file-paths.js';
 import {
     ActivityKind,
@@ -140,7 +155,7 @@ import {
 import {readFrontendBuildId} from './frontend-build-id.js';
 import {readGitHubLogin, startGitHubLogin} from './github-login.js';
 import {startLivePaneTracking} from './live-panes.js';
-import {createLoginThrottle} from './login-throttle.js';
+import {createLoginThrottle, readClientAddress} from './login-throttle.js';
 import {migrateBuildPluginId} from './migrate-build-plugin-id.js';
 import {migrateReviewFolders} from './migrate-review-folders.js';
 import {
@@ -209,6 +224,11 @@ import {getUserStore, normalizeUsername, UserInputError} from './users-database.
 /** Past this size the server log is moved to a `.old` copy, so a long session can't fill the disk. */
 const maxServerLogBytes = 20_000_000;
 
+await createPrivateUserDataDir();
+await mkdir(userTempDir, {
+    recursive: true,
+});
+
 /**
  * Mirror stdout/stderr to `serverLogPath` so the assistant can tail the backend output instead of
  * asking the user to copy/paste console lines. Each start appends after a marker line rather than
@@ -265,6 +285,26 @@ type SocketAttachment = {
 
 const attachmentsByWebSocket = new WeakMap<object, SocketAttachment>();
 
+/** Every open WebSocket, with the account that opened it. */
+const userSockets = new Map<
+    {
+        terminate(): void;
+    },
+    PublicUser['id']
+>();
+
+/**
+ * Drops every WebSocket the account has open, once its logins stop being valid, so none keeps the
+ * access its login gave. A dropped terminal socket only detaches from its process.
+ */
+function closeUserSockets(userId: PublicUser['id']) {
+    userSockets.forEach((socketUserId, socket) => {
+        if (socketUserId === userId) {
+            socket.terminate();
+        }
+    });
+}
+
 await migrateLegacyConfigFiles();
 
 await migrateReviewFolders({
@@ -313,9 +353,8 @@ if (startupAdmin) {
 await startPluginServers(({message, audience}) => {
     pluginEventSockets.forEach((user, socket) => {
         if (
-            !audience ||
-            isOwnedByUser({
-                ownerUserId: audience.ownerUserId,
+            isInAudience({
+                audience,
                 user,
             })
         ) {
@@ -339,9 +378,14 @@ type HostContext = {
     user: PublicUser | undefined;
 };
 
+/** For routes that aren't public, where {@link isRouteAllowed} has already rejected a missing login. */
+function requireUser(context: Readonly<HostContext>) {
+    return assertWrap.isDefined(context.user);
+}
+
 const implementor = createApiImplementor<HostContext>()(agentStormService);
 
-/** Blocks guessing a username's password past a few tries at a time. */
+/** Blocks one address from guessing one username's password past a few tries at a time. */
 const loginThrottle = createLoginThrottle({
     maxAttempts: 10,
     window: {
@@ -349,7 +393,15 @@ const loginThrottle = createLoginThrottle({
     },
 });
 
-/** Blocks guessing the setup code past a few tries at a time. */
+/** Blocks one address from trying many usernames, which {@link loginThrottle} alone allows. */
+const loginAddressThrottle = createLoginThrottle({
+    maxAttempts: 50,
+    window: {
+        minutes: 15,
+    },
+});
+
+/** Blocks one address from guessing the setup code past a few tries at a time. */
 const setupThrottle = createLoginThrottle({
     maxAttempts: 10,
     window: {
@@ -357,8 +409,13 @@ const setupThrottle = createLoginThrottle({
     },
 });
 
-/** {@link setupThrottle}'s only key, since there is one setup code. */
-const setupThrottleKey = 'setup';
+function readRequestAddress(request: Readonly<ServerRequest>) {
+    return readClientAddress({
+        headers: request.headers,
+        remoteAddress: request.socket.remoteAddress,
+        isBehindLauncher: !!launcherOrigin,
+    });
+}
 
 function createErrorMessageResponse(errorMessage: string) {
     return {
@@ -396,13 +453,16 @@ const authStatusImplementation = implementor.implementEndpoint(authStatusEndpoin
 });
 
 const authSetupImplementation = implementor.implementEndpoint(authSetupEndpoint, {
-    async [HttpMethod.Post]({requestData, requestHeaders}) {
-        if (!setupThrottle.reserveAttempt(setupThrottleKey)) {
-            return createErrorMessageResponse('Too many wrong setup codes. Try again later.');
+    async [HttpMethod.Post]({requestData, requestHeaders, request}) {
+        const throttleKey = readRequestAddress(request);
+        if (!setupThrottle.reserveAttempt(throttleKey)) {
+            return createErrorMessageResponse(
+                'Too many wrong setup codes from this device. Try again later.',
+            );
         } else if (!(await verifySetupCode(requestData.setupCode))) {
             return createErrorMessageResponse('That setup code is wrong.');
         }
-        setupThrottle.clearAttempts(setupThrottleKey);
+        setupThrottle.clearAttempts(throttleKey);
         return await answerUserInputErrors(async () => {
             const user = await (await getUserStore()).createFirstAdmin(requestData);
             await removeSetupCode();
@@ -429,11 +489,15 @@ const authSetupImplementation = implementor.implementEndpoint(authSetupEndpoint,
 });
 
 const authLoginImplementation = implementor.implementEndpoint(authLoginEndpoint, {
-    async [HttpMethod.Post]({requestData, requestHeaders}) {
-        const throttleKey = normalizeUsername(requestData.username);
-        if (!loginThrottle.reserveAttempt(throttleKey)) {
+    async [HttpMethod.Post]({requestData, requestHeaders, request}) {
+        const address = readRequestAddress(request);
+        const throttleKey = `${address}|${normalizeUsername(requestData.username)}`;
+        if (
+            !loginAddressThrottle.reserveAttempt(address) ||
+            !loginThrottle.reserveAttempt(throttleKey)
+        ) {
             return createErrorMessageResponse(
-                'Too many failed logins for that account. Try again later.',
+                'Too many login attempts from this device. Try again later.',
             );
         }
         const user = await (await getUserStore()).verifyLogin(requestData);
@@ -458,7 +522,11 @@ const authLoginImplementation = implementor.implementEndpoint(authLoginEndpoint,
 });
 
 const authLogoutImplementation = implementor.implementEndpoint(authLogoutEndpoint, {
-    async [HttpMethod.Post]({requestHeaders}) {
+    async [HttpMethod.Post]({requestHeaders, context}) {
+        if (context.user) {
+            await (await getUserStore()).resetSessions(context.user.id);
+            closeUserSockets(context.user.id);
+        }
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -475,13 +543,14 @@ const authLogoutImplementation = implementor.implementEndpoint(authLogoutEndpoin
 const changePasswordImplementation = implementor.implementEndpoint(changePasswordEndpoint, {
     async [HttpMethod.Post]({requestData, requestHeaders, context}) {
         return await answerUserInputErrors(async () => {
-            const userId = assertWrap.isDefined(context.user).id;
+            const userId = requireUser(context).id;
             await (
                 await getUserStore()
             ).changeOwnPassword({
                 ...requestData,
                 userId,
             });
+            closeUserSockets(userId);
             return {
                 [HttpStatus.Ok]: {
                     responseData: {
@@ -513,12 +582,17 @@ const usersImplementation = implementor.implementEndpoint(usersEndpoint, {
 });
 
 const createUserImplementation = implementor.implementEndpoint(createUserEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
+    async [HttpMethod.Post]({requestData, context}) {
         return await answerUserInputErrors(async () => {
             return {
                 [HttpStatus.Ok]: {
                     responseData: {
-                        user: await (await getUserStore()).createUser(requestData),
+                        user: await (
+                            await getUserStore()
+                        ).createUser({
+                            ...requestData,
+                            settingsSourceUserId: requireUser(context).id,
+                        }),
                     },
                 },
             };
@@ -529,10 +603,13 @@ const createUserImplementation = implementor.implementEndpoint(createUserEndpoin
 const updateUserImplementation = implementor.implementEndpoint(updateUserEndpoint, {
     async [HttpMethod.Post]({requestData}) {
         return await answerUserInputErrors(async () => {
+            const user = await (await getUserStore()).updateUser(requestData);
+            /** Open sockets keep the role they opened with, so they reconnect with the new one. */
+            closeUserSockets(user.id);
             return {
                 [HttpStatus.Ok]: {
                     responseData: {
-                        user: await (await getUserStore()).updateUser(requestData),
+                        user,
                     },
                 },
             };
@@ -544,6 +621,7 @@ const resetUserPasswordImplementation = implementor.implementEndpoint(resetUserP
     async [HttpMethod.Post]({requestData, requestHeaders, context}) {
         return await answerUserInputErrors(async () => {
             await (await getUserStore()).setPassword(requestData);
+            closeUserSockets(requestData.userId);
             return {
                 [HttpStatus.Ok]: {
                     responseData: {
@@ -569,6 +647,7 @@ const deleteUserImplementation = implementor.implementEndpoint(deleteUserEndpoin
     async [HttpMethod.Post]({requestData}) {
         return await answerUserInputErrors(async () => {
             await (await getUserStore()).deactivateUser(requestData.userId);
+            closeUserSockets(requestData.userId);
             return {
                 [HttpStatus.Ok]: {
                     responseData: {
@@ -584,12 +663,12 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
     async [HttpMethod.Get]({context}) {
         return {
             [HttpStatus.Ok]: {
-                responseData: await loadUserSettings(assertWrap.isDefined(context.user).id),
+                responseData: await loadUserSettings(requireUser(context).id),
             },
         };
     },
     async [HttpMethod.Put]({requestData, context}) {
-        const userId = assertWrap.isDefined(context.user).id;
+        const userId = requireUser(context).id;
         await saveUserSettings({
             userId,
             settings: requestData,
@@ -606,7 +685,7 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
     },
     async [HttpMethod.Patch]({requestData, context}) {
         const settings = await patchUserSettings({
-            userId: assertWrap.isDefined(context.user).id,
+            userId: requireUser(context).id,
             patch: requestData,
         });
         await refreshFolderInfoNow();
@@ -620,9 +699,16 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
 
 const folderSettingsImplementation = implementor.implementEndpoint(folderSettingsEndpoint, {
     async [HttpMethod.Post]({requestData}) {
-        const files = await readFolderSettingsFiles({
-            folder: normalizePath(requestData.folder),
-        });
+        const folder = normalizePath(requestData.folder);
+        const [
+            files,
+            trustedFolders,
+        ] = await Promise.all([
+            readFolderSettingsFiles({
+                folder,
+            }),
+            readTrustedFolders(),
+        ]);
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -634,6 +720,10 @@ const folderSettingsImplementation = implementor.implementEndpoint(folderSetting
                             approval: file.approval,
                             problem: file.problem,
                         };
+                    }),
+                    trustedFolder: findTrustingFolder({
+                        folder,
+                        trustedFolders,
                     }),
                 },
             },
@@ -658,6 +748,19 @@ const folderSettingsApprovalImplementation = implementor.implementEndpoint(
         },
     },
 );
+
+const folderTrustImplementation = implementor.implementEndpoint(folderTrustEndpoint, {
+    async [HttpMethod.Put]({requestData}) {
+        await saveFolderTrust(requestData);
+        return {
+            [HttpStatus.Ok]: {
+                responseData: {
+                    ok: true,
+                },
+            },
+        };
+    },
+});
 
 const folderSettingsOpenImplementation = implementor.implementEndpoint(folderSettingsOpenEndpoint, {
     async [HttpMethod.Post]({requestData}) {
@@ -747,30 +850,48 @@ const pluginEventSockets = new Map<
 
 const pluginEventsImplementation = implementor.implementWebSocket(pluginEventsWebSocket, {
     open({webSocket, context}) {
-        pluginEventSockets.set(webSocket, assertWrap.isDefined(context.user));
+        const user = requireUser(context);
+        pluginEventSockets.set(webSocket, user);
+        userSockets.set(webSocket, user.id);
     },
     close({webSocket}) {
         pluginEventSockets.delete(webSocket);
+        userSockets.delete(webSocket);
     },
 });
 
 const notificationsImplementation = implementor.implementWebSocket(notificationsWebSocket, {
-    async open({webSocket}) {
-        setNotificationSocket(webSocket, {
-            isActive: false,
-            paths: [],
+    async open({webSocket, context}) {
+        const user = requireUser(context);
+        userSockets.set(webSocket, user.id);
+        await setNotificationSocket({
+            socket: webSocket,
+            user,
+            windowState: {
+                isActive: false,
+                deviceId: '',
+                paths: [],
+            },
         });
-        await sendSavedNotifications(webSocket);
+        await sendSavedNotifications({
+            socket: webSocket,
+            user,
+        });
     },
-    async message({webSocket, message}) {
+    async message({webSocket, message, context}) {
         if ('dismissedIds' in message) {
             await sendDismissedNotifications(message.dismissedIds);
         } else {
-            setNotificationSocket(webSocket, message);
+            await setNotificationSocket({
+                socket: webSocket,
+                user: requireUser(context),
+                windowState: message,
+            });
         }
     },
     close({webSocket}) {
         removeNotificationSocket(webSocket);
+        userSockets.delete(webSocket);
     },
 });
 
@@ -787,8 +908,11 @@ const pushKeyImplementation = implementor.implementEndpoint(pushKeyEndpoint, {
 });
 
 const pushSubscribeImplementation = implementor.implementEndpoint(pushSubscribeEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
-        await addPushSubscription(requestData);
+    async [HttpMethod.Post]({requestData, context}) {
+        await addPushSubscription({
+            ...requestData,
+            ownerUserId: requireUser(context).id,
+        });
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -826,19 +950,7 @@ const pushTestImplementation = implementor.implementEndpoint(pushTestEndpoint, {
 
 const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
     async [HttpMethod.Post]({requestData, context}) {
-        const path = normalizePath(requestData.path);
-        const isNew = !(await loadAppState()).repos.some((repo) => repo.path === path);
-        await updateAppState((state) => {
-            return {
-                ...state,
-                repos: [
-                    ...state.repos.filter((repo) => repo.path !== path),
-                    {
-                        path,
-                    },
-                ],
-            };
-        });
+        const {path, isNew} = await addSavedRepo(requestData.path);
         /**
          * Re-adding a saved repo stamps it as used and no longer hidden, so the sidebar shows it
          * again.
@@ -863,7 +975,7 @@ const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
             [HttpStatus.Ok]: {
                 responseData: {
                     repos: addRepoActivity({
-                        repos: (await loadAppState()).repos,
+                        repos: (await loadAppStateSnapshot()).repos,
                         user: context.user,
                     }),
                     isNew,
@@ -874,30 +986,36 @@ const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
 });
 
 const uiLayoutImplementation = implementor.implementEndpoint(uiLayoutEndpoint, {
-    async [HttpMethod.Get]() {
+    async [HttpMethod.Get]({context}) {
         return {
             [HttpStatus.Ok]: {
-                responseData: await loadUiLayout(),
+                responseData: await loadUiLayout(requireUser(context).id),
             },
         };
     },
 });
 
 const tabLayoutSaveImplementation = implementor.implementEndpoint(tabLayoutSaveEndpoint, {
-    async [HttpMethod.Put]({requestData}) {
+    async [HttpMethod.Put]({requestData, context}) {
         return {
             [HttpStatus.Ok]: {
-                responseData: await saveTabLayout(requestData),
+                responseData: await saveTabLayout({
+                    ...requestData,
+                    userId: requireUser(context).id,
+                }),
             },
         };
     },
 });
 
 const activityBarSaveImplementation = implementor.implementEndpoint(activityBarSaveEndpoint, {
-    async [HttpMethod.Put]({requestData}) {
+    async [HttpMethod.Put]({requestData, context}) {
         return {
             [HttpStatus.Ok]: {
-                responseData: await saveActivityBar(requestData),
+                responseData: await saveActivityBar({
+                    ...requestData,
+                    userId: requireUser(context).id,
+                }),
             },
         };
     },
@@ -906,10 +1024,13 @@ const activityBarSaveImplementation = implementor.implementEndpoint(activityBarS
 const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
     rememberedSelectionSaveEndpoint,
     {
-        async [HttpMethod.Put]({requestData}) {
+        async [HttpMethod.Put]({requestData, context}) {
             return {
                 [HttpStatus.Ok]: {
-                    responseData: await saveRememberedSelection(requestData),
+                    responseData: await saveRememberedSelection({
+                        ...requestData,
+                        userId: requireUser(context).id,
+                    }),
                 },
             };
         },
@@ -919,22 +1040,24 @@ const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
 const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
     async [HttpMethod.Get]({context}) {
         const [
-            foldersWithSettings,
+            foldersWithApproval,
             settingsRevisions,
             {repos},
             pluginsRevision,
             frontendBuildId,
+            trustedFolders,
         ] = await Promise.all([
             runAsUser(context.user, getCachedFolders).then(readFoldersWithSettingsApproval),
             readSettingsRevisions(context.user?.id),
-            loadAppState(),
+            loadAppStateSnapshot(),
             readPluginsRevision(),
             readFrontendBuildId(),
+            readTrustedFolders(),
         ]);
         return {
             [HttpStatus.Ok]: {
                 responseData: {
-                    folders: foldersWithSettings.map(({folder, hasUnapprovedSettings}) => {
+                    folders: foldersWithApproval.map(({folder, hasUnapprovedSettings}) => {
                         return {
                             ...folder,
                             watchMode: readPluginWatchMode({
@@ -942,6 +1065,10 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                                 fallback: folder.watchMode,
                             }),
                             hasUnapprovedSettings,
+                            trustedFolder: findTrustingFolder({
+                                folder: folder.path,
+                                trustedFolders,
+                            }),
                         };
                     }),
                     ...settingsRevisions,
@@ -1348,8 +1475,7 @@ const restartDaemonImplementation = implementor.implementEndpoint(restartDaemonE
  */
 async function findOwningRepo(folder: string) {
     const repoPath = findParentRepoPath(folder) || normalizePath(folder);
-    const state = await loadAppState().catch(() => undefined);
-    return state?.repos.some((repo) => repo.path === repoPath) ? repoPath : undefined;
+    return (await hasSavedRepoPath(repoPath).catch(() => false)) ? repoPath : undefined;
 }
 
 const touchRepoImplementation = implementor.implementEndpoint(touchRepoEndpoint, {
@@ -1490,6 +1616,7 @@ const createPathImplementation = implementor.implementEndpoint(createPathEndpoin
 
 const ptyImplementation = implementor.implementWebSocket(ptyWebSocket, {
     async open({webSocket, searchParams, context}) {
+        userSockets.set(webSocket, requireUser(context).id);
         await runAsUser(context.user, async () => {
             const folder = searchParams.folder;
             const kind = searchParams.kind;
@@ -1529,6 +1656,14 @@ const ptyImplementation = implementor.implementWebSocket(ptyWebSocket, {
                     }
                 },
             });
+            /**
+             * A logout, or the browser leaving, can close the socket while the pane attaches, after
+             * `close` already ran with no attachment to close.
+             */
+            if (webSocket.readyState !== webSocket.OPEN) {
+                attachment.close();
+                return;
+            }
             attachmentsByWebSocket.set(webSocket, {
                 attachment,
                 folder,
@@ -1563,6 +1698,7 @@ const ptyImplementation = implementor.implementWebSocket(ptyWebSocket, {
         const socketAttachment = attachmentsByWebSocket.get(webSocket);
         socketAttachment?.attachment.close();
         attachmentsByWebSocket.delete(webSocket);
+        userSockets.delete(webSocket);
     },
 });
 
@@ -1575,8 +1711,17 @@ const implementation = implementApi<HostContext>()(agentStormService, {
     serverLogger: {
         info: silentServerLogger.info,
     },
-    async createHostContext({requestHeaders, endpointDefinition, webSocketDefinition, response}) {
-        const access = findRouteAccess((endpointDefinition || webSocketDefinition)?.path || '');
+    async createHostContext({
+        requestHeaders,
+        endpointDefinition,
+        webSocketDefinition,
+        request,
+        response,
+    }) {
+        const access = findRouteAccess({
+            path: (endpointDefinition || webSocketDefinition)?.path || '',
+            method: request.method,
+        });
         if (!access) {
             return {
                 reject: {
@@ -1631,6 +1776,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         settingsImplementation,
         folderSettingsImplementation,
         folderSettingsApprovalImplementation,
+        folderTrustImplementation,
         folderSettingsOpenImplementation,
         pluginsImplementation,
         pluginDecisionImplementation,

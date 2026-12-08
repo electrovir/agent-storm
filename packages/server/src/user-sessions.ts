@@ -1,6 +1,7 @@
 import {authCsrfOption, type PublicUser} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {ensureArray, omitObjectKeys} from '@augment-vir/common';
+import {readFileOrUndefined} from 'agent-storm-util';
 import {
     AuthCookie,
     BackendAuthClient,
@@ -8,7 +9,7 @@ import {
     generateNewJwtKeys,
     type RawJwtKeys,
 } from 'auth-vir';
-import {mkdir, readFile, writeFile} from 'node:fs/promises';
+import {mkdir, writeFile} from 'node:fs/promises';
 import {type IncomingHttpHeaders, type OutgoingHttpHeaders} from 'node:http';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 import {jwtKeysPath, serverStateDir} from './file-paths.js';
@@ -26,9 +27,7 @@ const jwtKeysState: {
 };
 
 async function loadOrCreateJwtKeys(): Promise<RawJwtKeys> {
-    const stored: unknown = JSON.parse(
-        (await readFile(jwtKeysPath, 'utf8').catch(() => undefined)) || 'null',
-    );
+    const stored: unknown = JSON.parse((await readFileOrUndefined(jwtKeysPath)) || 'null');
     if (checkValidShape(stored, rawJwtKeysShape)) {
         return stored;
     }
@@ -49,23 +48,31 @@ const authClient: BackendAuthClient<PublicUser, PublicUser['id']> = new BackendA
     serviceOrigin: 'http://localhost',
     /** Allows the cookies over plain HTTP, which the app serves on a LAN without TLS. */
     isDev: true,
-    async getJwtKeys() {
-        jwtKeysState.keys ||= loadOrCreateJwtKeys();
-        return await jwtKeysState.keys;
+    getJwtKeys() {
+        jwtKeysState.keys ??= loadOrCreateJwtKeys().catch((error: unknown) => {
+            jwtKeysState.keys = undefined;
+            throw error;
+        });
+        return jwtKeysState.keys;
     },
     async getUserFromDatabase({userId, requestHeaders}) {
-        /** Auth-vir doesn't pass along when the login started, so it's read from the cookie again. */
-        const login = await extractUserIdFromRequestHeaders({
-            headers: requestHeaders,
-            jwtParams: await authClient.getJwtParams(),
-            csrfHeaderNameOption: authCsrfOption,
-            cookieName: AuthCookie.Auth,
-        });
         return await (
             await getUserStore()
         ).findSessionUser({
             userId,
-            sessionStartedAt: login?.sessionStartedAt,
+            /**
+             * Auth-vir doesn't pass along when the login started, so it's read from the cookie
+             * again.
+             */
+            async readSessionStartedAt() {
+                const login = await extractUserIdFromRequestHeaders({
+                    headers: requestHeaders,
+                    jwtParams: await authClient.getJwtParams(),
+                    csrfHeaderNameOption: authCsrfOption,
+                    cookieName: AuthCookie.Auth,
+                });
+                return login?.sessionStartedAt;
+            },
         });
     },
     userSessionIdleTimeout: {

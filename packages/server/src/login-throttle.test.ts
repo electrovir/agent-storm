@@ -1,6 +1,6 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {createLoginThrottle} from './login-throttle.js';
+import {createLoginThrottle, readClientAddress} from './login-throttle.js';
 
 function createTestThrottle() {
     const clock = {
@@ -53,5 +53,48 @@ describe(createLoginThrottle.name, () => {
         throttle.reserveAttempt('alice');
         throttle.clearAttempts('alice');
         assert.isTrue(throttle.reserveAttempt('alice'));
+    });
+});
+
+describe(readClientAddress.name, () => {
+    const forwardedHeaders = {
+        'x-forwarded-for': '203.0.113.9',
+    };
+
+    it('trusts X-Forwarded-For only from the launcher over loopback', () => {
+        assert.deepEquals(
+            [
+                readClientAddress({
+                    headers: forwardedHeaders,
+                    remoteAddress: '::1',
+                    isBehindLauncher: true,
+                }),
+                readClientAddress({
+                    headers: forwardedHeaders,
+                    remoteAddress: '198.51.100.4',
+                    isBehindLauncher: true,
+                }),
+                readClientAddress({
+                    headers: forwardedHeaders,
+                    remoteAddress: '127.0.0.1',
+                    isBehindLauncher: false,
+                }),
+            ],
+            [
+                '203.0.113.9',
+                '198.51.100.4',
+                '127.0.0.1',
+            ],
+        );
+    });
+    it('falls back to the socket address without the header', () => {
+        assert.strictEquals(
+            readClientAddress({
+                headers: {},
+                remoteAddress: '127.0.0.1',
+                isBehindLauncher: true,
+            }),
+            '127.0.0.1',
+        );
     });
 });

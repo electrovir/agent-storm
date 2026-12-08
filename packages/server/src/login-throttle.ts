@@ -1,8 +1,44 @@
+import {check} from '@augment-vir/assert';
 import {type AnyDuration, convertDuration} from 'date-vir';
+import {type IncomingHttpHeaders} from 'node:http';
+
+/** The header the launcher's proxy writes the browser's address into. */
+export const forwardedForHeader = 'x-forwarded-for';
+
+const loopbackAddresses: ReadonlyArray<string> = [
+    '127.0.0.1',
+    '::1',
+];
 
 /**
- * Counts login attempts per key (a normalized username) and blocks a key after too many within
- * `window`, until its oldest counted attempt ages out. A successful attempt clears its key.
+ * The address a request came from, for throttling. `X-Forwarded-For` is only believed when the
+ * server runs behind the launcher and the connection is from loopback (the launcher itself), since
+ * otherwise any client could write it.
+ */
+export function readClientAddress({
+    headers,
+    remoteAddress,
+    isBehindLauncher,
+}: Readonly<{
+    headers: Readonly<IncomingHttpHeaders>;
+    remoteAddress: string | undefined;
+    isBehindLauncher: boolean;
+}>) {
+    const forwardedFor = headers[forwardedForHeader];
+    return (
+        (isBehindLauncher &&
+        remoteAddress &&
+        loopbackAddresses.includes(remoteAddress) &&
+        check.isString(forwardedFor)
+            ? forwardedFor.trim()
+            : remoteAddress) || 'unknown'
+    );
+}
+
+/**
+ * Counts login attempts per key (such as a client address and username) and blocks a key after too
+ * many within `window`, until its oldest counted attempt ages out. A successful attempt clears its
+ * key.
  */
 export function createLoginThrottle({
     maxAttempts,

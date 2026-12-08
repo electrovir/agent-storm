@@ -2,7 +2,7 @@ import {ensureErrorAndPrependMessage, log} from '@augment-vir/common';
 import {pendingAuthSecretPath} from 'agent-storm-util';
 import {doesPasswordMatchHash, hashPassword} from 'auth-vir';
 import {randomBytes} from 'node:crypto';
-import {watch, type FSWatcher} from 'node:fs';
+import {watch, writeSync, type FSWatcher} from 'node:fs';
 import {mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {authSecretFileName, authSecretPath, serverStateDir} from './file-paths.js';
 import {launcherOriginEnvVar} from './release-build.js';
@@ -65,13 +65,22 @@ async function reportNewSecret(cleartext: string): Promise<void> {
         log.info('A setup code is waiting. Run `npx agent-storm` to print it.');
         return;
     }
-    log.info(
-        [
-            `setup code: ${cleartext}`,
-            'Enter it in the app to create the first admin account.',
-            `Delete ${authSecretPath} to generate a new code.`,
-        ].join('\n'),
-    );
+    const message = [
+        `setup code: ${cleartext}`,
+        'Enter it in the app to create the first admin account.',
+        `Delete ${authSecretPath} to generate a new code.`,
+        '',
+    ].join('\n');
+    try {
+        /** Written to the terminal directly, past `index.ts`'s copy of stdout into the server log. */
+        writeSync(process.stdout.fd, message);
+    } catch {
+        /**
+         * A synchronous write throws (such as `EAGAIN` on a full non-blocking pipe); `log` does
+         * not.
+         */
+        log.info(message);
+    }
 }
 
 /** Uses the stored hash when there is a valid one, else generates and stores a new secret. */
