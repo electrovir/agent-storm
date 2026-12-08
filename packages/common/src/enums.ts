@@ -361,3 +361,11 @@ export enum OnboardingStep {
     StartAtLogin = 'start-at-login',
     Notifications = 'notifications',
 }
+
+/** Whether this computer trusts the root certificate that signs Agent Storm's HTTPS certificate. */
+export enum RootTrust {
+    Trusted = 'trusted',
+    Untrusted = 'untrusted',
+    /** Agent Storm has no way to check on this operating system. */
+    Unknown = 'unknown',
+}

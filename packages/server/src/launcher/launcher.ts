@@ -1,4 +1,4 @@
-import {waitUntil} from '@augment-vir/assert';
+import {assertWrap, waitUntil} from '@augment-vir/assert';
 import {extractErrorMessage, log} from '@augment-vir/common';
 import {
     activateVersion,
@@ -18,7 +18,11 @@ import {type AddressInfo, createServer as createNetServer} from 'node:net';
 import {resolve} from 'node:path';
 import {type Duplex} from 'node:stream';
 import {checkValidShape} from 'object-shape-tester';
-import {launcherOriginEnvVar, launcherSwitchRequestShape} from '../release-build.js';
+import {
+    launcherOriginEnvVar,
+    launcherRestartRequestShape,
+    launcherSwitchRequestShape,
+} from '../release-build.js';
 import {readPublicAddress} from './public-address.js';
 import {proxyRequest, proxyUpgrade} from './reverse-proxy.js';
 
@@ -37,12 +41,12 @@ type RunningServer = {
 const launcherState: {
     server: RunningServer | undefined;
     isSwitching: boolean;
+    publicServer: Awaited<ReturnType<typeof startPublicServer>> | undefined;
 } = {
     server: undefined,
     isSwitching: false,
+    publicServer: undefined,
 };
-
-const publicAddress = await readPublicAddress();
 
 async function findFreePort() {
     const probe = createNetServer();
@@ -123,7 +127,7 @@ async function startServer(version: string): Promise<RunningServer> {
             env: {
                 ...process.env,
                 [PortEnvVar.Backend]: String(port),
-                [launcherOriginEnvVar]: publicAddress.origin,
+                [launcherOriginEnvVar]: assertWrap.isDefined(launcherState.publicServer).origin,
             },
         },
     );
@@ -140,6 +144,13 @@ async function startServer(version: string): Promise<RunningServer> {
                 log.error(
                     `Agent Storm failed to switch to ${message.switchTo}: ${extractErrorMessage(error)}`,
                 );
+                process.exit(1);
+            }
+        } else if (checkValidShape(message, launcherRestartRequestShape)) {
+            try {
+                await restart();
+            } catch (error) {
+                log.error(`Agent Storm failed to restart: ${extractErrorMessage(error)}`);
                 process.exit(1);
             }
         }
@@ -220,30 +231,74 @@ function getTargetPort() {
     return launcherState.isSwitching ? undefined : launcherState.server?.port;
 }
 
-const publicServer = publicAddress.tlsOptions
-    ? createHttpsServer(publicAddress.tlsOptions)
-    : createHttpServer();
-publicServer.on('request', (incoming, response) => {
-    proxyRequest({
-        incoming,
-        response,
-        targetPort: getTargetPort(),
+/**
+ * Listens on the browser's port: on every network over https, or, without a usable certificate,
+ * only on loopback over http, where the server serves only its HTTPS setup.
+ */
+async function startPublicServer() {
+    const publicAddress = await readPublicAddress();
+    const server = publicAddress.tlsOptions
+        ? createHttpsServer(publicAddress.tlsOptions)
+        : createHttpServer();
+    server.on('request', (incoming, response) => {
+        proxyRequest({
+            incoming,
+            response,
+            targetPort: getTargetPort(),
+        });
     });
-});
-publicServer.on('upgrade', (incoming, socket: Duplex, head: Buffer) => {
-    proxyUpgrade({
-        incoming,
-        socket,
-        head,
-        targetPort: getTargetPort(),
+    server.on('upgrade', (incoming, socket: Duplex, head: Buffer) => {
+        proxyUpgrade({
+            incoming,
+            socket,
+            head,
+            targetPort: getTargetPort(),
+        });
     });
-});
-publicServer.listen(publicAddress.port, '0.0.0.0');
-await once(publicServer, 'listening');
-await writeFileAtomically({
-    path: launcherOriginPath,
-    contents: publicAddress.origin,
-});
+    server.listen(publicAddress.port, publicAddress.tlsOptions ? '0.0.0.0' : '127.0.0.1');
+    await once(server, 'listening');
+    await writeFileAtomically({
+        path: launcherOriginPath,
+        contents: publicAddress.origin,
+    });
+    if (publicAddress.problem) {
+        log.warning(
+            `Agent Storm only serves its HTTPS setup, at ${publicAddress.origin} on this computer: ${publicAddress.problem}`,
+        );
+    }
+    return {
+        server,
+        origin: publicAddress.origin,
+    };
+}
+
+/**
+ * Starts the running version again behind a new public server, which picks up a certificate the
+ * HTTPS setup just made.
+ */
+async function restart() {
+    const replacedServer = launcherState.server;
+    const replacedPublicServer = launcherState.publicServer;
+    if (launcherState.isSwitching || !replacedServer || !replacedPublicServer) {
+        return;
+    }
+    launcherState.isSwitching = true;
+    launcherState.server = undefined;
+    try {
+        await stopServer(replacedServer);
+        const closed = once(replacedPublicServer.server, 'close');
+        replacedPublicServer.server.close();
+        replacedPublicServer.server.closeAllConnections();
+        await closed;
+        launcherState.publicServer = await startPublicServer();
+        launcherState.server = await startServer(replacedServer.version);
+        log.success(`Agent Storm restarted at ${launcherState.publicServer.origin}`);
+    } finally {
+        launcherState.isSwitching = false;
+    }
+}
+
+launcherState.publicServer = await startPublicServer();
 
 (
     [
@@ -281,4 +336,6 @@ try {
     launcherState.server = await startServer(activeVersions.previous);
 }
 
-log.success(`Agent Storm ${launcherState.server.version} is running at ${publicAddress.origin}`);
+log.success(
+    `Agent Storm ${launcherState.server.version} is running at ${launcherState.publicServer.origin}`,
+);

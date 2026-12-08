@@ -606,9 +606,9 @@ export const settingsJsonSchema = {
                 "When on, a manual review only starts when you click Start Manual Review. Agent Storm stops starting reviews for PRs waiting on you, restarting them when your review is requested again or the PR gets new commits, and reviewing a Build folder's branch once it gets a PR.",
         },
         /**
-         * Path to a TLS certificate. When set, the server serves the app over https with it,
-         * pairing it with the key file of the same name — see `readTlsOptions` in
-         * `packages/server/src/tls-options.ts`. Empty (the default) stays on http.
+         * Path to a TLS certificate, paired with the key file of the same name — see
+         * `readTlsOptions` in `packages/server/src/tls-options.ts`. Without a usable one, the
+         * server serves only its HTTPS setup, which sets this.
          *
          * Intentionally absent from `required` so configs written by older builds still load.
          */
@@ -617,7 +617,7 @@ export const settingsJsonSchema = {
             default: '',
             title: 'HTTPS certificate path',
             description:
-                'Path to a .crt file. When set, the frontend is served over https using this certificate and the .key file of the same name beside it. Leave empty to serve over http.',
+                'Path to a .crt file. Agent Storm is served over HTTPS using this certificate and the .key file of the same name beside it. Without a usable certificate, Agent Storm serves only its HTTPS setup, and only to this computer. Takes effect when Agent Storm restarts.',
         },
         /** Intentionally absent from `required` so configs written by older builds still load. */
         composerPathRoot: {

@@ -44,10 +44,9 @@ async function loadOrCreateJwtKeys(): Promise<RawJwtKeys> {
 /** Typed up front because `getUserFromDatabase` reads its JWT params. */
 const authClient: BackendAuthClient<PublicUser, PublicUser['id']> = new BackendAuthClient({
     csrf: authCsrfOption,
+    isDev: false,
     /** Only names the cookies' `Domain`, which {@link toHostOnlyCookies} removes. */
-    serviceOrigin: 'http://localhost',
-    /** Allows the cookies over plain HTTP, which the app serves on a LAN without TLS. */
-    isDev: true,
+    serviceOrigin: 'https://localhost',
     getJwtKeys() {
         jwtKeysState.keys ??= loadOrCreateJwtKeys().catch((error: unknown) => {
             jwtKeysState.keys = undefined;

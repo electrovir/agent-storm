@@ -3,6 +3,7 @@ import {type IncomingMessage, request, type ServerResponse} from 'node:http';
 import {connect} from 'node:net';
 import {type Duplex} from 'node:stream';
 import {forwardedForHeader} from '../login-throttle.js';
+import {securityHeaders} from '../request-guards.js';
 
 const targetHost = '127.0.0.1';
 
@@ -21,7 +22,7 @@ export function proxyRequest({
     targetPort: number | undefined;
 }>) {
     if (targetPort == undefined) {
-        response.writeHead(HttpStatus.ServiceUnavailable).end();
+        response.writeHead(HttpStatus.ServiceUnavailable, securityHeaders).end();
         return;
     }
     const outgoing = request(
@@ -48,7 +49,7 @@ export function proxyRequest({
         if (response.headersSent || response.destroyed) {
             response.destroy();
         } else {
-            response.writeHead(HttpStatus.BadGateway).end();
+            response.writeHead(HttpStatus.BadGateway, securityHeaders).end();
         }
     });
     /** A browser that gives up on a long response (an event stream) must not leave it running. */

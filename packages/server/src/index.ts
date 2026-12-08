@@ -76,7 +76,6 @@ import {
     log,
     mapEnumToObject,
 } from '@augment-vir/common';
-import fastifyStatic from '@fastify/static';
 import {type WebSocketHostMessageType} from '@rest-vir/api';
 import {
     attachApi,
@@ -99,7 +98,6 @@ import {getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import fastify, {type FastifyInstance} from 'fastify';
 import {appendFileSync, renameSync, statSync} from 'node:fs';
 import {appendFile, mkdir, stat} from 'node:fs/promises';
-import {join, sep} from 'node:path';
 import {EndpointAccess, findRouteAccess, isRouteAllowed} from './access.js';
 import {addSavedRepo, hasSavedRepoPath, loadAppStateSnapshot, updateAppState} from './app-state.js';
 import {initAuth, removeSetupCode, verifySetupCode} from './auth.js';
@@ -124,8 +122,6 @@ import {
     clientErrorLogPath,
     failedPaneInputsPath,
     folderActivityPath,
-    frontendDir,
-    frontendIndexPath,
     legacyFolderActivityPath,
     legacyReviewsDir,
     legacySessionStorePath,
@@ -154,6 +150,7 @@ import {
 } from './folder-settings.js';
 import {readFrontendBuildId} from './frontend-build-id.js';
 import {readGitHubLogin, startGitHubLogin} from './github-login.js';
+import {readTlsOptionsOrServeSetup} from './https-setup-server.js';
 import {startLivePaneTracking} from './live-panes.js';
 import {createLoginThrottle, readClientAddress} from './login-throttle.js';
 import {migrateBuildPluginId} from './migrate-build-plugin-id.js';
@@ -188,7 +185,9 @@ import {
 } from './plugins.js';
 import {getLivePaneSessionIds, invalidatePaneStatuses} from './pty.js';
 import {launcherOriginEnvVar} from './release-build.js';
+import {guardRequests} from './request-guards.js';
 import {runAsUser} from './request-user.js';
+import {serveFrontend} from './serve-frontend.js';
 import {
     createFolderSession,
     findOrCreateFirstSession,
@@ -207,7 +206,6 @@ import {
     readSettingsRevisions,
     saveUserSettings,
 } from './settings.js';
-import {readTlsOptions} from './tls-options.js';
 import {
     loadUiLayout,
     pruneFolderStates,
@@ -275,6 +273,18 @@ process.stderr.write = mirrorWriteTo(process.stderr.write.bind(process.stderr), 
 
 /** Comes from `packages/scripts/src/start.script.ts` via env. */
 const port = readEnvPort(PortEnvVar.Backend) ?? defaultPorts[PortEnvVar.Backend];
+
+/** Set when a release's launcher started this server, to the origin the launcher serves. */
+const launcherOrigin = process.env[launcherOriginEnvVar] || undefined;
+
+/**
+ * Behind the launcher, the browser's TLS ends at the launcher, which owns the public port. Before
+ * anything else starts, so a computer without a certificate gets only the HTTPS setup.
+ */
+const tlsOptions = await readTlsOptionsOrServeSetup({
+    port,
+    launcherOrigin,
+});
 
 type SocketAttachment = {
     attachment: PaneAttachment;
@@ -1825,12 +1835,6 @@ const implementation = implementApi<HostContext>()(agentStormService, {
     ],
 });
 
-/** Set when a release's launcher started this server, to the origin the launcher serves. */
-const launcherOrigin = process.env[launcherOriginEnvVar] || undefined;
-
-/** Behind the launcher, the browser's TLS ends at the launcher, which owns the public port. */
-const tlsOptions = launcherOrigin ? undefined : await readTlsOptions();
-
 /**
  * Custom Fastify instance so we can raise `bodyLimit` past Fastify's 1 MB default. Image uploads
  * (screenshots dragged into a terminal) get base64-encoded inside a JSON body and that runs past
@@ -1862,43 +1866,17 @@ const server = tlsOptions
           },
       }) satisfies FastifyInstance<any, any, any> as FastifyInstance)
     : fastify(serverOptions);
+/** Behind the launcher, the browser still talks https: the launcher forwards its `Host` unchanged. */
+guardRequests({
+    server,
+    isHttps: true,
+});
 startServerPerfLog(server);
 startRequestDebugLog(server);
 await attachApi(server, implementation, {
-    externalOrigin: launcherOrigin || `${tlsOptions ? 'https' : 'http'}://localhost:${port}`,
+    externalOrigin: launcherOrigin || `https://localhost:${port}`,
 });
-await server.register(fastifyStatic, {
-    root: frontendDir,
-    /** Serves the brotli copies the frontend build writes beside its hashed files. */
-    preCompressed: true,
-    cacheControl: false,
-    setHeaders(reply, filePath) {
-        /** A hashed file's name changes with its contents, so it never needs checking again. */
-        reply.header(
-            'cache-control',
-            filePath.startsWith(join(frontendDir, 'assets', sep))
-                ? 'public, max-age=31536000, immutable'
-                : 'no-cache',
-        );
-    },
-});
-/** The frontend routes by URL path, so every page load gets the app itself. */
-server.setNotFoundHandler(async (request, reply) => {
-    if (request.method !== 'GET' || request.url.startsWith('/assets/')) {
-        return await reply.code(HttpStatus.NotFound).send();
-    } else if (await stat(frontendIndexPath).catch(() => undefined)) {
-        return await reply.sendFile('index.html');
-    } else {
-        /** `npm start` is still writing its first frontend build. */
-        return await reply
-            .code(HttpStatus.ServiceUnavailable)
-            .header('cache-control', 'no-store')
-            .type('text/html')
-            .send(
-                '<meta charset="utf-8" /><meta http-equiv="refresh" content="1" />Building the frontend…',
-            );
-    }
-});
+await serveFrontend(server);
 /**
  * Bind to `0.0.0.0` so the app is reachable over LAN, from a phone or another laptop. The login
  * check in `createHostContext` is what actually keeps a LAN attacker out — the bind alone is just a

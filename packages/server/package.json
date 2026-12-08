@@ -45,6 +45,7 @@
         "agent-storm-util": "^0.11.5",
         "auth-vir": "^6.3.0",
         "better-sqlite3": "^13.2.0",
+        "cert-vir": "^0.1.2",
         "config-vir": "^1.1.0",
         "date-vir": "^9.4.1",
         "fastify": "^5.12.8",

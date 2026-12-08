@@ -208,7 +208,7 @@ const launcherState: {origin: string | undefined} = {
 };
 
 if (await isPortTaken(port)) {
-    launcherState.origin = (await readLauncherOrigin()) || `http://localhost:${port}`;
+    launcherState.origin = (await readLauncherOrigin()) || `https://localhost:${port}`;
     log.info(`Agent Storm is already running at ${launcherState.origin}`);
 } else {
     const version = await readOrInstallActiveVersion();

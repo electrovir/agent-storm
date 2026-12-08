@@ -7,6 +7,6 @@ import {check} from '@augment-vir/assert';
  */
 export function getBackendBaseUrl() {
     return check.isUndefined(globalThis.location)
-        ? 'http://localhost:41880'
+        ? 'https://localhost:41880'
         : globalThis.location.origin;
 }
