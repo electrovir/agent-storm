@@ -25,12 +25,13 @@ export type BarChartSeries = Readonly<{
 function createStripePattern({
     canvas,
     color,
+    pixelRatio,
 }: Readonly<{
     canvas: HTMLCanvasElement;
     color: string;
+    pixelRatio: number;
 }>) {
     const tileSize = 8;
-    const pixelRatio = globalThis.devicePixelRatio || 1;
     const tile = globalThis.document.createElement('canvas');
     tile.width = tileSize * pixelRatio;
     tile.height = tileSize * pixelRatio;
@@ -98,6 +99,27 @@ export const VirUsageBarChart = defineAppElement<{
                         return;
                     }
                     const theme = readChartTheme(canvas);
+                    const stripePatterns = new Map<
+                        string,
+                        Readonly<{pixelRatio: number; pattern: CanvasPattern}>
+                    >();
+                    function getStripePattern(color: string) {
+                        const pixelRatio = globalThis.devicePixelRatio || 1;
+                        const cached = stripePatterns.get(color);
+                        if (cached?.pixelRatio === pixelRatio) {
+                            return cached.pattern;
+                        }
+                        const pattern = createStripePattern({
+                            canvas,
+                            color,
+                            pixelRatio,
+                        });
+                        stripePatterns.set(color, {
+                            pixelRatio,
+                            pattern,
+                        });
+                        return pattern;
+                    }
                     const layers = inputs.series.flatMap((series, seriesIndex) => {
                         return [
                             {
@@ -125,10 +147,7 @@ export const VirUsageBarChart = defineAppElement<{
                                     label: striped?.label || series.label,
                                     data: [...(striped?.values ?? series.values)],
                                     backgroundColor: striped
-                                        ? createStripePattern({
-                                              canvas,
-                                              color: series.color,
-                                          })
+                                        ? getStripePattern(series.color)
                                         : series.color,
                                     borderColor: series.color,
                                     borderWidth: striped ? 1 : 0,
@@ -197,10 +216,9 @@ export const VirUsageBarChart = defineAppElement<{
                                                     ? [
                                                           {
                                                               text: inputs.stripedLabel,
-                                                              fillStyle: createStripePattern({
-                                                                  canvas,
-                                                                  color: theme.colors.legend,
-                                                              }),
+                                                              fillStyle: getStripePattern(
+                                                                  theme.colors.legend,
+                                                              ),
                                                               strokeStyle: theme.colors.legend,
                                                               fontColor: theme.colors.legend,
                                                               lineWidth: 1,

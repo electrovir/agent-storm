@@ -3,17 +3,11 @@ import {defineAppElement} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
 import {css, html, nothing, onDomRendered} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
-
-/** One reading on a line chart. */
-export type LineChartPoint = Readonly<{
-    /** Epoch milliseconds. */
-    at: number;
-    percent: number;
-}>;
+import {type PlanLimitPoint} from '../../usage-api.js';
 
 /** One percentage over time, from 0 to 100, with a tooltip on the reading nearest the pointer. */
 export const VirUsageLineChart = defineAppElement<{
-    points: ReadonlyArray<LineChartPoint>;
+    points: ReadonlyArray<Readonly<Pick<PlanLimitPoint, 'recordedAt' | 'usedPercent'>>>;
     /** Epoch milliseconds of the chart's left edge. */
     startAt: number;
     /** Epoch milliseconds of the chart's right edge. */
@@ -57,12 +51,7 @@ export const VirUsageLineChart = defineAppElement<{
                         data: {
                             datasets: [
                                 {
-                                    data: inputs.points.map((point) => {
-                                        return {
-                                            x: point.at,
-                                            y: point.percent,
-                                        };
-                                    }),
+                                    data: inputs.points.slice(),
                                     borderColor: inputs.color,
                                     borderWidth: 2,
                                     borderJoinStyle: 'round',
@@ -76,6 +65,12 @@ export const VirUsageLineChart = defineAppElement<{
                         },
                         options: {
                             ...theme.options,
+                            parsing: {
+                                xAxisKey:
+                                    'recordedAt' satisfies keyof (typeof inputs.points)[number],
+                                yAxisKey:
+                                    'usedPercent' satisfies keyof (typeof inputs.points)[number],
+                            },
                             interaction: {
                                 mode: 'nearest',
                                 axis: 'x',

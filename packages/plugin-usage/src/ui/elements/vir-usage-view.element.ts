@@ -10,9 +10,14 @@ import {
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
-import {extractErrorMessage, getEnumValues, getObjectTypedEntries} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getEnumValues,
+    getObjectTypedEntries,
+    getOrSetFromMap,
+} from '@augment-vir/common';
 import {convertDuration, toSimpleDatePartString} from 'date-vir';
-import {css, html, listen, nothing} from 'element-vir';
+import {css, guard, html, listen, nothing} from 'element-vir';
 import {
     LucideLoaderIcon,
     LucideRefreshCwIcon,
@@ -27,6 +32,7 @@ import {
     type AuthMethodInfo,
     type DailyUsage,
     isLoginAuthMethodKey,
+    type ModelUsage,
     type usageApi,
     UsageAuthMethod,
     UsageProvider,
@@ -38,9 +44,12 @@ import {
     findAuthMethodChartColor,
     findFirstRecentDay,
     formatDay,
+    formatDays,
     formatPricePerMillionTokens,
     formatTokenCount,
     formatUsd,
+    groupDailyByAuthMethod,
+    groupDailyByDay,
     listRecentDays,
     providerColors,
     sumTotals,
@@ -74,36 +83,142 @@ const chartedCostLabels: Readonly<Record<UsageMeasure.Cost | UsageMeasure.RealCo
     [UsageMeasure.Cost]: 'Token cost',
 };
 
-/** Every model's fast and ultrafast cost together. */
-function renderFastCost(fastDaily: ReadonlyArray<Readonly<DailyUsage>>) {
-    return fastDaily.length
-        ? html`
-              <td>${renderCost(sumTotals(fastDaily))}</td>
-          `
-        : html`
-              <td>–</td>
-          `;
+const dayTotalsByEntries = new WeakMap<
+    ReadonlyArray<Readonly<DailyUsage>>,
+    ReturnType<typeof sumDayTotals>
+>();
+
+const fastTotalsByAuthEntries = new WeakMap<
+    ReadonlyArray<Readonly<DailyUsage>>,
+    ReturnType<typeof sumFastTotals>
+>();
+
+function sumFastTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
+    const fastDaily = daily.filter(({speed}) => speed !== UsageSpeed.Standard);
+    return fastDaily.length ? sumTotals(fastDaily) : undefined;
 }
 
-/** Each visible auth method's usage in `daily`, highest real cost first. */
-function toAuthMethodBreakdownRows({
-    authMethods,
+function sumDayTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
+    return {
+        totals: sumTotals(daily),
+        byProvider: new Map(
+            Array.from(
+                Map.groupBy(daily, ({provider}) => provider),
+                ([
+                    provider,
+                    entries,
+                ]) => {
+                    return [
+                        provider,
+                        sumTotals(entries),
+                    ] as const;
+                },
+            ),
+        ),
+        fast: sumFastTotals(daily),
+    };
+}
+
+function renderDailyRows({
     daily,
+    days,
 }: Readonly<{
-    authMethods: ReadonlyArray<Readonly<AuthMethodInfo>>;
     daily: ReadonlyArray<Readonly<DailyUsage>>;
+    days: ReadonlyArray<string>;
 }>) {
-    return authMethods
-        .filter((authMethod) => !authMethod.isHidden)
+    const dailyByDay = groupDailyByDay(daily);
+    const columnLabels = formatDays(days);
+    return days.toReversed().map((day, index) => {
+        const dayEntries = dailyByDay.get(day);
+        const dayTotals =
+            dayEntries &&
+            getOrSetFromMap(dayTotalsByEntries, dayEntries, () => sumDayTotals(dayEntries));
+        return html`
+            <tr>
+                <td>${columnLabels.at(-1 - index)}</td>
+                <td>${dayTotals ? renderCost(dayTotals.totals, UsageMeasure.RealCost) : '–'}</td>
+                ${getEnumValues(UsageProvider).flatMap((provider) => {
+                    const providerTotals = dayTotals?.byProvider.get(provider);
+                    if (!providerTotals) {
+                        return [
+                            html`
+                                <td>–</td>
+                            `,
+                            html`
+                                <td>–</td>
+                            `,
+                        ];
+                    }
+                    return [
+                        html`
+                            <td>${renderCost(providerTotals)}</td>
+                        `,
+                        html`
+                            <td>
+                                ${formatTokenCount(
+                                    usageMeasureReaders[UsageMeasure.Tokens](providerTotals),
+                                )}
+                            </td>
+                        `,
+                    ];
+                })}
+                <td>${dayTotals?.fast ? renderCost(dayTotals.fast) : '–'}</td>
+            </tr>
+        `;
+    });
+}
+
+function renderModelRow({model, price, totals}: Readonly<ModelUsage>) {
+    return html`
+        <tr>
+            <td>
+                ${model}
+                ${price?.sinceDay
+                    ? html`
+                          <span class="muted">price since ${formatDay(price.sinceDay)}</span>
+                      `
+                    : nothing}
+            </td>
+            <td>${renderCost(totals, UsageMeasure.RealCost)}</td>
+            <td>${renderCost(totals)}</td>
+            <td>${formatTokenCount(usageMeasureReaders[UsageMeasure.Tokens](totals))}</td>
+            ${[
+                price?.input,
+                price?.output,
+                price?.cacheRead,
+                price?.cacheWrite,
+            ].map((pricePerToken) => {
+                return html`
+                    <td>
+                        ${pricePerToken == undefined
+                            ? '–'
+                            : formatPricePerMillionTokens(pricePerToken)}
+                    </td>
+                `;
+            })}
+        </tr>
+    `;
+}
+
+/** Each visible auth method's usage, highest real cost first. */
+function toAuthMethodBreakdownRows({
+    visibleAuthMethods,
+    dailyByAuthMethod,
+}: Readonly<{
+    visibleAuthMethods: ReadonlyArray<Readonly<AuthMethodInfo>>;
+    dailyByAuthMethod: ReturnType<typeof groupDailyByAuthMethod>;
+}>) {
+    return visibleAuthMethods
         .map((authMethod) => {
-            const entries = daily.filter((entry) => entry.authMethodKey === authMethod.key);
-            const fastEntries = entries.filter((entry) => entry.speed !== UsageSpeed.Standard);
+            const entries = dailyByAuthMethod.get(authMethod.key);
             return {
                 name: authMethod.label,
                 color: authMethod.color || undefined,
                 provider: authMethod.provider,
-                totals: sumTotals(entries),
-                fastTotals: fastEntries.length ? sumTotals(fastEntries) : undefined,
+                totals: sumTotals(entries ?? []),
+                fastTotals:
+                    entries &&
+                    getOrSetFromMap(fastTotalsByAuthEntries, entries, () => sumFastTotals(entries)),
             };
         })
         .toSorted((first, second) => {
@@ -114,6 +229,9 @@ function toAuthMethodBreakdownRows({
         });
 }
 
+type UsageRead = PluginCallResponse<typeof usageApi, 'readUsage'>;
+type PlanHistory = Readonly<NonNullable<UsageRead['planHistory']>>;
+
 function createUsageViewState() {
     return {
         dayCount: 30,
@@ -122,9 +240,11 @@ function createUsageViewState() {
         /** Unset until the first load finishes, so each section waits for all of its data. */
         usage: undefined as
             | Readonly<
-                  PluginCallResponse<typeof usageApi, 'readUsage'> & {
+                  Omit<UsageRead, 'planHistory'> & {
                       /** The range this was loaded for, which can lag behind `dayCount`. */
                       dayCount: number;
+                      planHistory: PlanHistory;
+                      planHistorySince: number;
                   }
               >
             | undefined,
@@ -142,7 +262,7 @@ function createUsageViewState() {
 type UsageViewState = ReturnType<typeof createUsageViewState>;
 
 type UsageLoad = Readonly<{
-    state: Readonly<Pick<UsageViewState, 'dayCount' | 'usageReadLifecycle'>>;
+    state: Readonly<Pick<UsageViewState, 'dayCount' | 'usage' | 'usageReadLifecycle'>>;
     updateState: (newState: Partial<UsageViewState>) => void;
 }>;
 
@@ -170,6 +290,15 @@ function findRangeStart(dayCount: number) {
     );
 }
 
+function trimPlanHistory(history: PlanHistory, since: number) {
+    const firstInRange = history.findIndex(({recordedAt}) => recordedAt >= since);
+    return firstInRange === 0 || !history.length
+        ? history
+        : firstInRange < 0
+          ? []
+          : history.slice(firstInRange);
+}
+
 /** Loads everything the view shows for its selected range. */
 async function loadUsage({state, updateState}: UsageLoad) {
     const signal = state.usageReadLifecycle.signal;
@@ -183,15 +312,32 @@ async function loadUsage({state, updateState}: UsageLoad) {
         return isLatestRead() && state.dayCount === dayCount;
     }
     try {
+        const planHistorySince = findRangeStart(dayCount);
+        const cachedUsage =
+            state.usage?.dayCount === dayCount && state.usage.planHistorySince <= planHistorySince
+                ? state.usage
+                : undefined;
         const usage = await usageClient.call('readUsage', {
             sinceDay: toSimpleDatePartString(findFirstRecentDay(dayCount)),
-            planHistorySince: findRangeStart(dayCount),
+            planHistorySince,
+            knownPlanHistoryRevision: cachedUsage?.planHistoryRevision,
         });
         if (isCurrent()) {
+            const planHistory =
+                usage.planHistory ??
+                (cachedUsage && usage.planHistoryRevision === cachedUsage.planHistoryRevision
+                    ? trimPlanHistory(cachedUsage.planHistory, planHistorySince)
+                    : undefined);
             updateState({
                 usage: {
                     ...usage,
+                    planLimits: usage.planLimits.filter(({windows}) => windows.length),
                     dayCount,
+                    planHistory: assertWrap.isDefined(
+                        planHistory,
+                        'Usage did not return the requested plan history.',
+                    ),
+                    planHistorySince,
                 },
                 loadError: undefined,
             });
@@ -395,12 +541,12 @@ export const VirUsageView = defineAppElement<{
         }
         const usage = state.usage;
         const loadedDayCount = usage?.dayCount ?? state.dayCount;
-        const days = listRecentDays(loadedDayCount);
-        const columnLabels = days.map(formatDay);
+        const days = usage ? listRecentDays(loadedDayCount) : [];
         const daily = usage?.daily || [];
         const totals = sumTotals(daily);
         const authMethods = usage?.authMethods || [];
-        const readPlanLimits = (usage?.planLimits || []).filter((limits) => limits.windows.length);
+        const visibleAuthMethods = authMethods.filter(({isHidden}) => !isHidden);
+        const dailyByAuthMethod = groupDailyByAuthMethod(visibleAuthMethods.length ? daily : []);
         /** Shown in each section in place of its contents until the first load finishes. */
         const loading = state.loadError
             ? nothing
@@ -411,70 +557,152 @@ export const VirUsageView = defineAppElement<{
                       })}></${ViraIcon}>
                   </div>
               `;
-        const apiKeys = authMethods.filter((authMethod) => {
-            return (
-                authMethod.authMethod === UsageAuthMethod.ApiKey &&
-                !authMethod.isHidden &&
-                !isLoginAuthMethodKey(authMethod.key)
-            );
-        });
-        const chartedAuthMethods = authMethods.filter((authMethod) => {
-            return (
-                !authMethod.isHidden &&
-                daily.some((entry) => entry.authMethodKey === authMethod.key)
-            );
-        });
-        const chartedAuthMethodKeys = chartedAuthMethods.map((authMethod) => authMethod.key);
-        const isPlanCoveredCostCharted = state.chartedCost === UsageMeasure.Cost;
-        const authMethodCosts = toAuthMethodDailyValues({
-            daily,
-            days,
-            measure: UsageMeasure.RealCost,
-            authMethodKeys: chartedAuthMethodKeys,
-        });
-        const planCoveredByAuthMethod = toAuthMethodDailyValues({
-            daily,
-            days,
-            measure: UsageMeasure.PlanCoveredCost,
-            authMethodKeys: chartedAuthMethodKeys,
-        });
-
-        function createSeries(
-            measure: UsageMeasure,
-            /** Stacked on each series' `measure` bars as striped bars of the same color. */
-            stripedMeasure?: UsageMeasure | undefined,
-        ) {
-            const stripedSeries = stripedMeasure
-                ? toSpeedDailyValues({
-                      daily,
-                      days,
-                      measure: stripedMeasure,
-                  })
-                : [];
-            return toSpeedDailyValues({
+        function renderCharts() {
+            const columnLabels = formatDays(days);
+            const chartedAuthMethods = visibleAuthMethods.filter(({key}) => {
+                return dailyByAuthMethod.has(key);
+            });
+            const chartedAuthMethodKeys = chartedAuthMethods.map((authMethod) => authMethod.key);
+            const isPlanCoveredCostCharted = state.chartedCost === UsageMeasure.Cost;
+            const authMethodCosts = toAuthMethodDailyValues({
                 daily,
                 days,
-                measure,
-            }).map(({provider, speed, values}, index) => {
-                const label = [
-                    usageProviderLabels[provider],
-                    usageSpeedSuffixes[speed],
-                ]
-                    .filter(check.isTruthy)
-                    .join(' ');
-                const striped = stripedSeries[index];
-                return {
-                    label,
-                    color: providerColors[provider][speed][state.isDark ? 'dark' : 'light'],
-                    values,
-                    stripedPart: striped
-                        ? {
-                              label: `${label}, covered by plan`,
-                              values: striped.values,
-                          }
-                        : undefined,
-                };
+                measure: UsageMeasure.RealCost,
+                authMethodKeys: chartedAuthMethodKeys,
             });
+            const planCoveredByAuthMethod = isPlanCoveredCostCharted
+                ? new Map(
+                      toAuthMethodDailyValues({
+                          daily,
+                          days,
+                          measure: UsageMeasure.PlanCoveredCost,
+                          authMethodKeys: chartedAuthMethods
+                              .filter(({authMethod}) => authMethod === UsageAuthMethod.Plan)
+                              .map(({key}) => key),
+                      }).map(({authMethodKey, values}) => {
+                          return [
+                              authMethodKey,
+                              values,
+                          ] as const;
+                      }),
+                  )
+                : undefined;
+
+            function createSeries(
+                measure: UsageMeasure,
+                /** Stacked on each series' `measure` bars as striped bars of the same color. */
+                stripedMeasure?: UsageMeasure | undefined,
+            ) {
+                const stripedSeries = stripedMeasure
+                    ? toSpeedDailyValues({
+                          daily,
+                          days,
+                          measure: stripedMeasure,
+                      })
+                    : [];
+                return toSpeedDailyValues({
+                    daily,
+                    days,
+                    measure,
+                }).map(({provider, speed, values}, index) => {
+                    const label = [
+                        usageProviderLabels[provider],
+                        usageSpeedSuffixes[speed],
+                    ]
+                        .filter(check.isTruthy)
+                        .join(' ');
+                    const striped = stripedSeries[index];
+                    return {
+                        label,
+                        color: providerColors[provider][speed][state.isDark ? 'dark' : 'light'],
+                        values,
+                        stripedPart: striped
+                            ? {
+                                  label: `${label}, covered by plan`,
+                                  values: striped.values,
+                              }
+                            : undefined,
+                    };
+                });
+            }
+
+            return html`
+                <div class="charts">
+                    <section>
+                        <h2>Daily cost</h2>
+                        <${VirUsageBarChart.assign({
+                            columnLabels,
+                            series: createSeries(
+                                UsageMeasure.RealCost,
+                                isPlanCoveredCostCharted ? UsageMeasure.PlanCoveredCost : undefined,
+                            ),
+                            formatValue: measureFormatters[UsageMeasure.Cost],
+                            stripedLabel: isPlanCoveredCostCharted
+                                ? 'Covered by a plan'
+                                : undefined,
+                        })}></${VirUsageBarChart}>
+                    </section>
+                    <section>
+                        <h2>Daily cost by auth method</h2>
+                        <${VirUsageBarChart.assign({
+                            columnLabels,
+                            series: chartedAuthMethods.map((authMethod, index) => {
+                                const isPlan = authMethod.authMethod === UsageAuthMethod.Plan;
+                                return {
+                                    /** A plan only bills what it spends past its limits. */
+                                    label: isPlan
+                                        ? `${authMethod.label}, past its limits`
+                                        : authMethod.label,
+                                    color: findAuthMethodChartColor({
+                                        authMethod,
+                                        authMethods,
+                                        isDark: state.isDark,
+                                    }),
+                                    values: assertWrap.isDefined(authMethodCosts[index]).values,
+                                    stripedPart:
+                                        isPlan && isPlanCoveredCostCharted
+                                            ? {
+                                                  label: `${authMethod.label}, covered by plan`,
+                                                  values: assertWrap.isDefined(
+                                                      planCoveredByAuthMethod?.get(authMethod.key),
+                                                  ),
+                                              }
+                                            : undefined,
+                                };
+                            }),
+                            formatValue: measureFormatters[UsageMeasure.Cost],
+                            stripedLabel: isPlanCoveredCostCharted
+                                ? 'Covered by a plan'
+                                : undefined,
+                        })}></${VirUsageBarChart}>
+                    </section>
+                    <section>
+                        <h2>Daily tokens</h2>
+                        <${VirUsageBarChart.assign({
+                            columnLabels,
+                            series: createSeries(UsageMeasure.Tokens),
+                            formatValue: measureFormatters[UsageMeasure.Tokens],
+                        })}></${VirUsageBarChart}>
+                    </section>
+                </div>
+            `;
+        }
+
+        function renderApiKeyCards() {
+            return html`
+                <${VirUsageApiKeys.assign({
+                    apiKeys: visibleAuthMethods.filter((authMethod) => {
+                        return (
+                            authMethod.authMethod === UsageAuthMethod.ApiKey &&
+                            !isLoginAuthMethodKey(authMethod.key)
+                        );
+                    }),
+                    authMethods,
+                    daily,
+                    days,
+                    isDark: state.isDark,
+                })}></${VirUsageApiKeys}>
+            `;
         }
 
         return html`
@@ -548,7 +776,7 @@ export const VirUsageView = defineAppElement<{
                     <h2>Auth usage</h2>
                     ${usage
                         ? html`
-                              ${readPlanLimits.length
+                              ${usage.planLimits.length
                                   ? nothing
                                   : html`
                                         <span class="muted">
@@ -557,20 +785,22 @@ export const VirUsageView = defineAppElement<{
                                     `}
                               <div class="cards">
                                   <${VirUsagePlanLimits.assign({
-                                      planLimits: readPlanLimits,
+                                      planLimits: usage.planLimits,
                                       authMethods,
                                       history: usage.planHistory,
-                                      historyStartAt: findRangeStart(loadedDayCount),
+                                      historyStartAt: usage.planHistorySince,
                                       isDark: state.isDark,
                                       hourCycle: inputs.hourCycle,
                                   })}></${VirUsagePlanLimits}>
-                                  <${VirUsageApiKeys.assign({
-                                      apiKeys,
-                                      authMethods,
-                                      daily,
-                                      days,
-                                      isDark: state.isDark,
-                                  })}></${VirUsageApiKeys}>
+                                  ${guard(
+                                      [
+                                          authMethods,
+                                          daily,
+                                          state.isDark,
+                                          ...days,
+                                      ],
+                                      renderApiKeyCards,
+                                  )}
                               </div>
                           `
                         : loading}
@@ -585,9 +815,7 @@ export const VirUsageView = defineAppElement<{
                                           label: authMethod.label,
                                       };
                                   }),
-                                  selected: authMethods
-                                      .filter((authMethod) => !authMethod.isHidden)
-                                      .map((authMethod) => authMethod.key),
+                                  selected: visibleAuthMethods.map(({key}) => key),
                                   isMultiSelect: true,
                                   placeholder: 'No auth methods',
                                   selectionPrefix: 'Auth:',
@@ -700,72 +928,16 @@ export const VirUsageView = defineAppElement<{
                                       },
                                   )}
                               </div>
-                              <div class="charts">
-                                  <section>
-                                      <h2>Daily cost</h2>
-                                      <${VirUsageBarChart.assign({
-                                          columnLabels,
-                                          series: createSeries(
-                                              UsageMeasure.RealCost,
-                                              isPlanCoveredCostCharted
-                                                  ? UsageMeasure.PlanCoveredCost
-                                                  : undefined,
-                                          ),
-                                          formatValue: measureFormatters[UsageMeasure.Cost],
-                                          stripedLabel: isPlanCoveredCostCharted
-                                              ? 'Covered by a plan'
-                                              : undefined,
-                                      })}></${VirUsageBarChart}>
-                                  </section>
-                                  <section>
-                                      <h2>Daily cost by auth method</h2>
-                                      <${VirUsageBarChart.assign({
-                                          columnLabels,
-                                          series: chartedAuthMethods.map((authMethod, index) => {
-                                              const isPlan =
-                                                  authMethod.authMethod === UsageAuthMethod.Plan;
-                                              return {
-                                                  /**
-                                                   * A plan only bills what it spends past its
-                                                   * limits.
-                                                   */
-                                                  label: isPlan
-                                                      ? `${authMethod.label}, past its limits`
-                                                      : authMethod.label,
-                                                  color: findAuthMethodChartColor({
-                                                      authMethod,
-                                                      authMethods,
-                                                      isDark: state.isDark,
-                                                  }),
-                                                  values: assertWrap.isDefined(
-                                                      authMethodCosts[index],
-                                                  ).values,
-                                                  stripedPart:
-                                                      isPlan && isPlanCoveredCostCharted
-                                                          ? {
-                                                                label: `${authMethod.label}, covered by plan`,
-                                                                values: assertWrap.isDefined(
-                                                                    planCoveredByAuthMethod[index],
-                                                                ).values,
-                                                            }
-                                                          : undefined,
-                                              };
-                                          }),
-                                          formatValue: measureFormatters[UsageMeasure.Cost],
-                                          stripedLabel: isPlanCoveredCostCharted
-                                              ? 'Covered by a plan'
-                                              : undefined,
-                                      })}></${VirUsageBarChart}>
-                                  </section>
-                                  <section>
-                                      <h2>Daily tokens</h2>
-                                      <${VirUsageBarChart.assign({
-                                          columnLabels,
-                                          series: createSeries(UsageMeasure.Tokens),
-                                          formatValue: measureFormatters[UsageMeasure.Tokens],
-                                      })}></${VirUsageBarChart}>
-                                  </section>
-                              </div>
+                              ${guard(
+                                  [
+                                      daily,
+                                      authMethods,
+                                      state.chartedCost,
+                                      state.isDark,
+                                      ...days,
+                                  ],
+                                  renderCharts,
+                              )}
                               <div class="tables">
                                   <details>
                                       <summary>Daily numbers</summary>
@@ -800,75 +972,18 @@ export const VirUsageView = defineAppElement<{
                                               </tr>
                                           </thead>
                                           <tbody>
-                                              ${days.toReversed().map((day) => {
-                                                  const dayEntries = daily.filter((usage) => {
-                                                      return usage.day === day;
-                                                  });
-                                                  return html`
-                                                      <tr>
-                                                          <td>${formatDay(day)}</td>
-                                                          <td>
-                                                              ${dayEntries.length
-                                                                  ? renderCost(
-                                                                        sumTotals(dayEntries),
-                                                                        UsageMeasure.RealCost,
-                                                                    )
-                                                                  : '–'}
-                                                          </td>
-                                                          ${getEnumValues(UsageProvider).flatMap(
-                                                              (provider) => {
-                                                                  const entries = dayEntries.filter(
-                                                                      (usage) => {
-                                                                          return (
-                                                                              usage.provider ===
-                                                                              provider
-                                                                          );
-                                                                      },
-                                                                  );
-                                                                  if (!entries.length) {
-                                                                      return [
-                                                                          html`
-                                                                              <td>–</td>
-                                                                          `,
-                                                                          html`
-                                                                              <td>–</td>
-                                                                          `,
-                                                                      ];
-                                                                  }
-                                                                  const providerTotals =
-                                                                      sumTotals(entries);
-                                                                  return [
-                                                                      html`
-                                                                          <td>
-                                                                              ${renderCost(
-                                                                                  providerTotals,
-                                                                              )}
-                                                                          </td>
-                                                                      `,
-                                                                      html`
-                                                                          <td>
-                                                                              ${formatTokenCount(
-                                                                                  usageMeasureReaders[
-                                                                                      UsageMeasure
-                                                                                          .Tokens
-                                                                                  ](providerTotals),
-                                                                              )}
-                                                                          </td>
-                                                                      `,
-                                                                  ];
-                                                              },
-                                                          )}
-                                                          ${renderFastCost(
-                                                              dayEntries.filter((usage) => {
-                                                                  return (
-                                                                      usage.speed !==
-                                                                      UsageSpeed.Standard
-                                                                  );
-                                                              }),
-                                                          )}
-                                                      </tr>
-                                                  `;
-                                              })}
+                                              ${guard(
+                                                  [
+                                                      daily,
+                                                      ...days,
+                                                  ],
+                                                  () => {
+                                                      return renderDailyRows({
+                                                          daily,
+                                                          days,
+                                                      });
+                                                  },
+                                              )}
                                           </tbody>
                                       </table>
                                   </details>
@@ -888,55 +1003,8 @@ export const VirUsageView = defineAppElement<{
                                               </tr>
                                           </thead>
                                           <tbody>
-                                              ${usage.models.map((modelUsage) => {
-                                                  const price = modelUsage.price;
-                                                  return html`
-                                                      <tr>
-                                                          <td>
-                                                              ${modelUsage.model}
-                                                              ${price?.sinceDay
-                                                                  ? html`
-                                                                        <span class="muted">
-                                                                            price since
-                                                                            ${formatDay(
-                                                                                price.sinceDay,
-                                                                            )}
-                                                                        </span>
-                                                                    `
-                                                                  : nothing}
-                                                          </td>
-                                                          <td>
-                                                              ${renderCost(
-                                                                  modelUsage.totals,
-                                                                  UsageMeasure.RealCost,
-                                                              )}
-                                                          </td>
-                                                          <td>${renderCost(modelUsage.totals)}</td>
-                                                          <td>
-                                                              ${formatTokenCount(
-                                                                  usageMeasureReaders[
-                                                                      UsageMeasure.Tokens
-                                                                  ](modelUsage.totals),
-                                                              )}
-                                                          </td>
-                                                          ${[
-                                                              price?.input,
-                                                              price?.output,
-                                                              price?.cacheRead,
-                                                              price?.cacheWrite,
-                                                          ].map((pricePerToken) => {
-                                                              return html`
-                                                                  <td>
-                                                                      ${pricePerToken == undefined
-                                                                          ? '–'
-                                                                          : formatPricePerMillionTokens(
-                                                                                pricePerToken,
-                                                                            )}
-                                                                  </td>
-                                                              `;
-                                                          })}
-                                                      </tr>
-                                                  `;
+                                              ${guard([usage.models], () => {
+                                                  return usage.models.map(renderModelRow);
                                               })}
                                           </tbody>
                                       </table>
@@ -952,27 +1020,37 @@ export const VirUsageView = defineAppElement<{
                 <section>
                     <h2>Auth methods</h2>
                     ${usage
-                        ? html`
-                              <${VirUsageBreakdown.assign({
-                                  nameHeader: 'Auth method',
-                                  hasColorDots: true,
-                                  rows: toAuthMethodBreakdownRows({
-                                      authMethods,
-                                      daily,
-                                  }),
-                              })}></${VirUsageBreakdown}>
-                          `
+                        ? guard(
+                              [
+                                  authMethods,
+                                  daily,
+                              ],
+                              () => {
+                                  return html`
+                                      <${VirUsageBreakdown.assign({
+                                          nameHeader: 'Auth method',
+                                          hasColorDots: true,
+                                          rows: toAuthMethodBreakdownRows({
+                                              visibleAuthMethods,
+                                              dailyByAuthMethod,
+                                          }),
+                                      })}></${VirUsageBreakdown}>
+                                  `;
+                              },
+                          )
                         : loading}
                 </section>
                 <section>
                     <h2>Threads</h2>
                     ${usage
-                        ? html`
-                              <${VirUsageBreakdown.assign({
-                                  nameHeader: 'Where',
-                                  rows: usage.groups.map(toGroupBreakdownRow),
-                              })}></${VirUsageBreakdown}>
-                          `
+                        ? guard([usage.groups], () => {
+                              return html`
+                                  <${VirUsageBreakdown.assign({
+                                      nameHeader: 'Where',
+                                      rows: usage.groups.map(toGroupBreakdownRow),
+                                  })}></${VirUsageBreakdown}>
+                              `;
+                          })
                         : loading}
                 </section>
             </div>

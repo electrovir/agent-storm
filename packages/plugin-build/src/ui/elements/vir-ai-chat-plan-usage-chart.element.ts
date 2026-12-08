@@ -63,12 +63,7 @@ export const VirAiChatPlanUsageChart = defineAppElement<{
                             datasets: inputs.lines.map((line) => {
                                 return {
                                     label: line.label,
-                                    data: line.points.map((point) => {
-                                        return {
-                                            x: point.at,
-                                            y: point.percent,
-                                        };
-                                    }),
+                                    data: line.points.slice(),
                                     borderColor: line.color,
                                     borderWidth: 2,
                                     borderJoinStyle: 'round',
@@ -82,6 +77,12 @@ export const VirAiChatPlanUsageChart = defineAppElement<{
                         },
                         options: {
                             ...theme.options,
+                            parsing: {
+                                xAxisKey:
+                                    'at' satisfies keyof (typeof inputs.lines)[number]['points'][number],
+                                yAxisKey:
+                                    'percent' satisfies keyof (typeof inputs.lines)[number]['points'][number],
+                            },
                             interaction: {
                                 mode: 'nearest',
                                 axis: 'xy',

@@ -1,7 +1,12 @@
-import {defineAppElement, formatLocalTime, type HourCycle} from '@agent-storm/core/frontend';
 import {
-    type PlanResetCredit,
+    defineAppElement,
+    formatLocalTime,
+    isAdminLoggedIn,
+    type HourCycle,
+} from '@agent-storm/core/frontend';
+import {
     PlanResetCreditStatus,
+    type PlanResetCredit,
 } from '@agent-storm/plugin-usage/src/usage-api.js';
 import {extractErrorMessage} from '@augment-vir/common';
 import {createFullDateInUserTimezone} from 'date-vir';
@@ -104,6 +109,7 @@ export const VirAiChatPlanResets = defineAppElement<{
         if (inputs.resetCreditCount == undefined && !inputs.resetCredits) {
             return nothing;
         }
+        const isAdmin = isAdminLoggedIn();
 
         function canRedeem(credit: Readonly<PlanResetCredit>) {
             return credit.status === PlanResetCreditStatus.Available && !state.redeemingCreditId;
@@ -195,60 +201,65 @@ export const VirAiChatPlanResets = defineAppElement<{
                                     : ', never expires'}
                             </span>
                         </div>
-                        <div class="buttons">
-                            ${state.confirmingCreditId === credit.id
-                                ? html`
-                                      <${ViraButton.assign({
-                                          text: 'Cancel',
-                                          color: ViraColorVariant.Neutral,
-                                          buttonEmphasis: ViraEmphasis.Subtle,
-                                          buttonSize: ViraSize.Small,
-                                      })}
-                                          ${listen('click', () => {
-                                              updateState({
-                                                  confirmingCreditId: undefined,
-                                              });
-                                          })}
-                                      ></${ViraButton}>
-                                      <${ViraButton.assign({
-                                          text: 'Reset now',
-                                          color: ViraColorVariant.Danger,
-                                          buttonSize: ViraSize.Small,
-                                          isDisabled: !isRedeemable,
-                                      })}
-                                          ${listen('click', async () => {
-                                              if (
-                                                  state.confirmingCreditId !== credit.id ||
-                                                  !canStillRedeem()
-                                              ) {
-                                                  return;
-                                              }
-                                              await redeem(credit.id);
-                                          })}
-                                      ></${ViraButton}>
-                                  `
-                                : html`
-                                      <${ViraButton.assign({
-                                          text:
-                                              state.redeemingCreditId === credit.id
-                                                  ? statusButtonTexts[
-                                                        PlanResetCreditStatus.Redeeming
-                                                    ]
-                                                  : statusButtonTexts[credit.status],
-                                          buttonSize: ViraSize.Small,
-                                          isDisabled: !isRedeemable,
-                                      })}
-                                          ${listen('click', () => {
-                                              if (!canStillRedeem()) {
-                                                  return;
-                                              }
-                                              updateState({
-                                                  confirmingCreditId: credit.id,
-                                              });
-                                          })}
-                                      ></${ViraButton}>
-                                  `}
-                        </div>
+                        ${isAdmin
+                            ? html`
+                                  <div class="buttons">
+                                      ${state.confirmingCreditId === credit.id
+                                          ? html`
+                                                <${ViraButton.assign({
+                                                    text: 'Cancel',
+                                                    color: ViraColorVariant.Neutral,
+                                                    buttonEmphasis: ViraEmphasis.Subtle,
+                                                    buttonSize: ViraSize.Small,
+                                                })}
+                                                    ${listen('click', () => {
+                                                        updateState({
+                                                            confirmingCreditId: undefined,
+                                                        });
+                                                    })}
+                                                ></${ViraButton}>
+                                                <${ViraButton.assign({
+                                                    text: 'Reset now',
+                                                    color: ViraColorVariant.Danger,
+                                                    buttonSize: ViraSize.Small,
+                                                    isDisabled: !isRedeemable,
+                                                })}
+                                                    ${listen('click', async () => {
+                                                        if (
+                                                            state.confirmingCreditId !==
+                                                                credit.id ||
+                                                            !canStillRedeem()
+                                                        ) {
+                                                            return;
+                                                        }
+                                                        await redeem(credit.id);
+                                                    })}
+                                                ></${ViraButton}>
+                                            `
+                                          : html`
+                                                <${ViraButton.assign({
+                                                    text:
+                                                        state.redeemingCreditId === credit.id
+                                                            ? statusButtonTexts[
+                                                                  PlanResetCreditStatus.Redeeming
+                                                              ]
+                                                            : statusButtonTexts[credit.status],
+                                                    buttonSize: ViraSize.Small,
+                                                    isDisabled: !isRedeemable,
+                                                })}
+                                                    ${listen('click', () => {
+                                                        if (!canStillRedeem()) {
+                                                            return;
+                                                        }
+                                                        updateState({
+                                                            confirmingCreditId: credit.id,
+                                                        });
+                                                    })}
+                                                ></${ViraButton}>
+                                            `}
+                                  </div>
+                              `
+                            : nothing}
                     </div>
                 `;
             })}

@@ -237,6 +237,8 @@ export const usageApi = definePluginApi({
                 sinceDay: '',
                 /** Epoch milliseconds of the first plan-limit reading to include. */
                 planHistorySince: 0,
+                /** Revision of the history already loaded for this range or a wider one. */
+                knownPlanHistoryRevision: nullableShape(''),
             }),
             responseShape: defineShape({
                 /** Every auth method, hidden or not. */
@@ -247,9 +249,11 @@ export const usageApi = definePluginApi({
                 planLimits: [
                     planLimitsShape,
                 ],
-                planHistory: [
+                /** Omitted when the caller already has this revision's readings. */
+                planHistory: nullableShape([
                     planLimitPointShape,
-                ],
+                ]),
+                planHistoryRevision: '',
                 daily: [
                     dailyUsageShape,
                 ],

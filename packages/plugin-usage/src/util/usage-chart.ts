@@ -1,10 +1,13 @@
 // cspell:word ultrafast
 
 import {assertWrap} from '@augment-vir/assert';
-import {createArray, getEnumValues} from '@augment-vir/common';
+import {createArray, getEnumValues, getOrSetFromMap} from '@augment-vir/common';
 import {
+    assertWrapDayOfMonth,
+    assertWrapMonthNumber,
     calculateRelativeDate,
     getNowInUserTimezone,
+    toLuxonDateTime,
     toSimpleDatePartString,
     type FullDate,
 } from 'date-vir';
@@ -12,6 +15,7 @@ import {viraColorPalette} from 'vira';
 import {
     UsageProvider,
     UsageSpeed,
+    type AuthMethodColor,
     type AuthMethodInfo,
     type DailyUsage,
     type UsageTotals,
@@ -162,6 +166,18 @@ const sharedColorShades = {
     ],
 } as const;
 
+type ChartAuthMethod = Readonly<Pick<AuthMethodInfo, 'key' | 'color'>>;
+
+/**
+ * This and the other `WeakMap`s here are keyed on the identity of the list they were computed from,
+ * so they spare each render from grouping and summing again a response that hasn't changed. A
+ * freshly built list misses the cache.
+ */
+const authMethodPositionsByList = new WeakMap<
+    ReadonlyArray<ChartAuthMethod>,
+    Map<AuthMethodColor | undefined, ReadonlyMap<string, number>>
+>();
+
 /**
  * An auth method's series color: the color the user picked for it in Agent Storm, in a different
  * shade for each auth method sharing that color, or else one of `authMethodColors`. Indexed among
@@ -172,27 +188,33 @@ export function findAuthMethodChartColor({
     authMethods,
     isDark,
 }: Readonly<{
-    authMethod: Readonly<Pick<AuthMethodInfo, 'key' | 'color'>>;
-    authMethods: ReadonlyArray<Readonly<Pick<AuthMethodInfo, 'key' | 'color'>>>;
+    authMethod: ChartAuthMethod;
+    authMethods: ReadonlyArray<ChartAuthMethod>;
     isDark: boolean;
 }>) {
     const mode = isDark ? 'dark' : 'light';
-    if (!authMethod.color) {
-        return assertWrap.isDefined(
-            authMethodColors[
-                authMethods.findIndex((other) => other.key === authMethod.key) %
-                    authMethodColors.length
-            ],
-        )[mode];
+    const color = authMethod.color || undefined;
+    const positionsByColor = getOrSetFromMap(
+        authMethodPositionsByList,
+        authMethods,
+        () => new Map(),
+    );
+    const positions = getOrSetFromMap(positionsByColor, color, () => {
+        const methods = color ? authMethods.filter((other) => other.color === color) : authMethods;
+        const indexByKey = new Map<string, number>();
+        methods.forEach(({key}, index) => {
+            getOrSetFromMap(indexByKey, key, () => index);
+        });
+        return indexByKey;
+    });
+    const position = assertWrap.isDefined(positions.get(authMethod.key));
+    if (!color) {
+        return assertWrap.isDefined(authMethodColors[position % authMethodColors.length])[mode];
     }
     const shade = assertWrap.isDefined(
-        sharedColorShades[mode][
-            authMethods
-                .filter((other) => other.color === authMethod.color)
-                .findIndex((other) => other.key === authMethod.key) % sharedColorShades[mode].length
-        ],
+        sharedColorShades[mode][position % sharedColorShades[mode].length],
     );
-    return viraColorPalette[`vira-${authMethod.color}-${shade}`].default;
+    return viraColorPalette[`vira-${color}-${shade}`].default;
 }
 
 export function findFirstRecentDay(
@@ -206,13 +228,17 @@ export function findFirstRecentDay(
 
 /** The `dayCount` local days ending with `today`, oldest first, as YYYY-MM-DD. */
 export function listRecentDays(dayCount: number, today?: Readonly<FullDate> | undefined) {
-    const firstDay = findFirstRecentDay(dayCount, today);
+    /** Finds the first day once and steps from it, instead of calculating a relative date per day. */
+    const firstDay = toLuxonDateTime(findFirstRecentDay(dayCount, today));
     return createArray(dayCount, (index) => {
-        return toSimpleDatePartString(
-            calculateRelativeDate(firstDay, {
-                days: index,
-            }),
-        );
+        const day = firstDay.plus({
+            days: index,
+        });
+        return toSimpleDatePartString({
+            year: day.year,
+            month: assertWrapMonthNumber(day.month),
+            day: assertWrapDayOfMonth(day.day),
+        });
     });
 }
 
@@ -232,6 +258,28 @@ export const providerSpeeds: Readonly<Record<UsageProvider, ReadonlyArray<UsageS
     ],
 };
 
+type DailyUsageEntries = ReadonlyArray<Readonly<DailyUsage>>;
+
+const speedGroupsByDaily = new WeakMap<
+    DailyUsageEntries,
+    ReturnType<typeof groupDailyByProviderAndSpeed>
+>();
+
+function groupDailyByProviderAndSpeed(daily: DailyUsageEntries) {
+    const dailyByProvider = Map.groupBy(daily, ({provider}) => provider);
+    return getEnumValues(UsageProvider).flatMap((provider) => {
+        const providerDaily = dailyByProvider.get(provider);
+        const dailyBySpeed = providerDaily && Map.groupBy(providerDaily, ({speed}) => speed);
+        return providerSpeeds[provider].map((speed) => {
+            return {
+                provider,
+                speed,
+                entries: dailyBySpeed?.get(speed) ?? [],
+            };
+        });
+    });
+}
+
 /**
  * Each provider and speed's value on each of `days`, zero on days it wasn't used. Every speed the
  * provider offers is listed, used or not, so each keeps its legend entry.
@@ -241,24 +289,34 @@ export function toSpeedDailyValues({
     days,
     measure,
 }: Readonly<{
-    daily: ReadonlyArray<Readonly<DailyUsage>>;
+    daily: DailyUsageEntries;
     days: ReadonlyArray<string>;
     measure: UsageMeasure;
 }>) {
-    return getEnumValues(UsageProvider).flatMap((provider) => {
-        return providerSpeeds[provider].map((speed) => {
-            return {
-                provider,
-                speed,
-                values: sumDailyValues({
-                    daily: daily.filter((entry) => {
-                        return entry.provider === provider && entry.speed === speed;
-                    }),
-                    days,
-                    measure,
-                }),
-            };
-        });
+    const speedGroups = getOrSetFromMap(speedGroupsByDaily, daily, () => {
+        return groupDailyByProviderAndSpeed(daily);
+    });
+    return speedGroups.map(({provider, speed, entries}) => {
+        return {
+            provider,
+            speed,
+            values: sumDailyValues({
+                daily: entries,
+                days,
+                measure,
+            }),
+        };
+    });
+}
+
+const authMethodGroupsByDaily = new WeakMap<
+    DailyUsageEntries,
+    ReadonlyMap<DailyUsage['authMethodKey'], DailyUsageEntries>
+>();
+
+export function groupDailyByAuthMethod(daily: DailyUsageEntries) {
+    return getOrSetFromMap(authMethodGroupsByDaily, daily, () => {
+        return Map.groupBy(daily, ({authMethodKey}) => authMethodKey);
     });
 }
 
@@ -269,16 +327,20 @@ export function toAuthMethodDailyValues({
     measure,
     authMethodKeys,
 }: Readonly<{
-    daily: ReadonlyArray<Readonly<DailyUsage>>;
+    daily: DailyUsageEntries;
     days: ReadonlyArray<string>;
     measure: UsageMeasure;
     authMethodKeys: ReadonlyArray<string>;
 }>) {
+    if (!authMethodKeys.length) {
+        return [];
+    }
+    const dailyByAuthMethod = groupDailyByAuthMethod(daily);
     return authMethodKeys.map((authMethodKey) => {
         return {
             authMethodKey,
             values: sumDailyValues({
-                daily: daily.filter((entry) => entry.authMethodKey === authMethodKey),
+                daily: dailyByAuthMethod.get(authMethodKey) ?? [],
                 days,
                 measure,
             }),
@@ -286,78 +348,121 @@ export function toAuthMethodDailyValues({
     });
 }
 
+const dayGroupsByDaily = new WeakMap<
+    DailyUsageEntries,
+    ReadonlyMap<DailyUsage['day'], DailyUsageEntries>
+>();
+
+export function groupDailyByDay(daily: DailyUsageEntries) {
+    return getOrSetFromMap(dayGroupsByDaily, daily, () => {
+        return Map.groupBy(daily, ({day}) => day);
+    });
+}
+
+const dailyValuesByEntries = new WeakMap<
+    DailyUsageEntries,
+    Map<UsageMeasure, Map<DailyUsage['day'], number>>
+>();
+
 function sumDailyValues({
     daily,
     days,
     measure,
 }: Readonly<{
-    daily: ReadonlyArray<Readonly<DailyUsage>>;
+    daily: DailyUsageEntries;
     days: ReadonlyArray<string>;
     measure: UsageMeasure;
 }>) {
     if (!days.length) {
         return [];
+    } else if (!daily.length) {
+        return days.map(() => 0);
     }
-    const usageByDay = Map.groupBy(daily, ({day}) => day);
+    const usageByDay = groupDailyByDay(daily);
+    const valuesByMeasure = getOrSetFromMap(dailyValuesByEntries, daily, () => new Map());
+    const valuesByDay = getOrSetFromMap(valuesByMeasure, measure, () => new Map());
     return days.map((day) => {
-        return (
-            usageByDay
-                .get(day)
-                ?.reduce((sum, entry) => sum + usageMeasureReaders[measure](entry.totals), 0) ?? 0
+        const cached = valuesByDay.get(day);
+        if (cached != undefined) {
+            return cached;
+        }
+        const entries = usageByDay.get(day);
+        if (!entries) {
+            return 0;
+        }
+        const value = entries.reduce(
+            (sum, entry) => sum + usageMeasureReaders[measure](entry.totals),
+            0,
         );
+        valuesByDay.set(day, value);
+        return value;
     });
 }
 
-export function sumTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
-    return daily.reduce(
-        (sum, entry) => {
-            return {
-                inputTokens: sum.inputTokens + entry.totals.inputTokens,
-                outputTokens: sum.outputTokens + entry.totals.outputTokens,
-                cacheReadTokens: sum.cacheReadTokens + entry.totals.cacheReadTokens,
-                cacheWriteTokens: sum.cacheWriteTokens + entry.totals.cacheWriteTokens,
-                costUsd: sum.costUsd + entry.totals.costUsd,
-                realCostUsd: sum.realCostUsd + entry.totals.realCostUsd,
-                hasUnpricedTokens: sum.hasUnpricedTokens || entry.totals.hasUnpricedTokens,
-            };
-        },
-        {
-            inputTokens: 0,
-            outputTokens: 0,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            costUsd: 0,
-            realCostUsd: 0,
-            hasUnpricedTokens: false,
-        },
-    );
+const totalsByDaily = new WeakMap<DailyUsageEntries, Readonly<UsageTotals>>();
+
+export function sumTotals(daily: DailyUsageEntries) {
+    const cachedTotals = getOrSetFromMap(totalsByDaily, daily, () => {
+        return daily.reduce<UsageTotals>(
+            (sum, {totals}) => {
+                return {
+                    inputTokens: sum.inputTokens + totals.inputTokens,
+                    outputTokens: sum.outputTokens + totals.outputTokens,
+                    cacheReadTokens: sum.cacheReadTokens + totals.cacheReadTokens,
+                    cacheWriteTokens: sum.cacheWriteTokens + totals.cacheWriteTokens,
+                    costUsd: sum.costUsd + totals.costUsd,
+                    realCostUsd: sum.realCostUsd + totals.realCostUsd,
+                    hasUnpricedTokens: sum.hasUnpricedTokens || totals.hasUnpricedTokens,
+                };
+            },
+            {
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                costUsd: 0,
+                realCostUsd: 0,
+                hasUnpricedTokens: false,
+            },
+        );
+    });
+    /** A copy keeps a caller that edits the result from changing the cached totals. */
+    return {
+        ...cachedTotals,
+    };
 }
 
+const usdFormatter = new Intl.NumberFormat(undefined, {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+});
+
 export function formatUsd(value: number) {
-    return new Intl.NumberFormat(undefined, {
-        style: 'currency',
-        currency: 'USD',
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-    }).format(value);
+    return usdFormatter.format(value);
 }
+
+const pricePerMillionTokensFormatter = new Intl.NumberFormat(undefined, {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 3,
+});
 
 /** A price per token as USD per million tokens, the unit providers list prices in. */
 export function formatPricePerMillionTokens(pricePerToken: number) {
-    return new Intl.NumberFormat(undefined, {
-        style: 'currency',
-        currency: 'USD',
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 3,
-    }).format(pricePerToken * 1_000_000);
+    return pricePerMillionTokensFormatter.format(pricePerToken * 1_000_000);
 }
+
+const tokenCountFormatter = new Intl.NumberFormat(undefined, {
+    notation: 'compact',
+    maximumFractionDigits: 1,
+});
 
 /** A token count shortened the way the user's locale shortens big numbers, such as `1.2M`. */
 export function formatTokenCount(value: number) {
-    return new Intl.NumberFormat(undefined, {
-        notation: 'compact',
-        maximumFractionDigits: 1,
-    }).format(value);
+    return tokenCountFormatter.format(value);
 }
 
 const dayFormatter = new Intl.DateTimeFormat(undefined, {
@@ -370,6 +475,31 @@ const dayFormatter = new Intl.DateTimeFormat(undefined, {
 /** A YYYY-MM-DD day as the user's locale writes a short date, such as `Nov 19`. */
 export function formatDay(day: string) {
     return dayFormatter.format(Date.parse(day));
+}
+
+const labelsByDays = new WeakMap<ReadonlyArray<string>, ReadonlyArray<string>>();
+const lastFormattedRange: {
+    current: Readonly<{days: ReadonlyArray<string>; labels: ReadonlyArray<string>}> | undefined;
+} = {
+    current: undefined,
+};
+
+export function formatDays(days: ReadonlyArray<string>) {
+    return getOrSetFromMap(labelsByDays, days, () => {
+        const previous = lastFormattedRange.current;
+        if (
+            previous?.days.length === days.length &&
+            previous.days.every((day, index) => day === days[index])
+        ) {
+            return previous.labels;
+        }
+        const labels = days.map(formatDay);
+        lastFormattedRange.current = {
+            days: [...days],
+            labels,
+        };
+        return labels;
+    });
 }
 
 /** The last segment of `path`. */

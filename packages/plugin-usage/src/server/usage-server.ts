@@ -12,6 +12,7 @@ import {
     PromiseQueue,
 } from '@augment-vir/common';
 import {type AnyDuration, convertDuration} from 'date-vir';
+import {randomUUID} from 'node:crypto';
 import {
     type AuthMethodColor,
     type PlanLimits,
@@ -24,6 +25,7 @@ import {
 import {type UsageRecordInput, type UsageServerExports} from '../usage-exports.js';
 import {readCodexPlanLimits} from './codex-plan-limits.js';
 import {loadModelPrices, type ModelPriceHistory} from './model-prices.js';
+import {isPlanHistoryStale} from './plan-history-revision.js';
 import {openUsageDatabase} from './usage-database.js';
 import {createUsageStore, toLoginAuthMethodKey} from './usage-store.js';
 
@@ -93,6 +95,7 @@ export default definePluginServer({
              * with the readings saved before a restart.
              */
             planLimits: Record<string, PlanLimits>;
+            planHistoryRevision: string;
             visiblePlanLimitKeys: ReadonlySet<string> | undefined;
             /**
              * Each Agent Storm auth method's color, by auth method key, as the Build plugin last
@@ -153,6 +156,7 @@ export default definePluginServer({
                     };
                 },
             ),
+            planHistoryRevision: randomUUID(),
             visiblePlanLimitKeys: undefined,
             authMethodColors: {},
             planReads: {},
@@ -227,6 +231,7 @@ export default definePluginServer({
                 windows,
                 recordedAt,
             });
+            state.planHistoryRevision = randomUUID();
             if (resetCreditCount != undefined) {
                 await store.recordResetCredits({
                     provider,
@@ -360,18 +365,27 @@ export default definePluginServer({
                 await readAllPlanLimits();
                 return {};
             },
-            async readUsage({sinceDay, planHistorySince}) {
+            async readUsage({sinceDay, planHistorySince, knownPlanHistoryRevision}) {
+                const planHistoryRevision = state.planHistoryRevision;
                 const [
                     usage,
                     planHistory,
                 ] = await Promise.all([
                     store.readUsage(sinceDay, state.prices),
-                    store.readPlanLimitHistory(planHistorySince),
+                    isPlanHistoryStale({
+                        knownRevision: knownPlanHistoryRevision,
+                        currentRevision: planHistoryRevision,
+                    })
+                        ? store.readPlanLimitHistory(planHistorySince)
+                        : undefined,
                 ]);
                 return {
                     ...usage,
                     planLimits: listPlanLimits(),
-                    planHistory,
+                    planHistoryRevision,
+                    ...(planHistory && {
+                        planHistory,
+                    }),
                     authMethods: usage.authMethods.map((authMethod) => {
                         return {
                             ...authMethod,

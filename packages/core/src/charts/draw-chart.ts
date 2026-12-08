@@ -15,6 +15,7 @@ import {
     Tooltip,
     type ChartConfiguration,
     type ChartType,
+    type DefaultDataPoint,
 } from 'chart.js';
 import {viraThemeByKeys} from 'vira';
 
@@ -41,19 +42,25 @@ const themeColors = {
     text: viraThemeByKeys.grey.foreground.body.foreground,
 };
 
+function readChartColors(canvas: Readonly<HTMLCanvasElement>) {
+    const probe = globalThis.document.createElement('span');
+    canvas.after(probe);
+    try {
+        return mapObjectValues(themeColors, (_key, cssVar) => {
+            probe.style.color = String(cssVar.value);
+            return globalThis.getComputedStyle(probe).color;
+        });
+    } finally {
+        probe.remove();
+    }
+}
+
 /**
  * The current Vira theme as the colors and options the charts share. A canvas can't draw with a CSS
  * variable, so each color is read off a throwaway element's computed `color`.
  */
 export function readChartTheme(canvas: Readonly<HTMLCanvasElement>) {
-    const colors = mapObjectValues(themeColors, (key, cssVar) => {
-        const probe = globalThis.document.createElement('span');
-        probe.style.color = String(cssVar.value);
-        canvas.after(probe);
-        const color = globalThis.getComputedStyle(probe).color;
-        probe.remove();
-        return color;
-    });
+    const colors = readChartColors(canvas);
     const font = {
         family: globalThis.getComputedStyle(canvas).fontFamily,
         size: 12,
@@ -105,29 +112,34 @@ export function readChartTheme(canvas: Readonly<HTMLCanvasElement>) {
 }
 
 /** Draws `config` on `canvas`, updating the chart already drawn there instead of stacking another. */
-export function drawChart<const Type extends ChartType>(
+export function drawChart<const Type extends ChartType, Data = DefaultDataPoint<Type>>(
     canvas: HTMLCanvasElement,
-    config: SetRequiredAndNotNull<ChartConfiguration<Type>, 'options'>,
-): Chart<Type> {
+    config: SetRequiredAndNotNull<ChartConfiguration<Type, Data>, 'options'>,
+): Chart<Type, Data> {
     /** Each element draws one chart type on its canvas, always through here. */
     const chart = Chart.getChart(canvas) satisfies Chart<any> | undefined as
-        | Chart<Type>
+        | Chart<Type, Data>
         | undefined;
     if (chart) {
-        const hiddenLabels = chart.data.datasets
-            .filter((dataset, index) => !chart.isDatasetVisible(index))
-            .map((dataset) => dataset.label);
+        const hiddenLabels = new Set<string>();
+        chart.data.datasets.forEach(({label}, index) => {
+            if (!chart.isDatasetVisible(index) && label) {
+                hiddenLabels.add(label);
+            }
+        });
         chart.data = config.data;
         chart.options = config.options;
         /**
          * Chart.js keeps legend toggles on each dataset object's meta, so new dataset objects would
          * show every dataset again.
          */
-        chart.data.datasets.forEach((dataset, index) => {
-            if (dataset.label && hiddenLabels.includes(dataset.label)) {
-                chart.setDatasetVisibility(index, false);
-            }
-        });
+        if (hiddenLabels.size) {
+            chart.data.datasets.forEach(({label}, index) => {
+                if (label && hiddenLabels.has(label)) {
+                    chart.setDatasetVisibility(index, false);
+                }
+            });
+        }
         chart.update();
         return chart;
     }

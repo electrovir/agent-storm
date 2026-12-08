@@ -7,6 +7,7 @@ import {AuthMethodColor, UsageProvider, UsageSpeed} from '../usage-api.js';
 import {
     authMethodColors,
     findAuthMethodChartColor,
+    formatDays,
     listRecentDays,
     shortenPrUrl,
     toAuthMethodDailyValues,
@@ -67,6 +68,18 @@ describe(listRecentDays.name, () => {
                 '2026-03-01',
             ],
         );
+    });
+});
+
+describe(formatDays.name, () => {
+    it('reuses labels for equal ranges and formats reordered dates', () => {
+        const firstRange = days.slice();
+        const labels = formatDays(firstRange);
+        assert.strictEquals(formatDays(days.slice()), labels);
+
+        firstRange.reverse();
+        assert.strictEquals(formatDays(days.slice()), labels);
+        assert.deepEquals(formatDays(days.toReversed()), labels.toReversed());
     });
 });
 
@@ -210,6 +223,41 @@ describe(findAuthMethodChartColor.name, () => {
             assertWrap.isDefined(authMethodColors[1]).dark,
             '#FCB3AD',
         ]);
+    });
+
+    it('counts repeated hidden methods when assigning shades and uses the current list order', () => {
+        const hidden = {
+            key: 'hidden',
+            color: AuthMethodColor.Red,
+            isHidden: true,
+        };
+        const apiKey = {
+            key: 'api-key',
+            color: AuthMethodColor.Red,
+        };
+        const methods = [
+            hidden,
+            hidden,
+            apiKey,
+        ];
+        assert.deepEquals(
+            [
+                findAuthMethodChartColor({
+                    authMethod: apiKey,
+                    authMethods: methods,
+                    isDark: false,
+                }),
+                findAuthMethodChartColor({
+                    authMethod: apiKey,
+                    authMethods: methods.slice(1),
+                    isDark: false,
+                }),
+            ],
+            [
+                '#FCB3AD',
+                '#900B09',
+            ],
+        );
     });
 });
 

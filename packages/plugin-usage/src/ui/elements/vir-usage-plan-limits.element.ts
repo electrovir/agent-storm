@@ -6,6 +6,7 @@ import {
     type HourCycle,
     OpenAiLogoIcon,
 } from '@agent-storm/core/frontend';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {createFullDateInUserTimezone} from 'date-vir';
 import {css, html, type HtmlInterpolation, listen, nothing, unsafeCSS} from 'element-vir';
 import {
@@ -27,6 +28,21 @@ import {
 } from '../../usage-api.js';
 import {providerColors} from '../../util/usage-chart.js';
 import {VirUsageLineChart} from './vir-usage-line-chart.element.js';
+
+type PlanHistory = ReadonlyArray<Readonly<PlanLimitPoint>>;
+
+const authMethodsBySnapshot = new WeakMap<
+    ReadonlyArray<Readonly<AuthMethodInfo>>,
+    ReadonlyMap<AuthMethodInfo['key'], Readonly<AuthMethodInfo>>
+>();
+const planHistoriesBySnapshot = new WeakMap<
+    PlanHistory,
+    ReadonlyMap<PlanLimitPoint['authMethodKey'], PlanHistory>
+>();
+const windowHistoriesByPlan = new WeakMap<
+    PlanHistory,
+    ReadonlyMap<PlanLimitPoint['windowId'], PlanHistory>
+>();
 
 const providerLogos: Readonly<Record<UsageProvider, ViraIconSvg>> = {
     [UsageProvider.Claude]: createSizedIcon(ClaudeLogoIcon, 16),
@@ -111,7 +127,7 @@ export const VirUsagePlanLimits = defineAppElement<{
     planLimits: ReadonlyArray<Readonly<PlanLimits>>;
     /** Names the plans. */
     authMethods: ReadonlyArray<Readonly<AuthMethodInfo>>;
-    history: ReadonlyArray<Readonly<PlanLimitPoint>>;
+    history: PlanHistory;
     /** Epoch milliseconds the history charts start at. */
     historyStartAt: number;
     isDark: boolean;
@@ -176,15 +192,34 @@ export const VirUsagePlanLimits = defineAppElement<{
         if (!inputs.planLimits.length) {
             return [];
         }
+        const authMethodsByKey = getOrSetFromMap(authMethodsBySnapshot, inputs.authMethods, () => {
+            const firstMethodByKey = new Map<AuthMethodInfo['key'], Readonly<AuthMethodInfo>>();
+            inputs.authMethods.forEach((authMethod) => {
+                if (!firstMethodByKey.has(authMethod.key)) {
+                    firstMethodByKey.set(authMethod.key, authMethod);
+                }
+            });
+            return firstMethodByKey;
+        });
         const now = Date.now();
-        const historyByAuthMethod = Map.groupBy(inputs.history, ({authMethodKey}) => authMethodKey);
+        const historyByAuthMethod = inputs.planLimits.some(({authMethodKey}) => {
+            return state.expandedKeys.includes(authMethodKey);
+        })
+            ? getOrSetFromMap(planHistoriesBySnapshot, inputs.history, () => {
+                  return Map.groupBy(inputs.history, ({authMethodKey}) => authMethodKey);
+              })
+            : undefined;
         return inputs.planLimits.map((limits) => {
-            const authMethod = inputs.authMethods.find(({key}) => key === limits.authMethodKey);
+            const authMethod = authMethodsByKey.get(limits.authMethodKey);
             const isExpanded = state.expandedKeys.includes(limits.authMethodKey);
-            const historyByWindow = Map.groupBy(
-                historyByAuthMethod.get(limits.authMethodKey) ?? [],
-                ({windowId}) => windowId,
-            );
+            const planHistory = isExpanded
+                ? historyByAuthMethod?.get(limits.authMethodKey)
+                : undefined;
+            const historyByWindow =
+                planHistory &&
+                getOrSetFromMap(windowHistoriesByPlan, planHistory, () => {
+                    return Map.groupBy(planHistory, ({windowId}) => windowId);
+                });
             const color =
                 providerColors[limits.provider][UsageSpeed.Standard][
                     inputs.isDark ? 'dark' : 'light'
@@ -271,14 +306,7 @@ export const VirUsagePlanLimits = defineAppElement<{
                                 ${isExpanded
                                     ? html`
                                           <${VirUsageLineChart.assign({
-                                              points: (
-                                                  historyByWindow.get(window.windowId) ?? []
-                                              ).map((point) => {
-                                                  return {
-                                                      at: point.recordedAt,
-                                                      percent: point.usedPercent,
-                                                  };
-                                              }),
+                                              points: historyByWindow?.get(window.windowId) ?? [],
                                               startAt: inputs.historyStartAt,
                                               endAt: now,
                                               color,

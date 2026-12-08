@@ -4,8 +4,9 @@ import {css, html} from 'element-vir';
 import {type AuthMethodInfo, type DailyUsage} from '../../usage-api.js';
 import {
     findAuthMethodChartColor,
-    formatDay,
+    formatDays,
     formatUsd,
+    groupDailyByAuthMethod,
     sumTotals,
     toAuthMethodDailyValues,
     UsageMeasure,
@@ -50,14 +51,21 @@ export const VirUsageApiKeys = defineAppElement<{
         }
     `,
     render({inputs}) {
-        const columnLabels = inputs.days.map(formatDay);
+        if (!inputs.apiKeys.length) {
+            return [];
+        }
+        const dailyByAuthMethod = groupDailyByAuthMethod(inputs.daily);
+        const columnLabels = formatDays(inputs.days);
         const dailyCosts = toAuthMethodDailyValues({
             daily: inputs.daily,
             days: inputs.days,
             measure: UsageMeasure.RealCost,
             authMethodKeys: inputs.apiKeys.map((apiKey) => apiKey.key),
         });
-        const valueAxisMax = Math.max(0, ...dailyCosts.flatMap((dailyCost) => dailyCost.values));
+        /** Scans each series in place instead of flattening every key's days into one array first. */
+        const valueAxisMax = dailyCosts.reduce((maximum, {values}) => {
+            return values.reduce((seriesMaximum, value) => Math.max(seriesMaximum, value), maximum);
+        }, 0);
         return inputs.apiKeys.map((apiKey, index) => {
             return html`
                 <section class="provider">
@@ -73,11 +81,7 @@ export const VirUsageApiKeys = defineAppElement<{
                         <span>Last ${inputs.days.length} days</span>
                         <span class="cost">
                             ${renderCost(
-                                sumTotals(
-                                    inputs.daily.filter((entry) => {
-                                        return entry.authMethodKey === apiKey.key;
-                                    }),
-                                ),
+                                sumTotals(dailyByAuthMethod.get(apiKey.key) ?? []),
                                 UsageMeasure.RealCost,
                             )}
                         </span>
