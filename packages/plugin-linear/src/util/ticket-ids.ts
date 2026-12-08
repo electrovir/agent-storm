@@ -1,4 +1,4 @@
-import {getOrSetFromMap, removeDuplicates} from '@augment-vir/common';
+import {getOrSetFromMap} from '@augment-vir/common';
 
 /**
  * A team key, a dash, and a number, as in `ENG-123`. Underscores, slashes, and dashes around it
@@ -37,15 +37,22 @@ export function findTicketIds({
     if (!teamKeys.length) {
         return [];
     }
-    const knownTeamKeys = getOrSetFromMap(teamKeySets, teamKeys, () => new Set(teamKeys));
-    return removeDuplicates(
-        names.flatMap((name) => {
-            return [...name.matchAll(ticketIdPattern)].flatMap((match) => {
-                const teamKey = String(match[1]).toUpperCase();
-                return knownTeamKeys.has(teamKey) ? [`${teamKey}-${match[2]}`] : [];
-            });
-        }),
-    );
+    /** Builds the team key set only once a name has a candidate, and skips a flatMap array per name. */
+    const ticketIds = new Set<string>();
+    let knownTeamKeys: ReadonlySet<string> | undefined;
+    names.forEach((name) => {
+        if (!name.includes('-')) {
+            return;
+        }
+        for (const match of name.matchAll(ticketIdPattern)) {
+            knownTeamKeys ??= getOrSetFromMap(teamKeySets, teamKeys, () => new Set(teamKeys));
+            const teamKey = String(match[1]).toUpperCase();
+            if (knownTeamKeys.has(teamKey)) {
+                ticketIds.add(`${teamKey}-${match[2]}`);
+            }
+        }
+    });
+    return [...ticketIds];
 }
 
 /**

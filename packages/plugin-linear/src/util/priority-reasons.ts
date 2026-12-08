@@ -5,10 +5,20 @@ import {type LinearPriorityIssue} from '../linear-api.js';
 import {findLinearState} from './linear-state.js';
 import {findTicketIds} from './ticket-ids.js';
 
-/** Spares each pass from regrouping the same priority issue list by identifier. */
-const priorityIssueIndexes = new WeakMap<
+const priorityTicketIdsByTeamKeys = new WeakMap<
+    ReadonlyArray<string>,
+    WeakMap<ReadonlyArray<string>, ReadonlyArray<string>>
+>();
+
+const priorityLookupsByIssueList = new WeakMap<
     ReadonlyArray<LinearPriorityIssue>,
-    ReadonlyMap<LinearPriorityIssue['identifier'], ReadonlyArray<LinearPriorityIssue>>
+    Readonly<{
+        issuesByIdentifier: ReadonlyMap<
+            LinearPriorityIssue['identifier'],
+            Readonly<LinearPriorityIssue>
+        >;
+        reasonsByTicketIds: WeakMap<ReadonlyArray<string>, ReadonlyArray<string>>;
+    }>
 >();
 
 /** Spares each pass from rebuilding the reason text of an issue it already described. */
@@ -23,29 +33,56 @@ export const linearPriorityReasons: PriorityReasonSource = {
         if (!workspace || !priority?.issues.length) {
             return [];
         }
-        const ticketIds = findTicketIds({
-            names,
-            teamKeys: workspace.teamKeys,
+        const priorityTicketIdsByNames = getOrSetFromMap(
+            priorityTicketIdsByTeamKeys,
+            workspace.teamKeys,
+            () => new WeakMap(),
+        );
+        const ticketIds = getOrSetFromMap(priorityTicketIdsByNames, names, () => {
+            return findTicketIds({
+                names,
+                teamKeys: workspace.teamKeys,
+            });
         });
         if (!ticketIds.length) {
             return [];
         }
-        const issuesByIdentifier = getOrSetFromMap(priorityIssueIndexes, priority.issues, () => {
-            return Map.groupBy(priority.issues, ({identifier}) => identifier);
-        });
-        return filterMap(
-            ticketIds,
-            (ticketId) => {
-                const issue = issuesByIdentifier.get(ticketId)?.[0];
-                if (!issue) {
-                    return undefined;
-                }
-                return getOrSetFromMap(priorityReasonsByIssue, issue, () => {
-                    const viewNames = issue.viewNames.map((viewName) => `"${viewName}"`).join(', ');
-                    return `${ticketId} is in the Linear ${issue.viewNames.length === 1 ? 'view' : 'views'} ${viewNames}.`;
+        const {issuesByIdentifier, reasonsByTicketIds} = getOrSetFromMap(
+            priorityLookupsByIssueList,
+            priority.issues,
+            () => {
+                const firstIssueByIdentifier = new Map<
+                    LinearPriorityIssue['identifier'],
+                    Readonly<LinearPriorityIssue>
+                >();
+                priority.issues.forEach((issue) => {
+                    if (!firstIssueByIdentifier.has(issue.identifier)) {
+                        firstIssueByIdentifier.set(issue.identifier, issue);
+                    }
                 });
+                return {
+                    issuesByIdentifier: firstIssueByIdentifier,
+                    reasonsByTicketIds: new WeakMap(),
+                };
             },
-            check.isDefined,
         );
+        return getOrSetFromMap(reasonsByTicketIds, ticketIds, () => {
+            return filterMap(
+                ticketIds,
+                (ticketId) => {
+                    const issue = issuesByIdentifier.get(ticketId);
+                    if (!issue) {
+                        return undefined;
+                    }
+                    return getOrSetFromMap(priorityReasonsByIssue, issue, () => {
+                        const viewNames = issue.viewNames
+                            .map((viewName) => `"${viewName}"`)
+                            .join(', ');
+                        return `${ticketId} is in the Linear ${issue.viewNames.length === 1 ? 'view' : 'views'} ${viewNames}.`;
+                    });
+                },
+                check.isDefined,
+            );
+        });
     },
 };
