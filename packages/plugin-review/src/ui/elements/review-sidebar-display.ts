@@ -1,9 +1,20 @@
 import {PrStatus, type ReviewQueue, type ReviewQueuePr} from '@agent-storm/common';
 import {prStatusTooltips} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
-import {getObjectTypedEntries, getObjectTypedValues, groupArrayBy} from '@augment-vir/common';
+import {
+    getObjectTypedEntries,
+    getObjectTypedValues,
+    getOrSetFromMap,
+    groupArrayBy,
+} from '@augment-vir/common';
 import {PrQueueKind} from '../../util/pr-queues.js';
 import {toRepoKey} from '../../util/pr-reviews.js';
+
+/** Spares each render from re-filtering a queue while the queue and the search text are unchanged. */
+const searchMatchesByList = new WeakMap<
+    ReadonlyArray<ReviewQueuePr>,
+    Readonly<{needle: string; matches: ReadonlyArray<ReviewQueuePr>}>
+>();
 
 /** Matches a PR whose title, repo, number, author, or branch contains the query, ignoring case. */
 export function filterPullRequestsBySearch(
@@ -12,16 +23,57 @@ export function filterPullRequestsBySearch(
 ) {
     const needle = query.trim().toLowerCase();
     if (!needle) {
-        return [...pullRequests];
+        return pullRequests;
     }
-    return pullRequests.filter((pr) => {
+    const cached = searchMatchesByList.get(pullRequests);
+    if (cached?.needle === needle) {
+        return cached.matches;
+    }
+    const matches = pullRequests.filter((pr) => {
+        return (
+            pr.title.toLowerCase().includes(needle) ||
+            toRepoKey(pr).toLowerCase().includes(needle) ||
+            `#${pr.number}`.toLowerCase().includes(needle) ||
+            pr.author.toLowerCase().includes(needle) ||
+            pr.branchName.toLowerCase().includes(needle)
+        );
+    });
+    searchMatchesByList.set(pullRequests, {
+        needle,
+        matches,
+    });
+    return matches;
+}
+
+const emptyPullRequests: ReadonlyArray<ReviewQueuePr> = [];
+/** Spares each render from recombining the reviewed lists while both are unchanged. */
+const reviewedPullRequestsByInputs = new WeakMap<
+    ReadonlyArray<ReviewQueuePr>,
+    WeakMap<ReadonlyArray<ReviewQueuePr>, ReadonlyArray<ReviewQueuePr>>
+>();
+
+export function combineReviewedPullRequests({
+    reviewed,
+    hidden,
+}: Readonly<{
+    reviewed: ReadonlyArray<ReviewQueuePr> | undefined;
+    hidden: ReadonlyArray<ReviewQueuePr> | undefined;
+}>) {
+    if (!reviewed?.length) {
+        return hidden || emptyPullRequests;
+    } else if (!hidden?.length) {
+        return reviewed;
+    }
+    const listsByHidden = getOrSetFromMap(
+        reviewedPullRequestsByInputs,
+        reviewed,
+        () => new WeakMap(),
+    );
+    return getOrSetFromMap(listsByHidden, hidden, () => {
         return [
-            pr.title,
-            `${pr.owner}/${pr.repoName}`,
-            `#${pr.number}`,
-            pr.author,
-            pr.branchName,
-        ].some((text) => text.toLowerCase().includes(needle));
+            ...reviewed,
+            ...hidden,
+        ];
     });
 }
 
@@ -102,8 +154,18 @@ export const prQueueTabs: Record<
     },
 };
 
+/** Spares each render from regrouping a queue by repo while the queue is unchanged. */
+const repoGroupsByList = new WeakMap<
+    ReadonlyArray<ReviewQueuePr>,
+    Readonly<ReturnType<typeof collectRepoGroups>>
+>();
+
 /** PRs keep the server's order within each repo. */
 export function groupByRepo(pullRequests: ReadonlyArray<ReviewQueuePr>) {
+    return getOrSetFromMap(repoGroupsByList, pullRequests, () => collectRepoGroups(pullRequests));
+}
+
+function collectRepoGroups(pullRequests: ReadonlyArray<ReviewQueuePr>) {
     return getObjectTypedEntries(
         groupArrayBy(pullRequests, toRepoKey, {
             useRequired: true,

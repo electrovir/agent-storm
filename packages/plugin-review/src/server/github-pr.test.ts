@@ -13,7 +13,7 @@ import {assert} from '@augment-vir/assert';
 import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {checkValidShape} from 'object-shape-tester';
-import {findOwnPr, rawPrShape, toPr} from './github-pr.js';
+import {createPrFetchFailureHandler, findOwnPr, rawPrShape, toPr} from './github-pr.js';
 
 /** Minimal PR node; each test overrides only the fields it exercises. */
 const baseRawPr: typeof rawPrShape.runtimeType = {
@@ -69,6 +69,47 @@ function createRollup(
         ],
     };
 }
+
+describe(createPrFetchFailureHandler.name, () => {
+    it('keeps the last successful fetch after two overlapping refreshes fail', () => {
+        const completed = {
+            title: 'Last known',
+        };
+        const earlier = {
+            title: 'Earlier refresh',
+        };
+        const latest = {
+            title: 'Latest refresh',
+        };
+        const cacheKey = '/fixture';
+        const cache = new Map<string, typeof completed>();
+        cache.set(cacheKey, latest);
+        const handleFailure = createPrFetchFailureHandler(cache);
+
+        handleFailure({
+            cacheKey,
+            entry: earlier,
+            previous: completed,
+        });
+        const whileLatestIsPending = cache.get(cacheKey);
+        handleFailure({
+            cacheKey,
+            entry: latest,
+            previous: earlier,
+        });
+
+        assert.deepEquals(
+            {
+                whileLatestIsPending,
+                afterBothFail: cache.get(cacheKey),
+            },
+            {
+                whileLatestIsPending: latest,
+                afterBothFail: completed,
+            },
+        );
+    });
+});
 
 describe(toPr.name, () => {
     it('reads a draft as its own state rather than open', () => {

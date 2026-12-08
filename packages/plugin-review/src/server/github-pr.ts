@@ -411,17 +411,18 @@ async function fetchReactionGroups(commentIds: ReadonlyArray<string>) {
             ).nodes;
         }),
     );
-    return new Map(
-        pages
-            .flat()
-            .filter(check.isTruthy)
-            .map((node) => {
-                return [
-                    node.id,
-                    node.reactionGroups,
-                ];
-            }),
-    );
+    const reactionsByComment = new Map<
+        string,
+        NonNullable<(typeof reactionsResponseShape.runtimeType)['nodes'][number]>['reactionGroups']
+    >();
+    pages.forEach((nodes) => {
+        nodes.forEach((node) => {
+            if (node) {
+                reactionsByComment.set(node.id, node.reactionGroups);
+            }
+        });
+    });
+    return reactionsByComment;
 }
 
 /** Fills in the reactions that {@link commentFields} leaves out. */
@@ -434,12 +435,16 @@ export async function addReactionGroups<
     threads: ReadonlyArray<Thread>;
     comments: ReadonlyArray<Readonly<typeof rawCommentShape.runtimeType>>;
 }>) {
-    const reactions = await fetchReactionGroups(
-        [
-            ...threads.flatMap((thread) => thread.comments.nodes),
-            ...comments,
-        ].map((comment) => comment.id),
-    );
+    const commentIds = new Set<string>();
+    threads.forEach((thread) => {
+        thread.comments.nodes.forEach(({id}) => {
+            commentIds.add(id);
+        });
+    });
+    comments.forEach(({id}) => {
+        commentIds.add(id);
+    });
+    const reactions = await fetchReactionGroups([...commentIds]);
     function addTo<Comment extends Readonly<typeof rawCommentShape.runtimeType>>(comment: Comment) {
         return {
             ...comment,
@@ -658,22 +663,6 @@ function toComment(raw: Readonly<typeof rawCommentShape.runtimeType>) {
     };
 }
 
-export function mentionsAny({
-    body,
-    logins,
-}: Readonly<{body: string; logins: ReadonlyArray<string>}>) {
-    if (!logins.length) {
-        return false;
-    }
-    const normalizedLogins = new Set(logins.map((login) => login.toLowerCase()));
-    for (const [mention] of body.matchAll(/@[\w-]+(?:\/[\w-]+|\[bot\])?/gi)) {
-        if (normalizedLogins.has(mention.slice(1).toLowerCase())) {
-            return true;
-        }
-    }
-    return false;
-}
-
 export function toThread(raw: Readonly<typeof rawThreadShape.runtimeType>) {
     return {
         id: raw.id,
@@ -812,6 +801,33 @@ const prCacheTtl: AnyDuration = {
 
 type FolderPrResult = Awaited<ReturnType<typeof queryFolderPr>>;
 
+export function createPrFetchFailureHandler<Entry extends object>(cache: Map<string, Entry>) {
+    const failedFallbacks = new WeakMap<Entry, Entry | undefined>();
+    return ({
+        cacheKey,
+        entry,
+        previous,
+    }: Readonly<{cacheKey: string; entry: Entry; previous: Entry | undefined}>) => {
+        failedFallbacks.set(entry, previous);
+        if (cache.get(cacheKey) !== entry) {
+            return;
+        }
+        /**
+         * A fallback that itself failed is never restored, even when a later fetch already replaced
+         * it in the cache.
+         */
+        let fallback = previous;
+        while (fallback && failedFallbacks.has(fallback)) {
+            fallback = failedFallbacks.get(fallback);
+        }
+        if (fallback) {
+            cache.set(cacheKey, fallback);
+        } else {
+            cache.delete(cacheKey);
+        }
+    };
+}
+
 /**
  * Last PR fetched per folder. Lives here rather than in the browser so every client — and a reload
  * — shares one GitHub rate-limit budget, and so a reopened tab paints without a round trip to
@@ -822,9 +838,9 @@ const prCacheByFolder = new Map<
     {
         fetching: DeferredPromise<FolderPrResult>;
         startedAt: number;
-        hasFailed: boolean;
     }
 >();
+const handleFolderPrFetchFailure = createPrFetchFailureHandler(prCacheByFolder);
 
 /**
  * How long a fetch also answers forced refreshes. Every open window polls the PR it shows on its
@@ -885,13 +901,7 @@ export async function fetchFolderPr({
             convertDuration(prCacheTtl, {
                 milliseconds: true,
             }).milliseconds;
-    if (
-        cached &&
-        !forceRefresh &&
-        !isCacheFresh &&
-        cached.fetching.isSettled &&
-        !cached.hasFailed
-    ) {
+    if (cached && !forceRefresh && !isCacheFresh && cached.fetching.isSettled) {
         /**
          * Nothing awaits this fetch, so its rejection needs a handler. A failed fetch puts `cached`
          * back for the next read.
@@ -948,18 +958,14 @@ function startFolderPrFetch({
     const entry = {
         fetching: new DeferredPromise<FolderPrResult>(),
         startedAt: Date.now(),
-        hasFailed: false,
     };
     prCacheByFolder.set(cacheKey, entry);
     queryFolderPr(folder).then(entry.fetching.resolve, (error: unknown) => {
-        entry.hasFailed = true;
-        if (prCacheByFolder.get(cacheKey) === entry) {
-            if (previous && !previous.hasFailed) {
-                prCacheByFolder.set(cacheKey, previous);
-            } else {
-                prCacheByFolder.delete(cacheKey);
-            }
-        }
+        handleFolderPrFetchFailure({
+            cacheKey,
+            entry,
+            previous,
+        });
         entry.fetching.reject(error);
     });
     return entry;

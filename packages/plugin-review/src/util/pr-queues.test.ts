@@ -170,31 +170,79 @@ describe(countPendingReviewPrs.name, () => {
             number: 2,
             url: 'https://example.com/acme/widgets/pull/2',
         });
-        assert.strictEquals(
-            countPendingReviewPrs({
-                prQueues: createQueueValues({
-                    review: createQueue({
-                        pullRequests: [
-                            hiddenPr,
-                            shownPr,
-                        ],
-                    }),
-                    local: undefined,
+        const inputs = {
+            prQueues: createQueueValues({
+                review: createQueue({
+                    pullRequests: [
+                        hiddenPr,
+                        shownPr,
+                    ],
                 }),
-                prReviews: {
-                    reviewPrs: {},
-                    verdicts: {},
-                },
-                hiddenPullRequests: [
-                    pullRequestRouteKey(hiddenPr),
-                ],
+                local: undefined,
             }),
-            1,
+            prReviews: {
+                reviewPrs: {},
+                verdicts: {},
+            },
+        };
+        assert.deepEquals(
+            [
+                countPendingReviewPrs({
+                    ...inputs,
+                    hiddenPullRequests: [
+                        pullRequestRouteKey(hiddenPr),
+                    ],
+                }),
+                countPendingReviewPrs({
+                    ...inputs,
+                    hiddenPullRequests: [
+                        pullRequestRouteKey(hiddenPr),
+                        pullRequestRouteKey(shownPr),
+                    ],
+                }),
+            ],
+            [
+                1,
+                0,
+            ],
         );
     });
 });
 
 describe(getShownPrQueues.name, () => {
+    it('keeps the server queue when a recorded verdict has expired', () => {
+        const pr = createPr({});
+        const queue = createQueue({
+            pullRequests: [pr],
+        });
+        const shown = getShownPrQueues({
+            prQueues: createQueueValues({
+                review: queue,
+                local: undefined,
+            }),
+            prReviews: {
+                reviewPrs: {},
+                verdicts: {
+                    [pr.url]: {
+                        verdict: ReviewVerdict.Approve,
+                        prStatus: PrStatus.Approved,
+                        requestedAt:
+                            Date.now() -
+                            convertDuration(
+                                {
+                                    hours: 1,
+                                },
+                                {
+                                    milliseconds: true,
+                                },
+                            ).milliseconds,
+                    },
+                },
+            },
+        });
+        assert.strictEquals(shown[PrQueueKind.Review].queue, queue);
+    });
+
     it('moves a verdict-sent Reviewer PR to the reviewed list and overlays the status', () => {
         const sentPr = createPr({
             number: 1,
@@ -243,6 +291,20 @@ describe(getShownPrQueues.name, () => {
             }),
             prReviews,
         };
+        const beforeReviewVerdict = getShownPrQueues({
+            ...inputs,
+            prReviews: {
+                ...prReviews,
+                verdicts: {
+                    [localPr.url]: prReviews.verdicts[localPr.url],
+                },
+            },
+        });
+        assert.strictEquals(
+            beforeReviewVerdict[PrQueueKind.Review].queue,
+            inputs.prQueues[PrQueueKind.Review].queue,
+        );
+
         const shown = getShownPrQueues(inputs);
 
         assert.deepEquals(
@@ -279,6 +341,7 @@ describe(getShownPrQueues.name, () => {
                 localReviewed: undefined,
             },
         );
+        assert.strictEquals(shown[PrQueueKind.Review].queue?.pullRequests[0], waitingPr);
     });
 });
 
@@ -378,6 +441,16 @@ describe(getReviewablePrsByRouteKey.name, () => {
                 beforeReviewRemoval: waitingPr,
                 afterReviewRemoval: localCopy,
             },
+        );
+        assert.strictEquals(
+            getReviewablePrsByRouteKey({
+                ...withLocal,
+                [PrQueueKind.Local]: {
+                    ...withLocal[PrQueueKind.Local],
+                    loadError: 'The request failed.',
+                },
+            }),
+            withLocalIndex,
         );
     });
 

@@ -179,15 +179,15 @@ export default definePluginServer({
                     };
                 },
                 async readReviewThreads({folder}) {
+                    const build = await readReviewBuild();
+                    const cwd = normalizePath(folder);
                     const threads = await Promise.all(
                         [
                             ThreadOrigin.Review,
                             ThreadOrigin.Watch,
-                        ].map(async (origin) => {
-                            return await (
-                                await readReviewBuild()
-                            ).findPluginThread({
-                                cwd: normalizePath(folder),
+                        ].map((origin) => {
+                            return build.findPluginThread({
+                                cwd,
                                 origin,
                             });
                         }),
@@ -231,6 +231,7 @@ export default definePluginServer({
                     });
                 },
                 readWatchMode: getWatchModeInfo,
+                setWatchMode,
             },
             stop() {
                 stops.forEach((stop) => stop());

@@ -9,16 +9,22 @@ import {
     type PaneRestartedEvent,
     type SettingsTarget,
 } from '@agent-storm/core/frontend';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
 import {css, defineElementEvent, html, listen, nothing, repeat} from 'element-vir';
 import {ViraCollapsibleCard, viraThemeByKeys, type ViraThemeClient} from 'vira';
-import {PrQueueKind, pullRequestRouteKey} from '../../util/pr-queues.js';
+import {
+    getHiddenPullRequestKeys,
+    groupPullRequestsByHidden,
+    PrQueueKind,
+    pullRequestRouteKey,
+} from '../../util/pr-queues.js';
 import {type ReviewedRepo} from '../../util/pr-reviews.js';
 import {reviewClient} from '../../util/review-client.js';
 import {reviewMemory} from '../../util/review-memory.js';
 import {reviewSettingsSection} from './review-settings-section.js';
 import {
+    combineReviewedPullRequests,
     filterPullRequestsBySearch,
     groupByRepo,
     prQueueTabs,
@@ -26,6 +32,12 @@ import {
 } from './review-sidebar-display.js';
 import {VirReviewSidebarHeader} from './vir-review-sidebar-header.element.js';
 import {VirReviewSidebarRow} from './vir-review-sidebar-row.element.js';
+
+/** Spares each render from rebuilding the branch name set while the shown PR list is unchanged. */
+const shownBranchNamesByPullRequests = new WeakMap<
+    ReadonlyArray<ReviewQueuePr>,
+    ReadonlySet<ReviewQueuePr['branchName']> | undefined
+>();
 
 /**
  * The Review tab's sidebar: on the Remote tab every open PR waiting on the `gh` account's review,
@@ -163,9 +175,7 @@ export const VirReviewSidebar = defineAppElement<{
             );
         }
         const isSearching = !!state.searchQuery.trim();
-        function isHidden(pr: Readonly<ReviewQueuePr>) {
-            return state.hiddenPullRequests.includes(pullRequestRouteKey(pr));
-        }
+        const hiddenKeys = getHiddenPullRequestKeys(state.hiddenPullRequests);
         function toggleHidden(pr: Readonly<ReviewQueuePr>) {
             const key = pullRequestRouteKey(pr);
             reviewMemory.hiddenPullRequests.write(
@@ -178,20 +188,21 @@ export const VirReviewSidebar = defineAppElement<{
             );
         }
         const queuedPullRequests = shownQueue?.queue?.pullRequests || [];
-        const queuedByHidden = state.hiddenPullRequests.length
-            ? Map.groupBy(queuedPullRequests, isHidden)
+        const queuedByHidden = hiddenKeys
+            ? groupPullRequestsByHidden(queuedPullRequests, hiddenKeys)
             : undefined;
         const pullRequests = filterPullRequestsBySearch(
             queuedByHidden ? queuedByHidden.get(false) || [] : queuedPullRequests,
             state.searchQuery,
         );
         const reviewedPullRequests = filterPullRequestsBySearch(
-            [
-                ...((selectedQueue === PrQueueKind.Review &&
-                    shownQueue?.queue?.reviewedPullRequests) ||
-                    []),
-                ...(queuedByHidden?.get(true) || []),
-            ],
+            combineReviewedPullRequests({
+                reviewed:
+                    selectedQueue === PrQueueKind.Review
+                        ? shownQueue?.queue?.reviewedPullRequests
+                        : undefined,
+                hidden: queuedByHidden?.get(true),
+            }),
             state.searchQuery,
         );
         const pullRequestGroups =
@@ -261,9 +272,15 @@ export const VirReviewSidebar = defineAppElement<{
                 groups,
                 (group) => group.repo,
                 (group) => {
-                    const shownBranchNames = group.pullRequests.some(({chainDepth}) => chainDepth)
-                        ? new Set(group.pullRequests.map(({branchName}) => branchName))
-                        : undefined;
+                    const shownBranchNames = getOrSetFromMap(
+                        shownBranchNamesByPullRequests,
+                        group.pullRequests,
+                        () => {
+                            return group.pullRequests.some(({chainDepth}) => chainDepth)
+                                ? new Set(group.pullRequests.map(({branchName}) => branchName))
+                                : undefined;
+                        },
+                    );
                     return html`
                         <${VirSidebarRepoHeader.assign({
                             name: group.repo,
@@ -285,46 +302,39 @@ export const VirReviewSidebar = defineAppElement<{
                                 });
                             })}
                         ></${VirSidebarRepoHeader}>
-                        ${repeat(
-                            group.pullRequests,
-                            (pr) => pullRequestRouteKey(pr),
-                            (pr) => {
-                                /**
-                                 * The server stacks PRs across the whole queue, so a parent can be
-                                 * filtered out of the shown list.
-                                 */
-                                return html`
-                                    <${VirReviewSidebarRow.assign({
-                                        pr,
-                                        queueKind: selectedQueue,
-                                        isActive:
-                                            pullRequestRouteKey(pr) === inputs.activePullRequest,
-                                        isUnderParent:
-                                            !!pr.chainDepth &&
-                                            !!shownBranchNames?.has(pr.baseBranchName),
-                                        isHidden: isHidden(pr),
-                                        mobileModal: inputs.mobileModal,
+                        ${repeat(group.pullRequests, pullRequestRouteKey, (pr) => {
+                            const routeKey = pullRequestRouteKey(pr);
+                            /**
+                             * The server stacks PRs across the whole queue, so a parent can be
+                             * filtered out of the shown list.
+                             */
+                            return html`
+                                <${VirReviewSidebarRow.assign({
+                                    pr,
+                                    queueKind: selectedQueue,
+                                    isActive: routeKey === inputs.activePullRequest,
+                                    isUnderParent:
+                                        !!pr.chainDepth &&
+                                        !!shownBranchNames?.has(pr.baseBranchName),
+                                    isHidden: !!hiddenKeys?.has(routeKey),
+                                    mobileModal: inputs.mobileModal,
+                                })}
+                                    data-sidebar-search-result
+                                    ${listen(VirReviewSidebarRow.events.rowClicked, (event) => {
+                                        activatePullRequest(event.detail);
                                     })}
-                                        data-sidebar-search-result
-                                        ${listen(VirReviewSidebarRow.events.rowClicked, (event) => {
-                                            activatePullRequest(event.detail);
-                                        })}
-                                        ${listen(
-                                            VirReviewSidebarRow.events.restartPanesRequested,
-                                            async (event) => {
-                                                await restartPullRequestPanes(event.detail);
-                                            },
-                                        )}
-                                        ${listen(
-                                            VirReviewSidebarRow.events.hiddenToggled,
-                                            (event) => {
-                                                toggleHidden(event.detail);
-                                            },
-                                        )}
-                                    ></${VirReviewSidebarRow}>
-                                `;
-                            },
-                        )}
+                                    ${listen(
+                                        VirReviewSidebarRow.events.restartPanesRequested,
+                                        async (event) => {
+                                            await restartPullRequestPanes(event.detail);
+                                        },
+                                    )}
+                                    ${listen(VirReviewSidebarRow.events.hiddenToggled, (event) => {
+                                        toggleHidden(event.detail);
+                                    })}
+                                ></${VirReviewSidebarRow}>
+                            `;
+                        })}
                     `;
                 },
             );

@@ -7,13 +7,18 @@ import {
     getObjectTypedValues,
     getOrSetFromMap,
     mapObjectValues,
-    removeDuplicates,
 } from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {checkValidShape} from 'object-shape-tester';
 import {createPollResponseOrder} from './poll-response-order.js';
-import {getVerdictPrStatus, hasRecentVerdict, toRepoKey, type PrReviews} from './pr-reviews.js';
+import {
+    getVerdictPrStatus,
+    hasRecentVerdict,
+    toRepoKey,
+    type PrReviews,
+    type ReviewedRepo,
+} from './pr-reviews.js';
 import {reviewClient} from './review-client.js';
 
 /** The PR lists the Review sidebar switches between. */
@@ -52,11 +57,38 @@ export function pullRequestRouteKey({
     repoName,
     number,
 }: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number'>>) {
-    return [
-        owner,
-        repoName,
-        number,
-    ].join('/');
+    return `${owner}/${repoName}/${number}`;
+}
+
+/** Spares each render from rebuilding the hidden-key set while the hidden list is unchanged. */
+const hiddenPullRequestKeysByList = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
+
+export function getHiddenPullRequestKeys(hiddenPullRequests: ReadonlyArray<string>) {
+    return hiddenPullRequests.length
+        ? getOrSetFromMap(
+              hiddenPullRequestKeysByList,
+              hiddenPullRequests,
+              () => new Set(hiddenPullRequests),
+          )
+        : undefined;
+}
+
+/** Spares each render from regrouping a queue while the queue and the hidden keys are unchanged. */
+const visibilityGroupsByList = new WeakMap<
+    Readonly<ReviewQueue['pullRequests']>,
+    WeakMap<ReadonlySet<string>, ReadonlyMap<boolean, Readonly<ReviewQueue['pullRequests']>>>
+>();
+
+export function groupPullRequestsByHidden(
+    pullRequests: Readonly<ReviewQueue['pullRequests']>,
+    hiddenKeys: ReadonlySet<string>,
+) {
+    const groupsByHiddenKeys = getOrSetFromMap(visibilityGroupsByList, pullRequests, () => {
+        return new WeakMap();
+    });
+    return getOrSetFromMap(groupsByHiddenKeys, hiddenKeys, () => {
+        return Map.groupBy(pullRequests, (pr) => hiddenKeys.has(pullRequestRouteKey(pr)));
+    });
 }
 
 export type PrQueues = Record<
@@ -91,6 +123,24 @@ const queuedVerdictUrlsByList = new WeakMap<
     WeakMap<PrReviews['verdicts'], ReadonlyArray<ReviewQueuePr['url']>>
 >();
 
+function getQueuedVerdictUrls(
+    pullRequests: Readonly<ReviewQueue['pullRequests']>,
+    verdicts: PrReviews['verdicts'],
+) {
+    const verdictUrlsBySnapshot = getOrSetFromMap(
+        queuedVerdictUrlsByList,
+        pullRequests,
+        () => new WeakMap(),
+    );
+    return getOrSetFromMap(verdictUrlsBySnapshot, verdicts, () => {
+        return filterMap(
+            pullRequests,
+            ({url}) => (verdicts[url] ? url : undefined),
+            check.isDefined,
+        );
+    });
+}
+
 /** Counts the Review queue's PRs still waiting on the user, leaving out the ones they hid. */
 export function countPendingReviewPrs({
     prQueues,
@@ -105,26 +155,16 @@ export function countPendingReviewPrs({
     if (!queuedPullRequests) {
         return undefined;
     }
+    const hiddenKeys = getHiddenPullRequestKeys(hiddenPullRequests);
     /** Keeps the queue's own array when nothing is hidden, so its cached verdict URLs stay valid. */
-    const pullRequests = hiddenPullRequests.length
-        ? queuedPullRequests.filter((pullRequest) => {
-              return !hiddenPullRequests.includes(pullRequestRouteKey(pullRequest));
-          })
+    const pullRequests = hiddenKeys
+        ? groupPullRequestsByHidden(queuedPullRequests, hiddenKeys).get(false)
         : queuedPullRequests;
 
-    const verdictUrlsBySnapshot = getOrSetFromMap(
-        queuedVerdictUrlsByList,
-        pullRequests,
-        () => new WeakMap(),
-    );
-    const verdictUrls = getOrSetFromMap(verdictUrlsBySnapshot, prReviews.verdicts, () => {
-        return filterMap(
-            pullRequests,
-            ({url}) => (prReviews.verdicts[url] ? url : undefined),
-            check.isDefined,
-        );
-    });
-    return verdictUrls.reduce((count, url) => {
+    if (!pullRequests) {
+        return 0;
+    }
+    return getQueuedVerdictUrls(pullRequests, prReviews.verdicts).reduce((count, url) => {
         return hasRecentVerdict({
             prReviews,
             url,
@@ -149,54 +189,73 @@ export function getShownPrQueues({
 }>) {
     return mapObjectValues(prQueues, (kind, queueState) => {
         const shownQueue = findDisplayQueue(queueState);
-        const verdictSentPrs =
-            kind === PrQueueKind.Review && shownQueue
-                ? shownQueue.pullRequests.filter((pr) => {
-                      return hasRecentVerdict({
-                          prReviews,
-                          url: pr.url,
-                          within: reviewQueueVerdictWindow,
-                      });
-                  })
-                : [];
-        const verdictSentPrSet = verdictSentPrs.length ? new Set(verdictSentPrs) : undefined;
+        if (
+            !shownQueue ||
+            !getQueuedVerdictUrls(shownQueue.pullRequests, prReviews.verdicts).length
+        ) {
+            return {
+                queue: shownQueue,
+                loadError: queueState.loadError,
+            };
+        }
+        const verdictSentPrs: ReviewQueuePr[] = [];
+        let pullRequests: ReviewQueuePr[] | undefined;
+        shownQueue.pullRequests.forEach((pr, index) => {
+            const shouldMoveToReviewed =
+                kind === PrQueueKind.Review &&
+                hasRecentVerdict({
+                    prReviews,
+                    url: pr.url,
+                    within: reviewQueueVerdictWindow,
+                });
+            const prStatus = shouldMoveToReviewed
+                ? undefined
+                : getVerdictPrStatus({
+                      prReviews,
+                      url: pr.url,
+                      prStatus: pr.prStatus,
+                  });
+            const shownPr = shouldMoveToReviewed
+                ? undefined
+                : prStatus && prStatus !== pr.prStatus
+                  ? {
+                        ...pr,
+                        prStatus,
+                    }
+                  : pr;
+            if (shownPr !== pr) {
+                pullRequests ??= shownQueue.pullRequests.slice(0, index);
+            }
+            if (shownPr) {
+                pullRequests?.push(shownPr);
+            } else {
+                verdictSentPrs.push(pr);
+            }
+        });
         return {
-            queue: shownQueue && {
-                ...shownQueue,
-                reviewedPullRequests: verdictSentPrs.length
-                    ? [
-                          ...verdictSentPrs,
-                          ...(shownQueue.reviewedPullRequests || []),
-                      ]
-                    : shownQueue.reviewedPullRequests,
-                pullRequests: filterMap(
-                    shownQueue.pullRequests,
-                    (pr) => {
-                        if (verdictSentPrSet?.has(pr)) {
-                            return undefined;
-                        }
-                        return {
-                            ...pr,
-                            prStatus:
-                                getVerdictPrStatus({
-                                    prReviews,
-                                    url: pr.url,
-                                    prStatus: pr.prStatus,
-                                }) || pr.prStatus,
-                        };
-                    },
-                    check.isDefined,
-                ),
-            },
+            queue: pullRequests
+                ? {
+                      ...shownQueue,
+                      reviewedPullRequests: verdictSentPrs.length
+                          ? [
+                                ...verdictSentPrs,
+                                ...(shownQueue.reviewedPullRequests || []),
+                            ]
+                          : shownQueue.reviewedPullRequests,
+                      pullRequests,
+                  }
+                : shownQueue,
             loadError: queueState.loadError,
         };
     });
 }
 
+const emptyLocalPullRequests: ReadonlyArray<Readonly<ReviewQueuePr>> = [];
+
 /** Spares each lookup from rebuilding the route key index while the queues are unchanged. */
-const reviewablePrsBySnapshot = new WeakMap<
-    Readonly<PrQueues>,
-    ReadonlyMap<string, Readonly<ReviewQueuePr>>
+const reviewablePrsByReviewQueue = new WeakMap<
+    Readonly<ReviewQueue>,
+    WeakMap<ReadonlyArray<Readonly<ReviewQueuePr>>, ReadonlyMap<string, Readonly<ReviewQueuePr>>>
 >();
 
 /**
@@ -208,12 +267,17 @@ export function getReviewablePrsByRouteKey(prQueues: Readonly<PrQueues>) {
     if (!reviewQueue) {
         return undefined;
     }
-    return getOrSetFromMap(reviewablePrsBySnapshot, prQueues, () => {
+    const localPullRequests =
+        prQueues[PrQueueKind.Local].queue?.pullRequests || emptyLocalPullRequests;
+    const indexesByLocalList = getOrSetFromMap(reviewablePrsByReviewQueue, reviewQueue, () => {
+        return new WeakMap();
+    });
+    return getOrSetFromMap(indexesByLocalList, localPullRequests, () => {
         const byRouteKey = new Map<string, Readonly<ReviewQueuePr>>();
         [
             reviewQueue.pullRequests,
             reviewQueue.reviewedPullRequests,
-            prQueues[PrQueueKind.Local].queue?.pullRequests,
+            localPullRequests,
         ].forEach((pullRequests) => {
             pullRequests?.forEach((pullRequest) => {
                 getOrSetFromMap(byRouteKey, pullRequestRouteKey(pullRequest), () => pullRequest);
@@ -225,21 +289,30 @@ export function getReviewablePrsByRouteKey(prQueues: Readonly<PrQueues>) {
 
 /** Every repo with a pull request in any queue, each once, sorted by `owner/repoName`. */
 export function listQueueRepos(prQueues: Readonly<PrQueues>) {
-    const pullRequests = getObjectTypedValues(prQueues).flatMap((queueState) => {
+    const reposByKey = new Map<string, ReviewedRepo>();
+    function collectRepos(pullRequests: ReadonlyArray<Readonly<ReviewQueuePr>> | undefined) {
+        pullRequests?.forEach((pullRequest) => {
+            getOrSetFromMap(reposByKey, toRepoKey(pullRequest), () => {
+                return {
+                    owner: pullRequest.owner,
+                    repoName: pullRequest.repoName,
+                };
+            });
+        });
+    }
+    getObjectTypedValues(prQueues).forEach((queueState) => {
         const shownQueue = findDisplayQueue(queueState);
-        return [
-            ...(shownQueue?.pullRequests || []),
-            ...(shownQueue?.reviewedPullRequests || []),
-        ];
+        collectRepos(shownQueue?.pullRequests);
+        collectRepos(shownQueue?.reviewedPullRequests);
     });
-    return removeDuplicates(pullRequests, toRepoKey)
-        .map(({owner, repoName}) => {
-            return {
-                owner,
-                repoName,
-            };
-        })
-        .toSorted((first, second) => toRepoKey(first).localeCompare(toRepoKey(second)));
+    return [...reposByKey]
+        .toSorted(([firstKey], [secondKey]) => firstKey.localeCompare(secondKey))
+        .map(
+            ([
+                ,
+                repo,
+            ]) => repo,
+        );
 }
 
 /** The server's PR queues. Nothing loads until `startPolling`. */
@@ -255,40 +328,18 @@ export function createPrQueues() {
     });
     const pollOrders = mapObjectValues(prQueueCalls, () => createPollResponseOrder());
 
-    function updatePrQueue({
-        kind,
-        ...queueUpdate
-    }: Readonly<
-        Partial<PrQueues[PrQueueKind]> & {
-            kind: PrQueueKind;
-        }
-    >) {
-        const updatedQueue = {
-            ...observable.value[kind],
-            ...queueUpdate,
-        };
-        /** Every poll answers with a fresh copy, which would otherwise re-render every listener. */
-        if (check.deepEquals(updatedQueue, observable.value[kind])) {
-            return;
-        }
-        observable.setValue({
-            ...observable.value,
-            [kind]: updatedQueue,
-        });
-    }
-
     async function loadPrQueue(kind: PrQueueKind) {
         const requestNumber = pollOrders[kind].startRequest();
         const response = await reviewClient.call(prQueueCalls[kind], {}).then(
             (queue) => {
                 return {
                     queue,
-                    cachedQueue: queue,
                     loadError: undefined,
                 };
             },
             (error: unknown) => {
                 return {
+                    queue: undefined,
                     loadError: extractErrorMessage(error),
                 };
             },
@@ -296,16 +347,30 @@ export function createPrQueues() {
         if (!pollOrders[kind].acceptResponse(requestNumber)) {
             return;
         }
-        if (
-            'cachedQueue' in response &&
-            !check.deepEquals(observable.value[kind].cachedQueue, response.cachedQueue)
-        ) {
-            prQueueCaches[kind].write(response.cachedQueue);
+        const current = observable.value[kind];
+        /** Every poll answers with a fresh copy, which would otherwise re-render every listener. */
+        const cachedQueue =
+            response.queue && !check.deepEquals(current.cachedQueue, response.queue)
+                ? response.queue
+                : current.cachedQueue;
+        const queue = response.queue ? cachedQueue : current.queue;
+        if (cachedQueue !== current.cachedQueue) {
+            prQueueCaches[kind].write(cachedQueue);
         }
-        updatePrQueue({
-            kind,
-            ...response,
-        });
+        if (
+            queue !== current.queue ||
+            cachedQueue !== current.cachedQueue ||
+            response.loadError !== current.loadError
+        ) {
+            observable.setValue({
+                ...observable.value,
+                [kind]: {
+                    queue,
+                    cachedQueue,
+                    loadError: response.loadError,
+                },
+            });
+        }
     }
 
     function loadAllPrQueues() {

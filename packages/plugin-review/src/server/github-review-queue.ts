@@ -45,7 +45,7 @@ import {
     type MaybePromise,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
-import {manualReviewSkillDir, packGraphqlParts} from 'agent-storm-util';
+import {isFolderTrusted, manualReviewSkillDir, packGraphqlParts} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdir, readdir} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -65,8 +65,8 @@ import {
     addReactionGroups,
     canReuseForForcedRefresh,
     commentFields,
+    createPrFetchFailureHandler,
     isAfterLastGitHubWrite,
-    mentionsAny,
     rawReviewRequestShape,
     rawReviewShape,
     rawThreadFields,
@@ -192,11 +192,6 @@ const rawReviewPrShape = defineShape({
 
 /** Exported for tests. */
 export type RawReviewPr = typeof rawReviewPrShape.runtimeType;
-
-type ChainedPr = {
-    pr: Readonly<RawReviewPr>;
-    children: ChainedPr[];
-};
 
 const userFields = 'login avatarUrl';
 
@@ -510,9 +505,7 @@ function createPrQueue({
             const pages = (
                 await Promise.all(
                     searchQueries.map(async (searchQuery) => {
-                        const searchPages = await fetchSearchPages({
-                            searchQuery,
-                        });
+                        const searchPages = await fetchSearchPages(searchQuery);
                         matchCountBySearch.set(
                             searchQuery,
                             searchPages.reduce(
@@ -525,11 +518,17 @@ function createPrQueue({
                 )
             ).flat();
             cache.viewerLogin = pages[0]?.viewer.login || cache.viewerLogin;
+            const prsByUrl = new Map<string, Readonly<RawReviewPr>>();
+            const latestQueryCost = pages.reduce((total, page) => {
+                page.search.nodes.forEach((pr) => {
+                    if (!prsByUrl.has(pr.url)) {
+                        prsByUrl.set(pr.url, pr);
+                    }
+                });
+                return total + page.rateLimit.cost;
+            }, 0);
             const pullRequests = organize({
-                prs: removeDuplicates(
-                    pages.flatMap((page) => page.search.nodes),
-                    (pr) => pr.url,
-                ),
+                prs: [...prsByUrl.values()],
                 login: cache.viewerLogin,
                 trustedBotLogins: (await readReviewHost().loadSettings()).forges[ForgeType.Github]
                     .trustedBotLogins,
@@ -551,7 +550,7 @@ function createPrQueue({
                     }),
             );
             cache.pullRequests = pullRequests;
-            cache.latestQueryCost = pages.reduce((total, page) => total + page.rateLimit.cost, 0);
+            cache.latestQueryCost = latestQueryCost;
             cache.updatedAt = Date.now();
             cache.fetchStartedAt = startedAt;
             cache.error = '';
@@ -747,27 +746,6 @@ const assigneeQueue = createPrQueue({
     },
 });
 
-/**
- * GitHub's search index lags a review by minutes, so a PR the viewer just approved or rejected can
- * still match `user-review-requested:@me`. The PR's own `viewerLatestReviewRequest` is current, so
- * this drops the stale matches.
- */
-function filterAwaitingViewer(pullRequests: ReadonlyArray<Readonly<ReviewQueuePr>>) {
-    return pullRequests.filter((pr) => pr.isAwaitingViewerReview);
-}
-
-/**
- * Every listed PR, each of which can be opened in a review folder: the ones waiting on the viewer,
- * the ones already reviewed, and the viewer's own.
- */
-function listReviewablePrs() {
-    return [
-        ...reviewQueue.cache.pullRequests,
-        ...reviewedQueue.cache.pullRequests,
-        ...assigneeQueue.cache.pullRequests,
-    ];
-}
-
 /** PRs the viewer has reviewed that no longer wait on that review. */
 const reviewedQueue = createPrQueue({
     searchQueries: [
@@ -776,6 +754,27 @@ const reviewedQueue = createPrQueue({
     organize: organizeReviewQueue,
 });
 
+const reviewableQueues = [
+    reviewQueue,
+    reviewedQueue,
+    assigneeQueue,
+];
+
+function collectQueuedReviewFolders() {
+    const folders = new Set<string>();
+    reviewableQueues.forEach((queue) => {
+        queue.cache.pullRequests.forEach((pr) => {
+            folders.add(readQueuedPrFolder(pr));
+        });
+    });
+    return folders;
+}
+
+/**
+ * GitHub's search index lags a review by minutes, so a PR the viewer just approved or rejected can
+ * still match `user-review-requested:@me`. The PR's own `viewerLatestReviewRequest` is current, so
+ * the stale matches belong with the reviewed PRs.
+ */
 export function combineReviewerQueues([
     queue,
     reviewed,
@@ -787,24 +786,42 @@ export function combineReviewerQueues([
         ReviewQueue,
     ]
 >) {
-    const staleRequests = queue.pullRequests.filter((pr) => !pr.isAwaitingViewerReview);
-    const staleRequestUrls = new Set(staleRequests.map((pr) => pr.url));
+    /** Splits the queue in one pass instead of filtering it twice. */
+    const pullRequests: ReviewQueuePr[] = [];
+    const reviewedPullRequests: ReviewQueuePr[] = [];
+    const staleRequestUrls = new Set<string>();
+    queue.pullRequests.forEach((pr) => {
+        if (pr.isAwaitingViewerReview) {
+            pullRequests.push(pr);
+        } else {
+            reviewedPullRequests.push(pr);
+            staleRequestUrls.add(pr.url);
+        }
+    });
+    assigned.pullRequests.forEach((pr) => {
+        pullRequests.push(pr);
+    });
+    reviewed.pullRequests.forEach((pr) => {
+        if (!staleRequestUrls.has(pr.url)) {
+            reviewedPullRequests.push(pr);
+        }
+    });
     return {
         ...queue,
-        pullRequests: [
-            ...filterAwaitingViewer(queue.pullRequests),
-            ...assigned.pullRequests,
-        ],
-        reviewedPullRequests: [
-            ...staleRequests,
-            ...reviewed.pullRequests.filter((pr) => !staleRequestUrls.has(pr.url)),
-        ],
+        pullRequests,
+        reviewedPullRequests,
         isUpdating: queue.isUpdating || reviewed.isUpdating || assigned.isUpdating,
         error: queue.error || reviewed.error || assigned.error,
     };
 }
 
 type PrQueueSnapshot = ReturnType<ReturnType<typeof createPrQueue>['read']>;
+
+const reviewFoldersByPr = new WeakMap<Readonly<ReviewQueuePr>, string>();
+
+function readQueuedPrFolder(pr: Readonly<ReviewQueuePr>) {
+    return getOrSetFromMap(reviewFoldersByPr, pr, () => toReviewFolder(pr));
+}
 
 /**
  * Statuses come from the server's shared branch store, so a newer answer from a folder's PR lookup
@@ -823,22 +840,25 @@ async function resolvePrQueue({
           }>
         | undefined;
 }>) {
-    const folders = removeDuplicates(
-        [
-            queue,
-            reviewer?.reviewed,
-            reviewer?.assigned,
-        ].flatMap((snapshot) => snapshot?.pullRequests.map(toReviewFolder) || []),
-    );
+    const folders = new Set<string>();
+    [
+        queue,
+        reviewer?.reviewed,
+        reviewer?.assigned,
+    ].forEach((snapshot) => {
+        snapshot?.pullRequests.forEach((pr) => {
+            folders.add(readQueuedPrFolder(pr));
+        });
+    });
     const [
         aiStatusLookup,
         findManualReview,
     ] = await Promise.all([
         readReviewThreadStatusLookup({
-            folders,
+            folders: [...folders],
             origin: ThreadOrigin.Review,
         }),
-        folders.length ? readManualReviewStateLookup() : undefined,
+        folders.size ? readManualReviewStateLookup() : undefined,
     ]);
 
     function withStatuses({
@@ -860,7 +880,7 @@ async function resolvePrQueue({
                             submittedReviewStatuses[manualReview.status] &&
                             manualReview.lastUpdatedAt > fetchStartedAt
                         ),
-                    threadStatus: aiStatusLookup(toReviewFolder(pr)),
+                    threadStatus: aiStatusLookup(readQueuedPrFolder(pr)),
                     prStatus: toManualReviewPrStatus({
                         prStatus:
                             readReviewHost().readBranchPrStatus({
@@ -888,24 +908,18 @@ async function resolvePrQueue({
         : shownQueue;
 }
 
-/**
- * Splits the Assignee list by whether a Build tab folder has the PR's branch checked out. The Local
- * list shows the checked-out ones. The Remote list shows the rest.
- */
-async function splitAssignedPrs(assigned: Readonly<PrQueueSnapshot>) {
+/** A matching Build checkout puts an assigned PR in Local. Remote shows the rest. */
+async function readAssignedQueue({hasCheckout}: Readonly<{hasCheckout: boolean}>) {
+    const assigned = assigneeQueue.read();
     const checkouts = await findReviewedCheckouts({
         deps: readReviewHost(),
         branches: assigned.pullRequests,
     });
     return {
-        local: {
-            ...assigned,
-            pullRequests: assigned.pullRequests.filter((_pr, index) => !!checkouts[index]),
-        },
-        remote: {
-            ...assigned,
-            pullRequests: assigned.pullRequests.filter((_pr, index) => !checkouts[index]),
-        },
+        ...assigned,
+        pullRequests: assigned.pullRequests.filter((_pr, index) => {
+            return Boolean(checkouts[index]) === hasCheckout;
+        }),
     };
 }
 
@@ -914,40 +928,36 @@ export async function readReviewQueue() {
         queue: reviewQueue.read(),
         reviewer: {
             reviewed: reviewedQueue.read(),
-            assigned: (await splitAssignedPrs(assigneeQueue.read())).remote,
+            assigned: await readAssignedQueue({
+                hasCheckout: false,
+            }),
         },
     });
 }
 
 /** Ends every queue's auto-refresh loop. */
 export function stopPrQueues() {
-    [
-        reviewQueue,
-        reviewedQueue,
-        assigneeQueue,
-    ].forEach((queue) => queue.stop());
+    reviewableQueues.forEach((queue) => queue.stop());
 }
 
 export async function readLocalQueue() {
     return await resolvePrQueue({
-        queue: (await splitAssignedPrs(assigneeQueue.read())).local,
+        queue: await readAssignedQueue({
+            hasCheckout: true,
+        }),
     });
 }
 
 async function handleDroppedReviewFolders() {
     /** Until every queue has loaded, a folder missing from them may only be in another one. */
-    if (
-        !reviewQueue.cache.updatedAt ||
-        !reviewedQueue.cache.updatedAt ||
-        !assigneeQueue.cache.updatedAt
-    ) {
+    if (reviewableQueues.some((queue) => !queue.cache.updatedAt)) {
         return;
     }
     const paneFolders = await wrapInTry(() => readReviewHost().listPaneFolders(), {
         fallbackValue: [],
     });
     /** Another queue can publish a returning PR while the daemon answers. */
-    const queuedFolders = new Set(listReviewablePrs().map(toReviewFolder));
+    const queuedFolders = collectQueuedReviewFolders();
     await killDroppedReviewPanes({
         paneFolders,
         queuedFolders,
@@ -1028,7 +1038,7 @@ async function deleteClosedReviewFolders(
             return;
         }
         /** A queue can publish new work for a folder while the GitHub checks are in progress. */
-        const currentQueuedFolders = new Set(listReviewablePrs().map(toReviewFolder));
+        const currentQueuedFolders = collectQueuedReviewFolders();
         const finishedFolders = closedFolders.filter((folder) => {
             return !currentQueuedFolders.has(folder);
         });
@@ -1265,17 +1275,22 @@ export async function resolveReviewFolder({
         createFolder: boolean;
     }
 >) {
-    function isRequestedPr(pr: Readonly<ReviewQueuePr>) {
-        return pr.owner === owner && pr.repoName === repoName && pr.number === number;
+    function findRequestedPr() {
+        for (const queue of reviewableQueues) {
+            const pullRequest = queue.cache.pullRequests.find((pr) => {
+                return pr.owner === owner && pr.repoName === repoName && pr.number === number;
+            });
+            if (pullRequest) {
+                return pullRequest;
+            }
+        }
+        return undefined;
     }
-    if (!listReviewablePrs().some(isRequestedPr)) {
+
+    async function waitForRequestedPr() {
         const startedAt = Date.now();
         await Promise.all(
-            [
-                reviewQueue,
-                reviewedQueue,
-                assigneeQueue,
-            ]
+            reviewableQueues
                 .filter((queue) => !queue.cache.updatedAt)
                 .map(async (queue) => await queue.update()),
         );
@@ -1290,8 +1305,10 @@ export async function resolveReviewFolder({
                 `Opening ${owner}/${repoName}#${number} waited ${Math.round(elapsed / 1000)}s for the PR lists to load.`,
             );
         }
+        return findRequestedPr();
     }
-    const pullRequest = listReviewablePrs().find(isRequestedPr);
+
+    const pullRequest = findRequestedPr() ?? (await waitForRequestedPr());
     if (!pullRequest?.branchName) {
         throw new Error(`${owner}/${repoName}#${number} isn't in your Review or Assignee queue.`);
     }
@@ -1411,11 +1428,11 @@ async function* fetchReviewPages({
     }
 >) {
     let pageInfo = page.pageInfo;
-    let seenCursors: ReadonlyArray<string> = [];
+    const seenCursors = new Set<string>();
     yield page.nodes;
     while (pageInfo.hasPreviousPage) {
         const cursor = pageInfo.startCursor;
-        if (!cursor || seenCursors.includes(cursor)) {
+        if (!cursor || seenCursors.has(cursor)) {
             throw new Error(
                 'The GitHub cursor for the previous page of PR reviews is missing or repeated.',
             );
@@ -1431,10 +1448,7 @@ async function* fetchReviewPages({
         if (!previousPage) {
             throw new Error(`GitHub has no ${owner}/${repoName}#${number}.`);
         }
-        seenCursors = [
-            ...seenCursors,
-            cursor,
-        ];
+        seenCursors.add(cursor);
         pageInfo = previousPage.pageInfo;
         yield previousPage.nodes;
     }
@@ -1626,6 +1640,15 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
     const isViewerAssigned = pullRequest.assignees.nodes.some((assignee) => {
         return assignee.login === page.viewer.login;
     });
+    const normalizedViewerLogin = page.viewer.login.toLowerCase();
+    function mentionsViewer({body}: Readonly<{body: string}>) {
+        for (const [mention] of body.matchAll(/@[\w-]+(?:\/[\w-]+|\[bot\])?/gi)) {
+            if (mention.slice(1).toLowerCase() === normalizedViewerLogin) {
+                return true;
+            }
+        }
+        return false;
+    }
     return {
         updatedAt: pullRequest.updatedAt,
         startedAt,
@@ -1650,14 +1673,7 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
                         return (
                             (!rawThread.isResolved &&
                                 (isViewerAssigned ||
-                                    rawThread.comments.nodes.some((comment) => {
-                                        return mentionsAny({
-                                            body: comment.body,
-                                            logins: [
-                                                page.viewer.login,
-                                            ],
-                                        });
-                                    }))) ||
+                                    rawThread.comments.nodes.some(mentionsViewer))) ||
                             rawThread.comments.nodes[0]?.author?.login === page.viewer.login
                         );
                     }),
@@ -1804,9 +1820,7 @@ type ReviewPrCacheEntry = {
 
 /** Each branch's latest PR fetch, by `owner/repo>branch`, shared by the Build and Review tabs. */
 const reviewPrCache = new Map<string, ReviewPrCacheEntry>();
-
-/** A failed fetch's predecessor, even if another fetch has already replaced it in the cache. */
-const failedReviewPrFallbacks = new WeakMap<ReviewPrCacheEntry, ReviewPrCacheEntry | undefined>();
+const handleReviewPrFetchFailure = createPrFetchFailureHandler(reviewPrCache);
 
 /**
  * `forceRefresh` shares a pending fetch as long as it started after the last GitHub write.
@@ -1845,62 +1859,40 @@ export async function readReviewPr({
         number,
         previous: cached?.number === number ? cached.fetching.promise : undefined,
     }).then(entry.fetching.resolve, (error: unknown) => {
-        failedReviewPrFallbacks.set(entry, cached);
-        if (reviewPrCache.get(cacheKey) === entry) {
-            let fallback = cached;
-            while (fallback && failedReviewPrFallbacks.has(fallback)) {
-                fallback = failedReviewPrFallbacks.get(fallback);
-            }
-            if (fallback) {
-                reviewPrCache.set(cacheKey, fallback);
-            } else {
-                reviewPrCache.delete(cacheKey);
-            }
-        }
+        handleReviewPrFetchFailure({
+            cacheKey,
+            entry,
+            previous: cached,
+        });
         entry.fetching.reject(error);
     });
     return (await entry.fetching.promise).reviewPr;
 }
 
-/** Recursive, so the return type can't be inferred. */
-async function fetchSearchPages({
-    searchQuery,
-    seenCursors = [],
-}: Readonly<{
-    searchQuery: string;
-    seenCursors?: ReadonlyArray<string> | undefined;
-}>): Promise<SearchPage[]> {
-    const afterCursor = seenCursors.at(-1);
-    const page = afterCursor
-        ? assertWrapValidShape(
-              await runGraphql(searchGraphql, {
-                  searchQuery,
-                  afterCursor,
-              }),
-              searchPageShape,
-          )
-        : await fetchFirstSearchPage(searchQuery);
-    if (!page.search.pageInfo.hasNextPage || seenCursors.length + 1 >= maxSearchPages) {
-        return [
-            page,
-        ];
-    }
-    const cursor = page.search.pageInfo.endCursor;
-    if (!cursor || seenCursors.includes(cursor)) {
-        throw new Error(
-            'The GitHub cursor for the next page of the PR list is missing or repeated.',
-        );
-    }
-    return [
+async function fetchSearchPages(searchQuery: string) {
+    let page = await fetchFirstSearchPage(searchQuery);
+    const pages = [
         page,
-        ...(await fetchSearchPages({
-            searchQuery,
-            seenCursors: [
-                ...seenCursors,
-                cursor,
-            ],
-        })),
     ];
+    const seenCursors = new Set<string>();
+    while (page.search.pageInfo.hasNextPage && pages.length < maxSearchPages) {
+        const cursor = page.search.pageInfo.endCursor;
+        if (!cursor || seenCursors.has(cursor)) {
+            throw new Error(
+                'The GitHub cursor for the next page of the PR list is missing or repeated.',
+            );
+        }
+        seenCursors.add(cursor);
+        page = assertWrapValidShape(
+            await runGraphql(searchGraphql, {
+                searchQuery,
+                afterCursor: cursor,
+            }),
+            searchPageShape,
+        );
+        pages.push(page);
+    }
+    return pages;
 }
 
 /**
@@ -1984,12 +1976,10 @@ function organizePrs({
     const prsByOwner = Map.groupBy(safePrs, (pr) => pr.baseRepository.owner.login);
 
     return [...prsByOwner.keys()].toSorted().flatMap((owner) => {
-        return flattenDepthFirst(
-            chainPrs({
-                prs: assertWrap.isDefined(prsByOwner.get(owner)),
-                sortNumber,
-            }),
-        ).map(({pr, chainDepth}): ReviewQueuePr => {
+        return listChainedPrs({
+            prs: assertWrap.isDefined(prsByOwner.get(owner)),
+            sortNumber,
+        }).map(({pr, chainDepth}): ReviewQueuePr => {
             return {
                 owner,
                 repoName: pr.baseRepository.name,
@@ -2081,18 +2071,16 @@ function latestReviewTime(pr: Readonly<RawReviewPr>) {
 
 /** PRs the viewer never reviewed sort first, then the ones they reviewed longest ago. */
 function compareLatestReviews({
-    a,
-    b,
+    first,
+    second,
 }: Readonly<{
-    a: Readonly<RawReviewPr>;
-    b: Readonly<RawReviewPr>;
+    first: number | undefined;
+    second: number | undefined;
 }>) {
-    const aReview = latestReviewTime(a);
-    const bReview = latestReviewTime(b);
-    if (aReview == undefined || bReview == undefined) {
-        return (aReview == undefined ? 0 : 1) - (bReview == undefined ? 0 : 1);
+    if (first == undefined || second == undefined) {
+        return (first == undefined ? 0 : 1) - (second == undefined ? 0 : 1);
     }
-    return aReview - bReview;
+    return first - second;
 }
 
 function headKey(pr: Readonly<RawReviewPr>) {
@@ -2117,7 +2105,7 @@ function baseKey(pr: Readonly<RawReviewPr>) {
  * even when that PR targets its own head and so can't be a parent, which hides the child entirely.
  * That matches review-vir, which drops the same PRs.
  */
-function chainPrs({
+function listChainedPrs({
     prs,
     sortNumber,
 }: Readonly<{
@@ -2126,64 +2114,60 @@ function chainPrs({
 }>) {
     const headKeys = new Set(prs.map(headKey));
     const prsByBase = groupArrayBy(prs, baseKey);
+    const chained: {
+        pr: Readonly<RawReviewPr>;
+        chainDepth: number;
+    }[] = [];
+    const ancestorUrls = new Set<string>();
 
     /**
      * Two PRs from the same head branch can each be the other's parent through a third PR, so a PR
      * already in the chain above isn't nested again.
-     *
-     * Recursive, so the return type can't be inferred.
      */
-    function toChained(pr: Readonly<RawReviewPr>, ancestorUrls: ReadonlyArray<string>): ChainedPr {
-        const chainUrls = [
-            ...ancestorUrls,
-            pr.url,
-        ];
-        return {
+    function appendChained(pr: Readonly<RawReviewPr>, chainDepth: number) {
+        chained.push({
             pr,
-            children:
-                pr.headRef?.name === pr.baseRef?.name
-                    ? []
-                    : (prsByBase[headKey(pr)] || [])
-                          .filter((child) => !chainUrls.includes(child.url))
-                          .map((child) => toChained(child, chainUrls)),
-        };
+            chainDepth,
+        });
+        const children = pr.headRef?.name === pr.baseRef?.name ? undefined : prsByBase[headKey(pr)];
+        if (!children) {
+            return;
+        }
+        ancestorUrls.add(pr.url);
+        children.forEach((child) => {
+            if (!ancestorUrls.has(child.url)) {
+                appendChained(child, chainDepth + 1);
+            }
+        });
+        ancestorUrls.delete(pr.url);
     }
 
-    return prs
-        .filter((pr) => !headKeys.has(baseKey(pr)))
-        .map((pr) => toChained(pr, []))
-        .sort((a, b) => {
+    prs.filter((pr) => !headKeys.has(baseKey(pr)))
+        .map((pr) => {
+            return {
+                pr,
+                reviewTime: latestReviewTime(pr),
+                readyTime: readyForReviewTime(pr),
+            };
+        })
+        .sort((first, second) => {
             const reviewOrder = compareLatestReviews({
-                a: a.pr,
-                b: b.pr,
+                first: first.reviewTime,
+                second: second.reviewTime,
             });
             if (reviewOrder) {
                 return reviewOrder;
             }
-            const aTime = readyForReviewTime(a.pr);
-            const bTime = readyForReviewTime(b.pr);
-            const bTimeOrder = bTime > aTime ? 1 : aTime > bTime ? -1 : 0;
-            return sortNumber(b.pr) - (sortNumber(a.pr) + bTimeOrder);
-        });
-}
-
-/** Recursive, so the return type can't be inferred. */
-function flattenDepthFirst(
-    chained: ReadonlyArray<ChainedPr>,
-    chainDepth = 0,
-): {
-    pr: Readonly<RawReviewPr>;
-    chainDepth: number;
-}[] {
-    return chained.flatMap((entry) => {
-        return [
-            {
-                pr: entry.pr,
-                chainDepth,
-            },
-            ...flattenDepthFirst(entry.children, chainDepth + 1),
-        ];
-    });
+            const readyOrder =
+                second.readyTime > first.readyTime
+                    ? 1
+                    : first.readyTime > second.readyTime
+                      ? -1
+                      : 0;
+            return sortNumber(second.pr) - (sortNumber(first.pr) + readyOrder);
+        })
+        .forEach(({pr}) => appendChained(pr, 0));
+    return chained;
 }
 
 /**
@@ -2205,7 +2189,7 @@ export async function runReviewInitCmd({owner, repoName, number}: Readonly<PullR
             .loadSettings()
             .catch(() => undefined),
     ]);
-    if (!settings) {
+    if (!settings || !(await isFolderTrusted(reviewFolder.folder))) {
         return;
     }
     const command =

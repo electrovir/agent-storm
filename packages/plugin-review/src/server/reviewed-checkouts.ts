@@ -1,4 +1,6 @@
 import {type FolderInfo, type PullRequestBranch} from '@agent-storm/common';
+import {check} from '@augment-vir/assert';
+import {filterMap} from '@augment-vir/common';
 import {isReviewFolder} from 'agent-storm-util';
 import {readReviewHost} from './review-host.js';
 
@@ -23,33 +25,45 @@ export async function findReviewedCheckouts({
         return [];
     }
     const branchNames = new Set(branches.map((branch) => branch.branchName));
-    const folders = await deps.listFolders();
+    async function readCheckoutSlug(folder: Readonly<FolderInfo>) {
+        return {
+            folder,
+            slug: await readReviewHost().getRepoSlug(folder.path),
+        };
+    }
+
     const candidates = await Promise.all(
-        folders
-            .filter((folder) => {
-                return (
-                    folder.branch != undefined &&
+        filterMap(
+            await deps.listFolders(),
+            (folder) => {
+                return folder.branch != undefined &&
                     branchNames.has(folder.branch) &&
                     !isReviewFolder(folder.path)
-                );
-            })
-            .map(async (folder) => {
-                return {
-                    folder,
-                    slug: await readReviewHost().getRepoSlug(folder.path),
-                };
-            }),
+                    ? readCheckoutSlug(folder)
+                    : undefined;
+            },
+            check.isDefined,
+        ),
     );
-    const candidatesByBranch = Map.groupBy(candidates, ({folder, slug}) => {
-        return slug && folder.branch != undefined
-            ? toReviewedCheckoutKey({
-                  owner: slug.owner,
-                  repoName: slug.name,
-                  branchName: folder.branch,
-              })
-            : undefined;
-    });
-    return branches.map((branch) => {
-        return candidatesByBranch.get(toReviewedCheckoutKey(branch))?.at(0)?.folder.path;
-    });
+    const branchKeys = branches.map(toReviewedCheckoutKey);
+    const remainingKeys = new Set(branchKeys);
+    const checkoutsByBranch = new Map<string, Readonly<FolderInfo>>();
+    /** Stops scanning once every branch has its checkout; the first folder for a branch wins. */
+    for (const {folder, slug} of candidates) {
+        if (!slug || folder.branch == undefined) {
+            continue;
+        }
+        const key = toReviewedCheckoutKey({
+            owner: slug.owner,
+            repoName: slug.name,
+            branchName: folder.branch,
+        });
+        if (remainingKeys.delete(key)) {
+            checkoutsByBranch.set(key, folder);
+            if (!remainingKeys.size) {
+                break;
+            }
+        }
+    }
+    return branchKeys.map((key) => checkoutsByBranch.get(key)?.path);
 }
