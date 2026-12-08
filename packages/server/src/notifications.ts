@@ -1,13 +1,22 @@
 import {
+    isInAudience,
     isNotificationEnabled,
     NotificationDelivery,
     type AppNotification,
     type notificationsWebSocket,
     type notificationWindowStateShape,
     type NotifyParams,
+    type PublicUser,
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, HttpStatus, log, mapEnumToObject} from '@augment-vir/common';
+import {
+    awaitedFilter,
+    extractErrorMessage,
+    HttpStatus,
+    log,
+    mapEnumToObject,
+    omitObjectKeys,
+} from '@augment-vir/common';
 import {readFileIfExists} from '@augment-vir/node';
 import {
     CommonWebSocketState,
@@ -20,19 +29,18 @@ import {randomUUID} from 'node:crypto';
 import {basename} from 'node:path';
 import {defineShape, parseJsonWithShape} from 'object-shape-tester';
 import {generateVAPIDKeys, sendNotification as sendWebPush, WebPushError} from 'web-push';
-import {loadAppState, updateAppState} from './app-state.js';
+import {loadAppStateSnapshot, updateAppState, type AppState} from './app-state.js';
 import {vapidKeysPath} from './file-paths.js';
 import {findParentRepoPath} from './folder-info.js';
 import {loadSettings} from './settings.js';
+import {getUserStore} from './users-database.js';
 
 const vapidKeysShape = defineShape({
     publicKey: '',
     privateKey: '',
 });
 
-type PushSubscriptionData = NonNullable<
-    Awaited<ReturnType<typeof loadAppState>>['pushSubscriptions']
->[number];
+type PushSubscriptionData = NonNullable<AppState['pushSubscriptions']>[number];
 
 type NotificationMessage = WebSocketHostMessageType<typeof notificationsWebSocket>;
 
@@ -47,10 +55,16 @@ const pendingDismissals = new Set<ReadonlySet<string>>();
 
 const notificationState: {
     vapidKeys: Promise<typeof vapidKeysShape.runtimeType> | undefined;
-    /** Each open window's socket, whether the user is looking at that window, and its route. */
+    /**
+     * Each open window's socket, the account logged in there, whether the user is looking at that
+     * window, and its route.
+     */
     sockets: ReadonlyMap<
         NotificationSocket,
-        Readonly<typeof notificationWindowStateShape.runtimeType>
+        Readonly<{
+            user: Readonly<PublicUser>;
+            windowState: Readonly<typeof notificationWindowStateShape.runtimeType>;
+        }>
     >;
 } = {
     vapidKeys: undefined,
@@ -80,18 +94,42 @@ export async function readVapidKeys() {
     return await notificationState.vapidKeys;
 }
 
-/** Records whether the user is looking at the window `socket` belongs to, and what it shows. */
-export function setNotificationSocket(
-    socket: NotificationSocket,
-    windowState: Readonly<typeof notificationWindowStateShape.runtimeType>,
-) {
+/**
+ * Records whether the user is looking at the window `socket` belongs to, and what it shows. A
+ * window the user is looking at makes its device the one their push notifications go to.
+ */
+export async function setNotificationSocket({
+    socket,
+    user,
+    windowState,
+}: Readonly<{
+    socket: NotificationSocket;
+    user: Readonly<PublicUser>;
+    windowState: Readonly<typeof notificationWindowStateShape.runtimeType>;
+}>) {
     notificationState.sockets = new Map([
         ...notificationState.sockets,
         [
             socket,
-            windowState,
+            {
+                user,
+                windowState,
+            },
         ],
     ]);
+    if (windowState.isActive) {
+        await updateAppState((state) => {
+            return state.latestDeviceIds?.[user.id] === windowState.deviceId
+                ? undefined
+                : {
+                      ...state,
+                      latestDeviceIds: {
+                          ...state.latestDeviceIds,
+                          [user.id]: windowState.deviceId,
+                      },
+                  };
+        });
+    }
 }
 
 function sendSocketMessage(socket: NotificationSocket, message: Readonly<NotificationMessage>) {
@@ -116,11 +154,17 @@ function routesMatch({
     );
 }
 
-/** Shows the saved persistent toasts in the window that just connected with `socket`. */
-export async function sendSavedNotifications(socket: NotificationSocket) {
+/** Shows `user`'s saved persistent toasts in the window that just connected with `socket`. */
+export async function sendSavedNotifications({
+    socket,
+    user,
+}: Readonly<{
+    socket: NotificationSocket;
+    user: Readonly<PublicUser>;
+}>) {
     pendingReplayMessages.set(socket, []);
     try {
-        const {notifications} = await loadAppState();
+        const {notifications} = await loadAppStateSnapshot();
         const pending = pendingReplayMessages.get(socket);
         if (!pending) {
             return;
@@ -138,8 +182,19 @@ export async function sendSavedNotifications(socket: NotificationSocket) {
                               })
                         : message.dismissedIds.includes(notification.id);
                 });
-            if (!hasPendingUpdate) {
-                socket.send(notification);
+            if (
+                !hasPendingUpdate &&
+                isInAudience({
+                    audience: notification.audience,
+                    user,
+                })
+            ) {
+                socket.send({
+                    ...omitObjectKeys(notification, [
+                        'audience',
+                    ]),
+                    paths: [...notification.paths],
+                });
             }
         });
     } finally {
@@ -187,7 +242,7 @@ export async function rescindNotifications({
     paths,
 }: Readonly<Pick<NotifyParams, 'type' | 'paths'>>) {
     await sendDismissedNotifications(
-        ((await loadAppState()).notifications || [])
+        ((await loadAppStateSnapshot()).notifications || [])
             .filter((notification) => {
                 return (
                     notification.typeId === type.id &&
@@ -300,7 +355,7 @@ async function pushToSubscription({
 
 /** Pushes a test notification to the device subscribed with `endpoint`. */
 export async function sendTestPush(endpoint: string) {
-    const subscription = (await loadAppState()).pushSubscriptions?.find((entry) => {
+    const subscription = (await loadAppStateSnapshot()).pushSubscriptions?.find((entry) => {
         return entry.endpoint === endpoint;
     });
     if (!subscription) {
@@ -335,18 +390,39 @@ function findOverrideFolders(folder: string) {
 
 /**
  * Shows a notification by each delivery the user's settings turn on for its type and folder. A push
- * is skipped if an active window is among the toast recipients. Nothing is shown while the user is
- * looking at a window already on the notification's route.
+ * is skipped if an active window is among the toast recipients, and otherwise goes only to the
+ * device each recipient account last had an active window on, or to all its devices before it has
+ * had one. Nothing is shown while the user is looking at a window already on the notification's
+ * route.
  */
-export async function sendNotification({type, folder, title, body, reason, paths}: NotifyParams) {
+export async function sendNotification({
+    type,
+    folder,
+    title,
+    body,
+    reason,
+    paths,
+    audience,
+}: NotifyParams) {
     const settings = await loadSettings();
-    const openSockets = Array.from(notificationState.sockets).filter(([socket]) => {
-        return socket.readyState === CommonWebSocketState.Open;
-    });
+    const openSockets = Array.from(notificationState.sockets).filter(
+        ([
+            socket,
+            {user},
+        ]) => {
+            return (
+                socket.readyState === CommonWebSocketState.Open &&
+                isInAudience({
+                    audience,
+                    user,
+                })
+            );
+        },
+    );
     const isRouteInView = openSockets.some(
         ([
             ,
-            windowState,
+            {windowState},
         ]) => {
             return (
                 windowState.isActive &&
@@ -384,7 +460,7 @@ export async function sendNotification({type, folder, title, body, reason, paths
         openSockets.some(
             ([
                 ,
-                windowState,
+                {windowState},
             ]) => windowState.isActive,
         );
     if (isEnabled[NotificationDelivery.InApp]) {
@@ -394,10 +470,13 @@ export async function sendNotification({type, folder, title, body, reason, paths
         /** Mirrors the toasts' own rule: a new toast replaces any toast for the same route. */
         await updateAppState((state) => {
             const retained = (state.notifications || []).filter((saved) => {
-                return !routesMatch({
-                    paths: saved.paths,
-                    otherPaths: notification.paths,
-                });
+                return !(
+                    saved.audience?.ownerUserId === audience?.ownerUserId &&
+                    routesMatch({
+                        paths: saved.paths,
+                        otherPaths: notification.paths,
+                    })
+                );
             });
             if (
                 !notification.isPersistent &&
@@ -410,7 +489,10 @@ export async function sendNotification({type, folder, title, body, reason, paths
                 notifications: notification.isPersistent
                     ? [
                           ...retained.slice(-4),
-                          notification,
+                          {
+                              ...notification,
+                              audience,
+                          },
                       ]
                     : retained,
             };
@@ -419,10 +501,27 @@ export async function sendNotification({type, folder, title, body, reason, paths
     if (!isEnabled[NotificationDelivery.Push] || isSeenInApp) {
         return;
     }
-    const subscriptions = (await loadAppState()).pushSubscriptions;
-    if (!subscriptions?.length) {
+    const {pushSubscriptions, latestDeviceIds} = await loadAppStateSnapshot();
+    if (!pushSubscriptions?.length) {
         return;
     }
+    const userStore = await getUserStore();
+    /** A device subscribed before accounts existed belongs to the admin that inherits those. */
+    const subscriptions = await awaitedFilter(
+        pushSubscriptions,
+        async ({ownerUserId, deviceId}) => {
+            const owner = await userStore.findOwner(ownerUserId);
+            const latestDeviceId = owner && latestDeviceIds?.[owner.id];
+            return (
+                !!owner &&
+                isInAudience({
+                    audience,
+                    user: owner,
+                }) &&
+                (latestDeviceId == undefined || deviceId === latestDeviceId)
+            );
+        },
+    );
     const payload = JSON.stringify(notification);
     const errors = await Promise.all(
         subscriptions.map((subscription) => {

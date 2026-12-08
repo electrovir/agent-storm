@@ -1,4 +1,5 @@
-import {assert} from '@augment-vir/assert';
+import {tabSelectionShape} from '@agent-storm/common';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {defineFolderSetting, localStorageClient, scrollbackLimit} from './local-storage-client.js';
 
@@ -36,6 +37,48 @@ describe('localStorageClient', () => {
         );
         assert.deepEquals(fileByFolder.read(), {});
         fileByFolder.clear();
+    });
+    it('reads later browser writes and keeps returned selections independent', () => {
+        const selections = defineFolderSetting({
+            key: 'agent-storm:test:selections',
+            valueShape: tabSelectionShape,
+        });
+        const folder = '/repo';
+        const saved = {
+            activeGroupId: 'group',
+            activeTabIdByGroup: {
+                group: 'tab',
+            },
+        };
+        const latest = {
+            ...saved,
+            activeTabIdByGroup: {
+                group: 'new-tab',
+            },
+        };
+        selections.writeFolder({
+            folder,
+            value: saved,
+        });
+        try {
+            assertWrap.isDefined(selections.readFolder(folder)).activeTabIdByGroup.group =
+                'local-tab';
+            assertWrap.isDefined(selections.read()[folder]).activeTabIdByGroup.group =
+                'another-local-tab';
+            assert.deepEquals(selections.readFolder(folder), saved);
+
+            globalThis.localStorage.setItem(
+                selections.key,
+                JSON.stringify({
+                    [folder]: latest,
+                }),
+            );
+            assert.deepEquals(selections.readFolder(folder), latest);
+            selections.clear();
+            assert.isUndefined(selections.readFolder(folder));
+        } finally {
+            selections.clear();
+        }
     });
     it('clamps a stored number into its bounds and rounds integer settings', () => {
         globalThis.localStorage.setItem(localStorageClient.scrollbackLimit.key, '12.6');

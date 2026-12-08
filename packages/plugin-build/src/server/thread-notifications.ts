@@ -31,6 +31,7 @@ export type NotifierThread = Readonly<
         | 'origin'
         | 'prUrl'
         | 'parentThreadId'
+        | 'ownerUserId'
     >
 >;
 
@@ -87,16 +88,49 @@ function findReviewPaths(prUrl: string | null | undefined) {
         : undefined;
 }
 
+/**
+ * Repeats the thread's id so the Build activity shows its chat tab, not whichever tab was last
+ * open.
+ */
 function findOwnThreadPaths({thread}: Readonly<{thread: NotifierThread}>) {
     return [
         buildPluginId,
         thread.id,
+        thread.id,
     ];
 }
 
-function findPrThreadPaths({thread}: Readonly<{thread: NotifierThread}>) {
+/**
+ * The route of the sidebar thread whose tabs show `thread`, the user's own thread in its folder,
+ * followed by `thread`'s id so the Build activity shows its tab.
+ */
+function findFolderThreadPaths({
+    thread,
+    threads,
+}: Readonly<{thread: NotifierThread; threads: Iterable<NotifierThread>}>) {
+    for (const candidate of threads) {
+        if (
+            candidate.origin === ThreadOrigin.User &&
+            candidate.cwd === thread.cwd &&
+            candidate.ownerUserId === thread.ownerUserId
+        ) {
+            return [
+                buildPluginId,
+                candidate.id,
+                thread.id,
+            ];
+        }
+    }
+    return undefined;
+}
+
+/** A Build folder's AI Review and AI Watch tabs show there, and a review folder's in Review. */
+function findPrThreadPaths(
+    params: Readonly<{thread: NotifierThread; threads: Iterable<NotifierThread>}>,
+) {
     return (
-        findReviewPaths(thread.prUrl) || [
+        findFolderThreadPaths(params) ||
+        findReviewPaths(params.thread.prUrl) || [
             buildPluginId,
         ]
     );
@@ -126,22 +160,18 @@ const threadPathFinders: Readonly<
             ? [
                   buildPluginId,
                   thread.parentThreadId,
+                  thread.id,
               ]
             : [
                   buildPluginId,
               ];
     },
-    [ThreadOrigin.PaneChat]({thread, threads}) {
-        for (const candidate of threads) {
-            if (candidate.origin === ThreadOrigin.User && candidate.cwd === thread.cwd) {
-                return findOwnThreadPaths({
-                    thread: candidate,
-                });
-            }
-        }
-        return [
-            buildPluginId,
-        ];
+    [ThreadOrigin.PaneChat](params) {
+        return (
+            findFolderThreadPaths(params) || [
+                buildPluginId,
+            ]
+        );
     },
     [ThreadOrigin.Review]: findPrThreadPaths,
     [ThreadOrigin.Watch]: findPrThreadPaths,
@@ -190,6 +220,9 @@ export function findThreadNotification({
                   threads,
               }),
               folder: thread.cwd,
+              audience: {
+                  ownerUserId: thread.ownerUserId || undefined,
+              },
           }
         : undefined;
 }
@@ -391,6 +424,9 @@ export function createThreadNotifier({
                     reason: 'Ready for your review',
                     paths,
                     folder: folder.path,
+                    audience: {
+                        ownerUserId: userThread.ownerUserId || undefined,
+                    },
                 });
             }
         }

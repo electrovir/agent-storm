@@ -22,6 +22,7 @@ const userThread: NotifierThread = {
     origin: ThreadOrigin.User,
     prUrl: null,
     parentThreadId: null,
+    ownerUserId: null,
 };
 
 const runningThread: NotifierThread = {
@@ -109,8 +110,54 @@ describe(findThreadNotification.name, () => {
                         '12',
                     ],
                     folder: userThread.cwd,
+                    audience: {
+                        ownerUserId: undefined,
+                    },
                 },
                 undefined,
+            ],
+        );
+    });
+
+    it("routes a watch thread to its folder's sidebar thread, or to its PR without one", () => {
+        const watchThread: NotifierThread = {
+            ...runningThread,
+            id: 'watch-thread',
+            origin: ThreadOrigin.Watch,
+            prUrl: 'https://github.com/example/app/pull/12',
+        };
+        const questionThread: NotifierThread = {
+            ...watchThread,
+            status: ThreadStatus.NeedsApproval,
+            isAskingQuestion: true,
+        };
+        assert.deepEquals(
+            [
+                findThreadNotification({
+                    previous: watchThread,
+                    thread: questionThread,
+                    threads: [
+                        userThread,
+                    ],
+                })?.paths,
+                findThreadNotification({
+                    previous: watchThread,
+                    thread: questionThread,
+                    threads: [],
+                })?.paths,
+            ],
+            [
+                [
+                    buildPluginId,
+                    userThread.id,
+                    watchThread.id,
+                ],
+                [
+                    'review',
+                    'example',
+                    'app',
+                    '12',
+                ],
             ],
         );
     });

@@ -7,6 +7,7 @@ import {client, ensureLoggedIn} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, log, removeDuplicates, wait} from '@augment-vir/common';
 import {type ClientWebSocket} from '@rest-vir/api';
+import {ensureDeviceId} from './push-notifications.js';
 import {router} from './router.js';
 
 function isWindowActive() {
@@ -46,6 +47,7 @@ export function startInAppNotifications({
     function sendWindowState() {
         const windowState = {
             isActive: isWindowActive(),
+            deviceId: ensureDeviceId(),
             paths: [
                 ...router.readCurrentRoute().paths,
             ],

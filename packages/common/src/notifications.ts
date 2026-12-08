@@ -1,6 +1,7 @@
 import {type PartialWithUndefined} from '@augment-vir/common';
 import {defineShape, optionalShape} from 'object-shape-tester';
 import {type Settings} from './api.js';
+import {type OwnerAudience} from './auth-api.js';
 import {NotificationDelivery} from './enums.js';
 
 /**
@@ -50,6 +51,8 @@ export type NotifyParams = Readonly<{
         reason: string;
         /** The folder the notification is about, whose overrides in Settings then apply. */
         folder: string;
+        /** Who gets it, for a notification about one account's record. Everyone, without one. */
+        audience: OwnerAudience;
     }>;
 
 /** One notification, as the server sends it to a window or a device. */

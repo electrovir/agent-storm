@@ -4,8 +4,9 @@ import {
     pushTestEndpoint,
     pushUnsubscribeEndpoint,
 } from '@agent-storm/common';
-import {fetchApi} from '@agent-storm/core/frontend';
+import {fetchApi, localStorageClient} from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
+import {randomString} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
 
@@ -28,6 +29,23 @@ export enum PushStatus {
 
 const serviceWorkerPath = '/service-worker.js';
 
+const device = {
+    id: '',
+};
+
+/**
+ * This browser's id, made the first time it's read. The server pushes only to the one the user was
+ * last looking at.
+ */
+export function ensureDeviceId() {
+    if (!device.id) {
+        /** Kept in memory too, so a browser that blocks storage still reports one id. */
+        device.id = localStorageClient.deviceId.read() || randomString(32);
+        localStorageClient.deviceId.write(device.id);
+    }
+    return device.id;
+}
+
 function hasPushApis() {
     return (
         'serviceWorker' in navigator && 'PushManager' in globalThis && 'Notification' in globalThis
@@ -46,6 +64,7 @@ async function saveSubscription(subscription: Readonly<PushSubscription>) {
             endpoint: assertWrap.isDefined(endpoint),
             p256dh: assertWrap.isDefined(keys?.p256dh),
             auth: assertWrap.isDefined(keys?.auth),
+            deviceId: ensureDeviceId(),
         },
     });
 }

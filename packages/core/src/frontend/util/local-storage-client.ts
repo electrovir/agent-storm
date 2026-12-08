@@ -197,30 +197,64 @@ export function defineFolderSetting<const ValueShape>({
         values: valueShape,
         partial: true,
     });
-    const setting = defineSetting<Partial<Record<string, ShapeInitType<ValueShape>>>>({
+    type FolderValues = Partial<Record<string, ShapeInitType<ValueShape>>>;
+    const cache: {
+        snapshot: Readonly<{raw: string; values: FolderValues}> | undefined;
+    } = {
+        snapshot: undefined,
+    };
+    const setting = defineSetting<FolderValues>({
         key,
         defaultValue: {},
         parse(raw) {
+            if (cache.snapshot?.raw === raw) {
+                return cache.snapshot.values;
+            }
+            cache.snapshot = undefined;
             const parsed: unknown = JSON.parse(raw);
-            return checkValidShape(parsed, mapShape) ? parsed : {};
+            const values = checkValidShape(parsed, mapShape) ? parsed : {};
+            cache.snapshot = {
+                raw,
+                values,
+            };
+            return values;
         },
         serialize(value) {
+            cache.snapshot = undefined;
             return JSON.stringify(value);
         },
     });
+
+    function readSnapshot() {
+        const values = setting.read();
+        if (cache.snapshot && values !== cache.snapshot.values) {
+            cache.snapshot = undefined;
+        }
+        return values;
+    }
+
     return {
         ...setting,
+        read() {
+            return structuredClone(readSnapshot());
+        },
+        clear() {
+            cache.snapshot = undefined;
+            setting.clear();
+        },
         readFolder(folder) {
-            return setting.read()[folder];
+            const values = readSnapshot();
+            return Object.hasOwn(values, folder) ? structuredClone(values[folder]) : undefined;
         },
         writeFolder({folder, value}) {
+            const values = readSnapshot();
             setting.write(
                 value == undefined
-                    ? omitObjectKeys(setting.read(), [
+                    ? omitObjectKeys(values, [
                           folder,
                       ])
                     : {
-                          ...setting.read(),
+                          ...values,
                           [folder]: value,
                       },
             );
@@ -260,6 +294,17 @@ export const localStorageClient = {
         key: 'agent-storm:scrollback-limit',
         bounds: scrollbackLimit,
         isInteger: true,
+    }),
+    /** Tells the server which browser a window or push subscription is in. Empty until created. */
+    deviceId: defineSetting<string>({
+        key: 'agent-storm:device-id',
+        defaultValue: '',
+        parse(raw) {
+            return raw;
+        },
+        serialize(value) {
+            return value || undefined;
+        },
     }),
     /** Undefined uses the browser language's own hour cycle. */
     hourCycle: defineSetting<HourCycle | undefined>({

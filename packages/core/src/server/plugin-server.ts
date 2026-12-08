@@ -1,5 +1,6 @@
 import {
     type AnyPluginApiDefinition,
+    type OwnerAudience,
     type PluginCallRequest,
     type PluginCallResponse,
     type PluginEventData,
@@ -7,11 +8,6 @@ import {
 } from '@agent-storm/common';
 import {type MaybePromise} from '@augment-vir/common';
 import {type PluginFolderHooks, type PluginServerHost} from './plugin-server-host.js';
-
-/** The account a plugin event's data belongs to, as passed to {@link PluginServerContext.emit}. */
-export type PluginEventAudience = Readonly<{
-    ownerUserId: string | undefined;
-}>;
 
 /** What the app hands a plugin's server part when it starts it. */
 export type PluginServerContext<Api extends AnyPluginApiDefinition> = Readonly<{
@@ -24,7 +20,7 @@ export type PluginServerContext<Api extends AnyPluginApiDefinition> = Readonly<{
     emit<const Event extends keyof Api['events'] & string>(
         event: Event,
         data: PluginEventData<Api, Event>,
-        audience?: PluginEventAudience | undefined,
+        audience?: OwnerAudience | undefined,
     ): void;
     /** A folder only this plugin writes in, kept across restarts. Exists before `start` runs. */
     dataDir: string;

@@ -22,7 +22,7 @@ import {rm} from 'node:fs/promises';
 import {checkValidShape, defineShape, parseJsonWithShape} from 'object-shape-tester';
 import {updateAppState} from './app-state.js';
 import {appStatePath, folderActivityPath, userActivityPath} from './file-paths.js';
-import {unknownObjectShape} from './settings.js';
+import {unknownObjectShape} from './unknown-object-shape.js';
 
 /** What an activity timestamp marks. */
 export enum ActivityKind {
@@ -278,28 +278,29 @@ function listVisibleActivity(user: Readonly<PublicUser> | undefined) {
             ...getObjectTypedValues(storeState.store.byUser),
         ];
     }
-    return [
-        isOwnedByUser({
-            ownerUserId: undefined,
-            user,
-        })
-            ? storeState.store.unowned
-            : undefined,
-        ...[
+    return filterMap(
+        [
+            undefined,
             '',
             user.id,
-        ]
-            .filter((ownerUserId) => {
-                return (
-                    Object.hasOwn(storeState.store.byUser, ownerUserId) &&
-                    isOwnedByUser({
-                        ownerUserId,
-                        user,
-                    })
-                );
-            })
-            .map((ownerUserId) => storeState.store.byUser[ownerUserId]),
-    ].filter(check.isDefined);
+        ],
+        (ownerUserId) => {
+            if (
+                (ownerUserId != undefined &&
+                    !Object.hasOwn(storeState.store.byUser, ownerUserId)) ||
+                !isOwnedByUser({
+                    ownerUserId,
+                    user,
+                })
+            ) {
+                return undefined;
+            }
+            return ownerUserId == undefined
+                ? storeState.store.unowned
+                : storeState.store.byUser[ownerUserId];
+        },
+        check.isDefined,
+    );
 }
 
 /**
@@ -345,13 +346,14 @@ export function recordActivity({
 }
 
 function readActivityTimestamp(
-    visibleActivity: ReadonlyArray<Activity>,
-    kind: ActivityKind,
+    timestampTables: ReadonlyArray<Timestamps> | undefined,
     normalizedPath: string,
 ) {
-    return visibleActivity.reduce((latest, activity) => {
-        return Math.max(latest, activity[kind][normalizedPath] || 0);
-    }, 0);
+    return (
+        timestampTables?.reduce((latest, timestamps) => {
+            return Math.max(latest, timestamps[normalizedPath] || 0);
+        }, 0) ?? 0
+    );
 }
 
 export function getActivityLookup({
@@ -364,13 +366,19 @@ export function getActivityLookup({
     fallbackKind?: ActivityKind | undefined;
 }>) {
     const visibleActivity = listVisibleActivity(user);
+    if (!visibleActivity.length) {
+        return () => 0;
+    }
+    const timestampTables = visibleActivity.map((activity) => activity[kind]);
+    const fallbackTables =
+        fallbackKind == undefined
+            ? undefined
+            : visibleActivity.map((activity) => activity[fallbackKind]);
     return (path: string) => {
         const normalizedPath = normalizePath(path);
         return (
-            readActivityTimestamp(visibleActivity, kind, normalizedPath) ||
-            (fallbackKind == undefined
-                ? 0
-                : readActivityTimestamp(visibleActivity, fallbackKind, normalizedPath))
+            readActivityTimestamp(timestampTables, normalizedPath) ||
+            readActivityTimestamp(fallbackTables, normalizedPath)
         );
     };
 }
@@ -420,16 +428,14 @@ export function addRepoActivity({
     user: Readonly<PublicUser> | undefined;
 }>): SavedRepo[] {
     const visibleActivity = listVisibleActivity(user);
+    const interactionTables = visibleActivity.map((activity) => activity[ActivityKind.Repo]);
+    const hiddenTables = visibleActivity.map((activity) => activity[ActivityKind.Hidden]);
     return repos.map(({path}) => {
-        const normalizedPath = normalizePath(path);
+        const activityPath = normalizePath(path);
         return {
             path,
-            lastInteractedAtMs:
-                readActivityTimestamp(visibleActivity, ActivityKind.Repo, normalizedPath) ||
-                undefined,
-            hiddenAtMs:
-                readActivityTimestamp(visibleActivity, ActivityKind.Hidden, normalizedPath) ||
-                undefined,
+            lastInteractedAtMs: readActivityTimestamp(interactionTables, activityPath) || undefined,
+            hiddenAtMs: readActivityTimestamp(hiddenTables, activityPath) || undefined,
         };
     });
 }

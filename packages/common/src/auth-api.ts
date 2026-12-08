@@ -34,6 +34,33 @@ export function isOwnedByUser({
     return ownerUserId ? ownerUserId === user.id : user.role === UserRole.Admin;
 }
 
+/** The account that data about one of its records goes to, such as a Build thread's events. */
+export const ownerAudienceShape = defineShape({
+    /** Missing sends it to admins, as they own ownerless records. */
+    ownerUserId: optionalShape('', {
+        alsoUndefined: true,
+    }),
+});
+
+export type OwnerAudience = Readonly<typeof ownerAudienceShape.runtimeType>;
+
+/** Whether `user` gets data sent to `audience`. Everyone does when there's no audience. */
+export function isInAudience({
+    audience,
+    user,
+}: Readonly<{
+    audience: OwnerAudience | undefined;
+    user: Readonly<Pick<PublicUser, 'id' | 'role'>>;
+}>) {
+    return (
+        !audience ||
+        isOwnedByUser({
+            ownerUserId: audience.ownerUserId,
+            user,
+        })
+    );
+}
+
 const authErrorShape = defineShape({
     errorMessage: '',
 });
