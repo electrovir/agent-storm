@@ -20,28 +20,25 @@ function resolveHome(path: string) {
 /**
  * The files and folders in `folder`, resolved from `cwd` the way a shell resolves a path: relative
  * unless absolute, with a leading `~` as the home folder. Empty when the folder doesn't exist,
- * can't be read, or is outside both `cwd` and `rootFolder`. Symlinks don't count as leaving a
+ * can't be read, or is outside every one of `allowedFolders`. Symlinks don't count as leaving a
  * folder: only the typed path is checked.
  */
 export async function readPathEntries({
     cwd,
     folder,
-    rootFolder,
+    allowedFolders,
 }: Readonly<{
     cwd: string;
     folder: string;
-    /** Takes a leading `~` like `folder` does. */
-    rootFolder: string;
+    /** Each takes a leading `~` like `folder` does. */
+    allowedFolders: ReadonlyArray<string>;
 }>) {
     const folderPath = resolve(cwd, resolveHome(folder));
     if (
-        ![
-            cwd,
-            resolveHome(rootFolder),
-        ].some((allowedFolder) => {
+        !allowedFolders.some((allowedFolder) => {
             return doesPathContain({
                 potentialChildPath: folderPath,
-                potentialParentPath: resolve(allowedFolder),
+                potentialParentPath: resolve(resolveHome(allowedFolder)),
                 options: {
                     allowSelf: true,
                 },

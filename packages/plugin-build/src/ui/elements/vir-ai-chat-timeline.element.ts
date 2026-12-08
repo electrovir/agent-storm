@@ -6,7 +6,7 @@ import {
     type HourCycle,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {filterMap, getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
+import {getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {convertDuration, formatDuration} from 'date-vir';
 import {
     classMap,
@@ -48,7 +48,7 @@ import {
     type TimelineEntry,
     type TurnTiming,
 } from '../../util/thread-timeline.js';
-import {countDiffLines, diffLineStyles, renderDiffLines} from './diff-lines.js';
+import {diffLineStyles, renderDiffLines} from './diff-lines.js';
 import {chatMarkdownStyles, renderChatImages, renderChatMarkdown} from './markdown-styles.js';
 import {
     listenToQuoteSelection,
@@ -66,11 +66,15 @@ const timelineDataByItems = new WeakMap<
     {
         timeline: ReturnType<typeof buildTimeline>;
         lastLiveItem: Readonly<ThreadItem> | undefined;
-        timingsByTurnState: Map<boolean, ReadonlyMap<TimelineEntry, ReadonlyArray<TurnTiming>>>;
     }
 >();
 
-const workSummaryByItems = new WeakMap<TimelineEntry['items'], string>();
+const entryTimingsByItemTimings = new WeakMap<
+    ReturnType<typeof findTurnTimings>,
+    WeakMap<TimelineEntry, ReadonlyArray<Readonly<TurnTiming>> | undefined> | undefined
+>();
+
+const workSummaryMarkupByItems = new WeakMap<TimelineEntry['items'], HTMLTemplateResult>();
 
 function isFailedStatus(status: ThreadItemStatus) {
     return status === ThreadItemStatus.Failed || status === ThreadItemStatus.Declined;
@@ -276,8 +280,8 @@ function stopPropagation(event: Event) {
 }
 
 /**
- * A thread's messages and work logs, in timeline order. Selecting text in an assistant message
- * shows a button that emits it as `quoteRequested`.
+ * A thread's messages and work logs, in timeline order. Selecting any of its text shows a button
+ * that emits it as `quoteRequested`.
  */
 export const VirAiChatTimeline = defineAppElement<{
     items: ReadonlyArray<Readonly<ThreadItem>>;
@@ -291,14 +295,14 @@ export const VirAiChatTimeline = defineAppElement<{
 }>()({
     tagName: 'vir-ai-chat-timeline',
     events: {
-        /** The selected assistant message text. */
+        /** The selected timeline text. */
         quoteRequested: defineElementEvent<string>(),
         attachmentOpened: defineElementEvent<Readonly<MessageAttachment>>(),
     },
     state() {
         return {
-            /** Work logs and work items the user opened or closed, by key or item id. */
-            expanded: {} as Readonly<Record<string, boolean>>,
+            expandedWorkLogs: {} as Readonly<Record<string, boolean>>,
+            expandedItems: {} as Readonly<Record<string, boolean>>,
             quoteSelection: undefined as QuoteSelection | undefined,
             removeSelectionListener: (() => {}) as () => void,
         };
@@ -307,7 +311,7 @@ export const VirAiChatTimeline = defineAppElement<{
         updateState({
             removeSelectionListener: listenToQuoteSelection({
                 host,
-                quotableSelector: '.assistant-entry',
+                quotableSelector: '.timeline',
                 onChange(quoteSelection) {
                     updateState({
                         quoteSelection,
@@ -719,52 +723,26 @@ export const VirAiChatTimeline = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
-        const {timeline, lastLiveItem, timingsByTurnState} = getOrSetFromMap(
-            timelineDataByItems,
-            inputs.items,
-            () => {
-                const timeline = buildTimeline(inputs.items);
-                return {
-                    timeline,
-                    /**
-                     * Only the last entry shows a spinner, so it stays under everything the turn
-                     * has shown so far, such as images `show_image` adds while its own tool call is
-                     * still in progress.
-                     */
-                    lastLiveItem: timeline.at(-1)?.items.findLast(({status}) => {
-                        return status === ThreadItemStatus.InProgress;
-                    }),
-                    timingsByTurnState: new Map(),
-                };
-            },
-        );
-        const timingsByEntry = getOrSetFromMap(timingsByTurnState, inputs.isTurnOpen, () => {
-            const timingsByItem = findTurnTimings({
-                items: inputs.items,
-                isLatestTurnOpen: inputs.isTurnOpen,
-            });
-            if (!getObjectTypedKeys(timingsByItem).length) {
-                return new Map();
-            }
-            return new Map(
-                filterMap(
-                    timeline,
-                    (entry) => {
-                        const timings = filterMap(
-                            entry.items,
-                            ({id}) => timingsByItem[id],
-                            check.isDefined,
-                        );
-                        return timings.length
-                            ? ([
-                                  entry,
-                                  timings,
-                              ] as const)
-                            : undefined;
-                    },
-                    check.isDefined,
-                ),
-            );
+        const {timeline, lastLiveItem} = getOrSetFromMap(timelineDataByItems, inputs.items, () => {
+            const timeline = buildTimeline(inputs.items);
+            return {
+                timeline,
+                /**
+                 * Only the last entry shows a spinner, so it stays under everything the turn has
+                 * shown so far, such as images `show_image` adds while its own tool call is still
+                 * in progress.
+                 */
+                lastLiveItem: timeline.at(-1)?.items.findLast(({status}) => {
+                    return status === ThreadItemStatus.InProgress;
+                }),
+            };
+        });
+        const timingsByItem = findTurnTimings({
+            items: inputs.items,
+            isLatestTurnOpen: inputs.isTurnOpen,
+        });
+        const timingsByEntry = getOrSetFromMap(entryTimingsByItemTimings, timingsByItem, () => {
+            return getObjectTypedKeys(timingsByItem).length ? new WeakMap() : undefined;
         });
         const lastEntryIndex = timeline.length - 1;
         /**
@@ -774,19 +752,6 @@ export const VirAiChatTimeline = defineAppElement<{
          */
         const isLastEntryWorking =
             inputs.isRunning && timeline[lastEntryIndex]?.kind === TimelineEntryKind.Work;
-
-        function isExpanded(key: string, defaultValue: boolean) {
-            return state.expanded[key] ?? defaultValue;
-        }
-
-        function toggle(key: string, isOpen: boolean) {
-            updateState({
-                expanded: {
-                    ...state.expanded,
-                    [key]: !isOpen,
-                },
-            });
-        }
 
         function renderInspector(children: HtmlInterpolation) {
             return html`
@@ -807,18 +772,18 @@ export const VirAiChatTimeline = defineAppElement<{
                     text,
                 ],
                 () => {
-                    const counts = countDiffLines(text);
+                    const diff = renderDiffLines(text);
 
                     return html`
                         <div class="inspector-section">
                             <div class="file-header">
                                 <span class="file-title">${title}</span>
                                 <span>
-                                    <span class="added">+${counts.additions}</span>
-                                    <span class="removed">-${counts.deletions}</span>
+                                    <span class="added">+${diff.additions}</span>
+                                    <span class="removed">-${diff.deletions}</span>
                                 </span>
                             </div>
-                            <div class="output diff-block">${renderDiffLines(text)}</div>
+                            <div class="output diff-block">${diff.lines}</div>
                         </div>
                     `;
                 },
@@ -847,7 +812,17 @@ export const VirAiChatTimeline = defineAppElement<{
             const trimmedText = item.text.trim();
             const canExpand = !!trimmedText;
             /** The user ran a shell command to see its output. */
-            const isOpen = canExpand && isExpanded(item.id, display.isOpenByDefault);
+            const isOpen = canExpand && (state.expandedItems[item.id] ?? display.isOpenByDefault);
+
+            function toggleItem() {
+                updateState({
+                    expandedItems: {
+                        ...state.expandedItems,
+                        [item.id]: !isOpen,
+                    },
+                });
+            }
+
             const label =
                 isReasoning && !isOpen
                     ? trimmedText.split('\n', 1)[0] || display.describe(item)
@@ -862,6 +837,7 @@ export const VirAiChatTimeline = defineAppElement<{
                               ${listen('pointerdown', stopPropagation)}
                           >
                               ${renderChatMarkdown({
+                                  hasLocalImages: true,
                                   text: item.text,
                               })}
                           </div>
@@ -885,7 +861,7 @@ export const VirAiChatTimeline = defineAppElement<{
                     aria-expanded=${canExpand ? String(isOpen) : nothing}
                     ${listen('click', () => {
                         if (canExpand) {
-                            toggle(item.id, isOpen);
+                            toggleItem();
                         }
                     })}
                     ${listen('keydown', (event) => {
@@ -895,7 +871,7 @@ export const VirAiChatTimeline = defineAppElement<{
                             (event.key === 'Enter' || event.key === ' ')
                         ) {
                             event.preventDefault();
-                            toggle(item.id, isOpen);
+                            toggleItem();
                         }
                     })}
                 >
@@ -923,21 +899,22 @@ export const VirAiChatTimeline = defineAppElement<{
              * Like T3 Code, a group only opens when clicked. Opening it while a step runs and
              * closing it between steps makes the whole timeline jump.
              */
-            const isOpen = isExpanded(entry.key, false);
+            const isOpen = state.expandedWorkLogs[entry.key] ?? false;
             const firstIcon =
                 workItemDisplays[entry.items[0]?.kind ?? ThreadItemKind.ToolCall].icon;
 
             const header = html`
                 <button
                     type="button"
-                    class=${classMap({
-                        'button-reset': true,
-                        row: true,
-                        interactive: true,
-                    })}
+                    class="button-reset row interactive"
                     aria-expanded=${String(isOpen)}
                     ${listen('click', () => {
-                        toggle(entry.key, isOpen);
+                        updateState({
+                            expandedWorkLogs: {
+                                ...state.expandedWorkLogs,
+                                [entry.key]: !isOpen,
+                            },
+                        });
                     })}
                 >
                     ${liveItem || (isLastEntry && isLastEntryWorking)
@@ -961,14 +938,14 @@ export const VirAiChatTimeline = defineAppElement<{
                                   })}
                               </div>
                           `
-                        : renderWorkLogLine({
-                              icon: renderIcon({
-                                  icon: firstIcon,
-                              }),
-                              label: getOrSetFromMap(workSummaryByItems, entry.items, () => {
-                                  return summarizeWork(entry.items);
-                              }),
-                              trailing: nothing,
+                        : getOrSetFromMap(workSummaryMarkupByItems, entry.items, () => {
+                              return renderWorkLogLine({
+                                  icon: renderIcon({
+                                      icon: firstIcon,
+                                  }),
+                                  label: summarizeWork(entry.items),
+                                  trailing: nothing,
+                              });
                           })}
                 </button>
             `;
@@ -999,7 +976,13 @@ export const VirAiChatTimeline = defineAppElement<{
                                   role="region"
                                   aria-label="Tool calls"
                               >
-                                  ${entry.items.map(renderWorkItem)}
+                                  ${guard(
+                                      [
+                                          entry.items,
+                                          state.expandedItems,
+                                      ],
+                                      () => entry.items.map(renderWorkItem),
+                                  )}
                               </div>
                           </div>
                       `
@@ -1039,6 +1022,7 @@ export const VirAiChatTimeline = defineAppElement<{
                     ? html`
                           <div class="user-bubble">
                               ${renderChatMarkdown({
+                                  hasLocalImages: true,
                                   text: message.text,
                                   hasLineBreaks: true,
                                   marks: splitComposerCommandMentions({
@@ -1099,6 +1083,7 @@ export const VirAiChatTimeline = defineAppElement<{
                             <div class="assistant-entry">
                                 ${text
                                     ? renderChatMarkdown({
+                                          hasLocalImages: true,
                                           text,
                                       })
                                     : nothing}
@@ -1110,36 +1095,45 @@ export const VirAiChatTimeline = defineAppElement<{
                     });
                 });
             },
-            [TimelineEntryKind.QuestionAnswer](entry) {
-                return entry.items.map((item) => {
-                    return html`
-                        <div class="user-entry">
-                            <h3 hidden>You</h3>
-                            ${guard([item.text], () => {
-                                /** Each question's answer ends with its own upload paths. */
-                                const attachments: MessageAttachment[] = [];
-                                const textLines: string[] = [];
-                                item.text.split('\n').forEach((line) => {
-                                    if (isUploadPath(line)) {
-                                        attachments.push(toMessageAttachment(line));
-                                    } else {
-                                        textLines.push(line);
-                                    }
-                                });
-                                return html`
-                                    ${renderSentAttachments(attachments)}
-                                    <div class="user-bubble">
-                                        ${renderChatMarkdown({
-                                            text: textLines.join('\n'),
-                                            hasLineBreaks: true,
-                                        })}
-                                    </div>
-                                `;
-                            })}
-                            ${renderSentTime(item, inputs.hourCycle)}
-                        </div>
-                    `;
-                });
+            [TimelineEntryKind.QuestionAnswer]({items}) {
+                return guard(
+                    [
+                        items,
+                        inputs.hourCycle,
+                    ],
+                    () => {
+                        return items.map((item) => {
+                            return html`
+                                <div class="user-entry">
+                                    <h3 hidden>You</h3>
+                                    ${guard([item.text], () => {
+                                        /** Each question's answer ends with its own upload paths. */
+                                        const attachments: MessageAttachment[] = [];
+                                        const textLines: string[] = [];
+                                        item.text.split('\n').forEach((line) => {
+                                            if (isUploadPath(line)) {
+                                                attachments.push(toMessageAttachment(line));
+                                            } else {
+                                                textLines.push(line);
+                                            }
+                                        });
+                                        return html`
+                                            ${renderSentAttachments(attachments)}
+                                            <div class="user-bubble">
+                                                ${renderChatMarkdown({
+                                                    hasLocalImages: true,
+                                                    text: textLines.join('\n'),
+                                                    hasLineBreaks: true,
+                                                })}
+                                            </div>
+                                        `;
+                                    })}
+                                    ${renderSentTime(item, inputs.hourCycle)}
+                                </div>
+                            `;
+                        });
+                    },
+                );
             },
             [TimelineEntryKind.ShellCommand](entry) {
                 return entry.items.map((item) => {
@@ -1159,6 +1153,29 @@ export const VirAiChatTimeline = defineAppElement<{
             },
         };
 
+        function renderEntries() {
+            return timeline.map((entry, entryIndex) => {
+                const entryTimings =
+                    timingsByEntry &&
+                    getOrSetFromMap(timingsByEntry, entry, () => {
+                        /** Stays undefined for entries without timings, so they allocate no array. */
+                        let timings: Readonly<TurnTiming>[] | undefined;
+                        entry.items.forEach(({id}) => {
+                            const timing = timingsByItem[id];
+                            if (check.isDefined(timing)) {
+                                timings ??= [];
+                                timings.push(timing);
+                            }
+                        });
+                        return timings;
+                    });
+                return html`
+                    ${entryRenderers[entry.kind](entry, entryIndex === lastEntryIndex)}
+                    ${entryTimings?.map((timing) => renderTurnTiming(timing, inputs.hourCycle))}
+                `;
+            });
+        }
+
         return html`
             <div
                 class="timeline"
@@ -1175,14 +1192,18 @@ export const VirAiChatTimeline = defineAppElement<{
                     : html`
                           <p class="empty">Send a message to start the conversation.</p>
                       `}
-                ${timeline.map((entry, entryIndex) => {
-                    return html`
-                        ${entryRenderers[entry.kind](entry, entryIndex === lastEntryIndex)}
-                        ${timingsByEntry
-                            .get(entry)
-                            ?.map((timing) => renderTurnTiming(timing, inputs.hourCycle))}
-                    `;
-                })}
+                ${guard(
+                    [
+                        timeline,
+                        timingsByItem,
+                        isLastEntryWorking,
+                        inputs.commands,
+                        inputs.hourCycle,
+                        state.expandedWorkLogs,
+                        state.expandedItems,
+                    ],
+                    renderEntries,
+                )}
                 ${(inputs.isRunning && !lastLiveItem && !isLastEntryWorking) ||
                 (!inputs.isRunning && inputs.backgroundTaskCount)
                     ? html`

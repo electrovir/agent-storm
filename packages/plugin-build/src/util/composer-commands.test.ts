@@ -111,6 +111,41 @@ describe(listComposerMenuCommands.name, () => {
         );
     });
 
+    it('matches command and skill origin labels independently for each query', () => {
+        const candidates = [
+            ...commands,
+            createCommand('summarize', ComposerCommandKind.Skill),
+            createCommand('save', ComposerCommandKind.Command),
+        ];
+        assert.deepEquals(
+            [
+                'SKILL',
+                'command',
+            ].map((query) => {
+                return listComposerMenuCommands({
+                    commands: candidates,
+                    trigger: {
+                        kind: ComposerCommandKind.Command,
+                        query,
+                        rangeStart: 0,
+                        rangeEnd: query.length + 1,
+                    },
+                }).map(({name}) => name);
+            }),
+            [
+                [
+                    'review',
+                    'code-review',
+                    'summarize',
+                ],
+                [
+                    'save',
+                    'compact',
+                ],
+            ],
+        );
+    });
+
     it('lists built-in commands after the repo and personal ones', () => {
         assert.deepEquals(
             listComposerMenuCommands({
@@ -459,6 +494,32 @@ describe(listComposerMenuPaths.name, () => {
                 'util',
                 'utils.ts',
                 'test-utils',
+            ],
+        );
+    });
+
+    it('scores a word-boundary match after an earlier substring', () => {
+        assert.deepEquals(
+            listComposerMenuPaths({
+                entries: [
+                    'cleanup-up',
+                    'cleanup',
+                    'sample-up',
+                ].map((name) => {
+                    return {
+                        name,
+                        isFolder: false,
+                    };
+                }),
+                trigger: {
+                    ...trigger,
+                    query: 'up',
+                },
+            }).map(({name}) => name),
+            [
+                'cleanup',
+                'sample-up',
+                'cleanup-up',
             ],
         );
     });

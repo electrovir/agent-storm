@@ -491,6 +491,7 @@ export const VirAiChatQuestion = defineAppElement<{
                           <div class="body">
                               <div class="question">
                                   ${renderChatMarkdown({
+                                      hasLocalImages: true,
                                       text: question.question,
                                       hasLineBreaks: true,
                                   })}
@@ -558,6 +559,7 @@ export const VirAiChatQuestion = defineAppElement<{
                                               ? html`
                                                     <div class="preview">
                                                         ${renderChatMarkdown({
+                                                            hasLocalImages: true,
                                                             text: option.preview,
                                                             hasLineBreaks: true,
                                                         })}

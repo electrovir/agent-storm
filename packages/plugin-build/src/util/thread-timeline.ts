@@ -1,11 +1,5 @@
 import {assertWrap, check} from '@augment-vir/assert';
-import {
-    arrayToObject,
-    filterMap,
-    getObjectTypedEntries,
-    getObjectTypedValues,
-    groupArrayBy,
-} from '@augment-vir/common';
+import {arrayToObject, getOrSetFromMap} from '@augment-vir/common';
 import {ThreadItemKind, type Thread, type ThreadItem} from '../build-api.js';
 
 /** A checkout the sidebar lists threads under. */
@@ -19,6 +13,8 @@ export type ThreadRepoGroup = {
     repo: ThreadRepo;
     /** Latest user message first. */
     threads: Thread[];
+    /** Latest activity across the folder's threads, including threads filtered out by search. */
+    latestThreadUpdate: number;
 };
 
 /** Epoch milliseconds of the latest activity among `threads`, or 0 when there are none. */
@@ -32,9 +28,8 @@ export function findPathName(path: string) {
 }
 
 /**
- * Groups threads under the repos they belong to. A thread whose repo isn't in `repos` still gets a
- * group, named after its path. Repos with the latest thread activity go first; repos without
- * threads keep their order from `repos`, after them.
+ * Groups threads in saved repo order. Repos missing from `repos` get groups at the end, ordered by
+ * path.
  */
 export function groupThreadsByRepo({
     repos,
@@ -43,38 +38,46 @@ export function groupThreadsByRepo({
     repos: ReadonlyArray<ThreadRepo>;
     threads: ReadonlyArray<Readonly<Thread>>;
 }>): ThreadRepoGroup[] {
-    const listedPaths = new Set(repos.map((repo) => repo.path));
-    const threadsByRepo = Map.groupBy(threads, ({repoPath}) => repoPath);
-    const unlistedRepos = [
-        ...threadsByRepo.keys(),
-    ]
-        .filter((repoPath) => !listedPaths.has(repoPath))
-        .toSorted()
-        .map((repoPath) => {
+    if (!threads.length) {
+        return repos.map((repo) => {
             return {
-                path: repoPath,
-                name: findPathName(repoPath),
+                repo,
+                threads: [],
+                latestThreadUpdate: 0,
             };
         });
+    }
+    const listedPaths = new Set(repos.map((repo) => repo.path));
+    const threadsByRepo = Map.groupBy(threads, ({repoPath}) => repoPath);
+    const unlistedRepoPaths: string[] = [];
+    for (const repoPath of threadsByRepo.keys()) {
+        if (!listedPaths.has(repoPath)) {
+            unlistedRepoPaths.push(repoPath);
+        }
+    }
+    unlistedRepoPaths.sort();
+    const unlistedRepos = unlistedRepoPaths.map((repoPath) => {
+        return {
+            path: repoPath,
+            name: findPathName(repoPath),
+        };
+    });
 
     return [
         ...repos,
         ...unlistedRepos,
-    ]
-        .map((repo) => {
-            const repoThreads = (threadsByRepo.get(repo.path) || []).toSorted(
-                (first, second) => second.lastUserMessageAt - first.lastUserMessageAt,
-            );
-            return {
-                group: {
-                    repo,
-                    threads: repoThreads,
-                },
-                latestUpdate: findLatestUpdate(repoThreads),
-            };
-        })
-        .toSorted((first, second) => second.latestUpdate - first.latestUpdate)
-        .map(({group}) => group);
+    ].map((repo) => {
+        const repoThreads =
+            threadsByRepo
+                .get(repo.path)
+                ?.toSorted((first, second) => second.lastUserMessageAt - first.lastUserMessageAt) ||
+            [];
+        return {
+            repo,
+            threads: repoThreads,
+            latestThreadUpdate: findLatestUpdate(repoThreads),
+        };
+    });
 }
 
 /** Replaces the thread with the same id, or adds it first. */
@@ -95,11 +98,19 @@ export function upsertItems({
     items: ReadonlyArray<Readonly<ThreadItem>>;
     changedItems: ReadonlyArray<Readonly<ThreadItem>>;
 }>) {
-    const changedItemIds = new Set(changedItems.map((item) => item.id));
-    return [
-        ...items.filter((item) => !changedItemIds.has(item.id)),
-        ...changedItems,
-    ].toSorted((first, second) => first.order - second.order);
+    /**
+     * Runs for every streamed item change, so ids are collected without `new
+     * Set(changedItems.map(...))`'s intermediate array.
+     */
+    const changedItemIds = new Set<ThreadItem['id']>();
+    changedItems.forEach(({id}) => {
+        changedItemIds.add(id);
+    });
+    const mergedItems = items.filter((item) => !changedItemIds.has(item.id));
+    changedItems.forEach((item) => {
+        mergedItems.push(item);
+    });
+    return mergedItems.sort((first, second) => first.order - second.order);
 }
 
 /** Appends a streamed `delta` to the matching item's text. An unknown item id changes nothing. */
@@ -115,13 +126,31 @@ export function applyItemDelta(
 ) {
     const itemIndex = items.findLastIndex((item) => item.id === itemId);
     if (itemIndex < 0) {
-        return items;
+        return {
+            items,
+            updatedItemKind: undefined,
+        };
     }
     const item = assertWrap.isDefined(items[itemIndex]);
-    return items.with(itemIndex, {
+    const nextItems = items.with(itemIndex, {
         ...item,
         text: item.text + delta,
     });
+    const timings = turnTimingsByItems.get(items);
+    if (timings) {
+        turnTimingsByItems.set(nextItems, timings);
+    }
+    const layout = timelineLayoutsByItems.get(items);
+    if (layout && (layout.changedItemIndex == undefined || layout.changedItemIndex === itemIndex)) {
+        timelineLayoutsByItems.set(nextItems, {
+            ...layout,
+            changedItemIndex: itemIndex,
+        });
+    }
+    return {
+        items: nextItems,
+        updatedItemKind: item.kind,
+    };
 }
 
 /** How the chat timeline shows a run of thread items. */
@@ -161,31 +190,67 @@ export type TimelineEntry = Readonly<{
  * at the same first item is unchanged.
  */
 const entriesByFirstItem = new WeakMap<Readonly<ThreadItem>, TimelineEntry>();
+const timelineLayoutsByItems = new WeakMap<
+    ReadonlyArray<Readonly<ThreadItem>>,
+    {
+        timeline: TimelineEntry[];
+        rowStarts: ReadonlyArray<number>;
+        changedItemIndex: number | undefined;
+    }
+>();
 
 /** Splits a thread's ordered items into timeline rows, folding each run of work items into one. */
 export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): TimelineEntry[] {
-    const entryStarts = filterMap(
-        items,
-        (item, itemIndex) => {
-            const kind = timelineEntryKinds[item.kind];
-            const previousItem = items[itemIndex - 1];
-            if (
-                kind === TimelineEntryKind.Work &&
-                previousItem &&
-                timelineEntryKinds[previousItem.kind] === TimelineEntryKind.Work
-            ) {
-                return undefined;
+    const layout = timelineLayoutsByItems.get(items);
+    if (layout) {
+        const changedItemIndex = layout.changedItemIndex;
+        if (changedItemIndex == undefined) {
+            return layout.timeline;
+        }
+        const rowIndex = layout.rowStarts.findLastIndex((start) => start <= changedItemIndex);
+        const rowStart = assertWrap.isDefined(layout.rowStarts[rowIndex]);
+        const oldEntry = assertWrap.isDefined(layout.timeline[rowIndex]);
+        const entry: TimelineEntry = {
+            ...oldEntry,
+            items: items.slice(rowStart, rowStart + oldEntry.items.length),
+        };
+        const timeline = layout.timeline.with(rowIndex, entry);
+        entriesByFirstItem.set(assertWrap.isDefined(items[rowStart]), entry);
+        timelineLayoutsByItems.set(items, {
+            ...layout,
+            timeline,
+            changedItemIndex: undefined,
+        });
+        return timeline;
+    }
+
+    const timeline: TimelineEntry[] = [];
+    const rowStarts: number[] = [];
+    let isSparse = false;
+    let endIndex = 0;
+    while (endIndex < items.length) {
+        const itemIndex = endIndex;
+        const item = items[itemIndex];
+        endIndex++;
+        if (!item) {
+            isSparse = true;
+            continue;
+        }
+        const kind = timelineEntryKinds[item.kind];
+        if (kind === TimelineEntryKind.Work) {
+            while (endIndex < items.length) {
+                const nextItem = items[endIndex];
+                if (!nextItem || timelineEntryKinds[nextItem.kind] !== TimelineEntryKind.Work) {
+                    break;
+                }
+                endIndex++;
             }
-            return {
-                item,
-                itemIndex,
-                kind,
-            };
-        },
-        check.isDefined,
-    );
-    return entryStarts.map(({item, itemIndex, kind}, entryIndex) => {
-        const endIndex = entryStarts[entryIndex + 1]?.itemIndex ?? items.length;
+        }
+        while (endIndex < items.length && !(endIndex in items)) {
+            isSparse = true;
+            endIndex++;
+        }
+        rowStarts.push(itemIndex);
         const cachedEntry = entriesByFirstItem.get(item);
         if (
             cachedEntry?.kind === kind &&
@@ -197,7 +262,8 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
                     (cachedItem, offset) => items[itemIndex + offset] !== cachedItem,
                 ) < 0)
         ) {
-            return cachedEntry;
+            timeline.push(cachedEntry);
+            continue;
         }
         const entry = {
             kind,
@@ -205,8 +271,17 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
             items: items.slice(itemIndex, endIndex),
         };
         entriesByFirstItem.set(item, entry);
-        return entry;
-    });
+        timeline.push(entry);
+    }
+    /** `Array.with` fills holes, which can change where an entry ends. */
+    if (!isSparse) {
+        timelineLayoutsByItems.set(items, {
+            timeline,
+            rowStarts,
+            changedItemIndex: undefined,
+        });
+    }
+    return timeline;
 }
 
 /** When a finished turn started and ended, in epoch milliseconds. */
@@ -214,6 +289,11 @@ export type TurnTiming = {
     startedAt: number;
     endedAt: number;
 };
+
+const turnTimingsByItems = new WeakMap<
+    ReadonlyArray<Readonly<ThreadItem>>,
+    Map<boolean, Readonly<Record<ThreadItem['id'], Readonly<TurnTiming>>>>
+>();
 
 /**
  * Times each finished turn from its items, keyed by the id of the turn's last item, which the
@@ -228,31 +308,43 @@ export function findTurnTimings({
     items: ReadonlyArray<Readonly<ThreadItem>>;
     isLatestTurnOpen: boolean;
 }>) {
-    const openTurnId = isLatestTurnOpen ? items.findLast((item) => item.turnId)?.turnId : undefined;
-    const turns = getObjectTypedValues(
-        groupArrayBy(
-            items.filter((item) => item.turnId && item.turnId !== openTurnId),
-            (item) => item.turnId,
+    const timings = getOrSetFromMap(turnTimingsByItems, items, () => new Map());
+    return getOrSetFromMap(timings, isLatestTurnOpen, () => {
+        const openTurnId = isLatestTurnOpen
+            ? items.findLast((item) => item.turnId)?.turnId
+            : undefined;
+        const turns = new Map<
+            ThreadItem['turnId'],
             {
-                useRequired: true,
-            },
-        ),
-    );
-    return arrayToObject(turns, (turnItems) => {
-        const startedAt = turnItems.reduce(
-            (earliest, {createdAt}) => Math.min(earliest, createdAt),
-            Number.POSITIVE_INFINITY,
-        );
-        return {
-            key: assertWrap.isDefined(turnItems.at(-1)).id,
-            value: {
-                startedAt,
-                endedAt: turnItems.reduce(
-                    (latest, {updatedAt}) => Math.max(latest, updatedAt),
+                lastItem: Readonly<ThreadItem>;
+                startedAt: number;
+                latestUpdate: number;
+            }
+        >();
+        items.forEach((item) => {
+            if (!item.turnId || item.turnId === openTurnId) {
+                return;
+            }
+            const turn = getOrSetFromMap(turns, item.turnId, () => {
+                return {
+                    lastItem: item,
+                    startedAt: Number.POSITIVE_INFINITY,
+                    latestUpdate: Number.NEGATIVE_INFINITY,
+                };
+            });
+            turn.lastItem = item;
+            turn.startedAt = Math.min(turn.startedAt, item.createdAt);
+            turn.latestUpdate = Math.max(turn.latestUpdate, item.updatedAt);
+        });
+        return arrayToObject(Array.from(turns.values()), ({lastItem, startedAt, latestUpdate}) => {
+            return {
+                key: lastItem.id,
+                value: {
                     startedAt,
-                ),
-            } satisfies TurnTiming,
-        };
+                    endedAt: Math.max(startedAt, latestUpdate),
+                } satisfies TurnTiming,
+            };
+        });
     });
 }
 
@@ -295,19 +387,18 @@ const workSummaries: Record<ThreadItemKind, ((count: number) => string) | undefi
  * ```
  */
 export function summarizeWork(items: ReadonlyArray<Readonly<ThreadItem>>) {
-    const summaries = getObjectTypedEntries(
-        groupArrayBy(items, ({kind}) => kind, {
-            useRequired: true,
-        }),
-    ).flatMap(
+    /** Counting per kind avoids `groupArrayBy` allocating an items array for every kind. */
+    const counts = new Map<ThreadItemKind, number>();
+    items.forEach(({kind}) => {
+        counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    });
+    const summaries = Array.from(
+        counts,
         ([
             kind,
-            group,
-        ]) => {
-            const summarize = workSummaries[kind];
-            return summarize ? [summarize(group.length)] : [];
-        },
-    );
+            count,
+        ]) => workSummaries[kind]?.(count),
+    ).filter(check.isDefined);
     const shown = summaries.slice(0, 2).join(', ');
     return summaries.length > 2 ? `${shown} +${summaries.length - 2} more` : shown;
 }

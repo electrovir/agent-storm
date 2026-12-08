@@ -146,23 +146,22 @@ function scoreMatch({
         fuzzy?: number | undefined;
     }>;
 }>) {
-    if (!value) {
-        return undefined;
+    if (value.length <= query.length) {
+        return value === query ? tiers.exact : undefined;
     }
-    const lengthPenalty = Math.min(64, Math.max(0, value.length - query.length));
-    if (value === query) {
-        return tiers.exact;
-    } else if (value.startsWith(query)) {
-        return tiers.prefix + lengthPenalty;
-    }
-    const boundaryIndex = tiers.boundary == undefined ? -1 : findBoundary(value);
-    if (tiers.boundary != undefined && boundaryIndex !== -1) {
-        return tiers.boundary + (boundaryIndex + 1) * 2 + lengthPenalty;
-    }
+    const lengthPenalty = Math.min(64, value.length - query.length);
     const includesIndex = value.indexOf(query);
-    if (includesIndex !== -1) {
+    if (includesIndex === 0) {
+        return tiers.prefix + lengthPenalty;
+    } else if (includesIndex > 0) {
+        if (tiers.boundary != undefined) {
+            const boundaryIndex = findBoundary(value);
+            if (boundaryIndex !== -1) {
+                return tiers.boundary + (boundaryIndex + 1) * 2 + lengthPenalty;
+            }
+        }
         return tiers.includes + includesIndex * 2 + lengthPenalty;
-    } else if (tiers.fuzzy == undefined) {
+    } else if (tiers.fuzzy == undefined || query.length === 1) {
         return undefined;
     }
     const firstMatch = value.indexOf(query.charAt(0));
@@ -208,46 +207,62 @@ export const composerCommandSigns: Readonly<Record<ComposerCommandKind, string>>
 };
 
 const mentionSigns = getObjectTypedValues(composerCommandSigns);
+const mentionWordPattern = new RegExp(
+    String.raw`(?<!\S)(${mentionSigns.map(escapeStringForRegExp).join('|')})\S*`,
+    'g',
+);
 /** Skips regrouping the same command list by name on every call that splits a message into words. */
 const commandNameIndexes = new WeakMap<
     ReadonlyArray<Readonly<ComposerCommand>>,
     ReadonlyMap<string, ReadonlyArray<Readonly<ComposerCommand>>>
 >();
 
-function scoreCommand(command: Readonly<ComposerCommand>, query: Readonly<MatchQuery>) {
-    const score = Math.min(
-        scoreMatch({
-            value: command.name.toLowerCase(),
-            query,
-            tiers: {
-                exact: 0,
-                prefix: 2,
-                boundary: 4,
-                includes: 6,
-                fuzzy: 100,
-            },
-        }) ?? Infinity,
-        scoreMatch({
-            value: command.description.toLowerCase(),
-            query,
-            tiers: {
-                exact: 20,
-                prefix: 22,
-                boundary: 24,
-                includes: 26,
-            },
-        }) ?? Infinity,
-        scoreMatch({
-            value: describeComposerCommandOrigin(command).toLowerCase(),
-            query,
-            tiers: {
-                exact: 40,
-                prefix: 42,
-                includes: 44,
-            },
-        }) ?? Infinity,
-    );
-    return score === Infinity ? undefined : score;
+function createCommandScorer(text: string) {
+    const query = createMatchQuery(text);
+    if (!query) {
+        return undefined;
+    }
+    const scoresByOrigin = new Map<string, number>();
+    return (command: Readonly<ComposerCommand>) => {
+        const origin = describeComposerCommandOrigin(command);
+        const score = Math.min(
+            scoreMatch({
+                value: command.name.toLowerCase(),
+                query,
+                tiers: {
+                    exact: 0,
+                    prefix: 2,
+                    boundary: 4,
+                    includes: 6,
+                    fuzzy: 100,
+                },
+            }) ?? Infinity,
+            scoreMatch({
+                value: command.description.toLowerCase(),
+                query,
+                tiers: {
+                    exact: 20,
+                    prefix: 22,
+                    boundary: 24,
+                    includes: 26,
+                },
+            }) ?? Infinity,
+            getOrSetFromMap(scoresByOrigin, origin, () => {
+                return (
+                    scoreMatch({
+                        value: origin.toLowerCase(),
+                        query,
+                        tiers: {
+                            exact: 40,
+                            prefix: 42,
+                            includes: 44,
+                        },
+                    }) ?? Infinity
+                );
+            }),
+        );
+        return score === Infinity ? undefined : score;
+    };
 }
 
 /**
@@ -276,7 +291,7 @@ export function listComposerMenuCommands({
     commands: ReadonlyArray<Readonly<ComposerCommand>>;
     trigger: ComposerTrigger;
 }>) {
-    const query = createMatchQuery(trigger.query);
+    const scoreCommand = createCommandScorer(trigger.query);
     const includesCommands = trigger.kind === ComposerCommandKind.Command && !trigger.rangeStart;
     return filterMap(
         commands,
@@ -284,7 +299,7 @@ export function listComposerMenuCommands({
             if (!includesCommands && command.kind !== ComposerCommandKind.Skill) {
                 return undefined;
             }
-            const score = query ? scoreCommand(command, query) : 0;
+            const score = scoreCommand ? scoreCommand(command) : 0;
             return score == undefined
                 ? undefined
                 : {
@@ -381,52 +396,56 @@ export function splitComposerCommandMentions({
             },
         ];
     }
-    const parts = text.split(/(\s+)/).map((part, index) => {
-        const sign = mentionSigns.find((candidate) => part.startsWith(candidate));
-        const command = sign
-            ? getOrSetFromMap(commandNameIndexes, commands, () => {
-                  return Map.groupBy(commands, ({name}) => name);
-              })
-                  .get(part.slice(sign.length))
-                  ?.find(({kind}) => {
-                      return (
-                          kind === ComposerCommandKind.Skill ||
-                          (!index && sign === composerCommandSigns[kind])
-                      );
-                  })
-            : undefined;
-        return {
-            text: part,
+    return Array.from(readComposerMentionParts(text, commands));
+}
+
+function* readComposerMentionParts(
+    text: string,
+    commands: ReadonlyArray<Readonly<ComposerCommand>>,
+) {
+    let plainTextStart = 0;
+    /** Walks the lazy `matchAll` and yields parts, so no array of every word match is built. */
+    for (const {0: word, 1: sign, index} of text.matchAll(mentionWordPattern)) {
+        if (!sign) {
+            continue;
+        }
+        const command = getOrSetFromMap(commandNameIndexes, commands, () => {
+            return Map.groupBy(commands, ({name}) => name);
+        })
+            .get(word.slice(sign.length))
+            ?.find(({kind}) => {
+                return (
+                    kind === ComposerCommandKind.Skill ||
+                    (!index && sign === composerCommandSigns[kind])
+                );
+            });
+        if (!command) {
+            continue;
+        }
+        /**
+         * The message box's highlight layer renders each part as its own text node, and a line
+         * split across many text nodes measures slightly wider than the box's single run. That
+         * wraps the highlights a word early and gives them a scrollbar before the box itself
+         * wraps.
+         */
+        if (index > plainTextStart) {
+            yield {
+                text: text.slice(plainTextStart, index),
+                command: undefined,
+            };
+        }
+        yield {
+            text: word,
             command,
         };
-    });
-
-    /**
-     * The message box's highlight layer renders each part as its own text node, and a line split
-     * across many text nodes measures slightly wider than the box's single run. That wraps the
-     * highlights a word early and gives them a scrollbar before the box itself wraps.
-     */
-    const runStarts = parts.flatMap((part, index) => {
-        return !index || part.command || parts[index - 1]?.command
-            ? [
-                  {
-                      part,
-                      index,
-                  },
-              ]
-            : [];
-    });
-    return runStarts.map(({part, index}, runIndex) => {
-        return part.command
-            ? part
-            : {
-                  text: parts
-                      .slice(index, runStarts[runIndex + 1]?.index ?? parts.length)
-                      .map((runPart) => runPart.text)
-                      .join(''),
-                  command: undefined,
-              };
-    });
+        plainTextStart = index + word.length;
+    }
+    if (plainTextStart < text.length) {
+        yield {
+            text: text.slice(plainTextStart),
+            command: undefined,
+        };
+    }
 }
 
 /**

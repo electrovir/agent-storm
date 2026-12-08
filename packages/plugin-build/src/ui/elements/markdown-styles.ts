@@ -27,49 +27,48 @@ function markWords({
     markupHtml: string;
     marks: ReadonlyArray<Readonly<ChatMarkdownMark>>;
 }>) {
-    return markupHtml.split(/(<[^<>]*>)/).reduce(
-        (result, part, index) => {
-            if (index % 2) {
+    /** Marks are consumed as they match, so scanning stops once none are left. */
+    let remainingMarks = marks;
+    let unmarkedDepth = 0;
+
+    function markWord(word: string) {
+        const mark = remainingMarks.find((entry) => entry.text === word);
+        if (!mark) {
+            return word;
+        }
+        remainingMarks = remainingMarks.filter((entry) => entry !== mark);
+        return `<mark style="background-color: ${mark.color}; box-shadow: 0 0 0 2px ${mark.color};">${word}</mark>`;
+    }
+
+    return markupHtml
+        .split(/(<[^<>]*>)/)
+        .map((part, index) => {
+            if (!remainingMarks.length) {
+                return part;
+            } else if (index % 2) {
                 const unmarkedTag = unmarkedTagPattern.exec(part);
-                return {
-                    ...result,
-                    html: result.html + part,
-                    unmarkedDepth:
-                        result.unmarkedDepth + (unmarkedTag ? (unmarkedTag[1] ? -1 : 1) : 0),
-                };
-            } else if (result.unmarkedDepth) {
-                return {
-                    ...result,
-                    html: result.html + part,
-                };
+                if (unmarkedTag) {
+                    unmarkedDepth += unmarkedTag[1] ? -1 : 1;
+                }
+                return part;
+            } else if (unmarkedDepth) {
+                return part;
             } else {
-                return part.split(/(\s+)/).reduce((wordResult, word) => {
-                    const mark = wordResult.remainingMarks.find((entry) => {
-                        return entry.text === word;
-                    });
-                    return mark
-                        ? {
-                              ...wordResult,
-                              html:
-                                  wordResult.html +
-                                  `<mark style="background-color: ${mark.color}; box-shadow: 0 0 0 2px ${mark.color};">${word}</mark>`,
-                              remainingMarks: wordResult.remainingMarks.filter((entry) => {
-                                  return entry !== mark;
-                              }),
-                          }
-                        : {
-                              ...wordResult,
-                              html: wordResult.html + word,
-                          };
-                }, result);
+                const whitespace = /\s+/g;
+                let marked = '';
+                let offset = 0;
+                while (remainingMarks.length) {
+                    const gap = whitespace.exec(part);
+                    if (!gap) {
+                        return marked + markWord(part.slice(offset));
+                    }
+                    marked += markWord(part.slice(offset, gap.index)) + markWord(gap[0]);
+                    offset = whitespace.lastIndex;
+                }
+                return marked + part.slice(offset);
             }
-        },
-        {
-            html: '',
-            unmarkedDepth: 0,
-            remainingMarks: marks,
-        },
-    ).html;
+        })
+        .join('');
 }
 
 function wrapCodeBlocks(markupHtml: string) {
@@ -351,26 +350,28 @@ export function renderChatMarkdown({
     className,
     isInline,
     hasLineBreaks,
+    hasLocalImages,
     marks,
 }: Readonly<{
     text: string;
     className?: string;
     isInline?: boolean;
     hasLineBreaks?: boolean;
+    /**
+     * Render images whose source is an absolute path by reading that file from the server host.
+     * Only for text the agent wrote: anyone else's text could probe the host's files.
+     */
+    hasLocalImages?: boolean;
     marks?: ReadonlyArray<Readonly<ChatMarkdownMark>> | undefined;
 }>) {
     function renderMarkdownContent() {
         const quotedText = endBlockQuotesAtUnquotedLines(
             hasLineBreaks ? splitTrailingFences(text) : text,
         );
-        const markupHtml = replaceLocalImages(
-            wrapCodeBlocks(
-                micromark(
-                    hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText,
-                    markdownOptions,
-                ),
-            ),
+        const renderedHtml = wrapCodeBlocks(
+            micromark(hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText, markdownOptions),
         );
+        const markupHtml = hasLocalImages ? replaceLocalImages(renderedHtml) : renderedHtml;
         return unsafeHTML(
             marks?.length
                 ? markWords({
@@ -397,6 +398,7 @@ export function renderChatMarkdown({
                 [
                     text,
                     hasLineBreaks,
+                    hasLocalImages,
                     ...(marks?.flatMap(({text: markText, color}) => {
                         return [
                             markText,

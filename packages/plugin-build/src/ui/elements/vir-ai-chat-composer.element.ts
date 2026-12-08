@@ -17,7 +17,6 @@ import {
     html,
     listen,
     nothing,
-    onDomRendered,
     onResize,
 } from 'element-vir';
 import {
@@ -29,6 +28,7 @@ import {
     LucideFlagIcon,
     LucideFolderIcon,
     LucideGitBranchPlusIcon,
+    LucideGitForkIcon,
     LucideLoaderCircleIcon,
     LucidePlusIcon,
     LucideSquareIcon,
@@ -40,6 +40,8 @@ import {
     ViraColorVariant,
     ViraEmphasis,
     ViraIcon,
+    ViraSize,
+    ViraTag,
     viraThemeByKeys,
 } from 'vira';
 import {
@@ -89,6 +91,7 @@ import {VirAiChatPermissions} from './vir-ai-chat-permissions.element.js';
 const sendIcon = createSizedIcon(LucideArrowUpIcon, 16);
 const stopIcon = createSizedIcon(LucideSquareIcon, 12);
 const archiveIcon = createSizedIcon(LucideArchiveIcon, 16);
+const forkIcon = createSizedIcon(LucideGitForkIcon, 16);
 const worktreeIcon = createSizedIcon(LucideGitBranchPlusIcon, 16);
 const attachIcon = createSizedIcon(LucidePlusIcon, 16);
 const priorityIcon = createSizedIcon(LucideFlagIcon, 16);
@@ -159,6 +162,20 @@ function toPathMenuRow(entry: Readonly<ComposerPathEntry>): ComposerMenuRow {
     };
 }
 
+function renderShortcutTooltip(label: string, shortcuts: ReadonlyArray<KeyboardShortcut>) {
+    return guard(
+        [
+            label,
+            shortcuts,
+        ],
+        () => {
+            return tooltip(withShortcutHint(label, shortcuts));
+        },
+    );
+}
+
+const composersWithPendingFooterFit = new WeakSet<HTMLElement>();
+
 /** Footer classes that hide a chip's label, applied in order until the footer controls fit. */
 const footerLabelHidingClasses = [
     'hide-auth-label',
@@ -214,9 +231,10 @@ export type ComposerAttachment = {
  * thread runs and the box is empty, Stop takes the send button's place. With a `questionAction`,
  * the box holds a custom answer and the send button moves through the questions instead. Pasted
  * files are emitted as `filesPicked`, and a long paste as `textPasted`, rather than typed into the
- * box. A `/` or `$` word at the caret opens a menu of `commands` above the box, and asks for them
- * with `commandsRequested`. An `@` word opens a menu of the files and folders in `pathListing`, and
- * asks for the folder it names with `pathsRequested`.
+ * box. Hovering an uploaded paste's card swaps its tag for a button that emits
+ * `attachmentExpanded`. A `/` or `$` word at the caret opens a menu of `commands` above the box,
+ * and asks for them with `commandsRequested`. An `@` word opens a menu of the files and folders in
+ * `pathListing`, and asks for the folder it names with `pathsRequested`.
  */
 export const VirAiChatComposer = defineAppElement<{
     text: string;
@@ -224,10 +242,10 @@ export const VirAiChatComposer = defineAppElement<{
     history: ReadonlyArray<string>;
     placeholder: string;
     isRunning: boolean;
-    /** Disables Send, Stop, and Archive, including their keyboard shortcuts. */
+    /** Disables Send, Stop, Fork, and Archive, including their keyboard shortcuts. */
     isBusy: boolean;
-    /** Shows the archive button beside send. */
-    canArchive: boolean;
+    /** Shows the fork and archive buttons beside send. */
+    hasReply: boolean;
     /** Shows a button beside send that sends the message from a new worktree. */
     canSendInWorktree: boolean;
     /** Shown above the message box. A message with only attachments can still be sent. */
@@ -286,6 +304,7 @@ export const VirAiChatComposer = defineAppElement<{
         worktreeSubmitted: defineElementEvent<string>(),
         stopRequested: defineElementEvent<void>(),
         archiveRequested: defineElementEvent<void>(),
+        forkRequested: defineElementEvent<void>(),
         modelChange: defineElementEvent<ModelSelection>(),
         runtimeModeChange: defineElementEvent<RuntimeMode>(),
         /** Undefined to follow the folder's or global default. */
@@ -295,6 +314,8 @@ export const VirAiChatComposer = defineAppElement<{
         textPasted: defineElementEvent<string>(),
         /** The removed attachment's id. */
         attachmentRemoved: defineElementEvent<string>(),
+        /** An uploaded paste's card asked to put its text back in the message box. */
+        attachmentExpanded: defineElementEvent<Readonly<{id: string; path: string}>>(),
         /** An uploaded attachment was clicked. */
         attachmentOpened: defineElementEvent<Readonly<MessageAttachment>>(),
         /** The command menu opened, so `commands` should be read again. */
@@ -404,14 +425,32 @@ export const VirAiChatComposer = defineAppElement<{
                 ${ViraButton.cssVars['vira-button-border-radius'].name}: 50%;
             }
 
+            & .expand {
+                position: absolute;
+                bottom: 8px;
+                left: 8px;
+                opacity: 0;
+            }
+
             &:hover .remove,
-            &:focus-within .remove {
+            &:focus-within .remove,
+            &:hover .expand,
+            &:focus-within .expand {
                 opacity: 1;
             }
 
+            &.expandable:is(:hover, :focus-within) ${ViraTag} {
+                visibility: hidden;
+            }
+
             @media (hover: none) {
-                & .remove {
+                & .remove,
+                & .expand {
                     opacity: 1;
+                }
+
+                &.expandable ${ViraTag} {
+                    visibility: hidden;
                 }
             }
         }
@@ -622,6 +661,11 @@ export const VirAiChatComposer = defineAppElement<{
             textarea: HTMLTextAreaElement;
             isTop: boolean;
         }>) {
+            const text = textarea.value;
+            const caret = textarea.selectionStart;
+            if (caret === (isTop ? 0 : text.length)) {
+                return true;
+            }
             const measurer = document.createElement('textarea');
             measurer.setAttribute('aria-hidden', 'true');
             measurer.tabIndex = -1;
@@ -642,10 +686,8 @@ export const VirAiChatComposer = defineAppElement<{
                 return measurer.scrollHeight;
             }
 
-            const beforeCaretHeight = measureHeight(
-                textarea.value.slice(0, textarea.selectionStart),
-            );
-            const edgeHeight = measureHeight(isTop ? '' : textarea.value);
+            const beforeCaretHeight = measureHeight(text.slice(0, caret));
+            const edgeHeight = measureHeight(isTop ? '' : text);
             measurer.remove();
             return beforeCaretHeight === edgeHeight;
         }
@@ -664,7 +706,6 @@ export const VirAiChatComposer = defineAppElement<{
             const caret = textarea.selectionStart;
             const nextIndex = (state.historyIndex ?? inputs.history.length) + (isOlder ? -1 : 1);
             if (
-                inputs.questionAction ||
                 nextIndex < 0 ||
                 nextIndex > inputs.history.length ||
                 textarea.selectionEnd !== caret ||
@@ -707,7 +748,9 @@ export const VirAiChatComposer = defineAppElement<{
         }>) {
             /** Up and Down step through history then, which an open menu would take over. */
             const isSteppingHistory = state.historyIndex != undefined;
-            const canOpen = isFocused && !inputs.questionAction && !isSteppingHistory;
+            const shellPrefixLength = measureShellCommandPrefix(text);
+            /** A shell command's paths would open the menu, and it has no commands to complete. */
+            const canOpen = isFocused && !isSteppingHistory && !shellPrefixLength;
             const found = canOpen
                 ? detectComposerMenuTrigger({
                       text,
@@ -716,6 +759,7 @@ export const VirAiChatComposer = defineAppElement<{
                 : undefined;
             const foundTrigger = found && ('trigger' in found ? found.trigger : found.pathTrigger);
             return {
+                shellPrefixLength,
                 trigger: found && 'trigger' in found ? found.trigger : undefined,
                 pathTrigger: found && 'pathTrigger' in found ? found.pathTrigger : undefined,
                 isDismissed:
@@ -723,18 +767,18 @@ export const VirAiChatComposer = defineAppElement<{
             };
         }
 
-        const caretTrigger = findTrigger({
+        const {
+            shellPrefixLength,
+            isDismissed,
+            trigger: commandAtCaret,
+            pathTrigger: pathAtCaret,
+        } = findTrigger({
             text: inputs.text,
             caret: state.caret,
             isFocused: state.isFocused,
         });
-        const shellPrefixLength = inputs.questionAction
-            ? 0
-            : measureShellCommandPrefix(inputs.text);
-        /** A shell command's paths would open the menu, and it has no commands to complete. */
-        const isMenuBlocked = !!shellPrefixLength || caretTrigger.isDismissed;
-        const trigger = isMenuBlocked ? undefined : caretTrigger.trigger;
-        const pathTrigger = isMenuBlocked ? undefined : caretTrigger.pathTrigger;
+        const trigger = isDismissed ? undefined : commandAtCaret;
+        const pathTrigger = isDismissed ? undefined : pathAtCaret;
         const menuTrigger = trigger || pathTrigger;
         const commandMenu =
             trigger && inputs.commands
@@ -972,7 +1016,6 @@ export const VirAiChatComposer = defineAppElement<{
             if (
                 inputs.mcpTarget &&
                 !isInWorktree &&
-                !inputs.questionAction &&
                 !inputs.attachments.length &&
                 detail === '/mcp'
             ) {
@@ -997,8 +1040,19 @@ export const VirAiChatComposer = defineAppElement<{
             );
         }
 
+        function fork() {
+            if (!inputs.hasReply || inputs.isBusy || inputs.isRunning) {
+                return;
+            }
+            dispatch(
+                new events.forkRequested({
+                    detail: undefined,
+                }),
+            );
+        }
+
         function archive() {
-            if (!inputs.canArchive || inputs.isBusy) {
+            if (!inputs.hasReply || inputs.isBusy) {
                 return;
             }
             dispatch(
@@ -1009,27 +1063,56 @@ export const VirAiChatComposer = defineAppElement<{
         }
 
         function renderAttachmentCard(attachment: Readonly<ComposerAttachment>) {
+            const path = attachment.path;
+            const isExpandable = !!path && attachment.textPreview != undefined;
             return html`
                 <div
                     class=${classMap({
                         attachment: true,
                         image: !!attachment.imageUrl,
-                        uploading: !attachment.path,
-                        uploaded: !!attachment.path,
+                        uploading: !path,
+                        uploaded: !!path,
+                        expandable: isExpandable,
                     })}
                     ${tooltip(attachment.name)}
                     ${listen('click', () => {
-                        if (attachment.path) {
+                        if (path) {
                             dispatch(
                                 new events.attachmentOpened({
-                                    detail: toMessageAttachment(attachment.path),
+                                    detail: toMessageAttachment(path),
                                 }),
                             );
                         }
                     })}
                 >
                     ${renderAttachmentCardContent(attachment)}
-                    ${attachment.path
+                    ${isExpandable
+                        ? html`
+                              <${ViraButton.assign({
+                                  text: 'Expand',
+                                  buttonSize: ViraSize.Small,
+                                  color: ViraColorVariant.Neutral,
+                              })}
+                                  class="expand"
+                                  ${listen('click', (event) => {
+                                      /**
+                                       * Keeps the card under the button from opening the
+                                       * attachment.
+                                       */
+                                      event.stopPropagation();
+                                      dispatch(
+                                          new events.attachmentExpanded({
+                                              detail: {
+                                                  id: attachment.id,
+                                                  path,
+                                              },
+                                          }),
+                                      );
+                                  })}
+                              ></${ViraButton}>
+                          `
+                        : nothing}
+                    ${path
                         ? nothing
                         : html`
                               <div class="status">
@@ -1117,6 +1200,24 @@ export const VirAiChatComposer = defineAppElement<{
             /** Gives a trailing newline its own line, as the message box does. */
             ' ',
         ];
+
+        /**
+         * Renders can repeat before the next frame, and the fit reads layout, so it runs once per
+         * frame.
+         */
+        if (!composersWithPendingFooterFit.has(host)) {
+            composersWithPendingFooterFit.add(host);
+            requestAnimationFrame(() => {
+                composersWithPendingFooterFit.delete(host);
+                if (!host.isConnected) {
+                    return;
+                }
+                const footer = host.shadowRoot.querySelector('.footer');
+                if (footer) {
+                    fitFooterLabels(footer);
+                }
+            });
+        }
 
         return html`
             ${menuTrigger
@@ -1207,7 +1308,7 @@ export const VirAiChatComposer = defineAppElement<{
                     <textarea
                         rows="2"
                         data-testid="composer-editor"
-                        aria-label=${inputs.questionAction ? 'Your own answer' : 'Message'}
+                        aria-label="Message"
                         placeholder=${inputs.placeholder}
                         .value=${inputs.text}
                         ${listen('input', (event) => {
@@ -1259,8 +1360,8 @@ export const VirAiChatComposer = defineAppElement<{
                             }
                             const pasted = event.clipboardData.getData('text/plain');
                             if (
-                                pasted.trimEnd().split('\n').length <= maxInlinePasteLines &&
-                                pasted.length < minPastedAttachmentLength
+                                pasted.length < minPastedAttachmentLength &&
+                                pasted.trimEnd().split('\n').length <= maxInlinePasteLines
                             ) {
                                 return;
                             }
@@ -1324,11 +1425,7 @@ export const VirAiChatComposer = defineAppElement<{
                                 event,
                                 shortcuts: inputs.shortcuts.sendInWorktree,
                             });
-                            if (
-                                isWorktreeShortcut &&
-                                inputs.canSendInWorktree &&
-                                !inputs.questionAction
-                            ) {
+                            if (isWorktreeShortcut && inputs.canSendInWorktree) {
                                 event.preventDefault();
                                 submit({
                                     isInWorktree: true,
@@ -1371,7 +1468,6 @@ export const VirAiChatComposer = defineAppElement<{
                     ${onResize(({target}) => {
                         fitFooterLabels(target);
                     })}
-                    ${onDomRendered(fitFooterLabels)}
                 >
                     <div class="controls">
                         <${ViraButton.assign({
@@ -1487,7 +1583,7 @@ export const VirAiChatComposer = defineAppElement<{
                               `}
                     </div>
                     <div class="actions">
-                        ${inputs.canSendInWorktree && !inputs.questionAction && !showsStop
+                        ${inputs.canSendInWorktree && !showsStop
                             ? html`
                                   <${ViraButton.assign({
                                       icon: worktreeIcon,
@@ -1496,11 +1592,9 @@ export const VirAiChatComposer = defineAppElement<{
                                       isDisabled: !canSend,
                                   })}
                                       class="action"
-                                      ${tooltip(
-                                          withShortcutHint(
-                                              'Open a new worktree and send',
-                                              inputs.shortcuts.sendInWorktree,
-                                          ),
+                                      ${renderShortcutTooltip(
+                                          'Open a new worktree and send',
+                                          inputs.shortcuts.sendInWorktree,
                                       )}
                                       aria-label="Open a new worktree and send"
                                       ${listen('click', () => {
@@ -1511,8 +1605,19 @@ export const VirAiChatComposer = defineAppElement<{
                                   ></${ViraButton}>
                               `
                             : nothing}
-                        ${inputs.canArchive
+                        ${inputs.hasReply
                             ? html`
+                                  <${ViraButton.assign({
+                                      icon: forkIcon,
+                                      color: ViraColorVariant.Neutral,
+                                      buttonEmphasis: ViraEmphasis.Subtle,
+                                      isDisabled: inputs.isBusy || inputs.isRunning,
+                                  })}
+                                      class="action"
+                                      ${tooltip('Fork conversation')}
+                                      aria-label="Fork conversation"
+                                      ${listen('click', fork)}
+                                  ></${ViraButton}>
                                   <${ViraButton.assign({
                                       icon: archiveIcon,
                                       color: ViraColorVariant.Neutral,
@@ -1520,11 +1625,9 @@ export const VirAiChatComposer = defineAppElement<{
                                       isDisabled: inputs.isBusy,
                                   })}
                                       class="action"
-                                      ${tooltip(
-                                          withShortcutHint(
-                                              'Archive thread',
-                                              inputs.shortcuts.archive,
-                                          ),
+                                      ${renderShortcutTooltip(
+                                          'Archive thread',
+                                          inputs.shortcuts.archive,
                                       )}
                                       aria-label="Archive thread"
                                       ${listen('click', archive)}
@@ -1539,8 +1642,9 @@ export const VirAiChatComposer = defineAppElement<{
                                       isDisabled: inputs.isBusy,
                                   })}
                                       class="action stop"
-                                      ${tooltip(
-                                          withShortcutHint('Interrupt', inputs.shortcuts.interrupt),
+                                      ${renderShortcutTooltip(
+                                          'Interrupt',
+                                          inputs.shortcuts.interrupt,
                                       )}
                                       aria-label="Stop generation"
                                       ${listen('click', stop)}
@@ -1568,11 +1672,9 @@ export const VirAiChatComposer = defineAppElement<{
                                         isDisabled: !canSend,
                                     })}
                                         class="action"
-                                        ${tooltip(
-                                            withShortcutHint(
-                                                'Submit message',
-                                                inputs.shortcuts.send,
-                                            ),
+                                        ${renderShortcutTooltip(
+                                            'Submit message',
+                                            inputs.shortcuts.send,
                                         )}
                                         aria-label="Submit message"
                                         ${listen('click', () => {

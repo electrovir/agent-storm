@@ -58,8 +58,7 @@ export function toMessageAttachment(path: string): MessageAttachment {
     };
 }
 
-/** Splits off the upload paths the composer appends to a message, one per line, after its text. */
-export function splitMessageAttachments(message: string) {
+function findMessageTextEnd(message: string) {
     /** Walks back from the end instead of splitting, so a large message isn't copied line by line. */
     let textEnd = message.length;
     while (textEnd > 0) {
@@ -69,7 +68,16 @@ export function splitMessageAttachments(message: string) {
         }
         textEnd = lineBreak;
     }
+    return textEnd;
+}
 
+export function stripMessageAttachments(message: string) {
+    return message.slice(0, Math.max(0, findMessageTextEnd(message)));
+}
+
+/** Splits off the upload paths the composer appends to a message, one per line, after its text. */
+export function splitMessageAttachments(message: string) {
+    const textEnd = findMessageTextEnd(message);
     return {
         text: message.slice(0, Math.max(0, textEnd)),
         attachments:

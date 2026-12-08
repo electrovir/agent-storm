@@ -26,30 +26,33 @@ export const diffLineStyles = css`
     }
 `;
 
-/** The number of added and removed lines in a unified diff. */
-export function countDiffLines(diff: string) {
-    const lines = diff.split('\n');
-    return {
-        additions: lines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).length,
-        deletions: lines.filter((line) => line.startsWith('-') && !line.startsWith('---')).length,
-    };
-}
-
 /**
- * A unified diff's lines, colored by whether each was added or removed. Put them in a `diff-block`
- * element: it stops the template's own line breaks between lines from showing.
+ * A unified diff's colored lines and change counts. Put `lines` in a `diff-block` element to hide
+ * the template's line breaks between lines.
  */
 export function renderDiffLines(diff: string) {
-    return diff.split('\n').map((line) => {
+    /** Counting while building the lines avoids a separate filter pass per count over a large diff. */
+    let additions = 0;
+    let deletions = 0;
+    const lines = diff.split('\n').map((line) => {
+        const isAdded = line.startsWith('+') && !line.startsWith('+++');
+        const isRemoved = line.startsWith('-') && !line.startsWith('---');
+        additions += isAdded ? 1 : 0;
+        deletions += isRemoved ? 1 : 0;
         /** Bound as text so formatting the template can't add whitespace to the line. */
         return html`
             <span
                 class="diff-line"
-                ?data-added=${line.startsWith('+') && !line.startsWith('+++')}
-                ?data-removed=${line.startsWith('-') && !line.startsWith('---')}
+                ?data-added=${isAdded}
+                ?data-removed=${isRemoved}
                 ?data-hunk=${line.startsWith('@@')}
                 .textContent=${line}
             ></span>
         `;
     });
+    return {
+        lines,
+        additions,
+        deletions,
+    };
 }

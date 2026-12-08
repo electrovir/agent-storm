@@ -31,7 +31,9 @@ describe(readPathEntries.name, () => {
             const entries = await readPathEntries({
                 cwd: join(root, 'repo', 'src'),
                 folder: '../',
-                rootFolder: root,
+                allowedFolders: [
+                    root,
+                ],
             });
 
             assert.deepEquals(
@@ -66,12 +68,16 @@ describe(readPathEntries.name, () => {
                     await readPathEntries({
                         cwd: root,
                         folder: 'missing/',
-                        rootFolder: root,
+                        allowedFolders: [
+                            root,
+                        ],
                     }),
                     await readPathEntries({
                         cwd: root,
                         folder: 'file.txt/',
-                        rootFolder: root,
+                        allowedFolders: [
+                            root,
+                        ],
                     }),
                 ],
                 [
@@ -82,35 +88,39 @@ describe(readPathEntries.name, () => {
         });
     });
 
-    it('is empty above both rootFolder and cwd, but lists cwd outside rootFolder', async () => {
+    it('is empty outside every allowed folder', async () => {
         await withFolder(async (root) => {
             await mkdir(join(root, 'repos', 'app'), {
                 recursive: true,
             });
             await mkdir(join(root, 'elsewhere'));
             await writeFile(join(root, 'elsewhere', 'notes.md'), '');
-            const rootFolder = join(root, 'repos');
+            const cwd = join(root, 'repos', 'app');
+            const allowedFolders = [
+                join(root, 'repos'),
+                join(root, 'elsewhere'),
+            ];
             assert.deepEquals(
                 [
                     await readPathEntries({
-                        cwd: join(root, 'repos', 'app'),
+                        cwd,
                         folder: '../',
-                        rootFolder,
+                        allowedFolders,
                     }),
                     await readPathEntries({
-                        cwd: join(root, 'repos', 'app'),
+                        cwd,
                         folder: '../../',
-                        rootFolder,
+                        allowedFolders,
                     }),
                     await readPathEntries({
-                        cwd: join(root, 'repos', 'app'),
+                        cwd,
                         folder: `${root}/`,
-                        rootFolder,
+                        allowedFolders,
                     }),
                     await readPathEntries({
-                        cwd: join(root, 'elsewhere'),
-                        folder: '',
-                        rootFolder,
+                        cwd,
+                        folder: '../../elsewhere/',
+                        allowedFolders,
                     }),
                 ],
                 [

@@ -21,10 +21,22 @@ describe(splitTrailingFences.name, () => {
             'Fences look like ```\n\nHere is code:\n```js\nx\n```',
         );
     });
+    it('moves a trailing fence after an explicit code block closes', () => {
+        assert.strictEquals(
+            splitTrailingFences('Keep this ```\n```js\nfirst\n```\nThen this ~~~\nsecond\n~~~~'),
+            'Keep this ```\n```js\nfirst\n```\nThen this\n~~~\nsecond\n~~~~',
+        );
+    });
     it('leaves text inside an existing code block alone', () => {
         assert.strictEquals(
             splitTrailingFences('```\ninside text ```\n```\nafter'),
             '```\ninside text ```\n```\nafter',
+        );
+    });
+    it('keeps a block open across a fence of the other kind', () => {
+        assert.strictEquals(
+            splitTrailingFences('````ts\n~~~~\ninside: ````\n`````\nAfter: ~~~\ntext\n~~~~'),
+            '````ts\n~~~~\ninside: ````\n`````\nAfter:\n~~~\ntext\n~~~~',
         );
     });
 });

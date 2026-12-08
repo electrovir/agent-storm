@@ -207,7 +207,7 @@ export const VirAiChatApproval = defineAppElement<{
                     tabindex="0"
                 >
                     ${inputs.request.kind === ApprovalKind.FileChange
-                        ? renderDiffLines(detail)
+                        ? renderDiffLines(detail).lines
                         : html`
                               <span class="detail-text">${detail}</span>
                           `}

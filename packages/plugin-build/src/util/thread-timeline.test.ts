@@ -65,7 +65,7 @@ function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
 }
 
 describe(groupThreadsByRepo.name, () => {
-    it('orders threads by latest user message, repos by latest activity, and keeps unlisted repos', () => {
+    it('orders threads by latest user message and appends unlisted repos', () => {
         const groups = groupThreadsByRepo({
             repos: [
                 {
@@ -101,25 +101,29 @@ describe(groupThreadsByRepo.name, () => {
                 return {
                     name: group.repo.name,
                     threadIds: group.threads.map((thread) => thread.id),
+                    latestThreadUpdate: group.latestThreadUpdate,
                 };
             }),
             [
+                {
+                    name: 'empty',
+                    threadIds: [],
+                    latestThreadUpdate: 0,
+                },
                 {
                     name: 'app',
                     threadIds: [
                         'new',
                         'old',
                     ],
+                    latestThreadUpdate: 3,
                 },
                 {
                     name: 'gone',
                     threadIds: [
                         'other',
                     ],
-                },
-                {
-                    name: 'empty',
-                    threadIds: [],
+                    latestThreadUpdate: 2,
                 },
             ],
         );
@@ -148,6 +152,7 @@ describe(groupThreadsByRepo.name, () => {
                         name: '',
                     },
                     threads,
+                    latestThreadUpdate: 0,
                 },
             ],
         );
@@ -238,7 +243,7 @@ describe(applyItemDelta.name, () => {
                     itemId: 'a',
                     delta: 'lo',
                 },
-            ).map((item) => item.text),
+            ).items.map((item) => item.text),
             [
                 'Hello',
                 'x',
@@ -256,7 +261,7 @@ describe(applyItemDelta.name, () => {
             applyItemDelta(items, {
                 itemId: 'missing',
                 delta: 'text',
-            }),
+            }).items,
             items,
         );
     });
@@ -320,12 +325,25 @@ describe(buildTimeline.name, () => {
         );
     });
 
-    it('reuses unchanged rows when another item receives a delta', () => {
+    it('reuses row groupings when text streams', () => {
+        const reads = {
+            kind: 0,
+        };
         const items = [
-            createItem({
-                id: 'think',
-                kind: ThreadItemKind.Reasoning,
-            }),
+            new Proxy(
+                createItem({
+                    id: 'think',
+                    kind: ThreadItemKind.Reasoning,
+                }),
+                {
+                    get(target, key, receiver) {
+                        if (key === 'kind') {
+                            reads.kind++;
+                        }
+                        return Reflect.get(target, key, receiver);
+                    },
+                },
+            ),
             createItem({
                 id: 'run',
                 text: 'Running',
@@ -340,16 +358,17 @@ describe(buildTimeline.name, () => {
             applyItemDelta(items, {
                 itemId: 'reply',
                 delta: 'Answer',
-            }),
+            }).items,
         );
         const afterWorkDelta = buildTimeline(
             applyItemDelta(items, {
                 itemId: 'run',
                 delta: ' checks',
-            }),
+            }).items,
         );
         assert.strictEquals(afterReplyDelta[0], assertWrap.isDefined(original[0]));
         assert.strictEquals(afterWorkDelta[1], assertWrap.isDefined(original[1]));
+        assert.strictEquals(reads.kind, 1);
         assert.deepEquals(
             {
                 work: afterWorkDelta[0]?.items.map(({text}) => text),
@@ -486,6 +505,43 @@ describe(findTurnTimings.name, () => {
                     endedAt: 9000,
                 },
             },
+        );
+    });
+
+    it('reuses timings for streamed text and reads saved timestamps again', () => {
+        const lastItem = assertWrap.isDefined(items.at(-1));
+        const timings = findTurnTimings({
+            items,
+            isLatestTurnOpen: false,
+        });
+        const streamed = applyItemDelta(items, {
+            itemId: lastItem.id,
+            delta: 'More of the reply.',
+        });
+        assert.strictEquals(
+            findTurnTimings({
+                items: streamed.items,
+                isLatestTurnOpen: false,
+            }),
+            timings,
+        );
+
+        const updatedAt = 30_000;
+        const saved = upsertItems({
+            items: streamed.items,
+            changedItems: [
+                {
+                    ...lastItem,
+                    updatedAt,
+                },
+            ],
+        });
+        assert.strictEquals(
+            findTurnTimings({
+                items: saved,
+                isLatestTurnOpen: false,
+            })[lastItem.id]?.endedAt,
+            updatedAt,
         );
     });
 

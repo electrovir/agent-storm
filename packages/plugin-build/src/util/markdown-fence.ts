@@ -11,20 +11,27 @@ export function mapOutsideCodeBlocks(text: string, transform: (part: string) => 
 
 const openingFencePattern = /^ {0,3}(`{3,}|~{3,})/;
 
+function countTrailingFenceCharacters(line: string) {
+    const fenceCharacter = line.at(-1);
+    if (fenceCharacter !== '`' && fenceCharacter !== '~') {
+        return 0;
+    }
+    let fenceStart = line.length - 1;
+    while (fenceStart > 0 && line[fenceStart - 1] === fenceCharacter) {
+        fenceStart--;
+    }
+    return line.length - fenceStart;
+}
+
 /** Splits a line that ends in a fence of three or more into its text and that fence. */
 function matchTrailingFence(line: string) {
     const trimmed = line.trimEnd();
-    const fenceCharacter = trimmed.at(-1);
-    if (fenceCharacter !== '`' && fenceCharacter !== '~') {
+    const fenceLength = countTrailingFenceCharacters(trimmed);
+    if (fenceLength < 3) {
         return undefined;
     }
-    const characters = Array.from(trimmed);
-    const fenceLength =
-        characters.length -
-        characters.findLastIndex((character) => character !== fenceCharacter) -
-        1;
     const leadingText = trimmed.slice(0, trimmed.length - fenceLength).trimEnd();
-    return leadingText && fenceLength >= 3
+    return leadingText
         ? {
               leadingText,
               trailingFence: trimmed.slice(-fenceLength),
@@ -34,7 +41,11 @@ function matchTrailingFence(line: string) {
 
 function isClosingFence({line, fence}: Readonly<{line: string; fence: string}>) {
     const trimmed = line.trim();
-    return trimmed.length >= fence.length && trimmed === fence[0]?.repeat(trimmed.length);
+    return (
+        trimmed.length >= fence.length &&
+        trimmed[0] === fence[0] &&
+        countTrailingFenceCharacters(trimmed) === trimmed.length
+    );
 }
 
 /**
@@ -44,67 +55,57 @@ function isClosingFence({line, fence}: Readonly<{line: string; fence: string}>) 
  */
 export function splitTrailingFences(text: string) {
     const lines = text.split('\n');
+    /**
+     * Closure state instead of a reducer keeps this linear for a large pasted message: a reducer
+     * would copy the lines array per line.
+     */
+    let openFence: string | undefined;
+    /**
+     * The next opening-fence line, kept so each trailing-fence candidate doesn't scan the rest
+     * again.
+     */
+    let nextFenceIndex = 0;
     return lines
-        .reduce<{lines: string[]; openFence: string | undefined}>(
-            (state, line, index) => {
-                if (state.openFence) {
-                    return {
-                        lines: [
-                            ...state.lines,
-                            line,
-                        ],
-                        openFence: isClosingFence({
-                            line,
-                            fence: state.openFence,
-                        })
-                            ? undefined
-                            : state.openFence,
-                    };
-                }
-                const openingFence = line.match(openingFencePattern)?.[1];
-                if (openingFence) {
-                    return {
-                        lines: [
-                            ...state.lines,
-                            line,
-                        ],
-                        openFence: openingFence,
-                    };
-                }
-                const {leadingText, trailingFence} = matchTrailingFence(line) || {};
-                const isTrailingOpener =
-                    !!leadingText &&
-                    !!trailingFence &&
-                    !leadingText.includes(trailingFence.slice(0, 3)) &&
+        .map((line, index) => {
+            if (openFence) {
+                if (
                     isClosingFence({
-                        /** A later fence line that isn't a bare closer opens a block of its own. */
-                        line:
-                            lines
-                                .slice(index + 1)
-                                .find((laterLine) => openingFencePattern.test(laterLine)) || '',
-                        fence: trailingFence,
-                    });
-                return isTrailingOpener
-                    ? {
-                          lines: [
-                              ...state.lines,
-                              leadingText,
-                              trailingFence,
-                          ],
-                          openFence: trailingFence,
-                      }
-                    : {
-                          lines: [
-                              ...state.lines,
-                              line,
-                          ],
-                          openFence: undefined,
-                      };
-            },
-            {
-                lines: [],
-                openFence: undefined,
-            },
-        )
-        .lines.join('\n');
+                        line,
+                        fence: openFence,
+                    })
+                ) {
+                    openFence = undefined;
+                }
+                return line;
+            }
+            const openingFence = line.match(openingFencePattern)?.[1];
+            if (openingFence) {
+                openFence = openingFence;
+                return line;
+            }
+            const trailing = matchTrailingFence(line);
+            if (!trailing || trailing.leadingText.includes(trailing.trailingFence.slice(0, 3))) {
+                return line;
+            } else if (nextFenceIndex <= index) {
+                nextFenceIndex = index + 1;
+                while (
+                    nextFenceIndex < lines.length &&
+                    !openingFencePattern.test(lines[nextFenceIndex] || '')
+                ) {
+                    nextFenceIndex++;
+                }
+            }
+            if (
+                isClosingFence({
+                    /** A later fence line that isn't a bare closer opens a block of its own. */
+                    line: lines[nextFenceIndex] || '',
+                    fence: trailing.trailingFence,
+                })
+            ) {
+                openFence = trailing.trailingFence;
+                return `${trailing.leadingText}\n${trailing.trailingFence}`;
+            }
+            return line;
+        })
+        .join('\n');
 }

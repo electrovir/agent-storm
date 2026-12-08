@@ -1,7 +1,7 @@
 import {check} from '@augment-vir/assert';
 import {createArray, filterMap, getOrSetFromMap} from '@augment-vir/common';
 import {ThreadItemKind, type ThreadItem} from '../build-api.js';
-import {splitMessageAttachments} from './message-attachments.js';
+import {stripMessageAttachments} from './message-attachments.js';
 
 /** The hover preview shows a few lines, so longer text is cut before it is parsed. */
 const maxPreviewSourceLength = 1500;
@@ -76,7 +76,7 @@ export function buildMinimapTurns(items: ReadonlyArray<Readonly<ThreadItem>>) {
             userText: previousTurn
                 ? previousTurn.userText
                 : userItem
-                  ? clipMinimapPreview(splitMessageAttachments(userItem.text).text)
+                  ? clipMinimapPreview(stripMessageAttachments(userItem.text))
                   : '',
             replyText,
         };
@@ -118,8 +118,22 @@ export function getMinimapViewport({
     contentBottom: number;
     jumpOffset: number;
 }>) {
+    function readTurnBottom(index: number) {
+        return entries[index + 1]?.getBoundingClientRect().top ?? contentBottom;
+    }
+
+    /**
+     * The search's last probe that returns false is `firstVisible`, so its bottom is kept to save
+     * another layout read.
+     */
+    let firstVisibleBottom = contentBottom;
     const firstVisible = findTurnBoundary(entries.length, (index) => {
-        return (entries[index + 1]?.getBoundingClientRect().top ?? contentBottom) <= view.top;
+        const bottom = readTurnBottom(index);
+        if (bottom <= view.top) {
+            return true;
+        }
+        firstVisibleBottom = bottom;
+        return false;
     });
     const afterVisible = findTurnBoundary(entries.length, (index) => {
         return (entries[index]?.getBoundingClientRect().top ?? contentBottom) < view.bottom;
@@ -128,8 +142,7 @@ export function getMinimapViewport({
         return entries[firstVisible + offset]?.dataset.turnId || '';
     });
     const currentIndex = inViewIds.findIndex((_id, index) => {
-        const turnBottom =
-            entries[firstVisible + index + 1]?.getBoundingClientRect().top ?? contentBottom;
+        const turnBottom = index ? readTurnBottom(firstVisible + index) : firstVisibleBottom;
         return turnBottom > view.top + jumpOffset;
     });
     return {

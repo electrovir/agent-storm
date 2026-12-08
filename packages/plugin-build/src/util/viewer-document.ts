@@ -49,7 +49,7 @@ export function buildMarkdownDocument(markdown: string) {
         '<!doctype html><meta charset="utf-8"><base target="_blank">',
         '<style>',
         ':root{color-scheme:light dark}',
-        'body{font:14px/1.5 system-ui,sans-serif;max-width:800px;margin:0 auto;padding:16px}',
+        'body{font:14px/1.5 system-ui,sans-serif;margin:0;padding:16px}',
         'img{max-width:100%}',
         'pre,code{font-family:ui-monospace,monospace;font-size:13px}',
         'pre{overflow:auto;padding:12px;border-radius:6px;background:rgba(128,128,128,0.15)}',

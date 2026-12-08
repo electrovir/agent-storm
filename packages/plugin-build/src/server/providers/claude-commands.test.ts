@@ -206,21 +206,33 @@ describe(dispatchClaudeSkillMentions.name, () => {
         'deploy',
     ];
 
-    it('starts the last block with the last mention', () => {
-        assert.deepEquals(
+    it('leaves mentions after the start of the message as plain text', () => {
+        assert.strictEquals(
             dispatchClaudeSkillMentions({
-                text: 'use $review then $deploy to prod',
+                text: 'you ran $review wrong, then $deploy too',
                 commandNames,
                 mentionsFrom: 0,
+            }),
+            'you ran /review wrong, then /deploy too',
+        );
+    });
+
+    it('runs a mention that opens the user text after earlier context', () => {
+        const context = 'Earlier messages.\n\n';
+        assert.deepEquals(
+            dispatchClaudeSkillMentions({
+                text: `${context} $review then $deploy`,
+                commandNames,
+                mentionsFrom: context.length,
             }),
             [
                 {
                     type: 'text',
-                    text: 'use /review then /deploy to prod',
+                    text: 'Earlier messages.',
                 },
                 {
                     type: 'text',
-                    text: '/deploy to prod',
+                    text: '/review then /deploy',
                 },
             ],
         );

@@ -1,3 +1,4 @@
+// cspell:word pingdotgg
 import {type SlashCommand} from '@anthropic-ai/claude-agent-sdk';
 import {getObjectTypedEntries, removeDuplicates} from '@augment-vir/common';
 import {access, readdir, readFile} from 'node:fs/promises';
@@ -295,12 +296,29 @@ export function hasSkillMention(text: string) {
 }
 
 /**
- * Rewrites the `$name` mentions of `commandNames` in `text` into the content Claude Code expands
- * them from, or returns `text` unchanged when it has none. Claude Code expands a skill only when
- * `/name` starts a text block, and only one per message, so the last mention starts the final
- * block, which carries everything after it as the skill's arguments. Earlier mentions become
- * `/name` in plain text in a block before it. Mentions before `mentionsFrom` stay as typed. Ported
- * from T3 Code's `ClaudeSkillDispatch.ts`.
+ * Rewrites the `$name` mentions of `commandNames` in `text` as `/name`, or returns `text` unchanged
+ * when it has none. Claude Code runs a skill only when `/name` starts a text block, so only a
+ * mention that opens the user's text at `mentionsFrom` gets its own block and runs, with everything
+ * after it as the skill's arguments. A mention anywhere else only refers to the skill, so it stays
+ * plain text. Mentions before `mentionsFrom` stay as typed. Ported from T3 Code's
+ * `ClaudeSkillDispatch.ts` (`pingdotgg/t3code`), used under its MIT license:
+ *
+ * Copyright (c) 2026 T3 Tools Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ * associated documentation files (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ * sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or
+ * substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ * NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 export function dispatchClaudeSkillMentions({
     text,
@@ -331,34 +349,35 @@ export function dispatchClaudeSkillMentions({
               ]
             : [];
     });
-    const last = mentions.at(-1);
-    if (!last) {
+    const first = mentions[0];
+    if (!first) {
         return text;
     }
-    const withSlashes = mentions
-        .reduce(
-            (accumulated, mention) => {
-                return {
-                    text: `${accumulated.text}${text.slice(accumulated.cursor, mention.start)}/${mention.name}`,
-                    cursor: mention.end,
-                };
-            },
-            {
-                text: '',
-                cursor: 0,
-            },
-        )
-        .text.concat(text.slice(last.end))
-        .trimEnd();
+    const rewritten = mentions.reduce(
+        (accumulated, mention) => {
+            return {
+                text: `${accumulated.text}${text.slice(accumulated.cursor, mention.start)}/${mention.name}`,
+                cursor: mention.end,
+            };
+        },
+        {
+            text: '',
+            cursor: 0,
+        },
+    );
+    const withSlashes = `${rewritten.text}${text.slice(rewritten.cursor)}`.trimEnd();
+    if (text.slice(mentionsFrom, first.start).trim()) {
+        return withSlashes;
+    }
     const commandBlock = {
         type: 'text' as const,
-        text: `/${last.name}${text.slice(last.end)}`.trimEnd(),
+        text: withSlashes.slice(first.start),
     };
-    return text.slice(0, last.start).trim()
+    return text.slice(0, first.start).trim()
         ? [
               {
                   type: 'text',
-                  text: withSlashes,
+                  text: text.slice(0, first.start).trimEnd(),
               },
               commandBlock,
           ]

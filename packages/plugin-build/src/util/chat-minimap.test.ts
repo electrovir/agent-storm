@@ -98,7 +98,7 @@ describe(buildMinimapTurns.name, () => {
             applyItemDelta(items, {
                 itemId: 'assistant-reply',
                 delta: ' passes.',
-            }),
+            }).items,
         );
 
         assert.deepEquals(
