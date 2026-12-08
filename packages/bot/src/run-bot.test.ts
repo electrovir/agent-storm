@@ -204,6 +204,57 @@ describe(runBotOnce.name, () => {
             `finish: ${BotRunResult.Succeeded}`,
         ]);
     });
+    it('keeps running passes after a setup throws while an AI run is going', async () => {
+        const {host, calls} = createStubHost();
+        const result = await runBotOnce({
+            botName: 'flaky',
+            bot: {
+                ...baseBot,
+                async execute({run}) {
+                    if (run.pass === 1) {
+                        throw new Error('nope');
+                    }
+                    await run.report(`pass ${run.pass} after ${run.aiStatus}`);
+                    return run.pass
+                        ? undefined
+                        : {
+                              prompt: 'long',
+                          };
+                },
+            },
+            args: {},
+            host: {
+                ...host,
+                async runAi() {
+                    await wait({
+                        milliseconds: 100,
+                    });
+                    return BotAiRunStatus.Finished;
+                },
+                finishRun({result, error}) {
+                    calls.push(`finish: ${result} ${error}`);
+                    return Promise.resolve();
+                },
+            },
+            interval: {
+                milliseconds: 70,
+            },
+        });
+        assert.deepEquals(
+            {
+                result,
+                calls,
+            },
+            {
+                result: BotRunResult.Failed,
+                calls: [
+                    'report: pass 0 after undefined',
+                    `report: pass 2 after ${BotAiRunStatus.Finished}`,
+                    `finish: ${BotRunResult.Failed} nope`,
+                ],
+            },
+        );
+    });
     it('records a run with no reports and no AI as nothing to do', async () => {
         const {host, calls} = createStubHost();
         const result = await runBotOnce({

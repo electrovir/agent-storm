@@ -52,8 +52,8 @@ function startTimer(milliseconds: number) {
  * lanes), and a follow-up setup pass each time one of them ends, so the AI's result can be acted
  * on. With an `interval`, the setup also runs again each interval while AI runs are still going.
  * The run ends once no AI run is going after a pass. Reports how the run ended to `host`. A failed
- * AI run fails the whole run, even though the follow-up passes still run. An AI run stopped at one
- * of the bot's limits doesn't.
+ * AI run, or a setup that throws, fails the whole run, even though the follow-up passes still run
+ * while AI runs are going. An AI run stopped at one of the bot's limits doesn't.
  *
  * @category Internal
  * @returns How the run ended.
@@ -210,28 +210,46 @@ export async function runBotOnce({
         });
     }
 
-    /** Runs passes until no AI run is going. */
+    /**
+     * Runs passes until no AI run is going.
+     *
+     * @returns The error of the last pass that threw while AI runs were going.
+     */
     async function runPasses() {
         const progress: {
             pass: number;
             ended: EndedLane | undefined;
             intervalPassAt: number;
+            passError: string | undefined;
         } = {
             pass: 0,
             ended: undefined,
             intervalPassAt: Date.now(),
+            passError: undefined,
         };
         for (;;) {
-            startLanes(
-                await readExecutes({
-                    pass: progress.pass,
-                    aiStatus: progress.ended?.status,
-                    aiLane: progress.ended?.lane,
-                }),
-            );
+            try {
+                startLanes(
+                    await readExecutes({
+                        pass: progress.pass,
+                        aiStatus: progress.ended?.status,
+                        aiLane: progress.ended?.lane,
+                    }),
+                );
+            } catch (error) {
+                /**
+                 * The AI runs still going need the later passes to act on their results, and the
+                 * next run can't start until they end.
+                 */
+                if (!runningLanes.size) {
+                    throw error;
+                }
+                progress.passError = extractErrorMessage(error);
+                log.error(`Bot '${botName}' pass ${progress.pass} failed: ${progress.passError}`);
+            }
             progress.pass++;
             if (!runningLanes.size) {
-                return;
+                return progress.passError;
             }
             const timer =
                 intervalMilliseconds == undefined
@@ -257,11 +275,11 @@ export async function runBotOnce({
     }
 
     try {
-        await runPasses();
-        if (counts.failedAiRuns) {
+        const passError = await runPasses();
+        if (passError || counts.failedAiRuns) {
             await host.finishRun({
                 result: BotRunResult.Failed,
-                error: 'An AI run failed.',
+                error: passError || 'An AI run failed.',
             });
             return BotRunResult.Failed;
         }
