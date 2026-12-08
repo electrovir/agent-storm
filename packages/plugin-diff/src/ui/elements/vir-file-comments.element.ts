@@ -27,7 +27,7 @@ const deleteCommentIcon = createSizedIcon(LucideTrashIcon, 12);
  */
 export const VirFileComments = defineAppElement<{
     path: string;
-    /** Whole-file comments on `path` only. */
+    /** Review comments on `path`, including comments attached to a line. */
     comments: ReadonlyArray<ReviewComment>;
 }>()({
     tagName: 'vir-file-comments',
@@ -70,8 +70,9 @@ export const VirFileComments = defineAppElement<{
         }
     `,
     render({inputs, dispatch, events}) {
+        const wholeFileComments = inputs.comments.filter((comment) => !comment.line);
         return html`
-            ${inputs.comments.map((comment) => {
+            ${wholeFileComments.map((comment) => {
                 return html`
                     <div class="comment">
                         <div class="comment-body">${comment.body}</div>

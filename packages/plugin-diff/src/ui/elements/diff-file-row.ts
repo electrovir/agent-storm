@@ -37,7 +37,7 @@ export const sideLabels: Readonly<Record<GitDiffSide, string>> = {
     [GitDiffSide.PullRequest]: 'Pull request',
 };
 
-/** A path's final segment, which is all the file rows show — the full path is their `title`. */
+/** A path's final segment. */
 export function basename(path: string) {
     const parts = extractExtension(path);
     return `${parts.basename}${parts.extension}`;
@@ -56,8 +56,8 @@ export function reviewButtonTitle({
 }
 
 /**
- * One file's icon and name, shared by the desktop file list and the mobile dropdown. Follow it with
- * {@link fileRowBadge}. The full path is still reachable: it's the row's `title`. Style both with
+ * One file's icon, name, and dimmed folder path (like VS Code's SCM list), shared by the desktop
+ * file list and the mobile dropdown. Follow it with {@link fileRowBadge}. Style both with
  * {@link fileRowStyles}.
  */
 export function fileRowContents(file: Readonly<GitDiffFile>) {
@@ -66,6 +66,7 @@ export function fileRowContents(file: Readonly<GitDiffFile>) {
         <span class="file-basename" ?data-deleted=${file.change === GitFileChange.Deleted}>
             ${basename(file.path)}
         </span>
+        <span class="file-folder">${extractExtension(file.path).dirname.replace(/\/$/, '')}</span>
     `;
 }
 
@@ -85,7 +86,6 @@ export function fileRowBadge(file: Readonly<GitDiffFile>) {
 
 export const fileRowStyles = css`
     .file-basename {
-        flex-grow: 1;
         min-width: 0;
         overflow: hidden;
         white-space: nowrap;
@@ -94,6 +94,22 @@ export const fileRowStyles = css`
         &[data-deleted] {
             text-decoration: line-through;
         }
+    }
+
+    /*
+     * Always rendered, even empty for a root-level file, because it is what pushes the badge to
+     * the row's right edge. The zero basis gives it only the width the file name leaves over, so
+     * it vanishes before the name starts to truncate.
+     */
+    .file-folder {
+        flex-grow: 1;
+        flex-basis: 0;
+        min-width: 0;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        font-size: 0.9em;
+        color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
     }
 
     /*

@@ -111,11 +111,18 @@ function selectedChunksInRange({
     from: number;
     to: number;
 }>) {
-    const selectedLines = selectionLineRange({
-        text: newText,
-        from,
-        to,
-    });
+    /**
+     * An empty range is a right-click with nothing selected, which acts on the chunk under the
+     * pointer as a whole — the same thing the hover button does.
+     */
+    const selectedLines =
+        from === to
+            ? undefined
+            : selectionLineRange({
+                  text: newText,
+                  from,
+                  to,
+              });
     return chunks
         .filter((chunk) => {
             if (chunk.fromB === chunk.toB) {
@@ -126,28 +133,31 @@ function selectedChunksInRange({
                 : chunk.fromB < to && chunk.toB > from;
         })
         .map((chunk) => {
-            const chunkLines = toLineRange({
-                text: newText,
-                from: chunk.fromB,
-                to: chunk.toB,
-            });
-            const oldLines = toLineRange({
-                text: oldText,
-                from: chunk.fromA,
-                to: chunk.toA,
-            });
-            const narrowed = {
-                from: Math.max(chunkLines.from, selectedLines.from),
-                to: Math.min(chunkLines.to, selectedLines.to),
-            };
-            /**
-             * An empty range is a right-click with nothing selected, which acts on the chunk under
-             * the pointer as a whole — the same thing the hover button does.
-             */
-            const isNarrowable = from !== to && oldLines.from === oldLines.to;
+            if (selectedLines) {
+                const oldLines = toLineRange({
+                    text: oldText,
+                    from: chunk.fromA,
+                    to: chunk.toA,
+                });
+                if (oldLines.from === oldLines.to) {
+                    const chunkLines = toLineRange({
+                        text: newText,
+                        from: chunk.fromB,
+                        to: chunk.toB,
+                    });
+                    const narrowed = {
+                        from: Math.max(chunkLines.from, selectedLines.from),
+                        to: Math.min(chunkLines.to, selectedLines.to),
+                    };
+                    return {
+                        chunk,
+                        newLines: narrowed.to > narrowed.from ? narrowed : undefined,
+                    };
+                }
+            }
             return {
                 chunk,
-                newLines: isNarrowable && narrowed.to > narrowed.from ? narrowed : undefined,
+                newLines: undefined,
             };
         });
 }

@@ -175,6 +175,20 @@ export type DiffPaneContext = Readonly<{
     updateState: (newState: Partial<DiffPaneState>) => void;
 }>;
 
+function retainAvailableMarks({
+    markedValues,
+    availableValues,
+}: Readonly<{
+    markedValues: DiffPaneState['markedValues'];
+    availableValues: ReadonlyArray<string>;
+}>) {
+    const availableSet = markedValues.length > 1 ? new Set(availableValues) : undefined;
+    function isAvailable(value: string) {
+        return availableSet?.has(value) ?? availableValues.includes(value);
+    }
+    return markedValues.every(isAvailable) ? markedValues : markedValues.filter(isAvailable);
+}
+
 /**
  * The diff pane's reads, index writes, and navigation, in the same shape as the element's render
  * closures so async work still sees the live `state` and `inputs` after every await.
@@ -215,8 +229,6 @@ export function createDiffPaneController({
         const selectedValue = values
             ? reselectValue(state.selectedValue, values)
             : state.selectedValue;
-        const availableValues =
-            values && state.markedValues.length > 1 ? new Set(values) : undefined;
         updateState({
             status,
             statusError: undefined,
@@ -226,11 +238,13 @@ export function createDiffPaneController({
              * under its old value, and keeping it marked would aim the next bulk click at a file
              * the user can no longer see.
              */
-            markedValues: values
-                ? state.markedValues.filter((value) => {
-                      return availableValues?.has(value) ?? values.includes(value);
-                  })
-                : state.markedValues,
+            markedValues:
+                values && state.markedValues.length
+                    ? retainAvailableMarks({
+                          markedValues: state.markedValues,
+                          availableValues: values,
+                      })
+                    : state.markedValues,
         });
         /**
          * Every path to a new selection ends here, so this one write covers them all — including
@@ -289,10 +303,18 @@ export function createDiffPaneController({
                 });
                 return;
             }
-            const shownStatus = withFilesMoved(
-                statusRead.status,
-                state.pendingMoves.flatMap((move) => (move.folder === folder ? move.targets : [])),
-            );
+            const nextStatus = state.pendingMoves.length
+                ? withFilesMoved(
+                      statusRead.status,
+                      state.pendingMoves.flatMap((move) => {
+                          return move.folder === folder ? move.targets : [];
+                      }),
+                  )
+                : statusRead.status;
+            const shownStatus =
+                state.status && check.deepEquals(state.status, nextStatus)
+                    ? state.status
+                    : nextStatus;
             const selectedValue = showStatus({
                 status: shownStatus,
                 folder,

@@ -16,14 +16,25 @@ export function foldWhitespaceOnlyChanges({
     oldContent: string;
     newContent: string;
 }>) {
+    if (oldContent === newContent) {
+        return oldContent;
+    }
     const oldLines = oldContent.split('\n');
     const newLines = newContent.split('\n');
     function normalize(line: string) {
         return line.replace(/\s+/g, '');
     }
+    const normalizedOldLines = oldLines.map(normalize);
+    const normalizedNewLines = newLines.map(normalize);
+    if (
+        normalizedOldLines.length === normalizedNewLines.length &&
+        normalizedOldLines.every((line, index) => line === normalizedNewLines[index])
+    ) {
+        return newContent;
+    }
     const changes = diffLines({
-        aLines: oldLines.map(normalize),
-        bLines: newLines.map(normalize),
+        aLines: normalizedOldLines,
+        bLines: normalizedNewLines,
     });
     /**
      * The diff reports what changed, so the aligned-and-equal runs are the gaps between its

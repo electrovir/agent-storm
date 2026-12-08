@@ -43,6 +43,11 @@ export const VirDiffFileMenu = defineAppElement<{
         fileSelect: defineElementEvent<string>(),
         reviewToggle: defineElementEvent<GitDiffSide>(),
     },
+    state() {
+        return {
+            isMenuOpen: false,
+        };
+    },
     styles: css`
         :host {
             display: flex;
@@ -121,7 +126,7 @@ export const VirDiffFileMenu = defineAppElement<{
 
         ${fileRowStyles}
     `,
-    render({inputs, dispatch, events}) {
+    render({inputs, state, updateState, dispatch, events}) {
         const selected = findSelected(inputs.status, inputs.selectedValue);
         const groups = toMenuGroups(inputs.status);
         const hasFiles = groups.length > 0;
@@ -160,7 +165,7 @@ export const VirDiffFileMenu = defineAppElement<{
             </button>
         `;
 
-        const groupsTemplate = groups.map((group) => {
+        const groupsTemplate = (state.isMenuOpen ? groups : []).map((group) => {
             return html`
                 <div class="menu-group-header">
                     ${sideLabels[group.side]} (${group.files.length})
@@ -217,7 +222,13 @@ export const VirDiffFileMenu = defineAppElement<{
         return html`
             <${ViraMenuTrigger.assign({
                 isDisabled: !hasFiles,
-            })}>
+            })}
+                ${listen(ViraMenuTrigger.events.openChange, (event) => {
+                    updateState({
+                        isMenuOpen: event.detail,
+                    });
+                })}
+            >
                 ${triggerTemplate} ${groupsTemplate}
             </${ViraMenuTrigger}>
         `;

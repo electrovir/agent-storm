@@ -96,6 +96,36 @@ describe(findSelected.name, () => {
 });
 
 describe(findSelectedFiles.name, () => {
+    it('reuses marked targets until either the marks or the Git status changes', () => {
+        const markedValues = [
+            toSelectValue(GitDiffSide.Unstaged, 'first.ts'),
+        ];
+        const originalTargets = findSelectedFiles(status, markedValues);
+        assert.strictEquals(findSelectedFiles(status, markedValues), originalTargets);
+
+        const movedFile = createFile('first.ts');
+        const updatedStatus = {
+            ...status,
+            staged: [movedFile],
+            unstaged: status.unstaged.slice(1),
+        };
+        assert.deepEquals(
+            [
+                findSelectedFiles(updatedStatus, markedValues),
+                findSelectedFiles(updatedStatus, [toSelectValue(GitDiffSide.Staged, 'first.ts')]),
+            ],
+            [
+                [],
+                [
+                    {
+                        side: GitDiffSide.Staged,
+                        file: movedFile,
+                    },
+                ],
+            ],
+        );
+    });
+
     it('returns marks in order and chooses the first file when paths repeat on a side', () => {
         const sharedPath = 'first.ts';
         const stagedFile = createFile(sharedPath);

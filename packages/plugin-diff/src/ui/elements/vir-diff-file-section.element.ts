@@ -2,13 +2,23 @@
 
 import {GitDiffSide} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
-import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
 import {
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    listen,
+    nothing,
+    type HtmlInterpolation,
+} from 'element-vir';
+import {
+    LucideChevronRightIcon,
     LucideMinusIcon,
     LucidePlusIcon,
     LucideUndo2Icon,
-    ViraCollapsibleCard,
+    ViraCollapsibleWrapper,
     ViraIcon,
     createSizedIcon,
     tooltip,
@@ -34,6 +44,8 @@ import {
 import {stageActionLabels} from './vir-diff-file-header.element.js';
 
 const revertIcon = createSizedIcon(LucideUndo2Icon, 14);
+const caretIcon = createSizedIcon(LucideChevronRightIcon, 14);
+const markedValueSets = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
 
 /** Direction the row's stage button moves the file, matching {@link stageActionLabels}. */
 const stageActionIcons: Readonly<Record<GitDiffSide, ViraIconSvg | undefined>> = {
@@ -56,7 +68,6 @@ export const VirDiffFileSection = defineAppElement<{
     isBusy: boolean;
     /** The file list is filtered, so the side-wide header buttons would act on unlisted files. */
     isFileSearchActive: boolean;
-    /** Only read when the section mounts, since that is when its collapsible is built. */
     isCollapsed: boolean;
 }>()({
     tagName: 'vir-diff-file-section',
@@ -89,11 +100,9 @@ export const VirDiffFileSection = defineAppElement<{
             flex-shrink: 0;
         }
 
-        ${ViraCollapsibleCard} {
-            display: flex;
+        ${ViraCollapsibleWrapper} {
             flex-grow: 0;
             flex-shrink: 0;
-            ${ViraCollapsibleCard.cssVars['vira-collapsible-card-content-gap'].name}: 0;
         }
 
         .sidebar-header {
@@ -102,9 +111,8 @@ export const VirDiffFileSection = defineAppElement<{
             gap: 4px;
             flex-grow: 1;
             padding: 6px 8px 2px;
-            font-size: 10px;
-            letter-spacing: 0.06em;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+            /* The collapsible's header is a native button, which centers its text. */
+            text-align: left;
         }
 
         .sidebar-header-label {
@@ -122,9 +130,16 @@ export const VirDiffFileSection = defineAppElement<{
             flex-grow: 0;
             flex-shrink: 0;
             gap: 2px;
-            /* Tooltips render inline here and would inherit the card header's bold text. */
-            font-weight: normal;
-            letter-spacing: normal;
+        }
+
+        .caret {
+            display: flex;
+            flex-shrink: 0;
+            transition: transform 200ms;
+
+            &.expanded {
+                transform: rotate(90deg);
+            }
         }
 
         .sidebar-row {
@@ -316,114 +331,130 @@ export const VirDiffFileSection = defineAppElement<{
         };
 
         const stageIcon = stageActionIcons[inputs.side];
-        const markedValues = new Set(inputs.markedValues);
+        const markedValues = getOrSetFromMap(markedValueSets, inputs.markedValues, () => {
+            return new Set(inputs.markedValues);
+        });
         const markedTargets = stageIcon
             ? findSelectedFiles(inputs.status, inputs.markedValues)
             : [];
+        const isDiscardDisabled = inputs.isBusy || !canDiscardSide[inputs.side];
         const rowsTemplate = files.map((file) => {
             const value = toSelectValue(inputs.side, file.path);
             const isMarked = markedValues.has(value);
-            /**
-             * Files a row's action button applies to: the whole marked set when that row is part of
-             * it, and otherwise just that row. Clicking a button on an unmarked row is how the user
-             * acts on one file without having to clear the marks first.
-             */
-            const rowTargets =
-                isMarked || !stageIcon
-                    ? markedTargets
-                    : [
-                          {
-                              side: inputs.side,
-                              file,
-                          },
-                      ];
-            /** The badge sits after the row actions, outside the open button, so it opens too. */
-            function onOpenClick(event: MouseEvent) {
-                dispatch(
-                    new events.rowClick({
-                        detail: {
-                            value,
-                            isRange: event.shiftKey,
-                            isToggle: event.metaKey || event.ctrlKey,
-                        },
-                    }),
-                );
+            const isSelected = value === inputs.selectedValue;
+            const markedRowTargets = isMarked && stageIcon ? markedTargets : undefined;
+
+            function renderRow() {
+                /**
+                 * Files a row's action button applies to: the whole marked set when that row is
+                 * part of it, and otherwise just that row. Clicking a button on an unmarked row is
+                 * how the user acts on one file without having to clear the marks first.
+                 */
+                const rowTargets =
+                    markedRowTargets ??
+                    (stageIcon
+                        ? [
+                              {
+                                  side: inputs.side,
+                                  file,
+                              },
+                          ]
+                        : markedTargets);
+                /** The badge sits after the row actions, outside the open button, so it opens too. */
+                function onOpenClick(event: MouseEvent) {
+                    dispatch(
+                        new events.rowClick({
+                            detail: {
+                                value,
+                                isRange: event.shiftKey,
+                                isToggle: event.metaKey || event.ctrlKey,
+                            },
+                        }),
+                    );
+                }
+                return html`
+                    <div class="sidebar-row" ?data-selected=${isSelected} ?data-marked=${isMarked}>
+                        <button
+                            type="button"
+                            class="sidebar-row-open"
+                            ${tooltip(file.path)}
+                            ${listen('click', onOpenClick)}
+                        >
+                            ${fileRowContents(file)}
+                        </button>
+                        ${stageIcon
+                            ? html`
+                                  <div class="row-actions">
+                                      <button
+                                          type="button"
+                                          class="row-action"
+                                          ${tooltip(
+                                              rowTargets.length > 1
+                                                  ? `Discard all changes to the ${rowTargets.length} selected files`
+                                                  : 'Discard all changes to this file',
+                                          )}
+                                          ?data-hidden=${!canDiscardSide[inputs.side]}
+                                          ?disabled=${isDiscardDisabled}
+                                          ${listen('click', () => {
+                                              dispatch(
+                                                  new events.filesDiscard({
+                                                      detail: rowTargets,
+                                                  }),
+                                              );
+                                          })}
+                                      >
+                                          <${ViraIcon.assign({
+                                              icon: revertIcon,
+                                          })}></${ViraIcon}>
+                                      </button>
+                                      <button
+                                          type="button"
+                                          class="row-action"
+                                          ${tooltip(
+                                              rowTargets.length > 1
+                                                  ? `${stageActionLabels[inputs.side]} the ${rowTargets.length} selected files`
+                                                  : stageActionLabels[inputs.side],
+                                          )}
+                                          ${listen('click', () => {
+                                              dispatch(
+                                                  new events.filesStage({
+                                                      detail: rowTargets,
+                                                  }),
+                                              );
+                                          })}
+                                      >
+                                          <${ViraIcon.assign({
+                                              icon: stageIcon,
+                                          })}></${ViraIcon}>
+                                      </button>
+                                  </div>
+                              `
+                            : nothing}
+                        <span class="badge-slot" ${listen('click', onOpenClick)}>
+                            ${fileRowBadge(file)}
+                        </span>
+                    </div>
+                `;
             }
-            return html`
-                <div
-                    class="sidebar-row"
-                    ?data-selected=${value === inputs.selectedValue}
-                    ?data-marked=${isMarked}
-                >
-                    <button
-                        type="button"
-                        class="sidebar-row-open"
-                        ${tooltip(file.path)}
-                        ${listen('click', onOpenClick)}
-                    >
-                        ${fileRowContents(file)}
-                    </button>
-                    ${stageIcon
-                        ? html`
-                              <div class="row-actions">
-                                  <button
-                                      type="button"
-                                      class="row-action"
-                                      ${tooltip(
-                                          rowTargets.length > 1
-                                              ? `Discard all changes to the ${rowTargets.length} selected files`
-                                              : 'Discard all changes to this file',
-                                      )}
-                                      ?data-hidden=${!canDiscardSide[inputs.side]}
-                                      ?disabled=${inputs.isBusy || !canDiscardSide[inputs.side]}
-                                      ${listen('click', () => {
-                                          dispatch(
-                                              new events.filesDiscard({
-                                                  detail: rowTargets,
-                                              }),
-                                          );
-                                      })}
-                                  >
-                                      <${ViraIcon.assign({
-                                          icon: revertIcon,
-                                      })}></${ViraIcon}>
-                                  </button>
-                                  <button
-                                      type="button"
-                                      class="row-action"
-                                      ${tooltip(
-                                          rowTargets.length > 1
-                                              ? `${stageActionLabels[inputs.side]} the ${rowTargets.length} selected files`
-                                              : stageActionLabels[inputs.side],
-                                      )}
-                                      ${listen('click', () => {
-                                          dispatch(
-                                              new events.filesStage({
-                                                  detail: rowTargets,
-                                              }),
-                                          );
-                                      })}
-                                  >
-                                      <${ViraIcon.assign({
-                                          icon: stageIcon,
-                                      })}></${ViraIcon}>
-                                  </button>
-                              </div>
-                          `
-                        : nothing}
-                    <span class="badge-slot" ${listen('click', onOpenClick)}>
-                        ${fileRowBadge(file)}
-                    </span>
-                </div>
-            `;
+
+            return guard(
+                [
+                    file,
+                    inputs.side,
+                    isSelected,
+                    isMarked,
+                    markedRowTargets,
+                    isDiscardDisabled,
+                ],
+                renderRow,
+            );
         });
 
         return html`
-            <${ViraCollapsibleCard.assign({
-                rawCollapsible: true,
-                startExpanded: !inputs.isCollapsed,
+            <${ViraCollapsibleWrapper.assign({
+                expanded: !inputs.isCollapsed,
             })}
-                ${listen(ViraCollapsibleCard.events.expandToggle, (event) => {
+                ${listen(ViraCollapsibleWrapper.events.expandChange, (event) => {
                     dispatch(
                         new events.collapseChange({
                             detail: {
@@ -436,8 +467,13 @@ export const VirDiffFileSection = defineAppElement<{
             >
                 <div
                     class="sidebar-header"
-                    slot=${ViraCollapsibleCard.slotNames['vira-collapsible-card-header']}
+                    slot=${ViraCollapsibleWrapper.slotNames['vira-collapsible-wrapper-header']}
                 >
+                    <span class="caret ${inputs.isCollapsed ? '' : 'expanded'}">
+                        <${ViraIcon.assign({
+                            icon: caretIcon,
+                        })}></${ViraIcon}>
+                    </span>
                     <span class="sidebar-header-label">
                         ${sideLabels[inputs.side]} (${files.length})
                     </span>
@@ -471,7 +507,7 @@ export const VirDiffFileSection = defineAppElement<{
                     </div>
                 </div>
                 ${rowsTemplate}
-            </${ViraCollapsibleCard}>
+            </${ViraCollapsibleWrapper}>
         `;
     },
 });

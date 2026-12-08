@@ -1,5 +1,5 @@
+import {assertWrap} from '@augment-vir/assert';
 import {Change, type DiffConfig} from '@codemirror/merge';
-import {Text} from '@codemirror/state';
 import {linesDiffComputers} from 'vscode-diff';
 
 /**
@@ -21,14 +21,10 @@ function computeChanges({
     aLines,
     bLines,
 }: Readonly<{
-    aLines: ReadonlyArray<string>;
-    bLines: ReadonlyArray<string>;
+    aLines: string[];
+    bLines: string[];
 }>) {
-    /**
-     * `vscode-diff` mutates neither array but types both as mutable, and its own internals index
-     * them directly, so a copy is the honest way to satisfy the signature.
-     */
-    return linesDiffComputers.getDefault().computeDiff([...aLines], [...bLines], {
+    return linesDiffComputers.getDefault().computeDiff(aLines, bLines, {
         ignoreTrimWhitespace: false,
         maxComputationTimeMs,
         computeMoves: false,
@@ -49,8 +45,8 @@ export function diffLines({
     bLines: ReadonlyArray<string>;
 }>): LineDiffRange[] {
     return computeChanges({
-        aLines,
-        bLines,
+        aLines: [...aLines],
+        bLines: [...bLines],
     }).map((change) => {
         return {
             fromA: change.original.startLineNumber - 1,
@@ -61,17 +57,34 @@ export function diffLines({
     });
 }
 
+function indexLineStarts(lines: ReadonlyArray<string>) {
+    let afterLastLine = 0;
+    const starts = lines.map((line) => {
+        const start = afterLastLine;
+        afterLastLine += line.length + 1;
+        return start;
+    });
+    return {
+        starts,
+        afterLastLine,
+    };
+}
+
 /** A line number past the last line maps to one past the end, as a trailing line start would. */
 function toOffset({
-    text,
+    lineIndex,
     lineNumber,
     column,
 }: Readonly<{
-    text: Text;
+    lineIndex: Readonly<ReturnType<typeof indexLineStarts>>;
     lineNumber: number;
     column: number;
 }>): number {
-    return (lineNumber > text.lines ? text.length + 1 : text.line(lineNumber).from) + (column - 1);
+    const lineStart =
+        lineNumber > lineIndex.starts.length
+            ? lineIndex.afterLastLine
+            : assertWrap.isDefined(lineIndex.starts[lineNumber - 1]);
+    return lineStart + (column - 1);
 }
 
 /**
@@ -106,18 +119,20 @@ const lastDiff: {
 /* eslint-disable-next-line @virmator/prefer-params-object -- CodeMirror calls this, so the two
    positional strings are its signature to dictate, not ours. */
 function toCodeMirrorChanges(a: string, b: string): readonly Change[] {
-    /**
-     * `@codemirror/merge` rewrites and splices the array it gets back from here (`makePresentable`,
-     * `mergeAdjacent`), so every caller gets its own copy and the cache keeps the diff as
-     * computed.
-     */
-    if (lastDiff.current?.a === a && lastDiff.current.b === b) {
+    if (a === b) {
+        return [];
+    } else if (lastDiff.current?.a === a && lastDiff.current.b === b) {
+        /**
+         * `@codemirror/merge` rewrites and splices the array it gets back from here
+         * (`makePresentable`, `mergeAdjacent`), so every caller gets its own copy and the cache
+         * keeps the diff as computed.
+         */
         return [...lastDiff.current.changes];
     }
     const aLines = a.split('\n');
     const bLines = b.split('\n');
-    const aText = Text.of(aLines);
-    const bText = Text.of(bLines);
+    const originalLineIndex = indexLineStarts(aLines);
+    const modifiedLineIndex = indexLineStarts(bLines);
     const changes = computeChanges({
         aLines,
         bLines,
@@ -126,22 +141,22 @@ function toCodeMirrorChanges(a: string, b: string): readonly Change[] {
             return change.innerChanges.map((inner) => {
                 return new Change(
                     toOffset({
-                        text: aText,
+                        lineIndex: originalLineIndex,
                         lineNumber: inner.originalRange.startLineNumber,
                         column: inner.originalRange.startColumn,
                     }),
                     toOffset({
-                        text: aText,
+                        lineIndex: originalLineIndex,
                         lineNumber: inner.originalRange.endLineNumber,
                         column: inner.originalRange.endColumn,
                     }),
                     toOffset({
-                        text: bText,
+                        lineIndex: modifiedLineIndex,
                         lineNumber: inner.modifiedRange.startLineNumber,
                         column: inner.modifiedRange.startColumn,
                     }),
                     toOffset({
-                        text: bText,
+                        lineIndex: modifiedLineIndex,
                         lineNumber: inner.modifiedRange.endLineNumber,
                         column: inner.modifiedRange.endColumn,
                     }),
@@ -151,22 +166,22 @@ function toCodeMirrorChanges(a: string, b: string): readonly Change[] {
         return [
             new Change(
                 toOffset({
-                    text: aText,
+                    lineIndex: originalLineIndex,
                     lineNumber: change.original.startLineNumber,
                     column: 1,
                 }),
                 toOffset({
-                    text: aText,
+                    lineIndex: originalLineIndex,
                     lineNumber: change.original.endLineNumberExclusive,
                     column: 1,
                 }),
                 toOffset({
-                    text: bText,
+                    lineIndex: modifiedLineIndex,
                     lineNumber: change.modified.startLineNumber,
                     column: 1,
                 }),
                 toOffset({
-                    text: bText,
+                    lineIndex: modifiedLineIndex,
                     lineNumber: change.modified.endLineNumberExclusive,
                     column: 1,
                 }),

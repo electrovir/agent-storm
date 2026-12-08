@@ -1,25 +1,40 @@
 import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
-import {createPluginApiClient, defineAppElement} from '@agent-storm/core/frontend';
+import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
+import {extractErrorMessage, getOrSetFromMap, pickObjectKeys} from '@augment-vir/common';
 import {type Extension, type Text} from '@codemirror/state';
-import {css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
+import {
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    listen,
+    nothing,
+    onDomCreated,
+    when,
+} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
-import {diffApi, type GitDiffFile, type GitDiffFileContents} from '../../diff-api.js';
+import {type GitDiffFile, type GitDiffFileContents} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {hasCompleteCommittedDiff} from '../../util/diff-status.js';
 import {loadSyntaxExtensions} from '../../util/diff-syntax.js';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {
+    createDiffCommentHandlers,
     remountChangedDiffEditor,
     syncDiffEditorComments,
     toDisplayedOldContent,
     type RenderedDiff,
 } from './diff-editor.js';
+import {diffClient} from './diff-pane-requests.js';
 import {chunkSelectionAtLine} from './diff-selection-at-line.js';
 import {chunkSelectionsAtPointer, type SelectedChunk} from './diff-selection.js';
 import {VirDiffExplanation} from './vir-diff-explanation.element.js';
-import {stageActionLabels, VirDiffFileHeader} from './vir-diff-file-header.element.js';
+import {
+    diffFileHeaderFields,
+    stageActionLabels,
+    VirDiffFileHeader,
+} from './vir-diff-file-header.element.js';
 import {VirFileComments} from './vir-file-comments.element.js';
 import {toSvgImageContent, VirImageDiff} from './vir-image-diff.element.js';
 
@@ -230,15 +245,17 @@ export const VirDiffReviewFile = defineAppElement<{
             }
         `;
     },
-    init({inputs, host, updateState}) {
+    init({inputs, host, state, updateState}) {
         const observeFile = getOrSetFromMap(fileObserversByScrollRoot, inputs.scrollRoot, () => {
             return createReviewFileObserver(inputs.scrollRoot);
         });
         updateState({
             stopObserving: observeFile(host, (isNear) => {
-                updateState({
-                    isNear,
-                });
+                if (state.isNear !== isNear) {
+                    updateState({
+                        isNear,
+                    });
+                }
             }),
         });
     },
@@ -250,19 +267,17 @@ export const VirDiffReviewFile = defineAppElement<{
         const file = inputs.file;
         const content = state.content;
         /** VirDiffReview remounts this row when its checkout, side, commits, or paths change. */
-        const hasLoadedCommittedFile =
-            !state.loadError && hasCompleteCommittedDiff(inputs, file, content);
         if (
             state.isNear &&
             !state.isLoading &&
             state.loadedFile !== file &&
-            !hasLoadedCommittedFile
+            (state.loadError || !hasCompleteCommittedDiff(inputs, file, content))
         ) {
             updateState({
                 loadedFile: file,
                 isLoading: true,
             });
-            void createPluginApiClient(diffApi)
+            void diffClient
                 .call('readFile', {
                     folder: inputs.folder,
                     path: file.path,
@@ -315,10 +330,6 @@ export const VirDiffReviewFile = defineAppElement<{
         }
 
         const isText = !!content && !content.isImage && !content.tooLargeOrBinary;
-        const svgImageContent = toSvgImageContent({
-            path: file.path,
-            content,
-        });
         if (content && !isText && state.rendered) {
             state.rendered.editor?.destroy();
             state.editorParent?.replaceChildren();
@@ -353,31 +364,12 @@ export const VirDiffReviewFile = defineAppElement<{
                     enableComments: inputs.enableComments,
                 },
                 skipEmptyDiff: true,
-                commentHandlers: {
-                    onAddComment(request) {
-                        dispatch(
-                            new events.addCommentRequested({
-                                detail: {
-                                    ...request,
-                                    path: file.path,
-                                },
-                            }),
-                        );
-                    },
-                    onEditComment(request) {
-                        dispatch(
-                            new events.editCommentRequested({
-                                detail: request,
-                            }),
-                        );
-                    },
-                    onDeleteComment(comment) {
-                        dispatch(
-                            new events.deleteCommentRequested({
-                                detail: comment,
-                            }),
-                        );
-                    },
+                createCommentHandlers() {
+                    return createDiffCommentHandlers({
+                        dispatch,
+                        events,
+                        path: file.path,
+                    });
                 },
             });
             if (rendered) {
@@ -387,11 +379,13 @@ export const VirDiffReviewFile = defineAppElement<{
             }
         }
 
-        const commentsShown = syncDiffEditorComments({
-            rendered: state.rendered,
-            commentingLine: inputs.commentingLine,
-            comments: inputs.reviewComments,
-        });
+        const commentsShown =
+            state.rendered?.editor &&
+            syncDiffEditorComments({
+                rendered: state.rendered,
+                commentingLine: inputs.commentingLine,
+                comments: inputs.reviewComments,
+            });
         if (commentsShown) {
             updateState({
                 rendered: commentsShown,
@@ -409,7 +403,7 @@ export const VirDiffReviewFile = defineAppElement<{
             return html`
                 <${VirFileComments.assign({
                     path: inputs.file.path,
-                    comments: inputs.reviewComments.filter((comment) => !comment.line),
+                    comments: inputs.reviewComments,
                 })}
                     ${listen(VirFileComments.events.addCommentRequested, (event) => {
                         dispatch(
@@ -509,18 +503,28 @@ export const VirDiffReviewFile = defineAppElement<{
 
         return html`
             <div class="file-main">
-                <${VirDiffFileHeader.assign({
-                    file: inputs.file,
-                    side: inputs.side,
-                })}
-                    ${listen(VirDiffFileHeader.events.stageFile, (event) => {
-                        dispatch(
-                            new events.stageFile({
-                                detail: event.detail,
-                            }),
-                        );
-                    })}
-                ></${VirDiffFileHeader}>
+                ${guard(
+                    [
+                        file,
+                        inputs.side,
+                    ],
+                    () => {
+                        return html`
+                            <${VirDiffFileHeader.assign({
+                                ...pickObjectKeys(file, diffFileHeaderFields),
+                                side: inputs.side,
+                            })}
+                                ${listen(VirDiffFileHeader.events.stageFile, () => {
+                                    dispatch(
+                                        new events.stageFile({
+                                            detail: file,
+                                        }),
+                                    );
+                                })}
+                            ></${VirDiffFileHeader}>
+                        `;
+                    },
+                )}
                 ${renderExplanation('inline')} ${renderNote()}
                 ${inputs.renderCodeView && content && isText
                     ? inputs.renderCodeView({
@@ -564,53 +568,70 @@ export const VirDiffReviewFile = defineAppElement<{
                               }
                           },
                       })
-                    : html`
-                          <div
-                              class="editor"
-                              ${listen('contextmenu', (event) => {
-                                  const rendered = state.rendered;
-                                  const view = rendered?.editor?.view;
-                                  if (!rendered || !view) {
-                                      return;
-                                  }
-                                  const selections = chunkSelectionsAtPointer({
-                                      view,
-                                      chunks: rendered.chunks,
-                                      event,
-                                      oldText: rendered.oldText,
-                                  });
-                                  if (!selections.length) {
-                                      return;
-                                  }
-                                  event.preventDefault();
-                                  dispatch(
-                                      new events.chunkMenuRequested({
-                                          detail: {
-                                              x: event.clientX,
-                                              y: event.clientY,
-                                              file: inputs.file,
-                                              selections,
-                                              oldText: rendered.oldText,
-                                              newText: rendered.newText,
-                                          },
-                                      }),
-                                  );
-                              })}
-                              ${onDomCreated((element) => {
-                                  if (element instanceof HTMLElement && !state.editorParent) {
-                                      updateState({
-                                          editorParent: element,
+                    : when(state.loadedFile, () => {
+                          return html`
+                              <div
+                                  class="editor"
+                                  ${listen('contextmenu', (event) => {
+                                      const rendered = state.rendered;
+                                      const view = rendered?.editor?.view;
+                                      if (!rendered || !view) {
+                                          return;
+                                      }
+                                      const selections = chunkSelectionsAtPointer({
+                                          view,
+                                          chunks: rendered.chunks,
+                                          event,
+                                          oldText: rendered.oldText,
                                       });
-                                  }
-                              })}
-                          ></div>
-                      `}
-                ${svgImageContent
-                    ? html`
-                          <${VirImageDiff.assign({
-                              content: svgImageContent,
-                          })}></${VirImageDiff}>
-                      `
+                                      if (!selections.length) {
+                                          return;
+                                      }
+                                      event.preventDefault();
+                                      dispatch(
+                                          new events.chunkMenuRequested({
+                                              detail: {
+                                                  x: event.clientX,
+                                                  y: event.clientY,
+                                                  file: inputs.file,
+                                                  selections,
+                                                  oldText: rendered.oldText,
+                                                  newText: rendered.newText,
+                                              },
+                                          }),
+                                      );
+                                  })}
+                                  ${onDomCreated((element) => {
+                                      if (element instanceof HTMLElement && !state.editorParent) {
+                                          updateState({
+                                              editorParent: element,
+                                          });
+                                      }
+                                  })}
+                              ></div>
+                          `;
+                      })}
+                ${isText
+                    ? guard(
+                          [
+                              file.path,
+                              content,
+                          ],
+                          () => {
+                              const svgImageContent = toSvgImageContent({
+                                  path: file.path,
+                                  content,
+                              });
+                              if (!svgImageContent) {
+                                  return nothing;
+                              }
+                              return html`
+                                  <${VirImageDiff.assign({
+                                      content: svgImageContent,
+                                  })}></${VirImageDiff}>
+                              `;
+                          },
+                      )
                     : nothing}
             </div>
             ${renderExplanation('beside')}

@@ -3,9 +3,27 @@
 import {GitDiffSide, GitFileChange} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
-import {tooltip, ViraButton, ViraColorVariant, ViraSize, viraThemeByKeys} from 'vira';
+import {
+    createSizedIcon,
+    LucideFileIcon,
+    tooltip,
+    ViraButton,
+    ViraColorVariant,
+    ViraIcon,
+    ViraSize,
+    viraThemeByKeys,
+} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
 import {toFileIconUrl} from '../../util/file-icon.js';
+
+const openFileIcon = createSizedIcon(LucideFileIcon, 16);
+
+export const diffFileHeaderFields = [
+    'path',
+    'change',
+    'insertions',
+    'deletions',
+] as const satisfies ReadonlyArray<keyof GitDiffFile>;
 
 /** What a file's stage button does to a file on this side. Undefined for a side nothing can stage. */
 export const stageActionLabels: Readonly<Record<GitDiffSide, string | undefined>> = {
@@ -14,15 +32,21 @@ export const stageActionLabels: Readonly<Record<GitDiffSide, string | undefined>
     [GitDiffSide.PullRequest]: undefined,
 };
 
-/** The grey bar over a file's diff: its name and line counts, and its stage button. */
-export const VirDiffFileHeader = defineAppElement<{
-    file: GitDiffFile;
-    side: GitDiffSide;
-}>()({
+/**
+ * The grey bar over a file's diff: its name and line counts, and its stage button. Hovering the
+ * file's icon or name turns the icon into a button that opens the file in a Files tab.
+ */
+export const VirDiffFileHeader = defineAppElement<
+    Pick<GitDiffFile, (typeof diffFileHeaderFields)[number]> & {
+        side: GitDiffSide;
+    }
+>()({
     tagName: 'vir-diff-file-header',
     events: {
         /** The stage button was clicked: the pane moves the whole file across the index. */
-        stageFile: defineElementEvent<GitDiffFile>(),
+        stageFile: defineElementEvent<void>(),
+        /** The file icon was clicked, with the file's path: the Diff tab opens it in a Files tab. */
+        openFile: defineElementEvent<string>(),
     },
     /**
      * Sticky so the file a hunk belongs to is still named after scrolling a few hundred lines into
@@ -47,9 +71,17 @@ export const VirDiffFileHeader = defineAppElement<{
             display: flex;
             flex-grow: 1;
             align-items: center;
+            justify-content: space-between;
             gap: 8px;
             min-width: 0;
             padding: 2px 0;
+        }
+
+        .file-label {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
         }
 
         .file-icon {
@@ -59,8 +91,35 @@ export const VirDiffFileHeader = defineAppElement<{
             height: 16px;
         }
 
+        .open-file {
+            display: flex;
+            flex-shrink: 0;
+            padding: 0;
+            border: none;
+            background: none;
+            cursor: pointer;
+            color: inherit;
+
+            & .open-file-icon {
+                display: none;
+            }
+
+            &:hover {
+                color: ${viraThemeByKeys.blue.foreground.body.foreground.value};
+            }
+        }
+
+        .file-label:hover .open-file {
+            & .file-icon {
+                display: none;
+            }
+
+            & .open-file-icon {
+                display: flex;
+            }
+        }
+
         .file-path {
-            flex-grow: 1;
             min-width: 0;
             overflow: hidden;
             white-space: nowrap;
@@ -90,19 +149,44 @@ export const VirDiffFileHeader = defineAppElement<{
     `,
     render({inputs, dispatch, events}) {
         const stageLabel = stageActionLabels[inputs.side];
+        const isDeleted = inputs.change === GitFileChange.Deleted;
+        const fileIconTemplate = html`
+            <img class="file-icon" src=${toFileIconUrl(inputs.path)} alt="" />
+        `;
 
         return html`
-            <div class="file-name" ${tooltip(inputs.file.path)}>
-                <img class="file-icon" src=${toFileIconUrl(inputs.file.path)} alt="" />
-                <span
-                    class="file-path"
-                    ?data-deleted=${inputs.file.change === GitFileChange.Deleted}
-                >
-                    ${inputs.file.path}
+            <div class="file-name">
+                <span class="file-label">
+                    ${isDeleted
+                        ? fileIconTemplate
+                        : html`
+                              <button
+                                  type="button"
+                                  class="open-file"
+                                  ${tooltip('Open in Files tab')}
+                                  ${listen('click', () => {
+                                      dispatch(
+                                          new events.openFile({
+                                              detail: inputs.path,
+                                          }),
+                                      );
+                                  })}
+                              >
+                                  ${fileIconTemplate}
+                                  <${ViraIcon.assign({
+                                      icon: openFileIcon,
+                                  })}
+                                      class="open-file-icon"
+                                  ></${ViraIcon}>
+                              </button>
+                          `}
+                    <span class="file-path" ?data-deleted=${isDeleted} ${tooltip(inputs.path)}>
+                        ${inputs.path}
+                    </span>
                 </span>
                 <span class="file-stats">
-                    <span class="insertions">+${inputs.file.insertions}</span>
-                    <span class="deletions">−${inputs.file.deletions}</span>
+                    <span class="insertions">+${inputs.insertions}</span>
+                    <span class="deletions">−${inputs.deletions}</span>
                 </span>
             </div>
             ${stageLabel
@@ -115,7 +199,7 @@ export const VirDiffFileHeader = defineAppElement<{
                           ${listen('click', () => {
                               dispatch(
                                   new events.stageFile({
-                                      detail: inputs.file,
+                                      detail: undefined,
                                   }),
                               );
                           })}

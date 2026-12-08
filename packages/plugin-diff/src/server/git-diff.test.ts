@@ -4,8 +4,8 @@ import {GitDiffSide, GitFileChange, maxDiffFileBytes, maxDiffFileLines} from '@a
 import {assert} from '@augment-vir/assert';
 import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {startPerfTrace} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
+import {mkdtempSync, rmSync} from 'node:fs';
 import {
     appendFile,
     chmod,
@@ -14,12 +14,27 @@ import {
     readFile,
     rename,
     rm,
+    symlink,
     writeFile,
 } from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {basename, join} from 'node:path';
 import {promisify} from 'node:util';
-import {
+
+/**
+ * Git writes need a trusted folder, and the data folder is read when `agent-storm-util` loads, so
+ * it's set before the modules are imported.
+ */
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-diff-data-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
+const {saveFolderTrust, startPerfTrace} = await import('agent-storm-util');
+const {
     discardFileChanges,
     discardHunkChanges,
     discardUnstagedChanges,
@@ -30,7 +45,7 @@ import {
     setFilesStaged,
     setFileStaged,
     setSideStaged,
-} from './git-diff.js';
+} = await import('./git-diff.js');
 
 const exec = promisify(execFile);
 
@@ -49,6 +64,10 @@ async function createEmptyRepo() {
         '--initial-branch=main',
         folder,
     ]);
+    await saveFolderTrust({
+        folder,
+        isTrusted: true,
+    });
     return folder;
 }
 
@@ -725,6 +744,69 @@ describe(setSideStaged.name, () => {
 });
 
 describe(discardFileChanges.name, () => {
+    it('refuses to delete what Git does not list as untracked, or reach through a symlink', async () => {
+        const {folder} = await createRepo();
+        const outsideFolder = await mkdtemp(join(tmpdir(), 'agent-storm-diff-outside-'));
+        try {
+            await writeFile(join(folder, '.gitignore'), '.env\n');
+            await writeFile(join(folder, '.env'), 'secret\n');
+            await writeFile(join(outsideFolder, 'outside.txt'), 'outside\n');
+            await symlink(outsideFolder, join(folder, 'linked'));
+
+            await assert.throws(
+                discardFileChanges({
+                    folder,
+                    path: '.env',
+                }),
+                {
+                    matchMessage: /doesn't list it as untracked/,
+                },
+            );
+            await assert.throws(
+                discardFileChanges({
+                    folder,
+                    path: '.git',
+                }),
+                {
+                    matchMessage: /doesn't list it as untracked/,
+                },
+            );
+            await assert.throws(
+                discardFileChanges({
+                    folder,
+                    path: 'linked/outside.txt',
+                }),
+                {
+                    matchMessage: /outside the repo/,
+                },
+            );
+            assert.deepEquals(
+                {
+                    env: await readFile(join(folder, '.env'), 'utf8'),
+                    gitHead: (await readFile(join(folder, '.git', 'HEAD'), 'utf8')).trim(),
+                    outside: await readFile(join(outsideFolder, 'outside.txt'), 'utf8'),
+                },
+                {
+                    env: 'secret\n',
+                    gitHead: 'ref: refs/heads/main',
+                    outside: 'outside\n',
+                },
+            );
+        } finally {
+            await Promise.all(
+                [
+                    folder,
+                    outsideFolder,
+                ].map(async (path) => {
+                    await rm(path, {
+                        force: true,
+                        recursive: true,
+                    });
+                }),
+            );
+        }
+    });
+
     it('restores a staged rename once its original location is clear', async () => {
         const {folder, filePath} = await createRepo();
         try {
@@ -910,6 +992,33 @@ describe(discardUnstagedChanges.name, () => {
                     staged: ['file.txt'],
                     unstaged: [],
                 },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('treats an untracked path that is already gone as nothing to discard', async () => {
+        const {folder} = await createRepo();
+        try {
+            await writeFile(join(folder, 'gone.txt'), 'untracked\n');
+            await discardFileChanges({
+                folder,
+                path: 'gone.txt',
+            });
+            await discardFileChanges({
+                folder,
+                path: 'gone.txt',
+            });
+            assert.strictEquals(
+                await readFile(join(folder, 'gone.txt'), 'utf8').then(
+                    () => true,
+                    () => false,
+                ),
+                false,
             );
         } finally {
             await rm(folder, {

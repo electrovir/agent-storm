@@ -31,7 +31,7 @@ export const VirDiffWholeFile = defineAppElement<{
     /** Only an image, binary, or oversized file belongs here. */
     content: GitDiffFileContents;
     enableComments: boolean;
-    /** This file's whole-file comments only. */
+    /** Review comments on `path`. */
     comments: ReadonlyArray<ReviewComment>;
 }>()({
     tagName: 'vir-diff-whole-file',

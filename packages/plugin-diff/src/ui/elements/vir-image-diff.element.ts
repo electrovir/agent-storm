@@ -74,7 +74,20 @@ export const VirImageDiff = defineAppElement<{
             mode: diffMemory.imageDiffMode.read(),
             /** Percent of the after image shown, for both overlay modes. */
             position: 50,
+            removeModeListener: undefined as (() => void) | undefined,
         };
+    },
+    init({updateState}) {
+        updateState({
+            removeModeListener: diffMemory.imageDiffMode.subscribe((mode) => {
+                updateState({
+                    mode,
+                });
+            }),
+        });
+    },
+    cleanup({state}) {
+        state.removeModeListener?.();
     },
     styles: css`
         :host {
@@ -279,9 +292,6 @@ export const VirImageDiff = defineAppElement<{
                         const chosen = event.detail[0];
                         if (check.isEnumValue(chosen, ImageDiffMode)) {
                             diffMemory.imageDiffMode.write(chosen);
-                            updateState({
-                                mode: chosen,
-                            });
                         }
                     })}
                 ></${ViraDropdown}>

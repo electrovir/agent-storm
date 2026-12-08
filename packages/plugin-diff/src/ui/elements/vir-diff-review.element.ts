@@ -1,6 +1,6 @@
 import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, html, listen, repeat} from 'element-vir';
+import {css, html, repeat} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
@@ -10,6 +10,13 @@ import {probeScrollJumps} from './diff-scroll-probe.js';
 import {VirDiffReviewFile} from './vir-diff-review-file.element.js';
 
 const fileKeys = new WeakMap<Readonly<GitDiffFile>, Readonly<{scope: string; key: string}>>();
+
+type PendingStageScroll = Readonly<{
+    stagedPath: string;
+    nextPath: string;
+}>;
+
+const scheduledStageScrolls = new WeakSet<PendingStageScroll>();
 
 const explanationHeightProperty =
     VirDiffReviewFile.cssVars['vir-diff-review-file-explanation-max-height'].name.cssText;
@@ -56,16 +63,11 @@ export const VirDiffReview = defineAppElement<{
              * Set by a file's stage button: once the staged file leaves the list, the file after it
              * is scrolled to the top so the next thing to read is right there.
              */
-            pendingScroll: undefined as
-                | {
-                      stagedPath: string;
-                      nextPath: string;
-                  }
-                | undefined,
-            resizeObserver: undefined as ResizeObserver | undefined,
+            pendingScroll: undefined as PendingStageScroll | undefined,
+            disposeReview: undefined as (() => void) | undefined,
         };
     },
-    init({host, updateState}) {
+    init({host, inputs, updateState}) {
         blurDiffEditorOnScroll(host);
         probeScrollJumps(host, 'review');
         const resizeObserver = new ResizeObserver((entries) => {
@@ -75,12 +77,38 @@ export const VirDiffReview = defineAppElement<{
             }
         });
         resizeObserver.observe(host);
+
+        function recordStageScroll(event: Event) {
+            if (!(event instanceof VirDiffReviewFile.events.stageFile)) {
+                return;
+            }
+            const index = inputs.files.findIndex((file) => file.path === event.detail.path);
+            const nextPath = index < 0 ? undefined : inputs.files[index + 1]?.path;
+            updateState({
+                pendingScroll: nextPath
+                    ? {
+                          stagedPath: event.detail.path,
+                          nextPath,
+                      }
+                    : undefined,
+            });
+        }
+        host.shadowRoot.addEventListener(
+            VirDiffReviewFile.events.stageFile.type,
+            recordStageScroll,
+        );
         updateState({
-            resizeObserver,
+            disposeReview() {
+                resizeObserver.disconnect();
+                host.shadowRoot.removeEventListener(
+                    VirDiffReviewFile.events.stageFile.type,
+                    recordStageScroll,
+                );
+            },
         });
     },
     cleanup({host, state}) {
-        state.resizeObserver?.disconnect();
+        state.disposeReview?.();
         host.style.removeProperty(explanationHeightProperty);
     },
     styles: css`
@@ -101,14 +129,19 @@ export const VirDiffReview = defineAppElement<{
     `,
     render({inputs, state, updateState, host}) {
         const pendingScroll = state.pendingScroll;
-        if (pendingScroll && !inputs.files.some((file) => file.path === pendingScroll.stagedPath)) {
+        if (
+            pendingScroll &&
+            !scheduledStageScrolls.has(pendingScroll) &&
+            !inputs.files.some((file) => file.path === pendingScroll.stagedPath)
+        ) {
+            scheduledStageScrolls.add(pendingScroll);
             /** After this render commits, so the staged file's editor is already gone. */
             requestAnimationFrame(() => {
-                /**
-                 * Every render while the scroll is pending schedules one of these; the first one
-                 * acts.
-                 */
-                if (state.pendingScroll !== pendingScroll) {
+                scheduledStageScrolls.delete(pendingScroll);
+                if (
+                    state.pendingScroll !== pendingScroll ||
+                    inputs.files.some((file) => file.path === pendingScroll.stagedPath)
+                ) {
                     return;
                 }
                 updateState({
@@ -160,8 +193,7 @@ export const VirDiffReview = defineAppElement<{
                     });
                     return key;
                 },
-                (file, index) => {
-                    const nextPath = inputs.files.at(index + 1)?.path;
+                (file) => {
                     return html`
                         <${VirDiffReviewFile.assign({
                             folder: inputs.folder,
@@ -187,16 +219,6 @@ export const VirDiffReview = defineAppElement<{
                             explanation: inputs.fileExplanations?.[file.path],
                         })}
                             data-path=${file.path}
-                            ${listen(VirDiffReviewFile.events.stageFile, () => {
-                                updateState({
-                                    pendingScroll: nextPath
-                                        ? {
-                                              stagedPath: file.path,
-                                              nextPath,
-                                          }
-                                        : undefined,
-                                });
-                            })}
                         ></${VirDiffReviewFile}>
                     `;
                 },

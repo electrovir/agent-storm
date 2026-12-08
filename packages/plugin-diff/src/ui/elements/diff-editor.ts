@@ -25,7 +25,9 @@ import {
     reviewCommentExtension,
     setCommentingLineEffect,
     setReviewCommentsEffect,
+    type AddCommentRequest,
     type DiffCommentHandlers,
+    type EditCommentRequest,
 } from './diff-editor-comments.js';
 import {collapsedGapsExtension} from './diff-editor-gaps.js';
 import {traceEditorPasses} from './diff-freeze-trail.js';
@@ -506,6 +508,55 @@ export type DiffEditorDisplay = Readonly<{
     enableComments: boolean;
 }>;
 
+/**
+ * {@link DiffCommentHandlers} that dispatch the comment events every element hosting a diff editor
+ * defines, tagging added comments with `path`.
+ */
+export function createDiffCommentHandlers({
+    dispatch,
+    events,
+    path,
+}: Readonly<{
+    dispatch: (event: Event) => unknown;
+    events: Readonly<{
+        addCommentRequested: new (init: {
+            detail: AddCommentRequest & {
+                path: string;
+            };
+        }) => Event;
+        editCommentRequested: new (init: {detail: EditCommentRequest}) => Event;
+        deleteCommentRequested: new (init: {detail: ReviewComment}) => Event;
+    }>;
+    path: string;
+}>): DiffCommentHandlers {
+    return {
+        onAddComment(request) {
+            dispatch(
+                new events.addCommentRequested({
+                    detail: {
+                        ...request,
+                        path,
+                    },
+                }),
+            );
+        },
+        onEditComment(request) {
+            dispatch(
+                new events.editCommentRequested({
+                    detail: request,
+                }),
+            );
+        },
+        onDeleteComment(comment) {
+            dispatch(
+                new events.deleteCommentRequested({
+                    detail: comment,
+                }),
+            );
+        },
+    };
+}
+
 /** What {@link remountChangedDiffEditor} mounted, and the diff it built to do so. */
 export type RenderedDiff = DiffEditorDisplay &
     Readonly<{
@@ -531,7 +582,7 @@ export function remountChangedDiffEditor({
     rendered,
     display,
     skipEmptyDiff,
-    commentHandlers,
+    createCommentHandlers,
     onGeometryChange,
 }: Readonly<{
     parent: HTMLElement;
@@ -541,17 +592,25 @@ export function remountChangedDiffEditor({
     display: DiffEditorDisplay;
     /** Leave a diff with no changes unmounted, for a caller that shows a note in its place. */
     skipEmptyDiff?: boolean | undefined;
-    /** Only wired up when `display.enableComments` is set. */
-    commentHandlers: DiffCommentHandlers;
+    /** Called only when mounting an editor with comments enabled. */
+    createCommentHandlers: () => DiffCommentHandlers;
     /** The chunks are the ones this mount built, which go stale along with their positions. */
     onGeometryChange?: ((view: EditorView, chunks: ReadonlyArray<Chunk>) => void) | undefined;
 }>) {
     if (rendered && getObjectTypedKeys(display).every((key) => rendered[key] === display[key])) {
         return undefined;
     }
-    const oldText = Text.of(display.oldContent.split('\n'));
-    const newText = Text.of(display.newContent.split('\n'));
-    const chunks = Chunk.build(oldText, newText, diffConfig);
+    const oldText =
+        rendered?.oldContent === display.oldContent
+            ? rendered.oldText
+            : Text.of(display.oldContent.split('\n'));
+    const isUnchanged = display.oldContent === display.newContent;
+    const newText = isUnchanged
+        ? oldText
+        : rendered?.newContent === display.newContent
+          ? rendered.newText
+          : Text.of(display.newContent.split('\n'));
+    const chunks = isUnchanged ? [] : Chunk.build(oldText, newText, diffConfig);
     rendered?.editor?.destroy();
     parent.replaceChildren();
     return {
@@ -577,7 +636,7 @@ export function remountChangedDiffEditor({
                       syntaxExtensions: display.syntaxExtensions,
                       isDark: display.isDark,
                       isMobile: display.isMobile,
-                      commentHandlers: display.enableComments ? commentHandlers : undefined,
+                      commentHandlers: display.enableComments ? createCommentHandlers() : undefined,
                       onGeometryChange(view) {
                           onGeometryChange?.(view, chunks);
                       },

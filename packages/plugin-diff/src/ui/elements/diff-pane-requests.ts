@@ -19,7 +19,7 @@ import {
 import {toLineRange, type SelectedChunk} from './diff-selection.js';
 import {type DiffSettings} from './vir-diff-toolbar.element.js';
 
-const diffClient = createPluginApiClient(diffApi);
+export const diffClient = createPluginApiClient(diffApi);
 const diffSettingsWrites = new PromiseQueue();
 
 /**

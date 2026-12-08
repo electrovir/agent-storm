@@ -2,7 +2,7 @@
 
 import {GitDiffSide, GitFileChange, type PluginCallRequest} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {filterMap, getObjectTypedEntries, groupArrayBy} from '@augment-vir/common';
+import {filterMap, getObjectTypedEntries, getOrSetFromMap, groupArrayBy} from '@augment-vir/common';
 import {
     type diffApi,
     type GitDiffFile,
@@ -84,13 +84,36 @@ export function hasCompleteCommittedDiff(
     );
 }
 
-export function findSelected(
-    status: Readonly<GitDiffStatus> | undefined,
-    value: string | undefined,
-): SelectedFile | undefined {
-    if (!status || !value) {
-        return undefined;
-    }
+/**
+ * Wraps `compute` so each status object remembers its latest result, and reuses it while called
+ * again with the same `key` (compared with `===`). Keeps derived values referentially stable across
+ * re-renders until the status object itself is replaced.
+ */
+function cacheLatestByStatus<Key, Result>(
+    compute: (status: Readonly<GitDiffStatus>, key: Key) => Result,
+) {
+    const latestByStatus = new WeakMap<
+        Readonly<GitDiffStatus>,
+        Readonly<{
+            key: Key;
+            result: Result;
+        }>
+    >();
+    return (status: Readonly<GitDiffStatus>, key: Key) => {
+        const previous = latestByStatus.get(status);
+        if (previous && previous.key === key) {
+            return previous.result;
+        }
+        const result = compute(status, key);
+        latestByStatus.set(status, {
+            key,
+            result,
+        });
+        return result;
+    };
+}
+
+const findSelectedCached = cacheLatestByStatus((status, value: string) => {
     const {side, path} = extractSelectValue(value);
     const file = side && status[statusFilesKeys[side]].find((entry) => entry.path === path);
     return side && file
@@ -99,15 +122,16 @@ export function findSelected(
               file,
           }
         : undefined;
+});
+
+export function findSelected(
+    status: Readonly<GitDiffStatus> | undefined,
+    value: string | undefined,
+): SelectedFile | undefined {
+    return status && value ? findSelectedCached(status, value) : undefined;
 }
 
-export function findSelectedFiles(
-    status: Readonly<GitDiffStatus> | undefined,
-    values: ReadonlyArray<string>,
-) {
-    if (!status || !values.length) {
-        return [];
-    }
+const findSelectedFilesCached = cacheLatestByStatus((status, values: ReadonlyArray<string>) => {
     const selections = filterMap(
         values,
         (value) => {
@@ -133,7 +157,7 @@ export function findSelectedFiles(
         });
         filesBySide.set(side, matchedFiles);
     });
-    return filterMap(
+    const selected = filterMap(
         selections,
         ({side, path}) => {
             const file = filesBySide.get(side)?.get(path);
@@ -146,6 +170,14 @@ export function findSelectedFiles(
         },
         check.isDefined,
     );
+    return selected;
+});
+
+export function findSelectedFiles(
+    status: Readonly<GitDiffStatus> | undefined,
+    values: ReadonlyArray<string>,
+) {
+    return status && values.length ? findSelectedFilesCached(status, values) : [];
 }
 
 function applyMovesToSide({
@@ -158,12 +190,27 @@ function applyMovesToSide({
     incoming: ReadonlyArray<SelectedFile>;
 }>) {
     const outgoingPaths = new Set(outgoing.map(({file}) => file.path));
-    const remaining = files.filter(({path}) => !outgoingPaths.has(path));
-    const remainingPaths = new Set(remaining.map(({path}) => path));
-    return [
-        ...remaining,
-        ...incoming.filter(({file}) => !remainingPaths.has(file.path)).map(({file}) => file),
-    ];
+    const pathsToAppend = new Set(incoming.map(({file}) => file.path));
+    /**
+     * Drops moved-out rows and notes which incoming rows are already present in one pass, instead
+     * of also building a set of every remaining path.
+     */
+    const remaining = files.filter(({path}) => {
+        if (outgoingPaths.has(path)) {
+            return false;
+        }
+        pathsToAppend.delete(path);
+        return true;
+    });
+    return pathsToAppend.size
+        ? remaining.concat(
+              filterMap(
+                  incoming,
+                  ({file}) => (pathsToAppend.has(file.path) ? file : undefined),
+                  check.isDefined,
+              ),
+          )
+        : remaining;
 }
 
 /**
@@ -196,18 +243,7 @@ export function withFilesMoved(
     };
 }
 
-/** `status` with each side cut down to the files whose path contains `query`, ignoring case. */
-export function filterStatusByPath({
-    status,
-    query,
-}: Readonly<{
-    status: Readonly<GitDiffStatus> | undefined;
-    query: string;
-}>) {
-    const lowerQuery = query.toLowerCase();
-    if (!status || !lowerQuery) {
-        return status;
-    }
+const filterStatusByLowerQuery = cacheLatestByStatus((status, lowerQuery: string) => {
     function isMatch(file: Readonly<GitDiffFile>) {
         return file.path.toLowerCase().includes(lowerQuery);
     }
@@ -217,13 +253,32 @@ export function filterStatusByPath({
         unstaged: status.unstaged.filter(isMatch),
         pullRequest: status.pullRequest.filter(isMatch),
     };
+});
+
+/** `status` with each side cut down to the files whose path contains `query`, ignoring case. */
+export function filterStatusByPath({
+    status,
+    query,
+}: Readonly<{
+    status: Readonly<GitDiffStatus> | undefined;
+    query: string;
+}>) {
+    const lowerQuery = query.toLowerCase();
+    return status && lowerQuery ? filterStatusByLowerQuery(status, lowerQuery) : status;
 }
+
+const selectValuesByStatus = new WeakMap<Readonly<GitDiffStatus>, ReadonlyArray<string>>();
 
 /** Flat, ordered list of every file across both sides — the order the file-jump buttons walk. */
 export function allSelectValues(status: Readonly<GitDiffStatus> | undefined): string[] {
-    return toMenuGroups(status).flatMap(({side, files}) => {
-        return files.map((file) => toSelectValue(side, file.path));
-    });
+    if (!status) {
+        return [];
+    }
+    return getOrSetFromMap(selectValuesByStatus, status, () => {
+        return toMenuGroups(status).flatMap(({side, files}) => {
+            return files.map((file) => toSelectValue(side, file.path));
+        });
+    }).slice();
 }
 
 export function findSelectValueForPath({
@@ -274,9 +329,21 @@ export function nextSideValue(
         return undefined;
     }
     const index = files.findIndex((file) => file.path === selected.file.path);
-    const remaining = files.filter((file) => file.path !== selected.file.path);
-    const next = remaining[Math.min(index, remaining.length - 1)];
-    return next && toSelectValue(selected.side, next.path);
+    if (index < 0) {
+        return undefined;
+    }
+    /**
+     * Walks in place; `slice(index + 1)` would copy the rest of a large file list on every
+     * selection.
+     */
+    for (let nextIndex = index + 1; nextIndex < files.length; nextIndex++) {
+        const next = files[nextIndex];
+        if (next && next.path !== selected.file.path) {
+            return toSelectValue(selected.side, next.path);
+        }
+    }
+    const previous = files[index - 1];
+    return previous && toSelectValue(selected.side, previous.path);
 }
 
 /** One section of the file menu. Empty sides are dropped before rendering. */

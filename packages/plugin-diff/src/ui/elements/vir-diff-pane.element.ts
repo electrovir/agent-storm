@@ -1,15 +1,21 @@
 // cspell:words meslo menlo
 
-import {DiffLayout, settingsEndpoint, type DiffSelection} from '@agent-storm/common';
+import {
+    DiffLayout,
+    folderSettingsEndpoint,
+    settingsEndpoint,
+    type DiffSelection,
+} from '@agent-storm/common';
 import {
     ScreenSize,
+    VirFolderTrust,
     defineAppElement,
     fetchApi,
     listenToDarkMode,
     spinAnimationCss,
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
-import {extractErrorMessage, getObjectTypedKeys} from '@augment-vir/common';
+import {extractErrorMessage, getObjectTypedKeys, pickObjectKeys} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {
     asyncProp,
@@ -20,7 +26,7 @@ import {
     nothing,
     type HtmlInterpolation,
 } from 'element-vir';
-import {LucideLoaderIcon, ViraIcon, createSizedIcon, viraThemeByKeys} from 'vira';
+import {LucideLoaderIcon, ViraIcon, ViraModal, createSizedIcon, viraThemeByKeys} from 'vira';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {
     filterStatusByPath,
@@ -37,7 +43,11 @@ import {VirDiffCodeView} from './vir-diff-code-view.element.js';
 import {VirDiffCommentComposer} from './vir-diff-comment-composer.element.js';
 import {VirDiffCommentList} from './vir-diff-comment-list.element.js';
 import {VirDiffExplanation} from './vir-diff-explanation.element.js';
-import {VirDiffFileHeader, stageActionLabels} from './vir-diff-file-header.element.js';
+import {
+    VirDiffFileHeader,
+    diffFileHeaderFields,
+    stageActionLabels,
+} from './vir-diff-file-header.element.js';
 import {VirDiffFileList} from './vir-diff-file-list.element.js';
 import {VirDiffFileMenu} from './vir-diff-file-menu.element.js';
 import {VirDiffFileSection} from './vir-diff-file-section.element.js';
@@ -105,6 +115,23 @@ export const VirDiffPane = defineAppElement<{
                     };
                 },
             }),
+            /**
+             * The trusted folder that covers `folder`. Staging is refused until there is one, and
+             * review folders aren't in the folder list, so this is read for the folder itself.
+             */
+            trustedFolder: asyncProp({
+                async updateCallback({folder}: Readonly<{folder: string}>) {
+                    return (
+                        await fetchApi(folderSettingsEndpoint, HttpMethod.Post, {
+                            requestData: {
+                                folder,
+                            },
+                        })
+                    ).trustedFolder;
+                },
+            }),
+            /** The untrusted folder whose trust modal the user closed. */
+            dismissedTrustFolder: '',
         };
     },
     styles: css`
@@ -204,6 +231,9 @@ export const VirDiffPane = defineAppElement<{
     render({inputs, state, updateState, dispatch, events}) {
         const isMobile = inputs.screenSize === ScreenSize.Mobile;
         state.diffSettings.update();
+        state.trustedFolder.update({
+            folder: inputs.folder,
+        });
         /** Until the settings read lands, and if it fails, the toolbar shows these. */
         const diffSettings: DiffSettings = state.diffSettings.isResolved()
             ? state.diffSettings.value
@@ -382,7 +412,7 @@ export const VirDiffPane = defineAppElement<{
                           enableComments: !!inputs.enableComments,
                           comments: getReviewCommentLookup(state.reviewComments)(
                               selected.file.path,
-                          ).filter((comment) => !comment.line),
+                          ),
                       })}
                           ${listen(VirDiffWholeFile.events.showAnyway, async () => {
                               await controller.showLargeDiffAnyway();
@@ -654,8 +684,44 @@ export const VirDiffPane = defineAppElement<{
             `;
         }
 
+        /** A refused index write asks again even after the prompt was dismissed. */
+        const isTrustPromptShown =
+            inputs.active &&
+            !inputs.pullRequestBaseBranch &&
+            state.trustedFolder.isResolved() &&
+            !state.trustedFolder.value &&
+            (state.dismissedTrustFolder !== inputs.folder ||
+                state.indexWriteError?.folder === inputs.folder);
+
         return html`
             ${toolbarTemplate}
+            ${isTrustPromptShown
+                ? html`
+                      <${ViraModal.assign({
+                          open: true,
+                          modalTitle: 'Trust this folder?',
+                          modalSubtitle: inputs.folder,
+                      })}
+                          ${listen(ViraModal.events.modalClose, () => {
+                              updateState({
+                                  dismissedTrustFolder: inputs.folder,
+                                  indexWriteError: undefined,
+                              });
+                          })}
+                      >
+                          <${VirFolderTrust.assign({
+                              folder: inputs.folder,
+                              trustedFolder: undefined,
+                          })}
+                              ${listen(VirFolderTrust.events.trustChange, () => {
+                                  state.trustedFolder.forceUpdate({
+                                      folder: inputs.folder,
+                                  });
+                              })}
+                          ></${VirFolderTrust}>
+                      </${ViraModal}>
+                  `
+                : nothing}
             ${state.indexWriteError?.folder === inputs.folder
                 ? html`
                       <div class="index-write-error error" role="alert">
@@ -668,7 +734,7 @@ export const VirDiffPane = defineAppElement<{
                     ${selected && !state.reviewSide
                         ? html`
                               <${VirDiffFileHeader.assign({
-                                  file: selected.file,
+                                  ...pickObjectKeys(selected.file, diffFileHeaderFields),
                                   side: selected.side,
                               })}
                                   ${listen(VirDiffFileHeader.events.stageFile, async () => {

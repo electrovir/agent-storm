@@ -10,21 +10,23 @@ import {defaultFileIcon, fileIconsByExtension, fileIconsByName} from './file-ico
  * what makes framework-specific icons work.
  */
 export function toFileIconUrl(path: string): string {
-    const fileName = (path.split('/').at(-1) || '').toLowerCase();
+    const fileName = path.slice(path.lastIndexOf('/') + 1).toLowerCase();
     const byName = fileIconsByName[fileName];
     if (byName) {
         return `/file-icons/${byName}`;
     }
 
-    const segments = fileName.split('.');
-    /**
-     * Start at 1 rather than 0: the whole name was already tried above, and a dotfile's leading
-     * empty segment must not be treated as an extension.
-     */
-    const match = segments
-        .slice(1)
-        .map((_segment, index) => fileIconsByExtension[segments.slice(index + 1).join('.')])
-        .find((icon) => icon);
+    /** Runs for every rendered row; indexing avoids allocating a segments array per file name. */
+    for (
+        let dotIndex = fileName.indexOf('.');
+        dotIndex !== -1;
+        dotIndex = fileName.indexOf('.', dotIndex + 1)
+    ) {
+        const byExtension = fileIconsByExtension[fileName.slice(dotIndex + 1)];
+        if (byExtension) {
+            return `/file-icons/${byExtension}`;
+        }
+    }
 
-    return `/file-icons/${match || defaultFileIcon}`;
+    return `/file-icons/${defaultFileIcon}`;
 }

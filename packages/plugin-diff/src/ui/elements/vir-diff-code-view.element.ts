@@ -11,6 +11,7 @@ import {loadSyntaxExtensions} from '../../util/diff-syntax.js';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {
     blurDiffEditorOnScroll,
+    createDiffCommentHandlers,
     remountChangedDiffEditor,
     syncDiffEditorComments,
     toDisplayedOldContent,
@@ -240,31 +241,12 @@ export const VirDiffCodeView = defineAppElement<{
                     syntaxExtensions: state.syntax.value,
                     enableComments: inputs.enableComments,
                 },
-                commentHandlers: {
-                    onAddComment(request) {
-                        dispatch(
-                            new events.addCommentRequested({
-                                detail: {
-                                    ...request,
-                                    path,
-                                },
-                            }),
-                        );
-                    },
-                    onEditComment(request) {
-                        dispatch(
-                            new events.editCommentRequested({
-                                detail: request,
-                            }),
-                        );
-                    },
-                    onDeleteComment(comment) {
-                        dispatch(
-                            new events.deleteCommentRequested({
-                                detail: comment,
-                            }),
-                        );
-                    },
+                createCommentHandlers() {
+                    return createDiffCommentHandlers({
+                        dispatch,
+                        events,
+                        path,
+                    });
                 },
                 onGeometryChange(view, chunks) {
                     const rulerMarks = toRulerMarks(view, chunks);
