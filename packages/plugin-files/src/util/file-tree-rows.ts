@@ -1,4 +1,4 @@
-import {type GitFileChange} from '@agent-storm/common';
+import {toAncestorPaths, type GitFileChange} from '@agent-storm/common';
 import {type FileTree, type FolderListing} from '../files-api.js';
 
 /** One visible line of the file tree. */
@@ -19,14 +19,6 @@ export type FileTreeRow = Readonly<{
 
 export function joinFolderPath({parentPath, name}: Readonly<{parentPath: string; name: string}>) {
     return parentPath ? `${parentPath}/${name}` : name;
-}
-
-/** Every folder above a folder-relative path, outermost first: `a/b/c.ts` gives `a`, `a/b`. */
-export function toAncestorPaths(path: string) {
-    return path
-        .split('/')
-        .slice(0, -1)
-        .map((_segment, index, segments) => segments.slice(0, index + 1).join('/'));
 }
 
 /** The folders a tree shows: the folder itself, then each expanded folder whose parents are too. */

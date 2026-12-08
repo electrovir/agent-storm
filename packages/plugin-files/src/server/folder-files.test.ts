@@ -111,7 +111,14 @@ describe(parseStatusChanges.name, () => {
     it('skips rename sources and strips the subfolder prefix', () => {
         assert.deepEquals(
             parseStatusChanges({
-                raw: 'R  sub/new.ts\0sub/old.ts\0 M sub/a.ts\0?? other/b.ts\0MM sub/c.ts\0',
+                raw: [
+                    'R  sub/new.ts',
+                    'sub/old.ts',
+                    ' M sub/a.ts',
+                    'R  other/b.ts',
+                    ' M sub/status-shaped.ts',
+                    'MM sub/c.ts',
+                ].join('\0'),
                 prefix: 'sub/',
             }),
             [

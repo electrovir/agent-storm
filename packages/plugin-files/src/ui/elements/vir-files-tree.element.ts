@@ -1,4 +1,9 @@
-import {GitFileChange, type PluginCallRequest, type PluginCallResponse} from '@agent-storm/common';
+import {
+    GitFileChange,
+    toAncestorPaths,
+    type PluginCallRequest,
+    type PluginCallResponse,
+} from '@agent-storm/common';
 import {defineAppElement, VirSidebarSearch} from '@agent-storm/core/frontend';
 import {
     basename,
@@ -28,7 +33,7 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {type filesApi, type FileTree} from '../../files-api.js';
-import {buildFileTreeRows, toAncestorPaths, type FileTreeRow} from '../../util/file-tree-rows.js';
+import {buildFileTreeRows, type FileTreeRow} from '../../util/file-tree-rows.js';
 import {filesClient} from '../../util/files-client.js';
 
 const expandedIcon = createSizedIcon(LucideChevronDownIcon, 14);

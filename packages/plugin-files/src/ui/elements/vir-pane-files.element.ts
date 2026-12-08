@@ -1,4 +1,4 @@
-import {ViewerFileType} from '@agent-storm/common';
+import {toAncestorPaths, ViewerFileType, type FilesTabState} from '@agent-storm/common';
 import {
     defineAppElement,
     isDarkMode,
@@ -34,9 +34,9 @@ import {
     type FileContents,
     type FileTree,
 } from '../../files-api.js';
-import {toAncestorPaths, toVisibleFolderPaths} from '../../util/file-tree-rows.js';
+import {toVisibleFolderPaths} from '../../util/file-tree-rows.js';
 import {filesClient} from '../../util/files-client.js';
-import {filesTreeWidth, type FilesTabState} from '../../util/files-memory.js';
+import {filesTreeWidth} from '../../util/files-memory.js';
 import {confirmDiscard, unsavedPathsByTabId} from '../../util/unsaved-tabs.js';
 import {VirFilesEditor, type EditorDocument} from './vir-files-editor.element.js';
 import {VirFilesTree} from './vir-files-tree.element.js';

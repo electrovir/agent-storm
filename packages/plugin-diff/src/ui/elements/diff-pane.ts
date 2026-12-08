@@ -2,25 +2,36 @@ import {
     diffPaneId,
     diffTabStateShape,
     DiffView,
+    filesPaneId,
+    filesTabStateShape,
     PaneKind,
+    toAncestorPaths,
     type DiffTabState,
+    type FilesTabState,
 } from '@agent-storm/common';
 import {
+    addTab,
+    createTabId,
     DefaultTabPosition,
     findExtensionRun,
+    findShownTabIdOfKind,
+    findTabGroupId,
     PaneMounting,
     resolveTabState,
+    selectTab,
     updateTabState,
     type PaneDefinition,
     type PaneRenderParams,
+    type TabLayout,
 } from '@agent-storm/core/frontend';
 import {isReviewFolder, reviewExtension} from '@agent-storm/plugin-review';
 import {check} from '@augment-vir/assert';
-import {getEnumValues} from '@augment-vir/common';
+import {getEnumValues, removeDuplicates} from '@augment-vir/common';
 import {html, listen} from 'element-vir';
 import {createSizedIcon, LucideFileDiffIcon, ViraDropdown} from 'vira';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {resolveDiffView} from '../../util/diff-view.js';
+import {VirDiffFileHeader} from './vir-diff-file-header.element.js';
 import {VirPaneDiff} from './vir-pane-diff.element.js';
 
 const diffViewLabels: Readonly<Record<DiffView, string>> = {
@@ -28,6 +39,55 @@ const diffViewLabels: Readonly<Record<DiffView, string>> = {
     [DiffView.ManualReview]: 'Manual review',
     [DiffView.PullRequest]: 'Full pull request',
 };
+
+/**
+ * Opens `path` in the Files tab `filesTabId`, expanding its folders in the tree, or in a new Files
+ * tab in `groupId` when the layout doesn't hold that tab.
+ */
+function showFileInFilesTab(
+    layout: Readonly<TabLayout>,
+    {
+        path,
+        filesTabId,
+        groupId,
+    }: Readonly<{
+        path: string;
+        filesTabId: string | undefined;
+        groupId: string | undefined;
+    }>,
+) {
+    const filesTab = filesTabId ? layout.tabs[filesTabId] : undefined;
+    if (!filesTab) {
+        return addTab(layout, {
+            tab: {
+                id: createTabId(filesPaneId),
+                kind: filesPaneId,
+                state: {
+                    openPath: path,
+                    expandedPaths: toAncestorPaths(path),
+                } satisfies Partial<FilesTabState>,
+            },
+            groupId,
+        });
+    }
+    const {expandedPaths} = resolveTabState({
+        tabStateShape: filesTabStateShape,
+        tabState: filesTab.state,
+    });
+    return selectTab(
+        updateTabState(layout, {
+            tabId: filesTab.id,
+            state: {
+                openPath: path,
+                expandedPaths: removeDuplicates([
+                    ...expandedPaths,
+                    ...toAncestorPaths(path),
+                ]),
+            } satisfies Partial<FilesTabState>,
+        }),
+        filesTab.id,
+    );
+}
 
 function renderDiff(
     params: PaneRenderParams<typeof diffTabStateShape>,
@@ -98,6 +158,39 @@ function renderDiff(
                       ></${ViraDropdown}>
                   `,
         })}
+            ${listen(VirDiffFileHeader.events.openFile, (event) => {
+                const filesPane = params.context.panes.find((pane) => pane.id === filesPaneId);
+                /** A tab whose pane isn't loaded stays in the saved layout as a broken tab. */
+                if (!filesPane) {
+                    return;
+                }
+                const filesTabId = findShownTabIdOfKind(params.layout, filesPaneId);
+                const filesTabState =
+                    filesTabId &&
+                    resolveTabState({
+                        tabStateShape: filesTabStateShape,
+                        tabState: params.layout.tabs[filesTabId]?.state,
+                    });
+                if (
+                    filesTabId &&
+                    filesTabState &&
+                    filesTabState.openPath !== event.detail &&
+                    filesPane.confirmClose?.({
+                        tabId: filesTabId,
+                        tabState: filesTabState,
+                        context: params.context,
+                    }) === false
+                ) {
+                    return;
+                }
+                params.writeLayout((current) => {
+                    return showFileInFilesTab(current, {
+                        path: event.detail,
+                        filesTabId,
+                        groupId: findTabGroupId(current, params.tabId),
+                    });
+                });
+            })}
             ${listen(VirPaneDiff.events.diffSelectionChange, (event) => {
                 params.writeLayout((current) => {
                     const {diffSelections} = resolveTabState({

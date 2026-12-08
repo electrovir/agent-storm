@@ -1,8 +1,5 @@
-import {definePluginApi, GitFileChange} from '@agent-storm/common';
+import {definePluginApi, filesPaneId, GitFileChange} from '@agent-storm/common';
 import {defineShape, enumShape} from 'object-shape-tester';
-
-/** The Files plugin's id, which is also its pane's id. */
-export const filesPaneId = 'files';
 
 export enum FileReadStatus {
     Loaded = 'loaded',

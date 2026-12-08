@@ -4,8 +4,13 @@ import {type PluginCallRequest} from '@agent-storm/common';
 import {changeFromStatusLetter} from '@agent-storm/plugin-diff/src/server/git-diff.js';
 import {convertByteSize, extractExtension, type AnyByteSize} from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
-import {gitTimeout, hasErrorCode, readOnlyGitEnv, runCommand} from 'agent-storm-util';
-import {type Dirent} from 'node:fs';
+import {
+    createNulRecordReader,
+    gitTimeout,
+    hasErrorCode,
+    readFolderGitEnv,
+    runCommand,
+} from 'agent-storm-util';
 import {readdir, readFile, stat, writeFile} from 'node:fs/promises';
 import {isAbsolute, join, resolve} from 'node:path';
 import {
@@ -57,7 +62,7 @@ const imageMimeTypes: Readonly<Partial<Record<string, string>>> = {
 async function runGit(folder: string, args: ReadonlyArray<string>, stdin?: string | undefined) {
     const result = await runCommand('git', args, {
         cwd: folder,
-        env: readOnlyGitEnv,
+        env: await readFolderGitEnv(folder),
         maxBuffer: gitMaxBuffer,
         timeout: gitTimeout,
         stdin,
@@ -86,19 +91,6 @@ export function resolveFolderPath({folder, path}: Readonly<{folder: string; path
         throw new Error(`Path is outside the folder: ${path}`);
     }
     return resolved;
-}
-
-async function isFolderEntry({
-    entry,
-    absolutePath,
-}: Readonly<{entry: Dirent; absolutePath: string}>) {
-    if (entry.isDirectory()) {
-        return true;
-    } else if (!entry.isSymbolicLink()) {
-        return false;
-    }
-    const target = await stat(absolutePath).catch(() => undefined);
-    return !!target?.isDirectory();
 }
 
 const entryCollator = new Intl.Collator(undefined, {
@@ -136,12 +128,12 @@ async function readFolderListing({
         entries
             .filter((entry) => entry.name !== '.git')
             .map(async (entry): Promise<FolderEntry> => {
+                const linkedTarget = entry.isSymbolicLink()
+                    ? await stat(join(absolutePath, entry.name)).catch(() => undefined)
+                    : undefined;
                 return {
                     name: entry.name,
-                    isFolder: await isFolderEntry({
-                        entry,
-                        absolutePath: join(absolutePath, entry.name),
-                    }),
+                    isFolder: linkedTarget?.isDirectory() ?? entry.isDirectory(),
                     isIgnored: false,
                 };
             }),
@@ -164,40 +156,31 @@ async function readFolderListing({
  * copy record is followed by an extra NUL-terminated original path.
  */
 export function parseStatusChanges({raw, prefix}: Readonly<{raw: string; prefix: string}>) {
-    const records = raw
-        .split('\0')
-        .filter((record) => record)
-        .values();
+    const readRecord = createNulRecordReader(raw);
+    const changes: FileTree['changes'] = [];
     const renameOrCopyLetters = [
         'R',
         'C',
     ];
-    return Array.from(records, (record) => {
+    for (let record = readRecord(); record != undefined; record = readRecord()) {
         const indexLetter = record.slice(0, 1);
         const worktreeLetter = record.slice(1, 2);
         if (
             renameOrCopyLetters.includes(indexLetter) ||
             renameOrCopyLetters.includes(worktreeLetter)
         ) {
-            records.next();
+            readRecord();
         }
-        return {
-            path: record.slice(3),
-            change:
-                worktreeLetter === ' '
-                    ? changeFromStatusLetter(indexLetter)
-                    : changeFromStatusLetter(worktreeLetter),
-        };
-    }).flatMap(({path, change}) => {
-        return path.startsWith(prefix)
-            ? [
-                  {
-                      path: path.slice(prefix.length),
-                      change,
-                  },
-              ]
-            : [];
-    });
+        if (record.startsWith(prefix, 3)) {
+            changes.push({
+                path: record.slice(3 + prefix.length),
+                change: changeFromStatusLetter(
+                    worktreeLetter === ' ' ? indexLetter : worktreeLetter,
+                ),
+            });
+        }
+    }
+    return changes;
 }
 
 async function readChanges(folder: string) {
@@ -226,13 +209,24 @@ async function readChanges(folder: string) {
           });
 }
 
-/** The folder-relative paths, out of `paths`, that the repo's ignore rules match. */
+/** The listed paths that the repo's ignore rules match, relative to `folder`. */
 async function readIgnoredPaths({
     folder,
-    paths,
-}: Readonly<{folder: string; paths: ReadonlyArray<string>}>) {
-    if (!paths.length) {
-        return new Set<string>();
+    listings,
+}: Readonly<{folder: string; listings: ReadonlyArray<Readonly<FolderListing>>}>) {
+    /** Concatenates straight into the stdin string, so no path array is built for every poll. */
+    const stdin = listings.reduce((input, {path, entries}) => {
+        return entries.reduce((records, {name}) => {
+            return `${records}${joinFolderPath({
+                parentPath: path,
+                name,
+            })}\0`;
+        }, input);
+    }, '');
+    /** Checked once per listed entry on every poll, so a large ignored folder stays cheap. */
+    const ignoredPaths = new Set<string>();
+    if (!stdin) {
+        return ignoredPaths;
     }
     const output = await runGit(
         folder,
@@ -241,10 +235,15 @@ async function readIgnoredPaths({
             '--stdin',
             '-z',
         ],
-        paths.map((path) => `${path}\0`).join(''),
+        stdin,
     );
-    /** Checked once per listed entry on every poll, so a large ignored folder stays cheap. */
-    return new Set((output || '').split('\0').filter((path) => path));
+    if (output) {
+        const readRecord = createNulRecordReader(output);
+        for (let path = readRecord(); path != undefined; path = readRecord()) {
+            ignoredPaths.add(path);
+        }
+    }
+    return ignoredPaths;
 }
 
 /** Lists each requested folder, with the git status of everything under the folder. */
@@ -268,29 +267,31 @@ export async function readTree({
     ]);
     const ignoredPaths = await readIgnoredPaths({
         folder,
-        paths: listings.flatMap((listing) => {
-            return listing.entries.map((entry) => {
-                return joinFolderPath({
-                    parentPath: listing.path,
-                    name: entry.name,
-                });
-            });
-        }),
+        listings,
     });
+    if (!ignoredPaths.size) {
+        return {
+            folders: listings,
+            changes,
+        };
+    }
     return {
         folders: listings.map((listing) => {
             return {
                 ...listing,
                 entries: listing.entries.map((entry) => {
-                    return {
-                        ...entry,
-                        isIgnored: ignoredPaths.has(
-                            joinFolderPath({
-                                parentPath: listing.path,
-                                name: entry.name,
-                            }),
-                        ),
-                    };
+                    const isIgnored = ignoredPaths.has(
+                        joinFolderPath({
+                            parentPath: listing.path,
+                            name: entry.name,
+                        }),
+                    );
+                    return isIgnored
+                        ? {
+                              ...entry,
+                              isIgnored,
+                          }
+                        : entry;
                 }),
             };
         }),

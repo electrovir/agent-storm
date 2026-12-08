@@ -39,6 +39,11 @@ export const diffPaneId = 'diff';
 export const reviewPaneId = 'review';
 /** The kind of the Viewer pane. Stored in every Viewer tab of a folder's tab layout. */
 export const viewerPaneId = 'viewer';
+/**
+ * The Files plugin's id, which is also its pane's kind. Stored in every Files tab of a folder's tab
+ * layout.
+ */
+export const filesPaneId = 'files';
 
 /** How the Viewer pane shows a file. */
 export enum ViewerFileType {

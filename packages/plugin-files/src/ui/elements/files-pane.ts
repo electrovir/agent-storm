@@ -1,14 +1,12 @@
+import {filesPaneId, filesTabStateShape} from '@agent-storm/common';
 import {
     PaneMounting,
     updateTabState,
     type PaneDefinition,
     type PaneRenderParams,
 } from '@agent-storm/core/frontend';
-import {basename} from '@agent-storm/plugin-diff/src/ui/elements/diff-file-row.js';
 import {html, listen} from 'element-vir';
 import {createSizedIcon, LucideFolderTreeIcon} from 'vira';
-import {filesPaneId} from '../../files-api.js';
-import {filesTabStateShape} from '../../util/files-memory.js';
 import {confirmDiscard, unsavedPathsByTabId} from '../../util/unsaved-tabs.js';
 import {VirPaneFiles} from './vir-pane-files.element.js';
 
@@ -37,8 +35,8 @@ function renderFiles(params: PaneRenderParams<typeof filesTabStateShape>) {
 export const filesPane: PaneDefinition<typeof filesTabStateShape> = {
     id: filesPaneId,
     tabStateShape: filesTabStateShape,
-    label({tabState}) {
-        return tabState.openPath ? basename(tabState.openPath) : 'Files';
+    label() {
+        return 'Files';
     },
     newTabEntries() {
         return [

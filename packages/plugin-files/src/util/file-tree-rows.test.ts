@@ -1,19 +1,7 @@
 import {GitFileChange} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {buildFileTreeRows, toAncestorPaths, toVisibleFolderPaths} from './file-tree-rows.js';
-
-describe(toAncestorPaths.name, () => {
-    it('lists every parent folder, outermost first', () => {
-        assert.deepEquals(toAncestorPaths('a/b/c.ts'), [
-            'a',
-            'a/b',
-        ]);
-    });
-    it('has none for a top-level entry', () => {
-        assert.isLengthExactly(toAncestorPaths('c.ts'), 0);
-    });
-});
+import {buildFileTreeRows, toVisibleFolderPaths} from './file-tree-rows.js';
 
 describe(toVisibleFolderPaths.name, () => {
     it('drops expanded folders inside a collapsed one', () => {
