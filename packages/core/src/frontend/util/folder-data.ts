@@ -83,7 +83,7 @@ export function createFolderData() {
         updateStatus: undefined,
         updateCheckedAtMs: 0,
     };
-    let pendingSettings: {revision: string; response: Promise<Settings>} | undefined;
+    const pendingSettings = new Map<string, Promise<Settings>>();
     let startedRefreshCount = 0;
     let lastHandledRefresh = 0;
     let isDestroyed = false;
@@ -112,18 +112,15 @@ export function createFolderData() {
     function readSettings(revision: string) {
         if (fetched.settings?.revision === revision) {
             return fetched.settings.value;
-        } else if (pendingSettings?.revision === revision) {
-            return pendingSettings.response;
+        }
+        const pending = pendingSettings.get(revision);
+        if (pending) {
+            return pending;
         }
         const response = fetchApi(settingsEndpoint, HttpMethod.Get).finally(() => {
-            if (pendingSettings?.response === response) {
-                pendingSettings = undefined;
-            }
+            pendingSettings.delete(revision);
         });
-        pendingSettings = {
-            revision,
-            response,
-        };
+        pendingSettings.set(revision, response);
         return response;
     }
 
@@ -167,9 +164,14 @@ export function createFolderData() {
             setDebugLogEnabled(!!settings.enableDebugLogs);
             const previous = observable.value;
             const previousSnapshot = previous.snapshot;
+            const firstChangedFolderIndex =
+                previousSnapshot?.folders.length === listing.folders.length
+                    ? listing.folders.findIndex((folder, index) => {
+                          return !check.deepEquals(previousSnapshot.folders[index], folder);
+                      })
+                    : 0;
             const isFolderListUnchanged =
-                check.isDefined(previousSnapshot) &&
-                check.deepEquals(previousSnapshot.folders, listing.folders);
+                check.isDefined(previousSnapshot) && firstChangedFolderIndex === -1;
             const isRepoListUnchanged =
                 check.isDefined(previousSnapshot) &&
                 check.deepEquals(previousSnapshot.repos, listing.repos);
@@ -193,14 +195,19 @@ export function createFolderData() {
             ) {
                 localStorageClient.sidebarSnapshot.write(snapshot);
             }
+            const hasCompletePreviousFolderInfo =
+                previous.folderInfo.size === previousSnapshot?.folders.length;
             const folderInfo =
                 isFolderListUnchanged && previous.folderInfo.size === listing.folders.length
                     ? previous.folderInfo
-                    : listing.folders.reduce((folderInfoByPath, folder) => {
+                    : listing.folders.reduce((folderInfoByPath, folder, index) => {
                           const previousFolder = previous.folderInfo.get(folder.path);
                           return folderInfoByPath.set(
                               folder.path,
-                              previousFolder && check.deepEquals(previousFolder, folder)
+                              previousFolder &&
+                                  ((hasCompletePreviousFolderInfo &&
+                                      index < firstChangedFolderIndex) ||
+                                      check.deepEquals(previousFolder, folder))
                                   ? previousFolder
                                   : folder,
                           );

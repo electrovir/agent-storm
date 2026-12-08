@@ -239,12 +239,11 @@ const codeLabels: Readonly<Record<string, string>> = {
 
 /** Like "Cmd+Ctrl+A", in the current platform's words. */
 export function formatShortcut(shortcut: Readonly<KeyboardShortcut>) {
-    return [
-        ...modifierLabels[currentKeyboardPlatform]
-            .filter((modifier) => shortcut[modifier.key])
-            .map((modifier) => modifier.label),
-        codeLabels[shortcut.code] || shortcut.code.replace(/^(Key|Digit)/, ''),
-    ].join('+');
+    /** Builds the string in one pass, without filter, map, and spread arrays per call. */
+    const modifiers = modifierLabels[currentKeyboardPlatform].reduce((prefix, {key, label}) => {
+        return shortcut[key] ? `${prefix}${label}+` : prefix;
+    }, '');
+    return modifiers + (codeLabels[shortcut.code] || shortcut.code.replace(/^(Key|Digit)/, ''));
 }
 
 /** `label` followed by its shortcuts, like "Archive thread [Cmd+Ctrl+A]", for a tooltip. */

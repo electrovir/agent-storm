@@ -514,6 +514,43 @@ describe(syncSessionTabs.name, () => {
             },
         );
     });
+    it('preserves split sizes and focus when missing sessions close several groups', () => {
+        const start = selectTab(
+            createTabLayout([
+                [
+                    {
+                        id: 'shell:left',
+                        kind: PaneKind.Shell,
+                    },
+                ],
+                [
+                    createTab('editor'),
+                ],
+                [
+                    {
+                        id: 'shell:focused',
+                        kind: PaneKind.Shell,
+                    },
+                ],
+                [
+                    {
+                        id: 'shell:kept',
+                        kind: PaneKind.Shell,
+                    },
+                ],
+            ]),
+            'shell:focused',
+        );
+        assert.deepEquals(
+            syncSessionTabs(start, {
+                kind: PaneKind.Shell,
+                sessionIds: [
+                    'kept',
+                ],
+            }),
+            closeTab(closeTab(start, 'shell:left'), 'shell:focused'),
+        );
+    });
     it('keeps a replacement in its surviving group when another group is farther right', () => {
         const start = createTabLayout([
             [
@@ -849,6 +886,34 @@ describe(listDisplayedTabIds.name, () => {
                     'chat1',
                 ],
             ],
+        );
+    });
+});
+
+describe(listGroupIds.name, () => {
+    it('reads an unsplit root group only from the layout itself', () => {
+        const layout = {
+            ...createTabLayout([]),
+            rootId: 'constructor',
+        };
+        assert.deepEquals(
+            {
+                inherited: listGroupIds(layout),
+                saved: listGroupIds({
+                    ...layout,
+                    groups: {
+                        constructor: {
+                            tabIds: [],
+                        },
+                    },
+                }),
+            },
+            {
+                inherited: [],
+                saved: [
+                    'constructor',
+                ],
+            },
         );
     });
 });

@@ -11,13 +11,13 @@ import {
     paneAttentionPriority,
     resolvePaneTabState,
     sidebarContextMenuOffset,
+    toStaticTabRoute,
     trackPointerDrag,
     type AnyPaneDefinition,
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {
-    filterMap,
     getObjectTypedEntries,
     getObjectTypedValues,
     getOrSet,
@@ -45,7 +45,11 @@ import {
     type ViraTab,
 } from 'vira';
 import {findActivityById, orderMainTabs} from '../../util/activity-route.js';
-import {listActivityToggles, setActivityEnabled} from '../../util/activity-toggles.js';
+import {
+    getPendingActivityIdSet,
+    listActivityToggles,
+    setActivityEnabled,
+} from '../../util/activity-toggles.js';
 import {router} from '../../util/router.js';
 
 const dropLineThicknessPx = 2;
@@ -84,17 +88,63 @@ const shownTabsByOrder = new WeakMap<
     }>
 >();
 
-type SavedTabLayouts = Readonly<UiLayout['tabLayouts']>;
-const panesByList = new WeakMap<
-    AppContext['panes'],
-    ReadonlyMap<AnyPaneDefinition['id'], AnyPaneDefinition>
+const mainTabDisplaysByActivity = new WeakMap<
+    AppContext['activities'][number],
+    Readonly<{
+        labelText: string;
+        isPending: boolean;
+        tab: ViraTab;
+    }>
 >();
-const attentionSourcesByLayout = new WeakMap<
+const currentMainTabRouteByHost = new WeakMap<HTMLElement, FullSpaRoute>();
+
+function createMainTabPaths(activityId: string) {
+    const fullPaths = [
+        activityId,
+    ];
+    return {
+        path: activityId,
+        fullPaths,
+        PathsType: fullPaths,
+    };
+}
+
+type SavedTabLayouts = Readonly<UiLayout['tabLayouts']>;
+type SavedPaneTabs = Readonly<SavedTabLayouts[string]['tabs']>;
+const paneAttentionIndexByList = new WeakMap<
+    AppContext['panes'],
+    Readonly<{
+        panesById: ReadonlyMap<AnyPaneDefinition['id'], AnyPaneDefinition>;
+        sourcesByTabs: WeakMap<SavedPaneTabs, ReturnType<typeof collectTabAttentionSources>>;
+    }>
+>();
+const attentionGroupsByLayout = new WeakMap<
     SavedTabLayouts,
-    WeakMap<AppContext['panes'], ReturnType<typeof collectPaneAttentionSources>>
+    WeakMap<AppContext['panes'], ReturnType<typeof collectPaneAttentionGroups>>
 >();
 
-function collectPaneAttentionSources({
+function collectTabAttentionSources(
+    tabs: SavedPaneTabs,
+    panesById: ReadonlyMap<AnyPaneDefinition['id'], AnyPaneDefinition>,
+) {
+    /** One pass that skips panes with no attention check, so no array of every tab is built. */
+    const sources = [];
+    for (const tab of getObjectTypedValues(tabs)) {
+        const pane = panesById.get(tab.kind);
+        if (pane?.findAttention) {
+            sources.push({
+                pane,
+                tabState: resolvePaneTabState({
+                    tabStateShape: pane.tabStateShape,
+                    tab,
+                }),
+            });
+        }
+    }
+    return sources;
+}
+
+function collectPaneAttentionGroups({
     tabLayouts,
     panes,
 }: Readonly<{
@@ -105,34 +155,28 @@ function collectPaneAttentionSources({
     if (!layouts.length) {
         return [];
     }
-    const panesById = getOrSetFromMap(panesByList, panes, () => {
-        return indexContributionsById(panes);
+    const index = getOrSetFromMap(paneAttentionIndexByList, panes, () => {
+        return {
+            panesById: indexContributionsById(panes),
+            sourcesByTabs: new WeakMap(),
+        };
     });
-    return layouts.flatMap(
-        ([
-            key,
-            layout,
-        ]) => {
-            const {scope} = parsePaneGroupKey(key);
-            return filterMap(
-                getObjectTypedValues(layout.tabs),
-                (paneTab) => {
-                    const pane = panesById.get(paneTab.kind);
-                    return pane?.findAttention
-                        ? {
-                              scope,
-                              pane,
-                              tabState: resolvePaneTabState({
-                                  tabStateShape: pane.tabStateShape,
-                                  tab: paneTab,
-                              }),
-                          }
-                        : undefined;
-                },
-                check.isDefined,
-            );
-        },
-    );
+    const groups = [];
+    for (const [
+        key,
+        layout,
+    ] of layouts) {
+        const sources = getOrSetFromMap(index.sourcesByTabs, layout.tabs, () => {
+            return collectTabAttentionSources(layout.tabs, index.panesById);
+        });
+        if (sources.length) {
+            groups.push({
+                scope: parsePaneGroupKey(key).scope,
+                sources,
+            });
+        }
+    }
+    return groups;
 }
 
 function groupPaneAttentionScopes(context: AppContext) {
@@ -140,30 +184,55 @@ function groupPaneAttentionScopes(context: AppContext) {
     if (!tabLayouts) {
         return undefined;
     }
-    const sourcesByPaneList = getOrSetFromMap(
-        attentionSourcesByLayout,
+    const groupsByPaneList = getOrSetFromMap(
+        attentionGroupsByLayout,
         tabLayouts,
         () => new WeakMap(),
     );
-    const sources = getOrSetFromMap(sourcesByPaneList, context.panes, () => {
-        return collectPaneAttentionSources({
+    const groups = getOrSetFromMap(groupsByPaneList, context.panes, () => {
+        return collectPaneAttentionGroups({
             tabLayouts,
             panes: context.panes,
         });
     });
-    const scopesByAttention: Partial<
-        Record<PaneAttention, Set<(typeof sources)[number]['scope']>>
-    > = {};
-    sources.forEach(({scope, pane, tabState}) => {
-        const attention = pane.findAttention?.({
-            tabState,
-            context,
-        });
-        if (attention) {
-            getOrSet(scopesByAttention, attention, () => new Set()).add(scope);
+    /** Stays undefined while no pane reports attention, so most renders allocate no sets. */
+    let scopesByAttention:
+        | Partial<Record<PaneAttention, Set<(typeof groups)[number]['scope']>>>
+        | undefined;
+    for (const {scope, sources} of groups) {
+        for (const {pane, tabState} of sources) {
+            const attention = pane.findAttention?.({
+                tabState,
+                context,
+            });
+            if (attention) {
+                scopesByAttention ??= {};
+                getOrSet(scopesByAttention, attention, () => new Set()).add(scope);
+            }
         }
-    });
+    }
     return scopesByAttention;
+}
+
+function findTabAttention(
+    tab: Readonly<AppContext['activities'][number]>,
+    paneAttentionScopes: Readonly<ReturnType<typeof groupPaneAttentionScopes>>,
+) {
+    if (!paneAttentionScopes || !tab.findShownPaneAttentions) {
+        return undefined;
+    }
+    for (const attention of paneAttentionPriority) {
+        const scopes = paneAttentionScopes[attention];
+        if (!scopes) {
+            continue;
+        }
+        for (const scope of scopes) {
+            if (tab.findShownPaneAttentions(scope).includes(attention)) {
+                return attention;
+            }
+        }
+    }
+    return undefined;
 }
 
 /**
@@ -249,6 +318,14 @@ export const VirMainTabs = defineAppElement<{
         const context = inputs.context;
         const isVertical = !inputs.isHorizontal;
         host.toggleAttribute('data-horizontal', !isVertical);
+        const previousRoute = currentMainTabRouteByHost.get(host);
+        const currentRoute =
+            previousRoute?.paths[0] === inputs.activityId
+                ? previousRoute
+                : toStaticTabRoute(inputs.activityId);
+        if (currentRoute !== previousRoute) {
+            currentMainTabRouteByHost.set(host, currentRoute);
+        }
         const layout = context.uiLayout.value.layout;
         const order = orderMainTabs(layout?.mainTabOrder, context.activities);
         const enabledActivities = layout?.enabledActivities;
@@ -263,9 +340,11 @@ export const VirMainTabs = defineAppElement<{
                 tabs: shownTabs,
             });
         }
-        const pendingActivityIds = context.plugins.value.pendingActivityIds;
+        const pendingActivityIds = getPendingActivityIdSet(
+            context.plugins.value.pendingActivityIds,
+        );
         const paneAttentionScopes = shownTabs.some((tab) => {
-            return !!tab.findShownPaneAttentions && !pendingActivityIds.includes(tab.id);
+            return !!tab.findShownPaneAttentions && !pendingActivityIds.has(tab.id);
         })
             ? groupPaneAttentionScopes(context)
             : undefined;
@@ -343,17 +422,14 @@ export const VirMainTabs = defineAppElement<{
                 onMove(moveEvent) {
                     const insertIndex = findInsertIndex(moveEvent);
                     const hostRect = host.getBoundingClientRect();
-                    const nextRect = dropTargets[insertIndex]?.getBoundingClientRect();
-                    const previousRect = dropTargets[insertIndex - 1]?.getBoundingClientRect();
-                    const edge = nextRect
-                        ? isVertical
-                            ? nextRect.top
-                            : nextRect.left
-                        : previousRect
-                          ? isVertical
-                              ? previousRect.bottom
-                              : previousRect.right
-                          : 0;
+                    const edge =
+                        dropTargets[insertIndex]?.getBoundingClientRect()[
+                            isVertical ? 'top' : 'left'
+                        ] ??
+                        dropTargets[insertIndex - 1]?.getBoundingClientRect()[
+                            isVertical ? 'bottom' : 'right'
+                        ] ??
+                        0;
                     const nextDropLine = isVertical
                         ? {
                               left: 0,
@@ -381,14 +457,21 @@ export const VirMainTabs = defineAppElement<{
                         return;
                     }
                     const insertIndex = findInsertIndex(endEvent);
-                    const reordered = shownTabs
+                    const reorderedIds = shownTabs
                         .filter((tab) => tab !== draggedTab)
-                        .toSpliced(insertIndex, 0, draggedTab);
+                        .toSpliced(insertIndex, 0, draggedTab)
+                        .map((tab) => tab.id);
+                    /** Hidden tabs keep their saved order after the shown ones. */
+                    if (shownTabs.length < order.length) {
+                        const shownTabSet = new Set(shownTabs);
+                        order.forEach((tab) => {
+                            if (!shownTabSet.has(tab)) {
+                                reorderedIds.push(tab.id);
+                            }
+                        });
+                    }
                     context.uiLayout.setActivityBar({
-                        order: [
-                            ...reordered,
-                            ...order.filter((tab) => !shownTabs.includes(tab)),
-                        ].map((tab) => tab.id),
+                        order: reorderedIds,
                     });
                 },
             });
@@ -425,24 +508,24 @@ export const VirMainTabs = defineAppElement<{
                                 context,
                                 state: context.activityStates[tab.id],
                             });
-                            const isPending = pendingActivityIds.includes(tab.id);
+                            const isPending = pendingActivityIds.has(tab.id);
                             const label =
                                 count == undefined ? tab.label : `${tab.label} (${count})`;
-                            const attention =
-                                isPending || !tab.findShownPaneAttentions
-                                    ? undefined
-                                    : paneAttentionPriority.find((candidate) => {
-                                          const scopes = paneAttentionScopes?.[candidate];
-                                          return (
-                                              !!scopes &&
-                                              [...scopes].some((scope) => {
-                                                  return tab
-                                                      .findShownPaneAttentions?.(scope)
-                                                      .includes(candidate);
-                                              })
-                                          );
-                                      });
-                            return {
+                            const attention = isPending
+                                ? undefined
+                                : findTabAttention(tab, paneAttentionScopes);
+                            const icon = isPending
+                                ? pendingActivityIcon
+                                : attention && attentionIcons[attention];
+                            const cached = mainTabDisplaysByActivity.get(tab);
+                            if (
+                                cached?.labelText === label &&
+                                cached.tab.icon === icon &&
+                                cached.isPending === isPending
+                            ) {
+                                return cached.tab;
+                            }
+                            const tabDisplay = {
                                 label: isPending
                                     ? html`
                                           <span
@@ -454,28 +537,18 @@ export const VirMainTabs = defineAppElement<{
                                           </span>
                                       `
                                     : label,
-                                icon: isPending
-                                    ? pendingActivityIcon
-                                    : attention && attentionIcons[attention],
-                                paths: {
-                                    path: tab.id,
-                                    fullPaths: [
-                                        tab.id,
-                                    ],
-                                    PathsType: [
-                                        tab.id,
-                                    ],
-                                },
-                            };
+                                icon,
+                                paths: cached?.tab.paths ?? createMainTabPaths(tab.id),
+                            } satisfies ViraTab;
+                            mainTabDisplaysByActivity.set(tab, {
+                                labelText: label,
+                                isPending,
+                                tab: tabDisplay,
+                            });
+                            return tabDisplay;
                         }),
                         router: mainTabRouter,
-                        currentRoute: {
-                            paths: [
-                                inputs.activityId,
-                            ],
-                            search: undefined,
-                            hash: undefined,
-                        },
+                        currentRoute,
                         barDirection: isVertical
                             ? ViraTabsBarDirection.Right
                             : ViraTabsBarDirection.Bottom,

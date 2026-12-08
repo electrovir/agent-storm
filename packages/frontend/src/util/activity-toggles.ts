@@ -3,6 +3,18 @@ import {
     type AnyActivityDefinition,
     type AppContext,
 } from '@agent-storm/core/frontend';
+import {getOrSetFromMap} from '@augment-vir/common';
+
+const emptyPendingActivityIds: ReadonlySet<string> = new Set();
+const pendingActivityIdsByList = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
+
+export function getPendingActivityIdSet(pendingActivityIds: ReadonlyArray<string>) {
+    return pendingActivityIds.length
+        ? getOrSetFromMap(pendingActivityIdsByList, pendingActivityIds, () => {
+              return new Set(pendingActivityIds);
+          })
+        : emptyPendingActivityIds;
+}
 
 /**
  * Each of `activities` that the user can show or hide, in the given order. A pending plugin's
@@ -16,8 +28,9 @@ export function listActivityToggles({
     context: Pick<AppContext, 'uiLayout' | 'plugins'>;
     activities: ReadonlyArray<AnyActivityDefinition>;
 }>) {
+    const pendingActivityIds = getPendingActivityIdSet(context.plugins.value.pendingActivityIds);
     const toggles = activities
-        .filter((activity) => !context.plugins.value.pendingActivityIds.includes(activity.id))
+        .filter((activity) => !pendingActivityIds.has(activity.id))
         .map((activity) => {
             return {
                 activity,

@@ -1,6 +1,11 @@
 import {agentStormService, clientDebugLogEndpoint, pluginCallEndpoint} from '@agent-storm/common';
 import {assertWrap} from '@augment-vir/assert';
-import {type BivariantFunction, getOrSetFromMap, HttpStatus} from '@augment-vir/common';
+import {
+    type BivariantFunction,
+    getOrSetFromMap,
+    HttpStatus,
+    mapObjectValuesSync,
+} from '@augment-vir/common';
 import {
     type ClientFetch,
     type DefinableHttpMethod,
@@ -48,9 +53,20 @@ const authFetch: ClientFetch = async (url, requestInit) => {
 export const client = new RestVirClient(agentStormService, getBackendBaseUrl(), authFetch);
 
 /** The client's fetch methods per endpoint definition, so a call does not rebuild them. */
-const methodsByEndpoint = new WeakMap<
+const requestsByEndpoint = new WeakMap<
     EndpointDefinition,
-    Partial<ReturnType<typeof client.fetch>>
+    Readonly<{
+        methods: Partial<
+            Record<
+                DefinableHttpMethod,
+                Readonly<{
+                    fetch: ReturnType<typeof client.fetch>[DefinableHttpMethod];
+                    name: string;
+                }>
+            >
+        >;
+        isTimingLogged: boolean;
+    }>
 >();
 
 /** Unwraps the `Ok` response data and starts a fresh login check on `401`. */
@@ -69,33 +85,46 @@ export async function fetchApi<
      * this endpoint's fetch with its own params is asserted once here. The signature above is what
      * callers are checked against.
      */
-    const methods = getOrSetFromMap(methodsByEndpoint, endpoint, () => client.fetch(endpoint));
-    const runFetch = assertWrap.isDefined(methods[method]) satisfies BivariantFunction<
-        any,
-        Promise<unknown>
-    > as (...fetchParams: typeof params) => Promise<EndpointFetchOutput<any, any, true>>;
+    const {methods, isTimingLogged} = getOrSetFromMap(requestsByEndpoint, endpoint, () => {
+        const path = endpoint.path;
+        return {
+            methods: mapObjectValuesSync(client.fetch(endpoint), (method, fetch) => {
+                return {
+                    fetch,
+                    name: `${method} ${path}`,
+                };
+            }),
+            /**
+             * Plugin calls are logged by their call's name instead. Logging the debug log's own
+             * sends would log a send for every send.
+             */
+            isTimingLogged:
+                path !== pluginCallEndpoint.path && path !== clientDebugLogEndpoint.path,
+        };
+    });
+    const request = assertWrap.isDefined(methods[method]);
+    const runFetch = request.fetch satisfies BivariantFunction<any, Promise<unknown>> as (
+        ...fetchParams: typeof params
+    ) => Promise<EndpointFetchOutput<any, any, true>>;
     const startedAt = performance.now();
-    const result = await runFetch(...params).finally(() => {
-        const name = `${method} ${endpoint.path}`;
+    const pendingResult = runFetch(...params);
+    /** Try/finally on the awaited call avoids the promise `.finally` creates. */
+    let result: Awaited<typeof pendingResult>;
+    try {
+        result = await pendingResult;
+    } finally {
         recordPerf({
             category: PerfCategory.Request,
-            name,
+            name: request.name,
             milliseconds: performance.now() - startedAt,
         });
-        /**
-         * Plugin calls are logged by their call's name instead. Logging the debug log's own sends
-         * would log a send for every send.
-         */
-        if (
-            endpoint.path !== pluginCallEndpoint.path &&
-            endpoint.path !== clientDebugLogEndpoint.path
-        ) {
+        if (isTimingLogged) {
             logRequestTiming({
-                name,
+                name: request.name,
                 startedAt,
             });
         }
-    });
+    }
     if (result.Ok) {
         return result.Ok.responseData;
     }
@@ -103,7 +132,7 @@ export async function fetchApi<
     if (errorOutput?.status === HttpStatus.Unauthorized) {
         void recheckLogin();
     }
-    throw new Error(`${method} ${endpoint.path} failed: ${String(errorOutput?.responseData)}`);
+    throw new Error(`${request.name} failed: ${String(errorOutput?.responseData)}`);
 }
 
 setDebugLogSender((requestData) => {

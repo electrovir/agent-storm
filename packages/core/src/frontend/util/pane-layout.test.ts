@@ -37,6 +37,13 @@ describe(resolveTabState.name, () => {
             ],
         );
     });
+    it('returns independent default state objects for tabs without saved values', () => {
+        const inputs = {
+            tabStateShape,
+            tabState: undefined,
+        };
+        assert.notStrictEquals(resolveTabState(inputs), resolveTabState(inputs));
+    });
     it('replaces an invalid value with its default and drops unknown keys', () => {
         assert.deepEquals(
             resolveTabState({
@@ -180,6 +187,29 @@ describe(placeInLanes.name, () => {
                 undefined,
                 'first',
                 'kept',
+            ],
+        );
+    });
+    it('appends the first new key when the free slots are sparse holes', () => {
+        assert.deepEquals(
+            placeInLanes({
+                lanes: new Array<string | undefined>(2).concat([
+                    'kept',
+                ]),
+                keys: [
+                    'first',
+                    'second',
+                    'kept',
+                    'third',
+                    'fourth',
+                ],
+            }),
+            [
+                'second',
+                'third',
+                'kept',
+                'first',
+                'fourth',
             ],
         );
     });

@@ -16,18 +16,24 @@ export function resolveTabState<const TabStateShape extends Shape>({
     tabStateShape: TabStateShape;
     tabState: Readonly<TabState> | undefined;
 }>) {
+    const defaults: Readonly<TabState> = tabStateShape.default;
+    const defaultEntries = getObjectTypedEntries(defaults);
+    if (tabState == undefined || !defaultEntries.length) {
+        return typedObjectFromEntries(
+            defaultEntries,
+        ) satisfies TabState as TabStateShape['runtimeType'];
+    }
     /** `checkValidShape` keeps the compiled checker on the partial shape. */
     const ownValueShape = getOrSetFromMap(partialTabStateShapes, tabStateShape, () => {
         return partialShape(tabStateShape);
     });
-    const defaults: Readonly<TabState> = tabStateShape.default;
     return typedObjectFromEntries(
-        getObjectTypedEntries(defaults).map(
+        defaultEntries.map(
             ([
                 key,
                 defaultValue,
             ]) => {
-                const value = tabState?.[key];
+                const value = tabState[key];
                 const isValid =
                     value !== undefined &&
                     checkValidShape(
@@ -80,18 +86,24 @@ export function placeInLanes({
         return keptLanes.slice(0, keptLanes.findLastIndex((key) => key != undefined) + 1);
     }
 
-    /** `indexOf` skips sparse holes. The first insertion makes them available to later keys. */
+    /** `indexOf` skips sparse holes. Later keys can fill those holes as `Array.from` visits them. */
     const firstOpenLane = keptLanes.indexOf(undefined);
-    const lanesWithFirstKey =
-        firstOpenLane === -1
-            ? [
-                  ...keptLanes,
-                  firstKey.value,
-              ]
-            : keptLanes.with(firstOpenLane, firstKey.value);
-    const filledLanes = lanesWithFirstKey.map((key) => key ?? newKeys.next().value);
-    const remainingKeys = [...newKeys];
-    return remainingKeys.length
-        ? filledLanes.concat(remainingKeys)
-        : filledLanes.slice(0, filledLanes.findLastIndex((key) => key != undefined) + 1);
+    const filledLanes = Array.from(keptLanes, (key, index) => {
+        return index === firstOpenLane ? firstKey.value : (key ?? newKeys.next().value);
+    });
+    if (firstOpenLane === -1) {
+        return [
+            ...filledLanes,
+            firstKey.value,
+            ...newKeys,
+        ];
+    }
+    const nextKey = newKeys.next();
+    return nextKey.done
+        ? filledLanes.slice(0, filledLanes.findLastIndex((key) => key != undefined) + 1)
+        : [
+              ...filledLanes,
+              nextKey.value,
+              ...newKeys,
+          ];
 }

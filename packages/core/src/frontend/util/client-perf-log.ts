@@ -1,4 +1,4 @@
-import {clientPerfEndpoint, type PerfTiming} from '@agent-storm/common';
+import {clientPerfEndpoint, listSlowestEntries, type PerfTiming} from '@agent-storm/common';
 import {getOrSetFromMap} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {convertDuration, type AnyDuration} from 'date-vir';
@@ -26,9 +26,14 @@ const listedEntryCount = 15;
 /** Counts elements inside every shadow root too, which `querySelectorAll` alone skips. */
 function countElements(root: Readonly<Document | ShadowRoot>): number /* recursive */ {
     const elements = root.querySelectorAll('*');
-    return [...elements].reduce((count, {shadowRoot}) => {
-        return shadowRoot ? count + countElements(shadowRoot) : count;
-    }, elements.length);
+    /** Walks the NodeList in place, where spreading it copied every element in the document. */
+    let count = elements.length;
+    elements.forEach(({shadowRoot}) => {
+        if (shadowRoot) {
+            count += countElements(shadowRoot);
+        }
+    });
+    return count;
 }
 
 function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
@@ -38,6 +43,11 @@ function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
         maxMilliseconds: Math.round(timing.maxMilliseconds),
     };
 }
+
+const timingsByNameByWindow = new WeakMap<
+    ReadonlyArray<Readonly<PerfTiming>>,
+    ReadonlyMap<string, Readonly<PerfTiming>>
+>();
 
 /** Sums timings with the same name, across the windows they came from. */
 function mergeTimings({
@@ -50,9 +60,11 @@ function mergeTimings({
     if (!previous.length || !current.length) {
         return previous.length ? previous : current;
     }
-    const previousByName = previous.reduce((byName, timing) => {
-        return byName.set(timing.name, timing);
-    }, new Map<string, Readonly<PerfTiming>>());
+    const previousByName = getOrSetFromMap(timingsByNameByWindow, previous, () => {
+        return previous.reduce((byName, timing) => {
+            return byName.set(timing.name, timing);
+        }, new Map<string, Readonly<PerfTiming>>());
+    });
     const merged = current.reduce((byName, timing) => {
         const existing = byName.get(timing.name);
         if (!existing) {
@@ -64,7 +76,7 @@ function mergeTimings({
             totalMilliseconds: (existing.totalMilliseconds || 0) + timing.totalMilliseconds,
             maxMilliseconds: Math.max(existing.maxMilliseconds || 0, timing.maxMilliseconds),
         });
-    }, previousByName);
+    }, new Map(previousByName));
     return [
         ...merged.values(),
     ];
@@ -75,10 +87,11 @@ const slowestByTimings = new WeakMap<ReadonlyArray<Readonly<PerfTiming>>, PerfTi
 
 function listSlowest(timings: ReadonlyArray<Readonly<PerfTiming>>) {
     return getOrSetFromMap(slowestByTimings, timings, () => {
-        return timings
-            .toSorted((first, second) => second.totalMilliseconds - first.totalMilliseconds)
-            .slice(0, listedEntryCount)
-            .map(roundTiming);
+        return listSlowestEntries(
+            timings,
+            ({totalMilliseconds}) => totalMilliseconds,
+            listedEntryCount,
+        ).map(roundTiming);
     });
 }
 

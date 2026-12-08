@@ -138,9 +138,22 @@ export const VirOnboardingModal = defineAppElement<{
         }
     `,
     init({inputs, state, updateState}) {
+        const finishedSteps = new Set<string>();
+
+        function applyFinishedSteps(status: Readonly<OnboardingStatus>) {
+            return finishedSteps.size
+                ? {
+                      ...status,
+                      pendingSteps: status.pendingSteps.filter((step) => !finishedSteps.has(step)),
+                  }
+                : status;
+        }
+
         async function loadStatus() {
             try {
-                const status = await fetchApi(onboardingEndpoint, HttpMethod.Get);
+                const status = applyFinishedSteps(
+                    await fetchApi(onboardingEndpoint, HttpMethod.Get),
+                );
                 updateState({
                     status,
                     steps: status.pendingSteps,
@@ -182,9 +195,15 @@ export const VirOnboardingModal = defineAppElement<{
             removeFinishedListener: createPluginApiClient(coreEventsApi).listen(
                 'onboardingFinished',
                 async ({steps}) => {
+                    if (state.status && !state.isOpen) {
+                        return;
+                    }
+                    steps.forEach((step) => {
+                        finishedSteps.add(step);
+                    });
                     if (!state.isOpen) {
                         return;
-                    } else if (state.steps.every((step) => steps.includes(step))) {
+                    } else if (state.steps.every((step) => finishedSteps.has(step))) {
                         updateState({
                             isOpen: false,
                         });
@@ -192,7 +211,9 @@ export const VirOnboardingModal = defineAppElement<{
                     }
                     try {
                         updateState({
-                            status: await fetchApi(onboardingEndpoint, HttpMethod.Get),
+                            status: applyFinishedSteps(
+                                await fetchApi(onboardingEndpoint, HttpMethod.Get),
+                            ),
                         });
                     } catch {
                         /** The steps finished elsewhere just keep their Skip until the next load. */

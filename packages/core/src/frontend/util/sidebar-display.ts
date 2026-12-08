@@ -107,12 +107,9 @@ export function getPrRingDisplay(folder: Readonly<FolderInfo>) {
         showsLocalChanges,
         icon: showsLocalChanges ? localChangesIcon : prStatusIcons[folder.prStatus],
         tooltip: showsLocalChanges
-            ? [
-                  localChangesTooltip,
-                  statusTooltip,
-              ]
-                  .filter(Boolean)
-                  .join(' ')
+            ? statusTooltip
+                ? `${localChangesTooltip} ${statusTooltip}`
+                : localChangesTooltip
             : statusTooltip,
     };
 }

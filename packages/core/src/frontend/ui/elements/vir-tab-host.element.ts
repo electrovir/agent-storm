@@ -1,4 +1,4 @@
-import {SplitDirection, SplitEdge, type TabState} from '@agent-storm/common';
+import {SplitDirection, SplitEdge, type PaneTab, type TabState} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
     clamp,
@@ -10,7 +10,15 @@ import {
 } from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {convertDuration} from 'date-vir';
-import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
+import {
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    listen,
+    nothing,
+    type HtmlInterpolation,
+} from 'element-vir';
 import {
     LucidePanelRightIcon,
     LucidePlusIcon,
@@ -77,6 +85,27 @@ const newTabButton = renderNewTabButton(LucidePlusIcon, 'New tab');
 const splitTabButton = renderNewTabButton(LucidePanelRightIcon, 'New tab in right split');
 /** Whether a splits table has a row split, so renders scan each table once. */
 const hasRowSplitByTable = new WeakMap<Readonly<TabLayout['splits']>, boolean>();
+const tabPathsByTab = new WeakMap<Readonly<PaneTab>, ViraTab['paths']>();
+const mobileTabIdsByLayout = new WeakMap<Readonly<TabLayout>, ReadonlyArray<PaneTab['id']>>();
+
+function getTabPaths(tab: Readonly<PaneTab> | undefined, tabId: string) {
+    const cached = tab && tabPathsByTab.get(tab);
+    if (cached?.path === tabId) {
+        return cached;
+    }
+    const fullPaths = [
+        tabId,
+    ];
+    const paths = {
+        path: tabId,
+        fullPaths,
+        PathsType: fullPaths,
+    } satisfies ViraTab['paths'];
+    if (tab) {
+        tabPathsByTab.set(tab, paths);
+    }
+    return paths;
+}
 
 /** What the tab host shows for one tab of the layout. */
 export type TabHostTab = {
@@ -437,11 +466,13 @@ export const VirTabHost = defineAppElement<{
         function findStripDropTarget({
             groupId,
             stripElement,
+            stripRect,
             tabId,
             clientX,
         }: Readonly<{
             groupId: string;
             stripElement: Element;
+            stripRect: Readonly<DOMRect>;
             tabId: string;
             clientX: number;
         }>): DropTarget | undefined {
@@ -481,12 +512,8 @@ export const VirTabHost = defineAppElement<{
             if (originalIndex >= 0 && originalIndex === index) {
                 return undefined;
             }
-            const stripRect = toHostRect(stripElement.getBoundingClientRect());
-            const lineX = nextEntry
-                ? toHostRect(nextEntry.rect).left
-                : previousEntry
-                  ? previousEntry.rect.right - host.getBoundingClientRect().left
-                  : stripRect.left;
+            const hostRect = host.getBoundingClientRect();
+            const lineX = nextEntry?.rect.left ?? previousEntry?.rect.right ?? stripRect.left;
             return {
                 apply(layoutToChange) {
                     return moveTab(layoutToChange, {
@@ -496,8 +523,8 @@ export const VirTabHost = defineAppElement<{
                     });
                 },
                 preview: {
-                    left: lineX - dropLineWidthPx / 2,
-                    top: stripRect.top,
+                    left: lineX - hostRect.left - dropLineWidthPx / 2,
+                    top: stripRect.top - hostRect.top,
                     width: dropLineWidthPx,
                     height: stripRect.height,
                 },
@@ -581,14 +608,16 @@ export const VirTabHost = defineAppElement<{
             if (!groupId || !stripElement || !bodyElement) {
                 return undefined;
             }
+            const stripRect = stripElement.getBoundingClientRect();
             return isPointInRect({
-                rect: stripElement.getBoundingClientRect(),
+                rect: stripRect,
                 clientX,
                 clientY,
             })
                 ? findStripDropTarget({
                       groupId,
                       stripElement,
+                      stripRect,
                       tabId,
                       clientX,
                   })
@@ -697,11 +726,7 @@ export const VirTabHost = defineAppElement<{
                         label: tab.label,
                         icon: tab.icon,
                         contextMenuEntries: tab.menuEntries,
-                        paths: {
-                            path: tabId,
-                            fullPaths: [tabId],
-                            PathsType: [tabId],
-                        },
+                        paths: getTabPaths(layout.tabs[tabId], tabId),
                     };
                 },
                 check.isDefined,
@@ -868,7 +893,17 @@ export const VirTabHost = defineAppElement<{
                             ? html`
                                   <${ViraMenuTrigger}>
                                       ${splitTabButton}
-                                      ${renderMenuItemEntries(buildNewTabEntries(SplitEdge.Right))}
+                                      ${guard(
+                                          [
+                                              inputs.newTabOptions,
+                                              groupId,
+                                          ],
+                                          () => {
+                                              return renderMenuItemEntries(
+                                                  buildNewTabEntries(SplitEdge.Right),
+                                              );
+                                          },
+                                      )}
                                   </${ViraMenuTrigger}>
                               `
                             : nothing}
@@ -1083,7 +1118,9 @@ export const VirTabHost = defineAppElement<{
                           `}
                       >
                           ${renderStrip({
-                              tabIds: listTabIds(layout),
+                              tabIds: getOrSetFromMap(mobileTabIdsByLayout, layout, () => {
+                                  return listTabIds(layout);
+                              }),
                               displayedTabId: mobileDisplayedTabId,
                               groupId: undefined,
                           })}

@@ -14,7 +14,7 @@ import {assertValidShape} from 'object-shape-tester';
 import {client, fetchApi} from './api-client.js';
 import {ensureLoggedIn} from './auth.js';
 import {reportClientError} from './client-error-log.js';
-import {logRequestTiming} from './debug-log.js';
+import {isDebugLogEnabled, logRequestTiming} from './debug-log.js';
 
 type PluginEventListener = Readonly<{
     pluginId: string;
@@ -111,6 +111,9 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
 }
 
 async function reconnectPluginEvents() {
+    if (!pluginEvents.listenersByPlugin.size) {
+        return;
+    }
     await wait({
         seconds: 2,
     });
@@ -195,18 +198,25 @@ export function createPluginApiClient<const Api extends AnyPluginApiDefinition>(
             request: PluginCallRequest<Api, Call>,
         ): Promise<PluginCallResponse<Api, Call>> {
             const startedAt = performance.now();
-            const result = await fetchApi(pluginCallEndpoint, HttpMethod.Post, {
+            const pendingResult = fetchApi(pluginCallEndpoint, HttpMethod.Post, {
                 requestData: {
                     pluginId: api.pluginId,
                     call,
                     request,
                 },
-            }).finally(() => {
-                logRequestTiming({
-                    name: `${api.pluginId}.${call}`,
-                    startedAt,
-                });
             });
+            /** Try/finally on the awaited call avoids the promise `.finally` creates. */
+            let result: Awaited<typeof pendingResult>;
+            try {
+                result = await pendingResult;
+            } finally {
+                if (isDebugLogEnabled()) {
+                    logRequestTiming({
+                        name: `${api.pluginId}.${call}`,
+                        startedAt,
+                    });
+                }
+            }
             if ('errorMessage' in result) {
                 throw new Error(result.errorMessage);
             }

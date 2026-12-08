@@ -10,6 +10,8 @@ import {
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
+    filterMap,
+    getOrSetFromMap,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
@@ -66,6 +68,8 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
             layout: TabLayout;
         }>
     >();
+    /** Selections read from local storage, so rendering doesn't parse it again each time. */
+    const storedSelections = new Map<string, Readonly<TabSelection> | undefined>();
     const tracking: {
         lastLoadRequest:
             | Readonly<{
@@ -79,14 +83,11 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
          * Kept out of the observable since folders read them while rendering.
          */
         showRequests: Readonly<Record<string, ReadonlyArray<string>>>;
-        /** Selections read from local storage, so rendering doesn't parse it again each time. */
-        storedSelections: Readonly<Record<string, Readonly<TabSelection> | undefined>>;
     } = {
         lastLoadRequest: undefined,
         pendingWrites: 0,
         writeGeneration: 0,
         showRequests: {},
-        storedSelections: {},
     };
 
     /** Traces tab selections that revert, while debug logging is on. */
@@ -94,30 +95,34 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
         previous: Readonly<UiLayout> | undefined,
         next: Readonly<UiLayout>,
     ) {
-        return removeDuplicates([
-            ...Object.keys(previous?.tabLayouts || {}),
-            ...Object.keys(next.tabLayouts),
-            ...Object.keys(next.tabSelections),
-        ])
-            .filter((folder) => {
-                return (
-                    !check.deepEquals(previous?.tabLayouts[folder], next.tabLayouts[folder]) ||
-                    !check.deepEquals(previous?.tabSelections[folder], next.tabSelections[folder])
+        return filterMap(
+            removeDuplicates([
+                ...Object.keys(previous?.tabLayouts || {}),
+                ...Object.keys(next.tabLayouts),
+                ...Object.keys(next.tabSelections),
+            ]),
+            (folder) => {
+                const isSharedChanged = !check.deepEquals(
+                    previous?.tabLayouts[folder],
+                    next.tabLayouts[folder],
                 );
-            })
-            .map((folder) => {
+                if (
+                    !isSharedChanged &&
+                    check.deepEquals(previous?.tabSelections[folder], next.tabSelections[folder])
+                ) {
+                    return undefined;
+                }
                 return {
                     folder,
-                    isSharedChanged: !check.deepEquals(
-                        previous?.tabLayouts[folder],
-                        next.tabLayouts[folder],
-                    ),
+                    isSharedChanged,
                     groupIds: Object.keys(next.tabLayouts[folder]?.groups || {}),
                     previousServerSelection: previous?.tabSelections[folder],
                     serverSelection: next.tabSelections[folder],
                     windowSelection: observable.value.selections[folder],
                 };
-            });
+            },
+            check.isDefined,
+        );
     }
 
     function setLayout(layout: Readonly<UiLayout>, source: string) {
@@ -140,13 +145,9 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
         if (selection) {
             return selection;
         }
-        if (!Object.hasOwn(tracking.storedSelections, folder)) {
-            tracking.storedSelections = {
-                ...tracking.storedSelections,
-                [folder]: localStorageClient.tabSelectionByFolder.readFolder(folder),
-            };
-        }
-        return tracking.storedSelections[folder];
+        return getOrSetFromMap(storedSelections, folder, () => {
+            return localStorageClient.tabSelectionByFolder.readFolder(folder);
+        });
     }
 
     async function load(revision: number) {

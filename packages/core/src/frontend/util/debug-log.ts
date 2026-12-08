@@ -1,4 +1,8 @@
-import {TimedDebugLogEvent, type clientDebugLogRequestShape} from '@agent-storm/common';
+import {
+    listSlowestEntries,
+    TimedDebugLogEvent,
+    type clientDebugLogRequestShape,
+} from '@agent-storm/common';
 import {createArray, randomString, wrapInTry} from '@augment-vir/common';
 import {convertDuration, createUtcIsoString, type AnyDuration} from 'date-vir';
 import {checkValidShape, defineShape} from 'object-shape-tester';
@@ -12,6 +16,13 @@ const pending: {
         event: string;
         details: unknown;
     }>;
+    requestTimings: Array<
+        Readonly<{
+            name: string;
+            startedAt: number;
+            respondedAt: number;
+        }>
+    >;
     /** Reused by entries logged in the same millisecond, so the ISO string is built once. */
     lastLogTime: Readonly<{atMs: number; isoString: string}> | undefined;
     isSendScheduled: boolean;
@@ -23,6 +34,7 @@ const pending: {
         | undefined;
 } = {
     entries: [],
+    requestTimings: [],
     lastLogTime: undefined,
     isSendScheduled: false,
     isEnabled: false,
@@ -57,6 +69,7 @@ const freezeTrailShape = defineShape({
 const freezeTrail: {
     hasStarted: boolean;
     trail: typeof freezeTrailShape.runtimeType;
+    nextEntryIndex: number;
     /** Other windows' trails this page already reported. */
     reportedKeys: Set<string>;
     /** `Date.now()` of this window's last trail write. */
@@ -64,10 +77,11 @@ const freezeTrail: {
 } = {
     hasStarted: false,
     trail: {
-        aliveAt: Date.now(),
+        aliveAt: 0,
         isVisible: false,
         entries: [],
     },
+    nextEntryIndex: 0,
     reportedKeys: new Set(),
     savedAt: 0,
 };
@@ -87,10 +101,21 @@ const freezeTrailSaveInterval = {
  * worker: a worker's `fetch` waits on the page's main thread. Storage writes from a page stuck in a
  * loop still land where other pages read them, and outlive the page being killed.
  */
-function saveFreezeTrail() {
-    freezeTrail.savedAt = Date.now();
+function saveFreezeTrail(savedAt: number) {
+    freezeTrail.savedAt = savedAt;
     try {
-        globalThis.localStorage.setItem(ownFreezeTrailKey, JSON.stringify(freezeTrail.trail));
+        const {entries} = freezeTrail.trail;
+        const snapshot =
+            freezeTrail.nextEntryIndex && entries.length === freezeTrailEntryCount
+                ? {
+                      ...freezeTrail.trail,
+                      entries: [
+                          ...entries.slice(freezeTrail.nextEntryIndex),
+                          ...entries.slice(0, freezeTrail.nextEntryIndex),
+                      ],
+                  }
+                : freezeTrail.trail;
+        globalThis.localStorage.setItem(ownFreezeTrailKey, JSON.stringify(snapshot));
     } catch {
         /* blocked or full storage just means no trail */
     }
@@ -107,15 +132,14 @@ export function recordFreezeTrail(event: string) {
     if (!pending.isEnabled) {
         return;
     }
-    freezeTrail.trail.entries.push({
-        at: Date.now(),
+    const at = Date.now();
+    freezeTrail.trail.entries[freezeTrail.nextEntryIndex] = {
+        at,
         event,
-    });
-    if (freezeTrail.trail.entries.length > freezeTrailEntryCount) {
-        freezeTrail.trail.entries.shift();
-    }
-    if (Date.now() - freezeTrail.savedAt >= freezeTrailSaveInterval.milliseconds) {
-        saveFreezeTrail();
+    };
+    freezeTrail.nextEntryIndex = (freezeTrail.nextEntryIndex + 1) % freezeTrailEntryCount;
+    if (at - freezeTrail.savedAt >= freezeTrailSaveInterval.milliseconds) {
+        saveFreezeTrail(at);
     }
 }
 
@@ -222,8 +246,8 @@ function readStaleFreezeTrails() {
 /** The first few callers in a stack, without the page origin, to say who asked for something. */
 function describeCallers(stack: string) {
     return stack
-        .split('\n')
-        .slice(1, 4)
+        .split('\n', 4)
+        .slice(1)
         .map((line) => line.replace(/https?:\/\/[^/]+\//, '').trim())
         .join(' < ');
 }
@@ -239,9 +263,21 @@ function traceAnimationFrames() {
             ? describeCallers(new Error('animation frame request').stack || '')
             : '';
         return requestFrame((time) => {
-            traceFreezeSpan(`animation frame from ${requestedBy}`, () => callback(time));
+            if (pending.isEnabled) {
+                traceFreezeSpan(`animation frame from ${requestedBy}`, () => callback(time));
+            } else {
+                callback(time);
+            }
         });
     };
+}
+
+function removeOwnFreezeTrail() {
+    try {
+        globalThis.localStorage.removeItem(ownFreezeTrailKey);
+    } catch {
+        /* nothing to clean up without storage */
+    }
 }
 
 function startFreezeTrail() {
@@ -253,24 +289,20 @@ function startFreezeTrail() {
     traceAnimationFrames();
     globalThis.addEventListener('visibilitychange', () => {
         freezeTrail.trail.isVisible = document.visibilityState === 'visible';
-        freezeTrail.trail.aliveAt = Date.now();
-        saveFreezeTrail();
-    });
-    /** A window that closes normally leaves no trail to report. */
-    globalThis.addEventListener('pagehide', () => {
-        try {
-            globalThis.localStorage.removeItem(ownFreezeTrailKey);
-        } catch {
-            /* nothing to clean up without storage */
+        if (pending.isEnabled) {
+            freezeTrail.trail.aliveAt = Date.now();
+            saveFreezeTrail(freezeTrail.trail.aliveAt);
         }
     });
+    /** A window that closes normally leaves no trail to report. */
+    globalThis.addEventListener('pagehide', removeOwnFreezeTrail);
     globalThis.setInterval(
         () => {
             if (!pending.isEnabled) {
                 return;
             }
             freezeTrail.trail.aliveAt = Date.now();
-            saveFreezeTrail();
+            saveFreezeTrail(freezeTrail.trail.aliveAt);
             reportStaleFreezeTrails();
         },
         convertDuration(
@@ -305,6 +337,9 @@ function schedulePageLoadReport() {
     const debugLogEnabledAtMilliseconds = Math.round(globalThis.performance.now());
     setTimeout(
         () => {
+            if (!pending.isEnabled) {
+                return;
+            }
             const navigation = globalThis.performance
                 .getEntriesByType('navigation')
                 .find((entry) => entry instanceof PerformanceNavigationTiming);
@@ -319,9 +354,9 @@ function schedulePageLoadReport() {
                 loadMilliseconds: Math.round(navigation?.loadEventEnd ?? 0),
                 debugLogEnabledAtMilliseconds,
                 resourceCount: resources.length,
-                cachedResourceCount: resources.filter((entry) => {
-                    return entry.transferSize === 0 && entry.decodedBodySize > 0;
-                }).length,
+                cachedResourceCount: resources.reduce((count, entry) => {
+                    return count + Number(entry.transferSize === 0 && entry.decodedBodySize > 0);
+                }, 0),
                 transferKilobytes: Math.round(
                     resources.reduce((total, entry) => total + entry.transferSize, 0) / 1024,
                 ),
@@ -329,19 +364,18 @@ function schedulePageLoadReport() {
                     resources.reduce((total, entry) => total + entry.decodedBodySize, 0) / 1024,
                 ),
                 lastResourceEndMilliseconds: Math.round(
-                    Math.max(0, ...resources.map((entry) => entry.responseEnd)),
+                    resources.reduce((latest, entry) => Math.max(latest, entry.responseEnd), 0),
                 ),
-                slowestResources: resources
-                    .toSorted((left, right) => right.duration - left.duration)
-                    .slice(0, 15)
-                    .map((entry) => {
+                slowestResources: listSlowestEntries(resources, ({duration}) => duration, 15).map(
+                    (entry) => {
                         return [
                             `starts ${Math.round(entry.startTime)}ms`,
                             `takes ${Math.round(entry.duration)}ms`,
                             `${Math.round(entry.transferSize / 1024)}KB`,
                             entry.name.replace(globalThis.location.origin, '').slice(0, 150),
                         ].join(' ');
-                    }),
+                    },
+                ),
             });
         },
         convertDuration(
@@ -357,7 +391,15 @@ function schedulePageLoadReport() {
 
 /** Turns {@link logDebug} and the freeze trail on or off, for the `enableDebugLogs` setting. */
 export function setDebugLogEnabled(isEnabled: boolean) {
-    pending.isEnabled = isEnabled;
+    if (pending.isEnabled !== isEnabled) {
+        pending.isEnabled = isEnabled;
+        if (isEnabled) {
+            freezeTrail.trail.aliveAt = Date.now();
+            freezeTrail.savedAt = 0;
+        } else {
+            removeOwnFreezeTrail();
+        }
+    }
     if (isEnabled) {
         startFreezeTrail();
         schedulePageLoadReport();
@@ -386,22 +428,35 @@ export function logRequestTiming({
     if (!pending.isEnabled) {
         return;
     }
-    const milliseconds = Math.round(globalThis.performance.now() - startedAt);
+    const respondedAt = globalThis.performance.now();
     /** A hidden page gets no animation frames until it shows again. */
     if (globalThis.document.hidden) {
         logDebug(TimedDebugLogEvent.ClientRequest, {
             name,
-            milliseconds,
+            milliseconds: Math.round(respondedAt - startedAt),
         });
+        return;
+    }
+    pending.requestTimings.push({
+        name,
+        startedAt,
+        respondedAt,
+    });
+    if (pending.requestTimings.length > 1) {
         return;
     }
     /** A frame callback runs before its frame paints, so the nested one runs after the first paint. */
     globalThis.requestAnimationFrame(() => {
+        const timings = pending.requestTimings;
+        pending.requestTimings = [];
         globalThis.requestAnimationFrame(() => {
-            logDebug(TimedDebugLogEvent.ClientRequest, {
-                name,
-                milliseconds,
-                untilPaintMilliseconds: Math.round(globalThis.performance.now() - startedAt),
+            const afterPaintAt = globalThis.performance.now();
+            timings.forEach((timing) => {
+                logDebug(TimedDebugLogEvent.ClientRequest, {
+                    name: timing.name,
+                    milliseconds: Math.round(timing.respondedAt - timing.startedAt),
+                    untilPaintMilliseconds: Math.round(afterPaintAt - timing.startedAt),
+                });
             });
         });
     });

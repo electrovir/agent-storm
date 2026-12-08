@@ -203,6 +203,84 @@ describe(createFolderData.name, () => {
         }
     });
 
+    it('shares a settings read while a different revision is also pending', async () => {
+        const originalFetch = client.fetchOverride;
+        const originalSnapshot = localStorageClient.sidebarSnapshot.read();
+        const firstRead = new DeferredPromise<undefined>();
+        const otherRead = new DeferredPromise<undefined>();
+        const firstReply = new DeferredPromise<undefined>();
+        const otherReply = new DeferredPromise<undefined>();
+        let listing = createListing({
+            folderPath: '/initial',
+            settingsRevision: 1,
+            accountSettingsRevision: 1,
+        });
+        let settingsReads = 0;
+        client.fetchOverride = (_url, _request, {path}) => {
+            if (path === foldersEndpoint.path) {
+                return Response.json(listing);
+            } else if (path === updateCheckEndpoint.path) {
+                return Response.json(
+                    updateCheckEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok]
+                        .responseData.default,
+                );
+            }
+            assert.strictEquals(path, settingsEndpoint.path);
+            if (++settingsReads === 2) {
+                otherRead.resolve(undefined);
+                return otherReply.promise.then(() => Response.json(settingsShape.default));
+            }
+            firstRead.resolve(undefined);
+            return firstReply.promise.then(() => {
+                return Response.json({
+                    ...settingsShape.default,
+                    onlyShowRecent: true,
+                });
+            });
+        };
+        const folderData = createFolderData();
+        try {
+            await firstRead.promise;
+            listing = createListing({
+                folderPath: '/other',
+                settingsRevision: 1,
+                accountSettingsRevision: 2,
+            });
+            const otherRefresh = folderData.refresh();
+            await otherRead.promise;
+            listing = createListing({
+                folderPath: '/latest',
+                settingsRevision: 1,
+                accountSettingsRevision: 1,
+            });
+            const latestRefresh = folderData.refresh();
+            await wait({
+                milliseconds: 1,
+            });
+            firstReply.resolve(undefined);
+            await latestRefresh;
+            otherReply.resolve(undefined);
+            await otherRefresh;
+
+            assert.deepEquals(
+                {
+                    settingsReads,
+                    paths: [...folderData.value.folderInfo.keys()],
+                    onlyShowRecent: folderData.value.live?.settings.onlyShowRecent,
+                },
+                {
+                    settingsReads: 2,
+                    paths: ['/latest'],
+                    onlyShowRecent: true,
+                },
+            );
+        } finally {
+            folderData.destroy();
+            client.fetchOverride = originalFetch;
+            localStorageClient.sidebarSnapshot.write(originalSnapshot);
+        }
+    });
+
     it('keeps the newer folder snapshot when an older settings request finishes late', async () => {
         const originalFetch = client.fetchOverride;
         const originalSnapshot = localStorageClient.sidebarSnapshot.read();

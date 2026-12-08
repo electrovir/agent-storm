@@ -12,6 +12,7 @@ import {
 import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
+    filterMap,
     getObjectTypedEntries,
     getObjectTypedValues,
     typedObjectFromEntries,
@@ -114,23 +115,24 @@ async function exposeSharedModules() {
 }
 
 function listIds(entries: ReadonlyArray<Readonly<{id: string}>> | undefined) {
-    return (entries || []).map((entry) => entry.id).toSorted();
+    /** Sorts the fresh mapped array in place, which `toSorted` would copy again. */
+    return (entries || []).map((entry) => entry.id).sort();
 }
 
-function listActivities(
-    activities:
-        | ReadonlyArray<
-              Readonly<
-                  Pick<PluginActivityContribution, 'id' | 'isEnabledByDefault' | 'isStartedWithApp'>
-              >
-          >
-        | undefined,
+/** Takes `isStartedWithApp` so the activities are not first mapped to a copy with that field. */
+function listActivities<
+    const Activity extends Readonly<Pick<PluginActivityContribution, 'id' | 'isEnabledByDefault'>>,
+>(
+    activities: ReadonlyArray<Readonly<Activity>> | undefined,
+    isStartedWithApp: (activity: Readonly<Activity>) => boolean,
 ) {
-    return (activities || [])
-        .map((activity) => {
-            return `${activity.id}:${activity.isEnabledByDefault}:${!!activity.isStartedWithApp}`;
-        })
-        .toSorted();
+    return (
+        activities
+            ?.map((activity) => {
+                return `${activity.id}:${activity.isEnabledByDefault}:${isStartedWithApp(activity)}`;
+            })
+            .sort() || []
+    );
 }
 
 const objectShape = defineShape({});
@@ -167,15 +169,10 @@ function readPluginModule({
     const plugin = definition satisfies object as PluginDefinition;
     const mismatches = [
         check.jsonEquals(
-            listActivities(
-                plugin.activities?.map((activity) => {
-                    return {
-                        ...activity,
-                        isStartedWithApp: !!(activity.startWithApp || activity.findCount),
-                    };
-                }),
-            ),
-            listActivities(manifest.activities),
+            listActivities(plugin.activities, (activity) => {
+                return !!(activity.startWithApp || activity.findCount);
+            }),
+            listActivities(manifest.activities, (activity) => !!activity.isStartedWithApp),
         )
             ? ''
             : 'activities',
@@ -440,29 +437,6 @@ function createLazyPane({
     } satisfies PaneDefinition;
 }
 
-function collectRequestedPluginIds({
-    pluginIds,
-    plugins,
-}: Readonly<{
-    pluginIds: ReadonlyArray<PluginEntry['id']>;
-    plugins: ReadonlyArray<PluginEntry>;
-}>) {
-    const requestedIds = new Set(pluginIds);
-    if (!requestedIds.size) {
-        return requestedIds;
-    }
-    const pluginsById = Map.groupBy(plugins, (plugin) => plugin.id);
-    /** Set.forEach also visits IDs added during the walk. */
-    requestedIds.forEach((pluginId) => {
-        pluginsById.get(pluginId)?.forEach(({manifest}) => {
-            manifest?.dependencies?.forEach((dependencyId) => {
-                requestedIds.add(dependencyId);
-            });
-        });
-    });
-    return requestedIds;
-}
-
 export function indexContributionsById<const Entry extends Readonly<{id: string}>>(
     entries: ReadonlyArray<Entry>,
 ) {
@@ -624,11 +598,11 @@ export function createPluginRegistry({
      */
     function loadPlugin({
         plugin,
-        activePlugins,
+        activePluginsById,
         dependents,
     }: Readonly<{
         plugin: Readonly<PluginEntry>;
-        activePlugins: ReadonlyArray<PluginEntry>;
+        activePluginsById: ReadonlyMap<PluginEntry['id'], ReadonlyArray<PluginEntry>>;
         dependents: ReadonlyArray<string>;
     }>): PluginLoad {
         const existing = tracking.loads[plugin.id];
@@ -645,9 +619,7 @@ export function createPluginRegistry({
                 }
                 const dependencyProblems = await Promise.all(
                     (plugin.manifest?.dependencies || []).map(async (dependencyId) => {
-                        const dependency = activePlugins.find((entry) => {
-                            return entry.id === dependencyId;
-                        });
+                        const dependency = activePluginsById.get(dependencyId)?.[0];
                         if (dependents.includes(dependencyId)) {
                             return `It and '${dependencyId}' depend on each other.`;
                         } else if (!dependency) {
@@ -655,7 +627,7 @@ export function createPluginRegistry({
                         }
                         const result = await loadPlugin({
                             plugin: dependency,
-                            activePlugins,
+                            activePluginsById,
                             dependents: [
                                 ...dependents,
                                 plugin.id,
@@ -692,14 +664,18 @@ export function createPluginRegistry({
     }
 
     function ensureActivityStates(activities: ReadonlyArray<AnyActivityDefinition>) {
-        const created = activities
-            .filter((activity) => !Object.hasOwn(tracking.activityStates, activity.id))
-            .map((activity) => {
-                return [
-                    activity.id,
-                    activity.createState?.(),
-                ] as const;
-            });
+        const newActivities = activities.filter(
+            (activity) => !Object.hasOwn(tracking.activityStates, activity.id),
+        );
+        if (!newActivities.length) {
+            return;
+        }
+        const created = newActivities.map((activity) => {
+            return [
+                activity.id,
+                activity.createState?.(),
+            ] as const;
+        });
         tracking.activityStates = {
             ...tracking.activityStates,
             ...typedObjectFromEntries(created),
@@ -730,22 +706,25 @@ export function createPluginRegistry({
     }
 
     /** Starts each newly running plugin's app-long work and stops each stopped plugin's. */
-    function syncStarted(runningPlugins: ReadonlyArray<PluginDefinition>) {
-        const runningIds = runningPlugins.map((plugin) => plugin.id);
-        getObjectTypedEntries(tracking.stops)
-            .filter(([pluginId]) => !runningIds.includes(pluginId))
-            .forEach(
-                ([
-                    ,
-                    stops,
-                ]) => stops.forEach((stop) => stop()),
-            );
+    function syncStarted(
+        runningPluginsById: ReadonlyMap<PluginDefinition['id'], PluginDefinition>,
+    ) {
+        getObjectTypedEntries(tracking.stops).forEach(
+            ([
+                pluginId,
+                stops,
+            ]) => {
+                if (!runningPluginsById.has(pluginId)) {
+                    stops.forEach((stop) => stop());
+                }
+            },
+        );
         tracking.stops = typedObjectFromEntries(
-            runningPlugins.map((plugin) => {
+            Array.from(runningPluginsById.values(), ({id, activities}) => {
                 return [
-                    plugin.id,
-                    tracking.stops[plugin.id] ||
-                        (plugin.activities || []).flatMap((activity) => {
+                    id,
+                    tracking.stops[id] ||
+                        (activities || []).flatMap((activity) => {
                             return (
                                 activity.startWithApp?.({
                                     services,
@@ -802,10 +781,10 @@ export function createPluginRegistry({
         const activePlugins = (response?.plugins || []).filter((plugin) => {
             return plugin.status === PluginStatus.Active;
         });
-        const requestedIds = tracking.isAllRequested
-            ? new Set(activePlugins.map((plugin) => plugin.id))
-            : collectRequestedPluginIds({
-                  pluginIds: [
+        const requestedIds = new Set(
+            tracking.isAllRequested
+                ? activePlugins.map((plugin) => plugin.id)
+                : [
                       ...tracking.requestedPluginIds,
                       ...activePlugins
                           .filter((plugin) => {
@@ -815,8 +794,20 @@ export function createPluginRegistry({
                           })
                           .map((plugin) => plugin.id),
                   ],
-                  plugins: activePlugins,
-              });
+        );
+        const activePluginsById = requestedIds.size
+            ? Map.groupBy(activePlugins, (plugin) => plugin.id)
+            : new Map<PluginEntry['id'], PluginEntry[]>();
+        if (!tracking.isAllRequested) {
+            /** Set.forEach also visits IDs added during the walk. */
+            requestedIds.forEach((pluginId) => {
+                activePluginsById.get(pluginId)?.forEach(({manifest}) => {
+                    manifest?.dependencies?.forEach((dependencyId) => {
+                        requestedIds.add(dependencyId);
+                    });
+                });
+            });
+        }
         const [
             loaded,
             viraModule,
@@ -827,7 +818,7 @@ export function createPluginRegistry({
                     .map(async (plugin) => {
                         const result = await loadPlugin({
                             plugin,
-                            activePlugins,
+                            activePluginsById,
                             dependents: [],
                         }).result;
                         return {
@@ -859,8 +850,9 @@ export function createPluginRegistry({
         const {plugins: runningPlugins, problems: collisionProblems} = dropCollisions(
             loaded.map((entry) => entry.definition).filter(check.isTruthy),
         );
+        const runningPluginsById = indexContributionsById(runningPlugins);
         const byPlugin = activePlugins.map((plugin) => {
-            const running = runningPlugins.find((entry) => entry.id === plugin.id);
+            const running = runningPluginsById.get(plugin.id);
             const lazyManifest = requestedIds.has(plugin.id) ? undefined : plugin.manifest;
             function load() {
                 requestPlugins([
@@ -918,7 +910,7 @@ export function createPluginRegistry({
                 });
         });
         ensureActivityStates(runningPlugins.flatMap((plugin) => plugin.activities || []));
-        syncStarted(runningPlugins);
+        syncStarted(runningPluginsById);
         observable.setValue({
             ...observable.value,
             response,
@@ -1054,15 +1046,25 @@ export function createPluginRegistry({
         requestPlugins,
         /** Loads the plugins adding the activities and panes `contributionIds` name. */
         requestContributions(contributionIds: ReadonlyArray<string>) {
+            if (!contributionIds.length || !tracking.response) {
+                return;
+            }
+            const requestedIds = new Set(contributionIds);
+            function isRequested({id}: Readonly<{id: string}>) {
+                return requestedIds.has(id);
+            }
+
             requestPlugins(
-                (tracking.response?.plugins || [])
-                    .filter((plugin) => {
-                        return [
-                            ...(plugin.manifest?.activities || []),
-                            ...(plugin.manifest?.panes || []),
-                        ].some((contribution) => contributionIds.includes(contribution.id));
-                    })
-                    .map((plugin) => plugin.id),
+                filterMap(
+                    tracking.response.plugins,
+                    ({id, manifest}) => {
+                        return manifest?.activities.some(isRequested) ||
+                            manifest?.panes.some(isRequested)
+                            ? id
+                            : undefined;
+                    },
+                    check.isDefined,
+                ),
             );
         },
         /** Loads every active plugin, now and as more turn active. */

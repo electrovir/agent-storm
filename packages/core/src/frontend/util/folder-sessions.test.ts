@@ -1,5 +1,7 @@
 import {
     type FolderSessions,
+    folderInfoShape,
+    foldersEndpoint,
     PaneKind,
     PaneStatus,
     sessionCloseEndpoint,
@@ -9,6 +11,7 @@ import {
 import {assert, waitUntil} from '@augment-vir/assert';
 import {DeferredPromise, HttpStatus, selectFrom, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {HttpMethod} from '@rest-vir/api';
 import {client} from './api-client.js';
 import {createFolderSessions} from './folder-sessions.js';
 
@@ -236,7 +239,7 @@ describe(createFolderSessions.name, () => {
         }
     });
 
-    it('retries a failed session discovery when a newer folder poll arrives as the error publishes', async () => {
+    it('retries failed session discovery on a new poll with the same cached statuses', async () => {
         const newSession = {
             id: 'discovered',
             name: 'Discovered tab',
@@ -252,11 +255,23 @@ describe(createFolderSessions.name, () => {
             sessionId: newSession.id,
             status: PaneStatus.Idle,
         };
+        const sessionStatuses = [
+            liveStatus,
+        ];
         const syncInput = {
-            sessionStatuses: [
-                liveStatus,
-            ],
+            sessionStatuses,
             watchSessionId: '',
+            folderListing: {
+                ...foldersEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok].responseData
+                    .default,
+                folders: [
+                    {
+                        ...folderInfoShape.default,
+                        path: '/repo',
+                        sessionStatuses,
+                    },
+                ],
+            },
         };
         const originalFetch = client.fetchOverride;
         client.fetchOverride = () => Response.json(initialSessions);
@@ -274,26 +289,27 @@ describe(createFolderSessions.name, () => {
                       })
                     : Response.json(updatedSessions);
             };
-            const newerStatuses = {
+            const newPoll = {
                 ...syncInput,
-                sessionStatuses: [
-                    {
-                        ...liveStatus,
-                        status: PaneStatus.Busy,
-                    },
-                ],
+                folderListing: {
+                    ...syncInput.folderListing,
+                },
             };
+            const publishedFailure = new DeferredPromise<undefined>();
             let readsBeforeNextPoll = 0;
             const stopListening = folderSessions.listen(false, () => {
                 if (folderSessions.value.error) {
                     folderSessions.sync(syncInput);
                     readsBeforeNextPoll ||= discoveryReads;
-                    folderSessions.sync(newerStatuses);
+                    folderSessions.sync(newPoll);
+                    publishedFailure.resolve(undefined);
                 }
             });
             folderSessions.sync(syncInput);
             folderSessions.sync(syncInput);
-            await waitUntil(() => discoveryReads === 2 && !folderSessions.value.error);
+            await publishedFailure.promise;
+            assert.strictEquals(discoveryReads, 2);
+            await waitUntil(() => !folderSessions.value.error);
             stopListening();
             assert.deepEquals(
                 {

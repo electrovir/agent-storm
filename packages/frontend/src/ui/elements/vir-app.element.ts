@@ -24,7 +24,7 @@ import {
 import {check} from '@augment-vir/assert';
 import {wait} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
-import {css, guard, html, listen, nothing, Observable} from 'element-vir';
+import {css, guard, html, listen, nothing, Observable, repeat} from 'element-vir';
 import {themeDefaultKey} from 'theme-vir';
 import {viraTheme, ViraThemeClient} from 'vira';
 import {resolveActivityRoute} from '../../util/activity-route.js';
@@ -386,33 +386,37 @@ export const VirApp = defineAppElement()({
                           activityId,
                       })}></${VirMainTabs}>
                   `}
-            ${context.activities.map((activity) => {
-                const isShown = activity.id === activityId;
-                function renderPanel() {
-                    return html`
-                        <${VirActivityPanel.assign({
-                            context,
-                            activity,
-                            route: {
-                                subPaths: isShown ? resolved.subPaths : [],
-                                navigate(subPaths, options) {
-                                    context.navigate(
-                                        [
-                                            activity.id,
-                                            ...subPaths,
-                                        ],
-                                        options,
-                                    );
+            ${repeat(
+                context.activities,
+                (activity) => activity,
+                (activity) => {
+                    const isShown = activity.id === activityId;
+                    function renderPanel() {
+                        return html`
+                            <${VirActivityPanel.assign({
+                                context,
+                                activity,
+                                route: {
+                                    subPaths: isShown ? resolved.subPaths : [],
+                                    navigate(subPaths, options) {
+                                        context.navigate(
+                                            [
+                                                activity.id,
+                                                ...subPaths,
+                                            ],
+                                            options,
+                                        );
+                                    },
                                 },
-                            },
-                            isShown,
-                        })}></${VirActivityPanel}>
-                    `;
-                }
-                return isShown || activity.isKeptMounted
-                    ? renderPanel()
-                    : guard([activity], renderPanel);
-            })}
+                                isShown,
+                            })}></${VirActivityPanel}>
+                        `;
+                    }
+                    return isShown || activity.isKeptMounted
+                        ? renderPanel()
+                        : guard([activity], renderPanel);
+                },
+            )}
             ${isMobile && resolved.activity?.mobileMenuTitle != undefined
                 ? html`
                       <${VirMobileSidebar.assign({

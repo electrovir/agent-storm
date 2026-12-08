@@ -18,6 +18,7 @@ import {
     ViraTabs,
     viraTheme,
 } from 'vira';
+import {findActivityById} from '../../util/activity-route.js';
 import {listenToDrawerSwipes} from '../../util/drawer-swipes.js';
 import {VirMainTabs} from './vir-main-tabs.element.js';
 import {VirUpdateBanner} from './vir-update-banner.element.js';
@@ -205,9 +206,7 @@ export const VirMobileSidebar = defineAppElement<{
                 ],
             });
         }
-        const currentActivity = inputs.context.activities.find(
-            (activity) => activity.id === activityId,
-        );
+        const currentActivity = findActivityById(inputs.context.activities, activityId);
         const title = currentActivity?.mobileMenuTitle || '';
         /** The stage would only show a placeholder asking for a pick from this sidebar. */
         const isInline = !!currentActivity?.sidebar && !inputs.subPaths.length;

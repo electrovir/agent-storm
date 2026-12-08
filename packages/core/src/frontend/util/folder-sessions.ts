@@ -7,11 +7,11 @@ import {
     sessionListEndpoint,
     sessionRenameEndpoint,
 } from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
-import {extractErrorMessage, filterMap, mapEnumToObject, PromiseQueue} from '@augment-vir/common';
+import {extractErrorMessage, mapEnumToObject, PromiseQueue} from '@augment-vir/common';
 import {type EndpointRequestType, HttpMethod} from '@rest-vir/api';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
+import {type FolderData} from './folder-data.js';
 
 type SessionRequest<Params> = Readonly<Omit<Params, 'folder'>>;
 
@@ -44,6 +44,8 @@ export function createFolderSessions({
         },
     });
     const writeQueue = new PromiseQueue();
+    /** Matching folder polls can reuse the same cached status array. */
+    const discoverySnapshots = new WeakSet<object>();
 
     /** Every pane group's sessions, so another group's live ones don't read as missing here. */
     const folderWide: {
@@ -56,8 +58,6 @@ export function createFolderSessions({
             | undefined;
         updateOrder: number;
         lastAppliedOrder: number;
-        /** Pane group renders reuse each folder poll's status array. */
-        lastDiscoveryStatuses: ReadonlyArray<Readonly<PaneSessionStatus>> | undefined;
         /** Live sessions already checked or waiting for a reload to finish. */
         reloadedSessionIds: ReadonlySet<string>;
         /** Watch mode's tab, which every pane group of the folder lists whatever its scope. */
@@ -66,7 +66,6 @@ export function createFolderSessions({
         sessions: undefined,
         updateOrder: 0,
         lastAppliedOrder: 0,
-        lastDiscoveryStatuses: undefined,
         reloadedSessionIds: new Set(),
         watchSessionId: '',
     };
@@ -110,7 +109,12 @@ export function createFolderSessions({
             folderWide.sessions = {
                 all: allSessions,
                 idsByKind: mapEnumToObject(PaneKind, (kind) => {
-                    return new Set(allSessions[kind].map(({id}) => id));
+                    /** Adds straight into the set, without an id array built first. */
+                    const ids = new Set<string>();
+                    allSessions[kind].forEach(({id}) => {
+                        ids.add(id);
+                    });
+                    return ids;
                 }),
                 lastKnownStatuses: undefined,
             };
@@ -158,11 +162,14 @@ export function createFolderSessions({
         sync({
             sessionStatuses,
             watchSessionId,
+            folderListing,
         }: Readonly<{
             sessionStatuses: ReadonlyArray<Readonly<PaneSessionStatus>>;
             watchSessionId: string;
+            folderListing?: NonNullable<FolderData['live']>['listing'] | undefined;
         }>) {
             const sessions = folderWide.sessions;
+            const discoverySnapshot = folderListing ?? sessionStatuses;
             if (watchSessionId !== folderWide.watchSessionId) {
                 folderWide.watchSessionId = watchSessionId;
                 if (sessions) {
@@ -173,7 +180,7 @@ export function createFolderSessions({
             }
             if (
                 !sessions ||
-                folderWide.lastDiscoveryStatuses === sessionStatuses ||
+                discoverySnapshots.has(discoverySnapshot) ||
                 sessions.lastKnownStatuses === sessionStatuses
             ) {
                 return;
@@ -182,26 +189,30 @@ export function createFolderSessions({
              * A tab the server opened on its own, like watch mode's, appears as a live session
              * first.
              */
-            const missingSessionIds = filterMap(
-                sessionStatuses,
-                ({kind, sessionId}) => {
-                    return sessionId && !sessions.idsByKind[kind].has(sessionId)
-                        ? sessionId
-                        : undefined;
+            /**
+             * One pass finds both whether any session is missing and which still need a reload.
+             * This runs on every pane group render, so it avoids an array per question.
+             */
+            const unlistedSessionIds: string[] = [];
+            const hasMissingSession = sessionStatuses.reduce(
+                (foundMissingSession, {kind, sessionId}) => {
+                    if (!sessionId || sessions.idsByKind[kind].has(sessionId)) {
+                        return foundMissingSession;
+                    }
+                    if (!folderWide.reloadedSessionIds.has(sessionId)) {
+                        unlistedSessionIds.push(sessionId);
+                    }
+                    return true;
                 },
-                check.isDefined,
+                false,
             );
-            if (!missingSessionIds.length) {
+            if (!hasMissingSession) {
                 sessions.lastKnownStatuses = sessionStatuses;
                 return;
-            }
-            const unlistedSessionIds = missingSessionIds.filter((sessionId) => {
-                return !folderWide.reloadedSessionIds.has(sessionId);
-            });
-            if (!unlistedSessionIds.length) {
+            } else if (!unlistedSessionIds.length) {
                 return;
             }
-            folderWide.lastDiscoveryStatuses = sessionStatuses;
+            discoverySnapshots.add(discoverySnapshot);
             folderWide.reloadedSessionIds = new Set([
                 ...folderWide.reloadedSessionIds,
                 ...unlistedSessionIds,

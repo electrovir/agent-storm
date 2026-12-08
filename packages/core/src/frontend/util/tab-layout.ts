@@ -11,7 +11,9 @@ import {
 import {assertWrap, check} from '@augment-vir/assert';
 import {
     clamp,
+    filterMap,
     getEnumValues,
+    getObjectTypedEntries,
     getObjectTypedKeys,
     getObjectTypedValues,
     groupArrayBy,
@@ -95,9 +97,19 @@ export function extractSessionId(tab: Readonly<PaneTab>) {
 }
 
 function collectLayoutGroups(layout: Readonly<SharedTabLayout>, rootId: string) {
+    if (!Object.hasOwn(layout.splits, rootId)) {
+        return Object.hasOwn(layout.groups, rootId)
+            ? {
+                  groupIds: [
+                      rootId,
+                  ],
+                  splitCount: 0,
+              }
+            : undefined;
+    }
     const visited = new Set<string>();
     const groupIds: string[] = [];
-    const pending = [
+    const pending: (string | undefined)[] = [
         rootId,
     ];
     while (pending.length) {
@@ -120,9 +132,10 @@ function collectLayoutGroups(layout: Readonly<SharedTabLayout>, rootId: string) 
             ) {
                 return undefined;
             }
-            split.childIds.toReversed().forEach((childId) => {
-                pending.push(childId);
-            });
+            /** Counts down instead of `toReversed()`, which would copy every split's children. */
+            for (let childIndex = split.childIds.length - 1; childIndex >= 0; childIndex--) {
+                pending.push(split.childIds[childIndex]);
+            }
         } else if (isGroup) {
             groupIds.push(nodeId);
         } else {
@@ -415,30 +428,34 @@ export function createDefaultTabLayout({
     panes: ReadonlyArray<Readonly<Pick<AnyPaneDefinition, 'id' | 'defaultPlacement'>>>;
     extensionInputs: PaneGroupExtensionInputs;
 }>) {
-    const placedTabs = panes.flatMap((pane) => {
-        const placement = pane.defaultPlacement?.({
-            extensionInputs,
-        });
-        return placement
-            ? [
-                  {
+    const placedTabs = filterMap(
+        panes,
+        (pane) => {
+            const placement = pane.defaultPlacement?.({
+                extensionInputs,
+            });
+            return placement
+                ? {
                       placement,
                       tab: {
                           id: pane.id,
                           kind: pane.id,
                       } satisfies PaneTab,
-                  },
-              ]
-            : [];
-    });
+                  }
+                : undefined;
+        },
+        check.isDefined,
+    );
     const placedTabsByGroup = groupArrayBy(placedTabs, (entry) => entry.placement.group);
 
     return createTabLayout(
         getEnumValues(PaneKind).map((group) => {
             function listPlacedTabs(position: DefaultTabPosition) {
-                return (placedTabsByGroup[group] || [])
-                    .filter((entry) => entry.placement.position === position)
-                    .map((entry) => entry.tab);
+                return filterMap(
+                    placedTabsByGroup[group] || [],
+                    ({placement, tab}) => (placement.position === position ? tab : undefined),
+                    check.isDefined,
+                );
             }
 
             return [
@@ -761,9 +778,22 @@ export function syncSessionTabs(
         });
     });
     const incomingIdSet = new Set(incomingIds);
-    const pruned = getObjectTypedValues(layout.tabs)
-        .filter((tab) => tab.kind === kind && !incomingIdSet.has(tab.id))
-        .reduce((current: Readonly<TabLayout>, tab) => closeTab(current, tab.id), layout);
+    const closedTabIds = getObjectTypedValues(layout.tabs).reduce<Set<string> | undefined>(
+        (ids, tab) => {
+            return tab.kind === kind && !incomingIdSet.has(tab.id) && layout.tabs[tab.id]
+                ? (ids ?? new Set<string>()).add(tab.id)
+                : ids;
+        },
+        undefined,
+    );
+    const pruned = closedTabIds
+        ? {
+              ...[...closedTabIds].reduce(detachTab, layout),
+              tabs: typedObjectFromEntries(
+                  getObjectTypedEntries(layout.tabs).filter(([tabId]) => !closedTabIds.has(tabId)),
+              ),
+          }
+        : layout;
     return incomingIds.reduce((current: Readonly<TabLayout>, tabId) => {
         if (current.tabs[tabId]) {
             return current;
@@ -810,13 +840,14 @@ export function syncSessionTabs(
              */
             groups: mapObjectValues(placed.groups, (groupId, group) => {
                 const shownTabId = layout.groups[groupId]?.activeTabId;
-                return {
-                    ...group,
-                    activeTabId:
-                        shownTabId && group.tabIds.includes(shownTabId)
-                            ? shownTabId
-                            : group.activeTabId,
-                };
+                return shownTabId &&
+                    shownTabId !== group.activeTabId &&
+                    group.tabIds.includes(shownTabId)
+                    ? {
+                          ...group,
+                          activeTabId: shownTabId,
+                      }
+                    : group;
             }),
             activeGroupId: current.activeGroupId,
         };
@@ -851,12 +882,14 @@ export function findShownTabIdOfKind(layout: Readonly<TabLayout>, kind: string) 
         return activeTabId;
     }
     const groupIds = listGroupIds(layout);
-    return (
-        groupIds
-            .map((groupId) => layout.groups[groupId]?.activeTabId)
-            .find((selectedTabId) => matchesKind(selectedTabId)) ||
-        findTabIdInGroups(layout, groupIds, matchesKind)
-    );
+    /** Stops at the first group that matches, where `.map().find()` read every group's tab. */
+    for (const groupId of groupIds) {
+        const selectedTabId = layout.groups[groupId]?.activeTabId;
+        if (matchesKind(selectedTabId)) {
+            return selectedTabId;
+        }
+    }
+    return findTabIdInGroups(layout, groupIds, matchesKind);
 }
 
 /** The session of `kind` the user is looking at. See {@link findShownTabIdOfKind}. */
@@ -907,14 +940,16 @@ function findTabIdInGroups(
     groupIds: ReadonlyArray<string>,
     isMatch: (tabId: string) => boolean,
 ) {
-    return groupIds.reduce<string | undefined>((found, groupId) => {
-        return (
-            found ??
-            layout.groups[groupId]?.tabIds.find((tabId) => {
-                return check.isDefined(tabId) && isMatch(tabId);
-            })
-        );
-    }, undefined);
+    /** Stops at the first group with a match instead of reducing over every group. */
+    for (const groupId of groupIds) {
+        const matchingTabId = layout.groups[groupId]?.tabIds.find((tabId) => {
+            return check.isDefined(tabId) && isMatch(tabId);
+        });
+        if (matchingTabId != undefined) {
+            return matchingTabId;
+        }
+    }
+    return undefined;
 }
 
 /** The tab mobile's single strip shows: the active tab, else the first available one. */
@@ -938,17 +973,24 @@ export function listDisplayedTabIds({
     isAvailable: (tabId: string) => boolean;
     isMobile: boolean;
 }>) {
-    const tabIds = isMobile
-        ? [
-              findMobileDisplayedTabId(layout, isAvailable),
-          ]
-        : listGroupIds(layout).map((groupId) => {
-              return findDisplayedTabId(layout, {
-                  groupId,
-                  isAvailable,
-              });
-          });
-    return tabIds.filter((tabId) => tabId != undefined);
+    if (isMobile) {
+        const tabId = findMobileDisplayedTabId(layout, isAvailable);
+        return tabId == undefined
+            ? []
+            : [
+                  tabId,
+              ];
+    }
+    return filterMap(
+        listGroupIds(layout),
+        (groupId) => {
+            return findDisplayedTabId(layout, {
+                groupId,
+                isAvailable,
+            });
+        },
+        check.isDefined,
+    );
 }
 
 /**
@@ -965,14 +1007,20 @@ export function isTabLayoutConsistent(layout: Readonly<SharedTabLayout>) {
     ) {
         return false;
     }
-    const groupedTabIds = collected.groupIds.flatMap(
-        (groupId) => layout.groups[groupId]?.tabIds || [],
-    );
-    const tabIds = getObjectTypedKeys(layout.tabs);
+    /** Checks and records each tab in one pass, instead of flattening every id into an array. */
+    const groupedTabIds = new Set<string>();
+    function claimGroupedTab(tabId: string) {
+        if (groupedTabIds.has(tabId) || layout.tabs[tabId]?.id !== tabId) {
+            return false;
+        }
+        groupedTabIds.add(tabId);
+        return true;
+    }
+
     return (
-        groupedTabIds.length === tabIds.length &&
-        new Set(groupedTabIds).size === groupedTabIds.length &&
-        groupedTabIds.every((tabId) => layout.tabs[tabId]?.id === tabId)
+        collected.groupIds.every((groupId) => {
+            return (layout.groups[groupId]?.tabIds || []).every(claimGroupedTab);
+        }) && groupedTabIds.size === getObjectTypedKeys(layout.tabs).length
     );
 }
 
@@ -981,9 +1029,14 @@ function findValidSelectionId(
     validIds: ReadonlyArray<string>,
     readId: (selection: Readonly<TabSelection>) => string | undefined,
 ) {
-    return selections
-        .map((selection) => selection && readId(selection))
-        .find((id) => id != undefined && validIds.includes(id));
+    /** Stops at the first valid selection instead of reading `readId` for all of them. */
+    for (const selection of selections) {
+        const id = selection && readId(selection);
+        if (id != undefined && validIds.includes(id)) {
+            return id;
+        }
+    }
+    return undefined;
 }
 
 /**

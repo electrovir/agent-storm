@@ -6,6 +6,7 @@ import {
     type PaneRenderParams,
 } from '@agent-storm/core/frontend';
 import {createSizedIcon, LucideAppWindowIcon} from 'vira';
+import {findActivityById} from '../../util/activity-route.js';
 
 function renderActivity(params: PaneRenderParams<typeof activityTabStateShape>) {
     return params.context.renderActivityTab({
@@ -30,10 +31,7 @@ export const activityPane: PaneDefinition<typeof activityTabStateShape> = {
     id: 'activity',
     tabStateShape: activityTabStateShape,
     label({tabState, context}) {
-        const activityId = tabState.activityPaths[0];
-        return (
-            context.activities.find((activity) => activity.id === activityId)?.label || 'Activity'
-        );
+        return findActivityById(context.activities, tabState.activityPaths[0])?.label || 'Activity';
     },
     newTabEntries() {
         return [];
