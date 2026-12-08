@@ -6,6 +6,7 @@ import {
     authSetupEndpoint,
     authStatusEndpoint,
     type PublicUser,
+    UserRole,
 } from '@agent-storm/common';
 import {wait} from '@augment-vir/common';
 import {HttpMethod, RestVirClient} from '@rest-vir/api';
@@ -67,6 +68,10 @@ function setLoginState(state: LoginState) {
 
 export function readLoginState() {
     return login.state;
+}
+
+export function isAdminLoggedIn() {
+    return login.state.user?.role === UserRole.Admin;
 }
 
 export function subscribeLoginState(listener: (state: LoginState) => void) {

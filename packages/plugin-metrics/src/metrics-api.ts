@@ -426,6 +426,7 @@ export const metricsApi = definePluginApi({
         },
         /** Checks the credentials work before saving them. */
         saveSource: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 /** Unset to add a source. */
                 id: nullableShape(''),
@@ -440,11 +441,13 @@ export const metricsApi = definePluginApi({
         },
         /** Also deletes everything synced from the source. */
         removeSource: {
+            isAdminOnly: true,
             requestShape: sourceIdShape,
             responseShape: defineShape({}),
         },
         /** Syncs a key-usage source now, resolving once its recent usage is in. */
         syncSource: {
+            isAdminOnly: true,
             requestShape: sourceIdShape,
             responseShape: sourceResponseShape,
         },

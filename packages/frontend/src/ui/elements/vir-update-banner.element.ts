@@ -7,6 +7,7 @@ import {
 import {
     defineAppElement,
     fetchApi,
+    isAdminLoggedIn,
     ScreenSize,
     sidebarTooltipOptions,
 } from '@agent-storm/core/frontend';
@@ -135,7 +136,7 @@ export const VirUpdateBanner = defineAppElement<{
     render({inputs, state, updateState}) {
         const updateStatus = state.preparedUpdateStatus || inputs.updateStatus;
         const latestVersion = updateStatus?.latestVersion;
-        if (updateStatus?.isUpToDate !== false || !latestVersion) {
+        if (!isAdminLoggedIn() || updateStatus?.isUpToDate !== false || !latestVersion) {
             return nothing;
         }
 

@@ -1,5 +1,10 @@
 import {PluginDecision, PluginStatus, type PluginEntry} from '@agent-storm/common';
-import {defineAppElement, settingsCardCss, type AppContext} from '@agent-storm/core/frontend';
+import {
+    defineAppElement,
+    isAdminLoggedIn,
+    settingsCardCss,
+    type AppContext,
+} from '@agent-storm/core/frontend';
 import {extractErrorMessage} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {
@@ -95,6 +100,7 @@ export const VirSettingsPlugins = defineAppElement<{
     `,
     render({inputs, state, updateState}) {
         const plugins = inputs.context.plugins;
+        const isAdmin = isAdminLoggedIn();
         const response = plugins.value.response;
         const decisions = response?.decisions || [];
         const builtInPlugins = (response?.plugins || []).filter((plugin) => plugin.isBuiltIn);
@@ -279,7 +285,7 @@ export const VirSettingsPlugins = defineAppElement<{
                               <span class="warning">${problem}</span>
                           `
                         : nothing}
-                    ${isWaiting(plugin)
+                    ${isAdmin && isWaiting(plugin)
                         ? html`
                               <span class="warning">
                                   Approving runs this plugin's code in the app with full access to
@@ -287,11 +293,15 @@ export const VirSettingsPlugins = defineAppElement<{
                               </span>
                           `
                         : nothing}
-                    <div class="buttons">
-                        ${plugin.isBuiltIn
-                            ? renderBuiltInButtons(plugin)
-                            : renderExternalButtons(plugin)}
-                    </div>
+                    ${isAdmin
+                        ? html`
+                              <div class="buttons">
+                                  ${plugin.isBuiltIn
+                                      ? renderBuiltInButtons(plugin)
+                                      : renderExternalButtons(plugin)}
+                              </div>
+                          `
+                        : nothing}
                 </div>
             `;
         }

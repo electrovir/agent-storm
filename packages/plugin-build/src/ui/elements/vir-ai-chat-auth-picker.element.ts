@@ -1,4 +1,4 @@
-import {defineAppElement, type HourCycle} from '@agent-storm/core/frontend';
+import {defineAppElement, isAdminLoggedIn, type HourCycle} from '@agent-storm/core/frontend';
 import {getObjectTypedKeys, type PartialWithUndefined} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
@@ -276,11 +276,15 @@ export const VirAiChatAuthPicker = defineAppElement<
         `;
     },
     render({inputs, state, updateState, dispatch, events}) {
-        const providerMethods = filterUsableAuthMethods({
+        const isAdmin = isAdminLoggedIn();
+        /** Disabled ones show too, greyed out, so their edit form can enable them again. */
+        const shownMethods = filterUsableAuthMethods({
             authMethods: state.authMethods || [],
             provider: inputs.provider,
             scope: inputs.authScope,
+            includesDisabled: true,
         });
+        const providerMethods = shownMethods.filter(({isDisabled}) => !isDisabled);
         const availableIds = providerMethods.map(({id}) => id);
         /** A lone candidate with `unsetLabel` follows defaults this can't see. */
         const firstMethodId =
@@ -357,7 +361,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                       },
                   ]
                 : []),
-            ...providerMethods.map((authMethod) => {
+            ...shownMethods.map((authMethod) => {
                 return {
                     id: authMethod.id,
                     name: authMethod.name,
@@ -366,7 +370,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                 };
             }),
         ];
-        const editedMethod = providerMethods.find(({id}) => id === state.editing);
+        const editedMethod = shownMethods.find(({id}) => id === state.editing);
         const isFormShown = state.editing === true || !!editedMethod;
 
         return html`
@@ -491,9 +495,18 @@ export const VirAiChatAuthPicker = defineAppElement<
                                                 <div class="option">
                                                     <${ViraMenuItem.assign({
                                                         selected: option.id === pickedId,
+                                                        disabled: !!option.authMethod?.isDisabled,
                                                         keepOpenAfterInteraction: true,
                                                     })}
+                                                        ${option.authMethod?.isDisabled
+                                                            ? tooltip(
+                                                                  'Disabled. Edit it to enable it again.',
+                                                              )
+                                                            : nothing}
                                                         ${listen('click', () => {
+                                                            if (option.authMethod?.isDisabled) {
+                                                                return;
+                                                            }
                                                             pick(option.id);
                                                         })}
                                                     >
@@ -534,7 +547,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                                                               `
                                                             : nothing}
                                                     </${ViraMenuItem}>
-                                                    ${option.authMethod
+                                                    ${option.authMethod && isAdmin
                                                         ? html`
                                                               <${ViraButton.assign({
                                                                   icon: LucidePencilIcon,
@@ -561,20 +574,24 @@ export const VirAiChatAuthPicker = defineAppElement<
                                                   <span class="muted">${state.loadError}</span>
                                               `
                                             : nothing}
-                                        <div class="divider"></div>
-                                        <${ViraMenuItem.assign({
-                                            selected: false,
-                                            keepOpenAfterInteraction: true,
-                                        })}
-                                            class="add"
-                                            ${listen('click', () => {
-                                                updateState({
-                                                    editing: true,
-                                                });
-                                            })}
-                                        >
-                                            Add an auth method…
-                                        </${ViraMenuItem}>
+                                        ${isAdmin
+                                            ? html`
+                                                  <div class="divider"></div>
+                                                  <${ViraMenuItem.assign({
+                                                      selected: false,
+                                                      keepOpenAfterInteraction: true,
+                                                  })}
+                                                      class="add"
+                                                      ${listen('click', () => {
+                                                          updateState({
+                                                              editing: true,
+                                                          });
+                                                      })}
+                                                  >
+                                                      Add an auth method…
+                                                  </${ViraMenuItem}>
+                                              `
+                                            : nothing}
                                     `}
                           </div>
                       `

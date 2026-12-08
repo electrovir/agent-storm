@@ -1,4 +1,9 @@
-import {defineAppElement, settingsCardCss, VirSettingsRow} from '@agent-storm/core/frontend';
+import {
+    defineAppElement,
+    isAdminLoggedIn,
+    settingsCardCss,
+    VirSettingsRow,
+} from '@agent-storm/core/frontend';
 import {extractErrorMessage, getObjectTypedKeys} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {
@@ -9,20 +14,20 @@ import {
     ViraButton,
     ViraColorVariant,
     ViraEmphasis,
+    ViraIcon,
     viraThemeByKeys,
 } from 'vira';
-import {
-    authMethodKinds,
-    authScopeLabels,
-    providerLabels,
-    type AuthMethod,
-} from '../../build-api.js';
+import {authMethodKinds, type AuthMethod} from '../../build-api.js';
 import {buildClient, listenToAuthMethods} from '../../util/build-client.js';
-import {VirAiChatAuthMethodForm} from './vir-ai-chat-auth-method-form.element.js';
+import {
+    getAuthMethodColor,
+    VirAiChatAuthMethodForm,
+} from './vir-ai-chat-auth-method-form.element.js';
+import {providerIcons} from './vir-ai-chat-model-picker-icons.js';
 
 /**
- * The Settings modal's list of saved auth methods, where each can be renamed, given a new secret,
- * or deleted, and new ones added. Secrets stay on the server.
+ * The Settings modal's list of saved auth methods, where an admin can rename each, give it a new
+ * secret, or delete it, and add new ones. Secrets stay on the server.
  */
 export const VirAiChatAuthMethods = defineAppElement()({
     tagName: 'vir-ai-chat-auth-methods',
@@ -85,6 +90,8 @@ export const VirAiChatAuthMethods = defineAppElement()({
         }
     `,
     render({state, updateState}) {
+        const isAdmin = isAdminLoggedIn();
+
         function renderForm(authMethod: Readonly<AuthMethod> | undefined) {
             return html`
                 <div class="form-row">
@@ -141,69 +148,92 @@ export const VirAiChatAuthMethods = defineAppElement()({
                         ? renderForm(authMethod)
                         : html`
                               <${VirSettingsRow.assign({
-                                  rowTitle: authMethod.name,
-                                  description: `${providerLabels[kind.provider]}: ${kind.label}${
-                                      authMethod.scopes
-                                          ? `, only in ${authMethod.scopes
-                                                .map((scope) => authScopeLabels[scope])
-                                                .join(', ')}`
-                                          : ''
-                                  }`,
+                                  rowTitle: html`
+                                      <span
+                                          style=${css`
+                                              display: flex;
+                                              align-items: center;
+                                              gap: 8px;
+                                          `}
+                                      >
+                                          <${ViraIcon.assign({
+                                              icon: providerIcons[kind.provider],
+                                          })}></${ViraIcon}>
+                                          <span
+                                              style=${authMethod.color
+                                                  ? css`
+                                                        color: ${getAuthMethodColor(
+                                                            authMethod.color,
+                                                        )};
+                                                    `
+                                                  : nothing}
+                                          >
+                                              ${authMethod.name}
+                                          </span>
+                                      </span>
+                                  `,
+                                  description: kind.label,
                               })}>
-                                  <div class="buttons">
-                                      <${ViraButton.assign({
-                                          icon: LucidePencilIcon,
-                                          color: ViraColorVariant.Neutral,
-                                          buttonEmphasis: ViraEmphasis.Subtle,
-                                      })}
-                                          ${tooltip(
-                                              kind.secretHint
-                                                  ? 'Rename or replace the secret'
-                                                  : 'Rename',
-                                          )}
-                                          aria-label=${`Edit ${authMethod.name}`}
-                                          ${listen('click', () => {
-                                              updateState({
-                                                  editing: authMethod.id,
-                                              });
-                                          })}
-                                      ></${ViraButton}>
-                                      <${ViraButton.assign({
-                                          icon: LucideTrashIcon,
-                                          color: ViraColorVariant.Danger,
-                                          buttonEmphasis: ViraEmphasis.Subtle,
-                                      })}
-                                          ${tooltip('Delete')}
-                                          aria-label=${`Delete ${authMethod.name}`}
-                                          ${listen('click', async () => {
-                                              await deleteAuthMethod(authMethod);
-                                          })}
-                                      ></${ViraButton}>
-                                  </div>
+                                  ${isAdmin
+                                      ? html`
+                                            <div class="buttons">
+                                                <${ViraButton.assign({
+                                                    icon: LucidePencilIcon,
+                                                    color: ViraColorVariant.Neutral,
+                                                    buttonEmphasis: ViraEmphasis.Subtle,
+                                                })}
+                                                    ${tooltip(
+                                                        kind.secretHint
+                                                            ? 'Rename or replace the secret'
+                                                            : 'Rename',
+                                                    )}
+                                                    aria-label=${`Edit ${authMethod.name}`}
+                                                    ${listen('click', () => {
+                                                        updateState({
+                                                            editing: authMethod.id,
+                                                        });
+                                                    })}
+                                                ></${ViraButton}>
+                                                <${ViraButton.assign({
+                                                    icon: LucideTrashIcon,
+                                                    color: ViraColorVariant.Danger,
+                                                    buttonEmphasis: ViraEmphasis.Subtle,
+                                                })}
+                                                    ${tooltip('Delete')}
+                                                    aria-label=${`Delete ${authMethod.name}`}
+                                                    ${listen('click', async () => {
+                                                        await deleteAuthMethod(authMethod);
+                                                    })}
+                                                ></${ViraButton}>
+                                            </div>
+                                        `
+                                      : nothing}
                               </${VirSettingsRow}>
                           `;
                 })}
                 ${state.editing === true
                     ? renderForm(undefined)
-                    : html`
-                          <${VirSettingsRow.assign({
-                              rowTitle: 'Add an auth method',
-                              description:
-                                  'An API key or plan login that threads, folders, or the defaults above can log in with.',
-                          })}>
-                              <${ViraButton.assign({
-                                  icon: LucidePlusIcon,
-                                  text: 'Add',
-                                  color: ViraColorVariant.Neutral,
-                              })}
-                                  ${listen('click', () => {
-                                      updateState({
-                                          editing: true,
-                                      });
-                                  })}
-                              ></${ViraButton}>
-                          </${VirSettingsRow}>
-                      `}
+                    : isAdmin
+                      ? html`
+                            <${VirSettingsRow.assign({
+                                rowTitle: 'Add an auth method',
+                                description:
+                                    'An API key or plan login that threads, folders, or the defaults above can log in with.',
+                            })}>
+                                <${ViraButton.assign({
+                                    icon: LucidePlusIcon,
+                                    text: 'Add',
+                                    color: ViraColorVariant.Neutral,
+                                })}
+                                    ${listen('click', () => {
+                                        updateState({
+                                            editing: true,
+                                        });
+                                    })}
+                                ></${ViraButton}>
+                            </${VirSettingsRow}>
+                        `
+                      : nothing}
                 ${errorMessage
                     ? html`
                           <span class="error">${errorMessage}</span>

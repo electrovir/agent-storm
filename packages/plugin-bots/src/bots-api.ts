@@ -205,6 +205,7 @@ export const botsApi = definePluginApi({
             }),
         },
         setConfigApproval: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 repoPath: '',
                 approval: enumShape(BotConfigApproval),
@@ -217,6 +218,7 @@ export const botsApi = definePluginApi({
             responseShape: defineShape({}),
         },
         updateBotSettings: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 botId: '',
                 settings: botSettingsShape,
@@ -226,6 +228,7 @@ export const botsApi = definePluginApi({
             responseShape: defineShape({}),
         },
         runNow: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 botId: '',
             }),

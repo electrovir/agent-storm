@@ -4,6 +4,8 @@ import {type Shape} from 'object-shape-tester';
 export type PluginCallDefinition = Readonly<{
     requestShape: Shape;
     responseShape: Shape;
+    /** Refuses the call from a member. The app's own calls still go through. */
+    isAdminOnly?: boolean | undefined;
 }>;
 
 /** Every call and event between a plugin's browser part and its server part. */
