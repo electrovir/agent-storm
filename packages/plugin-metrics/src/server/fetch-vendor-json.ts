@@ -35,11 +35,7 @@ export async function fetchVendorJson<const ResponseShape extends Shape>({
         ).milliseconds,
     );
     const response = await fetch(url, {
-        headers: {
-            ...headers,
-            /** Generic on purpose: requests must not carry anything that identifies the user. */
-            'user-agent': 'agent-storm-metrics',
-        },
+        headers,
         signal: signal
             ? AbortSignal.any([
                   signal,

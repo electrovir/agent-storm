@@ -336,9 +336,6 @@ export async function loadModelPrices(dataDir: string): Promise<ModelPrices> {
     }
     try {
         const response = await fetch(pricesUrl, {
-            headers: {
-                'User-Agent': 'agent-storm-usage/0.1',
-            },
             signal: AbortSignal.timeout(
                 convertDuration(
                     {

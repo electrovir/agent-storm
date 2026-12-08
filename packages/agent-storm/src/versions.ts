@@ -341,9 +341,6 @@ const releasesRepo = {
     name: 'agent-storm',
 };
 
-/** Identifies these requests to GitHub, which rejects API requests that have no user agent. */
-const userAgent = 'agent-storm-updater';
-
 async function fetchReleasesApi(paths: ReadonlyArray<string>) {
     return await fetch(
         buildUrl('https://api.github.com', {
@@ -358,7 +355,6 @@ async function fetchReleasesApi(paths: ReadonlyArray<string>) {
         {
             headers: {
                 accept: 'application/vnd.github+json',
-                'user-agent': userAgent,
             },
             signal: AbortSignal.timeout(
                 convertDuration(
@@ -462,9 +458,6 @@ export async function installRelease({
                 ],
             }).href,
             {
-                headers: {
-                    'user-agent': userAgent,
-                },
                 signal: AbortSignal.timeout(
                     convertDuration(
                         {
