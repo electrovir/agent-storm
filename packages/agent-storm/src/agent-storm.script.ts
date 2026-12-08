@@ -10,16 +10,16 @@ import {assertWrap, waitUntil} from '@augment-vir/assert';
 import {extractErrorMessage, HttpStatus, log} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {
+    createPrivateUserDataDir,
     launcherLogPath,
     launcherOriginPath,
     pendingAuthSecretPath,
-    userDataDir,
     versionsDir,
 } from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {execFile, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {chmod, mkdir, open, readFile, rm, writeFile} from 'node:fs/promises';
+import {chmod, open, readFile, rm, writeFile} from 'node:fs/promises';
 import {type IncomingMessage, request as httpRequest} from 'node:http';
 import {request as httpsRequest} from 'node:https';
 import {connect} from 'node:net';
@@ -139,11 +139,7 @@ async function readOrInstallActiveVersion() {
  * folder holds settings and secrets, so it and the log are kept to the user.
  */
 async function startLauncher(launcherPath: string) {
-    await mkdir(userDataDir, {
-        recursive: true,
-        mode: 0o700,
-    });
-    await chmod(userDataDir, 0o700);
+    await createPrivateUserDataDir();
     await writeFile(launcherLogPath, '', {
         mode: 0o600,
     });

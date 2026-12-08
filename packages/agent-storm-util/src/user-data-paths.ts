@@ -1,3 +1,4 @@
+import {chmod, mkdir} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {resolve} from 'node:path';
 import {normalizePath} from './paths.js';
@@ -57,6 +58,20 @@ export const defaultUserDataDir = resolve(homedir(), '.agent-storm');
 export const userDataDir = normalizePath(
     process.env[InstanceEnvVar.DataDir] || resolve(homedir(), `.agent-storm${instanceSuffix}`),
 );
+
+/**
+ * Creates {@link userDataDir} if it's missing and limits it to the current user, which keeps every
+ * file inside it private whatever mode that file was written with.
+ *
+ * @category Internal
+ */
+export async function createPrivateUserDataDir() {
+    await mkdir(userDataDir, {
+        recursive: true,
+        mode: 0o700,
+    });
+    await chmod(userDataDir, 0o700);
+}
 
 /**
  * Every installed release, each in a folder named for its version, plus which one is active.
