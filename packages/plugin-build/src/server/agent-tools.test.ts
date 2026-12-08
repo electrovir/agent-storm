@@ -66,7 +66,6 @@ function createTestContext(
                 ],
                 sideChats: [],
                 paneThreads: [],
-                repoActivity: [],
             };
         },
         archiveThread(request) {
@@ -89,18 +88,6 @@ function createTestContext(
                     id: 'created',
                     cwd: '/repos/created-worktree',
                     worktreeBranch: request.branchName || 'created-worktree',
-                },
-            };
-        },
-        moveToFolder(request) {
-            requests.push({
-                call: 'moveToFolder',
-                request,
-            });
-            return {
-                thread: {
-                    ...baseThread,
-                    cwd: request.folder,
                 },
             };
         },
@@ -136,6 +123,12 @@ function createTestContext(
         isThreadActive(threadId) {
             return Promise.resolve(threads.some(({id}) => id === threadId));
         },
+        assertThreadVisible() {
+            return Promise.resolve();
+        },
+        async runAsOwner(ownerUserId, callback) {
+            return await callback();
+        },
         setThreadKeywords({keywords}) {
             return Promise.resolve([
                 ...keywords,
@@ -143,6 +136,13 @@ function createTestContext(
         },
         listFolders() {
             return Promise.resolve([]);
+        },
+        setWatchMode(request) {
+            requests.push({
+                call: 'setWatchMode',
+                request,
+            });
+            return Promise.resolve();
         },
         requestApproval({signal, ...request}) {
             requests.push({
@@ -375,18 +375,21 @@ describe('send_to_thread', () => {
 });
 
 describe('ask_user', () => {
+    const applyOption = {
+        label: 'Apply',
+        description: 'Copy it into the live checkout.',
+        preview: '```diff\n+fixed\n```',
+    };
+    const skipOption = {
+        label: 'Skip',
+        description: 'Leave the live checkout alone.',
+    };
     const question = {
         header: 'Apply',
         question: 'Apply the patch?',
         options: [
-            {
-                label: 'Apply',
-                description: 'Copy it into the live checkout.',
-            },
-            {
-                label: 'Skip',
-                description: 'Leave the live checkout alone.',
-            },
+            applyOption,
+            skipOption,
         ],
     };
 
@@ -417,12 +420,13 @@ describe('ask_user', () => {
                                 {
                                     ...question,
                                     isMultiSelect: false,
-                                    options: question.options.map((option) => {
-                                        return {
-                                            ...option,
+                                    options: [
+                                        applyOption,
+                                        {
+                                            ...skipOption,
                                             preview: '',
-                                        };
-                                    }),
+                                        },
+                                    ],
                                 },
                             ],
                         },
@@ -470,12 +474,64 @@ describe('interrupt_thread', () => {
     });
 });
 
+describe('set_watch_mode', () => {
+    it('turns watch mode on for a sidebar folder', async () => {
+        const {context, requests} = createTestContext();
+        await runTool({
+            name: 'set_watch_mode',
+            input: {
+                folder: baseThread.cwd,
+                isEnabled: true,
+            },
+            context: {
+                ...context,
+                listFolders() {
+                    return Promise.resolve([
+                        {
+                            ...folderInfoShape.default,
+                            path: baseThread.cwd,
+                        },
+                    ]);
+                },
+            },
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'setWatchMode',
+                request: {
+                    folder: baseThread.cwd,
+                    isEnabled: true,
+                },
+            },
+        ]);
+    });
+
+    it("refuses a folder that isn't in the sidebar", async () => {
+        const {context, requests} = createTestContext();
+        await assert.throws(
+            runTool({
+                name: 'set_watch_mode',
+                input: {
+                    folder: '/review-copies/example/6600',
+                    isEnabled: true,
+                },
+                context,
+            }),
+            {
+                matchMessage: "isn't a folder in Agent Storm's sidebar",
+            },
+        );
+        assert.isEmpty(requests);
+    });
+});
+
 describe('move_to_worktree', () => {
     it('asks the user, moves only once the turn ends, then sends the continuation prompt', async () => {
         const {context, requests, afterTurnActions} = createTestContext();
         await runTool({
             name: 'move_to_worktree',
             input: {
+                isFreshThread: true,
                 continuationPrompt: 'Carry on.',
             },
             context,
@@ -500,11 +556,39 @@ describe('move_to_worktree', () => {
         );
     });
 
+    it("starts a new thread from a plain checkout when this thread isn't fresh", async () => {
+        const {context, requests, afterTurnActions} = createTestContext();
+        const result = await runTool({
+            name: 'move_to_worktree',
+            input: {
+                isFreshThread: false,
+                isRequestedByUser: true,
+                continuationPrompt: 'Fix the login page.',
+            },
+            context,
+        });
+        assert.deepEquals(
+            {
+                outcome: assertWrap.hasKey(result, 'outcome').outcome,
+                calls: requests.map(({call}) => call),
+                afterTurnActionCount: afterTurnActions.length,
+            },
+            {
+                outcome: MoveToWorktreeOutcome.StartedNewThread,
+                calls: [
+                    'createThread',
+                ],
+                afterTurnActionCount: 0,
+            },
+        );
+    });
+
     it('skips asking when the user already asked for a worktree', async () => {
         const {context, requests, afterTurnActions} = createTestContext();
         await runTool({
             name: 'move_to_worktree',
             input: {
+                isFreshThread: true,
                 isRequestedByUser: true,
             },
             context,
@@ -523,6 +607,7 @@ describe('move_to_worktree', () => {
         await runTool({
             name: 'move_to_worktree',
             input: {
+                isFreshThread: true,
                 isRequestedByUser: true,
                 baseFolder: '/repos/example-stacked',
                 branchName: 'eng-12-fix-login',
@@ -559,6 +644,7 @@ describe('move_to_worktree', () => {
             runTool({
                 name: 'move_to_worktree',
                 input: {
+                    isFreshThread: true,
                     isRequestedByUser: true,
                     baseFolder: '/repos/unknown',
                 },
@@ -576,7 +662,9 @@ describe('move_to_worktree', () => {
         await assert.throws(
             runTool({
                 name: 'move_to_worktree',
-                input: {},
+                input: {
+                    isFreshThread: true,
+                },
                 context: {
                     ...context,
                     requestApproval() {
@@ -597,6 +685,7 @@ describe('move_to_worktree', () => {
             runTool({
                 name: 'move_to_worktree',
                 input: {
+                    isFreshThread: true,
                     isRequestedByUser: true,
                     branchName: 'someone/eng-12-fix-login',
                 },
@@ -615,6 +704,7 @@ describe('move_to_worktree', () => {
             runTool({
                 name: 'move_to_worktree',
                 input: {
+                    isFreshThread: true,
                     isRequestedByUser: true,
                     branchName: 'eng-12-fix-login',
                 },
@@ -639,6 +729,7 @@ describe('move_to_worktree', () => {
         await runTool({
             name: 'move_to_worktree',
             input: {
+                isFreshThread: true,
                 isRequestedByUser: true,
                 branchName: 'eng-12-fix-login',
             },
@@ -684,6 +775,7 @@ describe('move_to_worktree', () => {
         const result = await runTool({
             name: 'move_to_worktree',
             input: {
+                isFreshThread: true,
                 branchName: 'eng-12-fix-login',
             },
             context: {
@@ -717,7 +809,7 @@ describe('move_to_worktree', () => {
                 afterTurnActionCount: afterTurnActions.length,
             },
             {
-                outcome: MoveToWorktreeOutcome.StaysInFreshWorktree,
+                outcome: MoveToWorktreeOutcome.StaysInWorktree,
                 requests: [
                     {
                         call: 'createBranch',
@@ -789,11 +881,12 @@ describe('move_to_worktree', () => {
             };
         }
 
-        it('stays in a worktree with no work yet and renames its branch', async () => {
+        it('keeps a fresh thread in its worktree and renames its branch', async () => {
             const {context, requests, afterTurnActions} = createWorktreeContext();
             const result = await runTool({
                 name: 'move_to_worktree',
                 input: {
+                    isFreshThread: true,
                     branchName: 'eng-12-fix-login',
                 },
                 context,
@@ -805,7 +898,7 @@ describe('move_to_worktree', () => {
                     afterTurnActionCount: afterTurnActions.length,
                 },
                 {
-                    outcome: MoveToWorktreeOutcome.StaysInFreshWorktree,
+                    outcome: MoveToWorktreeOutcome.StaysInWorktree,
                     requests: [
                         {
                             call: 'renamePlaceholderBranch',
@@ -820,7 +913,7 @@ describe('move_to_worktree', () => {
             );
         });
 
-        it('stays in a worktree with no work yet when stacking on a base folder', async () => {
+        it('keeps a fresh thread in its worktree when stacking on a base folder', async () => {
             const {context, requests, afterTurnActions} = createWorktreeContext({
                 folders: [
                     freshFolder,
@@ -834,6 +927,7 @@ describe('move_to_worktree', () => {
             const result = await runTool({
                 name: 'move_to_worktree',
                 input: {
+                    isFreshThread: true,
                     isRequestedByUser: true,
                     continuationPrompt: 'Fix the login page.',
                     baseFolder: '/repos/example-stacked',
@@ -847,7 +941,7 @@ describe('move_to_worktree', () => {
                     afterTurnActionCount: afterTurnActions.length,
                 },
                 {
-                    outcome: MoveToWorktreeOutcome.StaysInFreshWorktree,
+                    outcome: MoveToWorktreeOutcome.StaysInWorktree,
                     requests: [
                         {
                             call: 'resetBranch',
@@ -874,6 +968,7 @@ describe('move_to_worktree', () => {
                     const result = await runTool({
                         name: 'move_to_worktree',
                         input: {
+                            isFreshThread: true,
                             isRequestedByUser: true,
                             continuationPrompt: 'Fix the login page.',
                         },
@@ -886,21 +981,17 @@ describe('move_to_worktree', () => {
                 }),
             );
             assert.deepEquals(outcomes, [
-                MoveToWorktreeOutcome.StaysInFreshWorktree,
-                MoveToWorktreeOutcome.StaysInFreshWorktree,
+                MoveToWorktreeOutcome.StaysInWorktree,
+                MoveToWorktreeOutcome.StaysInWorktree,
             ]);
         });
 
-        it('starts a new thread in a new worktree when this one has commits', async () => {
-            const {context, requests, afterTurnActions} = createWorktreeContext({
-                checkout: {
-                    ...freshCheckout,
-                    commitsPastDefaultBranch: 2,
-                },
-            });
+        it("starts a new thread in a new worktree when this thread isn't fresh", async () => {
+            const {context, requests, afterTurnActions} = createWorktreeContext();
             const result = await runTool({
                 name: 'move_to_worktree',
                 input: {
+                    isFreshThread: false,
                     isRequestedByUser: true,
                     continuationPrompt: 'Fix the login page.',
                     branchName: 'eng-12-fix-login',
@@ -953,7 +1044,7 @@ describe('move_to_worktree', () => {
             );
         });
 
-        it('counts uncommitted changes, a PR, and an unknown default branch as work', async () => {
+        it('keeps a fresh thread in its worktree whatever it already changed there', async () => {
             const outcomes = await Promise.all(
                 [
                     {
@@ -973,13 +1064,14 @@ describe('move_to_worktree', () => {
                     {
                         checkout: {
                             ...freshCheckout,
-                            commitsPastDefaultBranch: undefined,
+                            commitsPastDefaultBranch: 2,
                         },
                     },
                 ].map(async (worktree) => {
                     const result = await runTool({
                         name: 'move_to_worktree',
                         input: {
+                            isFreshThread: true,
                             isRequestedByUser: true,
                             continuationPrompt: 'Fix the login page.',
                         },
@@ -989,23 +1081,19 @@ describe('move_to_worktree', () => {
                 }),
             );
             assert.deepEquals(outcomes, [
-                MoveToWorktreeOutcome.StartedNewThread,
-                MoveToWorktreeOutcome.StartedNewThread,
-                MoveToWorktreeOutcome.StartedNewThread,
+                MoveToWorktreeOutcome.StaysInWorktree,
+                MoveToWorktreeOutcome.StaysInWorktree,
+                MoveToWorktreeOutcome.StaysInWorktree,
             ]);
         });
 
         it('requires a continuation prompt to start a new thread', async () => {
-            const {context, requests} = createWorktreeContext({
-                checkout: {
-                    ...freshCheckout,
-                    commitsPastDefaultBranch: 1,
-                },
-            });
+            const {context, requests} = createWorktreeContext();
             await assert.throws(
                 runTool({
                     name: 'move_to_worktree',
                     input: {
+                        isFreshThread: false,
                         isRequestedByUser: true,
                     },
                     context,
@@ -1016,104 +1104,6 @@ describe('move_to_worktree', () => {
             );
             assert.isEmpty(requests);
         });
-    });
-});
-
-describe('move_to_folder', () => {
-    const listedFolder = {
-        ...folderInfoShape.default,
-        path: '/repos/other',
-    };
-
-    it("refuses a folder that isn't in the sidebar", async () => {
-        const {context, afterTurnActions} = createTestContext();
-        await assert.throws(
-            runTool({
-                name: 'move_to_folder',
-                input: {
-                    folder: '/repos/unknown',
-                },
-                context: {
-                    ...context,
-                    listFolders() {
-                        return Promise.resolve([
-                            listedFolder,
-                        ]);
-                    },
-                },
-            }),
-            {
-                matchMessage: "isn't a folder",
-            },
-        );
-        assert.isEmpty(afterTurnActions);
-    });
-
-    it('refuses to move a thread out of its own worktree', async () => {
-        const {context, afterTurnActions} = createTestContext([
-            {
-                ...baseThread,
-                worktreeBranch: 'example-worktree',
-            },
-        ]);
-        await assert.throws(
-            runTool({
-                name: 'move_to_folder',
-                input: {
-                    folder: listedFolder.path,
-                },
-                context: {
-                    ...context,
-                    listFolders() {
-                        return Promise.resolve([
-                            listedFolder,
-                        ]);
-                    },
-                },
-            }),
-            {
-                matchMessage: 'create_thread',
-            },
-        );
-        assert.isEmpty(afterTurnActions);
-    });
-
-    it('moves only once the turn ends', async () => {
-        const {context, requests, afterTurnActions} = createTestContext();
-        await runTool({
-            name: 'move_to_folder',
-            input: {
-                folder: listedFolder.path,
-            },
-            context: {
-                ...context,
-                listFolders() {
-                    return Promise.resolve([
-                        listedFolder,
-                    ]);
-                },
-            },
-        });
-        const callsDuringTurn = requests.map(({call}) => call);
-        await Promise.all(afterTurnActions.map(async (action) => await action()));
-        assert.deepEquals(
-            {
-                callsDuringTurn,
-                requestsAfterTurn: requests,
-            },
-            {
-                callsDuringTurn: [],
-                requestsAfterTurn: [
-                    {
-                        call: 'moveToFolder',
-                        request: {
-                            threadId: baseThread.id,
-                            folder: listedFolder.path,
-                        },
-                    },
-                ],
-            },
-        );
     });
 });
 

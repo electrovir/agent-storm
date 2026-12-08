@@ -1,6 +1,12 @@
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {wait} from '@augment-vir/common';
-import {normalizePath, tracePerfSpan} from 'agent-storm-util';
+import {
+    assertFolderTrusted,
+    isFolderTrusted,
+    normalizePath,
+    saveFolderTrust,
+    tracePerfSpan,
+} from 'agent-storm-util';
 import {dirname} from 'node:path';
 import {readBranchPrStatus} from './branch-prs.js';
 import {
@@ -46,10 +52,10 @@ import {
     sendPaneText,
     spawnPane,
 } from './pane-launch.js';
-import {isFolderBusyInPlugins} from './plugin-folder-hooks.js';
+import {isFolderBusyInPlugins, setPluginWatchMode} from './plugin-folder-hooks.js';
 import {getLivePaneSessionIds, getPaneSessionStatusLookup} from './pty.js';
 import {releaseBuild} from './release-build.js';
-import {findRequestUser} from './request-user.js';
+import {findRequestUser, runAsUser} from './request-user.js';
 import {
     createFolderSession,
     findFolderSession,
@@ -58,16 +64,17 @@ import {
     renameFolderSession,
     scopeFolderSessions,
 } from './sessions.js';
-import {loadSettings} from './settings.js';
+import {loadRequestUserSettings, loadSettings} from './settings.js';
 import {deleteFolderState, moveFolderState} from './ui-layout.js';
 import {listenToUserInput, readLastUserInputAt} from './user-input.js';
+import {getUserStore} from './users-database.js';
 
 /** What every plugin's server part reaches the app's own state through. */
 export const pluginServerHost: PluginServerHost = {
     readAgentStormCheckoutPath() {
         return releaseBuild ? undefined : monorepoRoot;
     },
-    loadSettings,
+    loadSettings: loadRequestUserSettings,
     loadFolderSettings,
     listFolders: getCachedFolders,
     listFolderPrStatuses,
@@ -80,6 +87,7 @@ export const pluginServerHost: PluginServerHost = {
     holdPrStatus: holdFolderPrStatus,
     recordBranchPr: recordFoldersBranchPr,
     isFolderBusyInPlugins,
+    setWatchMode: setPluginWatchMode,
     readGitHubPause,
     pauseGitHubForRateLimit,
     attachHostedProcess,
@@ -114,18 +122,39 @@ export const pluginServerHost: PluginServerHost = {
     readLastUserInputAt,
     listenToUserInput,
     findRequestUser,
+    async runAsOwner(ownerUserId, callback) {
+        const userStore = await getUserStore();
+        const owner = await userStore.findOwner(ownerUserId);
+        if (ownerUserId && !owner) {
+            throw new Error('The account that owns this no longer exists.');
+        }
+        return await runAsUser(owner, callback);
+    },
     listenToFirstAdmin,
     async createWorktree({folder, name, scope}) {
         const normalizedFolder = normalizePath(folder);
+        /** Checking out the new worktree runs the repo's hooks and filters. */
+        await assertFolderTrusted(normalizedFolder);
         const isRoot = await isWorktreeRoot(normalizedFolder);
-        const repoPath = isRoot
-            ? normalizedFolder
-            : findParentRepoPath(normalizedFolder) || dirname(normalizedFolder);
+        const worktreeRootPath = isRoot ? normalizedFolder : findParentRepoPath(normalizedFolder);
+        if (!worktreeRootPath && !(await loadSettings()).allowPlainCheckoutWorktrees) {
+            throw new Error(
+                `${normalizedFolder} isn't a worktree root or one of its worktrees, and the "Allow worktrees of plain checkouts" setting is off. Work in it directly.`,
+            );
+        }
+        const repoPath = worktreeRootPath || dirname(normalizedFolder);
         const {worktreePath} = await addWorktree({
             repoPath,
             name,
             baseCheckout: isRoot ? undefined : normalizedFolder,
         });
+        /** The folder is trusted, and a worktree of it is a version of the same repo. */
+        if (!(await isFolderTrusted(worktreePath))) {
+            await saveFolderTrust({
+                folder: worktreePath,
+                isTrusted: true,
+            });
+        }
         await tracePerfSpan('refresh folder info', refreshFolderInfoNow);
         await tracePerfSpan('post-worktree command', async () => {
             await runPostWorktreeCmd({

@@ -1,12 +1,10 @@
 // cspell:word streamable
-import {AiProvider} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, log, mapEnumToObject} from '@augment-vir/common';
+import {extractErrorMessage, log} from '@augment-vir/common';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {CallToolRequestSchema, ListToolsRequestSchema} from '@modelcontextprotocol/sdk/types.js';
 import {type AnyDuration} from 'date-vir';
-import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHmac, randomBytes, timingSafeEqual} from 'node:crypto';
 import {readFile, writeFile} from 'node:fs/promises';
 import {createServer, type Server} from 'node:http';
@@ -21,17 +19,6 @@ export const agentToolServerName = 'agent-storm';
 export const agentToolTimeout = {
     minutes: 10,
 } as const satisfies AnyDuration;
-
-/** The owner of the thread whose agent called the tool that is running. */
-const callerOwnerStorage = new AsyncLocalStorage<string | undefined>();
-
-/**
- * The account that owns the thread whose agent called the running tool, so a thread the tool starts
- * goes to that account. Undefined outside a tool call, or for a thread an admin owns.
- */
-export function findToolCallerOwner() {
-    return callerOwnerStorage.getStore();
-}
 
 /** How one thread's provider session reaches the tool server as that thread. */
 export type AgentToolConnection = Readonly<{
@@ -89,23 +76,19 @@ export async function startAgentToolServer({
     const savedServerPath = join(dataDir, 'agent-tool-server.json');
     const savedServer = await readSavedServer(savedServerPath);
     const secret = savedServer?.secret || randomBytes(32).toString('hex');
-    const toolLists = mapEnumToObject(AiProvider, (provider) => {
-        return {
-            tools: tools
-                .filter((tool) => !tool.providers || tool.providers.includes(provider))
-                .map((tool) => {
-                    return {
-                        name: tool.name,
-                        description: tool.description,
-                        inputSchema: tool.inputSchema,
-                        /** Codex asks the user before any tool without this hint. */
-                        annotations: {
-                            readOnlyHint: tool.isReadOnly || !!tool.asksForApproval,
-                        },
-                    };
-                }),
-        };
-    });
+    const toolList = {
+        tools: tools.map((tool) => {
+            return {
+                name: tool.name,
+                description: tool.description,
+                inputSchema: tool.inputSchema,
+                /** Codex asks the user before any tool without this hint. */
+                annotations: {
+                    readOnlyHint: tool.isReadOnly || !!tool.asksForApproval,
+                },
+            };
+        }),
+    };
 
     function signThreadId(threadId: string) {
         return createHmac('sha256', secret).update(threadId).digest('hex');
@@ -138,9 +121,8 @@ export async function startAgentToolServer({
             },
         );
         /** The low-level handlers take JSON Schema, where `registerTool` takes zod schemas. */
-        mcpServer.server.setRequestHandler(ListToolsRequestSchema, async () => {
-            const {provider} = await context.findThread(callerId);
-            return toolLists[provider];
+        mcpServer.server.setRequestHandler(ListToolsRequestSchema, () => {
+            return toolList;
         });
         mcpServer.server.setRequestHandler(CallToolRequestSchema, async (request, {signal}) => {
             const tool = tools.find((entry) => entry.name === request.params.name);
@@ -149,10 +131,18 @@ export async function startAgentToolServer({
                     throw new Error(`Agent Storm has no tool named ${request.params.name}.`);
                 }
                 const {ownerUserId} = await context.findThread(callerId);
-                const result = await callerOwnerStorage.run(ownerUserId || undefined, () => {
-                    return tool.run({
+                const input = request.params.arguments || {};
+                /**
+                 * As the caller's account, so the tool sees and starts only that account's threads,
+                 * and every thread it names must be one that account can see.
+                 */
+                const result = await context.runAsOwner(ownerUserId || undefined, async () => {
+                    if (check.isString(input.threadId)) {
+                        await context.assertThreadVisible(input.threadId);
+                    }
+                    return await tool.run({
                         callerId,
-                        input: request.params.arguments || {},
+                        input,
                         context,
                         signal,
                     });

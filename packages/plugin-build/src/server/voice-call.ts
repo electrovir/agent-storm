@@ -1,4 +1,9 @@
-import {type PluginCallHandlers, type PluginServerContext} from '@agent-storm/core/server';
+import {isOwnedByUser, type PublicUser} from '@agent-storm/common';
+import {
+    type PluginCallHandlers,
+    type PluginServerContext,
+    type PluginServerHost,
+} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {awaitedForEach, extractErrorMessage, log, wrapPromiseInTimeout} from '@augment-vir/common';
 import {readFile} from 'node:fs/promises';
@@ -125,6 +130,8 @@ export function findStatusUpdate({
 /** One running voice call: the server's sideband connection to it and what it has seen. */
 type VoiceSession = Readonly<{
     socket: WebSocket;
+    /** The account that started the call, whose threads alone its model hears about and drives. */
+    owner: PublicUser | undefined;
     /** Each thread's status as last seen, to notice changes. */
     threadStatuses: Map<string, ThreadStatus>;
     flags: {
@@ -145,7 +152,8 @@ export function createVoiceCalls({
     host,
 }: Readonly<{
     emit: PluginServerContext<typeof buildApi>['emit'];
-    host: Pick<VoiceToolContext, 'listFolders' | 'loadSettings'>;
+    host: Pick<VoiceToolContext, 'listFolders' | 'loadSettings'> &
+        Pick<PluginServerHost, 'findRequestUser' | 'runAsOwner'>;
 }>) {
     const sessions = new Map<string, VoiceSession>();
 
@@ -176,30 +184,44 @@ export function createVoiceCalls({
         }
         await awaitedForEach(functionCalls, async (functionCall) => {
             const tool = voiceTools.find((voiceTool) => voiceTool.name === functionCall.name);
+            const audience = {
+                ownerUserId: session.owner?.id,
+            };
             try {
                 if (!tool) {
                     throw new Error(`There's no tool named ${functionCall.name}.`);
                 }
-                const result = await tool.run({
-                    input: JSON.parse(functionCall.arguments || '{}'),
-                    context: {
-                        calls,
-                        ...host,
-                        openThread(threadId) {
-                            emit('voiceOpenThread', {
-                                callId,
-                                threadId,
-                            });
+                const result = await host.runAsOwner(session.owner?.id, () => {
+                    return tool.run({
+                        input: JSON.parse(functionCall.arguments || '{}'),
+                        context: {
+                            calls,
+                            listFolders: host.listFolders,
+                            loadSettings: host.loadSettings,
+                            openThread(threadId) {
+                                emit(
+                                    'voiceOpenThread',
+                                    {
+                                        callId,
+                                        threadId,
+                                    },
+                                    audience,
+                                );
+                            },
                         },
+                    });
+                });
+                emit(
+                    'voiceToolRun',
+                    {
+                        callId,
+                        toolName: functionCall.name,
+                        summary: result.summary,
+                        threadId: result.threadId,
+                        error: '',
                     },
-                });
-                emit('voiceToolRun', {
-                    callId,
-                    toolName: functionCall.name,
-                    summary: result.summary,
-                    threadId: result.threadId,
-                    error: '',
-                });
+                    audience,
+                );
                 sendRealtimeEvent(session.socket, {
                     type: 'conversation.item.create',
                     item: {
@@ -210,13 +232,17 @@ export function createVoiceCalls({
                 });
             } catch (error) {
                 const message = extractErrorMessage(error);
-                emit('voiceToolRun', {
-                    callId,
-                    toolName: functionCall.name,
-                    summary: '',
-                    threadId: '',
-                    error: message,
-                });
+                emit(
+                    'voiceToolRun',
+                    {
+                        callId,
+                        toolName: functionCall.name,
+                        summary: '',
+                        threadId: '',
+                        error: message,
+                    },
+                    audience,
+                );
                 sendRealtimeEvent(session.socket, {
                     type: 'conversation.item.create',
                     item: {
@@ -338,6 +364,7 @@ export function createVoiceCalls({
             );
             const session: VoiceSession = {
                 socket,
+                owner: host.findRequestUser(),
                 threadStatuses: new Map(
                     threads.map((thread) => {
                         return [
@@ -402,6 +429,15 @@ export function createVoiceCalls({
         /** Tells every call's model when `thread`'s status changes in a way worth hearing about. */
         observeThread(thread: Readonly<Thread>) {
             sessions.forEach((session) => {
+                if (
+                    session.owner &&
+                    !isOwnedByUser({
+                        ownerUserId: thread.ownerUserId || undefined,
+                        user: session.owner,
+                    })
+                ) {
+                    return;
+                }
                 const update = findStatusUpdate({
                     previousStatus: session.threadStatuses.get(thread.id),
                     thread,

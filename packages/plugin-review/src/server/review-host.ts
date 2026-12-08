@@ -37,6 +37,9 @@ export async function findReviewBuild() {
     return await reviewServer.waitForBuild();
 }
 
+/** What {@link readReviewBuild} throws while Build isn't running. */
+export const buildNotRunningMessage = 'Reviews run as Build threads, and Build is not running.';
+
 /**
  * Build's server part, which runs the review's AI work as threads. Waits out a Build restart, and
  * throws while Build isn't running.
@@ -44,7 +47,7 @@ export async function findReviewBuild() {
 export async function readReviewBuild() {
     const build = await findReviewBuild();
     if (!build) {
-        throw new Error('Reviews run as Build threads, and Build is not running.');
+        throw new Error(buildNotRunningMessage);
     }
     return build;
 }

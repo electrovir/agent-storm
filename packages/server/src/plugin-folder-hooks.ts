@@ -79,6 +79,15 @@ export async function isFolderBusyInPlugins(folder: string) {
     return checks.length > 0 && (await Promise.all(checks)).some(Boolean);
 }
 
+/** Turns the folder's watch mode on or off through the first running plugin that has it. */
+export async function setPluginWatchMode(params: Readonly<{folder: string; isEnabled: boolean}>) {
+    const hooks = pluginFolderHooks.orderedHooks.find((entry) => entry.setWatchMode);
+    if (!hooks?.setWatchMode) {
+        throw new Error('No running plugin has watch mode. Turn on the Review plugin.');
+    }
+    await hooks.setWatchMode(params);
+}
+
 /** The first running plugin's answer for the folder's watch mode, or `fallback` when none has one. */
 export function readPluginWatchMode({
     folder,
