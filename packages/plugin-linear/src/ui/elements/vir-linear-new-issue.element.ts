@@ -17,6 +17,7 @@ const emptyFieldValues: IssueFieldValues = {
     priority: LinearPriority.None,
     assignee: undefined,
     labels: [],
+    project: undefined,
 };
 
 /** A form for a new Linear issue, in a modal. */
@@ -24,7 +25,7 @@ export const VirLinearNewIssue = defineAppElement<{
     linearState: LinearState;
     /** The team the form starts on. */
     teamId: string;
-    /** The project the issue goes in. Empty for none. */
+    /** The project the form starts on. Empty for none. */
     projectId: string;
 }>()({
     tagName: 'vir-linear-new-issue',
@@ -39,8 +40,9 @@ export const VirLinearNewIssue = defineAppElement<{
             pickedTeamId: '',
             issueTitle: '',
             description: '',
-            fieldValues: emptyFieldValues,
-            fieldChanges: {} as IssueFieldChanges,
+            /** Undefined until the user picks a field or another team. */
+            fieldValues: undefined as IssueFieldValues | undefined,
+            fieldChanges: undefined as IssueFieldChanges | undefined,
             isSaving: false,
             errorMessage: '',
         };
@@ -70,6 +72,18 @@ export const VirLinearNewIssue = defineAppElement<{
     render({inputs, state, updateState, dispatch, events}) {
         const teamId = state.pickedTeamId || inputs.teamId;
         const teams = inputs.linearState.workspace.value?.teams || [];
+        const startingProject = state.pickedTeamId
+            ? undefined
+            : teams
+                  .find((team) => team.id === inputs.teamId)
+                  ?.projects.find((project) => project.id === inputs.projectId);
+        const fieldValues = state.fieldValues || {
+            ...emptyFieldValues,
+            project: startingProject,
+        };
+        const fieldChanges = state.fieldChanges || {
+            projectId: startingProject?.id,
+        };
 
         async function create() {
             if (state.isSaving || !state.issueTitle.trim()) {
@@ -81,11 +95,10 @@ export const VirLinearNewIssue = defineAppElement<{
             });
             try {
                 const created = await linearClient.call('createIssue', {
-                    ...state.fieldChanges,
+                    ...fieldChanges,
                     teamId,
                     title: state.issueTitle.trim(),
                     description: state.description,
-                    projectId: teamId === inputs.teamId ? inputs.projectId : '',
                 });
                 dispatch(
                     new events.issueCreated({
@@ -109,14 +122,14 @@ export const VirLinearNewIssue = defineAppElement<{
                     linearState: inputs.linearState,
                     field,
                     teamId,
-                    values: state.fieldValues,
+                    values: fieldValues,
                     showsText: true,
                 })}
                     ${listen(VirLinearFieldPicker.events.pick, (event) => {
                         updateState({
                             fieldValues: event.detail.values,
                             fieldChanges: {
-                                ...state.fieldChanges,
+                                ...fieldChanges,
                                 ...event.detail.changes,
                             },
                         });
@@ -195,6 +208,7 @@ export const VirLinearNewIssue = defineAppElement<{
                     <div class="fields">
                         ${renderPicker(LinearField.Status)} ${renderPicker(LinearField.Priority)}
                         ${renderPicker(LinearField.Assignee)} ${renderPicker(LinearField.Labels)}
+                        ${renderPicker(LinearField.Project)}
                     </div>
                     ${state.errorMessage
                         ? html`

@@ -1,40 +1,63 @@
-import {
-    AgentStormMarkIcon,
-    type AppContext,
-    defineAppElement,
-    formatLocalTime,
-} from '@agent-storm/core/frontend';
+import {type PluginCallRequest} from '@agent-storm/common';
+import {AgentStormMarkIcon, type AppContext, defineAppElement} from '@agent-storm/core/frontend';
 import {
     chatMarkdownStyles,
     renderChatMarkdown,
 } from '@agent-storm/plugin-build/src/ui/elements/markdown-styles.js';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, wait} from '@augment-vir/common';
-import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {extractEventTarget} from '@augment-vir/web';
+import {
+    asyncProp,
+    css,
+    defineElementEvent,
+    html,
+    keyed,
+    listen,
+    live,
+    nothing,
+    onDomCreated,
+} from 'element-vir';
 import {
     createSizedIcon,
+    LucideBellIcon,
+    LucideBellOffIcon,
     LucideCopyCheckIcon,
     LucideCopyIcon,
     LucideExternalLinkIcon,
+    LucidePencilIcon,
     LucideRefreshCwIcon,
+    tooltip,
+    ViraButton,
+    ViraColorVariant,
+    ViraEmphasis,
     ViraIcon,
     ViraLink,
+    ViraSize,
     viraThemeByKeys,
 } from 'vira';
-import {type LinearIssue, type LinearIssueRow, type LinearRelatedIssue} from '../../linear-api.js';
+import {
+    type IssueFieldChanges,
+    type linearApi,
+    type LinearIssue,
+    type LinearIssueRow,
+    type LinearRelatedIssue,
+} from '../../linear-api.js';
 import {flatIssueDisplay} from '../../util/issue-groups.js';
 import {linearClient} from '../../util/linear-client.js';
+import {linearIconStyles, renderAvatar} from '../../util/linear-icons.js';
 import {clearLinearCache, type LinearState} from '../../util/linear-state.js';
 import {linearMessageStyles, renderIconButton} from '../linear-ui-shared.js';
 import {VirLinearCommands} from './vir-linear-commands.element.js';
+import {VirLinearComments} from './vir-linear-comments.element.js';
 import {
     applyPick,
-    type IssueFieldPick,
     LinearField,
     toIssueFieldValues,
     VirLinearFieldPicker,
 } from './vir-linear-field-picker.element.js';
 import {VirLinearIssueRows} from './vir-linear-issue-rows.element.js';
+import {VirLinearMarkdownEditor} from './vir-linear-markdown-editor.element.js';
 
 /**
  * How each of Linear's relation types reads from either end. Linear may add types, which show by
@@ -78,8 +101,9 @@ function findRelationLabel(relation: Readonly<LinearRelatedIssue>) {
 const agentStormIcon = createSizedIcon(AgentStormMarkIcon, 14);
 
 /**
- * One Linear issue as its page shows it: editable fields, description, Agent Storm's threads and
- * folders for it, related issues, and comments.
+ * One Linear issue as its page shows it, with everything editable that Linear's page edits: title,
+ * fields, description, comments, and the user's subscription. Also Agent Storm's threads and
+ * folders for it, and related issues.
  */
 export const VirLinearIssue = defineAppElement<{
     context: AppContext;
@@ -109,11 +133,19 @@ export const VirLinearIssue = defineAppElement<{
             editedRow: undefined as LinearIssueRow | undefined,
             editError: '',
             isUrlCopied: false,
+            /** The title as typed while editing it. Undefined while not editing. */
+            titleDraft: undefined as string | undefined,
+            /**
+             * The id of the issue whose description is open for editing, so the editor closes when
+             * the page moves to another issue.
+             */
+            descriptionEditIssueId: '',
         };
     },
     styles: css`
         ${chatMarkdownStyles}
         ${linearMessageStyles}
+        ${linearIconStyles}
 
         :host {
             display: flex;
@@ -140,10 +172,60 @@ export const VirLinearIssue = defineAppElement<{
             gap: 4px;
         }
 
-        h2 {
+        h2,
+        .title-input {
             margin: 0;
+            padding: 2px 4px;
+            margin-inline: -4px;
+            border: 1px solid transparent;
+            border-radius: 4px;
+            font-family: inherit;
             font-size: 20px;
             font-weight: 500;
+        }
+
+        h2 {
+            cursor: text;
+
+            &:hover {
+                border-color: ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+            }
+        }
+
+        .title-input {
+            border-color: ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+            background: none;
+            color: inherit;
+        }
+
+        .description {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+
+            & > :first-child {
+                flex-grow: 1;
+                min-width: 0;
+            }
+        }
+
+        .due-date {
+            padding: 2px;
+            border: none;
+            border-radius: 4px;
+            background: none;
+            color: inherit;
+            font: inherit;
+            cursor: pointer;
+
+            &:hover {
+                background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
+                    .value};
+            }
+
+            &.unset {
+                opacity: 0.4;
+            }
         }
 
         .fields {
@@ -174,22 +256,37 @@ export const VirLinearIssue = defineAppElement<{
             padding: 0 6px;
         }
 
-        .comment {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
-            padding: 8px 12px;
-            border: 1px solid ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
-            border-radius: 8px;
+        .comments {
+            padding: 0 12px;
         }
 
-        .comment-meta {
-            font-size: 12px;
-            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+        .subscribers {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px 12px;
+            padding: 0 12px;
+            font-size: 13px;
+
+            & > span {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+            }
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
         state.issue.update(inputs.identifier);
+
+        /** Reads the issue again without showing the loading message. */
+        async function reloadIssue() {
+            state.issue.setValue(
+                (
+                    await linearClient.call('readIssue', {
+                        identifier: inputs.identifier,
+                    })
+                ).issue,
+            );
+        }
 
         if (state.issue.isError()) {
             return html`
@@ -224,21 +321,26 @@ export const VirLinearIssue = defineAppElement<{
             );
         }
 
-        async function editIssue(pick: IssueFieldPick) {
+        /** Shows `row` right away, then saves `changes` and shows the row Linear saved. */
+        async function saveRow({
+            changes,
+            row,
+        }: Readonly<{
+            changes: IssueFieldChanges &
+                Readonly<Pick<PluginCallRequest<typeof linearApi, 'updateIssue'>, 'title'>>;
+            row: LinearIssueRow;
+        }>) {
             const previousRow = state.editedRow;
             updateState({
                 editedRow: {
-                    ...applyPick({
-                        issue,
-                        pick,
-                    }),
+                    ...row,
                     updatedAtMs: Date.now(),
                 },
             });
             try {
                 const saved = await linearClient.call('updateIssue', {
                     issueId: issue.id,
-                    ...pick.changes,
+                    ...changes,
                 });
                 updateState({
                     editedRow: saved.issue,
@@ -263,7 +365,13 @@ export const VirLinearIssue = defineAppElement<{
                     showsText: true,
                 })}
                     ${listen(VirLinearFieldPicker.events.pick, async (event) => {
-                        await editIssue(event.detail);
+                        await saveRow({
+                            changes: event.detail.changes,
+                            row: applyPick({
+                                issue,
+                                pick: event.detail,
+                            }),
+                        });
                     })}
                 ></${VirLinearFieldPicker}>
             `;
@@ -295,6 +403,43 @@ export const VirLinearIssue = defineAppElement<{
                       </div>
                   `
                 : nothing;
+        }
+
+        async function saveTitle() {
+            const title = state.titleDraft?.trim();
+            updateState({
+                titleDraft: undefined,
+            });
+            if (title && title !== issue.title) {
+                await saveRow({
+                    changes: {
+                        title,
+                    },
+                    row: {
+                        ...issue,
+                        title,
+                    },
+                });
+            }
+        }
+
+        async function toggleSubscription() {
+            try {
+                await linearClient.call('writeIssueSubscription', {
+                    issueId: issue.id,
+                    isSubscribed: !issue.isViewerSubscribed,
+                });
+                await reloadIssue();
+                updateState({
+                    editError: '',
+                });
+            } catch (error) {
+                updateState({
+                    editError: `Couldn't ${issue.isViewerSubscribed ? 'unsubscribe from' : 'subscribe to'} ${
+                        issue.identifier
+                    }: ${extractErrorMessage(error)}`,
+                });
+            }
         }
 
         const relationGroups = Map.groupBy(issue.relations, findRelationLabel);
@@ -349,10 +494,68 @@ export const VirLinearIssue = defineAppElement<{
                     </${ViraLink}>
                 </span>
             </div>
-            <h2>${issue.title}</h2>
+            ${state.titleDraft == undefined
+                ? html`
+                      <h2
+                          ${listen('click', () => {
+                              updateState({
+                                  titleDraft: issue.title,
+                              });
+                          })}
+                      >
+                          ${issue.title}
+                      </h2>
+                  `
+                : html`
+                      <input
+                          class="title-input"
+                          aria-label="Issue title"
+                          .value=${state.titleDraft}
+                          ${onDomCreated((element) => {
+                              if (element instanceof HTMLInputElement) {
+                                  element.focus();
+                              }
+                          })}
+                          ${listen('input', (event) => {
+                              updateState({
+                                  titleDraft: extractEventTarget(event, HTMLInputElement).value,
+                              });
+                          })}
+                          ${listen('keydown', async (event) => {
+                              if (event.key === 'Enter') {
+                                  await saveTitle();
+                              } else if (event.key === 'Escape') {
+                                  updateState({
+                                      titleDraft: undefined,
+                                  });
+                              }
+                          })}
+                          ${listen('blur', saveTitle)}
+                      />
+                  `}
             <div class="fields">
                 ${renderPicker(LinearField.Status)} ${renderPicker(LinearField.Priority)}
                 ${renderPicker(LinearField.Assignee)} ${renderPicker(LinearField.Labels)}
+                ${renderPicker(LinearField.Project)}
+                <input
+                    type="date"
+                    class="due-date ${issue.dueDate ? '' : 'unset'}"
+                    aria-label="Due date"
+                    .value=${live(issue.dueDate || '')}
+                    ${tooltip('Change due date')}
+                    ${listen('change', async (event) => {
+                        const dueDate = extractEventTarget(event, HTMLInputElement).value;
+                        await saveRow({
+                            changes: {
+                                dueDate,
+                            },
+                            row: {
+                                ...issue,
+                                dueDate: dueDate || undefined,
+                            },
+                        });
+                    })}
+                />
             </div>
             ${state.editError
                 ? html`
@@ -395,12 +598,56 @@ export const VirLinearIssue = defineAppElement<{
                       </div>
                   `
                 : nothing}
-            ${issue.description
-                ? renderChatMarkdown({
-                      text: issue.description,
-                  })
+            ${state.descriptionEditIssueId === issue.id
+                ? html`
+                      <${VirLinearMarkdownEditor.assign({
+                          initialText: issue.description,
+                          placeholder: 'Add description…',
+                          saveLabel: 'Save',
+                          isCancelable: true,
+                          allowsEmpty: true,
+                          async save(description) {
+                              await linearClient.call('updateIssue', {
+                                  issueId: issue.id,
+                                  description,
+                              });
+                              await reloadIssue();
+                              updateState({
+                                  descriptionEditIssueId: '',
+                              });
+                              dispatchIssueChanged();
+                          },
+                      })}
+                          ${listen(VirLinearMarkdownEditor.events.cancel, () => {
+                              updateState({
+                                  descriptionEditIssueId: '',
+                              });
+                          })}
+                      ></${VirLinearMarkdownEditor}>
+                  `
                 : html`
-                      <span class="empty">No description.</span>
+                      <div class="description">
+                          ${issue.description
+                              ? html`
+                                    <div>
+                                        ${renderChatMarkdown({
+                                            text: issue.description,
+                                        })}
+                                    </div>
+                                `
+                              : html`
+                                    <span class="empty">No description.</span>
+                                `}
+                          ${renderIconButton({
+                              icon: LucidePencilIcon,
+                              label: 'Edit description',
+                              onClick() {
+                                  updateState({
+                                      descriptionEditIssueId: issue.id,
+                                  });
+                              },
+                          })}
+                      </div>
                   `}
             ${renderIssues(
                 'Parent',
@@ -424,28 +671,50 @@ export const VirLinearIssue = defineAppElement<{
                     );
                 },
             )}
-            ${issue.comments.length
-                ? html`
-                      <span class="section-title">Comments</span>
-                      ${issue.comments.map((comment) => {
-                          return html`
-                              <div class="comment">
-                                  <span class="comment-meta">
-                                      ${comment.authorName} ·
-                                      ${formatLocalTime(comment.createdAtMs, {
-                                          hourCycle: inputs.context.hourCycle,
-                                          dateStyle: 'medium',
-                                          timeStyle: 'short',
-                                      })}
-                                  </span>
-                                  ${renderChatMarkdown({
-                                      text: comment.body,
-                                  })}
-                              </div>
-                          `;
-                      })}
-                  `
-                : nothing}
+            <div class="section">
+                <span class="section-title">Comments</span>
+                ${keyed(
+                    issue.id,
+                    html`
+                        <${VirLinearComments.assign({
+                            context: inputs.context,
+                            linearState: inputs.linearState,
+                            issueId: issue.id,
+                            comments: issue.comments,
+                            reloadIssue,
+                        })}
+                            class="comments"
+                        ></${VirLinearComments}>
+                    `,
+                )}
+            </div>
+            <div class="section">
+                <span class="section-title">
+                    Subscribers
+                    <${ViraButton.assign({
+                        text: issue.isViewerSubscribed ? 'Unsubscribe' : 'Subscribe',
+                        icon: issue.isViewerSubscribed ? LucideBellOffIcon : LucideBellIcon,
+                        buttonSize: ViraSize.Small,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        color: ViraColorVariant.Neutral,
+                    })}
+                        ${listen('click', toggleSubscription)}
+                    ></${ViraButton}>
+                </span>
+                ${issue.subscribers.length
+                    ? html`
+                          <div class="subscribers">
+                              ${issue.subscribers.map((subscriber) => {
+                                  return html`
+                                      <span>${renderAvatar(subscriber)} ${subscriber.name}</span>
+                                  `;
+                              })}
+                          </div>
+                      `
+                    : html`
+                          <span class="subscribers empty">No subscribers.</span>
+                      `}
+            </div>
         `;
     },
 });

@@ -1,9 +1,17 @@
 import {assertWrap, check} from '@augment-vir/assert';
-import {extractErrorMessage, getObjectTypedKeys, log, type MaybePromise} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getObjectTypedKeys,
+    log,
+    type MaybePromise,
+    omitObjectKeys,
+    type PartialWithUndefined,
+} from '@augment-vir/common';
 import {getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import {defineShape, intersectShape, nullableShape} from 'object-shape-tester';
 import {
     type IssueFieldChanges,
+    type LinearComment,
     type LinearDisplay,
     LinearFavoriteKind,
     LinearGrouping,
@@ -855,8 +863,9 @@ export async function markNotificationRead({
     apiKey: string;
     id: string;
 }>) {
-    await queryLinear({
+    await queryLinearMutation({
         apiKey,
+        mutation: 'notificationUpdate',
         query: `mutation ($id: String!, $readAt: DateTime!) {
             notificationUpdate(id: $id, input: {readAt: $readAt}) { success }
         }`,
@@ -864,11 +873,6 @@ export async function markNotificationRead({
             id,
             readAt: toUtcIsoString(getNowInUtcTimezone()),
         },
-        dataShape: defineShape({
-            notificationUpdate: {
-                success: false,
-            },
-        }),
     });
 }
 
@@ -933,7 +937,9 @@ export async function readIssue({
                     childRows: children(first: 25) { nodes { ${issueRowFields} } }
                     relations(first: 25) { nodes { type relatedIssue { ${issueRowFields} } } }
                     inverseRelations(first: 25) { nodes { type issue { ${issueRowFields} } } }
-                    comments(first: 100) { nodes { id body createdAt user { displayName } } }
+                    comments(first: 100) { nodes { id body createdAt parent { id } user { id displayName } } }
+                    subscribers(first: 50) { nodes { ${userFields} } }
+                    viewerSubscribers: subscribers(first: 1, filter: {isMe: {eq: true}}) { nodes { id } }
                 }
             }
         }`,
@@ -968,9 +974,25 @@ export async function readIssue({
                                     id: '',
                                     body: '',
                                     createdAt: '',
+                                    parent: nullableShape({
+                                        id: '',
+                                    }),
                                     user: nullableShape({
+                                        id: '',
                                         displayName: '',
                                     }),
+                                },
+                            ],
+                        },
+                        subscribers: {
+                            nodes: [
+                                rawUserShape,
+                            ],
+                        },
+                        viewerSubscribers: {
+                            nodes: [
+                                {
+                                    id: '',
                                 },
                             ],
                         },
@@ -1005,18 +1027,55 @@ export async function readIssue({
                 };
             }),
         ],
-        comments: raw.comments.nodes
-            .map((comment) => {
+        comments: toCommentThreads(
+            raw.comments.nodes.map((comment) => {
                 return {
                     id: comment.id,
                     body: comment.body,
                     /** Comments from integrations have no user. */
+                    authorId: comment.user?.id || '',
                     authorName: comment.user?.displayName || 'Integration',
                     createdAtMs: Date.parse(comment.createdAt),
+                    parentId: comment.parent?.id || '',
                 };
-            })
-            .toSorted((first, second) => first.createdAtMs - second.createdAtMs),
+            }),
+        ),
+        subscribers: raw.subscribers.nodes.map(toUser),
+        isViewerSubscribed: !!raw.viewerSubscribers.nodes.length,
     };
+}
+
+/**
+ * Groups an issue's comments into threads, oldest first. A reply whose top-level comment wasn't
+ * read, because the issue has more comments than one read returns, shows as its own thread.
+ */
+export function toCommentThreads(
+    comments: ReadonlyArray<
+        Readonly<LinearComment> &
+            Readonly<{
+                /** Empty for a top-level comment. */
+                parentId: string;
+            }>
+    >,
+) {
+    const sorted = comments.toSorted((first, second) => first.createdAtMs - second.createdAtMs);
+    const readIds = sorted.map((comment) => comment.id);
+    return sorted
+        .filter((comment) => !readIds.includes(comment.parentId))
+        .map((thread) => {
+            return {
+                ...omitObjectKeys(thread, [
+                    'parentId',
+                ]),
+                replies: sorted
+                    .filter((reply) => reply.parentId === thread.id)
+                    .map((reply) => {
+                        return omitObjectKeys(reply, [
+                            'parentId',
+                        ]);
+                    }),
+            };
+        });
 }
 
 export async function readTeamOptions({
@@ -1033,6 +1092,9 @@ export async function readTeamOptions({
             team(id: $teamId) {
                 states(first: 100) { nodes { ${stateFields} } }
                 members(first: 250) { nodes { ${userFields} active } }
+                projects(first: 100, filter: {status: {type: {nin: ["completed", "canceled"]}}}) {
+                    nodes { id name color }
+                }
             }
             issueLabels(first: 250, filter: {or: [{team: {id: {eq: $teamIdFilter}}}, {team: {null: true}}]}) {
                 nodes { ${labelFields} isGroup }
@@ -1056,6 +1118,15 @@ export async function readTeamOptions({
                         }),
                     ],
                 },
+                projects: {
+                    nodes: [
+                        {
+                            id: '',
+                            name: '',
+                            color: '',
+                        },
+                    ],
+                },
             },
             issueLabels: {
                 nodes: [
@@ -1076,24 +1147,44 @@ export async function readTeamOptions({
             .filter((label) => !label.isGroup)
             .map(toLabel)
             .toSorted((first, second) => nameCollator.compare(first.name, second.name)),
+        projects: data.team.projects.nodes.toSorted((first, second) => {
+            return nameCollator.compare(first.name, second.name);
+        }),
     };
 }
 
 /** The fields a request changes. Linear leaves the fields the JSON omits as they are. */
-function toIssueInput({stateId, priority, assigneeId, labelIds}: Readonly<IssueFieldChanges>) {
+function toIssueInput({
+    stateId,
+    priority,
+    assigneeId,
+    labelIds,
+    projectId,
+    dueDate,
+}: Readonly<IssueFieldChanges>) {
     return {
         stateId,
         priority,
         assigneeId: assigneeId === '' ? null : assigneeId,
         labelIds,
+        projectId: projectId === '' ? null : projectId,
+        dueDate: dueDate === '' ? null : dueDate,
     };
 }
 
 export async function updateIssue({
     apiKey,
     issueId,
+    title,
+    description,
     ...changes
 }: Readonly<IssueFieldChanges> &
+    Readonly<
+        PartialWithUndefined<{
+            title: string;
+            description: string;
+        }>
+    > &
     Readonly<{
         apiKey: string;
         issueId: string;
@@ -1105,7 +1196,11 @@ export async function updateIssue({
         }`,
         variables: {
             id: issueId,
-            input: toIssueInput(changes),
+            input: {
+                ...toIssueInput(changes),
+                title,
+                description,
+            },
         },
         dataShape: defineShape({
             issueUpdate: {
@@ -1122,7 +1217,6 @@ export async function createIssue({
     teamId,
     title,
     description,
-    projectId,
     ...changes
 }: Readonly<IssueFieldChanges> &
     Readonly<{
@@ -1130,7 +1224,6 @@ export async function createIssue({
         teamId: string;
         title: string;
         description: string;
-        projectId?: string | undefined;
     }>) {
     const data = await queryLinear({
         apiKey,
@@ -1143,7 +1236,6 @@ export async function createIssue({
                 teamId,
                 title,
                 description,
-                projectId: projectId || undefined,
             },
         },
         dataShape: defineShape({
@@ -1155,6 +1247,128 @@ export async function createIssue({
         }),
     });
     return assertWrap.isDefined(data.issueCreate.issue, 'Linear created no issue.').identifier;
+}
+
+/** Runs a mutation that answers with only `success`, and throws when Linear reports it failed. */
+async function queryLinearMutation({
+    apiKey,
+    mutation,
+    query,
+    variables,
+}: Readonly<{
+    apiKey: string;
+    /** The mutation field the query calls, which holds the `success` flag in the response. */
+    mutation: string;
+    query: string;
+    variables: Readonly<Record<string, unknown>>;
+}>) {
+    const data = await queryLinear({
+        apiKey,
+        query,
+        variables,
+        dataShape: defineShape({
+            [mutation]: {
+                success: false,
+            },
+        }),
+    });
+    if (!data[mutation]?.success) {
+        throw new Error(`Linear did not complete ${mutation}.`);
+    }
+}
+
+export async function createComment({
+    apiKey,
+    issueId,
+    body,
+    parentId,
+}: Readonly<{
+    apiKey: string;
+    issueId: string;
+    body: string;
+    /** Empty for a top-level comment. */
+    parentId: string;
+}>) {
+    await queryLinearMutation({
+        apiKey,
+        mutation: 'commentCreate',
+        query: `mutation ($input: CommentCreateInput!) {
+            commentCreate(input: $input) { success }
+        }`,
+        variables: {
+            input: {
+                issueId,
+                body,
+                parentId: parentId || undefined,
+            },
+        },
+    });
+}
+
+export async function updateComment({
+    apiKey,
+    commentId,
+    body,
+}: Readonly<{
+    apiKey: string;
+    commentId: string;
+    body: string;
+}>) {
+    await queryLinearMutation({
+        apiKey,
+        mutation: 'commentUpdate',
+        query: `mutation ($id: String!, $input: CommentUpdateInput!) {
+            commentUpdate(id: $id, input: $input) { success }
+        }`,
+        variables: {
+            id: commentId,
+            input: {
+                body,
+            },
+        },
+    });
+}
+
+export async function deleteComment({
+    apiKey,
+    commentId,
+}: Readonly<{
+    apiKey: string;
+    commentId: string;
+}>) {
+    await queryLinearMutation({
+        apiKey,
+        mutation: 'commentDelete',
+        query: `mutation ($id: String!) {
+            commentDelete(id: $id) { success }
+        }`,
+        variables: {
+            id: commentId,
+        },
+    });
+}
+
+/** Subscribes or unsubscribes the user who owns `apiKey`. */
+export async function writeIssueSubscription({
+    apiKey,
+    issueId,
+    isSubscribed,
+}: Readonly<{
+    apiKey: string;
+    issueId: string;
+    isSubscribed: boolean;
+}>) {
+    const mutation = isSubscribed ? 'issueSubscribe' : 'issueUnsubscribe';
+    await queryLinearMutation({
+        apiKey,
+        mutation,
+        query: `mutation ($id: String!) {
+            ${mutation}(id: $id) { success }
+        }`,
+        variables: {
+            id: issueId,
+        },
+    });
 }
 
 /**

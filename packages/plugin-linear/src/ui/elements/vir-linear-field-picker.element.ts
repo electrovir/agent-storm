@@ -4,6 +4,7 @@ import {getEnumValues} from '@augment-vir/common';
 import {css, defineElementEvent, html, type HtmlInterpolation, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
+    LucideBoxIcon,
     LucideTagIcon,
     menuGroupLabelStyles,
     renderMenuItemEntries,
@@ -11,6 +12,7 @@ import {
     ViraColorVariant,
     ViraEmphasis,
     ViraIcon,
+    type ViraIconSvg,
     type ViraMenuItemEntry,
     ViraMenuTrigger,
     ViraSize,
@@ -22,6 +24,7 @@ import {
     type LinearIssueRow,
     type LinearLabel,
     LinearPriority,
+    type LinearProject,
     LinearStateType,
     type LinearTeamOptions,
     type LinearUser,
@@ -31,6 +34,7 @@ import {toLinearCssColor} from '../../util/linear-color.js';
 import {
     linearIconStyles,
     renderAvatar,
+    renderColorDot,
     renderPriorityIcon,
     renderStateIcon,
 } from '../../util/linear-icons.js';
@@ -43,6 +47,7 @@ export enum LinearField {
     Priority = 'priority',
     Assignee = 'assignee',
     Labels = 'labels',
+    Project = 'project',
 }
 
 /** An issue's current values of the fields pickers edit. */
@@ -52,6 +57,7 @@ export type IssueFieldValues = Readonly<{
     priority: LinearPriority;
     assignee: LinearUser | undefined;
     labels: ReadonlyArray<LinearLabel>;
+    project: LinearProject | undefined;
 }>;
 
 /** A picked value, both as the API takes it and as the picker shows it. */
@@ -76,17 +82,19 @@ export function applyPick({
         labels: [
             ...pick.values.labels,
         ],
+        project: pick.values.project,
     };
 }
 
 export function toIssueFieldValues(
-    issue: Readonly<Pick<LinearIssueRow, 'state' | 'priority' | 'assignee' | 'labels'>>,
+    issue: Readonly<Pick<LinearIssueRow, 'state' | 'priority' | 'assignee' | 'labels' | 'project'>>,
 ) {
     return {
         state: issue.state,
         priority: issue.priority,
         assignee: issue.assignee || undefined,
         labels: issue.labels,
+        project: issue.project || undefined,
     };
 }
 
@@ -102,6 +110,17 @@ const stateMenuRanks: Readonly<Record<LinearStateType, number>> = {
 };
 
 const labelIcon = createSizedIcon(LucideTagIcon, 14);
+const projectIcon = createSizedIcon(LucideBoxIcon, 14);
+
+function renderFaintIcon(icon: ViraIconSvg) {
+    return html`
+        <${ViraIcon.assign({
+            icon,
+        })}
+            class="faint"
+        ></${ViraIcon}>
+    `;
+}
 
 function renderOption(icon: HtmlInterpolation, text: string) {
     return html`
@@ -310,13 +329,7 @@ const fieldPickers: Readonly<
                     <span class="tags">${renderLabelTags(values.labels)}</span>
                 `;
             }
-            const icon = html`
-                <${ViraIcon.assign({
-                    icon: labelIcon,
-                })}
-                    class="faint"
-                ></${ViraIcon}>
-            `;
+            const icon = renderFaintIcon(labelIcon);
             return showsText ? renderOption(icon, 'Add labels') : icon;
         },
         renderMenu({values, options, pick}) {
@@ -379,6 +392,55 @@ const fieldPickers: Readonly<
                         `;
                     },
                 );
+        },
+    },
+    [LinearField.Project]: {
+        tooltip: 'Change project',
+        keepsMenuOpen: false,
+        renderTrigger({values, showsText}) {
+            if (values.project) {
+                return showsText
+                    ? renderOption(renderColorDot(values.project.color), values.project.name)
+                    : renderColorDot(values.project.color);
+            }
+            const icon = renderFaintIcon(projectIcon);
+            return showsText ? renderOption(icon, 'Add to project') : icon;
+        },
+        renderMenu({values, options, pick}) {
+            return renderMenuItemEntries([
+                {
+                    content: renderOption(renderFaintIcon(projectIcon), 'No project'),
+                    selected: !values.project,
+                    onClick() {
+                        pick({
+                            changes: {
+                                projectId: '',
+                            },
+                            values: {
+                                ...values,
+                                project: undefined,
+                            },
+                        });
+                    },
+                },
+                ...options.projects.map((project): ViraMenuItemEntry => {
+                    return {
+                        content: renderOption(renderColorDot(project.color), project.name),
+                        selected: project.id === values.project?.id,
+                        onClick() {
+                            pick({
+                                changes: {
+                                    projectId: project.id,
+                                },
+                                values: {
+                                    ...values,
+                                    project,
+                                },
+                            });
+                        },
+                    };
+                }),
+            ]);
         },
     },
 };

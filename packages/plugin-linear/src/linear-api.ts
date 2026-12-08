@@ -92,6 +92,14 @@ export const linearLabelShape = defineShape({
 
 export type LinearLabel = typeof linearLabelShape.runtimeType;
 
+export const linearProjectShape = defineShape({
+    id: '',
+    name: '',
+    color: '',
+});
+
+export type LinearProject = typeof linearProjectShape.runtimeType;
+
 /** Every field an issue's row in a list can show. */
 export const linearIssueRowShape = defineShape({
     id: '',
@@ -110,11 +118,7 @@ export const linearIssueRowShape = defineShape({
     labels: [
         linearLabelShape,
     ],
-    project: nullableShape({
-        id: '',
-        name: '',
-        color: '',
-    }),
+    project: nullableShape(linearProjectShape),
     team: {
         id: '',
         key: '',
@@ -194,6 +198,18 @@ const linearRelatedIssueShape = defineShape({
 
 export type LinearRelatedIssue = typeof linearRelatedIssueShape.runtimeType;
 
+const linearCommentShape = defineShape({
+    id: '',
+    /** Markdown. */
+    body: '',
+    /** Empty for a comment from an integration. */
+    authorId: '',
+    authorName: '',
+    createdAtMs: 0,
+});
+
+export type LinearComment = typeof linearCommentShape.runtimeType;
+
 /** Everything an issue's page shows. */
 export const linearIssueShape = intersectShape(
     linearIssueRowShape,
@@ -209,15 +225,26 @@ export const linearIssueShape = intersectShape(
         relations: [
             linearRelatedIssueShape,
         ],
+        /** Top-level comments, oldest first, each with its replies. */
         comments: [
-            {
-                id: '',
-                /** Markdown. */
-                body: '',
-                authorName: '',
-                createdAtMs: 0,
-            },
+            intersectShape(
+                linearCommentShape,
+                defineShape({
+                    /** Oldest first. */
+                    replies: [
+                        linearCommentShape,
+                    ],
+                }),
+            ),
         ],
+        /**
+         * Only the first page of subscribers, so use `isViewerSubscribed` to tell if the user is
+         * one.
+         */
+        subscribers: [
+            linearUserShape,
+        ],
+        isViewerSubscribed: false,
     }),
 );
 
@@ -260,11 +287,7 @@ export const linearWorkspaceShape = defineShape({
             color: '',
             /** The team's projects that aren't done or canceled. */
             projects: [
-                {
-                    id: '',
-                    name: '',
-                    color: '',
-                },
+                linearProjectShape,
             ],
         },
     ],
@@ -373,6 +396,10 @@ export const linearTeamOptionsShape = defineShape({
     labels: [
         linearLabelShape,
     ],
+    /** The team's projects that aren't done or canceled. */
+    projects: [
+        linearProjectShape,
+    ],
 });
 
 export type LinearTeamOptions = typeof linearTeamOptionsShape.runtimeType;
@@ -386,6 +413,14 @@ const optionalIssueFieldsShape = defineShape({
     }),
     /** `''` clears the issue's assignee. */
     assigneeId: optionalShape('', {
+        alsoUndefined: true,
+    }),
+    /** `''` takes the issue out of its project. */
+    projectId: optionalShape('', {
+        alsoUndefined: true,
+    }),
+    /** A calendar date, such as `2026-12-31`. `''` clears the due date. */
+    dueDate: optionalShape('', {
         alsoUndefined: true,
     }),
     labelIds: optionalShape(
@@ -411,6 +446,7 @@ export const linearApi = definePluginApi({
         },
         /** Saves the key once Linear accepts it. An empty key disconnects. */
         writeApiKey: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 apiKey: '',
             }),
@@ -493,6 +529,13 @@ export const linearApi = definePluginApi({
             requestShape: intersectShape(
                 defineShape({
                     issueId: '',
+                    title: optionalShape('', {
+                        alsoUndefined: true,
+                    }),
+                    /** Markdown. */
+                    description: optionalShape('', {
+                        alsoUndefined: true,
+                    }),
                 }),
                 optionalIssueFieldsShape,
             ),
@@ -507,14 +550,44 @@ export const linearApi = definePluginApi({
                     title: '',
                     /** Markdown. */
                     description: '',
-                    /** Empty for no project. */
-                    projectId: '',
                 }),
                 optionalIssueFieldsShape,
             ),
             responseShape: defineShape({
                 identifier: '',
             }),
+        },
+        createComment: {
+            requestShape: defineShape({
+                issueId: '',
+                /** Markdown. */
+                body: '',
+                /** The top-level comment a reply goes under. Empty for a new top-level comment. */
+                parentId: '',
+            }),
+            responseShape: defineShape({}),
+        },
+        updateComment: {
+            requestShape: defineShape({
+                commentId: '',
+                /** Markdown. */
+                body: '',
+            }),
+            responseShape: defineShape({}),
+        },
+        deleteComment: {
+            requestShape: defineShape({
+                commentId: '',
+            }),
+            responseShape: defineShape({}),
+        },
+        /** Subscribes or unsubscribes the API key's user. */
+        writeIssueSubscription: {
+            requestShape: defineShape({
+                issueId: '',
+                isSubscribed: false,
+            }),
+            responseShape: defineShape({}),
         },
         /** The issues in the priority views. */
         readPriorityIssues: {

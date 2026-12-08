@@ -7,7 +7,9 @@ import {checkValidShape, defineShape, intersectShape} from 'object-shape-tester'
 import {type LinearConnection, linearApi, linearPreferencesShape} from '../linear-api.js';
 import {createCachedLoad} from './linear-cache.js';
 import {
+    createComment,
     createIssue,
+    deleteComment,
     markNotificationRead,
     readInbox,
     readIssue,
@@ -17,7 +19,9 @@ import {
     readViewer,
     readWorkspace,
     searchIssues,
+    updateComment,
     updateIssue,
+    writeIssueSubscription,
 } from './linear-queries.js';
 
 /** Holds the API key, so it's written owner-only and never sent to a browser. */
@@ -242,6 +246,38 @@ export default definePluginServer({
                     return {
                         identifier,
                     };
+                },
+                async createComment(request) {
+                    await createComment({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                    cachedReads.issue.clear();
+                    return {};
+                },
+                async updateComment(request) {
+                    await updateComment({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                    cachedReads.issue.clear();
+                    return {};
+                },
+                async deleteComment(request) {
+                    await deleteComment({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                    cachedReads.issue.clear();
+                    return {};
+                },
+                async writeIssueSubscription(request) {
+                    await writeIssueSubscription({
+                        ...request,
+                        apiKey: await readApiKey(),
+                    });
+                    cachedReads.issue.clear();
+                    return {};
                 },
                 async readIssue(request) {
                     return {
