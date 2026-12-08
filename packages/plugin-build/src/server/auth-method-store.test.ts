@@ -50,6 +50,7 @@ describe(openAuthMethodStore.name, () => {
                     color: undefined,
                     fallbackAuthMethodId: undefined,
                     scopes: undefined,
+                    isDisabled: undefined,
                     planLimitResetsAt: undefined,
                 },
             ]);
@@ -103,6 +104,7 @@ describe(openAuthMethodStore.name, () => {
                     color: undefined,
                     fallbackAuthMethodId: undefined,
                     scopes: undefined,
+                    isDisabled: undefined,
                     planLimitResetsAt: undefined,
                 },
                 {
@@ -112,6 +114,7 @@ describe(openAuthMethodStore.name, () => {
                     color: undefined,
                     fallbackAuthMethodId: undefined,
                     scopes: undefined,
+                    isDisabled: undefined,
                     planLimitResetsAt: undefined,
                 },
             ]);
@@ -309,6 +312,77 @@ describe(openAuthMethodStore.name, () => {
                     clearedOriginal: false,
                     afterLateReset: [resetsAt],
                 },
+            );
+        } finally {
+            await rm(dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('saves a disabled method as disabled and an enabled one as unset', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
+        try {
+            const store = openAuthMethodStore(dir);
+            const botKey = await store.add({
+                name: 'Bot key',
+                kind: AuthMethodKind.ClaudeApiKey,
+                secret: 'sk-ant-bot',
+                scopes: [
+                    AuthScope.Bots,
+                ],
+            });
+            await store.update({
+                id: botKey.id,
+                name: 'Bot key',
+                secret: undefined,
+                scopes: [
+                    AuthScope.Bots,
+                ],
+                isDisabled: true,
+            });
+            const disabled = await store.list();
+            await store.update({
+                id: botKey.id,
+                name: 'Bot key',
+                secret: undefined,
+                scopes: [
+                    AuthScope.Bots,
+                ],
+                isDisabled: false,
+            });
+
+            assert.deepEquals(
+                [
+                    disabled,
+                    await store.list(),
+                ].map((authMethods) => {
+                    return authMethods.map(({scopes, isDisabled}) => {
+                        return {
+                            scopes,
+                            isDisabled,
+                        };
+                    });
+                }),
+                [
+                    [
+                        {
+                            scopes: [
+                                AuthScope.Bots,
+                            ],
+                            isDisabled: true,
+                        },
+                    ],
+                    [
+                        {
+                            scopes: [
+                                AuthScope.Bots,
+                            ],
+                            isDisabled: undefined,
+                        },
+                    ],
+                ],
             );
         } finally {
             await rm(dir, {

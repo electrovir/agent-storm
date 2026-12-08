@@ -4,6 +4,7 @@ import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     ViraButton,
+    ViraCheckbox,
     viraColorPalette,
     ViraColorVariant,
     ViraDropdown,
@@ -132,6 +133,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             color: undefined as AuthMethodColor | undefined,
             fallbackAuthMethodId: undefined as string | undefined,
             scopes: [] as ReadonlyArray<AuthScope>,
+            isDisabled: false,
             isSaving: false,
             error: undefined as string | undefined,
             /** A sign-in, running or holding a secret to add. */
@@ -154,6 +156,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             color: inputs.authMethod?.color || undefined,
             fallbackAuthMethodId: inputs.authMethod?.fallbackAuthMethodId || undefined,
             scopes: inputs.authMethod?.scopes || getEnumValues(AuthScope),
+            isDisabled: !!inputs.authMethod?.isDisabled,
             removers: [
                 buildClient.listen('planSignInDone', ({sessionId, errorMessage}) => {
                     const signIn = host.instanceState.signIn;
@@ -277,6 +280,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                         scopes: [
                             ...state.scopes,
                         ],
+                        isDisabled: state.isDisabled,
                     });
                     dispatch(
                         new events.saved({
@@ -288,6 +292,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                                 scopes: [
                                     ...state.scopes,
                                 ],
+                                isDisabled: state.isDisabled,
                             },
                         }),
                     );
@@ -620,6 +625,8 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                                   return {
                                       value: option.id,
                                       label: option.name,
+                                      /** Kept when already picked, but nothing falls back to it. */
+                                      disabled: !!option.isDisabled,
                                       labelTemplate: renderColorDotLabel({
                                           text: option.name,
                                           color: option.color,
@@ -639,6 +646,25 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                               });
                           })}
                       ></${ViraDropdown}>
+                  `
+                : nothing}
+            ${inputs.authMethod
+                ? html`
+                      <${ViraCheckbox.assign({
+                          label: 'Enabled',
+                          value: !state.isDisabled,
+                          useHorizontalLabel: true,
+                          isDisabled: state.isSaving,
+                      })}
+                          ${listen(ViraCheckbox.events.valueChange, (event) => {
+                              if (state.isSaving) {
+                                  return;
+                              }
+                              updateState({
+                                  isDisabled: !event.detail,
+                              });
+                          })}
+                      ></${ViraCheckbox}>
                   `
                 : nothing}
             ${state.error

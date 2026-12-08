@@ -254,6 +254,11 @@ export const authMethodShape = defineShape({
         enumShape(AuthScope),
     ]),
     /**
+     * Turned off without being deleted. Nothing offers it or logs in with it, and a thread or
+     * default that picked it falls through to the next default.
+     */
+    isDisabled: nullableShape(false),
+    /**
      * When this plan login's limit resets, in epoch milliseconds, while threads log in with its
      * fallback instead. Unset while its plan isn't spent.
      */
@@ -655,14 +660,6 @@ export const buildApi = definePluginApi({
                 paneThreads: [
                     threadShape,
                 ],
-                /** Each repo's latest thread activity, archived threads included. */
-                repoActivity: [
-                    {
-                        repoPath: '',
-                        /** Epoch milliseconds. */
-                        updatedAt: 0,
-                    },
-                ],
             }),
         },
         /**
@@ -741,7 +738,8 @@ export const buildApi = definePluginApi({
         /**
          * The files and folders in `folder`, for the composer's `@` menu. A relative `folder`
          * starts from `cwd`, and a leading `~` is the home folder. Empty when `folder` can't be
-         * read, or is outside both `cwd` and the `composerPathRoot` setting's folder.
+         * read, or is outside the `composerPathRoot` setting's folder and isn't inside a `cwd` the
+         * sidebar lists.
          */
         listPathEntries: {
             requestShape: defineShape({
@@ -987,6 +985,16 @@ export const buildApi = definePluginApi({
             requestShape: threadRequestShape,
             responseShape: okResponseShape,
         },
+        /**
+         * Copies an idle thread, its timeline included, into a new thread that continues the
+         * conversation on its own. The copy is a `ThreadOrigin.SideChat` in the tabs of the thread
+         * that holds the original, or a `ThreadOrigin.PaneChat` beside an original outside Build's
+         * threads.
+         */
+        forkThread: {
+            requestShape: threadRequestShape,
+            responseShape: threadResponseShape,
+        },
         resolveRequest: {
             requestShape: defineShape({
                 requestId: '',
@@ -1012,17 +1020,6 @@ export const buildApi = definePluginApi({
                 baseFolder: nullableShape(''),
                 /** Names the new worktree's folder and branch instead of a name made from the title. */
                 branchName: nullableShape(''),
-            }),
-            responseShape: threadResponseShape,
-        },
-        /**
-         * Stops the thread's session and resumes it in another folder from the sidebar, which can
-         * belong to a different repo.
-         */
-        moveToFolder: {
-            requestShape: defineShape({
-                threadId: '',
-                folder: '',
             }),
             responseShape: threadResponseShape,
         },
@@ -1085,6 +1082,7 @@ export const buildApi = definePluginApi({
             }),
         },
         addAuthMethod: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 name: '',
                 kind: enumShape(AuthMethodKind),
@@ -1103,10 +1101,12 @@ export const buildApi = definePluginApi({
             }),
         },
         /**
-         * Renames an auth method and sets its color, fallback, and scopes, unset for none (every
-         * tab for scopes), and replaces its secret when `secret` is set.
+         * Renames an auth method and sets its color, fallback, scopes, and whether it's disabled,
+         * unset for none (every tab for scopes, enabled for `isDisabled`), and replaces its secret
+         * when `secret` is set.
          */
         updateAuthMethod: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 id: '',
                 name: '',
@@ -1119,6 +1119,8 @@ export const buildApi = definePluginApi({
                 scopes: nullableShape([
                     enumShape(AuthScope),
                 ]),
+                /** As on {@link authMethodShape}. */
+                isDisabled: nullableShape(false),
             }),
             responseShape: okResponseShape,
         },
@@ -1153,6 +1155,7 @@ export const buildApi = definePluginApi({
          * `resetCredits` list it under, then reads its plan usage again.
          */
         redeemAuthPlanResetCredit: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 authMethodId: '',
                 creditId: '',
@@ -1163,6 +1166,7 @@ export const buildApi = definePluginApi({
         },
         /** Threads and defaults that used it fall back to the next default. */
         deleteAuthMethod: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 id: '',
             }),
@@ -1174,6 +1178,7 @@ export const buildApi = definePluginApi({
          * secret never leaves the server.
          */
         startPlanSignIn: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 kind: enumShape(AuthMethodKind),
             }),
@@ -1184,6 +1189,7 @@ export const buildApi = definePluginApi({
         },
         /** Passes on what the user pastes when sign-in can't finish on its own. */
         sendPlanSignInCode: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 sessionId: '',
                 code: '',
@@ -1192,6 +1198,7 @@ export const buildApi = definePluginApi({
         },
         /** Saves a finished sign-in as a new auth method. */
         addPlanSignIn: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 sessionId: '',
                 name: '',
@@ -1210,6 +1217,7 @@ export const buildApi = definePluginApi({
         },
         /** Stops a sign-in, or drops a finished one's unsaved secret, without a `planSignInDone`. */
         cancelPlanSignIn: {
+            isAdminOnly: true,
             requestShape: defineShape({
                 sessionId: '',
             }),

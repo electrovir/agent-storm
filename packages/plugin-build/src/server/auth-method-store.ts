@@ -8,7 +8,7 @@ import {
     PromiseQueue,
     type PartialWithUndefined,
 } from '@augment-vir/common';
-import {writeFileAtomically} from 'agent-storm-util';
+import {createSingleFlight, writeFileAtomically} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {defineShape, enumShape, nullableShape, parseJsonWithShape} from 'object-shape-tester';
@@ -49,6 +49,7 @@ const storedAuthMethodsShape = defineShape({
             scopes: nullableShape([
                 enumShape(AuthScope),
             ]),
+            isDisabled: nullableShape(false),
             planLimitResetsAt: nullableShape(0),
         },
     ],
@@ -94,20 +95,23 @@ function toStoredScopes(scopes: ReadonlyArray<AuthScope> | null | undefined) {
 }
 
 /**
- * The saved auth methods with their secrets, in a file only the user's account can read. The file
- * is read on every call, so a hand edit applies without a restart.
+ * The saved auth methods with their secrets, in a file only the user's account can read.
+ * Overlapping reads share the file read. The next read after it settles picks up hand edits.
  */
 export function openAuthMethodStore(dataDir: string) {
     const filePath = join(dataDir, 'auth-methods.json');
     const pendingChanges = new PromiseQueue();
-
-    async function readStored() {
-        const contents = await readFile(filePath, 'utf8').catch((error: unknown) => {
+    const fileRead = createSingleFlight(() => {
+        return readFile(filePath, 'utf8').catch((error: unknown) => {
             if (check.hasKey(error, 'code') && error.code === 'ENOENT') {
                 return undefined;
             }
             throw error;
         });
+    });
+
+    async function readStored() {
+        const contents = await fileRead.run();
         if (contents == undefined) {
             return [];
         }
@@ -139,8 +143,14 @@ export function openAuthMethodStore(dataDir: string) {
                 } satisfies typeof storedAuthMethodsShape.runtimeType),
                 mode: 0o600,
             });
+            fileRead.discard();
             return true;
         });
+    }
+
+    /** Leaves out disabled ones, so nothing logs in to their accounts or reads their usage. */
+    async function readEnabled() {
+        return (await readStored()).filter(({isDisabled}) => !isDisabled);
     }
 
     return {
@@ -154,17 +164,18 @@ export function openAuthMethodStore(dataDir: string) {
                     color: authMethod.color,
                     fallbackAuthMethodId: authMethod.fallbackAuthMethodId,
                     scopes: authMethod.scopes,
+                    isDisabled: authMethod.isDisabled,
                     planLimitResetsAt: isPlanSpent(authMethod)
                         ? authMethod.planLimitResetsAt
                         : undefined,
                 };
             });
         },
-        /** With secrets, for starting a provider. */
-        listWithSecrets: readStored,
-        /** With its secret, for starting a provider. */
+        /** With secrets, for starting a provider. Leaves out disabled ones. */
+        listWithSecrets: readEnabled,
+        /** With its secret, for starting a provider. Undefined for a disabled one. */
         async findWithSecret(id: string) {
-            return (await readStored()).find((authMethod) => authMethod.id === id);
+            return (await readEnabled()).find((authMethod) => authMethod.id === id);
         },
         async add({
             name,
@@ -173,7 +184,7 @@ export function openAuthMethodStore(dataDir: string) {
             color,
             fallbackAuthMethodId,
             scopes,
-        }: Readonly<Omit<StoredAuthMethod, 'id' | 'planLimitResetsAt'>>) {
+        }: Readonly<Omit<StoredAuthMethod, 'id' | 'isDisabled' | 'planLimitResetsAt'>>) {
             const id = createCuid2();
             const storedScopes = toStoredScopes(scopes);
             await change((authMethods) => {
@@ -212,6 +223,7 @@ export function openAuthMethodStore(dataDir: string) {
             color,
             fallbackAuthMethodId,
             scopes,
+            isDisabled,
         }: Readonly<
             {
                 id: string;
@@ -225,6 +237,7 @@ export function openAuthMethodStore(dataDir: string) {
                 fallbackAuthMethodId: string;
                 /** Unset for every tab. */
                 scopes: ReadonlyArray<AuthScope>;
+                isDisabled: boolean;
             }>
         >) {
             const storedScopes = toStoredScopes(scopes);
@@ -248,6 +261,7 @@ export function openAuthMethodStore(dataDir: string) {
                               color,
                               fallbackAuthMethodId,
                               scopes: storedScopes,
+                              isDisabled: isDisabled || undefined,
                               /** A new token may be on another plan. */
                               planLimitResetsAt: secret ? undefined : authMethod.planLimitResetsAt,
                           }
@@ -279,7 +293,9 @@ export function openAuthMethodStore(dataDir: string) {
                       });
             });
         },
+        /** Returns the removed method with its secret, disabled or not, for cleaning up after it. */
         async remove(id: string) {
+            const removed = (await readStored()).find((authMethod) => authMethod.id === id);
             await change((authMethods) => {
                 return authMethods
                     .filter((authMethod) => authMethod.id !== id)
@@ -292,6 +308,7 @@ export function openAuthMethodStore(dataDir: string) {
                             : authMethod;
                     });
             });
+            return removed;
         },
     };
 }
