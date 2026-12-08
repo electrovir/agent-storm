@@ -83,8 +83,8 @@ export function takePerfTrace(trace = perfTraceStorage.getStore()) {
 
 /**
  * Runs `callback` and records how long it takes in the current trace (see {@link startPerfTrace}). A
- * function passed as `name` runs before the callback, only while a trace is recording. Outside a
- * trace, a native promise from `callback` is returned directly.
+ * function passed as `name` runs before the callback while the trace has room for another span.
+ * Outside a trace, a native promise from `callback` is returned directly.
  *
  * @category Util
  */
@@ -93,11 +93,8 @@ export function tracePerfSpan<Result>(
     callback: () => MaybePromise<Result>,
 ) {
     try {
-        const trace = perfTraceStorage.getStore();
-        if (!trace || trace.isEnded) {
-            return Promise.resolve(callback());
-        }
-        return runTracedSpan(trace, check.isFunction(name) ? name() : name, callback);
+        const recordSpan = beginPerfSpan(name);
+        return recordSpan ? runTracedSpan(recordSpan, callback) : Promise.resolve(callback());
     } catch (error) {
         return new Promise<never>(() => {
             throw error;
@@ -105,13 +102,37 @@ export function tracePerfSpan<Result>(
     }
 }
 
-async function runTracedSpan<Result>(
-    trace: PerfTrace,
-    name: string,
-    callback: () => MaybePromise<Result>,
-) {
+/**
+ * Synchronous counterpart of {@link tracePerfSpan}. Callback errors propagate immediately.
+ *
+ * @category Util
+ */
+export function traceSyncPerfSpan<Result>(name: string, callback: () => Result) {
+    const recordSpan = beginPerfSpan(name);
+    try {
+        const result = callback();
+        recordSpan?.(false);
+        return result;
+    } catch (error) {
+        recordSpan?.(true);
+        throw error;
+    }
+}
+
+function beginPerfSpan(name: string | (() => string)) {
+    const trace = perfTraceStorage.getStore();
+    if (!trace || trace.isEnded) {
+        return undefined;
+    } else if (trace.spans.length >= maxSpanCount) {
+        return () => {
+            if (!trace.isEnded) {
+                trace.droppedSpanCount++;
+            }
+        };
+    }
+    const spanName = check.isFunction(name) ? name() : name;
     const startedAt = performance.now();
-    function recordSpan(isFailed: boolean) {
+    return (isFailed: boolean) => {
         if (trace.isEnded) {
             return;
         } else if (trace.spans.length >= maxSpanCount) {
@@ -120,12 +141,18 @@ async function runTracedSpan<Result>(
         }
         /** Mutated in place: a trace can collect thousands of spans, one per query. */
         trace.spans.push({
-            name,
+            name: spanName,
             startMilliseconds: startedAt - trace.startedAt,
             milliseconds: performance.now() - startedAt,
             isFailed,
         });
-    }
+    };
+}
+
+async function runTracedSpan<Result>(
+    recordSpan: (isFailed: boolean) => void,
+    callback: () => MaybePromise<Result>,
+) {
     try {
         const result = callback();
         const resolvedResult = result == undefined ? result : await result;

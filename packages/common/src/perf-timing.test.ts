@@ -1,0 +1,66 @@
+import {assert} from '@augment-vir/assert';
+import {describe, it} from '@augment-vir/test';
+import {listSlowestEntries} from './perf-timing.js';
+
+describe(listSlowestEntries.name, () => {
+    it('keeps the first entries when equal durations reach the cutoff', () => {
+        const entries = Object.freeze([
+            {
+                name: 'quick',
+                milliseconds: 1,
+            },
+            {
+                name: 'first tie',
+                milliseconds: 5.5,
+            },
+            {
+                name: 'second tie',
+                milliseconds: 5.5,
+            },
+            {
+                name: 'slowest',
+                milliseconds: 12,
+            },
+            {
+                name: 'late tie',
+                milliseconds: 5.5,
+            },
+        ]);
+        assert.deepEquals(
+            listSlowestEntries(entries.values(), ({milliseconds}) => milliseconds, 3).map(
+                ({name}) => name,
+            ),
+            [
+                'slowest',
+                'first tie',
+                'second tie',
+            ],
+        );
+    });
+
+    it('handles windows shorter than the limit and a zero limit', () => {
+        const entries = [
+            {
+                milliseconds: 3,
+            },
+            {
+                milliseconds: 7,
+            },
+        ];
+        assert.deepEquals(
+            [
+                listSlowestEntries(entries, ({milliseconds}) => milliseconds, 15).map(
+                    ({milliseconds}) => milliseconds,
+                ),
+                listSlowestEntries(entries, ({milliseconds}) => milliseconds, 0),
+            ],
+            [
+                [
+                    7,
+                    3,
+                ],
+                [],
+            ],
+        );
+    });
+});

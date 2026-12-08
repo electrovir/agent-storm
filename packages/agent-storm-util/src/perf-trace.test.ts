@@ -1,7 +1,7 @@
 import {assert} from '@augment-vir/assert';
 import {awaitedForEach, createArray, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {startPerfTrace, takePerfTrace, tracePerfSpan} from './perf-trace.js';
+import {startPerfTrace, takePerfTrace, tracePerfSpan, traceSyncPerfSpan} from './perf-trace.js';
 
 describe(tracePerfSpan.name, () => {
     it('records spans into the trace its async context runs in', async () => {
@@ -121,18 +121,71 @@ describe(tracePerfSpan.name, () => {
         );
     });
 
-    it('counts spans past the cap instead of keeping them', async () => {
+    it('counts spans past the cap and skips their names', async () => {
         const spanCount = 5000;
+        const namedSpans: string[] = [];
         const trace = await startPerfTrace(async () => {
             await awaitedForEach(
                 createArray(spanCount, (index) => index),
                 async (index) => {
-                    await tracePerfSpan(`span ${index}`, () => undefined);
+                    await tracePerfSpan(
+                        () => {
+                            const name = `span ${index}`;
+                            namedSpans.push(name);
+                            return name;
+                        },
+                        () => undefined,
+                    );
                 },
             );
             return takePerfTrace();
         });
-        assert.isAbove(trace?.droppedSpanCount ?? 0, 0);
-        assert.strictEquals((trace?.spans.length ?? 0) + (trace?.droppedSpanCount ?? 0), spanCount);
+        assert.isDefined(trace);
+        assert.isAbove(trace.droppedSpanCount, 0);
+        assert.strictEquals(trace.spans.length + trace.droppedSpanCount, spanCount);
+        assert.deepEquals(
+            namedSpans,
+            trace.spans.map(({name}) => name),
+        );
+    });
+});
+
+describe(traceSyncPerfSpan.name, () => {
+    it('returns results and records failures synchronously', () => {
+        const trace = startPerfTrace(() => {
+            assert.strictEquals(
+                traceSyncPerfSpan('success', () => 'result'),
+                'result',
+            );
+            assert.throws(
+                () => {
+                    return traceSyncPerfSpan('failure', () => {
+                        throw new Error('Callback failed.');
+                    });
+                },
+                {
+                    matchMessage: 'Callback failed.',
+                },
+            );
+            return takePerfTrace();
+        });
+        assert.deepEquals(
+            trace?.spans.map(({name, isFailed}) => {
+                return [
+                    name,
+                    isFailed,
+                ];
+            }),
+            [
+                [
+                    'success',
+                    false,
+                ],
+                [
+                    'failure',
+                    true,
+                ],
+            ],
+        );
     });
 });
