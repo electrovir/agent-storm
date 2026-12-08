@@ -1,6 +1,7 @@
 // cspell:words claudeai dont
 import {UsageAuthMethod, UsageSpeed} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {
+    forkSession,
     query,
     type CanUseTool,
     type McpServerStatus as ClaudeMcpServerStatus,
@@ -17,13 +18,7 @@ import {
     type SessionStore,
 } from '@anthropic-ai/claude-agent-sdk';
 import {check} from '@augment-vir/assert';
-import {
-    arrayToObject,
-    extractErrorMessage,
-    mapObjectValues,
-    wait,
-    wrapInTry,
-} from '@augment-vir/common';
+import {extractErrorMessage, mapObjectValues, wait, wrapInTry} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdtemp, rm} from 'node:fs/promises';
@@ -106,29 +101,6 @@ const toolResultBlockShape = defineShape({
     is_error: optionalShape(unknownShape(), {
         alsoUndefined: true,
     }),
-});
-
-const askUserQuestionInputShape = defineShape({
-    questions: [
-        {
-            header: '',
-            question: '',
-            multiSelect: optionalShape(false, {
-                alsoUndefined: true,
-            }),
-            options: [
-                {
-                    label: '',
-                    description: optionalShape('', {
-                        alsoUndefined: true,
-                    }),
-                    preview: optionalShape('', {
-                        alsoUndefined: true,
-                    }),
-                },
-            ],
-        },
-    ],
 });
 
 /** The levels Claude Code accepts. It has no equivalent of Ultra. */
@@ -726,6 +698,12 @@ function createApprovalKey(toolName: string, input: Readonly<Record<string, unkn
  */
 export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapter {
     return {
+        async forkSession(providerSessionId) {
+            const {sessionId} = await forkSession(providerSessionId, {
+                sessionStore,
+            });
+            return sessionId;
+        },
         async listModels({cwd}) {
             const prompt = createMessageQueue();
             const claudeQuery = query({
@@ -1094,79 +1072,6 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     state.sessionApprovals.has(approvalKey)
                 ) {
                     return allowed;
-                } else if (
-                    toolName === 'AskUserQuestion' &&
-                    checkValidShape(input, askUserQuestionInputShape)
-                ) {
-                    const answers = await waitForUser(
-                        sink.askQuestions(
-                            {
-                                title: 'Question',
-                                reason: title || '',
-                                questions: input.questions.map(
-                                    ({multiSelect, options, ...question}) => {
-                                        return {
-                                            ...question,
-                                            isMultiSelect: !!multiSelect,
-                                            options: options.map((option) => {
-                                                return {
-                                                    label: option.label,
-                                                    description: option.description || '',
-                                                    preview: option.preview || '',
-                                                };
-                                            }),
-                                        };
-                                    },
-                                ),
-                                providerRequestId: toolUseID,
-                            },
-                            signal,
-                        ),
-                    );
-                    if (!answers) {
-                        state.declinedToolIds.add(toolUseID);
-                        return {
-                            behavior: 'deny',
-                            message: 'The user dismissed the question without answering.',
-                        };
-                    }
-                    /**
-                     * Claude Code hands a typed reply back as the chosen answer, so Claude treats a
-                     * follow-up question as a non-answer and asks the same question again.
-                     */
-                    const hasTypedReply = input.questions.some(({options}, index) => {
-                        const answer = answers[index] || '';
-                        const labels = options.map((option) => option.label);
-                        return (
-                            !labels.includes(answer) &&
-                            !answer.split(', ').every((part) => labels.includes(part))
-                        );
-                    });
-                    if (hasTypedReply) {
-                        return {
-                            behavior: 'deny',
-                            message: [
-                                'The user wrote a reply instead of only picking options:',
-                                ...input.questions.map((question, index) => {
-                                    return `"${question.question}"="${answers[index] || ''}"`;
-                                }),
-                                'Where a reply answers its question, go ahead with it. Where it is a question, a concern, or an objection, answer it in chat and end your turn. Do not ask again until the user responds.',
-                            ].join('\n'),
-                        };
-                    }
-                    return {
-                        behavior: 'allow',
-                        updatedInput: {
-                            ...input,
-                            /** Claude Code reads each answer by its question's text. */
-                            answers: arrayToObject(input.questions, (question, index) => {
-                                return {
-                                    key: question.question,
-                                    value: answers[index] || '',
-                                };
-                            }),
-                        },
-                    };
                 } else if (state.runtimeMode === RuntimeMode.FullAccess) {
                     /**
                      * `bypassPermissions` still sends tools an MCP server marks always-ask, and
@@ -1292,10 +1197,14 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     ...(tools
                         ? {
                               allowedTools: tools.allowedTools,
-                              disallowedTools: tools.disallowedTools,
                               additionalDirectories: tools.additionalDirectories,
                           }
                         : {}),
+                    /** Agent Storm's `ask_user` asks instead, without a cap on how many questions. */
+                    disallowedTools: [
+                        'AskUserQuestion',
+                        ...(tools?.disallowedTools || []),
+                    ],
                     /** Lets the thread switch to Full access later without a restart. */
                     allowDangerouslySkipPermissions: true,
                     canUseTool,
@@ -1697,7 +1606,30 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 state.isPlanLogin ??= isPlanLogin;
             }
 
+            /**
+             * Claude Code gives up on an MCP server after a few failed reconnects, so a process
+             * that outlived an Agent Storm restart can have given up on the tool server while it
+             * was down.
+             */
+            async function reconnectAgentTools() {
+                try {
+                    const servers = await claudeQuery.mcpServerStatus();
+                    if (
+                        servers.some((server) => {
+                            return (
+                                server.name === agentToolServerName && server.status === 'failed'
+                            );
+                        })
+                    ) {
+                        await claudeQuery.reconnectMcpServer(agentToolServerName);
+                    }
+                } catch {
+                    /** The agent reports the tools as unreachable when it next calls one. */
+                }
+            }
+
             void readPlanLogin();
+            void reconnectAgentTools();
             void readMessages(sink);
 
             return Promise.resolve({

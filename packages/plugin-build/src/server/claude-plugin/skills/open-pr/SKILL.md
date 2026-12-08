@@ -30,7 +30,7 @@ Abort when any of these is true, leaving every edit in the working tree and comm
 
 On abort, list each major issue with `path:line`, then stop.
 
-A fix that needs a redesign, deletes or reverses the author's own change, or changes behavior the author must decide (concurrency, data flow, which id a call site passes) is a question for the user, not an abort. Ask every such question with the question tool (such as `AskUserQuestion`) before committing, and apply the answers. Never open a PR with a decision still open, and never put questions, open decisions, or a `Needs author decision` list in the PR body: the PR is not where the user answers them.
+A fix that needs a redesign, deletes or reverses the author's own change, or changes behavior the author must decide (concurrency, data flow, which id a call site passes) is a question for the user, not an abort. Ask every such question with the question tool (such as `ask_user` or `AskUserQuestion`) before committing, and apply the answers. Never open a PR with a decision still open, and never put questions, open decisions, or a `Needs author decision` list in the PR body: the PR is not where the user answers them.
 
 ## Step 2: Commit
 

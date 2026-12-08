@@ -114,16 +114,6 @@ export type ProviderSink = Readonly<{
         >,
         signal?: AbortSignal | undefined,
     ): Promise<ApprovalDecision>;
-    /**
-     * Asks the user `questions` and resolves to one answer per question, in order. Resolves to
-     * `undefined` when the user dismisses them, `signal` aborts, or the session stops first.
-     */
-    askQuestions(
-        params: Readonly<
-            Pick<ApprovalRequest, 'title' | 'reason' | 'questions'> & ProviderRequestId
-        >,
-        signal?: AbortSignal | undefined,
-    ): Promise<string[] | undefined>;
     /** Shows the user, in red in the chat, why something the provider did failed. */
     addErrorNotice(text: string): MaybePromise<void>;
     /** Logs a model response's tokens in the Usage plugin, when it runs. Never throws. */
@@ -325,6 +315,12 @@ export type ProviderAdapter = Readonly<{
             ownerEnv: Readonly<Record<string, string>>;
         }>,
     ): Promise<AuthBilling | undefined>;
+    /**
+     * Copies a saved conversation into a new one that continues on its own, and resolves to the
+     * copy's `providerSessionId`. Unset for a provider that can't, whose forked threads hand the
+     * new session the conversation's messages instead.
+     */
+    forkSession?: ((providerSessionId: string) => Promise<string>) | undefined;
     start(
         params: Readonly<{
             cwd: string;
