@@ -17,6 +17,13 @@ const searchTerms = [
     'default',
 ];
 
+const runtimeModeSearchTerms = [
+    'runtime mode',
+    'permissions',
+    'full access',
+    'auto',
+];
+
 const authSearchTerms = [
     'auth',
     'login',
@@ -25,8 +32,8 @@ const authSearchTerms = [
 ];
 
 /**
- * The model and effort every new AI chat starts with, unless its folder has its own, and the saved
- * auth methods.
+ * The model, effort, and runtime mode every new AI chat starts with, unless its folder has its own,
+ * and the saved auth methods.
  */
 export const aiChatSettingsSection = defineSettingsSection({
     pluginId: buildPluginId,
@@ -34,6 +41,7 @@ export const aiChatSettingsSection = defineSettingsSection({
     label: 'AI Chat',
     searchTerms: [
         ...searchTerms,
+        ...runtimeModeSearchTerms,
         ...authSearchTerms,
     ],
     isPerAccount: true,
@@ -56,7 +64,7 @@ export const aiChatSettingsSection = defineSettingsSection({
     },
 });
 
-/** Each folder's own model, effort, and auth for new AI chats. */
+/** Each folder's own model, effort, runtime mode, and auth for new AI chats. */
 export const folderSettingsSection = defineSettingsSection<
     Readonly<{
         folder: string;
@@ -67,6 +75,7 @@ export const folderSettingsSection = defineSettingsSection<
     label: 'Folders',
     searchTerms: [
         ...searchTerms,
+        ...runtimeModeSearchTerms,
         ...authSearchTerms,
         'folder',
     ],

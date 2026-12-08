@@ -82,7 +82,6 @@ import {
     PlanResetOutcome,
     providerLabels,
     type ProviderModel,
-    RuntimeMode,
     type ThreadItem,
     ThreadItemKind,
     ThreadItemStatus,
@@ -104,6 +103,8 @@ import {
 import {
     type ModelDefault,
     readModelDefaults,
+    readRuntimeModeDefaults,
+    resolveRuntimeModeDefault,
     resolveThreadModelDefault,
 } from '../util/model-default-settings.js';
 import {claudePluginName} from './agent-storm-skills.js';
@@ -2703,9 +2704,11 @@ export default definePluginServer({
                     return await store.findThread(existing.id);
                 }
                 const folder = normalizePath(cwd);
+                const settings = await host.loadSettings();
+                const defaultsFolder = host.findFolderRepoPath(folder) || folder;
                 const modelDefault = resolveThreadModelDefault({
-                    defaults: modelDefaults,
-                    folder: host.findFolderRepoPath(folder) || folder,
+                    defaults: readModelDefaults(settings),
+                    folder: defaultsFolder,
                     origin,
                 });
                 return (
@@ -2716,7 +2719,10 @@ export default definePluginServer({
                         model: modelDefault.model,
                         effort: modelDefault.effort,
                         speedTier: modelDefault.speedTier || undefined,
-                        runtimeMode: RuntimeMode.FullAccess,
+                        runtimeMode: resolveRuntimeModeDefault({
+                            defaults: readRuntimeModeDefaults(settings),
+                            folder: defaultsFolder,
+                        }),
                         text,
                         isInWorktree: false,
                         isStartAwaited: false,
@@ -4129,7 +4135,9 @@ export default definePluginServer({
                 ) {
                     return;
                 }
-                const modelDefaults = readModelDefaults(await host.loadSettings());
+                const settings = await host.loadSettings();
+                const modelDefaults = readModelDefaults(settings);
+                const runtimeModeDefaults = readRuntimeModeDefaults(settings);
                 await awaitedForEach(worktrees, async (worktree) => {
                     const folder = normalizePath(worktree.path);
                     const repoPath = host.findFolderRepoPath(folder) || folder;
@@ -4147,7 +4155,10 @@ export default definePluginServer({
                         model: modelDefault.model,
                         effort: modelDefault.effort,
                         speedTier: modelDefault.speedTier,
-                        runtimeMode: RuntimeMode.FullAccess,
+                        runtimeMode: resolveRuntimeModeDefault({
+                            defaults: runtimeModeDefaults,
+                            folder: repoPath,
+                        }),
                         title: worktree.name,
                     });
                 });

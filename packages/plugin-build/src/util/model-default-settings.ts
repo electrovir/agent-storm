@@ -7,7 +7,7 @@ import {
     optionalShape,
     recordShape,
 } from 'object-shape-tester';
-import {AiProvider, buildPluginId, ReasoningEffort} from '../build-api.js';
+import {AiProvider, buildPluginId, ReasoningEffort, RuntimeMode} from '../build-api.js';
 
 /** The model and effort a new AI chat starts with. */
 export const modelDefaultShape = defineShape({
@@ -110,6 +110,65 @@ export function writeModelDefaults({
         accountPluginSettings: {
             ...settings.accountPluginSettings,
             [modelDefaultsKey]: defaults,
+        },
+    };
+}
+
+const runtimeModeDefaultsShape = defineShape({
+    global: nullableShape(enumShape(RuntimeMode)),
+    /** Keyed by repo path. A worktree uses its repo's. */
+    folders: recordShape({
+        keys: '',
+        values: enumShape(RuntimeMode),
+        partial: true,
+    }),
+});
+
+/** The runtime mode new threads start in: the global default and each folder's own. */
+export type RuntimeModeDefaults = typeof runtimeModeDefaultsShape.runtimeType;
+
+/** Stored beside the model defaults, for the same reason. */
+const runtimeModeDefaultsKey = `${buildPluginId}:runtime-mode-defaults`;
+
+export function readRuntimeModeDefaults(
+    settings: Readonly<Pick<Settings, 'pluginSettings'>> | undefined,
+): RuntimeModeDefaults {
+    const stored: unknown = settings?.pluginSettings?.[runtimeModeDefaultsKey];
+    return checkValidShape(stored, runtimeModeDefaultsShape)
+        ? stored
+        : {
+              global: undefined,
+              folders: {},
+          };
+}
+
+/**
+ * The runtime mode a new thread in `folder` starts in: the folder's, else the global one, else full
+ * access.
+ */
+export function resolveRuntimeModeDefault({
+    defaults,
+    folder,
+}: Readonly<{
+    defaults: Readonly<RuntimeModeDefaults>;
+    /** A worktree's repo, since a worktree uses its repo's default. */
+    folder: string;
+}>): RuntimeMode {
+    return defaults.folders[folder] || defaults.global || RuntimeMode.FullAccess;
+}
+
+export function writeRuntimeModeDefaults({
+    settings,
+    defaults,
+}: Readonly<{
+    settings: Readonly<Settings>;
+    defaults: Readonly<RuntimeModeDefaults>;
+}>): Settings {
+    return {
+        ...settings,
+        pluginSettings: {
+            ...settings.pluginSettings,
+            [runtimeModeDefaultsKey]: defaults,
         },
     };
 }
