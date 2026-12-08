@@ -4,8 +4,10 @@ import {frontendIndexPath} from './file-paths.js';
 
 const frontendBuildCache: {
     current: Readonly<{revision: string; buildId: MaybePromise<string>}> | undefined;
+    inFlightRead: Promise<string> | undefined;
 } = {
     current: undefined,
+    inFlightRead: undefined,
 };
 
 async function readFrontendIndexRevision() {
@@ -21,8 +23,15 @@ async function readFrontendIndexRevision() {
  * The entry script `index.html` loads in the frontend build being served, which changes whenever a
  * build changes any of its code. Empty while `index.html` is missing or half written.
  */
-export async function readFrontendBuildId() {
-    const revision = await readFrontendIndexRevision();
+export function readFrontendBuildId() {
+    frontendBuildCache.inFlightRead ??= readFrontendBuildIdNow();
+    return frontendBuildCache.inFlightRead;
+}
+
+async function readFrontendBuildIdNow() {
+    const revision = await readFrontendIndexRevision().finally(() => {
+        frontendBuildCache.inFlightRead = undefined;
+    });
     if (revision == undefined) {
         return '';
     }

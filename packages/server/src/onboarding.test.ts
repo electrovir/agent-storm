@@ -1,8 +1,24 @@
 import {NotificationDelivery, OnboardingStep} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {type AppState} from './app-state.js';
-import {hasNotificationEdits, migrateOnboardingState} from './onboarding.js';
+
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-onboarding-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
+
+const {loadAppState, writeAppState} = await import('./app-state.js');
+const {finishOnboardingSteps, hasNotificationEdits, migrateOnboardingState} = await import(
+    './onboarding.js'
+);
 
 const flagOnboardingSteps = [
     OnboardingStep.Folders,
@@ -82,5 +98,28 @@ describe(hasNotificationEdits.name, () => {
                 ],
             }),
         );
+    });
+});
+
+describe(finishOnboardingSteps.name, () => {
+    it('appends each newly completed step once in request order', async () => {
+        await writeAppState(
+            createState({
+                finishedOnboardingSteps: [
+                    OnboardingStep.Folders,
+                ],
+            }),
+        );
+        await finishOnboardingSteps([
+            OnboardingStep.Notifications,
+            OnboardingStep.Folders,
+            OnboardingStep.GitHub,
+            OnboardingStep.Notifications,
+        ]);
+        assert.deepEquals((await loadAppState()).finishedOnboardingSteps, [
+            OnboardingStep.Folders,
+            OnboardingStep.Notifications,
+            OnboardingStep.GitHub,
+        ]);
     });
 });

@@ -1,5 +1,6 @@
 import {
     clientDebugLogEndpoint,
+    listSlowestEntries,
     TimedDebugLogEvent,
     type clientDebugLogRequestShape,
     type PerfTiming,
@@ -30,10 +31,12 @@ const tracking: {
     lastPrunedAt: number;
     lastLogTime: Readonly<{atMs: number; isoString: string}> | undefined;
     logFile: Readonly<{hour: number; path: string}> | undefined;
+    creatingDirectory: Promise<string | undefined> | undefined;
 } = {
     lastPrunedAt: 0,
     lastLogTime: undefined,
     logFile: undefined,
+    creatingDirectory: undefined,
 };
 /** Spans listed per entry, the ones that took the most time. */
 const listedSpanCount = 12;
@@ -75,7 +78,7 @@ async function pruneExpiredDebugLogs(now: number) {
             if (stats && now - stats.mtimeMs > maxAgeMilliseconds) {
                 await rm(filePath, {
                     force: true,
-                });
+                }).catch(() => undefined);
             }
         }),
     );
@@ -102,27 +105,32 @@ export async function appendDebugLog({
                       path: join(debugLogDir, `${formatDebugLogTime(loggedAt).slice(0, 13)}.jsonl`),
                   };
         tracking.logFile = logFile;
-        const contents = entries
-            .map((entry) => {
-                return `${JSON.stringify({
-                    windowId,
-                    pageUrl,
-                    ...entry,
-                })}\n`;
-            })
-            .join('');
+        /** Concatenates as it goes, without an intermediate array of per-entry lines. */
+        const contents = entries.reduce((batch, entry) => {
+            return `${batch}${JSON.stringify({
+                windowId,
+                pageUrl,
+                ...entry,
+            })}\n`;
+        }, '');
         try {
             await appendFile(logFile.path, contents);
         } catch (error) {
             if (!hasErrorCode(error, 'ENOENT')) {
                 return;
             }
-            await mkdir(debugLogDir, {
+            const creatingDirectory = (tracking.creatingDirectory ??= mkdir(debugLogDir, {
                 recursive: true,
-            });
+            }).finally(() => {
+                tracking.creatingDirectory = undefined;
+            }));
+            await creatingDirectory;
             await appendFile(logFile.path, contents);
         }
-        await pruneDebugLogs();
+        const pruning = pruneDebugLogs();
+        if (pruning) {
+            await pruning;
+        }
     } catch {
         /* ignore debug log failures */
     }
@@ -137,16 +145,42 @@ const debugLogSetting: {
     isEnabledPromise: Promise.resolve(false),
 };
 
-async function isDebugLogEnabled() {
-    const revision = await readSettingsRevision();
-    if (revision !== debugLogSetting.revision) {
-        debugLogSetting.revision = revision;
-        debugLogSetting.isEnabledPromise = loadSettings().then(
-            (settings) => !!settings.enableDebugLogs,
-            () => false,
-        );
+const debugLogEnabledByRevisionRead = new WeakMap<
+    ReturnType<typeof readSettingsRevision>,
+    Promise<boolean>
+>();
+
+function isDebugLogEnabled() {
+    const revisionRead = readSettingsRevision();
+    const cached = debugLogEnabledByRevisionRead.get(revisionRead);
+    if (cached) {
+        return cached;
     }
-    return await debugLogSetting.isEnabledPromise;
+    const enabled = revisionRead.then((revision) => {
+        if (revision !== debugLogSetting.revision) {
+            debugLogSetting.revision = revision;
+            debugLogSetting.isEnabledPromise = loadSettings().then(
+                (settings) => !!settings.enableDebugLogs,
+                () => false,
+            );
+        }
+        return debugLogSetting.isEnabledPromise;
+    });
+    debugLogEnabledByRevisionRead.set(revisionRead, enabled);
+    return enabled;
+}
+
+function takeDebugLogTrace(trace?: PerfTrace | undefined) {
+    const recorded = takePerfTrace(trace);
+    if (!recorded?.spans.length) {
+        return recorded;
+    }
+    const snapshot = {
+        ...recorded,
+    };
+    /** Background tasks keep the request's async context alive after the response. */
+    recorded.spans = [];
+    return snapshot;
 }
 
 /**
@@ -164,7 +198,7 @@ export async function logPluginCallDebug({
     startedAt: number;
 }>) {
     /** Taken first, so {@link startRequestDebugLog} doesn't log this request a second time. */
-    const trace = takePerfTrace();
+    const trace = takeDebugLogTrace();
     const milliseconds = Date.now() - startedAt;
     if (!(await isDebugLogEnabled())) {
         return;
@@ -214,27 +248,27 @@ function summarizePerfTrace(trace: Readonly<PerfTrace> | undefined) {
     }, new Map<string, PerfTiming>());
     return {
         spanCount: trace.spans.length + trace.droppedSpanCount,
-        spanTotals: [
-            ...totals.values(),
-        ]
-            .toSorted((first, second) => second.totalMilliseconds - first.totalMilliseconds)
-            .slice(0, listedSpanCount)
-            .map(roundTiming),
-        slowestSpans: trace.spans
-            .toSorted((first, second) => second.milliseconds - first.milliseconds)
-            .slice(0, listedSpanCount)
-            .map((span) => {
-                return {
-                    name: span.name,
-                    startMilliseconds: Math.round(span.startMilliseconds),
-                    milliseconds: Math.round(span.milliseconds),
-                    ...(span.isFailed
-                        ? {
-                              isFailed: true,
-                          }
-                        : {}),
-                };
-            }),
+        spanTotals: listSlowestEntries(
+            totals.values(),
+            (total) => total.totalMilliseconds,
+            listedSpanCount,
+        ).map(roundTiming),
+        slowestSpans: listSlowestEntries(
+            trace.spans,
+            (span) => span.milliseconds,
+            listedSpanCount,
+        ).map((span) => {
+            return {
+                name: span.name,
+                startMilliseconds: Math.round(span.startMilliseconds),
+                milliseconds: Math.round(span.milliseconds),
+                ...(span.isFailed
+                    ? {
+                          isFailed: true,
+                      }
+                    : {}),
+            };
+        }),
     };
 }
 
@@ -274,8 +308,9 @@ export function startRequestDebugLog(server: Readonly<Pick<FastifyInstance, 'add
         );
     });
     server.addHook('onResponse', (request, reply, done) => {
-        const trace = requestTraces.get(request);
-        if (trace && takePerfTrace(trace)) {
+        const requestTrace = requestTraces.get(request);
+        const trace = requestTrace && takeDebugLogTrace(requestTrace);
+        if (trace) {
             void appendDebugLog({
                 windowId: 'server',
                 pageUrl: '',

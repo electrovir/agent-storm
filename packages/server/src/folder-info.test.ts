@@ -21,7 +21,7 @@ function noLivePanes() {
     return PaneStatus.None;
 }
 
-function noRepoActivity() {
+function noActivity() {
     return 0;
 }
 
@@ -67,14 +67,14 @@ describe(isFolderRefreshDue.name, () => {
                 target: soloRepoTarget(),
                 statusLookup: noLivePanes,
                 repoActivityLookup: staleRepoActivity,
-                folderActivityAtMs: 0,
+                folderActivityLookup: noActivity,
                 lastRefreshedAtMs: nowMs - 10 * 1000,
                 nowMs,
             }),
         );
     });
 
-    it('reads a folder with a live pane on every sweep', () => {
+    it('reads a folder with a live pane without consulting activity', () => {
         assert.isTrue(
             isFolderRefreshDue({
                 target: soloRepoTarget(),
@@ -82,7 +82,9 @@ describe(isFolderRefreshDue.name, () => {
                     return PaneStatus.Idle;
                 },
                 repoActivityLookup: staleRepoActivity,
-                folderActivityAtMs: 0,
+                folderActivityLookup() {
+                    throw new Error('Live panes make the folder due without an activity read.');
+                },
                 lastRefreshedAtMs: nowMs - 10 * 1000,
                 nowMs,
             }),
@@ -145,7 +147,7 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
         const ttlByRepo = computeRepoPrRefreshTtlByRepo({
             targets: worktreeTargets(),
             statusLookup: noLivePanes,
-            repoActivityLookup: noRepoActivity,
+            repoActivityLookup: noActivity,
             onlyShowRecent: true,
             everHadPrPaths: noPrHistory,
             nowMs,
@@ -158,18 +160,29 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
         ]);
     });
 
-    it('makes a whole worktree group hot when any one of its folders is live', () => {
+    it('uses all checkouts in a due repo and skips other repos', () => {
         const ttlByRepo = computeRepoPrRefreshTtlByRepo({
-            targets: worktreeTargets(),
+            targets: [
+                soloRepoTarget(),
+                ...worktreeTargets(),
+            ],
+            dueRepoPaths: new Set([
+                rootPath,
+            ]),
             statusLookup(folder) {
                 return folder === worktreePath ? PaneStatus.Busy : PaneStatus.None;
             },
-            repoActivityLookup: noRepoActivity,
+            repoActivityLookup: noActivity,
             onlyShowRecent: false,
             everHadPrPaths: noPrHistory,
             nowMs,
         });
-        assert.strictEquals(ttlByRepo.get(rootPath), hotRepoPrTtl);
+        assert.deepEquals(Array.from(ttlByRepo.entries()), [
+            [
+                rootPath,
+                hotRepoPrTtl,
+            ],
+        ]);
     });
 
     it('skips a PR-having repo that the sidebar is hiding', () => {

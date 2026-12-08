@@ -21,7 +21,7 @@ import {watch, type Dirent, type FSWatcher} from 'node:fs';
 import {lstat, mkdir, readdir, readFile, realpath} from 'node:fs/promises';
 import {dirname, isAbsolute, join, relative} from 'node:path';
 import {parseJsonWithShape} from 'object-shape-tester';
-import {loadAppState, updateAppState} from './app-state.js';
+import {loadAppStateSnapshot, updateAppState} from './app-state.js';
 import {readRunningCoreVersion} from './core-version.js';
 import {findBuiltInPluginDir, pluginsDir} from './file-paths.js';
 import {isCoreVersionInRange, isValidCoreVersionRange} from './plugin-compat.js';
@@ -91,7 +91,10 @@ async function readPluginFolder({
                   'origin',
               ])
             : undefined,
-        readPluginFolderContents(realPath),
+        readPluginFolderContents({
+            realPath,
+            includeServerHash: true,
+        }),
     ]);
     return {
         plugin: {
@@ -109,7 +112,13 @@ async function readPluginFolder({
     };
 }
 
-async function readPluginFolderContents(realPath: string) {
+async function readPluginFolderContents({
+    realPath,
+    includeServerHash,
+}: Readonly<{
+    realPath: string;
+    includeServerHash?: boolean | undefined;
+}>) {
     try {
         const manifestPath = join(realPath, pluginManifestFileName);
         const manifestText = await readFile(manifestPath, 'utf8').catch((error: unknown) => {
@@ -118,8 +127,11 @@ async function readPluginFolderContents(realPath: string) {
             });
         });
         const manifest = parseJsonWithShape(manifestText, pluginManifestShape);
-        if (!manifest.id.trim()) {
-            throw new Error(`Its ${pluginManifestFileName} has no id.`);
+        /** The id names the plugin's own data and temp folders, so it must stay one plain segment. */
+        if (!/^[a-z\d][\w.-]*$/i.test(manifest.id)) {
+            throw new Error(
+                `Its ${pluginManifestFileName} id '${manifest.id}' must start with a letter or digit and hold only letters, digits, '.', '_', and '-'.`,
+            );
         } else if (!isValidCoreVersionRange(manifest.coreVersionRange)) {
             throw new Error(
                 `Its coreVersionRange '${manifest.coreVersionRange}' isn't a valid semver range.`,
@@ -153,14 +165,17 @@ async function readPluginFolderContents(realPath: string) {
                 .digest('hex'),
             problem: '',
             code: browser.code,
-            server: server && {
-                serverHash: createHash('sha256')
-                    .update(manifestText)
-                    .update('\0')
-                    .update(server.code)
-                    .digest('hex'),
-                serverPath: server.path,
-            },
+            server:
+                includeServerHash && server
+                    ? {
+                          serverHash: createHash('sha256')
+                              .update(manifestText)
+                              .update('\0')
+                              .update(server.code)
+                              .digest('hex'),
+                          serverPath: server.path,
+                      }
+                    : undefined,
             watchedDirs: [
                 realPath,
                 dirname(browser.path),
@@ -310,15 +325,20 @@ function findOwnPluginStatus({
  * their own required plugins.
  */
 function applyDependencies(plugins: ReadonlyArray<Readonly<PluginEntry>>) {
-    const activePlugins = plugins.filter((plugin) => plugin.status === PluginStatus.Active);
-    const activeIds = new Set(activePlugins.map((plugin) => plugin.id));
-    const pluginsMissingDependencies = new Set(
-        activePlugins.filter((plugin) => {
-            return (plugin.manifest?.dependencies || []).some((dependencyId) => {
-                return !activeIds.has(dependencyId);
-            });
-        }),
-    );
+    const activePlugins: Readonly<PluginEntry>[] = [];
+    const activeIds = new Set<PluginEntry['id']>();
+    plugins.forEach((plugin) => {
+        if (plugin.status === PluginStatus.Active) {
+            activePlugins.push(plugin);
+            activeIds.add(plugin.id);
+        }
+    });
+    const pluginsMissingDependencies = new Set<Readonly<PluginEntry>>();
+    activePlugins.forEach((plugin) => {
+        if (plugin.manifest?.dependencies?.some((dependencyId) => !activeIds.has(dependencyId))) {
+            pluginsMissingDependencies.add(plugin);
+        }
+    });
     if (!pluginsMissingDependencies.size) {
         return plugins.slice();
     }
@@ -363,10 +383,15 @@ async function readPluginsNow({
         coreVersion,
     ] = await Promise.all([
         readPluginFolders(includeGitRemote),
-        loadAppState(),
+        loadAppStateSnapshot(),
         readRunningCoreVersion(),
     ]);
-    const decisions = appState.pluginDecisions || [];
+    const decisions =
+        appState.pluginDecisions?.map((decision) => {
+            return {
+                ...decision,
+            };
+        }) || [];
     const decisionsByPluginId = new Map<PluginDecisionRecord['pluginId'], PluginDecisionRecord>();
     decisions.forEach((decision) => {
         getOrSetFromMap(decisionsByPluginId, decision.pluginId, () => decision);
@@ -404,7 +429,13 @@ type PluginsRead = Awaited<ReturnType<typeof readPluginsNow>>;
 
 const pluginsCache: {
     /** Dropped whenever a watched folder or a decision changes. */
-    read: Promise<PluginsRead & {revision: string}> | undefined;
+    read:
+        | {
+              result: Promise<PluginsRead & {revision: string}>;
+              response: Promise<PluginsRead['response']> | undefined;
+              revision: Promise<string> | undefined;
+          }
+        | undefined;
     watchers: ReadonlyMap<string, FSWatcher>;
 } = {
     read: undefined,
@@ -428,26 +459,25 @@ function createWatcher(dir: string) {
 function syncWatchers({folders}: Readonly<PluginsRead>) {
     const dirs = new Set([
         pluginsDir,
-        ...folders.flatMap((folder) => folder.watchedDirs),
     ]);
+    folders.forEach(({watchedDirs}) => {
+        watchedDirs.forEach((dir) => {
+            dirs.add(dir);
+        });
+    });
     pluginsCache.watchers.forEach((watcher, dir) => {
         if (!dirs.has(dir)) {
             watcher.close();
         }
     });
-    pluginsCache.watchers = new Map(
-        Array.from(dirs).flatMap((dir) => {
-            const watcher = pluginsCache.watchers.get(dir) || createWatcher(dir);
-            return watcher
-                ? [
-                      [
-                          dir,
-                          watcher,
-                      ] as const,
-                  ]
-                : [];
-        }),
-    );
+    const watchers = new Map<string, FSWatcher>();
+    dirs.forEach((dir) => {
+        const watcher = pluginsCache.watchers.get(dir) || createWatcher(dir);
+        if (watcher) {
+            watchers.set(dir, watcher);
+        }
+    });
+    pluginsCache.watchers = watchers;
 }
 
 const pluginChanges: {
@@ -478,7 +508,7 @@ function readPluginsCached() {
             const revision = createHash('sha256')
                 .update(JSON.stringify(read.response))
                 .digest('hex');
-            if (pluginsCache.read === reading) {
+            if (pluginsCache.read?.result === reading) {
                 syncWatchers(read);
                 if (revision !== pluginChanges.revision) {
                     pluginChanges.revision = revision;
@@ -490,9 +520,13 @@ function readPluginsCached() {
                 revision,
             };
         });
-        pluginsCache.read = reading;
+        pluginsCache.read = {
+            result: reading,
+            response: undefined,
+            revision: undefined,
+        };
         reading.catch(() => {
-            if (pluginsCache.read === reading) {
+            if (pluginsCache.read?.result === reading) {
                 forgetPlugins();
             }
         });
@@ -501,13 +535,17 @@ function readPluginsCached() {
 }
 
 /** Every plugin and every stored decision. */
-export async function readPlugins() {
-    return (await readPluginsCached()).response;
+export function readPlugins() {
+    const read = readPluginsCached();
+    read.response ??= read.result.then(({response}) => response);
+    return read.response;
 }
 
 /** Changes whenever {@link readPlugins} would answer differently. */
-export async function readPluginsRevision() {
-    return (await readPluginsCached()).revision;
+export function readPluginsRevision() {
+    const read = readPluginsCached();
+    read.revision ??= read.result.then(({revision}) => revision);
+    return read.revision;
 }
 
 /**
@@ -520,22 +558,20 @@ export async function readActivePluginCode(pluginId: string) {
      * with a `git` spawn) per request multiplies. Only this plugin's folder is read fresh when its
      * hash still matches the cached status. Any mismatch falls through to a full fresh read.
      */
-    const cached = await readPluginsCached();
+    const cached = await readPluginsCached().result;
     const cachedFolder = cached.foldersById.get(pluginId);
     const cachedPlugin = cached.pluginsById.get(pluginId);
-    const freshFolder =
-        cachedFolder && cachedPlugin?.status === PluginStatus.Active
-            ? await readPluginFolder({
-                  folderPath: cachedFolder.plugin.realPath,
-                  isBuiltIn: cachedFolder.plugin.isBuiltIn,
-                  includeGitRemote: false,
-                  name: cachedFolder.plugin.folderName,
+    const cachedPath = cachedFolder?.plugin.realPath;
+    const freshContents =
+        cachedPath && cachedPlugin?.status === PluginStatus.Active
+            ? await readPluginFolderContents({
+                  realPath: await realpath(cachedPath).catch(() => cachedPath),
               })
             : undefined;
-    if (freshFolder?.code && freshFolder.plugin.contentHash === cachedPlugin?.contentHash) {
+    if (freshContents?.code && freshContents.contentHash === cachedPlugin?.contentHash) {
         return {
-            code: freshFolder.code,
-            contentHash: freshFolder.plugin.contentHash,
+            code: freshContents.code,
+            contentHash: freshContents.contentHash,
         };
     }
     const {foldersById, pluginsById} = await readPluginsNow();

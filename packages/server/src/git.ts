@@ -10,6 +10,7 @@ import {
 import {check} from '@augment-vir/assert';
 import {
     awaitedBlockingMap,
+    ensureError,
     extractErrorMessage,
     filterMap,
     log,
@@ -26,6 +27,7 @@ import {
     moveAside,
     normalizePath,
     packGraphqlParts,
+    readFolderGitEnv,
     readGitWorktrees,
     readOnlyGitEnv,
     runCommand,
@@ -70,38 +72,59 @@ const cleanGitInfo: GitInfo = {
     notPushed: false,
 };
 
+/**
+ * Looks up a store keyed by normalized path. The raw path is tried first so a caller that already
+ * holds a normalized path skips `normalizePath`.
+ */
+function readStoreEntry<Entry>(store: ReadonlyMap<string, Entry>, folder: string) {
+    const cachedAtPath = store.get(folder);
+    const key = cachedAtPath ? folder : normalizePath(folder);
+    return {
+        key,
+        stored: key === folder ? cachedAtPath : store.get(key),
+    };
+}
+
 const pendingBranchReads = new Map<string, Promise<string | null>>();
 
 /**
  * The folder's checked-out branch, or null when it isn't a git checkout or is on a detached HEAD
  * (which has no branch name to match a PR against).
  */
-export async function getCurrentBranch(folder: string): Promise<string | null> {
-    const key = normalizePath(folder);
-    const pending = pendingBranchReads.get(key);
-    if (pending) {
-        return await pending;
-    }
-    /**
-     * Not from {@link getGitInfo}: its `git status` scans the whole working tree, which takes
-     * seconds in a big checkout, and this is polled for every open review pane. `--abbrev-ref`
-     * prints `HEAD` when detached and fails on a branch with no commits, both null there too.
-     */
-    const reading = tryGit(key, [
-        'rev-parse',
-        '--abbrev-ref',
-        'HEAD',
-    ]).then((stdout) => {
-        const branch = stdout?.trim();
-        return branch && branch !== 'HEAD' ? branch : null;
-    });
-    pendingBranchReads.set(key, reading);
+export function getCurrentBranch(folder: string) {
     try {
-        return await reading;
-    } finally {
-        if (pendingBranchReads.get(key) === reading) {
-            pendingBranchReads.delete(key);
+        const key = normalizePath(folder);
+        const pending = pendingBranchReads.get(key);
+        if (pending) {
+            return pending;
         }
+        async function readBranch() {
+            try {
+                /**
+                 * Not from {@link getGitInfo}: its `git status` scans the whole working tree, which
+                 * takes seconds in a big checkout, and this is polled for every open review pane.
+                 * `--abbrev-ref` prints `HEAD` when detached and fails on a branch with no commits,
+                 * both null there too.
+                 */
+                const stdout = await tryGit(key, [
+                    'rev-parse',
+                    '--abbrev-ref',
+                    'HEAD',
+                ]);
+                const branch = stdout?.trim();
+                return branch && branch !== 'HEAD' ? branch : null;
+            } finally {
+                if (pendingBranchReads.get(key) === reading) {
+                    pendingBranchReads.delete(key);
+                }
+            }
+        }
+
+        const reading = readBranch();
+        pendingBranchReads.set(key, reading);
+        return reading;
+    } catch (error) {
+        return Promise.reject(ensureError(error));
     }
 }
 
@@ -164,8 +187,7 @@ export async function getGitInfo(
         maxAge?: AnyDuration | undefined;
     }> = {},
 ): Promise<GitInfo> {
-    const key = normalizePath(folder);
-    const stored = gitInfoStore.get(key);
+    const {key, stored} = readStoreEntry(gitInfoStore, folder);
     if (
         stored &&
         Date.now() - stored.readAtMs <
@@ -222,7 +244,7 @@ async function readGitInfoFromGit(folder: string): Promise<GitInfo> {
         ],
         {
             cwd: folder,
-            env: readOnlyGitEnv,
+            env: await readFolderGitEnv(folder),
             timeout: gitTimeout,
         },
     ).then(
@@ -286,40 +308,40 @@ async function findChildCheckouts(folder: string) {
         (await readdir(folder, {
             withFileTypes: true,
         }).catch(() => undefined)) || (await readdir(folder).catch(() => []));
-    const checkouts = await Promise.all(
-        filterMap(
-            entries,
-            (entry) => {
-                const name = check.isString(entry)
-                    ? entry
-                    : entry.isDirectory() || entry.isSymbolicLink()
-                      ? entry.name
-                      : undefined;
-                if (!name || name.startsWith('.')) {
-                    return undefined;
-                }
-                const path = join(folder, name);
-                const dotGitPath = join(path, '.git');
-                return lstat(dotGitPath).then(
-                    (dotGitStat) => {
-                        return {
-                            path,
-                            dotGitPath,
-                            dotGitStat,
-                        };
-                    },
-                    () => undefined,
-                );
-            },
-            check.isDefined,
-        ),
+    const checkoutReads = filterMap(
+        entries,
+        (entry) => {
+            const name = check.isString(entry)
+                ? entry
+                : entry.isDirectory() || entry.isSymbolicLink()
+                  ? entry.name
+                  : undefined;
+            if (!name || name.startsWith('.')) {
+                return undefined;
+            }
+            const path = join(folder, name);
+            const dotGitPath = join(path, '.git');
+            return lstat(dotGitPath).then(
+                (dotGitStat) => {
+                    return {
+                        path,
+                        dotGitPath,
+                        dotGitStat,
+                    };
+                },
+                () => undefined,
+            );
+        },
+        check.isDefined,
     );
-    return checkouts.filter(check.isTruthy);
+    return checkoutReads.length ? (await Promise.all(checkoutReads)).filter(check.isTruthy) : [];
 }
 
 async function findWorktreeRootCheckouts(folder: string) {
     const checkouts = await findChildCheckouts(folder);
-    if (checkouts.some(({dotGitStat}) => dotGitStat.isFile())) {
+    if (!checkouts.length) {
+        return undefined;
+    } else if (checkouts.some(({dotGitStat}) => dotGitStat.isFile())) {
         return checkouts;
     }
     const checks = await Promise.all(
@@ -351,6 +373,9 @@ export async function listWorktreeChildren(folder: string) {
 async function listNonBareCheckouts(
     checkouts: Readonly<Awaited<ReturnType<typeof findChildCheckouts>>>,
 ) {
+    if (!checkouts.length) {
+        return [];
+    }
     const results = await Promise.all(
         checkouts.map(async ({path}) => {
             return (await isBareGitRepo(path)) ? undefined : path;
@@ -713,68 +738,71 @@ function parseGithubRemote(url: string): RepoSlug | null {
 const repoSlugStore = new Map<
     string,
     {
-        slug: RepoSlug | null;
-        readAtMs: number;
+        read: Promise<RepoSlug | null>;
+        expiresAtMs: number | undefined;
     }
 >();
-const pendingRepoSlugReads = new Map<string, Promise<RepoSlug | null | undefined>>();
-const missingSlugRecheck: AnyDuration = {
-    minutes: 2,
-};
+const pendingRepoSlugReads = new Map<string, Promise<RepoSlug | null>>();
+const missingSlugRecheck = {
+    milliseconds: 120_000,
+} as const satisfies AnyDuration;
 
-export async function getRepoSlug(folder: string): Promise<RepoSlug | null> {
-    const key = normalizePath(folder);
-    const stored = repoSlugStore.get(key);
-    if (
-        stored &&
-        (stored.slug ||
-            Date.now() - stored.readAtMs <
-                convertDuration(missingSlugRecheck, {
-                    milliseconds: true,
-                }).milliseconds)
-    ) {
-        return stored.slug;
-    }
-    const pending = pendingRepoSlugReads.get(key);
-    if (pending) {
-        return (await pending) ?? null;
-    }
-    const reading = runCommand(
-        'git',
-        [
-            'remote',
-            'get-url',
-            'origin',
-        ],
-        {
-            cwd: key,
-            env: readOnlyGitEnv,
-            timeout: gitTimeout,
-        },
-    ).then(
-        ({stdout}) => parseGithubRemote(stdout),
-        (error: unknown) => {
-            /**
-             * Git exits with a code when there's no `origin`. Git that never finished, such as at
-             * the user's process limit, says nothing about the remote, so that read isn't kept.
-             */
-            return checkValidShape(error, gitErrorCodeShape) ? null : undefined;
-        },
-    );
-    pendingRepoSlugReads.set(key, reading);
+export function getRepoSlug(folder: string) {
     try {
-        const slug = await reading;
-        if (slug !== undefined && pendingRepoSlugReads.get(key) === reading) {
-            repoSlugStore.set(key, {
-                slug,
-                readAtMs: Date.now(),
-            });
+        const {key, stored} = readStoreEntry(repoSlugStore, folder);
+        if (stored && (stored.expiresAtMs == undefined || Date.now() < stored.expiresAtMs)) {
+            return stored.read;
         }
-        return slug ?? null;
-    } finally {
-        if (pendingRepoSlugReads.get(key) === reading) {
-            pendingRepoSlugReads.delete(key);
+        const pending = pendingRepoSlugReads.get(key);
+        if (pending) {
+            return pending;
         }
+        async function readSlug() {
+            try {
+                const slug = await runCommand(
+                    'git',
+                    [
+                        'remote',
+                        'get-url',
+                        'origin',
+                    ],
+                    {
+                        cwd: key,
+                        env: readOnlyGitEnv,
+                        timeout: gitTimeout,
+                    },
+                ).then(
+                    ({stdout}) => parseGithubRemote(stdout),
+                    (error: unknown) => {
+                        /**
+                         * Git exits with a code when there's no `origin`. Git that never finished,
+                         * such as at the user's process limit, says nothing about the remote, so
+                         * that read isn't kept.
+                         */
+                        return checkValidShape(error, gitErrorCodeShape) ? null : undefined;
+                    },
+                );
+                if (slug !== undefined && pendingRepoSlugReads.get(key) === reading) {
+                    repoSlugStore.set(key, {
+                        read: reading,
+                        expiresAtMs: slug
+                            ? undefined
+                            : Date.now() + missingSlugRecheck.milliseconds,
+                    });
+                }
+                return slug ?? null;
+            } finally {
+                if (pendingRepoSlugReads.get(key) === reading) {
+                    pendingRepoSlugReads.delete(key);
+                }
+            }
+        }
+
+        const reading = readSlug();
+        pendingRepoSlugReads.set(key, reading);
+        return reading;
+    } catch (error) {
+        return Promise.reject(ensureError(error));
     }
 }
 
@@ -925,31 +953,46 @@ export async function fetchRepoPrs(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
         };
     });
     const trimmedAnswers = await fetchRepoPrGroups(requests);
-    const fullRequests = requests
-        .filter((request) => {
-            return (
-                request.openPrLimit < openPrsBatchSize &&
+    const fullRequests = filterMap(
+        requests,
+        (request) => {
+            return request.openPrLimit < openPrsBatchSize &&
                 trimmedAnswers.get(repoCacheKey(request.slug))?.hasMoreOpenPrs
-            );
-        })
-        .map((request) => {
-            return {
-                ...request,
-                openPrLimit: openPrsBatchSize,
-            };
-        });
-    const fullAnswers = await fetchRepoPrGroups(fullRequests);
-    const incompleteRepoKeys = new Set(
-        fullRequests.map(({slug}) => repoCacheKey(slug)).filter((key) => !fullAnswers.has(key)),
+                ? {
+                      ...request,
+                      openPrLimit: openPrsBatchSize,
+                  }
+                : undefined;
+        },
+        check.isDefined,
     );
-    const answers = new Map([
-        ...Array.from(trimmedAnswers).filter(([key]) => !incompleteRepoKeys.has(key)),
-        ...fullAnswers,
-    ]);
+    const answers = fullRequests.length
+        ? await mergeFullAnswers({
+              trimmedAnswers,
+              fullRequests,
+          })
+        : trimmedAnswers;
     answers.forEach((answer, key) => {
         openPrCountByRepo.set(key, answer.openPrCount);
     });
     return answers;
+}
+
+async function mergeFullAnswers({
+    trimmedAnswers,
+    fullRequests,
+}: Readonly<{
+    trimmedAnswers: ReadonlyMap<string, RepoPrsAnswer>;
+    fullRequests: ReadonlyArray<Readonly<RepoPrsRequest>>;
+}>) {
+    const fullAnswers = await fetchRepoPrGroups(fullRequests);
+    const incompleteRepoKeys = new Set(
+        fullRequests.map(({slug}) => repoCacheKey(slug)).filter((key) => !fullAnswers.has(key)),
+    );
+    return new Map([
+        ...Array.from(trimmedAnswers).filter(([key]) => !incompleteRepoKeys.has(key)),
+        ...fullAnswers,
+    ]);
 }
 
 /** Each answered repo by {@link repoCacheKey}, one call per group at a time. */

@@ -5,7 +5,7 @@ import {check} from '@augment-vir/assert';
 import {getObjectTypedKeys, omitObjectKeys} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {defaultUserDataDir, InstanceEnvVar, userDataDir} from 'agent-storm-util';
-import {convertDuration, type AnyDuration} from 'date-vir';
+import {type AnyDuration} from 'date-vir';
 import {spawn, type IPty} from 'node-pty';
 import {existsSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -18,9 +18,9 @@ const sizeLog = createDaemonLog('size');
 const reapLog = createDaemonLog('reap');
 
 /** How long a pane stays busy after its last output. */
-const idleThreshold: AnyDuration = {
-    seconds: 2,
-};
+const idleThreshold = {
+    milliseconds: 2000,
+} as const satisfies AnyDuration;
 
 type PaneShell = {
     path: string;
@@ -994,37 +994,21 @@ function sweepOrphanedPtys(): void {
     }
 }
 
-/**
- * A quiet command prints nothing for a while, so output alone would call its pane idle. Full-screen
- * programs like `vim` or `less` count as running too.
- */
-function isShellRunningCommand({pty}: Readonly<PaneEntry>) {
-    return !!pty && paneShell.isRunningCommand(pty);
-}
-
-function entryStatus(entry: PaneEntry | undefined): PaneStatus {
-    if (!entry) {
-        return PaneStatus.None;
-    } else if (entry.pty) {
-        return Date.now() - entry.lastOutputAt <
-            convertDuration(idleThreshold, {
-                milliseconds: true,
-            }).milliseconds || isShellRunningCommand(entry)
-            ? PaneStatus.Busy
-            : PaneStatus.Idle;
-    } else {
-        return entry.exitCode == undefined ? PaneStatus.None : PaneStatus.Exited;
-    }
-}
-
 export function listAllPaneStatuses(): StatusEntry[] {
-    return Array.from(panes.values(), (entry) => {
+    return Array.from(panes.values(), ({folder, kind, sessionId, pty, lastOutputAt, exitCode}) => {
+        const hasRecentOutput = !!pty && Date.now() - lastOutputAt < idleThreshold.milliseconds;
+        const isRunningCommand = !!pty && paneShell.isRunningCommand(pty);
+        /**
+         * A quiet command prints nothing for a while, so output alone would call its pane idle.
+         * Full-screen programs like `vim` or `less` count as running too.
+         */
+        const liveStatus = hasRecentOutput || isRunningCommand ? PaneStatus.Busy : PaneStatus.Idle;
         return {
-            folder: entry.folder,
-            kind: entry.kind,
-            sessionId: entry.sessionId,
-            status: entryStatus(entry),
-            isRunningCommand: isShellRunningCommand(entry),
+            folder,
+            kind,
+            sessionId,
+            status: pty ? liveStatus : exitCode == undefined ? PaneStatus.None : PaneStatus.Exited,
+            isRunningCommand,
         };
     });
 }

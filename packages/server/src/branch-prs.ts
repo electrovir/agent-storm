@@ -149,13 +149,7 @@ export function recordBranchPr({
     }
     repoPrCache.set(key, {
         fetchedAt: cached?.fetchedAt || 0,
-        prsByBranch: new Map([
-            ...(cached?.prsByBranch || []),
-            [
-                branchName,
-                updated,
-            ],
-        ]),
+        prsByBranch: new Map(cached?.prsByBranch).set(branchName, updated),
     });
     return updated;
 }

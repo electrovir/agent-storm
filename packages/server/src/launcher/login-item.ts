@@ -3,6 +3,7 @@
 import {assertWrap} from '@augment-vir/assert';
 import {getObjectTypedEntries, type PartialWithUndefined} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
+import {createSingleFlight} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
 import {access, mkdir, rm, writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
@@ -186,14 +187,20 @@ export function canInstallLoginItem() {
     return !!loginItemPlatforms[currentOperatingSystem];
 }
 
-export async function isLoginItemInstalled() {
+const loginItemRead = createSingleFlight(async () => {
     const platform = loginItemPlatforms[currentOperatingSystem];
-    return platform
-        ? await access(platform.filePath).then(
-              () => true,
-              () => false,
-          )
-        : false;
+    return !!platform && (await checkLoginItemFile(platform.filePath));
+});
+
+function checkLoginItemFile(filePath: string) {
+    return access(filePath).then(
+        () => true,
+        () => false,
+    );
+}
+
+export function isLoginItemInstalled() {
+    return loginItemRead.run();
 }
 
 /** Makes the launcher start at every login, from the next one on. */
@@ -205,7 +212,9 @@ export async function installLoginItem(params: Readonly<LoginItemParams>) {
     await mkdir(dirname(platform.filePath), {
         recursive: true,
     });
-    await writeFile(platform.filePath, platform.buildFile(params));
+    await writeFile(platform.filePath, platform.buildFile(params)).finally(() => {
+        loginItemRead.discard();
+    });
     await platform.register?.();
 }
 
@@ -215,11 +224,13 @@ export async function installLoginItem(params: Readonly<LoginItemParams>) {
  */
 export async function removeLoginItem() {
     const platform = loginItemPlatforms[currentOperatingSystem];
-    if (!platform || !(await isLoginItemInstalled())) {
+    if (!platform || !(await checkLoginItemFile(platform.filePath))) {
         return;
     }
     await platform.unregister?.();
     await rm(platform.filePath, {
         force: true,
+    }).finally(() => {
+        loginItemRead.discard();
     });
 }

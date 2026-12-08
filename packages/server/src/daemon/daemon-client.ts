@@ -1,6 +1,6 @@
 import {PaneKind} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {awaitedForEach, wrapPromiseInTimeout} from '@augment-vir/common';
+import {awaitedForEach, getOrSetFromMap, wrapPromiseInTimeout} from '@augment-vir/common';
 import {tracePerfSpan} from 'agent-storm-util';
 import {type AnyDuration} from 'date-vir';
 import {createConnection, type Socket} from 'node:net';
@@ -128,11 +128,14 @@ export async function fetchPaneStatuses(): Promise<StatusEntry[]> {
     const response = await singleShot<StatusResponse>({
         action: DaemonAction.Status,
     });
+    const isSupportedByKind = new Map<StatusEntry['kind'], boolean>();
     /**
      * A daemon started by a release that still had AI terminal tabs reports their panes until
      * {@link killLegacyPanes} kills them.
      */
-    return response.panes.filter((pane) => check.isEnumValue(pane.kind, PaneKind));
+    return response.panes.filter(({kind}) => {
+        return getOrSetFromMap(isSupportedByKind, kind, () => check.isEnumValue(kind, PaneKind));
+    });
 }
 
 /**

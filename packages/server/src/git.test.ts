@@ -14,6 +14,7 @@ import {promisify} from 'node:util';
 import {
     buildPrsByBranch,
     forgetGitInfo,
+    getCurrentBranch,
     getGitInfo,
     getRepoSlug,
     isWorktreeRoot,
@@ -985,8 +986,30 @@ describe(getGitInfo.name, () => {
     });
 });
 
+describe(getCurrentBranch.name, () => {
+    it('returns the shared branch read until it settles', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
+        try {
+            const pending = getCurrentBranch(folder);
+            const concurrent = getCurrentBranch(folder);
+            assert.isNull(await pending);
+            assert.strictEquals(concurrent, pending);
+
+            const fresh = getCurrentBranch(folder);
+            assert.isNull(await fresh);
+            assert.notStrictEquals(fresh, pending);
+        } finally {
+            forgetGitInfo(folder);
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
+
 describe(getRepoSlug.name, () => {
-    it('shares one Git command between simultaneous reads of a checkout', async () => {
+    it('reuses a checkout lookup during and after the Git command', async () => {
         const folder = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
         try {
             await git({
@@ -1009,17 +1032,11 @@ describe(getRepoSlug.name, () => {
                 name: 'project',
             };
             await startPerfTrace(async (trace) => {
-                assert.deepEquals(
-                    await Promise.all([
-                        getRepoSlug(folder),
-                        getRepoSlug(folder),
-                    ]),
-                    [
-                        slug,
-                        slug,
-                    ],
-                );
-                assert.deepEquals(await getRepoSlug(folder), slug);
+                const pending = getRepoSlug(folder);
+                const concurrent = getRepoSlug(folder);
+                assert.deepEquals(await pending, slug);
+                assert.strictEquals(concurrent, pending);
+                assert.strictEquals(getRepoSlug(folder), pending);
                 assert.isLengthExactly(
                     trace.spans.filter(({name}) => name === 'git remote get-url'),
                     1,

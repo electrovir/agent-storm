@@ -1,4 +1,4 @@
-import {type PerfTiming} from '@agent-storm/common';
+import {listSlowestEntries, type PerfTiming} from '@agent-storm/common';
 import {PromiseQueue} from '@augment-vir/common';
 import {convertDuration, getNowInUtcTimezone, toUtcIsoString, type AnyDuration} from 'date-vir';
 import {type FastifyInstance} from 'fastify';
@@ -113,7 +113,13 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
             tracking.windowStartedAt = now;
             tracking.quietWindowCount = isSlow ? 0 : tracking.quietWindowCount + 1;
             const shouldLog = isSlow || tracking.quietWindowCount >= heartbeatWindowCount;
-            const requests = shouldLog ? [...requestTimings.values()] : undefined;
+            const requests = shouldLog
+                ? listSlowestEntries(
+                      requestTimings.values(),
+                      ({totalMilliseconds}) => totalMilliseconds,
+                      listedEntryCount,
+                  )
+                : undefined;
             requestTimings.clear();
             if (!requests) {
                 return;
@@ -125,16 +131,13 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
                 event: 'window',
                 windowMilliseconds,
                 eventLoop,
-                requests: requests
-                    .toSorted((first, second) => second.totalMilliseconds - first.totalMilliseconds)
-                    .slice(0, listedEntryCount)
-                    .map((timing) => {
-                        return {
-                            ...timing,
-                            totalMilliseconds: Math.round(timing.totalMilliseconds),
-                            maxMilliseconds: Math.round(timing.maxMilliseconds),
-                        };
-                    }),
+                requests: requests.map((timing) => {
+                    return {
+                        ...timing,
+                        totalMilliseconds: Math.round(timing.totalMilliseconds),
+                        maxMilliseconds: Math.round(timing.maxMilliseconds),
+                    };
+                }),
                 rssMegabytes: Math.round(memory.rss / 1_000_000),
                 heapUsedMegabytes: Math.round(memory.heapUsed / 1_000_000),
             });

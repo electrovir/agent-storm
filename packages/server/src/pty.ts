@@ -1,6 +1,11 @@
 import {PaneKind, PaneStatus, type FolderInfo, type PaneSessionStatus} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {filterMap, getObjectTypedEntries, getOrSet, mapEnumToObject} from '@augment-vir/common';
+import {
+    getObjectTypedEntries,
+    getOrSet,
+    getOrSetFromMap,
+    mapEnumToObject,
+} from '@augment-vir/common';
 import {type AnyDuration} from 'date-vir';
 import {fetchPaneStatuses} from './daemon/daemon-client.js';
 import {type StatusEntry} from './daemon/protocol.js';
@@ -57,7 +62,12 @@ const cacheState: {
     snapshot: ReturnType<typeof collectPaneStatuses>;
     lastFetchAt: number;
     /** Shared by every caller while the daemon answers, so they don't each ask it. */
-    inFlightRefresh: Promise<void> | undefined;
+    inFlightRefresh:
+        | {
+              result: Promise<void>;
+              snapshotReady: Promise<void> | undefined;
+          }
+        | undefined;
     /** Bumped by {@link invalidatePaneStatuses} so a fetch already in flight can't save stale data. */
     generation: number;
 } = {
@@ -79,17 +89,21 @@ async function refreshStatuses(): Promise<void> {
 }
 
 function startRefresh() {
-    cacheState.inFlightRefresh ||= refreshStatuses().finally(() => {
-        cacheState.inFlightRefresh = undefined;
-    });
+    cacheState.inFlightRefresh ??= {
+        result: refreshStatuses().finally(() => {
+            cacheState.inFlightRefresh = undefined;
+        }),
+        snapshotReady: undefined,
+    };
     return cacheState.inFlightRefresh;
 }
 
-async function waitForPaneStatusSnapshot() {
+async function waitForPaneStatusSnapshot(refresh: Promise<void>) {
     /** The cache can be invalidated after a refresh fills it and before this read resumes. */
-    do {
-        await startRefresh();
-    } while (!cacheState.lastFetchAt);
+    await refresh;
+    while (!cacheState.lastFetchAt) {
+        await startRefresh().result;
+    }
 }
 
 /**
@@ -99,11 +113,16 @@ async function waitForPaneStatusSnapshot() {
  */
 function ensureFresh() {
     if (!cacheState.lastFetchAt) {
-        return waitForPaneStatusSnapshot();
+        const refresh = startRefresh();
+        refresh.snapshotReady ??= waitForPaneStatusSnapshot(refresh.result);
+        return refresh.snapshotReady;
     }
-    if (Date.now() - cacheState.lastFetchAt > cacheTtl.milliseconds) {
+    if (
+        !cacheState.inFlightRefresh &&
+        Date.now() - cacheState.lastFetchAt > cacheTtl.milliseconds
+    ) {
         /** A failed refresh keeps the last snapshot, and the next read tries again. */
-        startRefresh().catch(() => undefined);
+        startRefresh().result.catch(() => undefined);
     }
     return cachedSnapshotReady;
 }
@@ -117,43 +136,64 @@ export function invalidatePaneStatuses(): void {
     cacheState.generation++;
 }
 
+function definePaneStatusLookup<Lookup extends (...args: never[]) => unknown>(lookup: Lookup) {
+    const cachedLookup = Promise.resolve(lookup);
+    const pendingLookups = new WeakMap<Promise<void>, Promise<Lookup>>();
+    return () => {
+        const ready = ensureFresh();
+        /**
+         * `ensureFresh` returns `cachedSnapshotReady` itself exactly when the cached snapshot is
+         * usable as it is, so this path skips the `.then` that costs an extra microtask on every
+         * sidebar poll.
+         */
+        if (ready === cachedSnapshotReady) {
+            return cachedLookup;
+        }
+        const pending = pendingLookups.get(ready);
+        if (pending) {
+            return pending;
+        }
+        const lookupReady = ready.then(() => lookup);
+        pendingLookups.set(ready, lookupReady);
+        return lookupReady;
+    };
+}
+
 /**
  * Returns a lookup over a recent pane status snapshot. The daemon is queried at most once per
  * {@link cacheTtl}. Multiple sessions under the same folder and kind are reduced to one status via
  * {@link statusPriority}.
  */
-export async function getPaneStatusLookup(): Promise<
-    (folder: string, kind: PaneKind) => PaneStatus
-> {
-    await ensureFresh();
-    return (folder, kind) => {
-        return cacheState.snapshot.paneStatusesByFolder.get(folder)?.[kind] ?? PaneStatus.None;
-    };
-}
+export const getPaneStatusLookup = definePaneStatusLookup((folder: string, kind: PaneKind) => {
+    return cacheState.snapshot.paneStatusesByFolder.get(folder)?.[kind] ?? PaneStatus.None;
+});
 
 /**
  * Companion to {@link getPaneStatusLookup} that keeps each session's own status instead of reducing
  * them, so a pane's tabs can be annotated individually. Shares the same snapshot.
  */
-export async function getPaneSessionStatusLookup(): Promise<
-    (folder: string) => ReadonlyArray<PaneSessionStatus>
-> {
-    await ensureFresh();
-    return (folder) => cacheState.snapshot.sessionStatuses[folder] || [];
+export const getPaneSessionStatusLookup = definePaneStatusLookup(
+    (folder: string): ReadonlyArray<PaneSessionStatus> => {
+        return cacheState.snapshot.sessionStatuses[folder] || [];
+    },
+);
+
+function readFolderPaneStatuses(folder: string) {
+    return {
+        panes: {
+            ...(cacheState.snapshot.paneStatusesByFolder.get(folder) ?? emptyPaneStatuses),
+        },
+        sessionStatuses: cacheState.snapshot.sessionStatuses[folder]?.slice() ?? [],
+    };
 }
 
 /** Status fields for a folder response, from the same daemon snapshot. */
-export async function getFolderPaneStatusLookup() {
-    await ensureFresh();
-    return (folder: string) => {
-        return {
-            panes: {
-                ...(cacheState.snapshot.paneStatusesByFolder.get(folder) ?? emptyPaneStatuses),
-            },
-            sessionStatuses: cacheState.snapshot.sessionStatuses[folder]?.slice() ?? [],
-        };
-    };
-}
+export const getFolderPaneStatusLookup = definePaneStatusLookup(readFolderPaneStatuses);
+
+const liveSessionIdsByList = new WeakMap<
+    ReadonlyArray<Readonly<PaneSessionStatus>>,
+    ReadonlyMap<PaneKind, ReadonlyArray<string>>
+>();
 
 /**
  * Session ids the daemon currently holds a PTY for, per folder+kind. Used to reconcile the
@@ -165,13 +205,17 @@ export async function getLivePaneSessionIds(
 ): Promise<ReadonlyArray<string>> {
     await ensureFresh();
     const sessions = cacheState.snapshot.sessionStatuses[folder];
-    return check.isArray(sessions)
-        ? filterMap(
-              sessions,
-              ({sessionId}) => sessionId,
-              (_sessionId, session) => check.strictEquals(session.kind, kind),
-          )
-        : [];
+    if (!check.isArray(sessions)) {
+        return [];
+    }
+    const idsByKind = getOrSetFromMap(liveSessionIdsByList, sessions, () => {
+        const idsBySessionKind = new Map<PaneKind, string[]>();
+        sessions.forEach(({kind: sessionKind, sessionId}) => {
+            getOrSetFromMap(idsBySessionKind, sessionKind, () => []).push(sessionId);
+        });
+        return idsBySessionKind;
+    });
+    return idsByKind.get(kind) || [];
 }
 
 const isPaneStatusLive: Record<PaneStatus, boolean> = {
@@ -185,24 +229,21 @@ const isPaneStatusLive: Record<PaneStatus, boolean> = {
 /** Live panes with a session id, from the same daemon snapshot as the sidebar statuses. */
 export async function getAllLivePaneSessions() {
     await ensureFresh();
-    return getObjectTypedEntries(cacheState.snapshot.sessionStatuses).flatMap(
-        ([
-            folder,
-            statuses,
-        ]) => {
-            return filterMap(
-                statuses,
-                ({kind, sessionId, status}) => {
-                    return isPaneStatusLive[status]
-                        ? {
-                              folder,
-                              kind,
-                              sessionId,
-                          }
-                        : undefined;
-                },
-                check.isDefined,
-            );
-        },
-    );
+    /** Pushes into one list, instead of `flatMap` building and copying an array per folder. */
+    const liveSessions = [];
+    for (const [
+        folder,
+        statuses,
+    ] of getObjectTypedEntries(cacheState.snapshot.sessionStatuses)) {
+        for (const {kind, sessionId, status} of statuses) {
+            if (isPaneStatusLive[status]) {
+                liveSessions.push({
+                    folder,
+                    kind,
+                    sessionId,
+                });
+            }
+        }
+    }
+    return liveSessions;
 }

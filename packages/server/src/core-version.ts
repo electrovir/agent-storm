@@ -29,7 +29,10 @@ const coreVersionCache: {version: Promise<string> | undefined} = {
 };
 
 /** The `@agent-storm/core` version the running app supplies to plugins. */
-export async function readRunningCoreVersion() {
-    coreVersionCache.version ??= readCoreVersion();
-    return await coreVersionCache.version;
+export function readRunningCoreVersion() {
+    coreVersionCache.version ??= readCoreVersion().catch((error: unknown) => {
+        coreVersionCache.version = undefined;
+        throw error;
+    });
+    return coreVersionCache.version;
 }

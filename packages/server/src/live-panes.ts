@@ -235,7 +235,7 @@ async function restorePanes({
 export async function startLivePaneTracking() {
     const state: {
         tracked: ReturnType<typeof trackLivePanes> | undefined;
-        written: ReadonlyArray<Readonly<LivePane>> | undefined;
+        written: ReturnType<typeof trackLivePanes> | undefined;
     } = {
         tracked: undefined,
         written: undefined,
@@ -262,12 +262,14 @@ export async function startLivePaneTracking() {
         });
         state.tracked = tracked;
         if (
-            state.written &&
-            haveSamePaneOrder({
-                first: state.written,
-                second: tracked,
-            })
+            state.written === tracked ||
+            (state.written &&
+                haveSamePaneOrder({
+                    first: state.written,
+                    second: tracked,
+                }))
         ) {
+            state.written = tracked;
             return;
         }
         const panes = toRecordedPanes(tracked);
@@ -281,7 +283,7 @@ export async function startLivePaneTracking() {
                 4,
             ),
         });
-        state.written = panes;
+        state.written = tracked;
     }
     function scheduleNextPass() {
         setTimeout(
