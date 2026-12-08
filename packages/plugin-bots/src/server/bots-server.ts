@@ -27,7 +27,7 @@ import {
     omitObjectKeys,
     shellQuote,
 } from '@augment-vir/common';
-import {writeFileAtomically} from 'agent-storm-util';
+import {assertFolderTrusted, isFolderTrusted, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {rm} from 'node:fs/promises';
@@ -445,7 +445,10 @@ export default definePluginServer({
                     configBotNames: config.botNames,
                     hash: config.hash,
                 };
-                if (readApproval(repo) !== BotConfigApproval.Approved) {
+                if (
+                    readApproval(repo) !== BotConfigApproval.Approved ||
+                    !(await isFolderTrusted(repoPath))
+                ) {
                     return {
                         ...repo,
                         listError: undefined,
@@ -790,6 +793,7 @@ export default definePluginServer({
             trigger,
         }: Readonly<{botId: string; trigger: BotRunTrigger}>) {
             const {repo, bot} = requireBot(botId);
+            await assertFolderTrusted(repo.repoPath);
             if (findActiveRun(botId)) {
                 throw new Error('The bot is already running.');
             }

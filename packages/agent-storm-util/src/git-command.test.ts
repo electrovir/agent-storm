@@ -1,11 +1,20 @@
-// cspell:words commondir gitdir
+// cspell:words commondir fsmonitor gitdir
 
 import {assert} from '@augment-vir/assert';
+import {awaitedForEach} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
+import {chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {packGraphqlParts, parseGhDebugOutput, readGitWorktrees} from './git-command.js';
+import {
+    gitTimeout,
+    packGraphqlParts,
+    parseGhDebugOutput,
+    readFolderGitEnv,
+    readGitWorktrees,
+    readOnlyGitEnv,
+} from './git-command.js';
+import {runCommand} from './run-command.js';
 
 describe(readGitWorktrees.name, () => {
     it('preserves linked checkout paths and their initialization status', async () => {
@@ -57,6 +66,97 @@ describe(readGitWorktrees.name, () => {
     });
 });
 
+describe(readFolderGitEnv.name, () => {
+    it('keeps git status in an untrusted folder from running its fsmonitor and filters', async () => {
+        const root = await mkdtemp(join(await realpath(tmpdir()), 'agent-storm-untrusted-'));
+        const checkout = join(root, 'checkout');
+        const markers = join(root, 'markers');
+        const program = join(root, 'program.sh');
+        async function git(args: ReadonlyArray<string>) {
+            await runCommand('git', args, {
+                cwd: checkout,
+                env: readOnlyGitEnv,
+                timeout: gitTimeout,
+            });
+        }
+        try {
+            await mkdir(markers);
+            await mkdir(checkout);
+            await writeFile(program, `#!/bin/sh\ntouch "${markers}/$$"\nexit 1\n`);
+            await chmod(program, 0o755);
+            await git([
+                'init',
+                '--quiet',
+            ]);
+            await writeFile(join(checkout, 'file.txt'), 'first\n');
+            await git([
+                'add',
+                'file.txt',
+            ]);
+            await awaitedForEach(
+                [
+                    [
+                        'core.fsmonitor',
+                        program,
+                    ],
+                    [
+                        'filter.planted.clean',
+                        program,
+                    ],
+                    [
+                        'filter.planted.process',
+                        program,
+                    ],
+                    [
+                        'filter.planted.required',
+                        'true',
+                    ],
+                ],
+                async ([
+                    key,
+                    value,
+                ]) => {
+                    await git([
+                        'config',
+                        key ?? '',
+                        value ?? '',
+                    ]);
+                },
+            );
+            await writeFile(join(checkout, '.git', 'info', 'attributes'), '* filter=planted\n');
+            /** Same size, so git has to hash the file through its filter to see the change. */
+            await writeFile(join(checkout, 'file.txt'), 'other\n');
+            const {stdout} = await runCommand(
+                'git',
+                [
+                    'status',
+                    '--porcelain',
+                ],
+                {
+                    cwd: checkout,
+                    env: await readFolderGitEnv(checkout),
+                    timeout: gitTimeout,
+                },
+            );
+            assert.deepEquals(
+                {
+                    stdout,
+                    markers: await readdir(markers),
+                },
+                {
+                    stdout: 'AM file.txt\n',
+                    markers: [],
+                },
+            );
+        } finally {
+            await rm(root, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
+
 describe(packGraphqlParts.name, () => {
     it('fills each group up to one point', () => {
         assert.deepEquals(
@@ -66,6 +166,7 @@ describe(packGraphqlParts.name, () => {
                     40,
                     60,
                     9,
+                    1,
                 ],
                 countRequests(part) {
                     return part;
@@ -79,6 +180,7 @@ describe(packGraphqlParts.name, () => {
                 ],
                 [
                     60,
+                    1,
                 ],
             ],
         );

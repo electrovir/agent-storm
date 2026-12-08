@@ -1,12 +1,16 @@
+// cspell:words fsmonitor textconv
+
 import {check} from '@augment-vir/assert';
 import {
     convertByteSize,
     extractErrorMessage,
+    removeDuplicates,
     type AnyByteSize,
     type MaybePromise,
 } from '@augment-vir/common';
 import {type AnyDuration} from 'date-vir';
 import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
+import {isFolderTrusted} from './folder-trust.js';
 import {normalizePath} from './paths.js';
 import {runCommand} from './run-command.js';
 
@@ -33,6 +37,102 @@ export const readOnlyGitEnv = {
     ...process.env,
     GIT_OPTIONAL_LOCKS: '0',
 };
+
+/**
+ * {@link readOnlyGitEnv} for git calls in `folder`. For a folder that isn't trusted, it also turns
+ * off the git settings that run a program during a read: fsmonitor, filter drivers (which
+ * `.git/info/attributes` can apply to every file), the signature check of `log.showSignature`, and
+ * scanning submodules for changes, which would run their own filter drivers. Patch output still
+ * runs diff drivers unless called with `--no-ext-diff --no-textconv`.
+ *
+ * @category Util
+ */
+export async function readFolderGitEnv(folder: string) {
+    if (await isFolderTrusted(folder)) {
+        return readOnlyGitEnv;
+    }
+    const filterDrivers = await runCommand(
+        'git',
+        [
+            'config',
+            '--name-only',
+            '--get-regexp',
+            String.raw`^filter\..+\.(clean|smudge|process)$`,
+        ],
+        {
+            cwd: folder,
+            env: readOnlyGitEnv,
+            timeout: gitTimeout,
+        },
+    ).then(
+        ({stdout}) => {
+            return stdout
+                .split('\n')
+                .filter(Boolean)
+                .map((name) => name.slice('filter.'.length, name.lastIndexOf('.')));
+        },
+        /** Git exits with 1 when no setting matches. */
+        () => [],
+    );
+    /**
+     * A driver can't be unset through the environment. An empty command turns it off, as long as
+     * the driver isn't also marked required.
+     */
+    const overrides = [
+        [
+            'core.fsmonitor',
+            'false',
+        ],
+        [
+            'log.showSignature',
+            'false',
+        ],
+        [
+            'diff.ignoreSubmodules',
+            'dirty',
+        ],
+        ...removeDuplicates(filterDrivers).flatMap((driver) => {
+            return [
+                [
+                    `filter.${driver}.clean`,
+                    '',
+                ],
+                [
+                    `filter.${driver}.smudge`,
+                    '',
+                ],
+                [
+                    `filter.${driver}.process`,
+                    '',
+                ],
+                [
+                    `filter.${driver}.required`,
+                    'false',
+                ],
+            ];
+        }),
+    ];
+    return overrides.reduce<Record<string, string | undefined>>(
+        (
+            env,
+            [
+                key,
+                value,
+            ],
+            index,
+        ) => {
+            return {
+                ...env,
+                [`GIT_CONFIG_KEY_${index}`]: key,
+                [`GIT_CONFIG_VALUE_${index}`]: value,
+            };
+        },
+        {
+            ...readOnlyGitEnv,
+            GIT_CONFIG_COUNT: String(overrides.length),
+        },
+    );
+}
 
 /**
  * Deadline for a git call that isn't expected to take long, including a `fetch`. Generous, because
@@ -93,10 +193,31 @@ export function extractCommandStderr(error: unknown) {
 export async function tryGit(cwd: string, args: ReadonlyArray<string>) {
     const result = await runCommand('git', [...args], {
         cwd,
-        env: readOnlyGitEnv,
+        env: await readFolderGitEnv(cwd),
         timeout: gitTimeout,
     }).catch(() => undefined);
     return result?.stdout;
+}
+
+/**
+ * Reads the next nonempty NUL-delimited record on each call, or `undefined` at the end.
+ *
+ * @category Util
+ */
+export function createNulRecordReader(raw: string) {
+    let offset = 0;
+    return function readRecord() {
+        while (offset < raw.length) {
+            const start = offset;
+            const delimiter = raw.indexOf('\0', start);
+            const end = delimiter < 0 ? raw.length : delimiter;
+            offset = end + 1;
+            if (end > start) {
+                return raw.slice(start, end);
+            }
+        }
+        return undefined;
+    };
 }
 
 /**
@@ -502,28 +623,34 @@ export function packGraphqlParts<Part>({
 }>) {
     return parts
         .toSorted((first, second) => countRequests(second) - countRequests(first))
-        .reduce<Part[][]>((groups, part) => {
-            const groupIndex = groups.findIndex((group) => {
-                return (
-                    group.reduce((total, member) => total + countRequests(member), 0) +
-                        countRequests(part) <=
-                    maxRequestsPerPoint
-                );
-            });
-            return groupIndex < 0
-                ? [
-                      ...groups,
-                      [
+        .reduce<
+            {
+                parts: Part[];
+                requestCount: number;
+            }[]
+        >((groups, part) => {
+            const requestCount = countRequests(part);
+            const groupIndex = groups.findIndex(
+                (group) => group.requestCount + requestCount <= maxRequestsPerPoint,
+            );
+            const group = groups[groupIndex];
+            return group
+                ? groups.with(groupIndex, {
+                      parts: [
+                          ...group.parts,
                           part,
                       ],
-                  ]
-                : groups.map((group, index) => {
-                      return index === groupIndex
-                          ? [
-                                ...group,
-                                part,
-                            ]
-                          : group;
-                  });
-        }, []);
+                      requestCount: group.requestCount + requestCount,
+                  })
+                : [
+                      ...groups,
+                      {
+                          parts: [
+                              part,
+                          ],
+                          requestCount,
+                      },
+                  ];
+        }, [])
+        .map((group) => group.parts);
 }

@@ -10,6 +10,7 @@ import {
     defineAppElement,
     fetchApi,
     settingsCardCss,
+    VirFolderTrust,
     VirSettingsRow,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
@@ -358,8 +359,23 @@ export const VirSettingsFolders = defineAppElement<{
                         ></${ViraInput}>
                     </${VirSettingsRow}>
                 </div>
+                <span class="card-title">Trust</span>
+                <div class="card">
+                    <${VirFolderTrust.assign({
+                        folder: selected.path,
+                        trustedFolder: selected.trustedFolder,
+                    })}></${VirFolderTrust}>
+                </div>
                 <span class="card-title">Settings files</span>
-                <div class="card">${renderSettingsFiles()}</div>
+                <div class="card">
+                    ${selected.trustedFolder
+                        ? renderSettingsFiles()
+                        : html`
+                              <div class="card-hint">
+                                  This folder's settings files apply once it's trusted.
+                              </div>
+                          `}
+                </div>
             `;
         }
 

@@ -3,6 +3,7 @@ export * from './ui/elements/pr-status-ring.book.js';
 export * from './ui/elements/sidebar-menu-styles.js';
 export * from './ui/elements/spin-styles.js';
 export * from './ui/elements/vir-book.element.js';
+export * from './ui/elements/vir-folder-trust.element.js';
 export * from './ui/elements/vir-pane-group.element.js';
 export * from './ui/elements/vir-pane-tab-label.element.js';
 export * from './ui/elements/vir-plugin-settings-form.element.js';

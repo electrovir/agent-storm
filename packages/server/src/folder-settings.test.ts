@@ -10,8 +10,10 @@ import {describe, it} from '@augment-vir/test';
 import {createHash} from 'node:crypto';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {syncBuiltinESMExports} from 'node:module';
+import os, {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {mock} from 'node:test';
 
 /**
  * App state and the PR review folder live in the data folder, which is read when the modules load,
@@ -25,7 +27,11 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {manualReviewSkillDir, runCommand} = await import('agent-storm-util');
+const {manualReviewSkillDir, runCommand, saveFolderTrust} = await import('agent-storm-util');
+await saveFolderTrust({
+    folder: dataDir,
+    isTrusted: true,
+});
 const {loadAppState} = await import('./app-state.js');
 const {readFolderSettingsFiles, readFoldersWithSettingsApproval, saveFolderSettingsApproval} =
     await import('./folder-settings.js');
@@ -55,7 +61,7 @@ async function readSettingsFile({
         /** The normalized `origin` the decision was made in. */
         decisionRemoteUrl: string;
     }>) {
-    const folder = await mkdtemp(join(tmpdir(), 'agent-storm-folder-settings-'));
+    const folder = await mkdtemp(join(dataDir, 'folder-settings-'));
     try {
         await mkdir(join(folder, '.agent-storm'));
         if (origin) {
@@ -374,7 +380,7 @@ describe(readFolderSettingsFiles.name, () => {
         );
     });
     it('runs an approved TS settings file again only once its text changes', async () => {
-        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-folder-settings-'));
+        const folder = await mkdtemp(join(dataDir, 'folder-settings-'));
         try {
             await mkdir(join(folder, '.agent-storm'));
             await writeFile(
@@ -514,12 +520,66 @@ describe(readFolderSettingsFiles.name, () => {
 });
 
 describe(readFoldersWithSettingsApproval.name, () => {
+    it('finds checkout settings when the home directory contains conflicting settings files', async () => {
+        const home = await mkdtemp(join(dataDir, 'settings-home-'));
+        const mockedHome = mock.method(os, 'homedir', () => home);
+        syncBuiltinESMExports();
+        try {
+            const folder = join(home, 'checkout');
+            const homeSettingsDir = join(home, '.agent-storm');
+            const settingsDir = join(folder, '.agent-storm');
+            await Promise.all(
+                [
+                    homeSettingsDir,
+                    settingsDir,
+                ].map((directory) => {
+                    return mkdir(directory, {
+                        recursive: true,
+                    });
+                }),
+            );
+            const settingsPath = join(settingsDir, 'agent-storm.config.ts');
+            await Promise.all([
+                writeFile(join(homeSettingsDir, 'agent-storm.config.ts'), 'export default {};'),
+                writeFile(join(homeSettingsDir, 'agent-storm.config.json'), '{}'),
+                writeFile(settingsPath, 'export default {};'),
+            ]);
+            const files = await readFolderSettingsFiles({
+                folder,
+            });
+            const foldersWithApproval = await readFoldersWithSettingsApproval([
+                {
+                    path: folder,
+                } satisfies Pick<FolderInfo, 'path'> as FolderInfo,
+            ]);
+            assert.deepEquals(
+                {
+                    paths: files.map(({path}) => path),
+                    hasUnapprovedSettings: foldersWithApproval[0]?.hasUnapprovedSettings,
+                },
+                {
+                    paths: [
+                        settingsPath,
+                    ],
+                    hasUnapprovedSettings: true,
+                },
+            );
+        } finally {
+            mockedHome.mock.restore();
+            syncBuiltinESMExports();
+            await rm(home, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
     it('flags folders whose own or inherited settings file needs approval', async () => {
-        const parent = await mkdtemp(join(tmpdir(), 'agent-storm-approval-'));
+        const parent = await mkdtemp(join(dataDir, 'approval-'));
         const reviewCopy = join(manualReviewSkillDir, 'owner', 'repo', '2');
         try {
             const nested = join(parent, 'nested');
-            const unrelated = await mkdtemp(join(tmpdir(), 'agent-storm-approval-'));
+            const unrelated = await mkdtemp(join(dataDir, 'approval-'));
             await Promise.all(
                 [
                     nested,
@@ -549,7 +609,7 @@ describe(readFoldersWithSettingsApproval.name, () => {
                 reviewCopy,
             ];
             try {
-                const results = await readFoldersWithSettingsApproval(
+                const foldersWithApproval = await readFoldersWithSettingsApproval(
                     folders.map((path) => {
                         return {
                             path,
@@ -557,7 +617,7 @@ describe(readFoldersWithSettingsApproval.name, () => {
                     }),
                 );
                 assert.deepEquals(
-                    results.map((result) => result.hasUnapprovedSettings),
+                    foldersWithApproval.map(({hasUnapprovedSettings}) => hasUnapprovedSettings),
                     [
                         true,
                         true,
@@ -586,7 +646,7 @@ describe(readFoldersWithSettingsApproval.name, () => {
 
 describe(saveFolderSettingsApproval.name, () => {
     it('forgets every approved text of the repo when clearing, but not other repos', async () => {
-        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-folder-settings-'));
+        const folder = await mkdtemp(join(dataDir, 'folder-settings-'));
         try {
             const paths = await awaitedBlockingMap(
                 [
