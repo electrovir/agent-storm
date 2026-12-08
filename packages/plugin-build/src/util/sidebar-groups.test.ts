@@ -4,7 +4,7 @@ import {describe, it} from '@augment-vir/test';
 import {convertDuration} from 'date-vir';
 import {AiProvider, RuntimeMode, ThreadOrigin, ThreadStatus, type Thread} from '../build-api.js';
 import {arrangeRepoGroups, moveInManualOrder} from './sidebar-groups.js';
-import {type ThreadRepoGroup} from './thread-timeline.js';
+import {groupThreadsByRepo, type ThreadRepoGroup} from './thread-timeline.js';
 
 function createGroup({
     name,
@@ -32,7 +32,7 @@ function createGroup({
         backgroundTaskCount: 0,
         origin: ThreadOrigin.User,
         userMessageCount: 0,
-        lastUserMessageAt: 0,
+        lastUserMessageAt: updatedAt,
         createdAt: 0,
         updatedAt,
     };
@@ -46,6 +46,7 @@ function createGroup({
                   thread,
               ]
             : [],
+        latestThreadUpdate: threadTitle ? updatedAt : 0,
     };
 }
 
@@ -85,7 +86,7 @@ function arrangedNames(params: Readonly<Omit<Parameters<typeof arrangeRepoGroups
 }
 
 describe(arrangeRepoGroups.name, () => {
-    it('reuses name sorting and refreshes date sorting when folder data changes', () => {
+    it('reuses alphabetical sorting and refreshes date ranking when enabled', () => {
         const params = {
             groups,
             folderInfo: new Map(),
@@ -117,6 +118,7 @@ describe(arrangeRepoGroups.name, () => {
         const dateParams = {
             ...params,
             sorting: SidebarSorting.Date,
+            sortFolders: true,
         };
         const before = arrangeRepoGroups(dateParams);
         const after = arrangeRepoGroups({
@@ -132,6 +134,18 @@ describe(arrangeRepoGroups.name, () => {
                 'alpha',
                 'beta',
             ],
+        );
+        const alphabeticalDateParams = {
+            ...dateParams,
+            sortFolders: false,
+        };
+        const alphabetical = arrangeRepoGroups(alphabeticalDateParams);
+        assert.strictEquals(
+            arrangeRepoGroups({
+                ...alphabeticalDateParams,
+                folderInfo,
+            }),
+            alphabetical,
         );
     });
     it('hides folders without threads or recent use and sorts the rest', () => {
@@ -298,6 +312,60 @@ describe(arrangeRepoGroups.name, () => {
             ],
         );
     });
+    it('breaks equal folder names by activity across all their threads during search', () => {
+        const olderMatch = createGroup({
+            name: 'App',
+            threadTitle: 'Fix parser',
+            updatedAt: 1,
+        });
+        const newerMatch = createGroup({
+            name: 'app',
+            threadTitle: 'Fix parser',
+            updatedAt: 2,
+        });
+        const result = arrangeRepoGroups({
+            groups: groupThreadsByRepo({
+                repos: [
+                    olderMatch.repo,
+                    newerMatch.repo,
+                ],
+                threads: [
+                    ...olderMatch.threads,
+                    ...newerMatch.threads,
+                    {
+                        ...assertWrap.isDefined(olderMatch.threads[0]),
+                        id: 'latest',
+                        title: 'Update docs',
+                        updatedAt: 3,
+                    },
+                ],
+            }),
+            folderInfo: new Map(),
+            repos: [],
+            sorting: SidebarSorting.Name,
+            onlyShowRecent: false,
+            showHidden: true,
+            searchQuery: 'Fix parser',
+        });
+        assert.deepEquals(
+            result.map(({repo, threads}) => {
+                return {
+                    path: repo.path,
+                    titles: threads.map(({title}) => title),
+                };
+            }),
+            [
+                {
+                    path: olderMatch.repo.path,
+                    titles: ['Fix parser'],
+                },
+                {
+                    path: newerMatch.repo.path,
+                    titles: ['Fix parser'],
+                },
+            ],
+        );
+    });
     it('searches by branch name and PR number', () => {
         const folderInfo = new Map([
             [
@@ -337,33 +405,44 @@ describe(arrangeRepoGroups.name, () => {
         ]);
     });
     it('reruns a cached search when folder data changes', () => {
-        function searchPr(folderInfo: Parameters<typeof arrangeRepoGroups>[0]['folderInfo']) {
+        function folderInfoWithPr(prNumber: number) {
+            return new Map([
+                [
+                    '/repos/beta',
+                    {
+                        ...folderInfoShape.default,
+                        path: '/repos/beta',
+                        prUrl: `https://github.com/owner/repo/pull/${prNumber}`,
+                    },
+                ],
+            ]);
+        }
+        function searchPr(
+            folderInfo: Parameters<typeof arrangeRepoGroups>[0]['folderInfo'],
+            searchQuery: string,
+        ) {
             return arrangedNames({
                 folderInfo,
                 repos: [],
                 sorting: SidebarSorting.Name,
                 onlyShowRecent: false,
                 showHidden: false,
-                searchQuery: '#77',
+                searchQuery,
             });
         }
+        const updatedFolderInfo = folderInfoWithPr(88);
         assert.deepEquals(
             [
-                searchPr(new Map()),
-                searchPr(
-                    new Map([
-                        [
-                            '/repos/beta',
-                            {
-                                ...folderInfoShape.default,
-                                path: '/repos/beta',
-                                prUrl: 'https://github.com/owner/repo/pull/77',
-                            },
-                        ],
-                    ]),
-                ),
+                searchPr(new Map(), '#77'),
+                searchPr(folderInfoWithPr(77), '#77'),
+                searchPr(updatedFolderInfo, '#77'),
+                searchPr(updatedFolderInfo, '#88'),
             ],
             [
+                [],
+                [
+                    'beta',
+                ],
                 [],
                 [
                     'beta',
@@ -396,26 +475,42 @@ describe(arrangeRepoGroups.name, () => {
             }),
         );
     });
-    it('sorts folders by name with folders lacking threads last', () => {
+    it('sorts folders by name unless folder sorting is on', () => {
+        const params = {
+            folderInfo: new Map(),
+            repos: [],
+            sorting: SidebarSorting.Activity,
+            onlyShowRecent: false,
+            showHidden: false,
+            searchQuery: '',
+        };
         assert.deepEquals(
-            arrangedNames({
-                folderInfo: new Map(),
-                repos: [],
-                sorting: SidebarSorting.Activity,
-                onlyShowRecent: false,
-                showHidden: false,
-                searchQuery: '',
-            }),
             [
-                'alpha',
-                'beta',
-                'gamma',
-                'echo',
-                'hotel',
+                arrangedNames(params),
+                arrangedNames({
+                    ...params,
+                    sortFolders: true,
+                }),
+            ],
+            [
+                [
+                    'alpha',
+                    'beta',
+                    'echo',
+                    'gamma',
+                    'hotel',
+                ],
+                [
+                    'gamma',
+                    'alpha',
+                    'beta',
+                    'echo',
+                    'hotel',
+                ],
             ],
         );
     });
-    it('sorts threads by status ring within alphabetical folders', () => {
+    it('sorts threads by status ring, and folders by their best ring when folder sorting is on', () => {
         const alpha = createGroup({
             name: 'alpha',
             threadTitle: 'Approved',
@@ -433,11 +528,15 @@ describe(arrangeRepoGroups.name, () => {
                 cwd: `/worktrees/${prStatus}`,
             };
         });
-        const arranged = arrangeRepoGroups({
+        const params = {
             groups: [
-                ...groups.filter((group) => group.repo.name !== 'alpha'),
+                ...groups.filter((group) => group.repo.name !== 'beta'),
                 {
                     ...alpha,
+                    repo: {
+                        path: '/repos/beta',
+                        name: 'beta',
+                    },
                     threads,
                 },
             ],
@@ -460,44 +559,59 @@ describe(arrangeRepoGroups.name, () => {
             onlyShowRecent: false,
             showHidden: false,
             searchQuery: '',
-        });
+        };
         assert.deepEquals(
-            arranged.map((group) => {
-                return {
-                    name: group.repo.name,
-                    threadIds: group.threads.map((thread) => thread.id),
-                };
-            }),
-            [
-                {
-                    name: 'alpha',
-                    threadIds: [
-                        `thread-${PrStatus.Merged}`,
-                        `thread-${PrStatus.ChecksFailed}`,
-                        `thread-${PrStatus.Approved}`,
-                    ],
-                },
-                {
-                    name: 'beta',
-                    threadIds: [
-                        'beta',
-                    ],
-                },
-                {
-                    name: 'gamma',
-                    threadIds: [
-                        'gamma',
-                    ],
-                },
-                {
-                    name: 'echo',
-                    threadIds: [],
-                },
-                {
-                    name: 'hotel',
-                    threadIds: [],
-                },
-            ],
+            {
+                threadIdsByFolder: arrangeRepoGroups(params).map((group) => {
+                    return {
+                        name: group.repo.name,
+                        threadIds: group.threads.map((thread) => thread.id),
+                    };
+                }),
+                sortedFolderNames: arrangeRepoGroups({
+                    ...params,
+                    sortFolders: true,
+                }).map((group) => group.repo.name),
+            },
+            {
+                threadIdsByFolder: [
+                    {
+                        name: 'alpha',
+                        threadIds: [
+                            'alpha',
+                        ],
+                    },
+                    {
+                        name: 'beta',
+                        threadIds: [
+                            `thread-${PrStatus.Merged}`,
+                            `thread-${PrStatus.ChecksFailed}`,
+                            `thread-${PrStatus.Approved}`,
+                        ],
+                    },
+                    {
+                        name: 'echo',
+                        threadIds: [],
+                    },
+                    {
+                        name: 'gamma',
+                        threadIds: [
+                            'gamma',
+                        ],
+                    },
+                    {
+                        name: 'hotel',
+                        threadIds: [],
+                    },
+                ],
+                sortedFolderNames: [
+                    'beta',
+                    'alpha',
+                    'echo',
+                    'gamma',
+                    'hotel',
+                ],
+            },
         );
     });
     it('sorts manually with unlisted folders last and unlisted threads first', () => {
@@ -516,17 +630,19 @@ describe(arrangeRepoGroups.name, () => {
                 id,
             };
         });
-        const arranged = arrangeRepoGroups({
+        const alphaWithThreads = {
+            ...alpha,
+            threads,
+        };
+        const params = {
             groups: [
                 ...groups.filter((group) => group.repo.name !== 'alpha'),
-                {
-                    ...alpha,
-                    threads,
-                },
+                alphaWithThreads,
             ],
             folderInfo: new Map(),
             repos: [],
             sorting: SidebarSorting.Manual,
+            sortFolders: true,
             folderOrder: [
                 '/repos/gamma',
                 '/repos/alpha',
@@ -539,7 +655,18 @@ describe(arrangeRepoGroups.name, () => {
             onlyShowRecent: false,
             showHidden: false,
             searchQuery: '',
-        });
+        };
+        const arranged = arrangeRepoGroups(params);
+        assert.strictEquals(
+            arrangeRepoGroups({
+                ...params,
+                threadOrder: [
+                    'second',
+                    'first',
+                ],
+            })[1],
+            alphaWithThreads,
+        );
         assert.deepEquals(
             {
                 names: arranged.map((group) => group.repo.name),
@@ -620,6 +747,38 @@ describe(moveInManualOrder.name, () => {
                 'hidden',
                 'second',
                 'first',
+            ],
+        );
+    });
+    it('uses only the last saved slot for each id when dropping a row', () => {
+        assert.deepEquals(
+            moveInManualOrder({
+                order: [
+                    'first',
+                    'hidden',
+                    'first',
+                    'second',
+                    'other-hidden',
+                    'hidden',
+                ],
+                existing: [
+                    'first',
+                    'second',
+                    'other-hidden',
+                    'hidden',
+                ],
+                shown: [
+                    'first',
+                    'second',
+                ],
+                moved: 'second',
+                insertIndex: 0,
+            }),
+            [
+                'second',
+                'first',
+                'other-hidden',
+                'hidden',
             ],
         );
     });

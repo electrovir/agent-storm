@@ -23,6 +23,8 @@ type RepoGroupSortParams = RepoGroupSortInputs &
     Readonly<{
         groups: ReadonlyArray<ThreadRepoGroup>;
         sorting: SidebarSorting;
+        /** Without it, folders are listed by name and only their threads follow `sorting`. */
+        sortFolders: boolean;
     }>;
 
 type RepoGroupSort<InputKey extends keyof RepoGroupSortInputs = keyof RepoGroupSortInputs> =
@@ -31,6 +33,7 @@ type RepoGroupSort<InputKey extends keyof RepoGroupSortInputs = keyof RepoGroupS
             groupSortKey: (
                 group: Readonly<ThreadRepoGroup>,
                 inputs: Pick<RepoGroupSortInputs, NoInfer<InputKey>>,
+                highestThreadSortKey: number | undefined,
             ) => number;
             threadSortKey: (
                 thread: Readonly<Thread>,
@@ -57,7 +60,7 @@ const visibleGroupsByList = new WeakMap<
 
 const sortedGroupsByList = new WeakMap<
     RepoGroupSortParams['groups'],
-    Pick<RepoGroupSortParams, 'groups' | 'sorting'> &
+    Pick<RepoGroupSortParams, 'groups' | 'sorting' | 'sortFolders'> &
         Readonly<PartialWithUndefined<RepoGroupSortInputs>> &
         Readonly<{sortedGroups: ReturnType<typeof sortRepoGroups>}>
 >();
@@ -70,6 +73,7 @@ const searchMatchesByList = new WeakMap<
         groups: ReadonlyArray<ThreadRepoGroup>;
     }>
 >();
+const prSearchTextByFolder = new WeakMap<Readonly<FolderInfo>, string>();
 
 const emptyOrder: ReadonlyArray<string> = [];
 const orderIndexesByList = new WeakMap<ReadonlyArray<string>, ReadonlyMap<string, number>>();
@@ -82,19 +86,26 @@ const reposByPathCache = new WeakMap<
     ReadonlyMap<SavedRepo['path'], Readonly<SavedRepo>>
 >();
 
-/** `item`'s index in `order`, or -1 when `order` doesn't list it. */
-function findOrderIndex({order, item}: Readonly<{order: ReadonlyArray<string>; item: string}>) {
-    const indexes = getOrSetFromMap(orderIndexesByList, order, () => {
-        return new Map(
-            order.map((entry, index) => {
-                return [
-                    entry,
-                    index,
-                ];
-            }),
-        );
+export function getSavedReposByPath(repos: RepoGroupVisibilityParams['repos']) {
+    return getOrSetFromMap(reposByPathCache, repos, () => {
+        const firstRepoByPath = new Map<SavedRepo['path'], Readonly<SavedRepo>>();
+        repos.forEach((repo) => {
+            if (!firstRepoByPath.has(repo.path)) {
+                firstRepoByPath.set(repo.path, repo);
+            }
+        });
+        return firstRepoByPath;
     });
-    return indexes.get(item) ?? -1;
+}
+
+function getOrderIndexes(order: ReadonlyArray<string>) {
+    return getOrSetFromMap(orderIndexesByList, order, () => {
+        const indexes = new Map<string, number>();
+        order.forEach((entry, index) => {
+            indexes.set(entry, index);
+        });
+        return indexes;
+    });
 }
 
 function defineRepoGroupSort<const InputKey extends keyof RepoGroupSortInputs>(
@@ -103,11 +114,18 @@ function defineRepoGroupSort<const InputKey extends keyof RepoGroupSortInputs>(
     return definition;
 }
 
-function groupHasThreadsSortKey(group: Readonly<ThreadRepoGroup>) {
-    return group.threads.length ? 1 : 0;
+function getThreadRingRank(
+    thread: Readonly<Thread> | undefined,
+    folderInfo: RepoGroupSortInputs['folderInfo'],
+) {
+    const folder = thread && folderInfo.get(thread.cwd);
+    return folder ? getPrRingRank(folder) : -1;
 }
 
-/** Larger keys come first. Group ties use the repo name. Thread ties keep their order. */
+/**
+ * Larger keys come first. Group ties use the repo name, then latest activity. Thread ties keep
+ * their order.
+ */
 const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
     [SidebarSorting.Name]: defineRepoGroupSort({
         inputKeys: [],
@@ -122,17 +140,21 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
     }),
     [SidebarSorting.Activity]: defineRepoGroupSort({
         inputKeys: [],
-        groupSortKey: groupHasThreadsSortKey,
+        groupSortKey(group) {
+            return group.threads[0]?.lastUserMessageAt ?? 0;
+        },
     }),
     [SidebarSorting.Status]: defineRepoGroupSort({
         inputKeys: [
             'folderInfo',
         ],
-        groupSortKey: groupHasThreadsSortKey,
+        /** A folder ranks as its highest-ranked thread. */
+        groupSortKey(group, {folderInfo}, highestThreadSortKey) {
+            return highestThreadSortKey ?? getThreadRingRank(group.threads[0], folderInfo);
+        },
         /** The ring a thread row shows is its working folder's. */
         threadSortKey(thread, {folderInfo}) {
-            const folder = folderInfo.get(thread.cwd);
-            return folder ? getPrRingRank(folder) : -1;
+            return getThreadRingRank(thread, folderInfo);
         },
     }),
     [SidebarSorting.Manual]: defineRepoGroupSort({
@@ -142,31 +164,16 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
         ],
         /** Folders added since the last drag go last. */
         groupSortKey(group, {folderOrder}) {
-            const index = findOrderIndex({
-                order: folderOrder,
-                item: group.repo.path,
-            });
-            return index < 0 ? -folderOrder.length : -index;
+            const index = getOrderIndexes(folderOrder).get(group.repo.path);
+            return index == undefined ? -folderOrder.length : -index;
         },
         /** A thread started since the last drag goes first, so it's where a new thread is expected. */
         threadSortKey(thread, {threadOrder}) {
-            const index = findOrderIndex({
-                order: threadOrder,
-                item: thread.id,
-            });
-            return index < 0 ? 0 : -1 - index;
+            const index = getOrderIndexes(threadOrder).get(thread.id);
+            return index == undefined ? 0 : -1 - index;
         },
     }),
 };
-
-/** A folder's searchable text besides its name: its branch, and its PR as `#123`. */
-function getFolderSearchTexts(folder: Readonly<FolderInfo> | undefined) {
-    const prNumber = folder?.prUrl?.match(/\/pull\/(\d+)/)?.[1];
-    return [
-        folder?.branch,
-        prNumber ? `#${prNumber}` : undefined,
-    ];
-}
 
 /**
  * Keeps whole folders whose name, branch, or PR number matches, and otherwise the threads whose
@@ -186,26 +193,37 @@ function filterBySearch(
     }
     const candidates =
         reusableSearch && needle.includes(reusableSearch.needle) ? reusableSearch.groups : groups;
-    function matchesNeedle(texts: ReadonlyArray<string | null | undefined>) {
-        return texts.some((text) => !!text && text.toLowerCase().includes(needle));
+    const folderMatchesByPath = new Map<string, boolean>();
+    function matchesNeedle(text: string | null | undefined) {
+        return !!text && text.toLowerCase().includes(needle);
+    }
+    function folderMatchesNeedle(path: string) {
+        return getOrSetFromMap(folderMatchesByPath, path, () => {
+            const folder = folderInfo.get(path);
+            if (!folder) {
+                return false;
+            } else if (matchesNeedle(folder.branch)) {
+                return true;
+            } else {
+                return getOrSetFromMap(prSearchTextByFolder, folder, () => {
+                    const prNumber = folder.prUrl?.match(/\/pull\/(\d+)/)?.[1];
+                    return prNumber ? `#${prNumber}` : '';
+                }).includes(needle);
+            }
+        });
     }
     const matches = filterMap(
         candidates,
         (group) => {
-            if (
-                matchesNeedle([
-                    group.repo.name,
-                    ...getFolderSearchTexts(folderInfo.get(group.repo.path)),
-                ])
-            ) {
+            if (matchesNeedle(group.repo.name) || folderMatchesNeedle(group.repo.path)) {
                 return group;
             }
             const threads = group.threads.filter((thread) => {
-                return matchesNeedle([
-                    thread.title,
-                    thread.worktreeBranch,
-                    ...getFolderSearchTexts(folderInfo.get(thread.cwd)),
-                ]);
+                return (
+                    matchesNeedle(thread.title) ||
+                    matchesNeedle(thread.worktreeBranch) ||
+                    (thread.cwd !== group.repo.path && folderMatchesNeedle(thread.cwd))
+                );
             });
             if (!threads.length) {
                 return undefined;
@@ -264,15 +282,7 @@ function filterByVisibility({
     ) {
         return cachedVisibility.groups;
     }
-    const reposByPath = getOrSetFromMap(reposByPathCache, repos, () => {
-        const firstRepoByPath = new Map<SavedRepo['path'], Readonly<SavedRepo>>();
-        repos.forEach((repo) => {
-            if (!firstRepoByPath.has(repo.path)) {
-                firstRepoByPath.set(repo.path, repo);
-            }
-        });
-        return firstRepoByPath;
-    });
+    const reposByPath = getSavedReposByPath(repos);
     let nextExpiryCutoffMs = Infinity;
     const shownGroups = groups.filter((group) => {
         const repo = reposByPath.get(group.repo.path);
@@ -309,6 +319,7 @@ export function arrangeRepoGroups({
     folderInfo,
     repos,
     sorting,
+    sortFolders,
     folderOrder,
     threadOrder,
     onlyShowRecent,
@@ -320,7 +331,9 @@ export function arrangeRepoGroups({
         {
             sorting: SidebarSorting | undefined;
             searchQuery: string;
-        } & PartialWithUndefined<Pick<RepoGroupSortParams, 'folderOrder' | 'threadOrder'>>
+        } & PartialWithUndefined<
+            Pick<RepoGroupSortParams, 'sortFolders' | 'folderOrder' | 'threadOrder'>
+        >
     >) {
     const trimmedQuery = searchQuery.trim();
     const shownGroups = trimmedQuery
@@ -334,14 +347,17 @@ export function arrangeRepoGroups({
     const sortParams = {
         groups: shownGroups,
         sorting: sorting ?? SidebarSorting.Name,
+        sortFolders: !!sortFolders,
         folderInfo,
         folderOrder: folderOrder || emptyOrder,
         threadOrder: threadOrder || emptyOrder,
     };
-    const {inputKeys} = repoGroupSorts[sortParams.sorting];
+    const {inputKeys: sortInputKeys, threadSortKey} = repoGroupSorts[sortParams.sorting];
+    const inputKeys = sortParams.sortFolders || threadSortKey ? sortInputKeys : [];
     const cachedSort = sortedGroupsByList.get(groups);
     if (
         cachedSort?.sorting === sortParams.sorting &&
+        cachedSort.sortFolders === sortParams.sortFolders &&
         inputKeys.every((key) => cachedSort[key] === sortParams[key]) &&
         (cachedSort.groups === shownGroups ||
             (cachedSort.groups.length === shownGroups.length &&
@@ -353,44 +369,64 @@ export function arrangeRepoGroups({
     sortedGroupsByList.set(groups, {
         groups: shownGroups,
         sorting: sortParams.sorting,
+        sortFolders: sortParams.sortFolders,
         ...pickObjectKeys(sortParams, inputKeys),
         sortedGroups,
     });
     return sortedGroups;
 }
 
-function sortRepoGroups({groups, sorting, ...inputs}: RepoGroupSortParams) {
-    const {groupSortKey, threadSortKey} = repoGroupSorts[sorting];
+/** Typed through `toSorted` because a plain signature with two same-typed parameters fails lint. */
+const compareRepoGroups: NonNullable<
+    Parameters<ReadonlyArray<Readonly<ThreadRepoGroup>>['toSorted']>[0]
+> = function compareRepoGroups(first, second) {
+    return (
+        repoNameCollator.compare(first.repo.name, second.repo.name) ||
+        second.latestThreadUpdate - first.latestThreadUpdate
+    );
+};
+
+function sortRepoGroups({groups, sorting, sortFolders, ...inputs}: RepoGroupSortParams) {
+    const {threadSortKey} = repoGroupSorts[sorting];
+    const groupSortKey = sortFolders ? repoGroupSorts[sorting].groupSortKey : undefined;
     if (!groupSortKey && !threadSortKey) {
-        return groups.toSorted((first, second) => {
-            return repoNameCollator.compare(first.repo.name, second.repo.name);
-        });
+        return groups.toSorted(compareRepoGroups);
     }
     return groups
         .map((group) => {
+            const rankedThreads =
+                threadSortKey && group.threads.length > 1
+                    ? group.threads.map((thread) => {
+                          return {
+                              thread,
+                              sortKey: threadSortKey(thread, inputs),
+                          };
+                      })
+                    : undefined;
+            /**
+             * Threads already in the order the sort below produces skip it and keep their group as
+             * is.
+             */
+            const threadsToSort = rankedThreads?.some(({sortKey}, index) => {
+                return sortKey > (rankedThreads[index - 1]?.sortKey ?? Infinity);
+            })
+                ? rankedThreads
+                : undefined;
+            if (threadsToSort) {
+                threadsToSort.sort((first, second) => second.sortKey - first.sortKey);
+            }
             return {
-                group: threadSortKey
+                group: threadsToSort
                     ? {
                           ...group,
-                          threads: group.threads
-                              .map((thread) => {
-                                  return {
-                                      thread,
-                                      sortKey: threadSortKey(thread, inputs),
-                                  };
-                              })
-                              .toSorted((first, second) => second.sortKey - first.sortKey)
-                              .map(({thread}) => thread),
+                          threads: threadsToSort.map(({thread}) => thread),
                       }
                     : group,
-                sortKey: groupSortKey?.(group, inputs) ?? 0,
+                sortKey: groupSortKey?.(group, inputs, rankedThreads?.[0]?.sortKey) ?? 0,
             };
         })
-        .toSorted((first, second) => {
-            return (
-                second.sortKey - first.sortKey ||
-                repoNameCollator.compare(first.group.repo.name, second.group.repo.name)
-            );
+        .sort((first, second) => {
+            return second.sortKey - first.sortKey || compareRepoGroups(first.group, second.group);
         })
         .map(({group}) => group);
 }
@@ -420,9 +456,10 @@ export function moveInManualOrder({
     const existingIds = new Set(existing);
     const reorderedIds = new Set(reordered);
     const refills = reordered.values();
+    const orderIndexes = getOrderIndexes(order);
     return [
         ...order
-            .filter((item) => existingIds.has(item))
+            .filter((item, index) => existingIds.has(item) && orderIndexes.get(item) === index)
             .map((item) => {
                 return reorderedIds.has(item) ? assertWrap.isDefined(refills.next().value) : item;
             }),

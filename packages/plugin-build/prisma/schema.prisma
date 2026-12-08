@@ -159,6 +159,7 @@ model ThreadItem {
   @@unique([threadId, providerItemId])
   @@index([threadId, order])
   @@index([kind, threadId])
+  @@index([status])
 }
 
 model ApprovalRequest {

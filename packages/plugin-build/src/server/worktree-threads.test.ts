@@ -44,9 +44,16 @@ describe(findUnthreadedWorktrees.name, () => {
                         branch: path === folderPaths.detached ? undefined : 'some-branch',
                     };
                 }),
-                threadFolders: [
-                    folderPaths.threaded,
-                ],
+                findFoldersWithSidebarThreads(paths) {
+                    assert.deepEquals(paths, [
+                        folderPaths.unthreaded,
+                        folderPaths.threaded,
+                        folderPaths.clone,
+                    ]);
+                    return new Set([
+                        folderPaths.threaded,
+                    ]);
+                },
             });
 
             assert.deepEquals(
@@ -73,7 +80,10 @@ describe(findUnthreadedWorktrees.name, () => {
                         branch: 'main',
                     },
                 ],
-                threadFolders: [],
+                findFoldersWithSidebarThreads(paths) {
+                    assert.isLengthExactly(paths, 0);
+                    return new Set<string>();
+                },
             }),
             [],
         );

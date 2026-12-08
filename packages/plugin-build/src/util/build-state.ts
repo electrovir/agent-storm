@@ -52,13 +52,6 @@ export function createBuildState() {
         paneThreads: new Observable<ReadonlyArray<Readonly<Thread>>>({
             defaultValue: [],
         }),
-        /**
-         * Repo path → epoch milliseconds of its latest thread activity, archived threads included,
-         * so archiving a thread doesn't move its repo in the sidebar's activity sort.
-         */
-        repoActivityAtMs: new Observable<ReadonlyMap<string, number>>({
-            defaultValue: new Map(),
-        }),
         /** Whether the sidebar shows the folders the user hid. */
         showHiddenRepos: new Observable<boolean>({
             defaultValue: false,
@@ -237,36 +230,40 @@ function mergeThreadChanges({
     if (!changedThreadIds.size) {
         return snapshot;
     }
-    const snapshotIds = new Set(snapshot.map(({id}) => id));
-    const changedThreads = current.filter(({id}) => changedThreadIds.has(id));
-    const changedById = new Map(
-        changedThreads.map((thread) => {
-            return [
-                thread.id,
-                thread,
-            ];
-        }),
+    const changedThreads: Readonly<Thread>[] = [];
+    const changedById = new Map<Thread['id'], Readonly<Thread>>();
+    current.forEach((thread) => {
+        if (changedThreadIds.has(thread.id)) {
+            changedThreads.push(thread);
+            changedById.set(thread.id, thread);
+        }
+    });
+    const newThreadIds = new Set(changedById.keys());
+    const mergedSnapshot = filterMap(
+        snapshot,
+        (thread) => {
+            if (!changedThreadIds.has(thread.id)) {
+                return thread;
+            }
+            newThreadIds.delete(thread.id);
+            return changedById.get(thread.id);
+        },
+        check.isDefined,
     );
-    return [
-        ...changedThreads.filter(({id}) => !snapshotIds.has(id)),
-        ...filterMap(
-            snapshot,
-            (thread) => (changedThreadIds.has(thread.id) ? changedById.get(thread.id) : thread),
-            check.isDefined,
-        ),
-    ];
+    return newThreadIds.size
+        ? [
+              ...changedThreads.filter(({id}) => newThreadIds.has(id)),
+              ...mergedSnapshot,
+          ]
+        : mergedSnapshot;
 }
 
 /** Loads the active thread lists, keeping changes received while the request is in flight. */
 export async function loadThreads(state: Readonly<BuildState>) {
     const changedThreadIds = new Set<string>();
-    const activityBeforeLoad = state.repoActivityAtMs.value;
     pendingThreadLoads.set(state, changedThreadIds);
     try {
-        const {threads, sideChats, paneThreads, repoActivity} = await buildClient.call(
-            'listThreads',
-            {},
-        );
+        const {threads, sideChats, paneThreads} = await buildClient.call('listThreads', {});
         if (pendingThreadLoads.get(state) !== changedThreadIds) {
             return;
         }
@@ -291,32 +288,6 @@ export async function loadThreads(state: Readonly<BuildState>) {
                 changedThreadIds,
             }),
         );
-        const loadedActivity = new Map(
-            repoActivity.map(({repoPath, updatedAt}) => {
-                return [
-                    repoPath,
-                    updatedAt,
-                ];
-            }),
-        );
-        state.repoActivityAtMs.setValue(
-            state.repoActivityAtMs.value === activityBeforeLoad
-                ? loadedActivity
-                : new Map([
-                      ...loadedActivity,
-                      ...[...state.repoActivityAtMs.value].filter(
-                          ([
-                              repoPath,
-                              updatedAt,
-                          ]) => {
-                              return (
-                                  updatedAt !== activityBeforeLoad.get(repoPath) &&
-                                  updatedAt > (loadedActivity.get(repoPath) ?? 0)
-                              );
-                          },
-                      ),
-                  ]),
-        );
         state.loadError.setValue(undefined);
         state.hasLoadedInitialThreads.setValue(true);
     } catch (error) {
@@ -340,20 +311,6 @@ export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread
               ? state.threads
               : state.paneThreads;
     threadGroup.setValue(upsertThread(threadGroup.value || [], thread));
-    if (
-        threadGroup === state.threads &&
-        thread.updatedAt > (state.repoActivityAtMs.value.get(thread.repoPath) || 0)
-    ) {
-        state.repoActivityAtMs.setValue(
-            new Map([
-                ...state.repoActivityAtMs.value,
-                [
-                    thread.repoPath,
-                    thread.updatedAt,
-                ],
-            ]),
-        );
-    }
 }
 
 /** Skips re-indexing a thread list by id on every lookup while the same list is current. */
@@ -392,7 +349,7 @@ export function findBuildRedirect({
         firstSubPath !== newThreadSubPath &&
         state.hasLoadedInitialThreads.value &&
         !findStateThread(state, firstSubPath);
-    return subPaths.length > 1 ||
+    return subPaths.length > 2 ||
         (firstSubPath === newThreadSubPath && !state.draftRepoPath.value) ||
         isUnknownThread
         ? []
@@ -413,17 +370,16 @@ export function findActiveThread(
 /** Drops one thread from the state's list, such as one archived or one that failed to create. */
 export function removeThread(state: Readonly<BuildState>, threadId: string) {
     pendingThreadLoads.get(state)?.add(threadId);
-    state.threads.setValue(state.threads.value?.filter((thread) => thread.id !== threadId));
-    if (state.sideChats.value.some((sideChat) => sideChat.id === threadId)) {
-        state.sideChats.setValue(
-            state.sideChats.value.filter((sideChat) => sideChat.id !== threadId),
-        );
-    }
-    if (state.paneThreads.value.some((paneThread) => paneThread.id === threadId)) {
-        state.paneThreads.setValue(
-            state.paneThreads.value.filter((paneThread) => paneThread.id !== threadId),
-        );
-    }
+    [
+        state.threads,
+        state.sideChats,
+        state.paneThreads,
+    ].forEach((threadList) => {
+        const threads = threadList.value;
+        if (threads?.some((thread) => thread.id === threadId)) {
+            threadList.setValue(threads.filter((thread) => thread.id !== threadId));
+        }
+    });
 }
 
 /** Loads the thread list and keeps it current from the server's events. Returns the remover. */
@@ -457,34 +413,38 @@ const threadReposByFolderData = new WeakMap<
 
 /** The checkouts the sidebar lists: every top-level folder in the app's folder list. */
 export function findThreadRepos({folderData}: Readonly<Pick<AppContext, 'folderData'>>) {
+    const folderInfo = folderData.value.folderInfo;
     const cached = threadReposByFolderData.get(folderData);
-    if (cached?.folderInfo === folderData.value.folderInfo) {
+    if (cached?.folderInfo === folderInfo) {
         return cached.repos;
     }
-    const listedRepos = [
-        ...folderData.value.folderInfo.values(),
-    ]
-        .filter((folder) => !folder.parentRepoPath)
-        .map((folder): ThreadRepo => {
-            return {
-                path: folder.path,
-                name: folder.name || findPathName(folder.path),
-            };
-        });
+    const listedRepos: ThreadRepo[] = [];
+    for (const folder of folderInfo.values()) {
+        if (folder.parentRepoPath) {
+            continue;
+        }
+        const name = folder.name || findPathName(folder.path);
+        const previousRepo = cached?.repos[listedRepos.length];
+        listedRepos.push(
+            previousRepo?.path === folder.path && previousRepo.name === name
+                ? previousRepo
+                : {
+                      path: folder.path,
+                      name,
+                  },
+        );
+    }
     /**
      * The sidebar keys its group cache on this array, so it stays the same one while paths and
      * names are unchanged.
      */
     const repos =
         cached?.repos.length === listedRepos.length &&
-        listedRepos.every((repo, index) => {
-            const previousRepo = cached.repos[index];
-            return previousRepo?.path === repo.path && previousRepo.name === repo.name;
-        })
+        listedRepos.every((repo, index) => repo === cached.repos[index])
             ? cached.repos
             : listedRepos;
     threadReposByFolderData.set(folderData, {
-        folderInfo: folderData.value.folderInfo,
+        folderInfo,
         repos,
     });
     return repos;

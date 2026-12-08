@@ -5,6 +5,7 @@ import {
     PaneKind,
     type PluginThreadsTarget,
     type PluginThreadTarget,
+    sidebarThreadOrigins,
     ViewerFileStatus,
 } from '@agent-storm/common';
 // cspell:words unarchive unarchived unarchives unarchiving unpushed
@@ -28,16 +29,20 @@ import {
     extractErrorMessage,
     getEnumValues,
     log,
+    mapObjectValues,
     type MaybePromise,
     omitObjectKeys,
     type PartialWithUndefined,
     removeDuplicates,
     retry,
+    wrapInTry,
     wrapPromiseInTimeout,
 } from '@augment-vir/common';
 import {
+    assertFolderTrusted,
     gitTimeout,
     hasErrorCode,
+    isFolderTrusted,
     normalizePath,
     readGitWorktrees,
     runCommand,
@@ -102,7 +107,7 @@ import {
     resolveThreadModelDefault,
 } from '../util/model-default-settings.js';
 import {claudePluginName} from './agent-storm-skills.js';
-import {findToolCallerOwner, startAgentToolServer} from './agent-tool-server.js';
+import {startAgentToolServer} from './agent-tool-server.js';
 import {agentToolInstructions, agentTools} from './agent-tools.js';
 import {removeAntigravityPlanHome, runAntigravityPlanSignIn} from './antigravity-plan-login.js';
 import {
@@ -263,6 +268,8 @@ export default definePluginServer({
             host: {
                 listFolders: host.listFolders,
                 loadSettings: host.loadSettings,
+                findRequestUser: host.findRequestUser,
+                runAsOwner: host.runAsOwner,
             },
         });
         const threadNotifier = createThreadNotifier({
@@ -690,8 +697,8 @@ export default definePluginServer({
         }
 
         /**
-         * Reading the usage of a saved plan login spends nothing of its plan, so each one is kept
-         * current without waiting for a thread or window to ask.
+         * Reading the usage of a saved plan login spends nothing of its plan, so each enabled one
+         * is kept current without waiting for a thread or window to ask.
          */
         async function readFreePlanLimits() {
             const authMethods = await authMethodStore.list().catch(
@@ -700,7 +707,7 @@ export default definePluginServer({
             );
             await Promise.all(
                 authMethods
-                    .filter(({kind}) => savedPlanLimitReaders[kind])
+                    .filter(({kind, isDisabled}) => savedPlanLimitReaders[kind] && !isDisabled)
                     .map(async ({id}) => {
                         await readPlanLoginLimits(id, {
                             minutes: 4,
@@ -1101,7 +1108,7 @@ export default definePluginServer({
             });
             if (
                 !remaining.length &&
-                (await store.findThread(pending.threadId)).status === ThreadStatus.NeedsApproval
+                (await store.readThreadStatus(pending.threadId)) === ThreadStatus.NeedsApproval
             ) {
                 await store.updateThread(pending.threadId, {
                     status: ThreadStatus.Running,
@@ -1297,7 +1304,7 @@ export default definePluginServer({
                     }
                     sessionActivity.set(threadId, Date.now());
                     const isTurnEnding = !busyThreadStatuses[status];
-                    if (isTurnEnding && (await store.findThread(threadId)).status === status) {
+                    if (isTurnEnding && (await store.readThreadStatus(threadId)) === status) {
                         /**
                          * Codex taken over after a restart reports its turn over whether or not one
                          * ran.
@@ -1372,20 +1379,6 @@ export default definePluginServer({
                         signal,
                     );
                     return decision;
-                },
-                async askQuestions({title, reason, questions, providerRequestId}, signal) {
-                    const {decision, answers} = await openRequest(
-                        {
-                            kind: ApprovalKind.Question,
-                            title,
-                            detail: '',
-                            reason,
-                            questions,
-                            providerRequestId,
-                        },
-                        signal,
-                    );
-                    return decision === ApprovalDecision.Decline ? undefined : [...answers];
                 },
                 async recordUsage(usage) {
                     try {
@@ -1680,88 +1673,96 @@ export default definePluginServer({
             }
             const session: {current?: Promise<ProviderSession>} = {};
             /** AI Session panes get per-folder variables (such as direnv's) from their shell. */
-            session.current = Promise.all([
-                readFolderEnv(details.cwd),
-                readLaunchEnv(details.pluginLaunch),
-                resolveAuthMethod(details),
-            ]).then(
-                async ([
-                    env,
-                    ownerEnv,
-                    authMethod,
-                ]) => {
-                    if (authMethod) {
-                        await planHomePreparers[authMethod.kind]?.(authMethod.secret);
-                    }
-                    const authEnv = toAuthEnv(authMethod);
-                    const launchEnv = {
-                        ...details.pluginLaunch?.env,
-                        ...ownerEnv,
-                    };
-                    /** A folder's own value would claim an auth kind that isn't true. */
-                    const providerEnv = omitObjectKeys<Record<string, string>, string>(
-                        {
-                            ...(authEnv && env
-                                ? omitObjectKeys(env, providerAuthEnvNames[details.provider])
-                                : env),
-                            ...authEnv,
-                            ...launchEnv,
-                        },
-                        [
-                            authKindEnvName,
-                            threadIdEnvName,
-                        ],
-                    );
-                    /** The owner's own credentials outrank the thread's auth method. */
-                    const providerOwnerEnv = {
-                        ...authEnv,
-                        ...ownerEnv,
-                    };
-                    const hasOwnerAuth = providerAuthEnvNames[details.provider].some(
-                        (name) => name in launchEnv,
-                    );
-                    if (!authMethod && !hasOwnerAuth) {
-                        throw new Error(
-                            `Add a ${providerLabels[details.provider]} auth method to log in with.`,
-                        );
-                    }
-                    const authBilling =
-                        authMethod && !hasOwnerAuth
-                            ? authMethodKinds[authMethod.kind].billing
-                            : await providers[details.provider].readAuthBilling({
-                                  cwd: details.cwd,
-                                  env: providerEnv,
-                                  ownerEnv: providerOwnerEnv,
-                              });
-                    return await tracePerfSpan('start provider session', () => {
-                        return providers[details.provider].start({
-                            env: {
-                                ...providerEnv,
-                                ...(authBilling
-                                    ? {
-                                          [authKindEnvName]: authBilling,
-                                      }
-                                    : {}),
-                                [threadIdEnvName]: threadId,
+            session.current = assertFolderTrusted(details.cwd)
+                .then(() => {
+                    /**
+                     * The provider loads the folder's hooks and MCP servers, and the env reads run
+                     * its login shell there, so nothing starts before the folder is trusted.
+                     */
+                    return Promise.all([
+                        readFolderEnv(details.cwd),
+                        readLaunchEnv(details.pluginLaunch),
+                        resolveAuthMethod(details),
+                    ]);
+                })
+                .then(
+                    async ([
+                        env,
+                        ownerEnv,
+                        authMethod,
+                    ]) => {
+                        if (authMethod) {
+                            await planHomePreparers[authMethod.kind]?.(authMethod.secret);
+                        }
+                        const authEnv = toAuthEnv(authMethod);
+                        const launchEnv = {
+                            ...details.pluginLaunch?.env,
+                            ...ownerEnv,
+                        };
+                        /** A folder's own value would claim an auth kind that isn't true. */
+                        const providerEnv = omitObjectKeys<Record<string, string>, string>(
+                            {
+                                ...(authEnv && env
+                                    ? omitObjectKeys(env, providerAuthEnvNames[details.provider])
+                                    : env),
+                                ...authEnv,
+                                ...launchEnv,
                             },
-                            ownerEnv: providerOwnerEnv,
-                            tools: details.pluginLaunch?.tools,
-                            cwd: details.cwd,
-                            model: details.model,
-                            effort: details.effort,
-                            speedTier: details.speedTier,
-                            runtimeMode: details.runtimeMode,
-                            providerSessionId: details.providerSessionId,
-                            sink: createSink(threadId, session, details.provider),
-                            agentTools: agentToolServer.connect(threadId),
-                            processHost: createProcessHost({
-                                threadId,
-                                processAuthKey: toProcessAuthKey(authEnv),
-                            }),
+                            [
+                                authKindEnvName,
+                                threadIdEnvName,
+                            ],
+                        );
+                        /** The owner's own credentials outrank the thread's auth method. */
+                        const providerOwnerEnv = {
+                            ...authEnv,
+                            ...ownerEnv,
+                        };
+                        const hasOwnerAuth = providerAuthEnvNames[details.provider].some(
+                            (name) => name in launchEnv,
+                        );
+                        if (!authMethod && !hasOwnerAuth) {
+                            throw new Error(
+                                `Add a ${providerLabels[details.provider]} auth method to log in with.`,
+                            );
+                        }
+                        const authBilling =
+                            authMethod && !hasOwnerAuth
+                                ? authMethodKinds[authMethod.kind].billing
+                                : await providers[details.provider].readAuthBilling({
+                                      cwd: details.cwd,
+                                      env: providerEnv,
+                                      ownerEnv: providerOwnerEnv,
+                                  });
+                        return await tracePerfSpan('start provider session', () => {
+                            return providers[details.provider].start({
+                                env: {
+                                    ...providerEnv,
+                                    ...(authBilling
+                                        ? {
+                                              [authKindEnvName]: authBilling,
+                                          }
+                                        : {}),
+                                    [threadIdEnvName]: threadId,
+                                },
+                                ownerEnv: providerOwnerEnv,
+                                tools: details.pluginLaunch?.tools,
+                                cwd: details.cwd,
+                                model: details.model,
+                                effort: details.effort,
+                                speedTier: details.speedTier,
+                                runtimeMode: details.runtimeMode,
+                                providerSessionId: details.providerSessionId,
+                                sink: createSink(threadId, session, details.provider),
+                                agentTools: agentToolServer.connect(threadId),
+                                processHost: createProcessHost({
+                                    threadId,
+                                    processAuthKey: toProcessAuthKey(authEnv),
+                                }),
+                            });
                         });
-                    });
-                },
-            );
+                    },
+                );
             sessions.set(threadId, session.current);
             try {
                 return await session.current;
@@ -1840,6 +1841,7 @@ export default definePluginServer({
                     `AI Chat can't manage ${providerLabels[folder.provider]}'s MCP servers.`,
                 );
             }
+            await assertFolderTrusted(folder.cwd);
             const env = await readFolderEnv(folder.cwd);
             const control = await tracePerfSpan('open MCP control', () => {
                 return openMcpControl({
@@ -2269,7 +2271,7 @@ export default definePluginServer({
 
         /** Shows the user's message in the thread right away and marks the thread running. */
         async function recordMessage({threadId, text}: Readonly<{threadId: string; text: string}>) {
-            const {status} = await store.findThread(threadId);
+            const status = await store.readThreadStatus(threadId);
             const isNewTurn =
                 status !== ThreadStatus.Running && status !== ThreadStatus.NeedsApproval;
             /** A message sent mid-turn joins that turn, so a restart can tell what it may have lost. */
@@ -2524,7 +2526,7 @@ export default definePluginServer({
                 isPriority: !!isPriority,
                 authMethodId,
                 pluginLaunch,
-                ownerUserId: host.findRequestUser()?.id || findToolCallerOwner(),
+                ownerUserId: host.findRequestUser()?.id,
             });
             const firstMessage =
                 isInWorktree && isOpenWorktreeSkillUsed
@@ -2853,20 +2855,8 @@ export default definePluginServer({
             },
         };
 
-        const calls: PluginCallHandlers<typeof buildApi> = {
-            async listThreads() {
-                const [
-                    groups,
-                    repoActivity,
-                ] = await Promise.all([
-                    store.listActiveThreadGroups(),
-                    store.listRepoActivity(),
-                ]);
-                return {
-                    ...groups,
-                    repoActivity,
-                };
-            },
+        const callHandlers: PluginCallHandlers<typeof buildApi> = {
+            listThreads: store.listActiveThreadGroups,
             async listModels({provider}) {
                 const listing = readModelListing(provider);
                 return {
@@ -2891,6 +2881,12 @@ export default definePluginServer({
                  * worktree, the one most likely to be up to date.
                  */
                 const commandFolder = host.resolveCheckoutPath(cwd);
+                /** Listing them starts the provider, which runs the folder's hooks. */
+                if (!(await isFolderTrusted(commandFolder))) {
+                    return {
+                        commands: [],
+                    };
+                }
                 const key = `${provider}:${commandFolder}`;
                 const cached = commandLists.get(key);
                 const entry =
@@ -2956,7 +2952,11 @@ export default definePluginServer({
                     entries: await readPathEntries({
                         cwd,
                         folder,
-                        rootFolder: (await host.loadSettings()).composerPathRoot || '~',
+                        /** The request names `cwd`, so only a folder the sidebar lists is trusted. */
+                        allowedFolders: [
+                            (await host.loadSettings()).composerPathRoot || '~',
+                            ...(host.findFolderRepoPath(cwd) ? [cwd] : []),
+                        ],
                     }),
                 };
             },
@@ -3080,7 +3080,7 @@ export default definePluginServer({
             async interrupt({threadId, withdrawRecentMessage}) {
                 const withdrawn =
                     withdrawRecentMessage &&
-                    busyThreadStatuses[(await store.findThread(threadId)).status]
+                    busyThreadStatuses[await store.readThreadStatus(threadId)]
                         ? await store.removeRecentUserMessage({
                               threadId,
                               sentAfterMs:
@@ -3114,6 +3114,59 @@ export default definePluginServer({
                 return {
                     ...ok,
                     withdrawnText: withdrawn?.text || '',
+                };
+            },
+            async forkThread({threadId}) {
+                const [
+                    source,
+                    details,
+                ] = await Promise.all([
+                    store.findThread(threadId),
+                    store.findSessionDetails(threadId),
+                ]);
+                if (busyThreadStatuses[source.status]) {
+                    throw new Error('Wait for the thread to finish its reply before forking it.');
+                }
+                const sourceSessionId = details.providerSessionId;
+                const forkSession = providers[details.provider].forkSession;
+                const parentThreadId =
+                    source.parentThreadId ||
+                    (sidebarThreadOrigins.includes(source.origin) ? source.id : undefined);
+                const {id} = await store.createThread({
+                    id: createCuid2(),
+                    repoPath: details.repoPath,
+                    cwd: details.cwd,
+                    provider: details.provider,
+                    model: details.model,
+                    effort: details.effort,
+                    speedTier: details.speedTier,
+                    runtimeMode: details.runtimeMode,
+                    title: 'Fork',
+                    hasCustomTitle: true,
+                    origin: findNewThreadOrigin({
+                        parentThreadId,
+                    }),
+                    parentThreadId,
+                    authMethodId: details.authMethodId,
+                    pluginLaunch: details.pluginLaunch,
+                    ownerUserId: host.findRequestUser()?.id,
+                    /**
+                     * Without a session of its own, the fork's first message hands its provider the
+                     * copied messages instead, as for a provider switch.
+                     */
+                    providerSessionId:
+                        sourceSessionId && forkSession
+                            ? await wrapInTry(() => forkSession(sourceSessionId), {
+                                  fallbackValue: undefined,
+                              })
+                            : undefined,
+                });
+                await store.copyItems({
+                    fromThreadId: threadId,
+                    toThreadId: id,
+                });
+                return {
+                    thread: await store.findThread(id),
                 };
             },
             async restartThread({threadId}) {
@@ -3153,27 +3206,6 @@ export default definePluginServer({
                         folder: baseFolder ? normalizePath(baseFolder) : thread.cwd,
                         name,
                     });
-                });
-                return {
-                    thread: await store.findThread(threadId),
-                };
-            },
-            async moveToFolder({threadId, folder: rawFolder}) {
-                const folder = normalizePath(rawFolder);
-                const repoPath = host.findFolderRepoPath(folder);
-                if (repoPath == undefined) {
-                    throw new Error(`${folder} isn't a folder in Agent Storm's sidebar.`);
-                }
-                await stopSession(threadId);
-                await store.updateThread(threadId, {
-                    repoPath,
-                    cwd: folder,
-                    /** Set only for a worktree the thread made, which archiving may delete. */
-                    worktreeBranch: null,
-                });
-                await addNotice({
-                    threadId,
-                    text: `Moved to ${folder}.`,
                 });
                 return {
                     thread: await store.findThread(threadId),
@@ -3328,7 +3360,15 @@ export default definePluginServer({
                     authMethod,
                 };
             },
-            async updateAuthMethod({id, name, secret, color, fallbackAuthMethodId, scopes}) {
+            async updateAuthMethod({
+                id,
+                name,
+                secret,
+                color,
+                fallbackAuthMethodId,
+                scopes,
+                isDisabled,
+            }) {
                 if (!name.trim()) {
                     throw new Error('An auth method needs a name.');
                 }
@@ -3345,12 +3385,13 @@ export default definePluginServer({
                     color: color || undefined,
                     fallbackAuthMethodId: fallbackAuthMethodId || undefined,
                     scopes: scopes || undefined,
+                    isDisabled: isDisabled ?? undefined,
                 });
-                if (secret?.trim()) {
+                if (isDisabled || secret?.trim()) {
                     forgetPlanLoginLimits(id);
-                    if (await speedTierProblemStore.forgetAuthMethod(id)) {
-                        emitSpeedTierProblems();
-                    }
+                }
+                if (secret?.trim() && (await speedTierProblemStore.forgetAuthMethod(id))) {
+                    emitSpeedTierProblems();
                 }
                 await emitAuthMethods();
                 return {
@@ -3358,8 +3399,7 @@ export default definePluginServer({
                 };
             },
             async deleteAuthMethod({id}) {
-                const deleted = await authMethodStore.findWithSecret(id);
-                await authMethodStore.remove(id);
+                const deleted = await authMethodStore.remove(id);
                 forgetPlanLoginLimits(id);
                 if (await speedTierProblemStore.forgetAuthMethod(id)) {
                     emitSpeedTierProblems();
@@ -3694,16 +3734,56 @@ export default definePluginServer({
             },
         };
 
+        /**
+         * Rejects a call that names a thread the request's account can't see, before the call does
+         * anything. Not in the store, as some calls stop the thread's session before they read it.
+         * `build-api.test.ts` fails when a request gains a thread-id field that isn't listed here.
+         */
+        const calls = mapObjectValues(callHandlers, (callName, handler) => {
+            return async (
+                request: Readonly<
+                    PartialWithUndefined<{
+                        threadId: string | null;
+                        parentThreadId: string | null;
+                        target: Readonly<McpTarget>;
+                        requestId: string;
+                    }>
+                >,
+            ) => {
+                await awaitedForEach(
+                    [
+                        request.threadId,
+                        request.parentThreadId,
+                        request.target && 'threadId' in request.target
+                            ? request.target.threadId
+                            : undefined,
+                        request.requestId && pendingApprovals.get(request.requestId)?.threadId,
+                    ],
+                    async (threadId) => {
+                        if (threadId) {
+                            await store.assertThreadVisible(threadId);
+                        }
+                    },
+                );
+                return await (
+                    handler satisfies (request: never) => unknown as (request: unknown) => unknown
+                )(request);
+            };
+        }) satisfies Record<keyof typeof callHandlers, unknown> as typeof callHandlers;
+
         const agentToolServer = await startAgentToolServer({
             tools: agentTools,
             context: {
                 calls,
                 findThread: store.findThread,
                 isThreadActive: store.isThreadActive,
+                assertThreadVisible: store.assertThreadVisible,
+                runAsOwner: host.runAsOwner,
                 setThreadKeywords(params) {
                     return store.setThreadKeywords(params);
                 },
                 listFolders: host.listFolders,
+                setWatchMode: host.setWatchMode,
                 async requestApproval({threadId, signal, ...request}) {
                     const {decision} = await openThreadRequest({
                         threadId,
@@ -4040,7 +4120,7 @@ export default definePluginServer({
                 const moveStartCount = threadWorktreeMoves.startCount;
                 const worktrees = await findUnthreadedWorktrees({
                     folders: await host.listFolders(),
-                    threadFolders: await store.listSidebarThreadFolders(),
+                    findFoldersWithSidebarThreads: store.findFoldersWithSidebarThreads,
                 });
                 if (
                     !worktrees.length ||

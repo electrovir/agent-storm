@@ -5,6 +5,10 @@ import {buildApi} from '../build-api.js';
 /** Calls the Build plugin's server part. */
 export const buildClient = createPluginApiClient(buildApi);
 
+/**
+ * Defines a list subscription. Every subscription from one definition shares one read and one
+ * listener pair, and the listeners stop with the last subscriber.
+ */
 export function defineBuildListSubscription<Snapshot>({
     read,
     listen,
@@ -12,6 +16,59 @@ export function defineBuildListSubscription<Snapshot>({
     read: () => Promise<Snapshot>;
     listen: (onChange: (snapshot: NoInfer<Snapshot>) => void) => () => Promise<void>;
 }>) {
+    const shared: {
+        reading: Promise<Snapshot> | undefined;
+        subscribers: ReadonlyArray<
+            Readonly<{
+                refresh: () => Promise<void>;
+                applyChange: (snapshot: Snapshot) => void;
+            }>
+        >;
+        removeListeners: (() => Promise<void>) | undefined;
+    } = {
+        reading: undefined,
+        subscribers: [],
+        removeListeners: undefined,
+    };
+
+    function readSnapshot() {
+        if (shared.reading) {
+            return shared.reading;
+        }
+        const reading = read().finally(() => {
+            if (shared.reading === reading) {
+                shared.reading = undefined;
+            }
+        });
+        shared.reading = reading;
+        return reading;
+    }
+
+    function startListListeners() {
+        const lifetime = {
+            isListening: true,
+        };
+        const removeChanges = listen((snapshot) => {
+            if (lifetime.isListening) {
+                /** A read started before this change would hand later subscribers a stale snapshot. */
+                shared.reading = undefined;
+                shared.subscribers.forEach((subscriber) => subscriber.applyChange(snapshot));
+            }
+        });
+        const removeReconnect = buildClient.listenToReconnect(async () => {
+            if (lifetime.isListening) {
+                /** A read started before the reconnect could predate changes missed while offline. */
+                shared.reading = undefined;
+                await Promise.all(shared.subscribers.map((subscriber) => subscriber.refresh()));
+            }
+        });
+        return async () => {
+            lifetime.isListening = false;
+            removeReconnect();
+            await removeChanges();
+        };
+    }
+
     return function listenToList({
         onList,
         onError,
@@ -28,7 +85,7 @@ export function defineBuildListSubscription<Snapshot>({
             }
             const revision = ++subscription.revision;
             try {
-                const snapshot = await read();
+                const snapshot = await readSnapshot();
                 if (subscription.revision === revision) {
                     onList(snapshot);
                 }
@@ -38,18 +95,34 @@ export function defineBuildListSubscription<Snapshot>({
                 }
             }
         }
-        const removeChanges = listen((snapshot) => {
-            if (subscription.revision != undefined) {
-                subscription.revision++;
-                onList(snapshot);
-            }
-        });
-        const removeReconnect = buildClient.listenToReconnect(refresh);
+        const subscriber = {
+            refresh,
+            applyChange(snapshot: Snapshot) {
+                if (subscription.revision != undefined) {
+                    subscription.revision++;
+                    onList(snapshot);
+                }
+            },
+        };
+        shared.subscribers = [
+            ...shared.subscribers,
+            subscriber,
+        ];
+        if (shared.subscribers.length === 1) {
+            shared.removeListeners = startListListeners();
+        }
         void refresh();
         return async () => {
             subscription.revision = undefined;
-            removeReconnect();
-            await removeChanges();
+            shared.subscribers = shared.subscribers.filter((entry) => {
+                return entry !== subscriber;
+            });
+            if (!shared.subscribers.length) {
+                const removeListeners = shared.removeListeners;
+                shared.removeListeners = undefined;
+                shared.reading = undefined;
+                await removeListeners?.();
+            }
         };
     };
 }

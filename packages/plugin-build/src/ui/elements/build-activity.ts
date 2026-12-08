@@ -137,6 +137,9 @@ function showReviewTabs(layout: Readonly<TabLayout>) {
     return diffTabId ? selectTab(withReview, diffTabId) : withReview;
 }
 
+/** Each Build state's last routed tab that was shown. See where `buildActivity` renders it. */
+const shownRoutedTabs = new WeakMap<Readonly<BuildState>, string>();
+
 /**
  * Chat threads with Claude and Codex, listed by repo, one open at a time. Each thread has its own
  * tabs, starting with just its chat, and its own terminals.
@@ -162,7 +165,10 @@ export const buildActivity = defineActivity({
     },
     isKeptMounted: true,
     render({context, state, route}) {
-        const [firstSubPath] = route.subPaths;
+        const [
+            firstSubPath,
+            tabThreadId,
+        ] = route.subPaths;
         const draftRepoPath = state.draftRepoPath.value;
         const threadId = firstSubPath === newThreadSubPath ? undefined : firstSubPath;
         const folderInfo = context.folderData.value.folderInfo;
@@ -373,6 +379,30 @@ export const buildActivity = defineActivity({
                             current,
                         )
                     );
+                },
+            });
+        }
+        /**
+         * A notification about a thread shown in this thread's tabs, such as the folder's AI Watch
+         * thread, routes here with that thread's id after this one's. Its tab shows once per visit
+         * to the route, so the user can switch tabs while the route stays. A tab that isn't added
+         * yet, such as a watch thread's before the Review plugin's next poll, shows once it is.
+         */
+        const routedTab = threadId && tabThreadId ? `${threadId}/${tabThreadId}` : undefined;
+        const routedTabId =
+            routedTab && routedTab !== shownRoutedTabs.get(state)
+                ? getObjectTypedValues(tabLayouts?.[layoutKey]?.tabs || {}).find((tab) => {
+                      return tab.kind === aiChatPane.id && tab.state?.threadId === tabThreadId;
+                  })?.id
+                : undefined;
+        if (!routedTab) {
+            shownRoutedTabs.delete(state);
+        } else if (routedTabId) {
+            shownRoutedTabs.set(state, routedTab);
+            context.uiLayout.updateTabLayout({
+                folder: layoutKey,
+                update(current) {
+                    return current && selectTab(current, routedTabId);
                 },
             });
         }

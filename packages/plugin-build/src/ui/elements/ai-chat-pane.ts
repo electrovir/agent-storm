@@ -1,4 +1,7 @@
 import {
+    addTab,
+    createTabId,
+    findTabGroupId,
     PaneAttention,
     PaneMounting,
     updateTabState,
@@ -77,6 +80,28 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
                 })}
                 ${listen(VirAiChat.events.threadArchived, () => {
                     setTabThread('');
+                })}
+                ${listen(VirAiChat.events.threadForked, (event) => {
+                    const state = findBuildState(params.context);
+                    if (state) {
+                        storeThread(state, event.detail);
+                    }
+                    params.writeLayout((current) => {
+                        const groupId = findTabGroupId(current, params.tabId);
+                        const group = groupId && current.groups[groupId];
+                        return addTab(current, {
+                            tab: {
+                                id: createTabId(aiChatPaneId),
+                                kind: aiChatPaneId,
+                                state: {
+                                    threadId: event.detail.id,
+                                    parentThreadId: event.detail.parentThreadId || '',
+                                } satisfies typeof aiChatTabStateShape.runtimeType,
+                            },
+                            groupId,
+                            index: group ? group.tabIds.indexOf(params.tabId) + 1 : undefined,
+                        });
+                    });
                 })}
             ></${VirAiChat}>
         `,

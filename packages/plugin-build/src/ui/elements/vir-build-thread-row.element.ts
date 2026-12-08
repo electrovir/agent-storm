@@ -12,7 +12,6 @@ import {check} from '@augment-vir/assert';
 import {getOrSetFromMap} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {
-    classMap,
     css,
     defineElementEvent,
     guard,
@@ -54,6 +53,10 @@ const prStatusMarkupByFolder = new WeakMap<
     Readonly<FolderInfo>,
     ReturnType<typeof renderFolderStatus>
 >();
+const folderStatusIconBindings = new WeakMap<
+    Readonly<ViraIconSvg>,
+    ReturnType<typeof ViraIcon.assign>
+>();
 
 type SidebarStatus = NonNullable<(typeof sidebarStatusDisplays)[ThreadStatus]['status']>;
 const sidebarStatusMarkup = new WeakMap<SidebarStatus, HTMLTemplateResult>();
@@ -65,15 +68,6 @@ const unreadReplyStatus = html`
         <span class="unread-dot" role="img" aria-label="New reply"></span>
     </span>
 `;
-
-const threadTitleClasses = {
-    normal: classMap({
-        receded: false,
-    }),
-    receded: classMap({
-        receded: true,
-    }),
-};
 
 function renderSidebarStatus(status: SidebarStatus) {
     return getOrSetFromMap(sidebarStatusMarkup, status, () => {
@@ -104,40 +98,48 @@ function renderFolderStatus({
     icon,
     tooltip: statusTooltip,
 }: Readonly<Pick<ReturnType<typeof getPrRingDisplay>, 'icon' | 'tooltip'>>) {
-    return icon
-        ? html`
-              <span
-                  class="folder-status"
-                  ${statusTooltip ? tooltip(statusTooltip, sidebarTooltipOptions) : nothing}
-              >
-                  <${ViraIcon.assign({
-                      icon,
-                  })}></${ViraIcon}>
-              </span>
-          `
-        : nothing;
+    if (!icon) {
+        return nothing;
+    }
+    const iconBinding = getOrSetFromMap(folderStatusIconBindings, icon, () => {
+        return ViraIcon.assign({
+            icon,
+        });
+    });
+    return html`
+        <span
+            class="folder-status"
+            ${statusTooltip ? tooltip(statusTooltip, sidebarTooltipOptions) : nothing}
+        >
+            <${iconBinding}></${ViraIcon}>
+        </span>
+    `;
 }
 
 const branchIcon = createColoredIcon(createSizedIcon(LucideGitBranchIcon, 12), {
     'vira-icon-stroke-color': viraThemeByKeys.grey.foreground.placeholder.foreground.value,
 });
 
-const priorityIcon = createColoredIcon(createSizedIcon(LucideFlagIcon, 14), {
-    'vira-icon-stroke-color': viraThemeByKeys.red.foreground.header.foreground.value,
+const priorityIcon = ViraIcon.assign({
+    icon: createColoredIcon(createSizedIcon(LucideFlagIcon, 14), {
+        'vira-icon-stroke-color': viraThemeByKeys.red.foreground.header.foreground.value,
+    }),
 });
 
-function createWatchModeIcon(icon: Readonly<ViraIconSvg>, color: ViraThemeColorName) {
-    return createColoredIcon(createSizedIcon(icon, 14), {
-        'vira-icon-stroke-color': viraThemeByKeys[color].foreground.header.foreground.value,
+function createWatchModeIconBinding(icon: Readonly<ViraIconSvg>, color: ViraThemeColorName) {
+    return ViraIcon.assign({
+        icon: createColoredIcon(createSizedIcon(icon, 14), {
+            'vira-icon-stroke-color': viraThemeByKeys[color].foreground.header.foreground.value,
+        }),
     });
 }
 
-const watchModeIcons: Record<WatchModeStatus, ViraIconSvg> = {
+const watchModeIconBindings: Record<WatchModeStatus, ReturnType<typeof ViraIcon.assign>> = {
     /** Only shown when watch mode stopped on its own, so its message says why. */
-    [WatchModeStatus.Off]: createWatchModeIcon(LucideEyeOffIcon, ViraThemeColorName.grey),
-    [WatchModeStatus.Watching]: createWatchModeIcon(LucideEyeIcon, ViraThemeColorName.grey),
-    [WatchModeStatus.Working]: createWatchModeIcon(LucideEyeIcon, ViraThemeColorName.blue),
-    [WatchModeStatus.Paused]: createWatchModeIcon(LucideEyeIcon, ViraThemeColorName.yellow),
+    [WatchModeStatus.Off]: createWatchModeIconBinding(LucideEyeOffIcon, ViraThemeColorName.grey),
+    [WatchModeStatus.Watching]: createWatchModeIconBinding(LucideEyeIcon, ViraThemeColorName.grey),
+    [WatchModeStatus.Working]: createWatchModeIconBinding(LucideEyeIcon, ViraThemeColorName.blue),
+    [WatchModeStatus.Paused]: createWatchModeIconBinding(LucideEyeIcon, ViraThemeColorName.yellow),
 };
 
 const watchStatusMarkup = new WeakMap<Readonly<FolderInfo['watchMode']>, HTMLTemplateResult>();
@@ -154,9 +156,7 @@ function renderWatchStatus(watchMode: Readonly<FolderInfo['watchMode']>) {
                     sidebarTooltipOptions,
                 )}
             >
-                <${ViraIcon.assign({
-                    icon: watchModeIcons[watchMode.status],
-                })}></${ViraIcon}>
+                <${watchModeIconBindings[watchMode.status]}></${ViraIcon}>
             </span>
         `;
     });
@@ -451,15 +451,17 @@ export const VirBuildThreadRow = defineAppElement<{
         const trailingStatus = ownSpinnerStatus ? undefined : display.status;
         const isWatchOff = inputs.folderInfo?.watchMode.status === WatchModeStatus.Off;
         const shouldRecede = display.shouldRecede && !inputs.isActive;
+        const folderInfo = inputs.folderInfo;
+        const hasPrUrl = !!folderInfo?.prUrl;
         /**
          * A worktree made outside Agent Storm, such as by a worktree skill, has no
          * `worktreeBranch`.
          */
-        const worktreeBranch =
-            inputs.thread.worktreeBranch ||
-            (inputs.folderInfo?.parentRepoPath ? inputs.folderInfo.branch : undefined);
-        const folderInfo = inputs.folderInfo;
-        const folderStatus = folderInfo?.prUrl
+        const worktreeBranch = hasPrUrl
+            ? undefined
+            : inputs.thread.worktreeBranch ||
+              (folderInfo?.parentRepoPath ? folderInfo.branch : undefined);
+        const folderStatus = hasPrUrl
             ? getOrSetFromMap(prStatusMarkupByFolder, folderInfo, () => {
                   return renderFolderStatus(getPrRingDisplay(folderInfo));
               })
@@ -511,11 +513,7 @@ export const VirBuildThreadRow = defineAppElement<{
         const title =
             state.renameText == undefined
                 ? html`
-                      <span
-                          class="title ${shouldRecede
-                              ? threadTitleClasses.receded
-                              : threadTitleClasses.normal}"
-                      >
+                      <span class=${shouldRecede ? 'title receded' : 'title'}>
                           ${inputs.thread.title || 'New thread'}${inputs.thread.cwd !==
                               inputs.thread.repoPath && inputs.folderInfo?.git.dirty
                               ? '*'
@@ -577,13 +575,13 @@ export const VirBuildThreadRow = defineAppElement<{
                     tabindex="0"
                     aria-label=${inputs.thread.title}
                     aria-current=${inputs.isActive ? 'page' : nothing}
-                    class=${classMap({
-                        row: true,
-                        active: inputs.isActive,
-                        'menu-open': state.isMenuOpen,
-                        'dim-while-running':
-                            shouldRecede && inputs.thread.status === ThreadStatus.Running,
-                    })}
+                    class=${`row${inputs.isActive ? ' active' : ''}${
+                        state.isMenuOpen ? ' menu-open' : ''
+                    }${
+                        shouldRecede && inputs.thread.status === ThreadStatus.Running
+                            ? ' dim-while-running'
+                            : ''
+                    }`}
                     ${listen('click', select)}
                     ${listen('dblclick', startRename)}
                     ${listen('keydown', (event) => {
@@ -612,9 +610,7 @@ export const VirBuildThreadRow = defineAppElement<{
                                           class="priority-status"
                                           ${tooltip(priorityTooltip, sidebarTooltipOptions)}
                                       >
-                                          <${ViraIcon.assign({
-                                              icon: priorityIcon,
-                                          })}></${ViraIcon}>
+                                          <${priorityIcon}></${ViraIcon}>
                                       </span>
                                   `;
                               })
@@ -684,8 +680,7 @@ export const VirBuildThreadRow = defineAppElement<{
                               },
                           },
                           {
-                              hidden:
-                                  !inputs.folderInfo || (!inputs.folderInfo.prUrl && isWatchOff),
+                              hidden: !folderInfo || (!hasPrUrl && isWatchOff),
                               content: isWatchOff ? 'Watch PR' : 'Stop watching PR',
                               iconOverride: isWatchOff ? LucideEyeIcon : LucideEyeOffIcon,
                               onClick() {

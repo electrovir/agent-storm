@@ -39,6 +39,7 @@ export const VirBuildSidebarHeader = defineAppElement<{
     /** Whether Enter in the search input has a row to open. */
     hasSearchResult: boolean;
     sidebarSorting: SidebarSorting | undefined;
+    sortFolders: boolean | undefined;
     onlyShowRecent: boolean | undefined;
     showHidden: boolean;
     themeClient: Readonly<ViraThemeClient>;
@@ -47,6 +48,7 @@ export const VirBuildSidebarHeader = defineAppElement<{
     events: {
         addFolderRequest: defineElementEvent<void>(),
         sortingSelect: defineElementEvent<SidebarSorting>(),
+        sortFoldersChange: defineElementEvent<boolean>(),
         hideInactiveChange: defineElementEvent<boolean>(),
         showHiddenChange: defineElementEvent<boolean>(),
         archivedThreadsRequest: defineElementEvent<void>(),
@@ -149,6 +151,17 @@ export const VirBuildSidebarHeader = defineAppElement<{
                     )}
                     <hr class="menu-divider" />
                     ${renderMenuItemEntries([
+                        {
+                            content: 'Sort Folders',
+                            iconOverride: inputs.sortFolders ? LucideCheckIcon : undefined,
+                            onClick() {
+                                dispatch(
+                                    new events.sortFoldersChange({
+                                        detail: !inputs.sortFolders,
+                                    }),
+                                );
+                            },
+                        },
                         {
                             content: 'Hide Inactive',
                             iconOverride: inputs.onlyShowRecent ? LucideCheckIcon : undefined,

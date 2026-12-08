@@ -115,44 +115,71 @@ describe(createThreadStore.name, () => {
                 reason: '',
                 questions: [],
             });
-            assert.deepEquals(
-                await store.findNewestThreads({
-                    folders: [
-                        newest.cwd,
-                        '/repo/missing',
-                        other.cwd,
-                        newest.cwd,
-                    ],
-                    origin: ThreadOrigin.Review,
-                }),
-                [
-                    newest,
-                    undefined,
+            const expected = [
+                newest,
+                undefined,
+                {
+                    ...other,
+                    status: ThreadStatus.NeedsApproval,
+                },
+                newest,
+            ].map((thread) => {
+                return (
+                    thread &&
+                    selectFrom(thread, {
+                        id: true,
+                        status: true,
+                        origin: true,
+                    })
+                );
+            });
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(
                     {
-                        ...other,
-                        status: ThreadStatus.NeedsApproval,
+                        batch: await store.findNewestThreads({
+                            folders: [
+                                newest.cwd,
+                                '/repo/missing',
+                                other.cwd,
+                                newest.cwd,
+                            ],
+                            origin: ThreadOrigin.Review,
+                        }),
+                        single: await store.findNewestThreads({
+                            folders: [
+                                other.cwd,
+                            ],
+                            origin: ThreadOrigin.Review,
+                        }),
+                        empty: await store.findNewestThreads({
+                            folders: [],
+                            origin: ThreadOrigin.Review,
+                        }),
+                        queries: spans.length,
                     },
-                    newest,
-                ].map((thread) => {
-                    return (
-                        thread &&
-                        selectFrom(thread, {
-                            id: true,
-                            status: true,
-                            origin: true,
-                        })
-                    );
-                }),
-            );
+                    {
+                        batch: expected,
+                        single: [
+                            expected[2],
+                        ],
+                        empty: [],
+                        queries: 2,
+                    },
+                );
+            });
         });
     });
 
-    it('reads recent active sidebar folders without loading the thread details', async () => {
+    it('reads the most recent distinct sidebar folders visible to the account', async () => {
         await withThreadDatabase(async (prismaClient) => {
+            const ownerUserId = 'fixture-member' satisfies string as PublicUser['id'];
             const store = createThreadStore({
                 prismaClient,
                 findRequestUser() {
-                    return undefined;
+                    return {
+                        id: ownerUserId,
+                        role: UserRole.Restricted,
+                    };
                 },
                 emit() {},
             });
@@ -190,12 +217,19 @@ describe(createThreadStore.name, () => {
                     deactivatedAt: '1970-01-01T00:00:00.006Z',
                     updatedAt: '1970-01-01T00:00:00.006Z',
                 },
+                {
+                    id: 'other-account',
+                    cwd: '/repo/older',
+                    updatedAt: '1970-01-01T00:00:00.007Z',
+                    ownerUserId: 'fixture-other-account',
+                },
             ];
             await prismaClient.thread.createMany({
                 data: folders.map((folder) => {
                     return {
                         ...testThread,
                         status: ThreadStatus.Idle,
+                        ownerUserId,
                         ...folder,
                     };
                 }),
@@ -218,6 +252,71 @@ describe(createThreadStore.name, () => {
                     },
                 );
             });
+        });
+    });
+
+    it('checks candidate folders for sidebar threads, including another account’s archived threads', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return {
+                        id: 'fixture-member' satisfies string as PublicUser['id'],
+                        role: UserRole.Restricted,
+                    };
+                },
+                emit() {},
+            });
+            const thread = {
+                ...testThread,
+                status: ThreadStatus.Idle,
+                cwd: '/repo/worktree',
+            };
+            await prismaClient.thread.createMany({
+                data: [
+                    {
+                        ...thread,
+                        ownerUserId: 'other-member',
+                        origin: ThreadOrigin.SelfImprove,
+                        deactivatedAt: '1970-01-01T00:00:00.001Z',
+                    },
+                    {
+                        ...thread,
+                        id: 'review',
+                        cwd: '/repo/review',
+                        origin: ThreadOrigin.Review,
+                    },
+                    {
+                        ...thread,
+                        id: 'other-folder',
+                        cwd: '/repo/other',
+                    },
+                ],
+            });
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(
+                    {
+                        folders: [...(await store.findFoldersWithSidebarThreads([]))],
+                        queries: spans.map(({name}) => name),
+                    },
+                    {
+                        folders: [],
+                        queries: [],
+                    },
+                );
+            });
+            assert.deepEquals(
+                [
+                    ...(await store.findFoldersWithSidebarThreads([
+                        '/repo/worktree',
+                        '/repo/review',
+                        '/repo/new-worktree',
+                    ])),
+                ],
+                [
+                    '/repo/worktree',
+                ],
+            );
         });
     });
 
@@ -300,6 +399,18 @@ describe(createThreadStore.name, () => {
                     },
                 );
             });
+
+            await store.archiveThread(thread.id);
+            await store.archiveThread(empty.id);
+            const archived = await store.listArchivedThreads({
+                searchQuery: '',
+            });
+            assert.deepEquals(
+                archived.threads
+                    .map(({thread}) => selectFrom(thread, statsSelection))
+                    .toSorted((first, second) => first.id.localeCompare(second.id)),
+                expectedStats,
+            );
         });
     });
 
@@ -355,7 +466,7 @@ describe(createThreadStore.name, () => {
         });
     });
 
-    it('uses one pending request read for the opened thread and its questions', async () => {
+    it('reads an opened thread’s requests once and skips them for a status check', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({
                 prismaClient,
@@ -383,10 +494,14 @@ describe(createThreadStore.name, () => {
 
             await startPerfTrace(async ({spans}) => {
                 const {thread: openedThread, requests} = await store.readThread(thread.id);
+                const openReads = spans.length;
+                const status = await store.readThreadStatus(thread.id);
                 assert.deepEquals(
                     {
                         isAskingQuestion: openedThread.isAskingQuestion,
                         requests,
+                        status,
+                        statusQueries: spans.slice(openReads).map(({name}) => name),
                         reads: spans.filter(({name}) => name === 'sqlite SELECT ApprovalRequest')
                             .length,
                     },
@@ -394,6 +509,10 @@ describe(createThreadStore.name, () => {
                         isAskingQuestion: true,
                         requests: [
                             question,
+                        ],
+                        status: thread.status,
+                        statusQueries: [
+                            'sqlite SELECT Thread',
                         ],
                         reads: 1,
                     },
@@ -453,6 +572,83 @@ describe(createThreadStore.name, () => {
                         1,
                     ],
                     earlierMessages: ['First message'],
+                },
+            );
+        });
+    });
+
+    it('copies a timeline into a fork whose own provider items stay separate', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const source = await store.createThread(testThread);
+            const fork = await store.createThread({
+                ...testThread,
+                id: 'thread-fork',
+            });
+            const reply = {
+                turnId: 'first-turn',
+                kind: ThreadItemKind.AssistantMessage,
+                status: ThreadItemStatus.Completed,
+                title: '',
+                providerItemId: 'item-1',
+            };
+            await store.putItem({
+                ...reply,
+                threadId: source.id,
+                text: 'Original reply',
+            });
+            await store.copyItems({
+                fromThreadId: source.id,
+                toThreadId: fork.id,
+            });
+            await store.putItem({
+                ...reply,
+                threadId: fork.id,
+                turnId: 'fork-turn',
+                text: 'Fork reply',
+            });
+
+            async function readTimeline(threadId: string) {
+                return (await store.readThread(threadId)).items.map((item) => {
+                    return selectFrom(item, {
+                        turnId: true,
+                        text: true,
+                        order: true,
+                    });
+                });
+            }
+
+            assert.deepEquals(
+                {
+                    source: await readTimeline(source.id),
+                    fork: await readTimeline(fork.id),
+                },
+                {
+                    source: [
+                        {
+                            turnId: 'first-turn',
+                            text: 'Original reply',
+                            order: 0,
+                        },
+                    ],
+                    fork: [
+                        {
+                            turnId: 'first-turn',
+                            text: 'Original reply',
+                            order: 0,
+                        },
+                        {
+                            turnId: 'fork-turn',
+                            text: 'Fork reply',
+                            order: 1,
+                        },
+                    ],
                 },
             );
         });
@@ -1046,87 +1242,86 @@ describe(createThreadStore.name, () => {
                 id: 'admin-thread',
                 ownerUserId: admin.id,
             });
+            await prismaClient.thread.create({
+                data: {
+                    ...testThread,
+                    id: 'empty-owner',
+                    cwd: testThread.repoPath,
+                    status: ThreadStatus.Idle,
+                    ownerUserId: '',
+                },
+            });
 
             async function listThreadIds(user: typeof viewer.user) {
                 viewer.user = user;
-                return (await store.listActiveThreadGroups()).threads.map(({id}) => id).toSorted();
+                const activeIds = (await store.listActiveThreadGroups()).threads
+                    .map(({id}) => id)
+                    .toSorted();
+                assert.deepEquals(
+                    (await store.listNotificationThreads()).map(({id}) => id).toSorted(),
+                    activeIds,
+                );
+                return activeIds;
             }
 
+            const visibleThreadIds = {
+                member: [
+                    'member-thread',
+                ],
+                admin: [
+                    'admin-thread',
+                    'empty-owner',
+                    'unowned',
+                ],
+                server: [
+                    'admin-thread',
+                    'empty-owner',
+                    'member-thread',
+                    'unowned',
+                ],
+            };
             assert.deepEquals(
                 {
                     member: await listThreadIds(member),
                     admin: await listThreadIds(admin),
                     server: await listThreadIds(undefined),
                 },
-                {
-                    member: [
-                        'member-thread',
-                    ],
-                    admin: [
-                        'admin-thread',
-                        'unowned',
-                    ],
-                    server: [
-                        'admin-thread',
-                        'member-thread',
-                        'unowned',
-                    ],
-                },
+                visibleThreadIds,
             );
             viewer.user = member;
             await assert.throws(store.readThread('unowned'), {
                 matchMessage: 'That thread belongs to another account.',
             });
-        });
-    });
+            await assert.throws(store.assertThreadVisible('admin-thread'), {
+                matchMessage: 'That thread belongs to another account.',
+            });
+            await store.assertThreadVisible('member-thread');
+            viewer.user = undefined;
+            await store.assertThreadVisible('admin-thread');
 
-    it('records one activity timestamp for a blank repo path', async () => {
-        await withThreadDatabase(async (prismaClient) => {
-            const admin = {
-                id: 'admin-1' satisfies string as PublicUser['id'],
-                role: UserRole.Admin,
-            };
-            const store = createThreadStore({
-                prismaClient,
-                findRequestUser() {
-                    return admin;
+            await prismaClient.thread.updateMany({
+                data: {
+                    deactivatedAt: '1970-01-01T00:00:00.001Z',
                 },
-                emit() {},
             });
-            const thread = {
-                ...testThread,
-                repoPath: '',
-                cwd: testThread.repoPath,
-                status: ThreadStatus.Idle,
-            };
-            await prismaClient.thread.createMany({
-                data: [
-                    {
-                        ...thread,
-                        updatedAt: '1970-01-01T00:00:00.001Z',
-                    },
-                    {
-                        ...thread,
-                        id: 'archived',
-                        ownerUserId: admin.id,
-                        updatedAt: '1970-01-01T00:00:00.002Z',
-                        deactivatedAt: '1970-01-01T00:00:00.003Z',
-                    },
-                    {
-                        ...thread,
-                        id: 'other',
-                        ownerUserId: 'member-1',
-                        updatedAt: '1970-01-01T00:00:00.004Z',
-                    },
-                ],
-            });
-
-            assert.deepEquals(await store.listRepoActivity(), [
+            async function listArchivedThreadIds(user: typeof viewer.user) {
+                viewer.user = user;
+                const page = await store.listArchivedThreads({
+                    repoPath: testThread.repoPath,
+                    searchQuery: testThread.title,
+                });
+                return page.threads.map(({thread}) => thread.id).toSorted();
+            }
+            viewer.user = admin;
+            assert.strictEquals((await store.readThread('empty-owner')).thread.id, 'empty-owner');
+            assert.deepEquals(
                 {
-                    repoPath: '',
-                    updatedAt: 2,
+                    member: await listArchivedThreadIds(member),
+                    admin: await listArchivedThreadIds(admin),
+                    server: await listArchivedThreadIds(undefined),
                 },
-            ]);
+                visibleThreadIds,
+            );
         });
     });
 
@@ -1225,6 +1420,9 @@ describe(createThreadStore.name, () => {
                         count: firstPage.threads.length,
                         firstId: firstPage.threads[0]?.thread.id,
                         hasMore: firstPage.hasMore,
+                        matchedKeywords: firstPage.threads.flatMap(
+                            ({matchedKeywords}) => matchedKeywords,
+                        ),
                     },
                     secondPage: secondPage.threads.map(({thread}) => thread.id),
                     searched: searched.threads.map(({thread, matchedKeywords}) => {
@@ -1249,6 +1447,7 @@ describe(createThreadStore.name, () => {
                         count: 50,
                         firstId: 'archived-50',
                         hasMore: true,
+                        matchedKeywords: [],
                     },
                     secondPage: [
                         'archived-0',

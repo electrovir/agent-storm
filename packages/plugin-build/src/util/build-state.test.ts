@@ -196,12 +196,6 @@ describe(loadThreads.name, () => {
                 ],
                 paneThreads: [],
                 sideChats: [],
-                repoActivity: [
-                    {
-                        repoPath: thread.repoPath,
-                        updatedAt: thread.updatedAt,
-                    },
-                ],
             },
             async test() {
                 const loading = loadThreads(state);
@@ -241,10 +235,6 @@ describe(loadThreads.name, () => {
                     unchanged,
                     updated,
                 ]);
-                assert.strictEquals(
-                    state.repoActivityAtMs.value.get(thread.repoPath),
-                    updated.updatedAt,
-                );
             },
         });
     });

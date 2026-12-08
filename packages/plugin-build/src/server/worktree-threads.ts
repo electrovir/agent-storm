@@ -1,5 +1,6 @@
 import {type FolderInfo} from '@agent-storm/common';
-import {awaitedFilter} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {awaitedFilter, filterMap, type MaybePromise} from '@augment-vir/common';
 import {normalizePath} from 'agent-storm-util';
 import {stat} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -11,20 +12,35 @@ import {join} from 'node:path';
  */
 export async function findUnthreadedWorktrees({
     folders,
-    threadFolders,
+    findFoldersWithSidebarThreads,
 }: Readonly<{
     folders: ReadonlyArray<Readonly<FolderInfo>>;
-    /** The `cwd` of every sidebar thread, archived ones included. */
-    threadFolders: ReadonlyArray<string>;
+    findFoldersWithSidebarThreads: (
+        folders: ReadonlyArray<string>,
+    ) => MaybePromise<ReadonlySet<string>>;
 }>) {
+    const candidates = filterMap(
+        folders,
+        (folder) => {
+            if (folder.parentRepoPath && folder.branch) {
+                return {
+                    folder,
+                    normalizedPath: normalizePath(folder.path),
+                };
+            }
+            return undefined;
+        },
+        check.isDefined,
+    );
+    const threadFolders = await findFoldersWithSidebarThreads(
+        candidates.map(({normalizedPath}) => normalizedPath),
+    );
     return await awaitedFilter(
-        folders.filter((folder) => {
-            return (
-                !!folder.parentRepoPath &&
-                !!folder.branch &&
-                !threadFolders.includes(normalizePath(folder.path))
-            );
-        }),
+        filterMap(
+            candidates,
+            ({folder, normalizedPath}) => (threadFolders.has(normalizedPath) ? undefined : folder),
+            check.isDefined,
+        ),
         async (folder) => {
             /** A linked worktree's `.git` is a file pointing at its repo; a clone's is a folder. */
             return await stat(join(folder.path, '.git')).then(
