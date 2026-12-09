@@ -13,6 +13,7 @@ import {
     type Thread,
     ThreadItemKind,
     type UserQuestion,
+    usesCustomProvider,
 } from '../build-api.js';
 import {createWorktreeName} from './thread-names.js';
 import {type ThreadStore} from './thread-store.js';
@@ -255,9 +256,9 @@ function assertOtherThread({callerId, threadId}: Readonly<{callerId: string; thr
 }
 
 /**
- * Fills a tool's unset model settings from `base`. Keeps `base`'s model, effort, and speed tier
- * only while the provider stays the same and no model is given, since they don't carry across
- * models.
+ * Fills a tool's unset model settings from `base`. Keeps `base`'s model, effort, speed tier, and
+ * ultracode only while the provider stays the same and no model is given, since they don't carry
+ * across models.
  */
 function resolveModelSettings({
     base,
@@ -265,17 +266,46 @@ function resolveModelSettings({
 }: Readonly<{
     base: Readonly<Thread>;
     input: Readonly<
-        PartialWithUndefined<Pick<Thread, 'provider' | 'model' | 'effort' | 'speedTier'>>
+        PartialWithUndefined<
+            Pick<Thread, 'provider' | 'model' | 'effort' | 'speedTier' | 'isUltracodeEnabled'>
+        >
     >;
 }>) {
     const provider = input.provider || base.provider;
     const isBaseModel = provider === base.provider && !input.model;
     return {
         provider,
+        /** A tool can't pick a custom provider, so one carries over only with its provider. */
+        customProviderId: provider === base.provider ? base.customProviderId : null,
         model: input.model || (isBaseModel ? base.model : ''),
         effort: input.effort || (isBaseModel ? base.effort : null),
         speedTier: input.speedTier ?? (isBaseModel ? base.speedTier : null),
+        isUltracodeEnabled: input.isUltracodeEnabled ?? (isBaseModel && base.isUltracodeEnabled),
     };
+}
+
+/** Turning ultracode on for a model without it fails the provider's session, so fail here. */
+async function assertUltracodeSupported({
+    calls,
+    provider,
+    model,
+}: Readonly<{
+    calls: AgentToolContext['calls'];
+    provider: AiProvider;
+    model: string;
+}>) {
+    const {models} = await calls.listModels({
+        provider,
+    });
+    const selectedModel = models.find((candidate) => {
+        return model ? candidate.id === model : candidate.isDefault;
+    });
+    if (!selectedModel?.supportsUltracode) {
+        const modelLabel = model || `The default ${provider} model`;
+        throw new Error(
+            `${modelLabel} doesn't support ultracode. Pick a model whose supportsUltracode is true in list_models.`,
+        );
+    }
 }
 
 function summarizeThread(thread: Readonly<Thread>) {
@@ -289,6 +319,7 @@ function summarizeThread(thread: Readonly<Thread>) {
         model: true,
         effort: true,
         speedTier: true,
+        isUltracodeEnabled: true,
         runtimeMode: true,
         status: true,
         updatedAt: true,
@@ -315,7 +346,7 @@ const optionalThreadIdSchema = {
 
 const providerSchema = {
     type: 'string',
-    enum: getEnumValues(AiProvider),
+    enum: getEnumValues(AiProvider).filter((provider) => !usesCustomProvider[provider]),
 } as const;
 
 const effortSchema = {
@@ -340,6 +371,12 @@ const modelSchema = {
 const speedTierSchema = {
     type: 'string',
     description: "One of the model's speedTiers ids, from list_models. Empty for standard speed.",
+} as const;
+
+const ultracodeSchema = {
+    type: 'boolean',
+    description:
+        "Keeps dynamic workflow orchestration on for every turn, at any effort. Only a model whose supportsUltracode is true, from list_models, accepts it. Unset keeps the thread's setting when its model doesn't change.",
 } as const;
 
 /** What both providers show their agent about Agent Storm's tools as a whole. */
@@ -884,10 +921,12 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     const {thread: newThread} = await context.calls.createThread({
                         repoPath: input.baseFolder || thread.repoPath,
                         provider: thread.provider,
+                        customProviderId: thread.customProviderId,
                         model: thread.model,
                         effort: thread.effort,
                         /** Fast mode costs more, so it stays with the thread it was turned on in. */
                         speedTier: null,
+                        isUltracodeEnabled: false,
                         runtimeMode: thread.runtimeMode,
                         text: input.continuationPrompt || '',
                         isInWorktree: true,
@@ -939,6 +978,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 model: modelSchema,
                 effort: effortSchema,
                 speedTier: speedTierSchema,
+                isUltracodeEnabled: ultracodeSchema,
                 runtimeMode: runtimeModeSchema,
             },
             required: [
@@ -961,14 +1001,22 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 caller,
                 runtimeMode,
             });
+            const modelSettings = resolveModelSettings({
+                base: caller,
+                input,
+            });
+            if (input.isUltracodeEnabled) {
+                await assertUltracodeSupported({
+                    calls: context.calls,
+                    ...modelSettings,
+                });
+            }
             const {thread} = await context.calls.createThread({
                 repoPath: input.repoPath || caller.repoPath,
-                ...resolveModelSettings({
-                    base: caller,
-                    input,
-                }),
+                ...modelSettings,
                 /** Fast mode costs more, so it stays with the thread it was turned on in. */
                 speedTier: input.speedTier || null,
+                isUltracodeEnabled: !!input.isUltracodeEnabled,
                 runtimeMode,
                 text: input.text,
                 isInWorktree: !!input.isInWorktree,
@@ -1166,7 +1214,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'configure_thread',
         description: [
-            "Changes a thread's provider, model, effort, speed tier, or runtime mode. Unset settings stay as they are.",
+            "Changes a thread's provider, model, effort, speed tier, ultracode, or runtime mode. Unset settings stay as they are.",
             "A new model applies from the thread's next message. For this thread it applies when your turn ends. A running thread can't switch provider.",
             'A new runtime mode applies right away.',
         ].join(' '),
@@ -1180,6 +1228,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 model: modelSchema,
                 effort: effortSchema,
                 speedTier: speedTierSchema,
+                isUltracodeEnabled: ultracodeSchema,
                 runtimeMode: runtimeModeSchema,
             },
         },
@@ -1196,7 +1245,13 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     runtimeMode: input.runtimeMode,
                 });
             }
-            if (!input.provider && !input.model && !input.effort && input.speedTier == undefined) {
+            if (
+                !input.provider &&
+                !input.model &&
+                !input.effort &&
+                input.speedTier == undefined &&
+                input.isUltracodeEnabled == undefined
+            ) {
                 return {
                     thread: summarizeThread(await context.findThread(threadId)),
                 };
@@ -1208,6 +1263,12 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     input,
                 }),
             };
+            if (input.isUltracodeEnabled) {
+                await assertUltracodeSupported({
+                    calls: context.calls,
+                    ...modelRequest,
+                });
+            }
             if (threadId === callerId) {
                 context.runAfterTurn(callerId, async () => {
                     await context.calls.setThreadModel(modelRequest);

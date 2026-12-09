@@ -7,6 +7,7 @@ import {
     AiProvider,
     ApprovalDecision,
     type buildApi,
+    type ProviderModel,
     ReasoningEffort,
     RuntimeMode,
     type Thread,
@@ -29,6 +30,7 @@ const baseThread: Thread = {
     model: 'claude-opus-5',
     effort: ReasoningEffort.High,
     speedTier: null,
+    isUltracodeEnabled: false,
     runtimeMode: RuntimeMode.AutoAcceptEdits,
     title: 'Caller',
     status: ThreadStatus.Running,
@@ -48,6 +50,23 @@ const otherThread: Thread = {
     id: 'other',
     runtimeMode: RuntimeMode.FullAccess,
 };
+
+function createModel({
+    id,
+    supportsUltracode,
+}: Readonly<Pick<ProviderModel, 'id' | 'supportsUltracode'>>): ProviderModel {
+    return {
+        id,
+        name: id,
+        description: '',
+        isDefault: false,
+        isLegacy: false,
+        supportedEfforts: [],
+        defaultEffort: undefined,
+        speedTiers: [],
+        supportsUltracode,
+    };
+}
 
 /** A context whose calls record their requests, with every after-turn action held for the test. */
 function createTestContext(
@@ -89,6 +108,29 @@ function createTestContext(
                     cwd: '/repos/created-worktree',
                     worktreeBranch: request.branchName || 'created-worktree',
                 },
+            };
+        },
+        listModels() {
+            return {
+                models: [
+                    createModel({
+                        id: 'claude-opus-5',
+                        supportsUltracode: true,
+                    }),
+                    createModel({
+                        id: 'claude-sonnet-4-6',
+                        supportsUltracode: false,
+                    }),
+                ],
+            };
+        },
+        setThreadModel(request) {
+            requests.push({
+                call: 'setThreadModel',
+                request,
+            });
+            return {
+                thread: baseThread,
             };
         },
         moveToWorktree(request) {
@@ -235,6 +277,19 @@ async function runTool({
     });
 }
 
+function readUltracodeRequests(requests: ReadonlyArray<{request: unknown}>) {
+    return requests.map(({request}) => {
+        assert.hasKeys(request, [
+            'model',
+            'isUltracodeEnabled',
+        ]);
+        return selectFrom(request, {
+            model: true,
+            isUltracodeEnabled: true,
+        });
+    });
+}
+
 describe('create_thread', () => {
     it("defaults to the caller's checkout, model, and runtime mode", async () => {
         const {context, requests} = createTestContext();
@@ -251,9 +306,11 @@ describe('create_thread', () => {
                 request: {
                     repoPath: baseThread.repoPath,
                     provider: baseThread.provider,
+                    customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
                     effort: baseThread.effort,
                     speedTier: baseThread.speedTier,
+                    isUltracodeEnabled: false,
                     runtimeMode: baseThread.runtimeMode,
                     text: 'Fix the build.',
                     isInWorktree: false,
@@ -286,9 +343,11 @@ describe('create_thread', () => {
                 request: {
                     repoPath: baseThread.repoPath,
                     provider: baseThread.provider,
+                    customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
                     effort: baseThread.effort,
                     speedTier: null,
+                    isUltracodeEnabled: false,
                     runtimeMode: baseThread.runtimeMode,
                     text: 'Fix the build.',
                     isInWorktree: false,
@@ -299,6 +358,47 @@ describe('create_thread', () => {
                 },
             },
         ]);
+    });
+
+    it("starts without ultracode even when the caller's is on", async () => {
+        const {context, requests} = createTestContext([
+            {
+                ...baseThread,
+                isUltracodeEnabled: true,
+            },
+        ]);
+        await runTool({
+            name: 'create_thread',
+            input: {
+                text: 'Fix the build.',
+            },
+            context,
+        });
+        assert.deepEquals(readUltracodeRequests(requests), [
+            {
+                model: baseThread.model,
+                isUltracodeEnabled: false,
+            },
+        ]);
+    });
+
+    it('refuses ultracode on a model that does not support it', async () => {
+        const {context, requests} = createTestContext();
+        await assert.throws(
+            runTool({
+                name: 'create_thread',
+                input: {
+                    text: 'Fix the build.',
+                    model: 'claude-sonnet-4-6',
+                    isUltracodeEnabled: true,
+                },
+                context,
+            }),
+            {
+                matchMessage: "doesn't support ultracode",
+            },
+        );
+        assert.isEmpty(requests);
     });
 
     it("refuses a folder that isn't in the sidebar", async () => {
@@ -332,6 +432,75 @@ describe('create_thread', () => {
             }),
             {
                 matchMessage: 'asks the user less',
+            },
+        );
+        assert.isEmpty(requests);
+    });
+});
+
+describe('configure_thread', () => {
+    it('keeps ultracode while the model stays the same', async () => {
+        const {context, requests} = createTestContext([
+            baseThread,
+            {
+                ...otherThread,
+                isUltracodeEnabled: true,
+            },
+        ]);
+        await runTool({
+            name: 'configure_thread',
+            input: {
+                threadId: otherThread.id,
+                effort: ReasoningEffort.Low,
+            },
+            context,
+        });
+        assert.deepEquals(readUltracodeRequests(requests), [
+            {
+                model: otherThread.model,
+                isUltracodeEnabled: true,
+            },
+        ]);
+    });
+
+    it('turns ultracode off when the model changes', async () => {
+        const {context, requests} = createTestContext([
+            baseThread,
+            {
+                ...otherThread,
+                isUltracodeEnabled: true,
+            },
+        ]);
+        await runTool({
+            name: 'configure_thread',
+            input: {
+                threadId: otherThread.id,
+                model: 'claude-sonnet-4-6',
+            },
+            context,
+        });
+        assert.deepEquals(readUltracodeRequests(requests), [
+            {
+                model: 'claude-sonnet-4-6',
+                isUltracodeEnabled: false,
+            },
+        ]);
+    });
+
+    it('refuses ultracode on a model that does not support it', async () => {
+        const {context, requests} = createTestContext();
+        await assert.throws(
+            runTool({
+                name: 'configure_thread',
+                input: {
+                    threadId: otherThread.id,
+                    model: 'claude-sonnet-4-6',
+                    isUltracodeEnabled: true,
+                },
+                context,
+            }),
+            {
+                matchMessage: "doesn't support ultracode",
             },
         );
         assert.isEmpty(requests);
@@ -1027,9 +1196,11 @@ describe('move_to_worktree', () => {
                             request: {
                                 repoPath: baseThread.repoPath,
                                 provider: skillThread.provider,
+                                customProviderId: skillThread.customProviderId,
                                 model: skillThread.model,
                                 effort: skillThread.effort,
                                 speedTier: null,
+                                isUltracodeEnabled: false,
                                 runtimeMode: skillThread.runtimeMode,
                                 text: 'Fix the login page.',
                                 isInWorktree: true,

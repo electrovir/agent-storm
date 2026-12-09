@@ -130,6 +130,14 @@ const claudeFastSpeedTiers: ProviderModel['speedTiers'] = [
 ];
 
 /**
+ * Claude Code allows ultracode on the models that support `xhigh` effort, since its ultracode check
+ * is its `xhigh` effort check.
+ */
+function supportsClaudeUltracode(supportedEfforts: ReadonlyArray<ReasoningEffort>) {
+    return supportedEfforts.includes(ReasoningEffort.ExtraHigh);
+}
+
+/**
  * Why Claude Code ran a fast request at standard speed, worded as Claude Code words it. `pending`
  * isn't here: it only means Claude Code hasn't finished checking the account yet.
  */
@@ -322,6 +330,7 @@ const olderClaudeModels: ReadonlyArray<ProviderModel> = [
         description: '',
         isDefault: false,
         isLegacy: true,
+        supportsUltracode: supportsClaudeUltracode(model.supportedEfforts),
     };
 });
 
@@ -704,13 +713,13 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             });
             return sessionId;
         },
-        async listModels({cwd}) {
+        async listModels({cwd, env}) {
             const prompt = createMessageQueue();
             const claudeQuery = query({
                 prompt,
                 options: {
                     cwd,
-                    env: createClaudeEnv(undefined),
+                    env: createClaudeEnv(env),
                     /** Skips connecting MCP servers, which listing models doesn't need. */
                     strictMcpConfig: true,
                 },
@@ -738,15 +747,17 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         ...reportedModels
                             .filter((model) => !coveringModel || model !== defaultAliasModel)
                             .map((model): ProviderModel => {
+                                const supportedEfforts = model.supportsEffort
+                                    ? parseReasoningEfforts(model.supportedEffortLevels)
+                                    : [];
                                 return {
                                     id: model.value,
                                     ...splitClaudeModelVersion(model),
                                     isDefault: model === defaultModel,
                                     isLegacy: false,
-                                    supportedEfforts: model.supportsEffort
-                                        ? parseReasoningEfforts(model.supportedEffortLevels)
-                                        : [],
+                                    supportedEfforts,
                                     speedTiers: model.supportsFastMode ? claudeFastSpeedTiers : [],
+                                    supportsUltracode: supportsClaudeUltracode(supportedEfforts),
                                 };
                             }),
                         ...olderClaudeModels.filter((model) => !reportedIds.includes(model.id)),
@@ -817,12 +828,12 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 },
             });
         },
-        async generateTitle({cwd, prompt}) {
+        async generateTitle({cwd, prompt, env}) {
             const claudeQuery = query({
                 prompt,
                 options: {
                     cwd,
-                    env: createClaudeEnv(undefined),
+                    env: createClaudeEnv(env),
                     model: 'haiku',
                     tools: [],
                     maxTurns: 1,
@@ -946,6 +957,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             model,
             effort,
             speedTier,
+            isUltracodeEnabled,
             runtimeMode,
             providerSessionId,
             sink,
@@ -1177,6 +1189,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     /** Overrides `fastMode` in the user's settings. */
                     settings: {
                         fastMode: speedTier === claudeFastSpeedTier,
+                        ultracode: isUltracodeEnabled,
                         /**
                          * The SDK deletes `NODE_OPTIONS` from the environment it spawns Claude
                          * with. Settings `env` puts it back for the agent's own commands.
@@ -1715,6 +1728,8 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     await claudeQuery.setModel(settings.model || undefined);
                     await claudeQuery.applyFlagSettings({
                         fastMode: settings.speedTier === claudeFastSpeedTier,
+                        /** A changed `effortLevel` sent without `ultracode` turns it off. */
+                        ultracode: settings.isUltracodeEnabled,
                         /** `null` returns the session to the model's default effort. */
                         effortLevel: (settings.effort && claudeEfforts[settings.effort]) || null,
                     });
