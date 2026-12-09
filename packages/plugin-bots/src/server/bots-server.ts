@@ -20,6 +20,7 @@ import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
     createBlockingInterval,
+    createCuid2,
     extractErrorMessage,
     getObjectTypedEntries,
     getObjectTypedKeys,
@@ -46,7 +47,7 @@ import {
 } from '../bots-api.js';
 import {BotsNotificationName, botsNotificationTypes} from '../notification-types.js';
 import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
-import {findLaneThread, pruneAiThreads} from './bot-ai-threads.js';
+import {findLaneThread, pruneAiThreads, splitRunEnv} from './bot-ai-threads.js';
 import {startBotCallServer, type BotCallHandlers} from './bot-call-server.js';
 import {createBotId, createRepoId, listRepoBots, readRepoConfig} from './bot-discovery.js';
 import {
@@ -201,6 +202,11 @@ export default definePluginServer({
             isStopped: boolean;
             /** Removes the environment variable reader from the Build that last got it. */
             unregisterThreadOwner: (() => void) | undefined;
+            /**
+             * Each bot thread's variables from the run that last sent it work, by thread id. Never
+             * saved, so they can hold secrets, and a restarted app has none until the next run.
+             */
+            runThreadEnvs: Map<string, ReturnType<typeof splitRunEnv>['threadEnv']>;
         } = {
             stored: storedBots,
             botEnvs: storedBotEnvs,
@@ -218,6 +224,7 @@ export default definePluginServer({
             shellLookups: new Map(),
             isStopped: false,
             unregisterThreadOwner: undefined,
+            runThreadEnvs: new Map(),
         };
 
         /** A run still marked running belongs to an app that stopped before it ended. */
@@ -589,7 +596,7 @@ export default definePluginServer({
             state.botEnvs = {
                 bots: state.botEnvs.bots.filter((stored) => !goneBotIdSet.has(stored.botId)),
             };
-            state.aiThreads = state.aiThreads.filter((thread) => !goneBotIdSet.has(thread.botId));
+            replaceAiThreads(state.aiThreads.filter((thread) => !goneBotIdSet.has(thread.botId)));
             goneBotIds.forEach((botId) => {
                 clearTimeout(state.runWriteTimers.get(botId));
                 state.runWriteTimers.delete(botId);
@@ -895,10 +902,27 @@ export default definePluginServer({
             );
         }
 
+        /**
+         * Replaces the tracked AI threads, forgetting the run variables of each thread dropped.
+         * Build reads a tracked thread's run variables each time it starts the thread's session
+         * again, so they can't be forgotten any sooner.
+         */
+        function replaceAiThreads(threads: ReadonlyArray<StoredAiThreads['threads'][number]>) {
+            state.aiThreads
+                .filter(({threadId}) => !threads.some((kept) => kept.threadId === threadId))
+                .forEach(({threadId}) => {
+                    state.runThreadEnvs.delete(threadId);
+                });
+            state.aiThreads = [
+                ...threads,
+            ];
+        }
+
         /** Starts a Build thread in the run's repo, on the run's model and its bot's settings. */
         async function startRunThread({
             run,
             ai,
+            threadEnv,
             ...params
         }: Readonly<
             Pick<
@@ -906,7 +930,6 @@ export default definePluginServer({
                 | 'origin'
                 | 'text'
                 | 'isInWorktree'
-                | 'env'
                 | 'title'
                 | 'workingDirectory'
                 | 'isUnattended'
@@ -914,18 +937,23 @@ export default definePluginServer({
             > & {
                 run: Readonly<ActiveRun>;
                 ai: Readonly<BotAi>;
+                threadEnv: ReturnType<typeof splitRunEnv>['threadEnv'];
             }
         >) {
             const runSettings = readSettings(run.botId);
+            const threadId = createCuid2();
+            state.runThreadEnvs.set(threadId, threadEnv);
             return await (
                 await requireBuild()
             ).startPluginThread({
                 ...params,
+                threadId,
                 cwd: run.repoPath,
                 provider: buildProviders[ai.provider],
                 model: ai.model,
                 effort: ai.effort ? buildEfforts[ai.effort] : undefined,
                 speedTier: runSettings.speedTier || undefined,
+                isUltracodeEnabled: runSettings.isUltracodeEnabled,
                 authMethodId: runSettings.authMethodId || undefined,
                 runtimeMode: runSettings.runtimeMode,
                 pluginId: botsPluginId,
@@ -938,7 +966,16 @@ export default definePluginServer({
                 await waitForPlugin(buildExportsKey)
             )?.registerThreadOwner({
                 pluginId: botsPluginId,
-                readEnv: readBotEnv,
+                readEnv({ownerId, threadId}) {
+                    const threadEnv = state.runThreadEnvs.get(threadId);
+                    return {
+                        env: {
+                            ...threadEnv?.env,
+                            ...readBotEnv(ownerId),
+                        },
+                        mcpServerEnvs: threadEnv?.mcpServerEnvs || {},
+                    };
+                },
             });
         }
 
@@ -1208,6 +1245,10 @@ export default definePluginServer({
                         `The bot's ${busyPlace} is still busy with an earlier message, so the AI run didn't start.`,
                     );
                 }
+                const {threadEnv, tools} = splitRunEnv(request);
+                if (botThread) {
+                    state.runThreadEnvs.set(botThread.id, threadEnv);
+                }
                 const thread =
                     (botThread &&
                         (await build.continuePluginThread({
@@ -1216,6 +1257,7 @@ export default definePluginServer({
                             model: request.ai.model,
                             effort: request.ai.effort ? buildEfforts[request.ai.effort] : undefined,
                             speedTier: runSettings.speedTier || undefined,
+                            isUltracodeEnabled: runSettings.isUltracodeEnabled,
                             authMethodId: runSettings.authMethodId || undefined,
                             runtimeMode: runSettings.runtimeMode,
                             isUnattended: !!request.isUnattended,
@@ -1226,13 +1268,13 @@ export default definePluginServer({
                         origin: ThreadOrigin.Bot,
                         text: request.text,
                         isInWorktree: false,
-                        env: request.env,
+                        threadEnv,
                         title: request.lane
                             ? `${run.entry.name} bot (${request.lane})`
                             : `${run.entry.name} bot`,
                         workingDirectory: request.cwd || undefined,
                         isUnattended: !!request.isUnattended,
-                        tools: request.tools || undefined,
+                        tools,
                     }));
                 state.stoppedAiThreads.delete(thread.id);
                 const now = Date.now();
@@ -1247,7 +1289,7 @@ export default definePluginServer({
                         },
                     ).milliseconds;
                 /** Older messages are out of every limit's window. */
-                state.aiThreads = [
+                replaceAiThreads([
                     ...pruneAiThreads({
                         threads: state.aiThreads,
                         oldestMessageAt,
@@ -1259,7 +1301,7 @@ export default definePluginServer({
                         launchKey,
                         lane: request.lane || undefined,
                     },
-                ];
+                ]);
                 await storage.writeAiThreads({
                     threads: state.aiThreads,
                 });
@@ -1363,7 +1405,10 @@ export default definePluginServer({
                     origin: ThreadOrigin.User,
                     text: request.text,
                     isInWorktree: request.isInWorktree,
-                    env: request.env || {},
+                    threadEnv: {
+                        env: request.env || {},
+                        mcpServerEnvs: {},
+                    },
                     title: request.title || undefined,
                     workingDirectory: request.cwd || undefined,
                     isUnattended: !!request.isUnattended,

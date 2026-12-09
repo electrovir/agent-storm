@@ -93,6 +93,11 @@ export enum AiProvider {
     Claude = 'claude',
     Codex = 'codex',
     Antigravity = 'antigravity',
+    /**
+     * A provider the user added, such as Together AI, which Codex runs against. A thread's
+     * `customProviderId` says which.
+     */
+    Custom = 'custom',
 }
 
 /** How much thinking a model does before it answers. */
@@ -170,7 +175,10 @@ export const pluginThreadToolsShape = defineShape({
     additionalDirectories: [
         '',
     ],
-    /** MCP servers added to the thread's own, keyed by server name. */
+    /**
+     * MCP servers added to the thread's own, keyed by server name. Their variables come from the
+     * owner's `readEnv`.
+     */
     mcpServers: recordShape({
         keys: '',
         values: {
@@ -178,10 +186,6 @@ export const pluginThreadToolsShape = defineShape({
             args: [
                 '',
             ],
-            env: recordShape({
-                keys: '',
-                values: '',
-            }),
         },
     }),
 });
@@ -231,10 +235,10 @@ export type BuildServerExports = Readonly<{
                 runtimeMode: RuntimeMode;
                 isInWorktree: boolean;
                 /**
-                 * Set on the thread's provider process over the folder's own variables, for the
-                 * thread's life.
+                 * The new thread's id, which the plugin's `registerThreadOwner` reader gets, so the
+                 * plugin can have the thread's variables ready before its provider starts.
                  */
-                env: Readonly<Record<string, string>>;
+                threadId: string;
                 /**
                  * The plugin starting the thread, whose `registerThreadOwner` reader gives more
                  * variables for it.
@@ -247,6 +251,8 @@ export type BuildServerExports = Readonly<{
                 title: string;
                 effort: ReasoningEffort;
                 speedTier: string;
+                /** Only for a Claude model that supports it. */
+                isUltracodeEnabled: boolean;
                 /** Unset for the folder's default, then the global default. */
                 authMethodId: string;
                 /** Runs the thread in this folder while it stays grouped under `cwd`. */
@@ -256,16 +262,16 @@ export type BuildServerExports = Readonly<{
                  * user.
                  */
                 isUnattended: boolean;
-                /** Kept for the thread's life, as `env` is. */
+                /** Saved with the thread, for its life. */
                 tools: PluginThreadTools;
             }>
         >,
     ): Promise<PluginThread>;
     /**
      * Sends `text` to a thread `startPluginThread` started, first moving it onto `model`, `effort`,
-     * `speedTier`, `authMethodId`, and `runtimeMode` on its provider when they changed. Its folder
-     * and `env` stay as they were when it started. Undefined, without sending, for a thread that is
-     * archived or never existed.
+     * `speedTier`, `isUltracodeEnabled`, `authMethodId`, and `runtimeMode` on its provider when
+     * they changed. Its folder and tools stay as they were when it started. Undefined, without
+     * sending, for a thread that is archived or never existed.
      */
     continuePluginThread(
         params: Readonly<
@@ -279,6 +285,8 @@ export type BuildServerExports = Readonly<{
             } & PartialWithUndefined<{
                 effort: ReasoningEffort;
                 speedTier: string;
+                /** Only for a Claude model that supports it. */
+                isUltracodeEnabled: boolean;
                 /** Unset for the folder's default, then the global default. */
                 authMethodId: string;
             }>
@@ -289,16 +297,28 @@ export type BuildServerExports = Readonly<{
     /** Stops the thread's turn, declining whatever it waits on the user for. */
     interruptPluginThread(threadId: string): Promise<void>;
     /**
-     * Has `readEnv` give variables set on the provider of each thread `pluginId` started, over the
-     * folder's own and the thread's `env`, each time that provider starts. A provider API key among
-     * them, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, replaces the user's own login. A
-     * restarted Build has none, and a plugin's dependency restarting doesn't restart the plugin, so
-     * register again on a schedule. Returns the call that removes it.
+     * Has `readEnv` give the variables of each thread `pluginId` started, each time that thread's
+     * provider starts. Build never saves them, so they can hold secrets. `env` is set on the
+     * provider over the folder's own variables, and a provider API key among them, such as
+     * `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, replaces the user's own login. A restarted Build has
+     * no reader, and a plugin's dependency restarting doesn't restart the plugin, so register again
+     * on a schedule. Returns the call that removes it.
      */
     registerThreadOwner(
         params: Readonly<{
             pluginId: string;
-            readEnv(ownerId: string): MaybePromise<Readonly<Record<string, string>>>;
+            readEnv(
+                params: Readonly<{
+                    ownerId: string;
+                    threadId: string;
+                }>,
+            ): MaybePromise<
+                Readonly<{
+                    env: Readonly<Record<string, string>>;
+                    /** Each of the thread's `tools.mcpServers` variables, by server name. */
+                    mcpServerEnvs: Readonly<Record<string, Readonly<Record<string, string>>>>;
+                }>
+            >;
         }>,
     ): () => void;
 }>;

@@ -23,6 +23,7 @@ module.exports = {
         'lezer',
         'modelcontextprotocol',
         'prebuilds',
+        'ultracode',
         'webgl',
     ],
 };

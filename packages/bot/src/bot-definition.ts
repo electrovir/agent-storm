@@ -60,7 +60,7 @@ export type BotExecute = RequireExactlyOne<{
          * configuration, so the repo's `.mcp.json` is ignored. Codex adds them to the servers in
          * its own config, and its server names may only hold letters, digits, dashes, and
          * underscores. Inside Agent Storm, they're added to the thread's own servers, and their
-         * `env` is saved with the thread in plain text, as the run's `env` is.
+         * `env` is kept as the run's `env` is.
          */
         mcpServers: Readonly<
             Record<
@@ -78,7 +78,9 @@ export type BotExecute = RequireExactlyOne<{
         >;
         /**
          * Extra environment variables for this run's model, on top of the bot's `env`. Agent Storm
-         * saves them with the run's thread in plain text, so they must not hold secrets.
+         * keeps them in memory and never saves them with the run's thread, so they can hold
+         * secrets. After Agent Storm restarts, a message typed into the thread gets none of them
+         * until the bot's next run sends them again.
          */
         env: Readonly<Record<string, string>>;
         /**
@@ -164,8 +166,8 @@ export type BotDefinition<Args extends ArgDefinitions = ArgDefinitions> = {
     /** Everything the bot accepts after its name on the `agent-storm-bot` command line. */
     args: Args;
     /**
-     * Extra environment variables for the model, on top of this process's own. Agent Storm saves
-     * them with each thread the bot starts in plain text, so they must not hold secrets.
+     * Extra environment variables for the model, on top of this process's own. Agent Storm keeps
+     * them as it keeps a run's `env`, never saving them with the bot's threads.
      */
     env: Readonly<Record<string, string>>;
     /** Overrides the config's {@link StandalonePolicy} for this bot. */

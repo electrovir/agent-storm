@@ -1,6 +1,6 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {findLaneThread, pruneAiThreads} from './bot-ai-threads.js';
+import {findLaneThread, pruneAiThreads, splitRunEnv} from './bot-ai-threads.js';
 
 function createThread({
     threadId,
@@ -72,6 +72,77 @@ describe(pruneAiThreads.name, () => {
                 'lane-old',
                 'default-new',
             ],
+        );
+    });
+});
+
+describe(splitRunEnv.name, () => {
+    it("keeps every variable out of the tools Build saves with the run's thread", () => {
+        const tools = {
+            allowedTools: [
+                'Read',
+            ],
+            disallowedTools: [],
+            additionalDirectories: [],
+        };
+        assert.deepEquals(
+            splitRunEnv({
+                env: {
+                    BOT_RUN: '1',
+                },
+                tools: {
+                    ...tools,
+                    mcpServers: {
+                        github: {
+                            command: 'node',
+                            args: [
+                                'server.js',
+                            ],
+                            env: {
+                                GITHUB_TOKEN: 'secret',
+                            },
+                        },
+                    },
+                },
+            }),
+            {
+                threadEnv: {
+                    env: {
+                        BOT_RUN: '1',
+                    },
+                    mcpServerEnvs: {
+                        github: {
+                            GITHUB_TOKEN: 'secret',
+                        },
+                    },
+                },
+                tools: {
+                    ...tools,
+                    mcpServers: {
+                        github: {
+                            command: 'node',
+                            args: [
+                                'server.js',
+                            ],
+                        },
+                    },
+                },
+            },
+        );
+    });
+    it('gives no MCP server variables to a run from a bot CLI too old to send tools', () => {
+        assert.deepEquals(
+            splitRunEnv({
+                env: {},
+                tools: undefined,
+            }),
+            {
+                threadEnv: {
+                    env: {},
+                    mcpServerEnvs: {},
+                },
+                tools: undefined,
+            },
         );
     });
 });

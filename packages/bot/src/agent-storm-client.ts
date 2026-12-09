@@ -59,8 +59,8 @@ export type AgentStormClient = Readonly<{
      * Starts a thread in Agent Storm's sidebar for the user to pick up, without waiting for it.
      * Runs on the bot's model unless `ai` is set, and counts toward the bot's `maxSpendPerDayUsd`.
      * `threadId` is `undefined` outside Agent Storm, and when that limit kept the thread from
-     * starting. Agent Storm saves `env` with the thread in plain text, so it must not hold
-     * secrets.
+     * starting. Agent Storm keeps `env` in memory and never saves it with the thread, so it can
+     * hold secrets. After Agent Storm restarts, the thread runs without it.
      */
     startThread(
         params: Readonly<

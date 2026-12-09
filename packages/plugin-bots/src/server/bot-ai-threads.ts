@@ -1,3 +1,5 @@
+import {type BotCallRequest} from '@agent-storm/bot/src/protocol.js';
+import {mapObjectValues, omitObjectKeys} from '@augment-vir/common';
 import {type StoredAiThreads} from './bots-storage.js';
 
 type StoredAiThread = StoredAiThreads['threads'][number];
@@ -50,4 +52,28 @@ export function pruneAiThreads({
             stored.startedAt > oldestMessageAt || latestIndexByLane.get(toLaneKey(stored)) === index
         );
     });
+}
+
+/**
+ * Splits an AI run's variables, which only the bots server keeps, from the tools that Build saves
+ * with the run's thread.
+ */
+export function splitRunEnv({
+    env,
+    tools,
+}: Readonly<Pick<BotCallRequest<'startAi'>, 'env' | 'tools'>>) {
+    return {
+        threadEnv: {
+            env,
+            mcpServerEnvs: mapObjectValues(tools?.mcpServers || {}, (name, server) => server.env),
+        },
+        tools: tools
+            ? {
+                  ...tools,
+                  mcpServers: mapObjectValues(tools.mcpServers, (name, server) => {
+                      return omitObjectKeys(server, ['env']);
+                  }),
+              }
+            : undefined,
+    };
 }

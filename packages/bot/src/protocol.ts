@@ -241,7 +241,7 @@ export const botCalls = {
             /** The repo root when unset. */
             cwd: nullableShape(''),
             isUnattended: nullableShape(false),
-            /** Extra environment variables for the thread's model, saved with the thread. */
+            /** Extra environment variables for the thread's model, never saved with the thread. */
             env: nullableShape(environmentShape),
         }),
         responseShape: defineShape({

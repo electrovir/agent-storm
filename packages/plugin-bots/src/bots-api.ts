@@ -4,7 +4,7 @@ import {environmentShape} from '@agent-storm/bot/src/protocol.js';
 import {botsPluginId, definePluginApi} from '@agent-storm/common';
 import {RuntimeMode} from '@agent-storm/plugin-build/src/build-api.js';
 import {anyDurationShape} from 'date-vir';
-import {defineShape, enumShape, nullableShape} from 'object-shape-tester';
+import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
 
 export {botsPluginId} from '@agent-storm/common';
 
@@ -74,6 +74,10 @@ export const botSettingsShape = defineShape({
     ai: nullableShape(botAiShape),
     /** The faster service tier of the model `ai` picks, when it has one. */
     speedTier: nullableShape(''),
+    /** Whether the bot's AI runs use ultracode, when the model of `ai` supports it. */
+    isUltracodeEnabled: optionalShape(false, {
+        alsoUndefined: true,
+    }),
     /** What the bot's AI runs log in with. Unset for the folder's default, then the global default. */
     authMethodId: nullableShape(''),
     /** How much the bot's AI runs may do without asking. */
