@@ -29,6 +29,7 @@ self.addEventListener('push', (event) => {
             renotify: true,
             requireInteraction: !!notification.isPersistent,
             data: {
+                id: notification.id,
                 paths,
             },
         }),

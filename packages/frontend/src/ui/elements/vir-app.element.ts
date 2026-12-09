@@ -1,4 +1,4 @@
-import {type AppNotification} from '@agent-storm/common';
+import {isNotificationRouteShown, type AppNotification} from '@agent-storm/common';
 import {
     applyThemeMode,
     applyTypography,
@@ -58,18 +58,19 @@ function dismissNotifications(
 }
 
 /**
- * The toasts that open `paths`. A persistent one would otherwise outlive what it announced, such as
- * a thread's "Finished." staying up through the thread's next turn.
+ * The toasts that `route` shows. A persistent one would otherwise outlive what it announced, such
+ * as a thread's "Finished." staying up through the thread's next turn.
  */
-function findRouteNotificationIds(
+function findShownNotificationIds(
     notifications: ReadonlyArray<AppNotification>,
-    paths: ReadonlyArray<string>,
+    route: ReadonlyArray<string>,
 ) {
     return notifications
         .filter((notification) => {
-            return check.jsonEquals(notification.paths, [
-                ...paths,
-            ]);
+            return isNotificationRouteShown({
+                paths: notification.paths,
+                route,
+            });
         })
         .map((notification) => notification.id);
 }
@@ -176,13 +177,9 @@ export const VirApp = defineAppElement()({
         globalThis.addEventListener('keydown', openSettingsOnShortcut, true);
         const inAppNotifications = startInAppNotifications({
             async onNotification(notification) {
-                const replacedIds = findRouteNotificationIds(
-                    state.notifications.value,
-                    notification.paths,
-                );
                 state.notifications.setValue([
                     ...state.notifications.value
-                        .filter((existing) => !replacedIds.includes(existing.id))
+                        .filter((existing) => !check.jsonEquals(existing.paths, notification.paths))
                         .slice(-4),
                     notification,
                 ]);
@@ -196,14 +193,19 @@ export const VirApp = defineAppElement()({
                     notification.id,
                 ]);
             },
-            onDismissed(dismissedIds) {
+            async onDismissed(dismissedIds) {
                 dismissNotifications(state.notifications, dismissedIds);
+                await closePushNotifications({
+                    ids: dismissedIds,
+                });
             },
             async onRouteSeen(paths) {
-                const seenIds = findRouteNotificationIds(state.notifications.value, paths);
+                const seenIds = findShownNotificationIds(state.notifications.value, paths);
                 dismissNotifications(state.notifications, seenIds);
                 inAppNotifications.sendDismissed(seenIds);
-                await closePushNotifications(paths);
+                await closePushNotifications({
+                    route: paths,
+                });
             },
         });
         updateState({

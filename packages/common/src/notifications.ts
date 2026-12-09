@@ -78,6 +78,25 @@ export const notificationShape = defineShape({
 
 export type AppNotification = typeof notificationShape.runtimeType;
 
+/**
+ * Whether a window on `route` shows what a notification that opens `paths` is about. A
+ * notification's route can end by repeating the segment before it, such as a Build thread's id to
+ * pick that thread's chat tab, and the route without that tab pick still shows it.
+ */
+export function isNotificationRouteShown({
+    paths,
+    route,
+}: Readonly<{
+    paths: ReadonlyArray<string>;
+    route: ReadonlyArray<string>;
+}>) {
+    return (
+        route.every((segment, index) => segment === paths[index]) &&
+        (paths.length === route.length ||
+            (paths.length === route.length + 1 && paths.at(-1) === route.at(-1)))
+    );
+}
+
 const defaultChoices: Readonly<
     Record<NotificationDelivery, (type: Readonly<Pick<NotificationType, 'isOptIn'>>) => boolean>
 > = {

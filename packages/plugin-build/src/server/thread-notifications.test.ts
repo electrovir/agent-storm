@@ -190,6 +190,48 @@ describe(findThreadNotification.name, () => {
 });
 
 describe(createThreadNotifier.name, () => {
+    it('takes back the attention notification once the question is answered', () => {
+        const rescinded: Pick<NotifyParams, 'type' | 'paths'>[] = [];
+        const notifier = createThreadNotifier({
+            notify() {},
+            rescind(params) {
+                rescinded.push(params);
+            },
+        });
+        notifier.seed({
+            threads: [
+                runningThread,
+            ],
+            folders: [],
+        });
+        notifier.observeThread({
+            ...runningThread,
+            status: ThreadStatus.NeedsApproval,
+            isAskingQuestion: true,
+        });
+        const whileAsking = rescinded.length;
+        notifier.observeThread(runningThread);
+        assert.deepEquals(
+            {
+                whileAsking,
+                rescinded,
+            },
+            {
+                whileAsking: 0,
+                rescinded: [
+                    {
+                        type: buildNotificationTypes[BuildNotificationName.NeedsAttention],
+                        paths: [
+                            buildPluginId,
+                            userThread.id,
+                            userThread.id,
+                        ],
+                    },
+                ],
+            },
+        );
+    });
+
     it('uses a folder PR change received during startup when the thread finishes', () => {
         const sent: NotifyParams[] = [];
         const notifier = createThreadNotifier({

@@ -1,7 +1,7 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {NotificationDelivery} from './enums.js';
-import {isNotificationEnabled} from './notifications.js';
+import {isNotificationEnabled, isNotificationRouteShown} from './notifications.js';
 
 const type = {
     id: 'build:thread-finished',
@@ -84,6 +84,47 @@ describe(isNotificationEnabled.name, () => {
                 delivery: NotificationDelivery.InApp,
                 folders,
             }),
+        );
+    });
+});
+
+describe(isNotificationRouteShown.name, () => {
+    it('ignores a trailing tab pick that repeats the segment before it', () => {
+        assert.deepEquals(
+            [
+                [
+                    'build',
+                    'thread-1',
+                    'thread-1',
+                ],
+                [
+                    'build',
+                    'thread-1',
+                ],
+                [
+                    'build',
+                    'thread-1',
+                    'thread-2',
+                ],
+                [
+                    'build',
+                ],
+            ].map((route) => {
+                return isNotificationRouteShown({
+                    paths: [
+                        'build',
+                        'thread-1',
+                        'thread-1',
+                    ],
+                    route,
+                });
+            }),
+            [
+                true,
+                true,
+                false,
+                false,
+            ],
         );
     });
 });

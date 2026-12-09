@@ -1,6 +1,7 @@
 import {
     isInAudience,
     isNotificationEnabled,
+    isNotificationRouteShown,
     NotificationDelivery,
     type AppNotification,
     type notificationsWebSocket,
@@ -392,8 +393,8 @@ function findOverrideFolders(folder: string) {
  * Shows a notification by each delivery the user's settings turn on for its type and folder. A push
  * is skipped if an active window is among the toast recipients, and otherwise goes only to the
  * device each recipient account last had an active window on, or to all its devices before it has
- * had one. Nothing is shown while the user is looking at a window already on the notification's
- * route.
+ * had one. Nothing is shown while the user is looking at a window that already shows the
+ * notification's route.
  */
 export async function sendNotification({
     type,
@@ -426,9 +427,9 @@ export async function sendNotification({
         ]) => {
             return (
                 windowState.isActive &&
-                routesMatch({
-                    paths: windowState.paths,
-                    otherPaths: paths,
+                isNotificationRouteShown({
+                    paths,
+                    route: windowState.paths,
                 })
             );
         },

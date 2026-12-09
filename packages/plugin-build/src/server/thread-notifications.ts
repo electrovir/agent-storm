@@ -470,6 +470,20 @@ export function createThreadNotifier({
                 thread,
                 threads: threads.values(),
             });
+            /** A question answered or a failure retried anywhere no longer needs the user. */
+            if (
+                previous &&
+                attentionReasons[readShownThreadStatus(previous)] &&
+                !attentionReasons[readShownThreadStatus(thread)]
+            ) {
+                rescind({
+                    type: buildNotificationTypes[BuildNotificationName.NeedsAttention],
+                    paths: threadPathFinders[thread.origin]({
+                        thread,
+                        threads: threads.values(),
+                    }),
+                });
+            }
             const hold = heldThreads.get(thread.id);
             const isWorking = isThreadWorking(thread);
             if (hold && isWorking) {

@@ -1,4 +1,5 @@
 import {
+    isNotificationRouteShown,
     pushKeyEndpoint,
     pushSubscribeEndpoint,
     pushTestEndpoint,
@@ -6,11 +7,14 @@ import {
 } from '@agent-storm/common';
 import {fetchApi, localStorageClient} from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
-import {randomString} from '@augment-vir/common';
+import {randomString, type PartialWithUndefined} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
 
 const pushDataShape = defineShape({
+    id: optionalShape('', {
+        alsoUndefined: true,
+    }),
     paths: optionalShape(unknownShape(), {
         alsoUndefined: true,
     }),
@@ -147,17 +151,36 @@ export async function sendTestPush() {
     ).errorMessage;
 }
 
-/** Closes this device's shown push notifications that open `paths`. */
-export async function closePushNotifications(paths: ReadonlyArray<string>) {
+function isStringArray(value: unknown): value is string[] {
+    return check.isArray(value) && value.every((entry) => check.isString(entry));
+}
+
+/** Closes this device's shown push notifications that `route` shows or whose id is in `ids`. */
+export async function closePushNotifications({
+    route,
+    ids,
+}: Readonly<
+    PartialWithUndefined<{
+        route: ReadonlyArray<string>;
+        ids: ReadonlyArray<string>;
+    }>
+>) {
     if (!globalThis.isSecureContext || !hasPushApis()) {
         return;
     }
     const registration = await navigator.serviceWorker.getRegistration(serviceWorkerPath);
     (await registration?.getNotifications())
         ?.filter((notification) => {
+            const data: unknown = notification.data;
             return (
-                checkValidShape(notification.data, pushDataShape) &&
-                check.jsonEquals(notification.data.paths, paths)
+                checkValidShape(data, pushDataShape) &&
+                ((!!data.id && !!ids?.includes(data.id)) ||
+                    (!!route &&
+                        isStringArray(data.paths) &&
+                        isNotificationRouteShown({
+                            paths: data.paths,
+                            route,
+                        })))
             );
         })
         .forEach((notification) => notification.close());
@@ -175,12 +198,7 @@ export function startPushNotifications(navigate: (paths: ReadonlyArray<string>) 
     const lifecycle = new AbortController();
     function navigateOnClick(event: MessageEvent<unknown>) {
         const data: unknown = event.data;
-        if (
-            checkValidShape(data, pushDataShape) &&
-            'paths' in data &&
-            check.isArray(data.paths) &&
-            data.paths.every((path) => check.isString(path))
-        ) {
+        if (checkValidShape(data, pushDataShape) && isStringArray(data.paths)) {
             navigate(data.paths);
         }
     }

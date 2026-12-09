@@ -1,4 +1,5 @@
 import {
+    isNotificationRouteShown,
     notificationsWebSocket,
     type AppNotification,
     type notificationWindowStateShape,
@@ -102,7 +103,13 @@ export function startInAppNotifications({
                              * route.
                              */
                             const paths = router.readCurrentRoute().paths;
-                            if (isWindowActive() && check.jsonEquals(paths, message.paths)) {
+                            if (
+                                isWindowActive() &&
+                                isNotificationRouteShown({
+                                    paths: message.paths,
+                                    route: paths,
+                                })
+                            ) {
                                 onRouteSeen(paths);
                             }
                         }
