@@ -3,12 +3,20 @@
 import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {createFullDateInUserTimezone} from 'date-vir';
-import {AuthMethodColor, UsageProvider, UsageSpeed} from '../usage-api.js';
+import {viraColorPalette} from 'vira';
+import {
+    AuthMethodColor,
+    UsageAuthMethod,
+    UsageProvider,
+    usageProviderLabels,
+    UsageSpeed,
+} from '../usage-api.js';
 import {
     authMethodColors,
     findAuthMethodChartColor,
     formatDays,
     listRecentDays,
+    listUsageSources,
     shortenPrUrl,
     toAuthMethodDailyValues,
     toSpeedDailyValues,
@@ -84,16 +92,51 @@ describe(formatDays.name, () => {
 });
 
 describe(toSpeedDailyValues.name, () => {
-    it('lists every speed each provider offers, summing auth methods, with zero on days without usage', () => {
+    const customAuthMethod = {
+        key: 'together-key',
+        label: 'Together key',
+        provider: UsageProvider.Custom,
+        authMethod: UsageAuthMethod.ApiKey,
+        customProviderName: 'Together AI',
+        isHidden: false,
+    };
+    const authMethods = [
+        customAuthMethod,
+        {
+            ...customAuthMethod,
+            key: 'fireworks-key',
+            customProviderName: 'Fireworks',
+        },
+    ];
+
+    it('lists every speed of each provider and custom provider, summing auth methods, with zero on days without usage', () => {
+        const values = toSpeedDailyValues({
+            daily: [
+                ...daily,
+                {
+                    ...dailyEntry,
+                    provider: UsageProvider.Custom,
+                    speed: UsageSpeed.Standard,
+                    authMethodKey: customAuthMethod.key,
+                },
+            ],
+            days,
+            measure: UsageMeasure.Tokens,
+            sources: listUsageSources(authMethods),
+            authMethods,
+        });
+
         assert.deepEquals(
-            toSpeedDailyValues({
-                daily,
-                days,
-                measure: UsageMeasure.Tokens,
+            values.map(({label, speed, values}) => {
+                return {
+                    label,
+                    speed,
+                    values,
+                };
             }),
             [
                 {
-                    provider: UsageProvider.Claude,
+                    label: 'Claude',
                     speed: UsageSpeed.Standard,
                     values: [
                         0,
@@ -101,7 +144,7 @@ describe(toSpeedDailyValues.name, () => {
                     ],
                 },
                 {
-                    provider: UsageProvider.Claude,
+                    label: 'Claude',
                     speed: UsageSpeed.Fast,
                     values: [
                         0,
@@ -109,7 +152,7 @@ describe(toSpeedDailyValues.name, () => {
                     ],
                 },
                 {
-                    provider: UsageProvider.Codex,
+                    label: 'Codex',
                     speed: UsageSpeed.Standard,
                     values: [
                         0,
@@ -117,7 +160,7 @@ describe(toSpeedDailyValues.name, () => {
                     ],
                 },
                 {
-                    provider: UsageProvider.Codex,
+                    label: 'Codex',
                     speed: UsageSpeed.Fast,
                     values: [
                         0,
@@ -125,7 +168,7 @@ describe(toSpeedDailyValues.name, () => {
                     ],
                 },
                 {
-                    provider: UsageProvider.Codex,
+                    label: 'Codex',
                     speed: UsageSpeed.Ultrafast,
                     values: [
                         0,
@@ -133,7 +176,23 @@ describe(toSpeedDailyValues.name, () => {
                     ],
                 },
                 {
-                    provider: UsageProvider.Antigravity,
+                    label: 'Antigravity',
+                    speed: UsageSpeed.Standard,
+                    values: [
+                        0,
+                        0,
+                    ],
+                },
+                {
+                    label: 'Together AI',
+                    speed: UsageSpeed.Standard,
+                    values: [
+                        0,
+                        100,
+                    ],
+                },
+                {
+                    label: 'Fireworks',
                     speed: UsageSpeed.Standard,
                     values: [
                         0,
@@ -141,6 +200,38 @@ describe(toSpeedDailyValues.name, () => {
                     ],
                 },
             ],
+        );
+        assert.notDeepEquals(values.at(-1)?.color, values.at(-2)?.color);
+    });
+    it('shows a custom provider in the color picked for it', () => {
+        const purple = viraColorPalette['vira-purple-500'].default;
+        assert.deepEquals(
+            listUsageSources([
+                {
+                    ...customAuthMethod,
+                    key: 'fireworks-key',
+                    customProviderName: 'Fireworks',
+                },
+                {
+                    ...customAuthMethod,
+                    customProviderColor: AuthMethodColor.Purple,
+                },
+            ])
+                .at(-1)
+                ?.speeds.map(({color}) => color),
+            [
+                {
+                    light: purple,
+                    dark: purple,
+                },
+            ],
+        );
+    });
+    it('lists no custom provider without an auth method', () => {
+        assert.isFalse(
+            listUsageSources([]).some(
+                (source) => source.label === usageProviderLabels[UsageProvider.Custom],
+            ),
         );
     });
 });

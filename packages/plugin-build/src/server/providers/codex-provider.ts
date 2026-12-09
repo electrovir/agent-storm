@@ -39,7 +39,7 @@ import {
     findLegacyCodexModelIds,
     parseCodexModelId,
 } from './codex-models.js';
-import {startCodexRpc, type CodexRpc} from './codex-rpc.js';
+import {customProviderUrlEnvName, startCodexRpc, type CodexRpc} from './codex-rpc.js';
 import {sortModelsByCapability} from './model-capability.js';
 import {
     type ProviderAdapter,
@@ -307,6 +307,19 @@ function findOwnerApiKey(ownerEnv: Readonly<Record<string, string>>) {
     return ownerEnv.CODEX_API_KEY || ownerEnv.OPENAI_API_KEY;
 }
 
+/**
+ * Logs Codex in with `apiKey`, since `codex app-server` ignores `CODEX_API_KEY` and
+ * `OPENAI_API_KEY`.
+ */
+async function logInWithApiKey(rpc: Readonly<CodexRpc>, apiKey: string | undefined) {
+    if (apiKey) {
+        await rpc.request('account/login/start', {
+            type: 'apiKey',
+            apiKey,
+        });
+    }
+}
+
 /** How `codex login status` starts for each login that bills a plan or an API key. */
 const codexLoginStatusBillings = [
     {
@@ -325,9 +338,12 @@ const codexLoginStatusBillings = [
  */
 export const codexProvider: ProviderAdapter = {
     cliUpdater: codexCliUpdater,
-    async listModels({cwd}) {
+    async listModels({cwd, env}) {
+        const apiKey = findOwnerApiKey(env || {});
         const rpc = await startCodexRpc({
             cwd,
+            env,
+            isAuthEphemeral: !!apiKey,
             onNotification() {},
             onRequest(method) {
                 throw new Error(`Agent Storm doesn't support Codex's ${method} request.`);
@@ -336,6 +352,7 @@ export const codexProvider: ProviderAdapter = {
         });
         try {
             await initializeCodexRpc(rpc);
+            await logInWithApiKey(rpc, apiKey);
             const visibleModels = await readCodexModels(rpc);
             const legacyModelIds = findLegacyCodexModelIds(
                 visibleModels.map((model) => model.model),
@@ -358,6 +375,7 @@ export const codexProvider: ProviderAdapter = {
                                 name: tier.name,
                             };
                         }),
+                        supportsUltracode: false,
                     };
                 }),
                 variantsByCapability: codexVariantsByCapability,
@@ -416,13 +434,16 @@ export const codexProvider: ProviderAdapter = {
             rpc.stop();
         }
     },
-    async generateTitle({cwd, model, prompt}) {
+    async generateTitle({cwd, model, prompt, env}) {
         const reply = {
             text: '',
         };
         const turn = Promise.withResolvers<void>();
+        const apiKey = findOwnerApiKey(env || {});
         const rpc = await startCodexRpc({
             cwd,
+            env,
+            isAuthEphemeral: !!apiKey,
             onNotification(method, params) {
                 if (
                     method === 'item/agentMessage/delta' &&
@@ -442,6 +463,7 @@ export const codexProvider: ProviderAdapter = {
         });
         try {
             await initializeCodexRpc(rpc);
+            await logInWithApiKey(rpc, apiKey);
             const threadResponse = await rpc.request('thread/start', {
                 cwd,
                 model: model || null,
@@ -545,6 +567,7 @@ export const codexProvider: ProviderAdapter = {
                 model,
                 effort,
                 speedTier,
+                isUltracodeEnabled: false,
             },
             turnId: undefined,
             isStopped: false,
@@ -775,13 +798,7 @@ export const codexProvider: ProviderAdapter = {
             if (rpc.isNew) {
                 await initializeCodexRpc(rpc);
             }
-            /** `codex app-server` ignores `CODEX_API_KEY` and `OPENAI_API_KEY`. */
-            if (apiKey) {
-                await rpc.request('account/login/start', {
-                    type: 'apiKey',
-                    apiKey,
-                });
-            }
+            await logInWithApiKey(rpc, apiKey);
             state.isPlanLogin = await readIsPlanLogin();
             const threadOptions = {
                 cwd,
@@ -964,5 +981,38 @@ export const codexProvider: ProviderAdapter = {
                 },
             };
         }
+    },
+};
+
+/**
+ * Throws unless `env` points Codex at a custom provider's relay, so a custom provider's prompt
+ * never goes to OpenAI instead.
+ */
+function assertCustomProviderUrl(env: Readonly<Record<string, string>> | undefined) {
+    if (!env?.[customProviderUrlEnvName]) {
+        throw new Error('Add an API key for this custom provider to run it.');
+    }
+}
+
+/** Runs Codex against a custom provider, which the custom provider's auth method picks. */
+export const codexCustomProvider: ProviderAdapter = {
+    ...codexProvider,
+    /** Codex's own adapter already updates the CLI this runs. */
+    cliUpdater: undefined,
+    /** The picker lists a custom provider's models from the custom provider itself. */
+    listModels() {
+        return Promise.resolve([]);
+    },
+    checkSpeedTier: undefined,
+    async generateTitle(params) {
+        assertCustomProviderUrl(params.env);
+        return await codexProvider.generateTitle(params);
+    },
+    readAuthBilling() {
+        return Promise.resolve(AuthBilling.CustomApiKey);
+    },
+    async start(params) {
+        assertCustomProviderUrl(params.env);
+        return await codexProvider.start(params);
     },
 };

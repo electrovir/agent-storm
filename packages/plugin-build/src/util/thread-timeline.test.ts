@@ -31,6 +31,7 @@ function createThread(overrides: Readonly<Partial<Thread>>): Thread {
         worktreeBranch: null,
         provider: AiProvider.Claude,
         model: '',
+        isUltracodeEnabled: false,
         runtimeMode: RuntimeMode.FullAccess,
         title: 'Thread',
         status: ThreadStatus.Idle,

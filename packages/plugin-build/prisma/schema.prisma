@@ -11,6 +11,8 @@ enum AiProvider {
   claude
   codex
   antigravity
+  /// A custom provider the user added, which Codex runs against.
+  custom
 }
 
 enum ThreadStatus {
@@ -103,6 +105,10 @@ model Thread {
   runtimeMode         RuntimeMode      @default(fullAccess)
   /// The provider's id for a faster service tier. Null for standard speed.
   speedTier           String?
+  /// Keeps Claude's dynamic workflow orchestration on for every turn, at any effort.
+  isUltracodeEnabled  Boolean          @default(false)
+  /// The custom provider a `custom` thread runs against. Null for every other provider.
+  customProviderId    String?
   title               String
   status              ThreadStatus
   /// The provider's own id for the conversation: Claude's session id or Codex's thread id.

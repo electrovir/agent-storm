@@ -218,7 +218,33 @@ describe(filterUsableAuthMethods.name, () => {
             kind: AuthMethodKind.CodexApiKey,
             scopes: undefined,
         },
+        {
+            id: 'together',
+            kind: AuthMethodKind.CustomApiKey,
+            scopes: undefined,
+            customProviderId: 'together-ai',
+        },
+        {
+            id: 'other-custom',
+            kind: AuthMethodKind.CustomApiKey,
+            scopes: undefined,
+            customProviderId: 'other',
+        },
     ];
+
+    it("keeps only the thread's own custom provider's methods", () => {
+        assert.deepEquals(
+            filterUsableAuthMethods({
+                authMethods,
+                provider: AiProvider.Custom,
+                customProviderId: 'together-ai',
+                scope: AuthScope.Build,
+            }).map(({id}) => id),
+            [
+                'together',
+            ],
+        );
+    });
 
     it("keeps the provider's enabled methods allowed in the scope, or all of them without one", () => {
         assert.deepEquals(
@@ -230,6 +256,7 @@ describe(filterUsableAuthMethods.name, () => {
                 return filterUsableAuthMethods({
                     authMethods,
                     provider: AiProvider.Claude,
+                    customProviderId: undefined,
                     scope,
                 }).map(({id}) => id);
             }),
@@ -253,6 +280,7 @@ describe(filterUsableAuthMethods.name, () => {
             filterUsableAuthMethods({
                 authMethods,
                 provider: AiProvider.Claude,
+                customProviderId: undefined,
                 scope: AuthScope.Build,
                 includesDisabled: true,
             }).map(({id}) => id),
@@ -334,6 +362,7 @@ describe(findLoginAuthMethod.name, () => {
                         };
                     }),
                     provider: AiProvider.Claude,
+                    customProviderId: undefined,
                     scope: undefined,
                 }),
             })?.id,

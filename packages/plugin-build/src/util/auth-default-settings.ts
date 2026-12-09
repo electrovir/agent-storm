@@ -119,26 +119,32 @@ export function isBackgroundAuthPicked({
  * tab's, as for a default any tab can follow. Leaves out disabled ones unless `includesDisabled`.
  */
 export function filterUsableAuthMethods<
-    const Method extends Readonly<Pick<AuthMethod, 'kind' | 'scopes' | 'isDisabled'>>,
+    const Method extends Readonly<
+        Pick<AuthMethod, 'kind' | 'scopes' | 'isDisabled' | 'customProviderId'>
+    >,
 >({
     authMethods,
     provider,
+    customProviderId,
     scope,
     includesDisabled,
 }: Readonly<
     {
         authMethods: ReadonlyArray<Method>;
         provider: AiProvider;
+        /** The thread's, which only a `custom` thread has. */
+        customProviderId: string | undefined;
         scope: AuthScope | undefined;
     } & PartialWithUndefined<{
         includesDisabled: boolean;
     }>
 >) {
-    return authMethods.filter(({kind, scopes, isDisabled}) => {
+    return authMethods.filter((authMethod) => {
         return (
-            (includesDisabled || !isDisabled) &&
-            authMethodKinds[kind].provider === provider &&
-            (!scope || !scopes || scopes.includes(scope))
+            (includesDisabled || !authMethod.isDisabled) &&
+            authMethodKinds[authMethod.kind].provider === provider &&
+            (authMethod.customProviderId || undefined) === customProviderId &&
+            (!scope || !authMethod.scopes || authMethod.scopes.includes(scope))
         );
     });
 }

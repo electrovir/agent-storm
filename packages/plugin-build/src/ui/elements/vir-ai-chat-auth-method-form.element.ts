@@ -1,6 +1,6 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {AuthMethodColor} from '@agent-storm/plugin-usage/src/usage-api.js';
-import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
+import {extractErrorMessage, getEnumValues, getObjectTypedKeys} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     ViraButton,
@@ -20,6 +20,7 @@ import {
     AuthScope,
     authScopeLabels,
     providerLabels,
+    usesCustomProvider,
     type AuthMethod,
     type AuthMethodKind,
 } from '../../build-api.js';
@@ -69,6 +70,11 @@ export const authMethodColors: Readonly<
     },
 };
 
+/** Every kind but a custom provider's, which only its own provider's auth picker adds. */
+export const standaloneAuthMethodKinds = getObjectTypedKeys(authMethodKinds).filter((kind) => {
+    return !usesCustomProvider[authMethodKinds[kind].provider];
+});
+
 /** The CSS color an auth method's color shows as. */
 export function getAuthMethodColor(color: AuthMethodColor) {
     return viraColorPalette[`vira-${authMethodColors[color].themeColor}-500`].value;
@@ -105,6 +111,47 @@ function renderColorDotLabel({
         : undefined;
 }
 
+/** The Color dropdown, whose None option is `undefined`. */
+export function renderColorDropdown({
+    color,
+    isDisabled,
+    onChange,
+}: Readonly<{
+    color: AuthMethodColor | undefined;
+    isDisabled: boolean;
+    onChange: (color: AuthMethodColor | undefined) => void;
+}>) {
+    return html`
+        <${ViraDropdown.assign({
+            label: 'Color',
+            options: [
+                {
+                    value: '',
+                    label: 'None',
+                },
+                ...getEnumValues(AuthMethodColor).map((option) => {
+                    return {
+                        value: option,
+                        label: authMethodColors[option].label,
+                        labelTemplate: renderColorDotLabel({
+                            text: authMethodColors[option].label,
+                            color: option,
+                        }),
+                    };
+                }),
+            ],
+            selected: [color || ''],
+            isDisabled,
+        })}
+            ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                onChange(
+                    getEnumValues(AuthMethodColor).find((option) => option === event.detail[0]),
+                );
+            })}
+        ></${ViraDropdown}>
+    `;
+}
+
 /**
  * Adds an auth method, or renames one, recolors it, and replaces its secret. Saves through the
  * server.
@@ -112,6 +159,8 @@ function renderColorDotLabel({
 export const VirAiChatAuthMethodForm = defineAppElement<{
     /** The kinds a new method can be, the first one picked to start. */
     kinds: ReadonlyArray<AuthMethodKind>;
+    /** The custom provider a new method is for, when `kinds` are a custom provider's. */
+    customProviderId: string | undefined;
     /** Set to edit this method instead of adding one. */
     authMethod: Readonly<AuthMethod> | undefined;
     /** Every saved method, for picking a plan login's fallback. */
@@ -310,6 +359,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                         : await buildClient.call('addAuthMethod', {
                               name: state.name,
                               kind,
+                              customProviderId: inputs.customProviderId,
                               secret: state.secret,
                               color: state.color,
                               fallbackAuthMethodId,
@@ -556,38 +606,18 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                       ></${ViraDropdown}>
                   `}
             ${signInSection}
-            <${ViraDropdown.assign({
-                label: 'Color',
-                options: [
-                    {
-                        value: '',
-                        label: 'None',
-                    },
-                    ...getEnumValues(AuthMethodColor).map((color) => {
-                        return {
-                            value: color,
-                            label: authMethodColors[color].label,
-                            labelTemplate: renderColorDotLabel({
-                                text: authMethodColors[color].label,
-                                color,
-                            }),
-                        };
-                    }),
-                ],
-                selected: [state.color || ''],
+            ${renderColorDropdown({
+                color: state.color,
                 isDisabled: state.isSaving,
-            })}
-                ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                onChange(color) {
                     if (state.isSaving) {
                         return;
                     }
                     updateState({
-                        color: getEnumValues(AuthMethodColor).find(
-                            (color) => color === event.detail[0],
-                        ),
+                        color,
                     });
-                })}
-            ></${ViraDropdown}>
+                },
+            })}
             <${ViraDropdown.assign({
                 label: 'Used in',
                 options: getEnumValues(AuthScope).map((scope) => {

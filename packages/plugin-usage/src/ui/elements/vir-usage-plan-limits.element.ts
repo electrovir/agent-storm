@@ -11,6 +11,7 @@ import {createFullDateInUserTimezone} from 'date-vir';
 import {css, html, type HtmlInterpolation, listen, nothing, unsafeCSS} from 'element-vir';
 import {
     createSizedIcon,
+    LucideServerIcon,
     viraColorPalette,
     ViraIcon,
     type ViraIconSvg,
@@ -48,6 +49,7 @@ const providerLogos: Readonly<Record<UsageProvider, ViraIconSvg>> = {
     [UsageProvider.Claude]: createSizedIcon(ClaudeLogoIcon, 16),
     [UsageProvider.Codex]: createSizedIcon(OpenAiLogoIcon, 16),
     [UsageProvider.Antigravity]: createSizedIcon(AntigravityLogoIcon, 16),
+    [UsageProvider.Custom]: createSizedIcon(LucideServerIcon, 16),
 };
 
 /** A bordered card per plan or API key, headed by its provider's logo and its name. */

@@ -16,6 +16,7 @@ import {
     extractErrorMessage,
     filterMap,
     getOrSetFromMap,
+    mapEnumToObject,
     mapObjectValues,
     wait,
     wrapInTry,
@@ -94,7 +95,6 @@ import {
     resolveModelDefault,
     saveFolderModelDefault,
 } from '../../util/model-defaults.js';
-import {loadProviderModels} from '../../util/provider-models.js';
 import {stickToBottom} from '../../util/stick-to-bottom.js';
 import {applyItemDelta, findPathName, upsertItems} from '../../util/thread-timeline.js';
 import {decodeBase64Text} from '../../util/viewer-document.js';
@@ -103,7 +103,7 @@ import {VirAiChatApproval} from './vir-ai-chat-approval.element.js';
 import {VirAiChatAttachmentViewer} from './vir-ai-chat-attachment-viewer.element.js';
 import {VirAiChatComposer, type ComposerAttachment} from './vir-ai-chat-composer.element.js';
 import {VirAiChatMinimap} from './vir-ai-chat-minimap.element.js';
-import {type ModelSelection, type ProviderModelList} from './vir-ai-chat-model-picker.element.js';
+import {type ModelSelection} from './vir-ai-chat-model-picker.element.js';
 import {
     createQuestionDraft,
     resolveQuestionAnswer,
@@ -331,7 +331,6 @@ export const VirAiChat = defineAppElement<{
              * default.
              */
             authMethodId: undefined as string | undefined,
-            providerModels: {} as Readonly<Partial<Record<AiProvider, ProviderModelList>>>,
             /** The composer's `/` and `$` menu lists, by provider and folder. */
             composerCommands,
             /** The folder the composer's `@` menu last asked for, and its entries once read. */
@@ -395,7 +394,6 @@ export const VirAiChat = defineAppElement<{
             removeSeenWatchers: (() => {}) as () => void,
             removeDraftListeners: (() => {}) as () => void,
             stickyScroll: undefined as ReturnType<typeof stickToBottom> | undefined,
-            removeModelsListener: undefined as ReturnType<typeof loadProviderModels> | undefined,
         };
     },
     init({inputs, updateState, host}) {
@@ -406,8 +404,11 @@ export const VirAiChat = defineAppElement<{
                 modelSelection: savedSettings.modelSelection
                     ? {
                           ...savedSettings.modelSelection,
+                          customProviderId:
+                              savedSettings.modelSelection.customProviderId || undefined,
                           effort: savedSettings.modelSelection.effort || undefined,
                           speedTier: savedSettings.modelSelection.speedTier || undefined,
+                          isUltracodeEnabled: !!savedSettings.modelSelection.isUltracodeEnabled,
                       }
                     : undefined,
                 runtimeMode: savedSettings.runtimeMode,
@@ -460,16 +461,6 @@ export const VirAiChat = defineAppElement<{
                 },
             });
         }
-        updateState({
-            removeModelsListener: loadProviderModels(({provider, list}) => {
-                updateState({
-                    providerModels: {
-                        ...host.instanceState.providerModels,
-                        [provider]: list,
-                    },
-                });
-            }),
-        });
         const threadId = inputs.threadId;
         if (!threadId) {
             return;
@@ -674,7 +665,6 @@ export const VirAiChat = defineAppElement<{
         state.removeSeenWatchers();
         state.removeDraftListeners();
         state.stickyScroll?.remove();
-        void state.removeModelsListener?.();
         void Promise.all(state.removers.map(async (remove) => await remove()));
     },
     styles: css`
@@ -1027,21 +1017,27 @@ export const VirAiChat = defineAppElement<{
         });
         const draftSelection: ModelSelection = state.modelSelection || {
             provider: modelDefault?.provider || AiProvider.Claude,
+            customProviderId: modelDefault?.customProviderId || undefined,
             model: modelDefault?.model || '',
             effort: modelDefault?.effort || undefined,
             speedTier: undefined,
+            isUltracodeEnabled: !!modelDefault?.isUltracodeEnabled,
         };
-        const authCandidateIds = listAuthMethodCandidates({
-            defaults: readAuthDefaults(
-                (inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot)
-                    ?.settings,
-            ),
-            folder: modelDefaultsFolder,
-            provider: state.thread?.provider || draftSelection.provider,
-            threadAuthMethodId: state.thread
-                ? state.thread.authMethodId || undefined
-                : state.authMethodId,
-            origin: state.thread?.origin,
+        const authCandidateIds = mapEnumToObject(AiProvider, (provider) => {
+            return listAuthMethodCandidates({
+                defaults: readAuthDefaults(
+                    (
+                        inputs.context.folderData.value.live ||
+                        inputs.context.folderData.value.snapshot
+                    )?.settings,
+                ),
+                folder: modelDefaultsFolder,
+                provider,
+                threadAuthMethodId: state.thread
+                    ? state.thread.authMethodId || undefined
+                    : state.authMethodId,
+                origin: state.thread?.origin,
+            });
         });
 
         async function runAction(action: () => Promise<void>) {
@@ -1437,9 +1433,11 @@ export const VirAiChat = defineAppElement<{
                             id,
                             repoPath: inputs.repoPath,
                             provider: draftSelection.provider,
+                            customProviderId: draftSelection.customProviderId,
                             model: draftSelection.model,
                             effort: draftSelection.effort,
                             speedTier: draftSelection.speedTier,
+                            isUltracodeEnabled: draftSelection.isUltracodeEnabled,
                             runtimeMode: state.runtimeMode,
                             text: message,
                             shellCommand,
@@ -1461,9 +1459,11 @@ export const VirAiChat = defineAppElement<{
                                         repoPath: inputs.repoPath,
                                         cwd: inputs.repoPath,
                                         provider: draftSelection.provider,
+                                        customProviderId: draftSelection.customProviderId,
                                         model: draftSelection.model,
                                         effort: draftSelection.effort,
                                         speedTier: draftSelection.speedTier,
+                                        isUltracodeEnabled: draftSelection.isUltracodeEnabled,
                                         runtimeMode: state.runtimeMode,
                                         title: createThreadTitle(message),
                                         status: shellCommand
@@ -1823,13 +1823,18 @@ export const VirAiChat = defineAppElement<{
                     state.items.some((item) => item.kind === ThreadItemKind.AssistantMessage),
                 canSendInWorktree: isDraft && !inputs.isReviewFolder,
                 attachments: activeAnswer ? activeAnswer.attachments : state.attachments,
-                providerModels: state.providerModels,
                 provider: state.thread?.provider || draftSelection.provider,
+                customProviderId: state.thread
+                    ? state.thread.customProviderId || undefined
+                    : draftSelection.customProviderId,
                 model: state.thread ? state.thread.model : draftSelection.model,
                 effort: state.thread ? state.thread.effort || undefined : draftSelection.effort,
                 speedTier: state.thread
                     ? state.thread.speedTier || undefined
                     : draftSelection.speedTier,
+                isUltracodeEnabled: state.thread
+                    ? state.thread.isUltracodeEnabled
+                    : draftSelection.isUltracodeEnabled,
                 runtimeMode: state.thread?.runtimeMode || state.runtimeMode,
                 authCandidateIds,
                 authScope: authScopesByOrigin[state.thread?.origin || findNewThreadOrigin(inputs)],
@@ -1931,6 +1936,7 @@ export const VirAiChat = defineAppElement<{
                             folder: modelDefaultsFolder,
                             modelDefault: {
                                 provider: event.detail.provider,
+                                customProviderId: event.detail.customProviderId,
                                 model: event.detail.model,
                                 effort: event.detail.effort,
                             },

@@ -13,7 +13,9 @@ import {
 } from 'date-vir';
 import {viraColorPalette} from 'vira';
 import {
+    isSplitByCustomProvider,
     UsageProvider,
+    usageProviderLabels,
     UsageSpeed,
     type AuthMethodColor,
     type AuthMethodInfo,
@@ -55,8 +57,10 @@ export const usageMeasureReaders: Readonly<
 
 /**
  * Series colors. Each provider keeps one hue whichever providers a chart shows: Claude the second
- * categorical slot, Codex the first, and Antigravity the third. Faster speeds take steps of that
- * hue further from the chart's surface: darker in light mode, lighter in dark mode.
+ * categorical slot, Codex the first, Antigravity the third, and Custom the fourth. Faster speeds
+ * take steps of that hue further from the chart's surface: darker in light mode, lighter in dark
+ * mode. Custom providers run only at standard speed, so each takes the next of those steps in turn
+ * instead, unless the user picked a color for it.
  */
 export const providerColors: Readonly<
     Record<
@@ -112,6 +116,20 @@ export const providerColors: Readonly<
         [UsageSpeed.Ultrafast]: {
             light: '#063f4f',
             dark: '#c6ecf6',
+        },
+    },
+    [UsageProvider.Custom]: {
+        [UsageSpeed.Standard]: {
+            light: '#5f8a12',
+            dark: '#7fae24',
+        },
+        [UsageSpeed.Fast]: {
+            light: '#3d5c08',
+            dark: '#b4d977',
+        },
+        [UsageSpeed.Ultrafast]: {
+            light: '#283d04',
+            dark: '#dcefbd',
         },
     },
 };
@@ -256,56 +274,183 @@ export const providerSpeeds: Readonly<Record<UsageProvider, ReadonlyArray<UsageS
     [UsageProvider.Antigravity]: [
         UsageSpeed.Standard,
     ],
+    [UsageProvider.Custom]: [
+        UsageSpeed.Standard,
+    ],
 };
 
 type DailyUsageEntries = ReadonlyArray<Readonly<DailyUsage>>;
 
-const speedGroupsByDaily = new WeakMap<
-    DailyUsageEntries,
-    ReturnType<typeof groupDailyByProviderAndSpeed>
+type UsageAuthMethods = ReadonlyArray<Readonly<AuthMethodInfo>>;
+
+function toUsageSourceKey({
+    provider,
+    customProviderName,
+}: Readonly<{
+    provider: UsageProvider;
+    customProviderName: string | undefined;
+}>) {
+    return isSplitByCustomProvider[provider] ? `${provider}:${customProviderName || ''}` : provider;
+}
+
+/** The steps of a provider's hue, which custom providers take in turn. */
+const customProviderShades = getEnumValues(UsageSpeed);
+
+/**
+ * What the Usage page shows usage apart by: each provider, with those `isSplitByCustomProvider`
+ * split into one source per custom provider name, in `UsageProvider` order. Lists a source with no
+ * usage too, so it keeps its legend entry and its color.
+ */
+export function listUsageSources(authMethods: UsageAuthMethods) {
+    return getEnumValues(UsageProvider).flatMap((provider) => {
+        if (!isSplitByCustomProvider[provider]) {
+            return [
+                {
+                    key: toUsageSourceKey({
+                        provider,
+                        customProviderName: undefined,
+                    }),
+                    label: usageProviderLabels[provider],
+                    speeds: providerSpeeds[provider].map((speed) => {
+                        return {
+                            speed,
+                            color: providerColors[provider][speed],
+                        };
+                    }),
+                },
+            ];
+        }
+        const authMethodsByCustomProvider = Map.groupBy(
+            authMethods.filter((authMethod) => authMethod.provider === provider),
+            ({customProviderName}) => customProviderName || undefined,
+        );
+        return [
+            ...authMethodsByCustomProvider,
+        ].map(
+            (
+                [
+                    customProviderName,
+                    customProviderAuthMethods,
+                ],
+                index,
+            ) => {
+                const shade = assertWrap.isDefined(
+                    customProviderShades[index % customProviderShades.length],
+                );
+                const pickedColor = customProviderAuthMethods.find(
+                    ({customProviderColor}) => customProviderColor,
+                )?.customProviderColor;
+                const pickedValue =
+                    pickedColor && viraColorPalette[`vira-${pickedColor}-500`].default;
+                return {
+                    key: toUsageSourceKey({
+                        provider,
+                        customProviderName,
+                    }),
+                    label: customProviderName || usageProviderLabels[provider],
+                    speeds: providerSpeeds[provider].map((speed) => {
+                        return {
+                            speed,
+                            color: pickedValue
+                                ? {
+                                      light: pickedValue,
+                                      dark: pickedValue,
+                                  }
+                                : providerColors[provider][shade],
+                        };
+                    }),
+                };
+            },
+        );
+    });
+}
+
+export type UsageSource = ReturnType<typeof listUsageSources>[number];
+
+const sourceGroupsByAuthMethods = new WeakMap<
+    UsageAuthMethods,
+    WeakMap<DailyUsageEntries, ReadonlyMap<UsageSource['key'], DailyUsageEntries>>
 >();
 
-function groupDailyByProviderAndSpeed(daily: DailyUsageEntries) {
-    const dailyByProvider = Map.groupBy(daily, ({provider}) => provider);
-    return getEnumValues(UsageProvider).flatMap((provider) => {
-        const providerDaily = dailyByProvider.get(provider);
-        const dailyBySpeed = providerDaily && Map.groupBy(providerDaily, ({speed}) => speed);
-        return providerSpeeds[provider].map((speed) => {
-            return {
+/** `daily` grouped by the key of the `listUsageSources` entry that spent it. */
+export function groupDailyBySource({
+    daily,
+    authMethods,
+}: Readonly<{
+    daily: DailyUsageEntries;
+    authMethods: UsageAuthMethods;
+}>) {
+    const groupsByDaily = getOrSetFromMap(
+        sourceGroupsByAuthMethods,
+        authMethods,
+        () => new WeakMap(),
+    );
+    return getOrSetFromMap(groupsByDaily, daily, () => {
+        const authMethodsByKey = new Map(
+            authMethods.map((authMethod) => {
+                return [
+                    authMethod.key,
+                    authMethod,
+                ];
+            }),
+        );
+        return Map.groupBy(daily, ({provider, authMethodKey}) => {
+            return toUsageSourceKey({
                 provider,
-                speed,
-                entries: dailyBySpeed?.get(speed) ?? [],
-            };
+                customProviderName:
+                    authMethodsByKey.get(authMethodKey)?.customProviderName || undefined,
+            });
         });
     });
 }
 
 /**
- * Each provider and speed's value on each of `days`, zero on days it wasn't used. Every speed the
- * provider offers is listed, used or not, so each keeps its legend entry.
+ * Each of `sources`' speeds' value on each of `days`, zero on days it wasn't used. Every speed a
+ * source offers is listed, used or not, so each keeps its legend entry.
  */
 export function toSpeedDailyValues({
     daily,
     days,
     measure,
+    sources,
+    authMethods,
 }: Readonly<{
     daily: DailyUsageEntries;
     days: ReadonlyArray<string>;
     measure: UsageMeasure;
+    sources: ReadonlyArray<UsageSource>;
+    authMethods: UsageAuthMethods;
 }>) {
-    const speedGroups = getOrSetFromMap(speedGroupsByDaily, daily, () => {
-        return groupDailyByProviderAndSpeed(daily);
+    const dailyBySource = groupDailyBySource({
+        daily,
+        authMethods,
     });
-    return speedGroups.map(({provider, speed, entries}) => {
-        return {
-            provider,
-            speed,
-            values: sumDailyValues({
-                daily: entries,
-                days,
-                measure,
-            }),
-        };
+    return sources.flatMap((source) => {
+        const sourceDaily = dailyBySource.get(source.key);
+        const dailyBySpeed = sourceDaily && groupDailyBySpeed(sourceDaily);
+        return source.speeds.map(({speed, color}) => {
+            return {
+                label: source.label,
+                speed,
+                color,
+                values: sumDailyValues({
+                    daily: dailyBySpeed?.get(speed) ?? [],
+                    days,
+                    measure,
+                }),
+            };
+        });
+    });
+}
+
+const speedGroupsByDaily = new WeakMap<
+    DailyUsageEntries,
+    ReadonlyMap<DailyUsage['speed'], DailyUsageEntries>
+>();
+
+function groupDailyBySpeed(daily: DailyUsageEntries) {
+    return getOrSetFromMap(speedGroupsByDaily, daily, () => {
+        return Map.groupBy(daily, ({speed}) => speed);
     });
 }
 

@@ -10,12 +10,7 @@ import {
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
-import {
-    extractErrorMessage,
-    getEnumValues,
-    getObjectTypedEntries,
-    getOrSetFromMap,
-} from '@augment-vir/common';
+import {extractErrorMessage, getObjectTypedEntries, getOrSetFromMap} from '@augment-vir/common';
 import {convertDuration, toSimpleDatePartString} from 'date-vir';
 import {css, guard, html, listen, nothing} from 'element-vir';
 import {
@@ -35,8 +30,6 @@ import {
     type ModelUsage,
     type usageApi,
     UsageAuthMethod,
-    UsageProvider,
-    usageProviderLabels,
     UsageSpeed,
     usageSpeedSuffixes,
 } from '../../usage-api.js';
@@ -50,13 +43,15 @@ import {
     formatUsd,
     groupDailyByAuthMethod,
     groupDailyByDay,
+    groupDailyBySource,
     listRecentDays,
-    providerColors,
+    listUsageSources,
     sumTotals,
     toAuthMethodDailyValues,
     toSpeedDailyValues,
     UsageMeasure,
     usageMeasureReaders,
+    type UsageSource,
 } from '../../util/usage-chart.js';
 import {usageClient} from '../../util/usage-client.js';
 import {VirUsageApiKeys} from './vir-usage-api-keys.element.js';
@@ -101,20 +96,6 @@ function sumFastTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
 function sumDayTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
     return {
         totals: sumTotals(daily),
-        byProvider: new Map(
-            Array.from(
-                Map.groupBy(daily, ({provider}) => provider),
-                ([
-                    provider,
-                    entries,
-                ]) => {
-                    return [
-                        provider,
-                        sumTotals(entries),
-                    ] as const;
-                },
-            ),
-        ),
         fast: sumFastTotals(daily),
     };
 }
@@ -122,11 +103,19 @@ function sumDayTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
 function renderDailyRows({
     daily,
     days,
+    sources,
+    authMethods,
 }: Readonly<{
     daily: ReadonlyArray<Readonly<DailyUsage>>;
     days: ReadonlyArray<string>;
+    sources: ReadonlyArray<UsageSource>;
+    authMethods: ReadonlyArray<Readonly<AuthMethodInfo>>;
 }>) {
     const dailyByDay = groupDailyByDay(daily);
+    const dailyBySource = groupDailyBySource({
+        daily,
+        authMethods,
+    });
     const columnLabels = formatDays(days);
     return days.toReversed().map((day, index) => {
         const dayEntries = dailyByDay.get(day);
@@ -137,9 +126,11 @@ function renderDailyRows({
             <tr>
                 <td>${columnLabels.at(-1 - index)}</td>
                 <td>${dayTotals ? renderCost(dayTotals.totals, UsageMeasure.RealCost) : '–'}</td>
-                ${getEnumValues(UsageProvider).flatMap((provider) => {
-                    const providerTotals = dayTotals?.byProvider.get(provider);
-                    if (!providerTotals) {
+                ${sources.flatMap((source) => {
+                    const sourceDaily = dailyBySource.get(source.key);
+                    const sourceDayEntries = sourceDaily && groupDailyByDay(sourceDaily).get(day);
+                    const sourceTotals = sourceDayEntries && sumTotals(sourceDayEntries);
+                    if (!sourceTotals) {
                         return [
                             html`
                                 <td>–</td>
@@ -151,12 +142,12 @@ function renderDailyRows({
                     }
                     return [
                         html`
-                            <td>${renderCost(providerTotals)}</td>
+                            <td>${renderCost(sourceTotals)}</td>
                         `,
                         html`
                             <td>
                                 ${formatTokenCount(
-                                    usageMeasureReaders[UsageMeasure.Tokens](providerTotals),
+                                    usageMeasureReaders[UsageMeasure.Tokens](sourceTotals),
                                 )}
                             </td>
                         `,
@@ -547,6 +538,7 @@ export const VirUsageView = defineAppElement<{
         const authMethods = usage?.authMethods || [];
         const visibleAuthMethods = authMethods.filter(({isHidden}) => !isHidden);
         const dailyByAuthMethod = groupDailyByAuthMethod(visibleAuthMethods.length ? daily : []);
+        const usageSources = listUsageSources(authMethods);
         /** Shown in each section in place of its contents until the first load finishes. */
         const loading = state.loadError
             ? nothing
@@ -598,24 +590,28 @@ export const VirUsageView = defineAppElement<{
                           daily,
                           days,
                           measure: stripedMeasure,
+                          sources: usageSources,
+                          authMethods,
                       })
                     : [];
                 return toSpeedDailyValues({
                     daily,
                     days,
                     measure,
-                }).map(({provider, speed, values}, index) => {
+                    sources: usageSources,
+                    authMethods,
+                }).map((series, index) => {
                     const label = [
-                        usageProviderLabels[provider],
-                        usageSpeedSuffixes[speed],
+                        series.label,
+                        usageSpeedSuffixes[series.speed],
                     ]
                         .filter(check.isTruthy)
                         .join(' ');
                     const striped = stripedSeries[index];
                     return {
                         label,
-                        color: providerColors[provider][speed][state.isDark ? 'dark' : 'light'],
-                        values,
+                        color: series.color[state.isDark ? 'dark' : 'light'],
+                        values: series.values,
                         stripedPart: striped
                             ? {
                                   label: `${label}, covered by plan`,
@@ -946,28 +942,16 @@ export const VirUsageView = defineAppElement<{
                                               <tr>
                                                   <th>Day</th>
                                                   <th>Real cost</th>
-                                                  ${getEnumValues(UsageProvider).flatMap(
-                                                      (provider) => {
-                                                          return [
-                                                              html`
-                                                                  <th>
-                                                                      ${usageProviderLabels[
-                                                                          provider
-                                                                      ]}
-                                                                      token cost
-                                                                  </th>
-                                                              `,
-                                                              html`
-                                                                  <th>
-                                                                      ${usageProviderLabels[
-                                                                          provider
-                                                                      ]}
-                                                                      tokens
-                                                                  </th>
-                                                              `,
-                                                          ];
-                                                      },
-                                                  )}
+                                                  ${usageSources.flatMap((source) => {
+                                                      return [
+                                                          html`
+                                                              <th>${source.label} token cost</th>
+                                                          `,
+                                                          html`
+                                                              <th>${source.label} tokens</th>
+                                                          `,
+                                                      ];
+                                                  })}
                                                   <th>Fast cost</th>
                                               </tr>
                                           </thead>
@@ -975,12 +959,15 @@ export const VirUsageView = defineAppElement<{
                                               ${guard(
                                                   [
                                                       daily,
+                                                      authMethods,
                                                       ...days,
                                                   ],
                                                   () => {
                                                       return renderDailyRows({
                                                           daily,
                                                           days,
+                                                          sources: usageSources,
+                                                          authMethods,
                                                       });
                                                   },
                                               )}

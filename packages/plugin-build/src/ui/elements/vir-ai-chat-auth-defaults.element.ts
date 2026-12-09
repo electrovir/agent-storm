@@ -7,7 +7,7 @@ import {
 } from '@agent-storm/core/frontend';
 import {getEnumValues, omitObjectKeys} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen} from 'element-vir';
-import {AiProvider, AuthScope, providerLabels} from '../../build-api.js';
+import {AiProvider, AuthScope, providerLabels, usesCustomProvider} from '../../build-api.js';
 import {readAuthDefaults, writeAuthDefaults} from '../../util/auth-default-settings.js';
 import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
 
@@ -80,52 +80,59 @@ export const VirAiChatAuthDefaults = defineAppElement<{
         return html`
             <span class="card-title">${folder ? 'Auth' : 'Default auth'}</span>
             <div class="card">
-                ${getEnumValues(AiProvider).map((provider) => {
-                    const value = folder
-                        ? defaults.folders[folder]?.[provider]
-                        : defaults.global[provider];
-                    return html`
-                        <${VirSettingsRow.assign({
-                            rowTitle: providerLabels[provider],
-                            description: value
-                                ? `What ${providerLabels[provider]} threads${folder ? ' here' : ''} log in with when they don't pick their own.`
-                                : folder
-                                  ? `Unset, ${providerLabels[provider]} threads here use the global default.`
-                                  : `Unset, ${providerLabels[provider]} threads use the first saved ${providerLabels[provider]} auth method.`,
-                            isModified: !!value,
-                        })}
-                            ${listen(VirSettingsRow.events.reset, () => {
-                                changeDefault({
-                                    provider,
-                                    authMethodId: undefined,
-                                });
+                ${getEnumValues(AiProvider)
+                    /** Each custom provider has only its own auth methods, so none needs a default. */
+                    .filter((provider) => !usesCustomProvider[provider])
+                    .map((provider) => {
+                        const value = folder
+                            ? defaults.folders[folder]?.[provider]
+                            : defaults.global[provider];
+                        return html`
+                            <${VirSettingsRow.assign({
+                                rowTitle: providerLabels[provider],
+                                description: value
+                                    ? `What ${providerLabels[provider]} threads${folder ? ' here' : ''} log in with when they don't pick their own.`
+                                    : folder
+                                      ? `Unset, ${providerLabels[provider]} threads here use the global default.`
+                                      : `Unset, ${providerLabels[provider]} threads use the first saved ${providerLabels[provider]} auth method.`,
+                                isModified: !!value,
                             })}
-                        >
-                            <${VirAiChatAuthPicker.assign({
-                                provider,
-                                candidateIds: [
-                                    value,
-                                ],
-                                authScope: AuthScope.Build,
-                                isDisabled: false,
-                                unsetLabel: folder ? 'Use default' : undefined,
-                            })}
-                                ${listen(VirAiChatAuthPicker.events.authMethodChange, (event) => {
-                                    changeDefault({
-                                        provider,
-                                        authMethodId: event.detail,
-                                    });
-                                })}
-                                ${listen(VirAiChatAuthPicker.events.authMethodUnset, () => {
+                                ${listen(VirSettingsRow.events.reset, () => {
                                     changeDefault({
                                         provider,
                                         authMethodId: undefined,
                                     });
                                 })}
-                            ></${VirAiChatAuthPicker}>
-                        </${VirSettingsRow}>
-                    `;
-                })}
+                            >
+                                <${VirAiChatAuthPicker.assign({
+                                    provider,
+                                    customProviderId: undefined,
+                                    candidateIds: [
+                                        value,
+                                    ],
+                                    authScope: AuthScope.Build,
+                                    isDisabled: false,
+                                    unsetLabel: folder ? 'Use default' : undefined,
+                                })}
+                                    ${listen(
+                                        VirAiChatAuthPicker.events.authMethodChange,
+                                        (event) => {
+                                            changeDefault({
+                                                provider,
+                                                authMethodId: event.detail,
+                                            });
+                                        },
+                                    )}
+                                    ${listen(VirAiChatAuthPicker.events.authMethodUnset, () => {
+                                        changeDefault({
+                                            provider,
+                                            authMethodId: undefined,
+                                        });
+                                    })}
+                                ></${VirAiChatAuthPicker}>
+                            </${VirSettingsRow}>
+                        `;
+                    })}
             </div>
         `;
     },

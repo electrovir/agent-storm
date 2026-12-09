@@ -15,11 +15,7 @@ import {
     type PluginCallHandlers,
 } from '@agent-storm/core/server';
 import {readClaudePlanLimits} from '@agent-storm/plugin-usage/src/server/claude-plan-limits.js';
-import {
-    type PlanLimits,
-    UsageAuthMethod,
-    UsageSource,
-} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {type PlanLimits, UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
 import {assertWrap, check, waitUntil} from '@augment-vir/assert';
 import {
@@ -60,7 +56,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {addAbortListener} from 'node:events';
 import {stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {basename} from 'node:path';
+import {basename, join} from 'node:path';
 import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
 import {
     aiChatTabLabel,
@@ -81,8 +77,8 @@ import {
     type McpTarget,
     PlanResetOutcome,
     providerLabels,
-    type ProviderModel,
     RuntimeMode,
+    selectVisibleCustomProviders,
     type ThreadItem,
     ThreadItemKind,
     ThreadItemStatus,
@@ -135,14 +131,19 @@ import {
     runCodexPlanSignIn,
 } from './codex-plan-login.js';
 import {buildContextHandoff, handoffMessageKinds} from './context-handoff.js';
+import {readCustomProviderModelNames, toCustomProviderModels} from './custom-provider-models.js';
+import {startCustomProviderRelay} from './custom-provider-relay.js';
+import {openCustomProviderStore} from './custom-provider-store.js';
 import {readFolderEnv} from './folder-env.js';
 import {openListingCache} from './listing-cache.js';
 import {applyMcpChange} from './mcp-control.js';
+import {createModelListings} from './model-listings.js';
 import {readPathEntries} from './path-entries.js';
 import {type PluginLaunch} from './plugin-launch.js';
 import {createAntigravityProvider} from './providers/antigravity-provider.js';
 import {createClaudeProvider} from './providers/claude-provider.js';
-import {codexProvider} from './providers/codex-provider.js';
+import {codexCustomProvider, codexProvider} from './providers/codex-provider.js';
+import {customProviderUrlEnvName} from './providers/codex-rpc.js';
 import {
     filterStringEnv,
     type McpControl,
@@ -220,16 +221,7 @@ const openWorktreeCommands: Readonly<Record<AiProvider, string>> = {
     [AiProvider.Claude]: `/${claudePluginName}:open-worktree`,
     [AiProvider.Codex]: `$${claudePluginName}:open-worktree`,
     [AiProvider.Antigravity]: '/open-worktree',
-};
-
-const usageSources: Readonly<Record<ThreadOrigin, UsageSource>> = {
-    [ThreadOrigin.User]: UsageSource.Build,
-    [ThreadOrigin.SideChat]: UsageSource.Build,
-    [ThreadOrigin.PaneChat]: UsageSource.Build,
-    [ThreadOrigin.Review]: UsageSource.Review,
-    [ThreadOrigin.Watch]: UsageSource.Review,
-    [ThreadOrigin.SelfImprove]: UsageSource.Build,
-    [ThreadOrigin.Bot]: UsageSource.Build,
+    [AiProvider.Custom]: `$${claudePluginName}:open-worktree`,
 };
 
 const usageAuthMethods: Readonly<Record<AuthBilling, UsageAuthMethod>> = {
@@ -239,6 +231,7 @@ const usageAuthMethods: Readonly<Record<AuthBilling, UsageAuthMethod>> = {
     [AuthBilling.CodexApiKey]: UsageAuthMethod.ApiKey,
     [AuthBilling.AntigravityPlan]: UsageAuthMethod.Plan,
     [AuthBilling.AntigravityApiKey]: UsageAuthMethod.ApiKey,
+    [AuthBilling.CustomApiKey]: UsageAuthMethod.ApiKey,
 };
 
 /** A kind without a `secretHint` gets its secret only from signing in. */
@@ -312,6 +305,11 @@ export default definePluginServer({
         });
         (await store.listThreadOwners()).forEach((ownerUserId, threadId) => {
             threadOwners.set(threadId, ownerUserId);
+        });
+        store.removePluginLaunchEnv().catch((error: unknown) => {
+            log.warning(
+                `Removing plugin variables saved with threads failed: ${extractErrorMessage(error)}`,
+            );
         });
         const stopFirstAdminListener = host.listenToFirstAdmin((adminUserId) => {
             store
@@ -409,9 +407,17 @@ export default definePluginServer({
             [AiProvider.Antigravity]: createAntigravityProvider({
                 dataDir,
             }),
+            [AiProvider.Custom]: codexCustomProvider,
         };
         const listingCache = await openListingCache(dataDir);
         const authMethodStore = openAuthMethodStore(dataDir);
+        const customProviderStore = openCustomProviderStore(dataDir);
+        const customProviderRelay = await startCustomProviderRelay({
+            async findCustomProvider(id) {
+                return await customProviderStore.find(id);
+            },
+            portFilePath: join(dataDir, 'custom-provider-relay-port'),
+        });
         const speedTierProblemStore = await openSpeedTierProblemStore(dataDir);
 
         function emitSpeedTierProblems() {
@@ -427,14 +433,26 @@ export default definePluginServer({
         async function syncUsageAuthMethods() {
             try {
                 const usageExports = await waitForPlugin(usageExportsKey);
+                const [
+                    authMethods,
+                    customProviders,
+                ] = await Promise.all([
+                    authMethodStore.list(),
+                    customProviderStore.list(),
+                ]);
                 await usageExports?.syncSavedAuthMethods(
-                    (await authMethodStore.list()).map(({id, name, kind, color}) => {
+                    authMethods.map(({id, name, kind, color, customProviderId}) => {
+                        const customProvider = customProviders.find(
+                            (candidate) => candidate.id === customProviderId,
+                        );
                         return {
                             id,
                             name,
                             color: color || undefined,
                             provider: usageProviders[authMethodKinds[kind].provider],
                             authMethod: usageAuthMethods[authMethodKinds[kind].billing],
+                            customProviderName: customProvider?.name,
+                            customProviderColor: customProvider?.color || undefined,
                         };
                     }),
                 );
@@ -459,6 +477,22 @@ export default definePluginServer({
                 authMethods,
             });
             void syncUsageAuthMethods();
+        }
+
+        function emitCustomProviders() {
+            emit('customProvidersChanged', {});
+            void syncUsageAuthMethods();
+        }
+
+        /** The custom provider's name for one of its threads, else the provider's label. */
+        async function findProviderLabel({
+            provider,
+            customProviderId,
+        }: Readonly<{provider: AiProvider; customProviderId: string | undefined}>) {
+            return (
+                (customProviderId && (await customProviderStore.find(customProviderId))?.name) ||
+                providerLabels[provider]
+            );
         }
 
         /** So pickers stop showing a fallback once its plan's limit resets. */
@@ -495,6 +529,22 @@ export default definePluginServer({
         );
 
         void syncUsageAuthMethods();
+
+        /** Usage recorded before the Usage plugin stored thread origins gets them from here. */
+        async function fillUsageThreadOrigins() {
+            try {
+                const usageExports = await waitForPlugin(usageExportsKey);
+                await usageExports?.fillThreadOrigins(async () => {
+                    return await store.listThreadOrigins();
+                });
+            } catch (error) {
+                log.warning(
+                    `Telling the Usage plugin about the thread origins failed: ${extractErrorMessage(error)}`,
+                );
+            }
+        }
+
+        void fillUsageThreadOrigins();
 
         /** The user's own login-shell environment, which saved plan logins run in. */
         async function readUserEnv() {
@@ -538,6 +588,7 @@ export default definePluginServer({
                 });
             },
             [AuthMethodKind.AntigravityApiKey]: undefined,
+            [AuthMethodKind.CustomApiKey]: undefined,
             [AuthMethodKind.AntigravityPlan]: undefined,
         };
         /** Each saved plan login's latest plan usage, by auth method id. Mutated in place. */
@@ -786,6 +837,7 @@ export default definePluginServer({
                 });
             },
             [AuthMethodKind.AntigravityApiKey]: undefined,
+            [AuthMethodKind.CustomApiKey]: undefined,
             [AuthMethodKind.AntigravityPlan](env) {
                 return runAntigravityPlanSignIn({
                     env,
@@ -813,6 +865,7 @@ export default definePluginServer({
                 });
             },
             [AuthMethodKind.AntigravityApiKey]: undefined,
+            [AuthMethodKind.CustomApiKey]: undefined,
             async [AuthMethodKind.AntigravityPlan](planHome) {
                 await removeAntigravityPlanHome({
                     dataDir,
@@ -838,6 +891,7 @@ export default definePluginServer({
             },
             /** The Antigravity provider readies each home itself, as every session starts. */
             [AuthMethodKind.AntigravityApiKey]: undefined,
+            [AuthMethodKind.CustomApiKey]: undefined,
             [AuthMethodKind.AntigravityPlan]: undefined,
         };
         /**
@@ -851,35 +905,79 @@ export default definePluginServer({
                 run: ReturnType<NonNullable<(typeof planSignInStarters)[AuthMethodKind]>>;
             }>
         >();
-        /**
-         * Each provider's models, listed once per process. Calls answer from the listing cache
-         * meanwhile. A failed listing is dropped so the next call retries.
-         */
-        const modelLists = new Map<AiProvider, Promise<ProviderModel[]>>();
-        function readModelListing(provider: AiProvider) {
-            const existing = modelLists.get(provider);
-            if (existing) {
-                return existing;
-            }
-            const listing = tracePerfSpan(`${provider} listModels`, () => {
-                return providers[provider].listModels({
-                    cwd: tempDir,
+        const modelListings = createModelListings({
+            listingCache,
+            listModels({provider, authMethodId}) {
+                return tracePerfSpan(`${provider} listModels`, async () => {
+                    const authMethod = authMethodId
+                        ? await authMethodStore.findWithSecret(authMethodId)
+                        : undefined;
+                    if (authMethodId && !authMethod) {
+                        throw new Error('That auth method no longer exists.');
+                    } else if (authMethod) {
+                        await planHomePreparers[authMethod.kind]?.(authMethod.secret);
+                    }
+                    return await providers[provider].listModels({
+                        cwd: tempDir,
+                        env:
+                            authMethod &&
+                            overlayAuthEnv({
+                                baseEnv: filterStringEnv(process.env),
+                                provider,
+                                authEnv: toAuthEnv(authMethod),
+                            }),
+                    });
                 });
+            },
+        });
+        /**
+         * The model names each custom provider's `/models` gives, read once per process for each
+         * API key and base URL. A failed read is dropped so the next call retries.
+         */
+        const customModelNameReads = new Map<string, Promise<ReadonlyMap<string, string>>>();
+        async function readCustomModelListing({
+            customProviderId,
+            authMethodId,
+        }: Readonly<{
+            customProviderId: string;
+            authMethodId: string | undefined;
+        }>) {
+            const [
+                customProvider,
+                authMethod,
+            ] = await Promise.all([
+                customProviderStore.find(customProviderId),
+                authMethodId ? authMethodStore.findWithSecret(authMethodId) : undefined,
+            ]);
+            if (!customProvider) {
+                throw new Error('That custom provider no longer exists.');
+            } else if (!authMethod || authMethod.customProviderId !== customProviderId) {
+                return toCustomProviderModels({
+                    modelIds: customProvider.modelIds,
+                    names: undefined,
+                });
+            }
+            const key = JSON.stringify([
+                authMethod.id,
+                customProvider.baseUrl,
+            ]);
+            const nameRead =
+                customModelNameReads.get(key) ||
+                readCustomProviderModelNames({
+                    baseUrl: customProvider.baseUrl,
+                    apiKey: authMethod.secret,
+                });
+            customModelNameReads.set(key, nameRead);
+            return toCustomProviderModels({
+                modelIds: customProvider.modelIds,
+                /** Names only label the ids, so a provider without a usable `/models` still works. */
+                names: await nameRead.catch(() => {
+                    if (customModelNameReads.get(key) === nameRead) {
+                        customModelNameReads.delete(key);
+                    }
+                    return undefined;
+                }),
             });
-            modelLists.set(provider, listing);
-            void listing.then(
-                (models) => {
-                    if (modelLists.get(provider) === listing) {
-                        listingCache.saveModels(provider, models);
-                    }
-                },
-                () => {
-                    if (modelLists.get(provider) === listing) {
-                        modelLists.delete(provider);
-                    }
-                },
-            );
-            return listing;
         }
         const cliUpdateTracker = createCliUpdates({
             providers,
@@ -889,12 +987,23 @@ export default definePluginServer({
                 });
             },
             async onUpdated(provider) {
-                /** The saved listing came from the CLI before it updated. */
-                modelLists.delete(provider);
-                emit('modelsChanged', {
-                    provider,
-                    models: await readModelListing(provider),
-                });
+                /** The saved listings came from the CLI before it updated. */
+                await Promise.all(
+                    modelListings.relist(provider).map(async ({authMethodId, listing}) => {
+                        /**
+                         * A login that can't list, such as a since-deleted auth method, doesn't
+                         * fail the update.
+                         */
+                        const models = await listing.catch(() => undefined);
+                        if (models) {
+                            emit('modelsChanged', {
+                                provider,
+                                authMethodId: authMethodId || undefined,
+                                models,
+                            });
+                        }
+                    }),
+                );
             },
         });
         /**
@@ -1393,7 +1502,7 @@ export default definePluginServer({
                         await usageExports.recordUsage({
                             ...usage,
                             savedAuthMethodId: authMethod?.id,
-                            source: usageSources[thread.origin],
+                            origin: thread.origin,
                             provider: usageProviders[provider],
                             repoPath: thread.repoPath,
                             folder: thread.cwd,
@@ -1568,9 +1677,18 @@ export default definePluginServer({
         }
 
         /** Waits for the plugin while it starts or restarts, as during this server's own start. */
-        async function readLaunchEnv(launch: PluginLaunch | undefined) {
+        async function readLaunchEnv({
+            launch,
+            threadId,
+        }: Readonly<{
+            launch: PluginLaunch | undefined;
+            threadId: string;
+        }>) {
             if (!launch) {
-                return {};
+                return {
+                    env: {},
+                    mcpServerEnvs: {},
+                };
             }
             const readEnv = await waitUntil.isDefined(
                 () => envReaders.get(launch.pluginId),
@@ -1581,7 +1699,10 @@ export default definePluginServer({
                 },
                 `Turn on the '${launch.pluginId}' plugin, which gives this thread's environment variables.`,
             );
-            return await readEnv(launch.ownerId);
+            return await readEnv({
+                ownerId: launch.ownerId,
+                threadId,
+            });
         }
 
         /**
@@ -1593,10 +1714,11 @@ export default definePluginServer({
             repoPath,
             authMethodId,
             origin,
+            customProviderId,
         }: Readonly<
             Pick<
                 Awaited<ReturnType<typeof store.findSessionDetails>>,
-                'provider' | 'repoPath' | 'authMethodId' | 'origin'
+                'provider' | 'repoPath' | 'authMethodId' | 'origin' | 'customProviderId'
             >
         >) {
             const [
@@ -1618,6 +1740,7 @@ export default definePluginServer({
                     authMethods,
                     provider,
                     scope: authScopesByOrigin[origin],
+                    customProviderId: customProviderId || undefined,
                 }),
             });
         }
@@ -1627,8 +1750,39 @@ export default definePluginServer({
             return authMethod
                 ? {
                       [authMethodKinds[authMethod.kind].envName]: authMethod.secret,
+                      ...(authMethod.customProviderId
+                          ? {
+                                [customProviderUrlEnvName]: customProviderRelay.buildBaseUrl(
+                                    authMethod.customProviderId,
+                                ),
+                            }
+                          : {}),
                   }
                 : undefined;
+        }
+
+        /**
+         * `baseEnv` with the auth method's variables in place of the provider's own auth variables.
+         * Unchanged without an auth method.
+         */
+        function overlayAuthEnv({
+            baseEnv,
+            provider,
+            authEnv,
+        }: Readonly<{
+            baseEnv: Readonly<Record<string, string>> | undefined;
+            provider: AiProvider;
+            authEnv: Readonly<Record<string, string>> | undefined;
+        }>) {
+            return authEnv
+                ? {
+                      ...omitObjectKeys<Record<string, string>, string>(
+                          baseEnv || {},
+                          providerAuthEnvNames[provider],
+                      ),
+                      ...authEnv,
+                  }
+                : baseEnv;
         }
 
         /** Identifies credentials without keeping the secrets themselves in the database. */
@@ -1681,32 +1835,32 @@ export default definePluginServer({
                      */
                     return Promise.all([
                         readFolderEnv(details.cwd),
-                        readLaunchEnv(details.pluginLaunch),
+                        readLaunchEnv({
+                            launch: details.pluginLaunch,
+                            threadId,
+                        }),
                         resolveAuthMethod(details),
                     ]);
                 })
                 .then(
                     async ([
                         env,
-                        ownerEnv,
+                        launchEnv,
                         authMethod,
                     ]) => {
                         if (authMethod) {
                             await planHomePreparers[authMethod.kind]?.(authMethod.secret);
                         }
                         const authEnv = toAuthEnv(authMethod);
-                        const launchEnv = {
-                            ...details.pluginLaunch?.env,
-                            ...ownerEnv,
-                        };
                         /** A folder's own value would claim an auth kind that isn't true. */
                         const providerEnv = omitObjectKeys<Record<string, string>, string>(
                             {
-                                ...(authEnv && env
-                                    ? omitObjectKeys(env, providerAuthEnvNames[details.provider])
-                                    : env),
-                                ...authEnv,
-                                ...launchEnv,
+                                ...overlayAuthEnv({
+                                    baseEnv: env,
+                                    provider: details.provider,
+                                    authEnv,
+                                }),
+                                ...launchEnv.env,
                             },
                             [
                                 authKindEnvName,
@@ -1716,10 +1870,10 @@ export default definePluginServer({
                         /** The owner's own credentials outrank the thread's auth method. */
                         const providerOwnerEnv = {
                             ...authEnv,
-                            ...ownerEnv,
+                            ...launchEnv.env,
                         };
                         const hasOwnerAuth = providerAuthEnvNames[details.provider].some(
-                            (name) => name in launchEnv,
+                            (name) => name in launchEnv.env,
                         );
                         if (!authMethod && !hasOwnerAuth) {
                             throw new Error(
@@ -1746,11 +1900,23 @@ export default definePluginServer({
                                     [threadIdEnvName]: threadId,
                                 },
                                 ownerEnv: providerOwnerEnv,
-                                tools: details.pluginLaunch?.tools,
+                                tools: details.pluginLaunch?.tools && {
+                                    ...details.pluginLaunch.tools,
+                                    mcpServers: mapObjectValues(
+                                        details.pluginLaunch.tools.mcpServers,
+                                        (name, server) => {
+                                            return {
+                                                ...server,
+                                                env: launchEnv.mcpServerEnvs[name] || {},
+                                            };
+                                        },
+                                    ),
+                                },
                                 cwd: details.cwd,
                                 model: details.model,
                                 effort: details.effort,
                                 speedTier: details.speedTier,
+                                isUltracodeEnabled: details.isUltracodeEnabled,
                                 runtimeMode: details.runtimeMode,
                                 providerSessionId: details.providerSessionId,
                                 sink: createSink(threadId, session, details.provider),
@@ -2141,9 +2307,17 @@ export default definePluginServer({
                     });
                     return thread.title;
                 }
+                const authEnv = toAuthEnv(await resolveAuthMethod(details));
                 const reply = await providers[details.provider].generateTitle({
                     cwd: details.cwd,
                     model: details.model,
+                    env:
+                        authEnv &&
+                        overlayAuthEnv({
+                            baseEnv: filterStringEnv(process.env),
+                            provider: details.provider,
+                            authEnv,
+                        }),
                     prompt: createThreadTitlePrompt({
                         ...(firstMessage == undefined
                             ? {
@@ -2476,6 +2650,7 @@ export default definePluginServer({
             model,
             effort,
             speedTier,
+            isUltracodeEnabled,
             runtimeMode,
             text,
             shellCommand,
@@ -2489,6 +2664,7 @@ export default definePluginServer({
             parentThreadId,
             isPriority,
             authMethodId,
+            customProviderId,
             cwd,
             pluginLaunch,
         }: Readonly<
@@ -2515,6 +2691,7 @@ export default definePluginServer({
                 model,
                 effort,
                 speedTier,
+                isUltracodeEnabled: !!isUltracodeEnabled,
                 runtimeMode,
                 title:
                     customTitle ||
@@ -2525,6 +2702,7 @@ export default definePluginServer({
                 parentThreadId,
                 isPriority: !!isPriority,
                 authMethodId,
+                customProviderId,
                 pluginLaunch,
                 ownerUserId: host.findRequestUser()?.id,
             });
@@ -2660,7 +2838,10 @@ export default definePluginServer({
                 thread.provider === originDefault.provider &&
                 thread.model === originDefault.model &&
                 (thread.effort || undefined) === (originDefault.effort || undefined) &&
-                (thread.speedTier || undefined) === (originDefault.speedTier || undefined);
+                (thread.speedTier || undefined) === (originDefault.speedTier || undefined) &&
+                thread.isUltracodeEnabled === !!originDefault.isUltracodeEnabled &&
+                (thread.customProviderId || undefined) ===
+                    (originDefault.customProviderId || undefined);
             /**
              * `setThreadModel` refuses a provider switch mid-turn, so that waits for the next
              * message.
@@ -2676,6 +2857,8 @@ export default definePluginServer({
                 model: originDefault.model,
                 effort: originDefault.effort,
                 speedTier: originDefault.speedTier,
+                isUltracodeEnabled: originDefault.isUltracodeEnabled,
+                customProviderId: originDefault.customProviderId,
             });
         }
 
@@ -2716,6 +2899,8 @@ export default definePluginServer({
                         model: modelDefault.model,
                         effort: modelDefault.effort,
                         speedTier: modelDefault.speedTier || undefined,
+                        isUltracodeEnabled: modelDefault.isUltracodeEnabled,
+                        customProviderId: modelDefault.customProviderId,
                         runtimeMode: RuntimeMode.FullAccess,
                         text,
                         isInWorktree: false,
@@ -2742,10 +2927,11 @@ export default definePluginServer({
                 model,
                 effort,
                 speedTier,
+                isUltracodeEnabled,
                 authMethodId,
                 runtimeMode,
                 isInWorktree,
-                env,
+                threadId,
                 pluginId,
                 ownerId,
                 workingDirectory,
@@ -2754,13 +2940,14 @@ export default definePluginServer({
             }) {
                 return (
                     await createThread({
-                        id: createCuid2(),
+                        id: threadId,
                         repoPath: cwd,
                         cwd: workingDirectory,
                         provider,
                         model,
                         effort,
                         speedTier,
+                        isUltracodeEnabled,
                         authMethodId,
                         runtimeMode,
                         text,
@@ -2772,7 +2959,6 @@ export default definePluginServer({
                         pluginLaunch: {
                             pluginId,
                             ownerId,
-                            env,
                             isUnattended: !!isUnattended,
                             tools,
                         },
@@ -2785,6 +2971,7 @@ export default definePluginServer({
                 model,
                 effort,
                 speedTier,
+                isUltracodeEnabled,
                 authMethodId,
                 runtimeMode,
                 isUnattended,
@@ -2804,6 +2991,8 @@ export default definePluginServer({
                         model,
                         effort,
                         speedTier,
+                        isUltracodeEnabled,
+                        customProviderId: thread.customProviderId,
                     },
                 });
                 if ((thread.authMethodId || undefined) !== (authMethodId || undefined)) {
@@ -2857,10 +3046,20 @@ export default definePluginServer({
 
         const callHandlers: PluginCallHandlers<typeof buildApi> = {
             listThreads: store.listActiveThreadGroups,
-            async listModels({provider}) {
-                const listing = readModelListing(provider);
+            async listModels({provider, authMethodId, customProviderId}) {
+                if (customProviderId) {
+                    return {
+                        models: await readCustomModelListing({
+                            customProviderId,
+                            authMethodId,
+                        }),
+                    };
+                }
                 return {
-                    models: listingCache.readModels(provider) || (await listing),
+                    models: await modelListings.read({
+                        provider,
+                        authMethodId: authMethodId || '',
+                    }),
                 };
             },
             async listCliUpdates() {
@@ -3140,6 +3339,7 @@ export default definePluginServer({
                     model: details.model,
                     effort: details.effort,
                     speedTier: details.speedTier,
+                    isUltracodeEnabled: details.isUltracodeEnabled,
                     runtimeMode: details.runtimeMode,
                     title: 'Fork',
                     hasCustomTitle: true,
@@ -3148,6 +3348,7 @@ export default definePluginServer({
                     }),
                     parentThreadId,
                     authMethodId: details.authMethodId,
+                    customProviderId: details.customProviderId,
                     pluginLaunch: details.pluginLaunch,
                     ownerUserId: host.findRequestUser()?.id,
                     /**
@@ -3211,9 +3412,19 @@ export default definePluginServer({
                     thread: await store.findThread(threadId),
                 };
             },
-            async setThreadModel({threadId, provider, model, effort, speedTier}) {
+            async setThreadModel({
+                threadId,
+                provider,
+                model,
+                effort,
+                speedTier,
+                isUltracodeEnabled,
+                customProviderId,
+            }) {
                 const previous = await store.findThread(threadId);
-                const isNewProvider = provider !== previous.provider;
+                const isNewProvider =
+                    provider !== previous.provider ||
+                    (customProviderId || undefined) !== (previous.customProviderId || undefined);
                 const isRunning = busyThreadStatuses[previous.status];
                 if (isRunning && isNewProvider) {
                     throw new Error('Wait for the thread to finish before switching providers.');
@@ -3226,6 +3437,7 @@ export default definePluginServer({
                         model,
                         effort: effort ?? undefined,
                         speedTier: speedTier || undefined,
+                        isUltracodeEnabled: !!isUltracodeEnabled,
                     });
                 } else {
                     /** The next message starts the provider again, resuming on the new model. */
@@ -3236,6 +3448,8 @@ export default definePluginServer({
                     model,
                     effort: effort ?? null,
                     speedTier: speedTier || null,
+                    isUltracodeEnabled: !!isUltracodeEnabled,
+                    customProviderId: customProviderId || null,
                     ...(isNewProvider
                         ? {
                               providerSessionId: null,
@@ -3243,9 +3457,22 @@ export default definePluginServer({
                         : {}),
                 });
                 if (isNewProvider) {
+                    const [
+                        previousLabel,
+                        label,
+                    ] = await Promise.all([
+                        findProviderLabel({
+                            provider: previous.provider,
+                            customProviderId: previous.customProviderId || undefined,
+                        }),
+                        findProviderLabel({
+                            provider,
+                            customProviderId: customProviderId || undefined,
+                        }),
+                    ]);
                     await addNotice({
                         threadId,
-                        text: `Switched from ${providerLabels[previous.provider]} to ${providerLabels[provider]}. The next message gives ${providerLabels[provider]} this chat's earlier messages.`,
+                        text: `Switched from ${previousLabel} to ${label}. The next message gives ${label} this chat's earlier messages.`,
                     });
                 }
                 return {
@@ -3304,13 +3531,11 @@ export default definePluginServer({
                 const check = await checkSpeedTier({
                     model,
                     speedTier,
-                    env: {
-                        ...omitObjectKeys<Record<string, string>, string>(
-                            filterStringEnv(process.env),
-                            providerAuthEnvNames[provider],
-                        ),
-                        ...toAuthEnv(authMethod),
-                    },
+                    env: overlayAuthEnv({
+                        baseEnv: filterStringEnv(process.env),
+                        provider,
+                        authEnv: toAuthEnv(authMethod),
+                    }),
                 }).catch(async (error: unknown) => {
                     if (threadId) {
                         await addNotice({
@@ -3342,11 +3567,22 @@ export default definePluginServer({
                     problem: check.problem || '',
                 };
             },
-            async addAuthMethod({name, kind, secret, color, fallbackAuthMethodId, scopes}) {
+            async addAuthMethod({
+                name,
+                kind,
+                secret,
+                color,
+                fallbackAuthMethodId,
+                scopes,
+                customProviderId,
+            }) {
                 if (!name.trim() || !secret.trim()) {
                     throw new Error('An auth method needs a name and a secret.');
                 }
                 assertSecretCanBePasted(kind);
+                if (customProviderId && !(await customProviderStore.find(customProviderId))) {
+                    throw new Error('That custom provider no longer exists.');
+                }
                 const authMethod = await authMethodStore.add({
                     name: name.trim(),
                     kind,
@@ -3354,6 +3590,7 @@ export default definePluginServer({
                     color: color || undefined,
                     fallbackAuthMethodId: fallbackAuthMethodId || undefined,
                     scopes,
+                    customProviderId: customProviderId || undefined,
                 });
                 await emitAuthMethods();
                 return {
@@ -3408,6 +3645,42 @@ export default definePluginServer({
                     await planHomeRemovers[deleted.kind]?.(deleted.secret);
                 }
                 await emitAuthMethods();
+                return {
+                    ok: true,
+                };
+            },
+            async listCustomProviders() {
+                return {
+                    customProviders: selectVisibleCustomProviders({
+                        customProviders: await customProviderStore.list(),
+                        user: host.findRequestUser(),
+                    }),
+                };
+            },
+            async addCustomProvider(request) {
+                const customProvider = await customProviderStore.add(request);
+                emitCustomProviders();
+                return {
+                    customProvider,
+                };
+            },
+            async updateCustomProvider(customProvider) {
+                await customProviderStore.update(customProvider);
+                emitCustomProviders();
+                return {
+                    ok: true,
+                };
+            },
+            async deleteCustomProvider({id}) {
+                await customProviderStore.remove(id);
+                await awaitedForEach(await authMethodStore.list(), async (authMethod) => {
+                    if (authMethod.customProviderId === id) {
+                        await calls.deleteAuthMethod({
+                            id: authMethod.id,
+                        });
+                    }
+                });
+                emitCustomProviders();
                 return {
                     ok: true,
                 };
@@ -4147,6 +4420,8 @@ export default definePluginServer({
                         model: modelDefault.model,
                         effort: modelDefault.effort,
                         speedTier: modelDefault.speedTier,
+                        isUltracodeEnabled: !!modelDefault.isUltracodeEnabled,
+                        customProviderId: modelDefault.customProviderId,
                         runtimeMode: RuntimeMode.FullAccess,
                         title: worktree.name,
                     });
@@ -4446,6 +4721,7 @@ export default definePluginServer({
                 planLoginReadTimers.clear();
                 voiceCalls.stop();
                 await agentToolServer.stop();
+                await customProviderRelay.stop();
                 await prismaClient.$disconnect();
             },
         };

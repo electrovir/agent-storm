@@ -1470,4 +1470,93 @@ describe(createThreadStore.name, () => {
             );
         });
     });
+    it('removes the variables an older version saved in a plugin launch without moving the thread', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const updatedAt = '1970-01-01T00:00:00.001Z';
+            await prismaClient.thread.createMany({
+                data: [
+                    {
+                        ...testThread,
+                        cwd: testThread.repoPath,
+                        status: ThreadStatus.Idle,
+                        updatedAt,
+                        deactivatedAt: '1970-01-01T00:00:00.002Z',
+                        pluginLaunch: JSON.stringify({
+                            pluginId: 'bots',
+                            ownerId: 'bot-1',
+                            isUnattended: true,
+                            env: [
+                                {
+                                    name: 'GITHUB_TOKEN',
+                                    value: 'secret',
+                                },
+                            ],
+                            tools: {
+                                allowedTools: [],
+                                disallowedTools: [],
+                                additionalDirectories: [],
+                                mcpServers: {
+                                    github: {
+                                        command: 'node',
+                                        args: [],
+                                        env: {
+                                            GITHUB_TOKEN: 'secret',
+                                        },
+                                    },
+                                },
+                            },
+                        }),
+                    },
+                ],
+            });
+
+            await store.removePluginLaunchEnv();
+
+            const threads = await prismaClient.thread.findMany({
+                select: {
+                    id: true,
+                    pluginLaunch: true,
+                    updatedAt: true,
+                },
+            });
+            assert.deepEquals(
+                threads.map((thread) => {
+                    return {
+                        ...thread,
+                        pluginLaunch: thread.pluginLaunch && JSON.parse(thread.pluginLaunch),
+                        updatedAt: thread.updatedAt.toISOString(),
+                    };
+                }),
+                [
+                    {
+                        id: testThread.id,
+                        pluginLaunch: {
+                            pluginId: 'bots',
+                            ownerId: 'bot-1',
+                            isUnattended: true,
+                            tools: {
+                                allowedTools: [],
+                                disallowedTools: [],
+                                additionalDirectories: [],
+                                mcpServers: {
+                                    github: {
+                                        command: 'node',
+                                        args: [],
+                                    },
+                                },
+                            },
+                        },
+                        updatedAt,
+                    },
+                ],
+            );
+        });
+    });
 });

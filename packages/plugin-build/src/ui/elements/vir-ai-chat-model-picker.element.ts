@@ -1,33 +1,36 @@
-import {defineAppElement} from '@agent-storm/core/frontend';
+import {defineAppElement, isAdminLoggedIn} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
-import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LoaderAnimated24Icon,
     LucideDownloadIcon,
+    LucidePencilIcon,
+    LucidePlusIcon,
     LucideSearchIcon,
     LucideZapIcon,
     PopoverAnchor,
     PopoverTrigger,
     tooltip,
-    ViraButton,
     viraFormCssVars,
     ViraIcon,
     ViraMenuItem,
     ViraPopoverTrigger,
     viraShadows,
-    ViraSize,
     viraThemeByKeys,
     type PopoverManager,
 } from 'vira';
 import {
     AiProvider,
     providerLabels,
+    usesCustomProvider,
     type AuthMethod,
     type AuthScope,
     type CliUpdate,
+    type CustomProvider,
+    type CustomProviderSummary,
     type ProviderModel,
     type ReasoningEffort,
     type SpeedTierProblem,
@@ -37,68 +40,97 @@ import {
     buildClient,
     listenToAuthMethods,
     listenToCliUpdates,
+    listenToCustomProviders,
     listenToSpeedTierProblems,
 } from '../../util/build-client.js';
 import {readEffectiveEffort, reasoningEffortLabels} from '../../util/reasoning-effort.js';
+import {VirAiChatCustomProviderForm} from './vir-ai-chat-custom-provider-form.element.js';
 import {providerIcons, railProviderIcons} from './vir-ai-chat-model-picker-icons.js';
-
-/** A provider's models, or why they couldn't be read. Undefined while they load. */
-export type ProviderModelList =
-    | Readonly<{
-          models: ReadonlyArray<Readonly<ProviderModel>>;
-      }>
-    | Readonly<{
-          errorMessage: string;
-      }>;
 
 /** A thread's model choice, as the picker reports it. */
 export type ModelSelection = Readonly<{
     provider: AiProvider;
+    /** Set only for a `usesCustomProvider` provider. */
+    customProviderId: string | undefined;
     /** Empty for the provider's default model. */
     model: string;
     /** Unset when the model has no effort setting or the default effort was kept. */
     effort: ReasoningEffort | undefined;
     /** Unset for standard speed, or when the model has no faster tier. */
     speedTier: string | undefined;
+    /** Never set for a model that doesn't support ultracode. */
+    isUltracodeEnabled: boolean;
 }>;
 
-type PickerRow = Readonly<{
-    key: string;
-    provider: AiProvider;
-    model: Readonly<ProviderModel>;
-}>;
+/** A rail entry: a provider, or one of the user's custom providers. */
+type ModelSource = Pick<ModelSelection, 'provider' | 'customProviderId'>;
+
+/** A source, with the auth method its models are listed for. */
+type ModelRead = ModelSource &
+    Readonly<{
+        authMethodId: string | undefined;
+    }>;
+
+type PickerRow = ModelSource &
+    Readonly<{
+        key: string;
+        model: Readonly<ProviderModel>;
+    }>;
 
 const searchIcon = createSizedIcon(LucideSearchIcon, 16);
 const zapIcon = createSizedIcon(LucideZapIcon, 14);
 const downloadIcon = createSizedIcon(LucideDownloadIcon, 14);
 const loaderIcon = createSizedIcon(LoaderAnimated24Icon, 14);
-const providers = getEnumValues(AiProvider);
+const pencilIcon = createSizedIcon(LucidePencilIcon, 14);
+const plusIcon = createSizedIcon(LucidePlusIcon, 20);
+/** Providers that list their own models. Custom providers list theirs on the rail one by one. */
+const listingProviders = getEnumValues(AiProvider).filter(
+    (provider) => !usesCustomProvider[provider],
+);
+
+/** Only admins get a custom provider whole, with the fields its form edits. */
+function isWholeCustomProvider(
+    customProvider: Readonly<CustomProvider | CustomProviderSummary>,
+): customProvider is CustomProvider {
+    return 'baseUrl' in customProvider;
+}
+
+function toSourceKey({customProviderId, provider}: ModelSource) {
+    return customProviderId || provider;
+}
 
 /**
  * Picks the model and reasoning effort a thread uses, from a searchable list with a provider rail.
+ * Each provider lists the models its CLI offers to the auth method the thread would log in with.
  * Picking another provider's model also picks that provider. The right-hand column lists the
  * selected model's efforts, when it has any. A Speed row under them sets that model's service tier
- * when it offers a faster one, once the provider confirms the thread's auth method gets it. When
- * the browsed provider's CLI has a newer version, a button under the search installs it. Arrow Up
- * and Down move through the models, Arrow Right moves into the efforts, Arrow Left moves back, and
+ * when it offers a faster one, once the provider confirms the thread's auth method gets it. A
+ * toggle left of the speed options turns ultracode on for a model that supports it. When the
+ * browsed provider's CLI has a newer version, a button beside the search installs it. Below the
+ * providers, the rail lists the user's custom providers and a button that adds one. Arrow Up and
+ * Down move through the models, Arrow Right moves into the efforts, Arrow Left moves back, and
  * Enter picks.
  */
 export const VirAiChatModelPicker = defineAppElement<{
-    providerModels: Readonly<Partial<Record<AiProvider, ProviderModelList>>>;
     provider: AiProvider;
+    /** As on {@link ModelSelection}. */
+    customProviderId: string | undefined;
     /** Empty for the provider's default model. */
     model: string;
     /** Unset for the model's default effort. */
     effort: ReasoningEffort | undefined;
     /** Unset for standard speed. */
     speedTier: string | undefined;
+    isUltracodeEnabled: boolean;
     /**
-     * The auth method ids the thread tries, as `listAuthMethodCandidates` lists them. Unset skips
-     * checking a faster speed tier, as for a default that no thread runs on yet.
+     * The auth method ids the thread tries on each provider, as `listAuthMethodCandidates` lists
+     * them.
      */
-    authCandidateIds: ReadonlyArray<string | undefined> | undefined;
+    authCandidateIds: Readonly<Record<AiProvider, ReadonlyArray<string | undefined>>>;
     /** As the auth picker's. */
     authScope: AuthScope | undefined;
+    /** Off for a default that no thread runs on yet. */
+    checksSpeedTier: boolean;
     /** The thread whose chat history shows why a speed tier check refused or failed. */
     threadId: string | undefined;
     isDisabled: boolean;
@@ -111,7 +143,19 @@ export const VirAiChatModelPicker = defineAppElement<{
         return {
             isOpen: false,
             query: '',
-            railProvider: undefined as AiProvider | undefined,
+            /** Unset for the picked model's source. */
+            railSource: undefined as ModelSource | undefined,
+            /** Shown in place of the models while adding or editing a custom provider. */
+            customProviderForm: undefined as
+                | Readonly<{
+                      /** Unset while adding one. */
+                      customProvider: Readonly<CustomProvider> | undefined;
+                  }>
+                | undefined,
+            /** Undefined until the list loads. */
+            customProviders: undefined as
+                | ReadonlyArray<CustomProvider | CustomProviderSummary>
+                | undefined,
             highlightedIndex: 0,
             showsOlderModels: false,
             /** The effort row the keyboard is on. Undefined while it is on the model rows. */
@@ -130,39 +174,86 @@ export const VirAiChatModelPicker = defineAppElement<{
                       problem: string;
                   }>
                 | undefined,
+            /** Each source's models, as listed for the auth method its threads log in with. */
+            modelRead: asyncProp({
+                async updateCallback({
+                    reads,
+                }: Readonly<{
+                    reads: ReadonlyArray<ModelRead>;
+                    readCount: number;
+                }>) {
+                    return await Promise.all(
+                        reads.map(async (read) => {
+                            try {
+                                const {models} = await buildClient.call('listModels', read);
+                                return {
+                                    ...read,
+                                    list: {
+                                        models,
+                                    },
+                                };
+                            } catch (error) {
+                                return {
+                                    ...read,
+                                    list: {
+                                        errorMessage: extractErrorMessage(error),
+                                    },
+                                };
+                            }
+                        }),
+                    );
+                },
+            }),
+            /** Goes up to read the models again. */
+            modelReadCount: 0,
             removers: [] as ReadonlyArray<() => void | Promise<void>>,
         };
     },
-    init({inputs, updateState}) {
-        const removeCliUpdates = listenToCliUpdates({
-            onList({cliUpdates}) {
-                updateState({
-                    cliUpdates,
-                });
-            },
-        });
+    init({inputs, state, updateState}) {
+        function readModelsAgain() {
+            updateState({
+                modelReadCount: state.modelReadCount + 1,
+            });
+        }
         updateState({
-            removers: inputs.authCandidateIds
-                ? [
-                      removeCliUpdates,
-                      listenToAuthMethods({
-                          onList({authMethods}) {
-                              updateState({
-                                  authMethods,
-                              });
-                          },
-                      }),
-                      listenToSpeedTierProblems({
-                          onList({speedTierProblems}) {
-                              updateState({
-                                  speedTierProblems,
-                              });
-                          },
-                      }),
-                  ]
-                : [
-                      removeCliUpdates,
-                  ],
+            removers: [
+                listenToCliUpdates({
+                    onList({cliUpdates}) {
+                        updateState({
+                            cliUpdates,
+                        });
+                    },
+                }),
+                listenToAuthMethods({
+                    onList({authMethods}) {
+                        updateState({
+                            authMethods,
+                        });
+                    },
+                }),
+                listenToCustomProviders({
+                    onList({customProviders}) {
+                        updateState({
+                            customProviders,
+                        });
+                        /** An edited provider lists other models for the same auth method. */
+                        readModelsAgain();
+                    },
+                }),
+                buildClient.listen('modelsChanged', readModelsAgain),
+                buildClient.listenToReconnect(readModelsAgain),
+                ...(inputs.checksSpeedTier
+                    ? [
+                          listenToSpeedTierProblems({
+                              onList({speedTierProblems}) {
+                                  updateState({
+                                      speedTierProblems,
+                                  });
+                              },
+                          }),
+                      ]
+                    : []),
+            ],
         });
     },
     cleanup({state}) {
@@ -219,8 +310,13 @@ export const VirAiChatModelPicker = defineAppElement<{
                     text-overflow: ellipsis;
                 }
 
-                & ${ViraIcon} {
+                & ${ViraIcon}, & .logo {
                     flex-shrink: 0;
+                }
+
+                & .logo {
+                    width: 16px;
+                    height: 16px;
                 }
             }
 
@@ -236,7 +332,6 @@ export const VirAiChatModelPicker = defineAppElement<{
                 display: flex;
                 flex-direction: column;
                 max-width: calc(100vw - 32px);
-                max-height: 346px;
                 overflow: hidden;
                 border-radius: 8px;
                 border: 1px solid ${borderColor};
@@ -258,6 +353,8 @@ export const VirAiChatModelPicker = defineAppElement<{
                 padding: 4px;
                 box-sizing: border-box;
                 overflow-y: auto;
+                /** With macOS set to always show scroll bars, a scroll bar here squeezes the buttons. */
+                scrollbar-width: none;
 
                 & .rail-button {
                     position: relative;
@@ -283,6 +380,10 @@ export const VirAiChatModelPicker = defineAppElement<{
                         border-radius: 2px;
                         background-color: ${viraThemeByKeys.blue.foreground.body.foreground.value};
                     }
+
+                    &.add {
+                        color: ${mutedColor};
+                    }
                 }
             }
 
@@ -296,6 +397,15 @@ export const VirAiChatModelPicker = defineAppElement<{
 
             .models-column {
                 width: 280px;
+            }
+
+            .form-column {
+                width: 320px;
+                overflow-y: auto;
+
+                & ${VirAiChatCustomProviderForm} {
+                    padding: 10px 12px 12px;
+                }
             }
 
             .efforts-column {
@@ -450,20 +560,42 @@ export const VirAiChatModelPicker = defineAppElement<{
                 }
             }
 
-            .cli-update {
+            .header-button {
                 display: flex;
                 align-items: center;
-                gap: 8px;
-                padding: 8px 12px 0;
+                justify-content: center;
+                flex-shrink: 0;
+                width: 24px;
+                height: 24px;
+                /** Keeps the header as tall as the other columns'. */
+                margin: -2px 0;
+                border-radius: 6px;
+                color: ${mutedColor};
 
-                & .cli-update-error {
-                    min-width: 0;
-                    overflow: hidden;
-                    text-overflow: ellipsis;
-                    white-space: nowrap;
-                    font-size: 12px;
+                &:hover,
+                &:focus-visible {
+                    background-color: ${hoverBackground};
+                    color: ${textColor};
+                    outline: none;
+                }
+
+                &.failed {
                     color: ${viraThemeByKeys.red.foreground.body.foreground.value};
                 }
+
+                &[aria-disabled='true'] {
+                    cursor: default;
+                }
+
+                && ${ViraIcon} {
+                    color: inherit;
+                }
+            }
+
+            .logo {
+                flex-shrink: 0;
+                width: 20px;
+                height: 20px;
             }
 
             .empty {
@@ -475,26 +607,93 @@ export const VirAiChatModelPicker = defineAppElement<{
         `;
     },
     render({inputs, state, updateState, dispatch, events, host}) {
-        function rowsFor(provider: AiProvider) {
-            const list = inputs.providerModels[provider];
+        const authMethods = state.authMethods;
+        const sources: ReadonlyArray<ModelSource> = [
+            ...listingProviders.map((provider) => {
+                return {
+                    provider,
+                    customProviderId: undefined,
+                };
+            }),
+            ...(state.customProviders || []).map((customProvider) => {
+                return {
+                    provider: AiProvider.Custom,
+                    customProviderId: customProvider.id,
+                };
+            }),
+        ];
+        function toModelRead(source: ModelSource): ModelRead | undefined {
+            return (
+                authMethods && {
+                    ...source,
+                    authMethodId: findLoginAuthMethod({
+                        candidateIds: inputs.authCandidateIds[source.provider],
+                        authMethods: filterUsableAuthMethods({
+                            authMethods,
+                            provider: source.provider,
+                            customProviderId: source.customProviderId,
+                            scope: inputs.authScope,
+                        }),
+                    })?.id,
+                }
+            );
+        }
+        if (authMethods) {
+            state.modelRead.update({
+                reads: sources.flatMap((source) => toModelRead(source) || []),
+                readCount: state.modelReadCount,
+            });
+        }
+        function findCustomProvider(customProviderId: string | undefined) {
+            return state.customProviders?.find(({id}) => id === customProviderId);
+        }
+        function readSourceLabel(source: ModelSource) {
+            return (
+                findCustomProvider(source.customProviderId)?.name || providerLabels[source.provider]
+            );
+        }
+        /** Undefined while the source's models load. */
+        function findModelList(source: ModelSource) {
+            if (
+                source.customProviderId &&
+                state.customProviders &&
+                !findCustomProvider(source.customProviderId)
+            ) {
+                return {
+                    errorMessage: 'This custom provider was deleted.',
+                };
+            }
+            const sourceRead = toModelRead(source);
+            return (
+                sourceRead &&
+                state.modelRead.lastResolvedValue?.find((read) => {
+                    return (
+                        toSourceKey(read) === toSourceKey(sourceRead) &&
+                        read.authMethodId === sourceRead.authMethodId
+                    );
+                })?.list
+            );
+        }
+        function rowsFor(source: ModelSource) {
+            const list = findModelList(source);
             return list && 'models' in list
                 ? list.models.map((model): PickerRow => {
                       return {
-                          key: `${provider}/${model.id}`,
-                          provider,
+                          ...source,
+                          key: `${toSourceKey(source)}/${model.id}`,
                           model,
                       };
                   })
                 : [];
         }
-        const activeRailProvider = state.railProvider || inputs.provider;
+        const activeSource: ModelSource = state.railSource || inputs;
         const query = state.query.trim().toLowerCase();
-        const providerRows = rowsFor(activeRailProvider);
+        const providerRows = rowsFor(activeSource);
         const currentRowCount = providerRows.filter((row) => !row.model.isLegacy).length;
         /** Search always includes older models, so the toggle only shows while browsing. */
         const hasOlderToggle = !query && currentRowCount < providerRows.length;
         const rows = query
-            ? providers.flatMap(rowsFor).filter((row) => {
+            ? sources.flatMap(rowsFor).filter((row) => {
                   return [
                       row.model.name,
                       row.model.id,
@@ -504,9 +703,9 @@ export const VirAiChatModelPicker = defineAppElement<{
             : providerRows.filter((row) => state.showsOlderModels || !row.model.isLegacy);
         /** The older-models toggle trails the rows, so it takes the index after the last row. */
         const highlightCount = rows.length + (hasOlderToggle ? 1 : 0);
-        const selectedRow = providers.flatMap(rowsFor).find((row) => {
+        const selectedRow = sources.flatMap(rowsFor).find((row) => {
             return (
-                row.provider === inputs.provider &&
+                toSourceKey(row) === toSourceKey(inputs) &&
                 (inputs.model ? row.model.id === inputs.model : row.model.isDefault)
             );
         });
@@ -517,20 +716,10 @@ export const VirAiChatModelPicker = defineAppElement<{
             effort: inputs.effort,
         });
         const speedTiers = selectedRow?.model.speedTiers ?? [];
+        const supportsUltracode = !!selectedRow?.model.supportsUltracode;
         const selectedSpeedTier = speedTiers.find((tier) => tier.id === inputs.speedTier);
-        /** Undefined while there's nothing to check against, or before the auth methods load. */
-        const checkedAuthMethodId =
-            inputs.authCandidateIds && state.authMethods
-                ? findLoginAuthMethod({
-                      candidateIds: inputs.authCandidateIds,
-                      authMethods: filterUsableAuthMethods({
-                          authMethods: state.authMethods,
-                          provider: inputs.provider,
-                          scope: inputs.authScope,
-                      }),
-                  })?.id
-                : undefined;
-        const isSpeedTierCheckPending = !!inputs.authCandidateIds && !state.authMethods;
+        const checkedAuthMethodId = toModelRead(inputs)?.authMethodId;
+        const isSpeedTierCheckPending = inputs.checksSpeedTier && !authMethods;
         const speedTierProblems = speedTiers.flatMap((tier) => {
             const problem =
                 state.speedTierProblems.find((saved) => {
@@ -554,7 +743,7 @@ export const VirAiChatModelPicker = defineAppElement<{
         const selectedSpeedTierProblem = speedTierProblems.find(
             ({tier}) => tier.id === selectedSpeedTier?.id,
         )?.problem;
-        const activeList = inputs.providerModels[activeRailProvider];
+        const activeList = findModelList(activeSource);
         const emptyLabel = query
             ? 'No models found'
             : activeList
@@ -565,7 +754,15 @@ export const VirAiChatModelPicker = defineAppElement<{
         const modelName = selectedRow?.model.name || inputs.model || 'Default model';
         const cliUpdate = query
             ? undefined
-            : state.cliUpdates.find((update) => update.provider === activeRailProvider);
+            : state.cliUpdates.find((update) => update.provider === activeSource.provider);
+        const selectedLogoDataUrl = findCustomProvider(inputs.customProviderId)?.logoDataUrl;
+        const activeCustomProvider = query
+            ? undefined
+            : findCustomProvider(activeSource.customProviderId);
+        const editableCustomProvider =
+            activeCustomProvider && isWholeCustomProvider(activeCustomProvider)
+                ? activeCustomProvider
+                : undefined;
 
         function highlightRow(index: number) {
             if (index !== state.highlightedIndex) {
@@ -590,15 +787,18 @@ export const VirAiChatModelPicker = defineAppElement<{
             row,
             effort,
             speedTier,
+            isUltracodeEnabled,
         }: Readonly<{
             row: PickerRow;
             effort: ReasoningEffort | undefined;
             speedTier: string | undefined;
+            isUltracodeEnabled: boolean;
         }>) {
             dispatch(
                 new events.modelChange({
                     detail: {
                         provider: row.provider,
+                        customProviderId: row.customProviderId,
                         model: row.model.id,
                         effort:
                             effort && row.model.supportedEfforts.includes(effort)
@@ -607,6 +807,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                         speedTier: row.model.speedTiers.some((tier) => tier.id === speedTier)
                             ? speedTier
                             : undefined,
+                        isUltracodeEnabled: row.model.supportsUltracode && isUltracodeEnabled,
                     },
                 }),
             );
@@ -629,11 +830,12 @@ export const VirAiChatModelPicker = defineAppElement<{
         }>) {
             if (state.checkingSpeedTier) {
                 return;
-            } else if (!speedTier || !inputs.authCandidateIds || isCheckSkipped) {
+            } else if (!speedTier || !inputs.checksSpeedTier || isCheckSkipped) {
                 emitModelChange({
                     row,
                     effort: inputs.effort,
                     speedTier,
+                    isUltracodeEnabled: inputs.isUltracodeEnabled,
                 });
                 return;
             } else if (!checkedAuthMethodId) {
@@ -663,6 +865,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                         row,
                         effort: inputs.effort,
                         speedTier,
+                        isUltracodeEnabled: inputs.isUltracodeEnabled,
                     });
                 }
             } catch (error) {
@@ -688,6 +891,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                 row,
                 effort,
                 speedTier: inputs.speedTier,
+                isUltracodeEnabled: inputs.isUltracodeEnabled,
             });
         }
 
@@ -718,6 +922,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                 /** Keeps the effort the previous model ran at, when the new one supports it. */
                 effort: selectedEffort,
                 speedTier: inputs.speedTier,
+                isUltracodeEnabled: inputs.isUltracodeEnabled,
             });
             focusSearch();
         }
@@ -738,7 +943,11 @@ export const VirAiChatModelPicker = defineAppElement<{
 
         function handleKeydown(event: KeyboardEvent) {
             /** A focused button handles its own Enter, which must not also pick a model. */
-            if (event.isComposing || event.composedPath()[0] instanceof HTMLButtonElement) {
+            if (
+                event.isComposing ||
+                state.customProviderForm ||
+                event.composedPath()[0] instanceof HTMLButtonElement
+            ) {
                 return;
             }
             const direction =
@@ -804,9 +1013,187 @@ export const VirAiChatModelPicker = defineAppElement<{
             }
         }
 
+        /** The models column, and the efforts column when the model has efforts. */
+        function renderModelColumns() {
+            return html`
+                <div class="column models-column">
+                    <div class="column-header search">
+                        <${ViraIcon.assign({
+                            icon: searchIcon,
+                        })}></${ViraIcon}>
+                        <input
+                            type="text"
+                            placeholder="Search models..."
+                            autocomplete="off"
+                            spellcheck="false"
+                            .value=${state.query}
+                            ${listen('input', (event) => {
+                                updateState({
+                                    query: extractEventTarget(event, HTMLInputElement).value,
+                                    highlightedIndex: 0,
+                                    effortIndex: undefined,
+                                });
+                            })}
+                        />
+                        ${cliUpdate
+                            ? html`
+                                  <button
+                                      type="button"
+                                      class=${cliUpdate.errorMessage
+                                          ? 'header-button failed'
+                                          : 'header-button'}
+                                      aria-disabled=${cliUpdate.isUpdating}
+                                      aria-label=${`Update ${providerLabels[cliUpdate.provider]}`}
+                                      ${tooltip(
+                                          [
+                                              cliUpdate.isUpdating
+                                                  ? `Updating ${providerLabels[cliUpdate.provider]} to ${cliUpdate.latestVersion}…`
+                                                  : `Update ${providerLabels[cliUpdate.provider]} to ${cliUpdate.latestVersion}.`,
+                                              `${cliUpdate.installedVersion} is installed.`,
+                                              cliUpdate.errorMessage &&
+                                                  `The last update failed: ${cliUpdate.errorMessage}`,
+                                          ]
+                                              .filter(check.isTruthy)
+                                              .join(' '),
+                                      )}
+                                      ${listen('click', async () => {
+                                          if (cliUpdate.isUpdating) {
+                                              return;
+                                          }
+                                          await buildClient.call('runCliUpdate', {
+                                              provider: cliUpdate.provider,
+                                          });
+                                      })}
+                                  >
+                                      <${ViraIcon.assign({
+                                          icon: cliUpdate.isUpdating ? loaderIcon : downloadIcon,
+                                      })}></${ViraIcon}>
+                                  </button>
+                              `
+                            : nothing}
+                        ${editableCustomProvider
+                            ? html`
+                                  <button
+                                      type="button"
+                                      class="header-button"
+                                      aria-label=${`Edit ${editableCustomProvider.name}`}
+                                      ${tooltip(`Edit ${editableCustomProvider.name}`)}
+                                      ${listen('click', () => {
+                                          updateState({
+                                              customProviderForm: {
+                                                  customProvider: editableCustomProvider,
+                                              },
+                                          });
+                                      })}
+                                  >
+                                      <${ViraIcon.assign({
+                                          icon: pencilIcon,
+                                      })}></${ViraIcon}>
+                                  </button>
+                              `
+                            : nothing}
+                    </div>
+                    ${rows.length
+                        ? html`
+                              <div class="list" role="listbox">
+                                  ${rows.map((row, index) => {
+                                      return html`
+                                          <${ViraMenuItem.assign({
+                                              selected: row.key === selectedRow?.key,
+                                              keepOpenAfterInteraction: true,
+                                          })}
+                                              ?data-highlighted=${index ===
+                                                  state.highlightedIndex &&
+                                              !check.isNumber(state.effortIndex)}
+                                              ${row.model.description
+                                                  ? tooltip(row.model.description)
+                                                  : nothing}
+                                              ${listen('click', () => {
+                                                  selectModel(row);
+                                              })}
+                                              ${listen('mousemove', () => {
+                                                  highlightRow(index);
+                                              })}
+                                          >
+                                              ${row.model.name}${query
+                                                  ? html`
+                                                        <span class="option-provider">
+                                                            ${readSourceLabel(row)}
+                                                        </span>
+                                                    `
+                                                  : nothing}
+                                          </${ViraMenuItem}>
+                                      `;
+                                  })}
+                                  ${hasOlderToggle
+                                      ? html`
+                                            <${ViraMenuItem.assign({
+                                                selected: false,
+                                                keepOpenAfterInteraction: true,
+                                            })}
+                                                class="older-toggle"
+                                                aria-expanded=${state.showsOlderModels}
+                                                ?data-highlighted=${state.highlightedIndex ===
+                                                    rows.length &&
+                                                !check.isNumber(state.effortIndex)}
+                                                ${listen('click', toggleOlderModels)}
+                                                ${listen('mousemove', () => {
+                                                    highlightRow(rows.length);
+                                                })}
+                                            >
+                                                ${state.showsOlderModels
+                                                    ? 'Hide older models'
+                                                    : 'Show older models'}
+                                            </${ViraMenuItem}>
+                                        `
+                                      : nothing}
+                              </div>
+                          `
+                        : html`
+                              <div class="empty">${emptyLabel}</div>
+                          `}
+                </div>
+                ${efforts.length && selectedRow
+                    ? html`
+                          <div class="column efforts-column" aria-label="Reasoning">
+                              <div class="column-header">
+                                  <span>Reasoning</span>
+                                  <span>${selectedRow.model.name}</span>
+                              </div>
+                              <div class="list" role="listbox">
+                                  ${efforts.map((effort, index) => {
+                                      return html`
+                                          <${ViraMenuItem.assign({
+                                              selected: effort === selectedEffort,
+                                              keepOpenAfterInteraction: true,
+                                          })}
+                                              ?data-highlighted=${index === state.effortIndex}
+                                              ${listen('click', () => {
+                                                  pick({
+                                                      row: selectedRow,
+                                                      effort,
+                                                  });
+                                              })}
+                                          >
+                                              ${reasoningEffortLabels[effort]}
+                                          </${ViraMenuItem}>
+                                      `;
+                                  })}
+                              </div>
+                          </div>
+                      `
+                    : nothing}
+            `;
+        }
+
         return html`
             <${ViraPopoverTrigger.assign({
-                trigger: PopoverTrigger.Click,
+                /**
+                 * Forced open while the custom provider form shows, so a click outside, Escape, or
+                 * switching apps to copy an API key doesn't throw away what was typed. Its buttons
+                 * and the rail leave it.
+                 */
+                trigger: state.customProviderForm ? true : PopoverTrigger.Click,
                 popoverAnchor: PopoverAnchor.Left,
                 keepOpenAfterInteraction: true,
                 useInsideFocus: true,
@@ -821,10 +1208,15 @@ export const VirAiChatModelPicker = defineAppElement<{
                     });
                 })}
                 ${listen(ViraPopoverTrigger.events.openChange, (event) => {
+                    /** The custom provider form's Color dropdown is a popover trigger too. */
+                    if (event.target !== event.currentTarget) {
+                        return;
+                    }
                     updateState({
                         isOpen: event.detail,
                         query: '',
-                        railProvider: inputs.provider,
+                        railSource: undefined,
+                        customProviderForm: undefined,
                         highlightedIndex: 0,
                         showsOlderModels: !!selectedRow?.model.isLegacy,
                         effortIndex: undefined,
@@ -846,9 +1238,15 @@ export const VirAiChatModelPicker = defineAppElement<{
                         .filter(check.isTruthy)
                         .join(' ')}
                 >
-                    <${ViraIcon.assign({
-                        icon: providerIcons[inputs.provider],
-                    })}></${ViraIcon}>
+                    ${selectedLogoDataUrl
+                        ? html`
+                              <img class="logo" src=${selectedLogoDataUrl} alt="" />
+                          `
+                        : html`
+                              <${ViraIcon.assign({
+                                  icon: providerIcons[inputs.provider],
+                              })}></${ViraIcon}>
+                          `}
                     <span class="model-label" part="label">
                         ${modelName}${selectedEffort
                             ? ` ${reasoningEffortLabels[selectedEffort]}`
@@ -877,270 +1275,249 @@ export const VirAiChatModelPicker = defineAppElement<{
                           >
                               <div class="columns">
                                   <div class="rail" aria-label="Providers">
-                                      ${providers.map((provider) => {
+                                      ${sources.map((source) => {
+                                          const isActive =
+                                              !state.customProviderForm &&
+                                              toSourceKey(source) === toSourceKey(activeSource);
+                                          const logoDataUrl = findCustomProvider(
+                                              source.customProviderId,
+                                          )?.logoDataUrl;
                                           return html`
                                               <button
                                                   type="button"
-                                                  class=${provider === activeRailProvider && !query
+                                                  class=${isActive && !query
                                                       ? 'rail-button active'
                                                       : 'rail-button'}
-                                                  ${tooltip(providerLabels[provider])}
-                                                  aria-label=${providerLabels[provider]}
-                                                  aria-pressed=${provider === activeRailProvider}
+                                                  ${tooltip(readSourceLabel(source))}
+                                                  aria-label=${readSourceLabel(source)}
+                                                  aria-pressed=${isActive}
                                                   ${listen('click', () => {
                                                       updateState({
-                                                          railProvider: provider,
+                                                          railSource: source,
+                                                          customProviderForm: undefined,
                                                           highlightedIndex: 0,
                                                           showsOlderModels:
-                                                              selectedRow?.provider === provider &&
+                                                              !!selectedRow &&
+                                                              toSourceKey(selectedRow) ===
+                                                                  toSourceKey(source) &&
                                                               selectedRow.model.isLegacy,
                                                           effortIndex: undefined,
                                                       });
                                                       focusSearch();
                                                   })}
                                               >
-                                                  <${ViraIcon.assign({
-                                                      icon: railProviderIcons[provider],
-                                                  })}></${ViraIcon}>
+                                                  ${logoDataUrl
+                                                      ? html`
+                                                            <img
+                                                                class="logo"
+                                                                src=${logoDataUrl}
+                                                                alt=""
+                                                            />
+                                                        `
+                                                      : html`
+                                                            <${ViraIcon.assign({
+                                                                icon: railProviderIcons[
+                                                                    source.provider
+                                                                ],
+                                                            })}></${ViraIcon}>
+                                                        `}
                                               </button>
                                           `;
                                       })}
-                                  </div>
-                                  <div class="column models-column">
-                                      <div class="column-header search">
-                                          <${ViraIcon.assign({
-                                              icon: searchIcon,
-                                          })}></${ViraIcon}>
-                                          <input
-                                              type="text"
-                                              placeholder="Search models..."
-                                              autocomplete="off"
-                                              spellcheck="false"
-                                              .value=${state.query}
-                                              ${listen('input', (event) => {
-                                                  updateState({
-                                                      query: extractEventTarget(
-                                                          event,
-                                                          HTMLInputElement,
-                                                      ).value,
-                                                      highlightedIndex: 0,
-                                                      effortIndex: undefined,
-                                                  });
-                                              })}
-                                          />
-                                      </div>
-                                      ${cliUpdate
+                                      ${isAdminLoggedIn()
                                           ? html`
-                                                <div class="cli-update">
-                                                    <${ViraButton.assign({
-                                                        text: cliUpdate.isUpdating
-                                                            ? `Updating ${providerLabels[cliUpdate.provider]}…`
-                                                            : `Update ${providerLabels[cliUpdate.provider]} to ${cliUpdate.latestVersion}`,
-                                                        icon: cliUpdate.isUpdating
-                                                            ? loaderIcon
-                                                            : downloadIcon,
-                                                        buttonSize: ViraSize.Small,
-                                                        isDisabled: cliUpdate.isUpdating,
+                                                <button
+                                                    type="button"
+                                                    class=${state.customProviderForm &&
+                                                    !state.customProviderForm.customProvider
+                                                        ? 'rail-button add active'
+                                                        : 'rail-button add'}
+                                                    ${tooltip('Add a custom provider')}
+                                                    aria-label="Add a custom provider"
+                                                    ${listen('click', () => {
+                                                        updateState({
+                                                            customProviderForm: {
+                                                                customProvider: undefined,
+                                                            },
+                                                        });
                                                     })}
-                                                        ${tooltip(
-                                                            `${cliUpdate.installedVersion} is installed.`,
-                                                        )}
-                                                        ${listen('click', async () => {
-                                                            if (cliUpdate.isUpdating) {
-                                                                return;
-                                                            }
-                                                            await buildClient.call('runCliUpdate', {
-                                                                provider: cliUpdate.provider,
-                                                            });
-                                                        })}
-                                                    ></${ViraButton}>
-                                                    ${cliUpdate.errorMessage
-                                                        ? html`
-                                                              <span
-                                                                  class="cli-update-error"
-                                                                  ${tooltip(cliUpdate.errorMessage)}
-                                                              >
-                                                                  Update failed
-                                                              </span>
-                                                          `
-                                                        : nothing}
-                                                </div>
+                                                >
+                                                    <${ViraIcon.assign({
+                                                        icon: plusIcon,
+                                                    })}></${ViraIcon}>
+                                                </button>
                                             `
                                           : nothing}
-                                      ${rows.length
-                                          ? html`
-                                                <div class="list" role="listbox">
-                                                    ${rows.map((row, index) => {
-                                                        return html`
-                                                            <${ViraMenuItem.assign({
-                                                                selected:
-                                                                    row.key === selectedRow?.key,
-                                                                keepOpenAfterInteraction: true,
-                                                            })}
-                                                                ?data-highlighted=${index ===
-                                                                    state.highlightedIndex &&
-                                                                !check.isNumber(state.effortIndex)}
-                                                                ${row.model.description
-                                                                    ? tooltip(row.model.description)
-                                                                    : nothing}
-                                                                ${listen('click', () => {
-                                                                    selectModel(row);
-                                                                })}
-                                                                ${listen('mousemove', () => {
-                                                                    highlightRow(index);
-                                                                })}
-                                                            >
-                                                                ${row.model.name}${query
-                                                                    ? html`
-                                                                          <span
-                                                                              class="option-provider"
-                                                                          >
-                                                                              ${providerLabels[
-                                                                                  row.provider
-                                                                              ]}
-                                                                          </span>
-                                                                      `
-                                                                    : nothing}
-                                                            </${ViraMenuItem}>
-                                                        `;
-                                                    })}
-                                                    ${hasOlderToggle
-                                                        ? html`
-                                                              <${ViraMenuItem.assign({
-                                                                  selected: false,
-                                                                  keepOpenAfterInteraction: true,
-                                                              })}
-                                                                  class="older-toggle"
-                                                                  aria-expanded=${state.showsOlderModels}
-                                                                  ?data-highlighted=${state.highlightedIndex ===
-                                                                      rows.length &&
-                                                                  !check.isNumber(
-                                                                      state.effortIndex,
-                                                                  )}
-                                                                  ${listen(
-                                                                      'click',
-                                                                      toggleOlderModels,
-                                                                  )}
-                                                                  ${listen('mousemove', () => {
-                                                                      highlightRow(rows.length);
-                                                                  })}
-                                                              >
-                                                                  ${state.showsOlderModels
-                                                                      ? 'Hide older models'
-                                                                      : 'Show older models'}
-                                                              </${ViraMenuItem}>
-                                                          `
-                                                        : nothing}
-                                                </div>
-                                            `
-                                          : html`
-                                                <div class="empty">${emptyLabel}</div>
-                                            `}
                                   </div>
-                                  ${efforts.length && selectedRow
+                                  ${state.customProviderForm
                                       ? html`
                                             <div
-                                                class="column efforts-column"
-                                                aria-label="Reasoning"
+                                                class="column form-column"
+                                                aria-label="Custom provider"
                                             >
                                                 <div class="column-header">
-                                                    <span>Reasoning</span>
-                                                    <span>${selectedRow.model.name}</span>
+                                                    <span>
+                                                        ${state.customProviderForm.customProvider
+                                                            ? `Edit ${state.customProviderForm.customProvider.name}`
+                                                            : 'Add a custom provider'}
+                                                    </span>
                                                 </div>
-                                                <div class="list" role="listbox">
-                                                    ${efforts.map((effort, index) => {
-                                                        return html`
-                                                            <${ViraMenuItem.assign({
-                                                                selected: effort === selectedEffort,
-                                                                keepOpenAfterInteraction: true,
-                                                            })}
-                                                                ?data-highlighted=${index ===
-                                                                state.effortIndex}
-                                                                ${listen('click', () => {
-                                                                    pick({
-                                                                        row: selectedRow,
-                                                                        effort,
-                                                                    });
-                                                                })}
-                                                            >
-                                                                ${reasoningEffortLabels[effort]}
-                                                            </${ViraMenuItem}>
-                                                        `;
-                                                    })}
-                                                </div>
+                                                <${VirAiChatCustomProviderForm.assign({
+                                                    customProvider:
+                                                        state.customProviderForm.customProvider,
+                                                })}
+                                                    ${listen(
+                                                        VirAiChatCustomProviderForm.events.saved,
+                                                        (event) => {
+                                                            updateState({
+                                                                customProviderForm: undefined,
+                                                                railSource: {
+                                                                    provider: AiProvider.Custom,
+                                                                    customProviderId:
+                                                                        event.detail.id,
+                                                                },
+                                                                highlightedIndex: 0,
+                                                                effortIndex: undefined,
+                                                            });
+                                                            focusSearch();
+                                                        },
+                                                    )}
+                                                    ${listen(
+                                                        VirAiChatCustomProviderForm.events.deleted,
+                                                        () => {
+                                                            updateState({
+                                                                customProviderForm: undefined,
+                                                                railSource: undefined,
+                                                            });
+                                                            focusSearch();
+                                                        },
+                                                    )}
+                                                    ${listen(
+                                                        VirAiChatCustomProviderForm.events.cancel,
+                                                        () => {
+                                                            updateState({
+                                                                customProviderForm: undefined,
+                                                            });
+                                                            focusSearch();
+                                                        },
+                                                    )}
+                                                ></${VirAiChatCustomProviderForm}>
                                             </div>
                                         `
-                                      : nothing}
+                                      : renderModelColumns()}
                               </div>
-                              ${selectedRow && speedTiers.length
+                              ${!state.customProviderForm &&
+                              selectedRow &&
+                              (speedTiers.length || supportsUltracode)
                                   ? html`
                                         <div class="speed">
-                                            <span>Speed</span>
+                                            <span>${speedTiers.length ? 'Speed' : ''}</span>
                                             <div class="speed-controls">
-                                                <div
-                                                    class="segments"
-                                                    role="radiogroup"
-                                                    aria-label="Speed"
-                                                >
-                                                    ${[
-                                                        {
-                                                            id: undefined,
-                                                            name: 'Standard',
-                                                        },
-                                                        ...speedTiers,
-                                                    ].map((tier) => {
-                                                        const problem = speedTierProblems.find(
-                                                            (unavailable) => {
-                                                                return (
-                                                                    unavailable.tier.id === tier.id
-                                                                );
-                                                            },
-                                                        )?.problem;
-                                                        const isBlocked =
-                                                            !!problem ||
-                                                            !!state.checkingSpeedTier ||
-                                                            (!!tier.id && isSpeedTierCheckPending);
-                                                        return html`
-                                                            <button
-                                                                type="button"
-                                                                class="segment"
-                                                                role="radio"
-                                                                aria-checked=${tier.id ===
-                                                                selectedSpeedTier?.id}
-                                                                aria-disabled=${isBlocked}
-                                                                ${problem
-                                                                    ? tooltip(problem)
-                                                                    : nothing}
-                                                                ${listen('click', async () => {
-                                                                    if (isBlocked) {
-                                                                        return;
-                                                                    }
-                                                                    await pickSpeedTier({
-                                                                        row: selectedRow,
-                                                                        speedTier: tier.id,
-                                                                        isCheckSkipped:
-                                                                            tier.id ===
-                                                                            selectedSpeedTier?.id,
-                                                                    });
-                                                                })}
-                                                            >
-                                                                ${tier.id
-                                                                    ? html`
-                                                                          <${ViraIcon.assign({
-                                                                              icon: zapIcon,
-                                                                          })}
-                                                                              class="zap"
-                                                                          ></${ViraIcon}>
-                                                                      `
-                                                                    : nothing}
-                                                                ${tier.id &&
-                                                                state.checkingSpeedTier === tier.id
-                                                                    ? 'Checking…'
-                                                                    : tier.name}
-                                                            </button>
-                                                        `;
-                                                    })}
-                                                </div>
+                                                ${supportsUltracode
+                                                    ? html`
+                                                          <div class="segments">
+                                                              <button
+                                                                  type="button"
+                                                                  class="segment"
+                                                                  role="switch"
+                                                                  aria-checked=${inputs.isUltracodeEnabled}
+                                                                  ${listen('click', () => {
+                                                                      emitModelChange({
+                                                                          row: selectedRow,
+                                                                          effort: inputs.effort,
+                                                                          speedTier:
+                                                                              inputs.speedTier,
+                                                                          isUltracodeEnabled:
+                                                                              !inputs.isUltracodeEnabled,
+                                                                      });
+                                                                  })}
+                                                              >
+                                                                  Ultracode
+                                                              </button>
+                                                          </div>
+                                                      `
+                                                    : nothing}
+                                                ${speedTiers.length
+                                                    ? html`
+                                                          <div
+                                                              class="segments"
+                                                              role="radiogroup"
+                                                              aria-label="Speed"
+                                                          >
+                                                              ${[
+                                                                  {
+                                                                      id: undefined,
+                                                                      name: 'Standard',
+                                                                  },
+                                                                  ...speedTiers,
+                                                              ].map((tier) => {
+                                                                  const problem =
+                                                                      speedTierProblems.find(
+                                                                          (unavailable) => {
+                                                                              return (
+                                                                                  unavailable.tier
+                                                                                      .id ===
+                                                                                  tier.id
+                                                                              );
+                                                                          },
+                                                                      )?.problem;
+                                                                  const isBlocked =
+                                                                      !!problem ||
+                                                                      !!state.checkingSpeedTier ||
+                                                                      (!!tier.id &&
+                                                                          isSpeedTierCheckPending);
+                                                                  return html`
+                                                                      <button
+                                                                          type="button"
+                                                                          class="segment"
+                                                                          role="radio"
+                                                                          aria-checked=${tier.id ===
+                                                                          selectedSpeedTier?.id}
+                                                                          aria-disabled=${isBlocked}
+                                                                          ${problem
+                                                                              ? tooltip(problem)
+                                                                              : nothing}
+                                                                          ${listen(
+                                                                              'click',
+                                                                              async () => {
+                                                                                  if (isBlocked) {
+                                                                                      return;
+                                                                                  }
+                                                                                  await pickSpeedTier(
+                                                                                      {
+                                                                                          row: selectedRow,
+                                                                                          speedTier:
+                                                                                              tier.id,
+                                                                                          isCheckSkipped:
+                                                                                              tier.id ===
+                                                                                              selectedSpeedTier?.id,
+                                                                                      },
+                                                                                  );
+                                                                              },
+                                                                          )}
+                                                                      >
+                                                                          ${tier.id
+                                                                              ? html`
+                                                                                    <${ViraIcon.assign(
+                                                                                        {
+                                                                                            icon: zapIcon,
+                                                                                        },
+                                                                                    )}
+                                                                                        class="zap"
+                                                                                    ></${ViraIcon}>
+                                                                                `
+                                                                              : nothing}
+                                                                          ${tier.id &&
+                                                                          state.checkingSpeedTier ===
+                                                                              tier.id
+                                                                              ? 'Checking…'
+                                                                              : tier.name}
+                                                                      </button>
+                                                                  `;
+                                                              })}
+                                                          </div>
+                                                      `
+                                                    : nothing}
                                                 ${speedTierProblems
                                                     .filter(({tier}) => {
                                                         return (

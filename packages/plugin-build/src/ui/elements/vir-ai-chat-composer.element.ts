@@ -81,11 +81,7 @@ import {
     type ComposerMenuRow,
 } from './vir-ai-chat-command-menu.element.js';
 import {VirAiChatMcp} from './vir-ai-chat-mcp.element.js';
-import {
-    VirAiChatModelPicker,
-    type ModelSelection,
-    type ProviderModelList,
-} from './vir-ai-chat-model-picker.element.js';
+import {VirAiChatModelPicker, type ModelSelection} from './vir-ai-chat-model-picker.element.js';
 import {VirAiChatPermissions} from './vir-ai-chat-permissions.element.js';
 
 const sendIcon = createSizedIcon(LucideArrowUpIcon, 16);
@@ -250,17 +246,19 @@ export const VirAiChatComposer = defineAppElement<{
     canSendInWorktree: boolean;
     /** Shown above the message box. A message with only attachments can still be sent. */
     attachments: ReadonlyArray<Readonly<ComposerAttachment>>;
-    providerModels: Readonly<Partial<Record<AiProvider, ProviderModelList>>>;
     provider: AiProvider;
+    /** As on `ModelSelection`. */
+    customProviderId: string | undefined;
     /** Empty for the provider's default model. */
     model: string;
     /** Unset for the model's default effort. */
     effort: ReasoningEffort | undefined;
     /** Unset for standard speed. */
     speedTier: string | undefined;
+    isUltracodeEnabled: boolean;
     runtimeMode: RuntimeMode;
-    /** As the auth picker's `candidateIds`. */
-    authCandidateIds: ReadonlyArray<string | undefined>;
+    /** As the auth picker's `candidateIds`, for each provider. */
+    authCandidateIds: Readonly<Record<AiProvider, ReadonlyArray<string | undefined>>>;
     /** The tab whose threads the auth pickers offer methods for. */
     authScope: AuthScope;
     /** Unset for a draft. */
@@ -1510,13 +1508,15 @@ export const VirAiChatComposer = defineAppElement<{
                               `
                             : nothing}
                         <${VirAiChatModelPicker.assign({
-                            providerModels: inputs.providerModels,
                             provider: inputs.provider,
+                            customProviderId: inputs.customProviderId,
                             model: inputs.model,
                             effort: inputs.effort,
                             speedTier: inputs.speedTier,
+                            isUltracodeEnabled: inputs.isUltracodeEnabled,
                             authCandidateIds: inputs.authCandidateIds,
                             authScope: inputs.authScope,
+                            checksSpeedTier: true,
                             threadId: inputs.threadId,
                             isDisabled: inputs.isBusy,
                         })}
@@ -1530,7 +1530,8 @@ export const VirAiChatComposer = defineAppElement<{
                         ></${VirAiChatModelPicker}>
                         <${VirAiChatAuthPicker.assign({
                             provider: inputs.provider,
-                            candidateIds: inputs.authCandidateIds,
+                            customProviderId: inputs.customProviderId,
+                            candidateIds: inputs.authCandidateIds[inputs.provider],
                             authScope: inputs.authScope,
                             isDisabled: inputs.isBusy,
                             showsPlanUsage: true,

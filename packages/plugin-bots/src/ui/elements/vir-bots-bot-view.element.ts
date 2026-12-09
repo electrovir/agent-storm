@@ -1,5 +1,5 @@
 import {BotAiProvider, mergeBotAi} from '@agent-storm/bot/src/bot-ai.js';
-import {ThreadOrigin, type AiProvider} from '@agent-storm/common';
+import {AiProvider, ThreadOrigin} from '@agent-storm/common';
 import {
     createSettingsTarget,
     defineAppElement,
@@ -8,14 +8,12 @@ import {
 } from '@agent-storm/core/frontend';
 import {
     listAuthMethodCandidates,
-    loadProviderModels,
     readAuthDefaults,
     VirAiChatAuthPicker,
     VirAiChatModelPicker,
-    type ProviderModelList,
 } from '@agent-storm/plugin-build';
 import {AuthScope} from '@agent-storm/plugin-build/src/build-api.js';
-import {extractErrorMessage, omitObjectKeys} from '@augment-vir/common';
+import {extractErrorMessage, mapEnumToObject, omitObjectKeys} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -92,14 +90,12 @@ export const VirBotsBotView = defineAppElement<{
     tagName: 'vir-bots-bot-view',
     state() {
         return {
-            providerModels: {} as Readonly<Partial<Record<AiProvider, ProviderModelList>>>,
             runs: [] as ReadonlyArray<Readonly<BotRun>>,
             /** What the user typed as each question's answer, by question id. */
             answers: {} as Readonly<Record<string, string>>,
             error: undefined as string | undefined,
             isBusy: false,
             stopReadingRuns: undefined as (() => void) | undefined,
-            removeModelsListener: undefined as ReturnType<typeof loadProviderModels> | undefined,
         };
     },
     styles: css`
@@ -154,17 +150,6 @@ export const VirBotsBotView = defineAppElement<{
         }
     `,
     init({inputs, updateState, host}) {
-        updateState({
-            removeModelsListener: loadProviderModels(({provider, list}) => {
-                updateState({
-                    providerModels: {
-                        ...host.instanceState.providerModels,
-                        [provider]: list,
-                    },
-                });
-            }),
-        });
-
         const subscription: {
             active:
                 | {
@@ -226,7 +211,6 @@ export const VirBotsBotView = defineAppElement<{
     },
     cleanup({state}) {
         state.stopReadingRuns?.();
-        void state.removeModelsListener?.();
     },
     render({inputs, state, updateState, host}) {
         const act = createBusyAction({
@@ -244,15 +228,19 @@ export const VirBotsBotView = defineAppElement<{
             inputs.bot.settings.ai || undefined,
         );
         const provider = buildProviders[ai.provider];
-        const authCandidateIds = listAuthMethodCandidates({
-            defaults: readAuthDefaults(
-                (inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot)
-                    ?.settings,
-            ),
-            folder: inputs.repo.repoPath,
-            provider,
-            threadAuthMethodId: inputs.bot.settings.authMethodId || undefined,
-            origin: ThreadOrigin.Bot,
+        const authCandidateIds = mapEnumToObject(AiProvider, (candidateProvider) => {
+            return listAuthMethodCandidates({
+                defaults: readAuthDefaults(
+                    (
+                        inputs.context.folderData.value.live ||
+                        inputs.context.folderData.value.snapshot
+                    )?.settings,
+                ),
+                folder: inputs.repo.repoPath,
+                provider: candidateProvider,
+                threadAuthMethodId: inputs.bot.settings.authMethodId || undefined,
+                origin: ThreadOrigin.Bot,
+            });
         });
 
         async function saveSettings(change: Readonly<Partial<BotSettings>>) {
@@ -354,13 +342,15 @@ export const VirBotsBotView = defineAppElement<{
                 </div>
                 <div class="ai">
                     <${VirAiChatModelPicker.assign({
-                        providerModels: state.providerModels,
                         provider,
+                        customProviderId: undefined,
                         model: ai.model,
                         effort: ai.effort ? buildEfforts[ai.effort] : undefined,
                         speedTier: inputs.bot.settings.speedTier || undefined,
+                        isUltracodeEnabled: !!inputs.bot.settings.isUltracodeEnabled,
                         authCandidateIds,
                         authScope: AuthScope.Bots,
+                        checksSpeedTier: true,
                         threadId: inputs.bot.aiThreadId || undefined,
                         isDisabled: state.isBusy,
                     })}
@@ -374,6 +364,7 @@ export const VirBotsBotView = defineAppElement<{
                                         : undefined,
                                 },
                                 speedTier: event.detail.speedTier,
+                                isUltracodeEnabled: event.detail.isUltracodeEnabled,
                             });
                         })}
                     ></${VirAiChatModelPicker}>
@@ -394,6 +385,7 @@ export const VirBotsBotView = defineAppElement<{
                                       await saveSettings({
                                           ai: undefined,
                                           speedTier: undefined,
+                                          isUltracodeEnabled: false,
                                       });
                                   })}
                               ></${ViraButton}>
@@ -401,7 +393,8 @@ export const VirBotsBotView = defineAppElement<{
                         : nothing}
                     <${VirAiChatAuthPicker.assign({
                         provider,
-                        candidateIds: authCandidateIds,
+                        customProviderId: undefined,
+                        candidateIds: authCandidateIds[provider],
                         authScope: AuthScope.Bots,
                         isDisabled: state.isBusy,
                         showsPlanUsage: true,

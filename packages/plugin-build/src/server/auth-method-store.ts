@@ -12,8 +12,16 @@ import {createSingleFlight, writeFileAtomically} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {defineShape, enumShape, nullableShape, parseJsonWithShape} from 'object-shape-tester';
-import {AiProvider, AuthBilling, AuthMethodKind, authMethodKinds, AuthScope} from '../build-api.js';
+import {
+    AiProvider,
+    AuthBilling,
+    AuthMethodKind,
+    authMethodKinds,
+    AuthScope,
+    usesCustomProvider,
+} from '../build-api.js';
 import {isPlanSpent} from '../util/auth-default-settings.js';
+import {customProviderUrlEnvName} from './providers/codex-rpc.js';
 
 /**
  * Every variable each provider takes a credential from. A thread's auth method clears these from
@@ -35,6 +43,10 @@ export const providerAuthEnvNames: Readonly<Record<AiProvider, ReadonlyArray<str
         'GOOGLE_API_KEY',
         'GEMINI_HOME',
     ],
+    [AiProvider.Custom]: [
+        authMethodKinds[AuthMethodKind.CustomApiKey].envName,
+        customProviderUrlEnvName,
+    ],
 };
 
 const storedAuthMethodsShape = defineShape({
@@ -51,6 +63,7 @@ const storedAuthMethodsShape = defineShape({
             ]),
             isDisabled: nullableShape(false),
             planLimitResetsAt: nullableShape(0),
+            customProviderId: nullableShape(''),
         },
     ],
 });
@@ -168,6 +181,7 @@ export function openAuthMethodStore(dataDir: string) {
                     planLimitResetsAt: isPlanSpent(authMethod)
                         ? authMethod.planLimitResetsAt
                         : undefined,
+                    customProviderId: authMethod.customProviderId,
                 };
             });
         },
@@ -184,9 +198,13 @@ export function openAuthMethodStore(dataDir: string) {
             color,
             fallbackAuthMethodId,
             scopes,
+            customProviderId,
         }: Readonly<Omit<StoredAuthMethod, 'id' | 'isDisabled' | 'planLimitResetsAt'>>) {
             const id = createCuid2();
             const storedScopes = toStoredScopes(scopes);
+            if (!!customProviderId !== usesCustomProvider[authMethodKinds[kind].provider]) {
+                throw new Error('Only a custom provider API key belongs to a custom provider.');
+            }
             await change((authMethods) => {
                 checkFallback({
                     id,
@@ -204,6 +222,7 @@ export function openAuthMethodStore(dataDir: string) {
                         color,
                         fallbackAuthMethodId,
                         scopes: storedScopes,
+                        customProviderId,
                     },
                 ];
             });
@@ -214,6 +233,7 @@ export function openAuthMethodStore(dataDir: string) {
                 color,
                 fallbackAuthMethodId,
                 scopes: storedScopes,
+                customProviderId,
             };
         },
         async update({

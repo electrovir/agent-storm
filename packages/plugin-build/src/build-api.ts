@@ -3,10 +3,12 @@ import {
     AiProvider,
     buildPluginId,
     definePluginApi,
+    type PublicUser,
     ReasoningEffort,
     RuntimeMode,
     ThreadOrigin,
     ThreadStatus,
+    UserRole,
     ViewerFileStatus,
     ViewerFileType,
 } from '@agent-storm/common';
@@ -16,11 +18,13 @@ import {
     planLimitsShape,
     UsageProvider,
 } from '@agent-storm/plugin-usage/src/usage-api.js';
+import {selectFrom} from '@augment-vir/common';
 import {
     defineShape,
     enumShape,
     nullableShape,
     optionalShape,
+    pickShape,
     unionShape,
 } from 'object-shape-tester';
 
@@ -51,12 +55,80 @@ export const providerLabels: Record<AiProvider, string> = {
     [AiProvider.Claude]: 'Claude',
     [AiProvider.Codex]: 'Codex',
     [AiProvider.Antigravity]: 'Antigravity',
+    [AiProvider.Custom]: 'Custom',
 };
 
 export const usageProviders: Readonly<Record<AiProvider, UsageProvider>> = {
     [AiProvider.Claude]: UsageProvider.Claude,
     [AiProvider.Codex]: UsageProvider.Codex,
     [AiProvider.Antigravity]: UsageProvider.Antigravity,
+    [AiProvider.Custom]: UsageProvider.Custom,
+};
+
+/**
+ * A provider the user added, which Codex runs against through a relay on the Agent Storm server.
+ * Its auth methods are `AuthMethodKind.CustomApiKey` ones with its id.
+ */
+export const customProviderShape = defineShape({
+    id: '',
+    name: '',
+    /**
+     * Where its OpenAI-compatible API starts, such as `https://api.together.ai/v1`. Codex calls its
+     * `/responses`.
+     */
+    baseUrl: '',
+    /** What a thread's `model` holds to use each model it offers, the first being the default. */
+    modelIds: [
+        '',
+    ],
+    /** JSON of an object whose fields the relay adds to every JSON request body. Empty for none. */
+    extraBodyJson: '',
+    /** A PNG data URL of its logo, shown in the model picker. Unset for a generic server icon. */
+    logoDataUrl: nullableShape(''),
+    /** Its color in the Usage charts. Unset for one picked in turn. */
+    color: nullableShape(enumShape(AuthMethodColor)),
+});
+
+export type CustomProvider = typeof customProviderShape.runtimeType;
+
+/** The fields of a custom provider every account gets. Only admins, who edit them, get the rest. */
+const customProviderSummarySelection = {
+    id: true,
+    name: true,
+    modelIds: true,
+    logoDataUrl: true,
+    color: true,
+} as const;
+
+const customProviderSummaryShape = pickShape(customProviderShape, customProviderSummarySelection);
+
+export type CustomProviderSummary = typeof customProviderSummaryShape.runtimeType;
+
+/** Each custom provider whole for an admin or the server's own calls, else only its summary. */
+export function selectVisibleCustomProviders({
+    customProviders,
+    user,
+}: Readonly<{
+    customProviders: ReadonlyArray<CustomProvider>;
+    /** Undefined for the server's own calls. */
+    user: Readonly<Pick<PublicUser, 'role'>> | undefined;
+}>) {
+    return customProviders.map((customProvider) => {
+        return user && user.role !== UserRole.Admin
+            ? selectFrom(customProvider, customProviderSummarySelection)
+            : customProvider;
+    });
+}
+
+/**
+ * Whether the provider's threads each run on one of the user's custom providers, named by their
+ * `customProviderId`, rather than on the provider itself.
+ */
+export const usesCustomProvider: Readonly<Record<AiProvider, boolean>> = {
+    [AiProvider.Claude]: false,
+    [AiProvider.Codex]: false,
+    [AiProvider.Antigravity]: false,
+    [AiProvider.Custom]: true,
 };
 
 /** A kind of saved credential a provider logs in with. */
@@ -72,6 +144,8 @@ export enum AuthMethodKind {
     CodexPlan = 'codex-plan',
     AntigravityApiKey = 'antigravity-api-key',
     AntigravityPlan = 'antigravity-plan',
+    /** An API key of one custom provider, named by the method's `customProviderId`. */
+    CustomApiKey = 'custom-api-key',
 }
 
 /**
@@ -85,6 +159,7 @@ export enum AuthBilling {
     CodexApiKey = 'codex-api-key',
     AntigravityPlan = 'antigravity-plan',
     AntigravityApiKey = 'antigravity-api-key',
+    CustomApiKey = 'custom-api-key',
 }
 
 export const authMethodKinds: Readonly<
@@ -190,6 +265,19 @@ export const authMethodKinds: Readonly<
         billing: AuthBilling.AntigravityPlan,
         hasPlanUsage: false,
     },
+    [AuthMethodKind.CustomApiKey]: {
+        provider: AiProvider.Custom,
+        label: 'API key',
+        secretHint: "An API key from the custom provider, such as Together AI's, billed per token.",
+        signIn: undefined,
+        /**
+         * Codex sends it to the relay, which forwards it to the custom provider. Codex reads the
+         * variable as the custom model provider's `env_key`.
+         */
+        envName: 'AGENT_STORM_CUSTOM_PROVIDER_KEY',
+        billing: AuthBilling.CustomApiKey,
+        hasPlanUsage: false,
+    },
 };
 
 /** The setup steps the plugin adds, named as its server and browser parts both key them. */
@@ -263,6 +351,8 @@ export const authMethodShape = defineShape({
      * fallback instead. Unset while its plan isn't spent.
      */
     planLimitResetsAt: nullableShape(0),
+    /** The custom provider a `CustomApiKey` method logs in to. Unset for every other kind. */
+    customProviderId: nullableShape(''),
 });
 
 export type AuthMethod = typeof authMethodShape.runtimeType;
@@ -327,6 +417,10 @@ export const threadShape = defineShape({
     effort: nullableShape(enumShape(ReasoningEffort)),
     /** The id of the model's faster service tier the thread uses. Unset for standard speed. */
     speedTier: nullableShape(''),
+    /** Keeps Claude's dynamic workflow orchestration on for every turn, at any effort. */
+    isUltracodeEnabled: false,
+    /** The custom provider a `custom` thread runs against. Unset for every other provider. */
+    customProviderId: nullableShape(''),
     runtimeMode: enumShape(RuntimeMode),
     title: '',
     status: enumShape(ThreadStatus),
@@ -467,6 +561,8 @@ export const providerModelShape = defineShape({
             name: '',
         },
     ],
+    /** The model can run with a thread's `isUltracodeEnabled` on. */
+    supportsUltracode: false,
 });
 
 export type ProviderModel = typeof providerModelShape.runtimeType;
@@ -578,6 +674,7 @@ export const mcpControlProviders: Readonly<Record<AiProvider, boolean>> = {
     [AiProvider.Claude]: true,
     [AiProvider.Codex]: false,
     [AiProvider.Antigravity]: false,
+    [AiProvider.Custom]: false,
 };
 
 /**
@@ -626,6 +723,12 @@ const threadResponseShape = defineShape({
 const authMethodsResponseShape = defineShape({
     authMethods: [
         authMethodShape,
+    ],
+});
+
+const customProvidersResponseShape = defineShape({
+    customProviders: [
+        unionShape(customProviderShape, customProviderSummaryShape),
     ],
 });
 
@@ -696,10 +799,19 @@ export const buildApi = definePluginApi({
             requestShape: threadRequestShape,
             responseShape: threadResponseShape,
         },
-        /** The models the provider offers, as its CLI lists them. */
+        /**
+         * The models the provider offers, as its CLI lists them while logged in with the auth
+         * method. A custom provider's are the ones the user listed, named as its `/models` names
+         * them for the auth method's API key.
+         */
         listModels: {
             requestShape: defineShape({
                 provider: enumShape(AiProvider),
+                /** Unset for the server's own login. Required for a custom provider. */
+                authMethodId: optionalShape('', {
+                    alsoUndefined: true,
+                }),
+                customProviderId: nullableShape(''),
             }),
             responseShape: defineShape({
                 models: [
@@ -842,6 +954,11 @@ export const buildApi = definePluginApi({
                 model: '',
                 effort: nullableShape(enumShape(ReasoningEffort)),
                 speedTier: nullableShape(''),
+                isUltracodeEnabled: optionalShape(false, {
+                    alsoUndefined: true,
+                }),
+                /** As on {@link threadShape}. */
+                customProviderId: nullableShape(''),
                 runtimeMode: enumShape(RuntimeMode),
                 text: '',
                 /**
@@ -1024,18 +1141,24 @@ export const buildApi = definePluginApi({
             responseShape: threadResponseShape,
         },
         /**
-         * Uses `provider`, `model`, `effort`, and `speedTier` from the thread's next message on. A
-         * missing `effort` is the model's default and a missing `speedTier` is standard speed. A
-         * new provider gets the thread's earlier messages with that next message. Fails while the
-         * thread runs.
+         * Uses `provider`, `customProviderId`, `model`, `effort`, `speedTier`, and
+         * `isUltracodeEnabled` from the thread's next message on. A missing `effort` is the model's
+         * default, a missing `speedTier` is standard speed, and a missing `isUltracodeEnabled` is
+         * off. A new provider gets the thread's earlier messages with that next message. Fails
+         * while the thread runs.
          */
         setThreadModel: {
             requestShape: defineShape({
                 threadId: '',
                 provider: enumShape(AiProvider),
+                /** As on {@link threadShape}. */
+                customProviderId: nullableShape(''),
                 model: '',
                 effort: nullableShape(enumShape(ReasoningEffort)),
                 speedTier: nullableShape(''),
+                isUltracodeEnabled: optionalShape(false, {
+                    alsoUndefined: true,
+                }),
             }),
             responseShape: threadResponseShape,
         },
@@ -1055,6 +1178,43 @@ export const buildApi = definePluginApi({
         listAuthMethods: {
             requestShape: defineShape({}),
             responseShape: authMethodsResponseShape,
+        },
+        /** Only admins get each one whole. Everyone else gets its `CustomProviderSummary`. */
+        listCustomProviders: {
+            requestShape: defineShape({}),
+            responseShape: customProvidersResponseShape,
+        },
+        /**
+         * `extraBodyJson` must be empty or a JSON object, and `logoDataUrl` empty or a small PNG
+         * data URL.
+         */
+        addCustomProvider: {
+            isAdminOnly: true,
+            requestShape: pickShape(customProviderShape, {
+                name: true,
+                baseUrl: true,
+                modelIds: true,
+                extraBodyJson: true,
+                logoDataUrl: true,
+                color: true,
+            }),
+            responseShape: defineShape({
+                customProvider: customProviderShape,
+            }),
+        },
+        /** Replaces everything but the id. Its fields must be valid as `addCustomProvider`'s. */
+        updateCustomProvider: {
+            isAdminOnly: true,
+            requestShape: customProviderShape,
+            responseShape: okResponseShape,
+        },
+        /** Also deletes its auth methods. Its threads fail until they switch to another provider. */
+        deleteCustomProvider: {
+            isAdminOnly: true,
+            requestShape: defineShape({
+                id: '',
+            }),
+            responseShape: okResponseShape,
         },
         /** Leaves out the ones past their `expiresAt`. */
         listSpeedTierProblems: {
@@ -1095,6 +1255,8 @@ export const buildApi = definePluginApi({
                 scopes: nullableShape([
                     enumShape(AuthScope),
                 ]),
+                /** As on {@link authMethodShape}. Required for a `CustomApiKey` method. */
+                customProviderId: nullableShape(''),
             }),
             responseShape: defineShape({
                 authMethod: authMethodShape,
@@ -1392,13 +1554,22 @@ export const buildApi = definePluginApi({
         }),
         /** An auth method was added, changed, or deleted. */
         authMethodsChanged: authMethodsResponseShape,
+        /**
+         * A custom provider was added, changed, or deleted. Carries no list, as admins see more of
+         * each than everyone else does: call `listCustomProviders` again.
+         */
+        customProvidersChanged: defineShape({}),
         /** A speed tier problem was saved or forgotten. */
         speedTierProblemsChanged: speedTierProblemsResponseShape,
         /** A CLI update started or ended. */
         cliUpdatesChanged: cliUpdatesResponseShape,
-        /** A provider's models were listed again, as after its CLI updated. */
+        /** A provider's models were listed again for an auth method, as after its CLI updated. */
         modelsChanged: defineShape({
             provider: enumShape(AiProvider),
+            /** Unset for the server's own login. */
+            authMethodId: optionalShape('', {
+                alsoUndefined: true,
+            }),
             models: [
                 providerModelShape,
             ],

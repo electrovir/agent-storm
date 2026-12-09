@@ -35,6 +35,7 @@ function createFakeProviders(install: () => Promise<void>) {
                 },
             } satisfies Partial<ProviderAdapter> as ProviderAdapter,
             [AiProvider.Antigravity]: {} satisfies Partial<ProviderAdapter> as ProviderAdapter,
+            [AiProvider.Custom]: {} satisfies Partial<ProviderAdapter> as ProviderAdapter,
         },
     };
 }

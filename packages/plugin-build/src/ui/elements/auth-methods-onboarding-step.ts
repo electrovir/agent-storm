@@ -1,8 +1,10 @@
 import {defineOnboardingStep} from '@agent-storm/core/frontend';
-import {getObjectTypedKeys} from '@augment-vir/common';
 import {html, listen} from 'element-vir';
-import {authMethodKinds, BuildOnboardingStep, buildPluginId} from '../../build-api.js';
-import {VirAiChatAuthMethodForm} from './vir-ai-chat-auth-method-form.element.js';
+import {BuildOnboardingStep, buildPluginId} from '../../build-api.js';
+import {
+    standaloneAuthMethodKinds,
+    VirAiChatAuthMethodForm,
+} from './vir-ai-chat-auth-method-form.element.js';
 import {VirBackgroundAuthSetup} from './vir-background-auth-setup.element.js';
 
 /** Asks for a first auth method, since no thread can run until Claude or Codex can log in. */
@@ -18,7 +20,8 @@ export const authMethodsOnboardingStep = defineOnboardingStep({
                 of them.
             </p>
             <${VirAiChatAuthMethodForm.assign({
-                kinds: getObjectTypedKeys(authMethodKinds),
+                kinds: standaloneAuthMethodKinds,
+                customProviderId: undefined,
                 authMethod: undefined,
                 authMethods: [],
                 isCancelable: false,

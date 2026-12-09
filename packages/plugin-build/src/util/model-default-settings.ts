@@ -12,12 +12,18 @@ import {AiProvider, buildPluginId, ReasoningEffort} from '../build-api.js';
 /** The model and effort a new AI chat starts with. */
 export const modelDefaultShape = defineShape({
     provider: enumShape(AiProvider),
+    /** The custom provider of a `custom` default. Unset for every other provider. */
+    customProviderId: nullableShape(''),
     /** Empty for the provider's default model. */
     model: '',
     /** Unset for the model's default effort. */
     effort: nullableShape(enumShape(ReasoningEffort)),
     /** Unset for standard speed. */
     speedTier: nullableShape(''),
+    /** Optional so defaults saved before it existed still pass the shape check. */
+    isUltracodeEnabled: optionalShape(false, {
+        alsoUndefined: true,
+    }),
 });
 
 export type ModelDefault = typeof modelDefaultShape.runtimeType;

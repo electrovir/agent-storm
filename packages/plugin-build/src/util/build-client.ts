@@ -14,7 +14,11 @@ export function defineBuildListSubscription<Snapshot>({
     listen,
 }: Readonly<{
     read: () => Promise<Snapshot>;
-    listen: (onChange: (snapshot: NoInfer<Snapshot>) => void) => () => Promise<void>;
+    listen: (
+        onChange: (snapshot: NoInfer<Snapshot>) => void,
+        /** For an event that only says the list changed. */
+        readAgain: () => Promise<void>,
+    ) => () => Promise<void>;
 }>) {
     const shared: {
         reading: Promise<Snapshot> | undefined;
@@ -48,20 +52,21 @@ export function defineBuildListSubscription<Snapshot>({
         const lifetime = {
             isListening: true,
         };
+        async function readAgain() {
+            if (lifetime.isListening) {
+                /** A read started before now could predate the change, or ones missed while offline. */
+                shared.reading = undefined;
+                await Promise.all(shared.subscribers.map((subscriber) => subscriber.refresh()));
+            }
+        }
         const removeChanges = listen((snapshot) => {
             if (lifetime.isListening) {
                 /** A read started before this change would hand later subscribers a stale snapshot. */
                 shared.reading = undefined;
                 shared.subscribers.forEach((subscriber) => subscriber.applyChange(snapshot));
             }
-        });
-        const removeReconnect = buildClient.listenToReconnect(async () => {
-            if (lifetime.isListening) {
-                /** A read started before the reconnect could predate changes missed while offline. */
-                shared.reading = undefined;
-                await Promise.all(shared.subscribers.map((subscriber) => subscriber.refresh()));
-            }
-        });
+        }, readAgain);
+        const removeReconnect = buildClient.listenToReconnect(readAgain);
         return async () => {
             lifetime.isListening = false;
             removeReconnect();
@@ -134,6 +139,15 @@ export const listenToAuthMethods = defineBuildListSubscription({
     },
     listen(onChange) {
         return buildClient.listen('authMethodsChanged', onChange);
+    },
+});
+
+export const listenToCustomProviders = defineBuildListSubscription({
+    read() {
+        return buildClient.call('listCustomProviders', {});
+    },
+    listen(onChange, readAgain) {
+        return buildClient.listen('customProvidersChanged', readAgain);
     },
 });
 

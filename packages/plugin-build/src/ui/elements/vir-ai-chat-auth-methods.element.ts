@@ -4,7 +4,7 @@ import {
     settingsCardCss,
     VirSettingsRow,
 } from '@agent-storm/core/frontend';
-import {extractErrorMessage, getObjectTypedKeys} from '@augment-vir/common';
+import {extractErrorMessage} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {
     LucidePencilIcon,
@@ -21,6 +21,7 @@ import {authMethodKinds, type AuthMethod} from '../../build-api.js';
 import {buildClient, listenToAuthMethods} from '../../util/build-client.js';
 import {
     getAuthMethodColor,
+    standaloneAuthMethodKinds,
     VirAiChatAuthMethodForm,
 } from './vir-ai-chat-auth-method-form.element.js';
 import {providerIcons} from './vir-ai-chat-model-picker-icons.js';
@@ -96,7 +97,8 @@ export const VirAiChatAuthMethods = defineAppElement()({
             return html`
                 <div class="form-row">
                     <${VirAiChatAuthMethodForm.assign({
-                        kinds: getObjectTypedKeys(authMethodKinds),
+                        kinds: standaloneAuthMethodKinds,
+                        customProviderId: undefined,
                         authMethod,
                         authMethods: state.authMethods || [],
                         isCancelable: true,

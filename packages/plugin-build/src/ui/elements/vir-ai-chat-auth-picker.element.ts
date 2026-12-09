@@ -49,6 +49,8 @@ const keyIcon = createSizedIcon(LucideKeyRoundIcon, 14);
 export const VirAiChatAuthPicker = defineAppElement<
     {
         provider: AiProvider;
+        /** The thread's, which only a `usesCustomProvider` provider has. */
+        customProviderId: string | undefined;
         /**
          * Tried in order: the first that names a saved method of `provider` shows as picked. None
          * picks the provider's first saved method. With `unsetLabel`, only the first is the menu's
@@ -281,6 +283,7 @@ export const VirAiChatAuthPicker = defineAppElement<
         const shownMethods = filterUsableAuthMethods({
             authMethods: state.authMethods || [],
             provider: inputs.provider,
+            customProviderId: inputs.customProviderId,
             scope: inputs.authScope,
             includesDisabled: true,
         });
@@ -460,6 +463,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                                         </div>
                                         <${VirAiChatAuthMethodForm.assign({
                                             kinds: providerKinds,
+                                            customProviderId: inputs.customProviderId,
                                             authMethod: editedMethod,
                                             authMethods: state.authMethods || [],
                                             isCancelable: true,

@@ -40,6 +40,7 @@ const ringWindowIds: Readonly<
         [PlanUsageRing.Inner]: 'secondary',
     },
     [AiProvider.Antigravity]: undefined,
+    [AiProvider.Custom]: undefined,
 };
 
 /** Each ring's color, which its window also has in the details' swatches and chart. */

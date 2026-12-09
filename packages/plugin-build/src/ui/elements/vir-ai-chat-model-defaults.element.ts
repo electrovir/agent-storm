@@ -6,11 +6,15 @@ import {
     type AppContext,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
-import {omitObjectKeys} from '@augment-vir/common';
+import {mapEnumToObject, omitObjectKeys} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {ViraDropdown} from 'vira';
-import {AiProvider, authScopesByOrigin} from '../../build-api.js';
-import {readAuthDefaults, writeAuthDefaults} from '../../util/auth-default-settings.js';
+import {AiProvider, authScopesByOrigin, ThreadOrigin} from '../../build-api.js';
+import {
+    listAuthMethodCandidates,
+    readAuthDefaults,
+    writeAuthDefaults,
+} from '../../util/auth-default-settings.js';
 import {findThreadRepos} from '../../util/build-state.js';
 import {
     pluginThreadModelLabels,
@@ -19,10 +23,9 @@ import {
     type ModelDefault,
     type ModelDefaults,
 } from '../../util/model-default-settings.js';
-import {loadProviderModels} from '../../util/provider-models.js';
 import {findPathName} from '../../util/thread-timeline.js';
 import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
-import {VirAiChatModelPicker, type ProviderModelList} from './vir-ai-chat-model-picker.element.js';
+import {VirAiChatModelPicker} from './vir-ai-chat-model-picker.element.js';
 
 /**
  * The Settings modal's editor for the model and effort new AI chats start with: the global default,
@@ -47,27 +50,6 @@ export const VirAiChatModelDefaults = defineAppElement<{
         settingsChange: defineElementEvent<ValueUpdate<Settings>>(),
         folderSelect: defineElementEvent<string>(),
     },
-    state() {
-        return {
-            providerModels: {} as Readonly<Partial<Record<AiProvider, ProviderModelList>>>,
-            removeModelsListener: undefined as ReturnType<typeof loadProviderModels> | undefined,
-        };
-    },
-    init({updateState, host}) {
-        updateState({
-            removeModelsListener: loadProviderModels(({provider, list}) => {
-                updateState({
-                    providerModels: {
-                        ...host.instanceState.providerModels,
-                        [provider]: list,
-                    },
-                });
-            }),
-        });
-    },
-    cleanup({state}) {
-        void state.removeModelsListener?.();
-    },
     styles: css`
         ${settingsCardCss}
 
@@ -76,7 +58,7 @@ export const VirAiChatModelDefaults = defineAppElement<{
             flex-direction: column;
         }
     `,
-    render({inputs, state, dispatch, events}) {
+    render({inputs, dispatch, events}) {
         const defaults = readModelDefaults(inputs.settings);
         const folder = inputs.folderPicker?.folder;
         const folderRepos = findThreadRepos(inputs.context);
@@ -262,6 +244,7 @@ export const VirAiChatModelDefaults = defineAppElement<{
                   >
                       <${VirAiChatAuthPicker.assign({
                           provider: shownProvider,
+                          customProviderId: shown?.customProviderId || undefined,
                           candidateIds: [
                               originAuthMethodId,
                           ],
@@ -297,13 +280,23 @@ export const VirAiChatModelDefaults = defineAppElement<{
                           })}
                       >
                           <${VirAiChatModelPicker.assign({
-                              providerModels: state.providerModels,
                               provider: shownProvider,
+                              customProviderId: shown?.customProviderId || undefined,
                               model: shown?.model || '',
                               effort: shown?.effort || undefined,
                               speedTier: shown?.speedTier || undefined,
-                              authCandidateIds: undefined,
-                              authScope: undefined,
+                              isUltracodeEnabled: !!shown?.isUltracodeEnabled,
+                              authCandidateIds: mapEnumToObject(AiProvider, (provider) => {
+                                  return listAuthMethodCandidates({
+                                      defaults: readAuthDefaults(inputs.settings),
+                                      folder: folder || '',
+                                      provider,
+                                      threadAuthMethodId: undefined,
+                                      origin,
+                                  });
+                              }),
+                              authScope: authScopesByOrigin[origin || ThreadOrigin.User],
+                              checksSpeedTier: false,
                               threadId: undefined,
                               isDisabled: false,
                           })}

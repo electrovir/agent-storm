@@ -6,4 +6,3 @@ export * from './ui/elements/vir-ai-chat-auth-picker.element.js';
 export * from './ui/elements/vir-ai-chat-model-picker.element.js';
 export * from './util/auth-default-settings.js';
 export * from './util/build-state.js';
-export * from './util/provider-models.js';

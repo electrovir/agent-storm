@@ -7,7 +7,8 @@ import {
 import {check} from '@augment-vir/assert';
 import {createArray} from '@augment-vir/common';
 import {defineShape, enumShape, nullableShape} from 'object-shape-tester';
-import {AiProvider, ReasoningEffort, RuntimeMode} from '../build-api.js';
+import {RuntimeMode} from '../build-api.js';
+import {modelDefaultShape} from './model-default-settings.js';
 
 /** A composer attachment once its upload has landed. */
 export const savedAttachmentShape = defineShape({
@@ -82,14 +83,7 @@ export const buildMemory = {
         key: 'agent-storm:build:new-thread-settings',
         valueShape: defineShape({
             title: '',
-            modelSelection: nullableShape(
-                defineShape({
-                    provider: enumShape(AiProvider),
-                    model: '',
-                    effort: nullableShape(enumShape(ReasoningEffort)),
-                    speedTier: nullableShape(''),
-                }),
-            ),
+            modelSelection: nullableShape(modelDefaultShape),
             runtimeMode: enumShape(RuntimeMode),
             isPriority: false,
             /**

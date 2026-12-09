@@ -46,6 +46,7 @@ function isSameModelDefault({
     }
     return (
         first.provider === second.provider &&
+        (first.customProviderId || undefined) === (second.customProviderId || undefined) &&
         first.model === second.model &&
         (first.effort || undefined) === (second.effort || undefined)
     );

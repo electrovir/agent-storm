@@ -10,6 +10,7 @@ import {type PluginServerContext} from '@agent-storm/core/server';
 import {assertWrap} from '@augment-vir/assert';
 import {
     awaitedBlockingMap,
+    awaitedForEach,
     chunkArray,
     getObjectTypedKeys,
     getOrSetFromMap,
@@ -137,6 +138,8 @@ const threadFieldsSelect = {
     model: true,
     effort: true,
     speedTier: true,
+    isUltracodeEnabled: true,
+    customProviderId: true,
     runtimeMode: true,
     hasUnreadReply: true,
     authMethodId: true,
@@ -541,6 +544,8 @@ export function createThreadStore({
                 | 'provider'
                 | 'model'
                 | 'speedTier'
+                | 'isUltracodeEnabled'
+                | 'customProviderId'
                 | 'effort'
                 | 'runtimeMode'
                 | 'title'
@@ -832,6 +837,8 @@ export function createThreadStore({
                             | 'isPriority'
                             | 'authMethodId'
                             | 'ownerUserId'
+                            | 'isUltracodeEnabled'
+                            | 'customProviderId'
                         > & {
                             hasCustomTitle: boolean;
                             pluginLaunch: PluginLaunch;
@@ -847,6 +854,8 @@ export function createThreadStore({
                         ...data,
                         effort: data.effort ?? null,
                         speedTier: data.speedTier || null,
+                        isUltracodeEnabled: !!data.isUltracodeEnabled,
+                        customProviderId: data.customProviderId || null,
                         cwd: data.cwd || data.repoPath,
                         worktreeBranch: data.worktreeBranch || null,
                         origin: data.origin || ThreadOrigin.User,
@@ -899,6 +908,37 @@ export function createThreadStore({
                 emit('threadChanged', thread);
             }
             return thread.title;
+        },
+        /**
+         * Rewrites each thread's `pluginLaunch` that an older version saved with the plugin's
+         * variables in it, archived threads included.
+         */
+        async removePluginLaunchEnv() {
+            const threads = await prismaClient.thread.findMany({
+                where: {
+                    pluginLaunch: {
+                        contains: '"env"',
+                    },
+                },
+                select: {
+                    id: true,
+                    pluginLaunch: true,
+                },
+            });
+            await awaitedForEach(threads, async ({id, pluginLaunch}) => {
+                if (!pluginLaunch) {
+                    return;
+                }
+                /**
+                 * Prisma's `@updatedAt` would move every rewritten thread to the top of the
+                 * sidebar.
+                 */
+                await prismaClient.$executeRaw`
+                    UPDATE "Thread"
+                    SET "pluginLaunch" = ${serializePluginLaunch(parsePluginLaunch(pluginLaunch))}
+                    WHERE "id" = ${id}
+                `;
+            });
         },
         /** Whether a plugin started the thread to run with nobody there to answer its requests. */
         async isThreadUnattended(threadId: string) {
@@ -958,6 +998,8 @@ export function createThreadStore({
                     model: true,
                     effort: true,
                     speedTier: true,
+                    isUltracodeEnabled: true,
+                    customProviderId: true,
                     runtimeMode: true,
                     providerSessionId: true,
                     hasCustomTitle: true,
@@ -993,6 +1035,21 @@ export function createThreadStore({
                 SET "ownerUserId" = ${ownerUserId}
                 WHERE "ownerUserId" IS NULL
             `;
+        },
+        /** Every thread's origin, archived threads included. */
+        async listThreadOrigins() {
+            const rows = await prismaClient.thread.findMany({
+                select: {
+                    id: true,
+                    origin: true,
+                },
+            });
+            return rows.map(({id, origin}) => {
+                return {
+                    id,
+                    origin: assertWrap.isEnumValue(origin, ThreadOrigin),
+                };
+            });
         },
         /** Every thread's owner, archived threads included, by thread id. */
         async listThreadOwners() {

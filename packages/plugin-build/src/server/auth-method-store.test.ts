@@ -52,6 +52,7 @@ describe(openAuthMethodStore.name, () => {
                     scopes: undefined,
                     isDisabled: undefined,
                     planLimitResetsAt: undefined,
+                    customProviderId: undefined,
                 },
             ]);
             assert.strictEquals((await stat(join(dir, 'auth-methods.json'))).mode & 0o777, 0o600);
@@ -106,6 +107,7 @@ describe(openAuthMethodStore.name, () => {
                     scopes: undefined,
                     isDisabled: undefined,
                     planLimitResetsAt: undefined,
+                    customProviderId: undefined,
                 },
                 {
                     id: apiKey.id,
@@ -116,6 +118,7 @@ describe(openAuthMethodStore.name, () => {
                     scopes: undefined,
                     isDisabled: undefined,
                     planLimitResetsAt: undefined,
+                    customProviderId: undefined,
                 },
             ]);
         } finally {
