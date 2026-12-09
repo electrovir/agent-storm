@@ -10,23 +10,37 @@ import {check} from '@augment-vir/assert';
 import {css, html} from 'element-vir';
 import {createSizedIcon, LucideTicketIcon, viraThemeByKeys} from 'vira';
 import {linearPluginId} from '../../linear-api.js';
-import {findLinearState} from '../../util/linear-state.js';
+import {ensurePullRequestIssue, findLinearState} from '../../util/linear-state.js';
 import {findTicketIds} from '../../util/ticket-ids.js';
 import {findRestoredListSegment, linearActivity} from './linear-activity.js';
 
-/** The first ticket id the folder's name or branch names, once Linear's team keys are known. */
+/**
+ * The first ticket id the folder's name or branch names, else the issue Linear links to the
+ * folder's PR, once Linear's team keys are known. Starts looking up the PR's issue when it has to,
+ * and returns undefined until that lookup lands.
+ */
 function findFolderTicketId({context, folder}: Readonly<{context: AppContext; folder: string}>) {
     const folderInfo = context.folderData.value.folderInfo.get(folder);
-    const teamKeys = findLinearState(context)?.workspace.value?.teamKeys;
-    return folderInfo && teamKeys
-        ? findTicketIds({
-              names: [
-                  folderInfo.name,
-                  folderInfo.branch,
-              ].filter(check.isTruthy),
-              teamKeys,
-          })[0]
-        : undefined;
+    const linearState = findLinearState(context);
+    const teamKeys = linearState?.workspace.value?.teamKeys;
+    if (!folderInfo || !linearState || !teamKeys) {
+        return undefined;
+    }
+    const namedTicketId = findTicketIds({
+        names: [
+            folderInfo.name,
+            folderInfo.branch,
+        ].filter(check.isTruthy),
+        teamKeys,
+    })[0];
+    if (namedTicketId || !folderInfo.prUrl) {
+        return namedTicketId;
+    }
+    void ensurePullRequestIssue({
+        state: linearState,
+        url: folderInfo.prUrl,
+    });
+    return linearState.pullRequestIssues.value[folderInfo.prUrl] || undefined;
 }
 
 /** The Linear activity in a folder's tab, with its own selection, opened at the folder's ticket. */

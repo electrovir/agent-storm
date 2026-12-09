@@ -1,6 +1,6 @@
 import {type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, filterObject} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {
@@ -39,6 +39,11 @@ export function createLinearState() {
             defaultValue: {},
         }),
         teamOptionLoads: new Map<string, Promise<void>>(),
+        /** The issue Linear links to each pull request, by its URL. Empty for one with none. */
+        pullRequestIssues: new Observable<Readonly<Partial<Record<string, string>>>>({
+            defaultValue: {},
+        }),
+        pullRequestIssueLoads: new Set<string>(),
     };
 }
 
@@ -77,6 +82,36 @@ export async function ensureTeamOptions({
     });
     state.teamOptionLoads.set(teamId, load);
     await load;
+}
+
+/**
+ * Loads the issue Linear links to the pull request at `url` into `pullRequestIssues` unless it's
+ * loaded or loading. A failed load is forgotten, so a later call tries again.
+ */
+export async function ensurePullRequestIssue({
+    state,
+    url,
+}: Readonly<{
+    state: LinearState;
+    url: string;
+}>) {
+    if (url in state.pullRequestIssues.value || state.pullRequestIssueLoads.has(url)) {
+        return;
+    }
+    state.pullRequestIssueLoads.add(url);
+    try {
+        const {identifier} = await linearClient.call('readPullRequestIssue', {
+            url,
+        });
+        state.pullRequestIssues.setValue({
+            ...state.pullRequestIssues.value,
+            [url]: identifier,
+        });
+    } catch (error) {
+        state.loadError.setValue(extractErrorMessage(error));
+    } finally {
+        state.pullRequestIssueLoads.delete(url);
+    }
 }
 
 async function loadTeamOptions({
@@ -126,6 +161,10 @@ export async function applyLinearConnection({
 }>) {
     state.connection.setValue(connection);
     state.loadError.setValue('');
+    /** A pull request Linear didn't link to an issue yet may be linked since. */
+    state.pullRequestIssues.setValue(
+        filterObject(state.pullRequestIssues.value, (url, identifier) => !!identifier),
+    );
     if (!isLinearConnected(connection)) {
         state.workspace.setValue(undefined);
         state.priority.setValue(emptyLinearPriority);

@@ -1046,6 +1046,40 @@ export async function readIssue({
 }
 
 /**
+ * The identifier of the issue with an attachment at `url`, such as the pull request Linear's GitHub
+ * integration links. Empty when no issue has one.
+ */
+export async function readPullRequestIssue({
+    apiKey,
+    url,
+}: Readonly<{
+    apiKey: string;
+    url: string;
+}>) {
+    const data = await queryLinear({
+        apiKey,
+        query: `query ($url: String!) {
+            attachmentsForURL(url: $url, first: 1) { nodes { issue { identifier } } }
+        }`,
+        variables: {
+            url,
+        },
+        dataShape: defineShape({
+            attachmentsForURL: {
+                nodes: [
+                    {
+                        issue: {
+                            identifier: '',
+                        },
+                    },
+                ],
+            },
+        }),
+    });
+    return data.attachmentsForURL.nodes[0]?.issue.identifier || '';
+}
+
+/**
  * Groups an issue's comments into threads, oldest first. A reply whose top-level comment wasn't
  * read, because the issue has more comments than one read returns, shows as its own thread.
  */

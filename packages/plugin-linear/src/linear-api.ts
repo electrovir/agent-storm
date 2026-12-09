@@ -508,6 +508,16 @@ export const linearApi = definePluginApi({
                 issue: nullableShape(linearIssueShape),
             }),
         },
+        /** The issue Linear's GitHub integration links to the pull request at `url`. */
+        readPullRequestIssue: {
+            requestShape: defineShape({
+                url: '',
+            }),
+            responseShape: defineShape({
+                /** Empty when no issue links the pull request, or the key can't see it. */
+                identifier: '',
+            }),
+        },
         searchIssues: {
             requestShape: defineShape({
                 term: '',

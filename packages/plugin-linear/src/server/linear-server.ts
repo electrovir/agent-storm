@@ -15,6 +15,7 @@ import {
     readIssue,
     readIssueList,
     readPriorityIssues,
+    readPullRequestIssue,
     readTeamOptions,
     readViewer,
     readWorkspace,
@@ -95,6 +96,12 @@ export default definePluginServer({
                     minutes: 1,
                 },
                 load: readIssue,
+            }),
+            pullRequestIssue: createCachedLoad({
+                freshness: {
+                    minutes: 1,
+                },
+                load: readPullRequestIssue,
             }),
             inbox: createCachedLoad({
                 freshness: {
@@ -284,6 +291,14 @@ export default definePluginServer({
                         issue: await cachedReads.issue.load({
                             apiKey: await readApiKey(),
                             identifier: request.identifier,
+                        }),
+                    };
+                },
+                async readPullRequestIssue(request) {
+                    return {
+                        identifier: await cachedReads.pullRequestIssue.load({
+                            apiKey: await readApiKey(),
+                            url: request.url,
                         }),
                     };
                 },
