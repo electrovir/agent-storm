@@ -390,7 +390,10 @@ export async function saveRememberedSelection({
     return await loadUiLayout(userId);
 }
 
-/** An omitted `layout` deletes the layout named `name`, along with every choice of it. */
+/**
+ * An omitted `layout` deletes the layout named `name`, along with every choice of it, and clears it
+ * from every pane group set to it.
+ */
 export async function saveNamedTabLayout({
     userId,
     name,
@@ -400,27 +403,49 @@ export async function saveNamedTabLayout({
     name: string;
     layout?: Readonly<SharedTabLayout> | undefined;
 }>) {
-    await changeAppLayout(userId, (existing) => {
-        return layout
-            ? {
-                  namedTabLayouts: {
-                      ...existing.namedTabLayouts,
-                      [name]: layout,
-                  },
-              }
-            : {
-                  namedTabLayouts: omitObjectKeys(existing.namedTabLayouts, [
-                      name,
-                  ]),
-                  tabLayoutChoices: typedObjectFromEntries(
-                      getObjectTypedEntries(existing.tabLayoutChoices).filter(
-                          ([
-                              ,
-                              choice,
-                          ]) => choice !== name,
+    await changeUiLayout(async () => {
+        await writeAppLayoutChange(userId, (existing) => {
+            return layout
+                ? {
+                      namedTabLayouts: {
+                          ...existing.namedTabLayouts,
+                          [name]: layout,
+                      },
+                  }
+                : {
+                      namedTabLayouts: omitObjectKeys(existing.namedTabLayouts, [
+                          name,
+                      ]),
+                      tabLayoutChoices: typedObjectFromEntries(
+                          getObjectTypedEntries(existing.tabLayoutChoices).filter(
+                              ([
+                                  ,
+                                  choice,
+                              ]) => choice !== name,
+                          ),
                       ),
-                  ),
-              };
+                  };
+        });
+        if (layout) {
+            return;
+        }
+        const statesDir = getUiLayoutPaths(userId).folderStatesDir;
+        const states = await readFolderStates(statesDir);
+        await Promise.all(
+            states
+                .filter((state) => state.tabLayout.layoutName === name)
+                .map(async (state) => {
+                    await writeFolderState({
+                        statesDir,
+                        state: {
+                            ...state,
+                            tabLayout: omitObjectKeys(state.tabLayout, [
+                                'layoutName',
+                            ]),
+                        },
+                    });
+                }),
+        );
     });
     return await loadUiLayout(userId);
 }

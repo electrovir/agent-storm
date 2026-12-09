@@ -39,52 +39,21 @@ import {
 
 export type UiLayoutObservable = ReturnType<typeof createUiLayout>;
 
-/** What a thread is doing, which decides the named layout it uses. */
-export enum ThreadLayoutMode {
-    /** A new thread. */
-    Build = 'build',
-    /** A thread whose PR started waiting on the viewer's review. */
-    Review = 'review',
-}
-
-/** How Settings names and describes each mode's layout choice. */
-export const threadLayoutRowText: Readonly<
-    Record<
-        ThreadLayoutMode,
-        Readonly<{
-            rowTitle: string;
-            description: string;
-            /** The option for using no saved layout. */
-            builtInLabel: string;
-        }>
-    >
-> = {
-    [ThreadLayoutMode.Build]: {
-        rowTitle: 'Layout for new threads',
-        description: 'The saved layout new Build threads start with.',
-        builtInLabel: 'Built-in',
-    },
-    [ThreadLayoutMode.Review]: {
-        rowTitle: 'Layout for threads in review',
-        description:
-            "The saved layout a Build thread switches to when its PR starts waiting on your review. Built-in adds Diff and Review tabs to the thread's tabs.",
-        builtInLabel: 'Built-in',
-    },
-};
+/** How Settings names and describes the choice of the layout new threads start with. */
+export const newThreadLayoutRowText = {
+    rowTitle: 'Layout for new threads',
+    description: 'The saved layout new Build threads start with.',
+    /** The option for using no saved layout. */
+    builtInLabel: 'Built-in',
+} as const;
 
 /**
- * The {@link UiLayout.tabLayoutChoices} key of the named layout threads in `mode` use: in `folder`,
+ * The {@link UiLayout.tabLayoutChoices} key of the named layout new threads start with: in `folder`,
  * or in every folder when it's omitted. A folder's choice comes first. A worktree's threads use
  * their repo's folder.
  */
-export function toThreadLayoutChoiceKey({
-    mode,
-    folder,
-}: Readonly<{
-    mode: ThreadLayoutMode;
-    folder?: string | undefined;
-}>) {
-    return folder ? `${mode}-thread:${folder}` : `${mode}-thread`;
+export function toNewThreadLayoutChoiceKey(folder?: string | undefined) {
+    return folder ? `build-thread:${folder}` : 'build-thread';
 }
 
 /**
@@ -561,6 +530,14 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                                   ]) => choice !== name,
                               ),
                           ),
+                          /** A later layout saved under this name isn't what these were set to. */
+                          tabLayouts: mapObjectValues(current.tabLayouts, (key, tabLayout) => {
+                              return tabLayout.layoutName === name
+                                  ? omitObjectKeys(tabLayout, [
+                                        'layoutName',
+                                    ])
+                                  : tabLayout;
+                          }),
                       },
                 'setNamedTabLayout',
             );

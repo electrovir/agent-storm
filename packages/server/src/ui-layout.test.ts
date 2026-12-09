@@ -20,6 +20,7 @@ const {
     loadUiLayout,
     renameNamedTabLayout,
     saveNamedTabLayout,
+    saveTabLayout,
     saveTabLayoutChoice,
 } = await import('./ui-layout.js');
 
@@ -148,6 +149,31 @@ describe(saveNamedTabLayout.name, () => {
         ]);
         assert.deepEquals(loaded.tabLayoutChoices, {
             'new-review': 'Review',
+        });
+    });
+
+    it('clears a deleted layout from the threads set to it', async () => {
+        const userId = 'layouts-delete-threads' satisfies string as PublicUser['id'];
+        /** A folder that exists, since saving a thread's tabs skips folders that are gone. */
+        const folder = mkdtempSync(join(tmpdir(), 'agent-storm-ui-layout-folder-'));
+        await saveLayouts(userId);
+        await saveTabLayout({
+            userId,
+            folder,
+            layout: {
+                ...layout,
+                layoutName: 'Build',
+            },
+        });
+        await saveNamedTabLayout({
+            userId,
+            name: 'Build',
+        });
+
+        assert.isUndefined((await loadUiLayout(userId)).tabLayouts[folder]?.layoutName);
+        rmSync(folder, {
+            recursive: true,
+            force: true,
         });
     });
 

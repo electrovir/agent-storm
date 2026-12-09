@@ -6,15 +6,15 @@ import {
 } from '@agent-storm/common';
 import {
     addTab,
+    closeTab,
     createTabId,
     createTabLayoutFromTemplate,
     listTabIds,
     selectTab,
+    toNewThreadLayoutChoiceKey,
     toTabLayoutTemplate,
-    toThreadLayoutChoiceKey,
     updateTabState,
     type TabLayout,
-    type ThreadLayoutMode,
     type UiLayoutObservable,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
@@ -22,30 +22,18 @@ import {getObjectTypedEntries, getObjectTypedValues} from '@augment-vir/common';
 import {newThreadScope} from './build-state.js';
 
 /**
- * The named layout a thread in `repoPath`'s folder uses in `mode`: the folder's own choice, else
+ * The named layout a new thread in `repoPath`'s folder starts with: the folder's own choice, else
  * the one for every folder.
  */
 export function findThreadLayoutName({
     repoPath,
-    mode,
     readChoice,
 }: Readonly<{
     repoPath: string;
-    mode: ThreadLayoutMode;
     readChoice: (key: string) => string | undefined;
 }>) {
     return (
-        readChoice(
-            toThreadLayoutChoiceKey({
-                mode,
-                folder: repoPath,
-            }),
-        ) ||
-        readChoice(
-            toThreadLayoutChoiceKey({
-                mode,
-            }),
-        )
+        readChoice(toNewThreadLayoutChoiceKey(repoPath)) || readChoice(toNewThreadLayoutChoiceKey())
     );
 }
 
@@ -68,19 +56,16 @@ export function isDraftDefaultChanged({
     previous,
     next,
     folder,
-    mode,
     draftLayoutName,
 }: Readonly<{
     previous: ThreadLayoutDefaults;
     next: ThreadLayoutDefaults;
     folder: string;
-    mode: ThreadLayoutMode;
     /** Undefined for a draft on the built-in layout. */
     draftLayoutName: string | undefined;
 }>) {
     const previousName = findThreadLayoutName({
         repoPath: folder,
-        mode,
         readChoice: toChoiceReader(previous),
     });
     if (draftLayoutName !== previousName) {
@@ -88,7 +73,6 @@ export function isDraftDefaultChanged({
     }
     const nextName = findThreadLayoutName({
         repoPath: folder,
-        mode,
         readChoice: toChoiceReader(next),
     });
     return (
@@ -105,17 +89,14 @@ export function isDraftDefaultChanged({
 export function isDraftShowingDefault({
     next,
     folder,
-    mode,
     draftLayout,
 }: Readonly<{
     next: ThreadLayoutDefaults;
     folder: string;
-    mode: ThreadLayoutMode;
     draftLayout: Readonly<TabLayout>;
 }>) {
     const nextName = findThreadLayoutName({
         repoPath: folder,
-        mode,
         readChoice: toChoiceReader(next),
     });
     const nextTemplate = nextName && next.namedTabLayouts[nextName];
@@ -139,12 +120,9 @@ const seenDefaults: {value: ThreadLayoutDefaults | undefined} = {
  */
 export function restartFollowingDrafts({
     uiLayout,
-    findDraftMode,
     createDraftLayout,
 }: Readonly<{
     uiLayout: UiLayoutObservable;
-    /** A draft is in review mode while its folder's PR waits on the viewer. */
-    findDraftMode: (folder: string) => ThreadLayoutMode;
     createDraftLayout: (folder: string) => Readonly<TabLayout>;
 }>) {
     const layout = uiLayout.value.layout;
@@ -176,7 +154,6 @@ export function restartFollowingDrafts({
             if (scope !== newThreadScope) {
                 return;
             }
-            const mode = findDraftMode(folder);
             const draftLayout = uiLayout.getTabLayout(draftKey);
             if (
                 !draftLayout ||
@@ -184,13 +161,11 @@ export function restartFollowingDrafts({
                     previous,
                     next,
                     folder,
-                    mode,
                     draftLayoutName: sharedDraftLayout.layoutName,
                 }) ||
                 isDraftShowingDefault({
                     next,
                     folder,
-                    mode,
                     draftLayout,
                 })
             ) {
@@ -204,6 +179,16 @@ export function restartFollowingDrafts({
             });
         },
     );
+}
+
+/**
+ * `layout` without its side-chat tabs, for saving as a named layout. A saved side chat would come
+ * back as an empty chat tab beside the thread's real side chats, which applying a layout keeps.
+ */
+export function removeSideChatTabs(layout: Readonly<TabLayout>): Readonly<TabLayout> {
+    return getObjectTypedValues(layout.tabs)
+        .filter((tab) => tab.kind === aiChatPaneId && !!tab.state?.parentThreadId)
+        .reduce((current: Readonly<TabLayout>, tab) => closeTab(current, tab.id), layout);
 }
 
 /**

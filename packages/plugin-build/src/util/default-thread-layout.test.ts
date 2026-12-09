@@ -3,9 +3,8 @@ import {
     createTabLayout,
     findActiveTabId,
     listTabIds,
-    ThreadLayoutMode,
+    toNewThreadLayoutChoiceKey,
     toTabLayoutTemplate,
-    toThreadLayoutChoiceKey,
     type TabLayout,
 } from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
@@ -15,6 +14,7 @@ import {
     findThreadLayoutName,
     isDraftDefaultChanged,
     isDraftShowingDefault,
+    removeSideChatTabs,
 } from './default-thread-layout.js';
 
 const diffTab: PaneTab = {
@@ -140,14 +140,9 @@ describe(findThreadLayoutName.name, () => {
     const workGroup = '/repos/app.work';
     const quickGroup = '/repos/app.quick';
 
-    function findFor(
-        repoPath: string,
-        templates: Readonly<Record<string, string>>,
-        mode = ThreadLayoutMode.Build,
-    ) {
+    function findFor(repoPath: string, templates: Readonly<Record<string, string>>) {
         return findThreadLayoutName({
             repoPath,
-            mode,
             readChoice(key) {
                 return templates[key];
             },
@@ -156,21 +151,12 @@ describe(findThreadLayoutName.name, () => {
 
     it("prefers the group's own default, else the shared one", () => {
         const templates = {
-            [toThreadLayoutChoiceKey({
-                mode: ThreadLayoutMode.Build,
-            })]: 'shared',
-            [toThreadLayoutChoiceKey({
-                mode: ThreadLayoutMode.Build,
-                folder: workGroup,
-            })]: 'work',
-            [toThreadLayoutChoiceKey({
-                mode: ThreadLayoutMode.Review,
-            })]: 'review',
+            [toNewThreadLayoutChoiceKey()]: 'shared',
+            [toNewThreadLayoutChoiceKey(workGroup)]: 'work',
         };
 
         assert.strictEquals(findFor(workGroup, templates), 'work');
         assert.strictEquals(findFor(quickGroup, templates), 'shared');
-        assert.strictEquals(findFor(workGroup, templates, ThreadLayoutMode.Review), 'review');
     });
 
     it('finds nothing when neither is saved', () => {
@@ -211,10 +197,7 @@ describe(isDraftDefaultChanged.name, () => {
             Build: template,
         },
         tabLayoutChoices: {
-            [toThreadLayoutChoiceKey({
-                mode: ThreadLayoutMode.Build,
-                folder,
-            })]: 'Build',
+            [toNewThreadLayoutChoiceKey(folder)]: 'Build',
         },
     };
 
@@ -224,7 +207,6 @@ describe(isDraftDefaultChanged.name, () => {
                 previous: noDefault,
                 next: buildForFolder,
                 folder,
-                mode: ThreadLayoutMode.Build,
                 draftLayoutName: undefined,
             }),
         );
@@ -236,7 +218,6 @@ describe(isDraftDefaultChanged.name, () => {
                 previous: noDefault,
                 next: buildForFolder,
                 folder,
-                mode: ThreadLayoutMode.Build,
                 draftLayoutName: 'Review',
             }),
         );
@@ -253,7 +234,6 @@ describe(isDraftDefaultChanged.name, () => {
                     },
                 },
                 folder,
-                mode: ThreadLayoutMode.Build,
                 draftLayoutName: 'Build',
             }),
         );
@@ -271,7 +251,6 @@ describe(isDraftDefaultChanged.name, () => {
                     },
                 },
                 folder,
-                mode: ThreadLayoutMode.Build,
                 draftLayoutName: 'Build',
             }),
         );
@@ -294,10 +273,7 @@ describe(isDraftShowingDefault.name, () => {
             Build: toTabLayoutTemplate(savedTabs),
         },
         tabLayoutChoices: {
-            [toThreadLayoutChoiceKey({
-                mode: ThreadLayoutMode.Build,
-                folder,
-            })]: 'Build',
+            [toNewThreadLayoutChoiceKey(folder)]: 'Build',
         },
     };
 
@@ -306,7 +282,6 @@ describe(isDraftShowingDefault.name, () => {
             isDraftShowingDefault({
                 next,
                 folder,
-                mode: ThreadLayoutMode.Build,
                 draftLayout: {
                     ...savedTabs,
                     layoutName: 'Build',
@@ -320,7 +295,6 @@ describe(isDraftShowingDefault.name, () => {
             isDraftShowingDefault({
                 next,
                 folder,
-                mode: ThreadLayoutMode.Build,
                 draftLayout: {
                     ...createTabLayout([
                         [
@@ -331,5 +305,37 @@ describe(isDraftShowingDefault.name, () => {
                 },
             }),
         );
+    });
+});
+
+describe(removeSideChatTabs.name, () => {
+    it("drops side chats and keeps the thread's own chat", () => {
+        const layout = removeSideChatTabs(
+            createTabLayout([
+                [
+                    {
+                        id: 'chat',
+                        kind: aiChatPaneId,
+                        state: {
+                            threadId: 'thread1',
+                        },
+                    },
+                ],
+                [
+                    {
+                        id: 'side-chat',
+                        kind: aiChatPaneId,
+                        state: {
+                            threadId: 'side-thread',
+                            parentThreadId: 'thread1',
+                        },
+                    },
+                ],
+            ]),
+        );
+
+        assert.deepEquals(listTabIds(layout), [
+            'chat',
+        ]);
     });
 });

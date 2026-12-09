@@ -9,17 +9,16 @@ import {
 import {
     defineAppElement,
     fetchApi,
+    newThreadLayoutRowText,
     settingsCardCss,
-    ThreadLayoutMode,
-    threadLayoutRowText,
-    toThreadLayoutChoiceKey,
+    toNewThreadLayoutChoiceKey,
     VirFolderTrust,
     VirSettingsRow,
     type UiLayoutObservable,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
+import {extractErrorMessage} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {ViraButton, ViraColorVariant, ViraDropdown, ViraEmphasis, ViraInput, ViraSize} from 'vira';
@@ -315,19 +314,12 @@ export const VirSettingsFolders = defineAppElement<{
 
             const uiLayout = inputs.uiLayout;
 
-            /** A row choosing the saved layout this folder's threads use in `mode`. */
-            function renderLayoutRow(mode: ThreadLayoutMode) {
-                const key = toThreadLayoutChoiceKey({
-                    mode,
-                    folder: repoPath,
-                });
+            /** A row choosing the saved layout this folder's new threads start with. */
+            function renderLayoutRow() {
+                const key = toNewThreadLayoutChoiceKey(repoPath);
                 const choice = uiLayout.getTabLayoutChoice(key) || '';
-                const sharedChoice = uiLayout.getTabLayoutChoice(
-                    toThreadLayoutChoiceKey({
-                        mode,
-                    }),
-                );
-                const {rowTitle, description, builtInLabel} = threadLayoutRowText[mode];
+                const sharedChoice = uiLayout.getTabLayoutChoice(toNewThreadLayoutChoiceKey());
+                const {rowTitle, description, builtInLabel} = newThreadLayoutRowText;
 
                 /** An empty name falls back to the layout every folder uses. */
                 function choose(name: string) {
@@ -375,7 +367,7 @@ export const VirSettingsFolders = defineAppElement<{
             return html`
                 <span class="card-title">${toFolderLabel(selected, inputs.folderInfo)}</span>
                 <div class="card">
-                    ${getEnumValues(ThreadLayoutMode).map(renderLayoutRow)}
+                    ${renderLayoutRow()}
                     <${VirSettingsRow.assign({
                         rowTitle: 'Init command',
                         description: repoName

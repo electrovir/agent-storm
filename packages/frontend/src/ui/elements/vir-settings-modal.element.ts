@@ -19,6 +19,7 @@ import {
     HourCycle,
     isAdminLoggedIn,
     localStorageClient,
+    newThreadLayoutRowText,
     readLoginState,
     restoreShortcuts,
     ScreenSize,
@@ -26,10 +27,8 @@ import {
     settingsCardCss,
     SettingsSection,
     staticTabRouter,
-    ThreadLayoutMode,
-    threadLayoutRowText,
+    toNewThreadLayoutChoiceKey,
     toStaticTabRoute,
-    toThreadLayoutChoiceKey,
     VirSettingsRow,
     type AppContext,
     type SettingsTarget,
@@ -650,14 +649,12 @@ export const VirSettingsModal = defineAppElement<{
             });
         }
 
-        /** The saved layout every folder's threads use in `mode`, unless the folder picks another. */
-        function renderThreadLayoutEntry(mode: ThreadLayoutMode): SettingsEntry {
+        /** The saved layout every folder's new threads start with, unless the folder picks another. */
+        function renderNewThreadLayoutEntry(): SettingsEntry {
             const uiLayout = inputs.context.uiLayout;
-            const key = toThreadLayoutChoiceKey({
-                mode,
-            });
+            const key = toNewThreadLayoutChoiceKey();
             const choice = uiLayout.getTabLayoutChoice(key) || '';
-            const {rowTitle, description, builtInLabel} = threadLayoutRowText[mode];
+            const {rowTitle, description, builtInLabel} = newThreadLayoutRowText;
             function choose(name: string) {
                 uiLayout.setTabLayoutChoice({
                     key,
@@ -896,7 +893,7 @@ export const VirSettingsModal = defineAppElement<{
                             };
                         });
                 }),
-                ...getEnumValues(ThreadLayoutMode).map(renderThreadLayoutEntry),
+                renderNewThreadLayoutEntry(),
                 ...forgeCards.flatMap((card) => {
                     return card.properties.map(
                         ([
