@@ -1,0 +1,17 @@
+{
+    "client_id": "https://electrovir.github.io/agent-storm/mcp-client.json",
+    "client_name": "Agent Storm",
+    "client_uri": "https://electrovir.github.io/agent-storm/",
+    "grant_types": [
+        "authorization_code",
+        "refresh_token"
+    ],
+    "logo_uri": "https://electrovir.github.io/agent-storm/apple-touch-icon.png",
+    "redirect_uris": [
+        "http://localhost:31917/callback"
+    ],
+    "response_types": [
+        "code"
+    ],
+    "token_endpoint_auth_method": "none"
+}
