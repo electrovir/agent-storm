@@ -2,7 +2,12 @@
 
 import {RootTrust} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, removeDuplicates, shellQuote} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getObjectTypedValues,
+    removeDuplicates,
+    shellQuote,
+} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {runCommand} from 'agent-storm-util';
 import {
@@ -13,6 +18,7 @@ import {
     runCertVir,
 } from 'cert-vir';
 import {readFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {isIP} from 'node:net';
 import {hostname, networkInterfaces} from 'node:os';
 import {updateSettings} from './settings.js';
@@ -91,7 +97,7 @@ async function isCertVirInstalled() {
  * address.
  */
 function readNetworkAddresses() {
-    return Object.values(networkInterfaces())
+    return getObjectTypedValues(networkInterfaces())
         .flat()
         .filter(check.isDefined)
         .filter((address) => address.family === 'IPv4' && !address.internal)
@@ -168,13 +174,21 @@ export async function runHttpsSetupStep(step: () => Promise<unknown>) {
     }
 }
 
+/**
+ * Installs the exact cert-vir version this server bundles, because the trust command runs it as
+ * root.
+ */
 export async function installCertVir() {
+    const {version} = createRequire(import.meta.url)('cert-vir/package.json') as {
+        version: string;
+    };
     await runCommand(
         'npm',
         [
             'install',
             '--global',
-            'cert-vir',
+            '--ignore-scripts',
+            `cert-vir@${version}`,
         ],
         {
             timeout: {
@@ -188,8 +202,8 @@ export async function installCertVir() {
 export async function createRootCertificate(password: string) {
     if (await readFile(rootCertificatePath).catch(() => undefined)) {
         throw new Error(`A root certificate already exists at ${rootCertificatePath}.`);
-    } else if (password.length < 4) {
-        throw new Error('The password needs at least 4 characters.');
+    } else if (password.length < 12) {
+        throw new Error('The password needs at least 12 characters.');
     }
     await runCertVir({
         [CertVirCommand.Root]: {

@@ -35,15 +35,12 @@ const loopbackHostnames = [
 ];
 
 /**
- * Serves only the HTTPS setup, over http on loopback, and resolves with the still listening server
- * once the setup has switched the `tlsCertPath` setting to a usable certificate and the response
- * saying so is sent.
+ * The HTTPS setup server, not yet listening. `finished` resolves once the setup has switched the
+ * `tlsCertPath` setting to a usable certificate and the response saying so is sent.
  */
-async function serveHttpsSetup({
-    port,
+export async function createHttpsSetupServer({
     origin,
 }: Readonly<{
-    port: number;
     /** Where the browser reaches this server. */
     origin: string;
 }>) {
@@ -139,6 +136,26 @@ async function serveHttpsSetup({
         externalOrigin: origin,
     });
     await serveFrontend(server);
+    return {
+        server,
+        finished,
+    };
+}
+
+/**
+ * Serves only the HTTPS setup, over http on loopback, and resolves with the still listening server
+ * once it's finished.
+ */
+async function serveHttpsSetup({
+    port,
+    origin,
+}: Readonly<{
+    port: number;
+    origin: string;
+}>) {
+    const {server, finished} = await createHttpsSetupServer({
+        origin,
+    });
     await server.listen({
         port,
         host: '127.0.0.1',

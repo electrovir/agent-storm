@@ -202,7 +202,7 @@ export const VirHttpsSetup = defineAppElement()({
             onClick,
         }: Readonly<{
             text: string;
-            isDisabled: boolean;
+            isDisabled?: boolean | undefined;
             onClick: () => Promise<unknown>;
         }>) {
             const isButtonDisabled = state.isBusy || state.isSwitching || isDisabled;
@@ -333,7 +333,6 @@ export const VirHttpsSetup = defineAppElement()({
                             text: status.isCertVirInstalled
                                 ? 'Reinstall cert-vir'
                                 : 'Install cert-vir',
-                            isDisabled: false,
                             async onClick() {
                                 await runStep(() => {
                                     return setupClient
@@ -365,7 +364,8 @@ export const VirHttpsSetup = defineAppElement()({
                         <p>
                             The root certificate signs Agent Storm's certificate. Every device that
                             trusts it accepts any certificate it signs. Its key is encrypted with
-                            this password, which you need again to create or renew a certificate.
+                            this password, which needs at least 12 characters and which you need
+                            again to create or renew a certificate.
                         </p>
                         ${renderPasswordInput({
                             value: state.password,
@@ -394,7 +394,7 @@ export const VirHttpsSetup = defineAppElement()({
                             text: 'Create root certificate',
                             isDisabled:
                                 !status.isCertVirInstalled ||
-                                !state.password ||
+                                state.password.length < 12 ||
                                 state.password !== state.passwordConfirmation,
                             async onClick() {
                                 await runStep(() => {
@@ -482,7 +482,6 @@ export const VirHttpsSetup = defineAppElement()({
                         <p class="muted">${rootTrustTexts[status.rootTrust]}</p>
                         ${renderButton({
                             text: 'Check again',
-                            isDisabled: false,
                             async onClick() {
                                 await runStep(() => {
                                     return setupClient.fetch(httpsSetupEndpoint)[HttpMethod.Get]();

@@ -5,6 +5,7 @@ import {once} from 'node:events';
 import {createServer, type IncomingMessage, request, type Server} from 'node:http';
 import {type AddressInfo} from 'node:net';
 import {type Duplex} from 'node:stream';
+import {securityHeaders} from '../request-guards.js';
 import {proxyRequest, proxyUpgrade} from './reverse-proxy.js';
 
 async function listenOnFreePort(server: Server) {
@@ -112,7 +113,16 @@ describe(proxyRequest.name, () => {
             async (proxyPort) => {
                 const response = await fetch(`http://127.0.0.1:${proxyPort}/`);
 
-                assert.strictEquals(response.status, HttpStatus.BadGateway);
+                assert.deepEquals(
+                    [
+                        response.status,
+                        response.headers.get('content-security-policy'),
+                    ],
+                    [
+                        HttpStatus.BadGateway,
+                        securityHeaders['content-security-policy'],
+                    ],
+                );
             },
             {
                 isTargetDown: true,
@@ -131,7 +141,16 @@ describe(proxyRequest.name, () => {
         try {
             const response = await fetch(`http://127.0.0.1:${proxyPort}/`);
 
-            assert.strictEquals(response.status, HttpStatus.ServiceUnavailable);
+            assert.deepEquals(
+                [
+                    response.status,
+                    response.headers.get('content-security-policy'),
+                ],
+                [
+                    HttpStatus.ServiceUnavailable,
+                    securityHeaders['content-security-policy'],
+                ],
+            );
         } finally {
             proxy.closeAllConnections();
             proxy.close();
