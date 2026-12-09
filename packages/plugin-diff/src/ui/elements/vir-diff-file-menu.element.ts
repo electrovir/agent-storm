@@ -1,4 +1,4 @@
-import {type GitDiffSide} from '@agent-storm/common';
+import {splitFilePath, type GitDiffSide} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {colorCss} from '@electrovir/color';
 import {css, defineElementEvent, html, listen} from 'element-vir';
@@ -12,10 +12,9 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {type GitDiffStatus} from '../../diff-api.js';
-import {findSelected, toMenuGroups, toSelectValue} from '../../util/diff-status.js';
+import {findSelected, hasDiffFiles, toMenuGroups, toSelectValue} from '../../util/diff-status.js';
 import {toFileIconUrl} from '../../util/file-icon.js';
 import {
-    basename,
     changeBadgeColors,
     changeBadges,
     fileRowBadge,
@@ -128,8 +127,8 @@ export const VirDiffFileMenu = defineAppElement<{
     `,
     render({inputs, state, updateState, dispatch, events}) {
         const selected = findSelected(inputs.status, inputs.selectedValue);
-        const groups = toMenuGroups(inputs.status);
-        const hasFiles = groups.length > 0;
+        const groups = state.isMenuOpen ? toMenuGroups(inputs.status) : undefined;
+        const hasFiles = groups ? groups.length > 0 : hasDiffFiles(inputs.status);
 
         const triggerTemplate = html`
             <button
@@ -142,7 +141,9 @@ export const VirDiffFileMenu = defineAppElement<{
                 ${selected
                     ? html`
                           <img class="file-icon" src=${toFileIconUrl(selected.file.path)} alt="" />
-                          <span class="trigger-name">${basename(selected.file.path)}</span>
+                          <span class="trigger-name">
+                              ${splitFilePath(selected.file.path).name}
+                          </span>
                           <span
                               class="badge"
                               style=${css`
@@ -165,7 +166,7 @@ export const VirDiffFileMenu = defineAppElement<{
             </button>
         `;
 
-        const groupsTemplate = (state.isMenuOpen ? groups : []).map((group) => {
+        const groupsTemplate = groups?.map((group) => {
             return html`
                 <div class="menu-group-header">
                     ${sideLabels[group.side]} (${group.files.length})

@@ -1,4 +1,4 @@
-import {basename} from '@agent-storm/plugin-diff/src/ui/elements/diff-file-row.js';
+import {splitFilePath} from '@agent-storm/common';
 
 /**
  * The open path of each Files tab whose editor holds unsaved edits, by tab id. The edits live in
@@ -8,5 +8,5 @@ export const unsavedPathsByTabId = new Map<string, string>();
 
 /** Asks before unsaved edits to `path` are thrown away. */
 export function confirmDiscard(path: string) {
-    return globalThis.confirm(`Discard unsaved changes to ${basename(path)}?`);
+    return globalThis.confirm(`Discard unsaved changes to ${splitFilePath(path).name}?`);
 }

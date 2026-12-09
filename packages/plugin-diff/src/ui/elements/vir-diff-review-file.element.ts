@@ -3,16 +3,7 @@ import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, getOrSetFromMap, pickObjectKeys} from '@augment-vir/common';
 import {type Extension, type Text} from '@codemirror/state';
-import {
-    css,
-    defineElementEvent,
-    guard,
-    html,
-    listen,
-    nothing,
-    onDomCreated,
-    when,
-} from 'element-vir';
+import {css, defineElementEvent, guard, html, listen, nothing, onDomCreated} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type GitDiffFile, type GitDiffFileContents} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
@@ -60,6 +51,9 @@ function createReviewFileObserver(scrollRoot: Element) {
 
     function reportVisibility(entries: ReadonlyArray<IntersectionObserverEntry>) {
         if (!entries.length) {
+            return;
+        } else if (check.isLengthExactly(entries, 1)) {
+            listeners.get(entries[0].target)?.(entries[0].isIntersecting);
             return;
         }
         const latestByTarget = new Map<Element, boolean>();
@@ -443,22 +437,23 @@ export const VirDiffReviewFile = defineAppElement<{
                     <div class="note error">${state.loadError}</div>
                 `;
             } else if (!content || (isText && !isDrawn)) {
-                return html`
-                    <div
-                        class="note"
-                        style=${css`
-                            min-height: ${Math.min(
-                                maxPlaceholderHeight,
-                                (inputs.file.insertions +
-                                    inputs.file.deletions +
-                                    estimatedContextLines) *
-                                    estimatedLineHeight,
-                            )}px;
-                        `}
-                    >
-                        Loading…
-                    </div>
-                `;
+                const height = Math.min(
+                    maxPlaceholderHeight,
+                    (file.insertions + file.deletions + estimatedContextLines) *
+                        estimatedLineHeight,
+                );
+                return guard([height], () => {
+                    return html`
+                        <div
+                            class="note"
+                            style=${css`
+                                min-height: ${height}px;
+                            `}
+                        >
+                            Loading…
+                        </div>
+                    `;
+                });
             } else if (content.isImage) {
                 return html`
                     ${renderFileComments()}
@@ -492,20 +487,28 @@ export const VirDiffReviewFile = defineAppElement<{
             if (!inputs.isExplanationShown || (placement === 'inline') !== inputs.isMobile) {
                 return nothing;
             }
-            return html`
-                <${VirDiffExplanation.assign({
-                    explanation: inputs.explanation,
-                })}
-                    class=${placement}
-                ></${VirDiffExplanation}>
-            `;
+            return guard(
+                [
+                    inputs.explanation,
+                    placement,
+                ],
+                () => {
+                    return html`
+                        <${VirDiffExplanation.assign({
+                            explanation: inputs.explanation,
+                        })}
+                            class=${placement}
+                        ></${VirDiffExplanation}>
+                    `;
+                },
+            );
         }
 
         return html`
             <div class="file-main">
                 ${guard(
                     [
-                        file,
+                        ...diffFileHeaderFields.map((field) => file[field]),
                         inputs.side,
                     ],
                     () => {
@@ -517,7 +520,7 @@ export const VirDiffReviewFile = defineAppElement<{
                                 ${listen(VirDiffFileHeader.events.stageFile, () => {
                                     dispatch(
                                         new events.stageFile({
-                                            detail: file,
+                                            detail: host.instanceInputs.file,
                                         }),
                                     );
                                 })}
@@ -568,7 +571,8 @@ export const VirDiffReviewFile = defineAppElement<{
                               }
                           },
                       })
-                    : when(state.loadedFile, () => {
+                    : state.loadedFile &&
+                      guard([state], () => {
                           return html`
                               <div
                                   class="editor"

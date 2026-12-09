@@ -3,12 +3,15 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {type GitDiffFile} from '../diff-api.js';
 import {
+    allSelectValues,
     filterStatusByPath,
+    findFileValueAtOffset,
     findSelected,
     findSelectedFiles,
     findSelectValueForPath,
     nextSideValue,
     reselectValue,
+    retainAvailableMarks,
     toSelectValue,
 } from './diff-status.js';
 
@@ -49,6 +52,35 @@ describe(filterStatusByPath.name, () => {
                 pullRequest: [],
             },
         );
+    });
+    it('restores matches when the query is broadened or replaced', () => {
+        const searchStatus = {
+            ...status,
+        };
+        const matches = [
+            'IR',
+            'hIR',
+            'ir',
+            'SECOND',
+        ].map((query) => {
+            return filterStatusByPath({
+                status: searchStatus,
+                query,
+            })?.unstaged.map(({path}) => path);
+        });
+
+        assert.deepEquals(matches, [
+            [
+                'first.ts',
+                'third.ts',
+            ],
+            ['third.ts'],
+            [
+                'first.ts',
+                'third.ts',
+            ],
+            ['second.ts'],
+        ]);
     });
     it('returns the status untouched for an empty query', () => {
         assert.strictEquals(
@@ -171,6 +203,39 @@ describe(findSelectedFiles.name, () => {
     });
 });
 
+describe(findFileValueAtOffset.name, () => {
+    it('walks across sides and stops at the ends after a caller edits their own list', () => {
+        const stagedValue = toSelectValue(GitDiffSide.Staged, 'staged.ts');
+        const lastValue = toSelectValue(GitDiffSide.Unstaged, 'third.ts');
+        allSelectValues(status).reverse();
+
+        assert.deepEquals(
+            [
+                findFileValueAtOffset({
+                    status,
+                    currentValue: stagedValue,
+                    offset: -1,
+                }),
+                findFileValueAtOffset({
+                    status,
+                    currentValue: stagedValue,
+                    offset: 1,
+                }),
+                findFileValueAtOffset({
+                    status,
+                    currentValue: lastValue,
+                    offset: 1,
+                }),
+            ],
+            [
+                stagedValue,
+                toSelectValue(GitDiffSide.Unstaged, 'first.ts'),
+                lastValue,
+            ],
+        );
+    });
+});
+
 describe(findSelectValueForPath.name, () => {
     it('keeps the open side and falls back to file menu order', () => {
         const path = 'first.ts';
@@ -211,18 +276,67 @@ describe(findSelectValueForPath.name, () => {
 
 describe(reselectValue.name, () => {
     it('follows a file to the other side before falling back to the first file', () => {
-        const values = [
-            toSelectValue(GitDiffSide.Staged, 'other.ts'),
-            toSelectValue(GitDiffSide.Staged, 'first.ts'),
-        ];
+        const movedStatus = {
+            ...status,
+            staged: [
+                createFile('other.ts'),
+                createFile('first.ts'),
+            ],
+            unstaged: [
+                createFile('second.ts'),
+            ],
+        };
         assert.deepEquals(
             [
-                reselectValue(toSelectValue(GitDiffSide.Unstaged, 'first.ts'), values),
-                reselectValue(toSelectValue(GitDiffSide.Unstaged, 'gone.ts'), values),
+                reselectValue(toSelectValue(GitDiffSide.Unstaged, 'second.ts'), movedStatus),
+                reselectValue(toSelectValue(GitDiffSide.Unstaged, 'first.ts'), movedStatus),
+                reselectValue(toSelectValue(GitDiffSide.Unstaged, 'gone.ts'), movedStatus),
+                reselectValue(undefined, movedStatus),
             ],
             [
+                toSelectValue(GitDiffSide.Unstaged, 'second.ts'),
                 toSelectValue(GitDiffSide.Staged, 'first.ts'),
                 toSelectValue(GitDiffSide.Staged, 'other.ts'),
+                toSelectValue(GitDiffSide.Staged, 'other.ts'),
+            ],
+        );
+    });
+});
+
+describe(retainAvailableMarks.name, () => {
+    it('checks new marks and drops a file removed by a later status read', () => {
+        const staged = toSelectValue(GitDiffSide.Staged, 'staged.ts');
+        const markedValues = [
+            staged,
+            toSelectValue(GitDiffSide.Unstaged, 'first.ts'),
+        ];
+        assert.strictEquals(
+            retainAvailableMarks({
+                status,
+                markedValues,
+            }),
+            markedValues,
+        );
+        assert.deepEquals(
+            [
+                retainAvailableMarks({
+                    status,
+                    markedValues: [
+                        ...markedValues,
+                        toSelectValue(GitDiffSide.Unstaged, 'staged.ts'),
+                    ],
+                }),
+                retainAvailableMarks({
+                    status: {
+                        ...status,
+                        unstaged: status.unstaged.slice(1),
+                    },
+                    markedValues,
+                }),
+            ],
+            [
+                markedValues,
+                [staged],
             ],
         );
     });

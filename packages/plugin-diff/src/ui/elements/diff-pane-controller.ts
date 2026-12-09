@@ -10,11 +10,12 @@ import {diffMemory} from '../../util/diff-memory.js';
 import {
     allSelectValues,
     filterStatusByPath,
+    findFileValueAtOffset,
     findSelected,
     findSelectValueForPath,
     nextSideValue,
     reselectValue,
-    toSelectValue,
+    retainAvailableMarks,
     withFilesMoved,
     type SelectedFile,
 } from '../../util/diff-status.js';
@@ -175,20 +176,6 @@ export type DiffPaneContext = Readonly<{
     updateState: (newState: Partial<DiffPaneState>) => void;
 }>;
 
-function retainAvailableMarks({
-    markedValues,
-    availableValues,
-}: Readonly<{
-    markedValues: DiffPaneState['markedValues'];
-    availableValues: ReadonlyArray<string>;
-}>) {
-    const availableSet = markedValues.length > 1 ? new Set(availableValues) : undefined;
-    function isAvailable(value: string) {
-        return availableSet?.has(value) ?? availableValues.includes(value);
-    }
-    return markedValues.every(isAvailable) ? markedValues : markedValues.filter(isAvailable);
-}
-
 /**
  * The diff pane's reads, index writes, and navigation, in the same shape as the element's render
  * closures so async work still sees the live `state` and `inputs` after every await.
@@ -218,17 +205,7 @@ export function createDiffPaneController({
      * @returns The selection it settled on.
      */
     function showStatus({status, folder}: {status: Readonly<GitDiffStatus>; folder: string}) {
-        const currentFile = state.markedValues.length
-            ? undefined
-            : findSelected(status, state.selectedValue);
-        const values =
-            currentFile &&
-            toSelectValue(currentFile.side, currentFile.file.path) === state.selectedValue
-                ? undefined
-                : allSelectValues(status);
-        const selectedValue = values
-            ? reselectValue(state.selectedValue, values)
-            : state.selectedValue;
+        const selectedValue = reselectValue(state.selectedValue, status);
         updateState({
             status,
             statusError: undefined,
@@ -238,13 +215,10 @@ export function createDiffPaneController({
              * under its old value, and keeping it marked would aim the next bulk click at a file
              * the user can no longer see.
              */
-            markedValues:
-                values && state.markedValues.length
-                    ? retainAvailableMarks({
-                          markedValues: state.markedValues,
-                          availableValues: values,
-                      })
-                    : state.markedValues,
+            markedValues: retainAvailableMarks({
+                status,
+                markedValues: state.markedValues,
+            }),
         });
         /**
          * Every path to a new selection ends here, so this one write covers them all — including
@@ -311,8 +285,9 @@ export function createDiffPaneController({
                       }),
                   )
                 : statusRead.status;
+            /** Stacked rows use a fresh file object to reread content even when line counts match. */
             const shownStatus =
-                state.status && check.deepEquals(state.status, nextStatus)
+                !state.reviewSide && state.status && check.deepEquals(state.status, nextStatus)
                     ? state.status
                     : nextStatus;
             const selectedValue = showStatus({
@@ -778,9 +753,11 @@ export function createDiffPaneController({
     }
 
     async function stepFile(delta: number) {
-        const values = allSelectValues(state.status);
-        const current = state.selectedValue ? values.indexOf(state.selectedValue) : -1;
-        const next = values[Math.min(values.length - 1, Math.max(0, current + delta))];
+        const next = findFileValueAtOffset({
+            status: state.status,
+            currentValue: state.selectedValue,
+            offset: delta,
+        });
         if (next && next !== state.selectedValue) {
             await selectFile(next);
         }

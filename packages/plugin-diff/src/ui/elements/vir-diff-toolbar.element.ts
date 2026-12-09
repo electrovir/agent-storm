@@ -2,7 +2,15 @@
 
 import {DiffLayout, type GitDiffSide} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
+import {
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    listen,
+    nothing,
+    type HtmlInterpolation,
+} from 'element-vir';
 import {
     LucideArrowsToAxisDashedHorizontalIcon,
     LucideChevronDownIcon,
@@ -23,7 +31,7 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {type GitDiffStatus} from '../../diff-api.js';
-import {toMenuGroups} from '../../util/diff-status.js';
+import {hasDiffFiles} from '../../util/diff-status.js';
 import {VirDiffFileMenu} from './vir-diff-file-menu.element.js';
 
 /** Toolbar toggles read as settings rather than actions, so they sit a size below the nav arrows. */
@@ -142,7 +150,7 @@ export const VirDiffToolbar = defineAppElement<{
         `;
     },
     render({inputs, dispatch, events}) {
-        const hasFiles = toMenuGroups(inputs.status).length > 0;
+        const hasFiles = hasDiffFiles(inputs.status);
         /** Touch targets need the room; a mouse pointer does not. */
         const buttonSize = inputs.isMobile ? ViraSize.Large : ViraSize.Small;
 
@@ -225,82 +233,98 @@ export const VirDiffToolbar = defineAppElement<{
             </div>
         `;
 
-        const settingsTemplate = html`
-            <${ViraButton.assign({
-                icon: inputs.unified ? splitLayoutIcon : inlineLayoutIcon,
+        const settingsTemplate = guard(
+            [
                 buttonSize,
-                buttonEmphasis: ViraEmphasis.Subtle,
-                color: ViraColorVariant.Plain,
-            })}
-                ${tooltip(inputs.unified ? 'Switch to side-by-side' : 'Switch to inline')}
-                ${listen('click', () => {
-                    changeSettings({
-                        diffLayout: inputs.unified ? DiffLayout.Split : DiffLayout.Inline,
-                    });
-                })}
-            ></${ViraButton}>
-            <${ViraButton.assign({
-                icon: whitespaceIcon,
-                buttonSize,
-                buttonEmphasis: ViraEmphasis.Subtle,
-                /** Lit up while whitespace changes are showing, since hiding them is the default. */
-                color: inputs.diffSettings.hideWhitespace
-                    ? ViraColorVariant.Plain
-                    : ViraColorVariant.Info,
-            })}
-                ${tooltip(
-                    inputs.diffSettings.hideWhitespace
-                        ? 'Whitespace-only changes are hidden. Click to show them.'
-                        : 'Whitespace-only changes are shown. Click to hide them.',
-                )}
-                ${listen('click', () => {
-                    changeSettings({
-                        hideWhitespace: !inputs.diffSettings.hideWhitespace,
-                    });
-                })}
-            ></${ViraButton}>
-            <${ViraButton.assign({
-                icon: softWrapIcon,
-                buttonSize,
-                buttonEmphasis: ViraEmphasis.Subtle,
-                /** Lit up while long lines wrap. */
-                color: inputs.softWrap ? ViraColorVariant.Info : ViraColorVariant.Plain,
-            })}
-                ${tooltip(
-                    inputs.softWrap
-                        ? 'Long lines wrap. Click to scroll them sideways instead.'
-                        : 'Long lines scroll sideways. Click to wrap them.',
-                )}
-                ${listen('click', () => {
-                    changeSettings({
-                        softWrap: !inputs.softWrap,
-                    });
-                })}
-            ></${ViraButton}>
-            <${ViraButton.assign({
-                icon: collapseUnchangedIcon,
-                buttonSize,
-                buttonEmphasis: ViraEmphasis.Subtle,
-                /** Lit up while every line is showing, matching the whitespace button. */
-                color: inputs.diffSettings.collapseUnchanged
-                    ? ViraColorVariant.Plain
-                    : ViraColorVariant.Info,
-            })}
-                ${tooltip(
-                    inputs.diffSettings.collapseUnchanged
-                        ? 'Unchanged lines are collapsed. Click to show the whole file.'
-                        : 'The whole file is shown. Click to collapse unchanged lines.',
-                )}
-                ${listen('click', () => {
-                    changeSettings({
-                        collapseUnchanged: !inputs.diffSettings.collapseUnchanged,
-                    });
-                })}
-            ></${ViraButton}>
-            ${inputs.aiExplanations
-                ? renderAiExplanationsButton(inputs.aiExplanations.hasAny)
-                : nothing}
-        `;
+                inputs.unified,
+                inputs.diffSettings.hideWhitespace,
+                inputs.softWrap,
+                inputs.diffSettings.collapseUnchanged,
+                inputs.aiExplanations?.hasAny,
+                inputs.diffSettings.hideAiExplanations,
+            ],
+            () => {
+                return html`
+                    <${ViraButton.assign({
+                        icon: inputs.unified ? splitLayoutIcon : inlineLayoutIcon,
+                        buttonSize,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        color: ViraColorVariant.Plain,
+                    })}
+                        ${tooltip(inputs.unified ? 'Switch to side-by-side' : 'Switch to inline')}
+                        ${listen('click', () => {
+                            changeSettings({
+                                diffLayout: inputs.unified ? DiffLayout.Split : DiffLayout.Inline,
+                            });
+                        })}
+                    ></${ViraButton}>
+                    <${ViraButton.assign({
+                        icon: whitespaceIcon,
+                        buttonSize,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        /**
+                         * Lit up while whitespace changes are showing, since hiding them is the
+                         * default.
+                         */
+                        color: inputs.diffSettings.hideWhitespace
+                            ? ViraColorVariant.Plain
+                            : ViraColorVariant.Info,
+                    })}
+                        ${tooltip(
+                            inputs.diffSettings.hideWhitespace
+                                ? 'Whitespace-only changes are hidden. Click to show them.'
+                                : 'Whitespace-only changes are shown. Click to hide them.',
+                        )}
+                        ${listen('click', () => {
+                            changeSettings({
+                                hideWhitespace: !inputs.diffSettings.hideWhitespace,
+                            });
+                        })}
+                    ></${ViraButton}>
+                    <${ViraButton.assign({
+                        icon: softWrapIcon,
+                        buttonSize,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        /** Lit up while long lines wrap. */
+                        color: inputs.softWrap ? ViraColorVariant.Info : ViraColorVariant.Plain,
+                    })}
+                        ${tooltip(
+                            inputs.softWrap
+                                ? 'Long lines wrap. Click to scroll them sideways instead.'
+                                : 'Long lines scroll sideways. Click to wrap them.',
+                        )}
+                        ${listen('click', () => {
+                            changeSettings({
+                                softWrap: !inputs.softWrap,
+                            });
+                        })}
+                    ></${ViraButton}>
+                    <${ViraButton.assign({
+                        icon: collapseUnchangedIcon,
+                        buttonSize,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        /** Lit up while every line is showing, matching the whitespace button. */
+                        color: inputs.diffSettings.collapseUnchanged
+                            ? ViraColorVariant.Plain
+                            : ViraColorVariant.Info,
+                    })}
+                        ${tooltip(
+                            inputs.diffSettings.collapseUnchanged
+                                ? 'Unchanged lines are collapsed. Click to show the whole file.'
+                                : 'The whole file is shown. Click to collapse unchanged lines.',
+                        )}
+                        ${listen('click', () => {
+                            changeSettings({
+                                collapseUnchanged: !inputs.diffSettings.collapseUnchanged,
+                            });
+                        })}
+                    ></${ViraButton}>
+                    ${inputs.aiExplanations
+                        ? renderAiExplanationsButton(inputs.aiExplanations.hasAny)
+                        : nothing}
+                `;
+            },
+        );
 
         function renderAiExplanationsButton(hasAny: boolean) {
             const isShown = hasAny && !inputs.diffSettings.hideAiExplanations;

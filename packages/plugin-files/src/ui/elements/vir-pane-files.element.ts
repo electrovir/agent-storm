@@ -1,4 +1,9 @@
-import {toAncestorPaths, ViewerFileType, type FilesTabState} from '@agent-storm/common';
+import {
+    splitFilePath,
+    toAncestorPaths,
+    ViewerFileType,
+    type FilesTabState,
+} from '@agent-storm/common';
 import {
     defineAppElement,
     isDarkMode,
@@ -9,7 +14,6 @@ import {
     buildMarkdownDocument,
     viewerFrameSandboxes,
 } from '@agent-storm/plugin-build/src/util/viewer-document.js';
-import {basename} from '@agent-storm/plugin-diff/src/ui/elements/diff-file-row.js';
 import {extractErrorMessage, extractExtension, removeDuplicates} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
@@ -543,12 +547,12 @@ export const VirPaneFiles = defineAppElement<{
                                     });
                                 })}
                             >
-                                ${basename(folderPath)}
+                                ${splitFilePath(folderPath).name}
                             </button>
                             <span>/</span>
                         `;
                     })}
-                    <span class="crumb-file">${basename(openPath)}</span>
+                    <span class="crumb-file">${splitFilePath(openPath).name}</span>
                     ${isDirty
                         ? html`
                               <span class="dirty-mark" ${tooltip('Unsaved changes')}>●</span>

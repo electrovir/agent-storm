@@ -1,12 +1,11 @@
 // cspell:words keymap
 
 import {type ReviewComment} from '@agent-storm/common';
-import {assertWrap} from '@augment-vir/assert';
-import {createArray, getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
+import {getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
 import {bracketMatching, foldGutter} from '@codemirror/language';
 import {Chunk, MergeView, unifiedMergeView} from '@codemirror/merge';
-import {EditorState, Text, type Extension, type Line} from '@codemirror/state';
+import {EditorState, Text, type Extension} from '@codemirror/state';
 import {
     Decoration,
     EditorView,
@@ -107,65 +106,46 @@ function baseExtensions({isDark, softWrap}: Readonly<{isDark: boolean; softWrap:
  */
 const wholeLineChangedClass = 'agent-storm-whole-line-changed';
 
-/**
- * Whether every word on `line` sits inside `ranges`. Leading and trailing whitespace is ignored:
- * the word highlight usually starts after shared indentation, and a tint over blank columns is not
- * what makes a row look doubly highlighted.
- */
-function isLineFullyChanged({
-    line,
-    ranges,
-}: Readonly<{
-    line: Readonly<Line>;
-    ranges: ReadonlyArray<Readonly<{from: number; to: number}>>;
-}>) {
-    const leading = line.text.length - line.text.trimStart().length;
-    const trailing = line.text.trimEnd().length;
-    /** A blank line carries no words to highlight, so there is nothing to flatten. */
-    if (trailing <= leading) {
-        return false;
-    }
-    /** Chunk changes come sorted and disjoint, so full coverage means chaining across with no gap. */
-    return (
-        ranges.reduce(
-            (covered, range) => (range.from <= covered && range.to > covered ? range.to : covered),
-            line.from + leading,
-        ) >=
-        line.from + trailing
-    );
-}
-
-/** Start offsets of the chunk's fully-changed lines, on whichever side this editor shows. */
+/** Start offsets of lines whose non-whitespace text is fully covered on the displayed side. */
 function wholeLineChangedStarts({
     chunk,
     text,
     isOldSide,
 }: Readonly<{chunk: Readonly<Chunk>; text: Text; isOldSide: boolean}>) {
-    const base = isOldSide ? chunk.fromA : chunk.fromB;
-    const end = isOldSide ? chunk.toA : chunk.toB;
+    const from = isOldSide ? 'fromA' : 'fromB';
+    const to = isOldSide ? 'toA' : 'toB';
+    const base = chunk[from];
+    const end = chunk[to];
     /** The chunk covers no lines on this side: a pure insertion has nothing in A, and vice versa. */
     if (base >= end) {
         return [];
     }
-    const ranges = chunk.changes.map((change) => {
-        return {
-            from: base + (isOldSide ? change.fromA : change.fromB),
-            to: base + (isOldSide ? change.toA : change.toB),
-        };
-    });
     /** `toA`/`toB` land one past the last line's break, which already belongs to the next line. */
     const firstLineNumber = text.lineAt(Math.min(base, text.length)).number;
     const lastLineNumber = text.lineAt(Math.min(Math.max(base, end - 1), text.length)).number;
-    return createArray(lastLineNumber - firstLineNumber + 1, (index) => {
-        return text.line(firstLineNumber + index);
-    })
-        .filter((line) => {
-            return isLineFullyChanged({
-                line,
-                ranges,
-            });
-        })
-        .map((line) => line.from);
+    const changes = chunk.changes.values();
+    let change = changes.next().value;
+    const starts: number[] = [];
+    for (let lineNumber = firstLineNumber; lineNumber <= lastLineNumber && change; lineNumber++) {
+        const line = text.line(lineNumber);
+        const firstCharacter = line.to - line.text.trimStart().length - base;
+        const afterLastCharacter = line.from + line.text.trimEnd().length - base;
+        if (firstCharacter >= afterLastCharacter) {
+            continue;
+        }
+
+        let covered = firstCharacter;
+        /** Changes are ordered. Keep the last covering change in case it spans the next line. */
+        while (change && change[from] <= covered) {
+            covered = Math.max(covered, change[to]);
+            if (covered >= afterLastCharacter) {
+                starts.push(line.from);
+                break;
+            }
+            change = changes.next().value;
+        }
+    }
+    return starts;
 }
 
 /**
@@ -231,20 +211,9 @@ function deletedLineFlattenExtension() {
                         )
                             .filter((line) => !this.measuredDeletedLines.has(line))
                             .map((line) => {
-                                const withoutDeletedText = assertWrap.instanceOf(
-                                    line.cloneNode(true),
-                                    Element,
-                                );
-                                withoutDeletedText
-                                    .querySelectorAll('.cm-deletedText')
-                                    .forEach((element) => {
-                                        element.remove();
-                                    });
                                 return {
                                     line,
-                                    isWhole:
-                                        line.querySelector('.cm-deletedText') != undefined &&
-                                        !withoutDeletedText.textContent.trim(),
+                                    isWhole: isFullyDeletedLine(line),
                                 };
                             });
                     },
@@ -258,6 +227,26 @@ function deletedLineFlattenExtension() {
             }
         },
     );
+}
+
+function isFullyDeletedLine(line: Element) {
+    const walker = line.ownerDocument.createTreeWalker(
+        line,
+        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION,
+        {
+            acceptNode(node) {
+                if (node instanceof Element) {
+                    if (node.classList.contains('cm-deletedText')) {
+                        return NodeFilter.FILTER_REJECT;
+                    }
+                } else if (node.textContent?.trim()) {
+                    return NodeFilter.FILTER_ACCEPT;
+                }
+                return NodeFilter.FILTER_SKIP;
+            },
+        },
+    );
+    return line.querySelector('.cm-deletedText') != undefined && !walker.nextNode();
 }
 
 /**
@@ -594,7 +583,7 @@ export function remountChangedDiffEditor({
     skipEmptyDiff?: boolean | undefined;
     /** Called only when mounting an editor with comments enabled. */
     createCommentHandlers: () => DiffCommentHandlers;
-    /** The chunks are the ones this mount built, which go stale along with their positions. */
+    /** The chunks index the text shown by this editor. */
     onGeometryChange?: ((view: EditorView, chunks: ReadonlyArray<Chunk>) => void) | undefined;
 }>) {
     if (rendered && getObjectTypedKeys(display).every((key) => rendered[key] === display[key])) {
@@ -610,7 +599,12 @@ export function remountChangedDiffEditor({
         : rendered?.newContent === display.newContent
           ? rendered.newText
           : Text.of(display.newContent.split('\n'));
-    const chunks = isUnchanged ? [] : Chunk.build(oldText, newText, diffConfig);
+    const chunks =
+        rendered?.oldText === oldText && rendered.newText === newText
+            ? rendered.chunks
+            : isUnchanged
+              ? []
+              : Chunk.build(oldText, newText, diffConfig);
     rendered?.editor?.destroy();
     parent.replaceChildren();
     return {

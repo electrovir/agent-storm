@@ -11,7 +11,7 @@ import {defaultFileIcon, fileIconsByExtension, fileIconsByName} from './file-ico
  */
 export function toFileIconUrl(path: string): string {
     const fileName = path.slice(path.lastIndexOf('/') + 1).toLowerCase();
-    const byName = fileIconsByName[fileName];
+    const byName = Object.hasOwn(fileIconsByName, fileName) ? fileIconsByName[fileName] : undefined;
     if (byName) {
         return `/file-icons/${byName}`;
     }
@@ -22,7 +22,10 @@ export function toFileIconUrl(path: string): string {
         dotIndex !== -1;
         dotIndex = fileName.indexOf('.', dotIndex + 1)
     ) {
-        const byExtension = fileIconsByExtension[fileName.slice(dotIndex + 1)];
+        const extension = fileName.slice(dotIndex + 1);
+        const byExtension = Object.hasOwn(fileIconsByExtension, extension)
+            ? fileIconsByExtension[extension]
+            : undefined;
         if (byExtension) {
             return `/file-icons/${byExtension}`;
         }

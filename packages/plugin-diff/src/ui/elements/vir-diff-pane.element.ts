@@ -31,8 +31,8 @@ import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {
     filterStatusByPath,
     findSelected,
+    hasDiffFiles,
     statusFilesKeys,
-    toMenuGroups,
 } from '../../util/diff-status.js';
 import {toDisplayedOldContent} from './diff-editor.js';
 import {createDiffPaneComments, getReviewCommentLookup} from './diff-pane-comments.js';
@@ -298,7 +298,7 @@ export const VirDiffPane = defineAppElement<{
 
         const content = state.fileRead?.content;
         const selectedPath = selected?.file.path;
-        const hasFiles = toMenuGroups(state.status).length > 0;
+        const hasFiles = hasDiffFiles(state.status);
         const hasAiExplanations =
             !!inputs.enableComments && getObjectTypedKeys(state.fileExplanations).length > 0;
         const shownExplanations =
@@ -358,7 +358,8 @@ export const VirDiffPane = defineAppElement<{
                       isDark: state.isDark,
                       isMobile,
                       reviewComments: state.reviewComments,
-                      commentDraft: state.commentDraft,
+                      commentingPath: state.commentDraft?.path,
+                      commentingLine: state.commentDraft?.line,
                       renderCodeView: inputs.renderCodeView,
                       fileExplanations: shownExplanations,
                   })}

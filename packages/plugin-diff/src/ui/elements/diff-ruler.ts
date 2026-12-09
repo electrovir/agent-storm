@@ -32,9 +32,12 @@ const minRulerMarkPercent = 0.8;
  */
 export function toRulerMarks(view: EditorView, chunks: ReadonlyArray<Chunk>) {
     const totalHeight = Math.max(1, view.contentHeight);
+    const documentLength = view.state.doc.length;
     return chunks.map((chunk) => {
-        const start = view.lineBlockAt(Math.min(chunk.fromB, view.state.doc.length));
-        const end = view.lineBlockAt(Math.min(chunk.toB, view.state.doc.length));
+        const startPosition = Math.min(chunk.fromB, documentLength);
+        const endPosition = Math.min(chunk.toB, documentLength);
+        const start = view.lineBlockAt(startPosition);
+        const end = startPosition === endPosition ? start : view.lineBlockAt(endPosition);
         return {
             topPercent: (start.top / totalHeight) * 100,
             heightPercent: Math.max(

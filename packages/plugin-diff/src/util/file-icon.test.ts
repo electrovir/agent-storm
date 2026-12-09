@@ -44,4 +44,17 @@ describe(toFileIconUrl.name, () => {
             ],
         );
     });
+
+    it('uses the default for inherited file names and extensions', () => {
+        const paths = [
+            'src/constructor',
+            'src/__proto__',
+            'report.constructor',
+            'report.__proto__',
+        ];
+        assert.deepEquals(
+            paths.map(toFileIconUrl),
+            paths.map(() => iconUrl(defaultFileIcon)),
+        );
+    });
 });

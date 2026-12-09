@@ -2,7 +2,8 @@
 
 import {GitDiffSide, GitFileChange} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {mapObjectValuesSync} from '@augment-vir/common';
+import {css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LucideFileIcon,
@@ -31,6 +32,16 @@ export const stageActionLabels: Readonly<Record<GitDiffSide, string | undefined>
     [GitDiffSide.Unstaged]: 'Stage',
     [GitDiffSide.PullRequest]: undefined,
 };
+
+const stageButtons = mapObjectValuesSync(stageActionLabels, (_side, text) => {
+    return text
+        ? ViraButton.assign({
+              text,
+              buttonSize: ViraSize.Small,
+              color: ViraColorVariant.Neutral,
+          })
+        : undefined;
+});
 
 /**
  * The grey bar over a file's diff: its name and line counts, and its stage button. Hovering the
@@ -148,63 +159,72 @@ export const VirDiffFileHeader = defineAppElement<
         }
     `,
     render({inputs, dispatch, events}) {
-        const stageLabel = stageActionLabels[inputs.side];
+        const stageButton = stageButtons[inputs.side];
         const isDeleted = inputs.change === GitFileChange.Deleted;
-        const fileIconTemplate = html`
-            <img class="file-icon" src=${toFileIconUrl(inputs.path)} alt="" />
-        `;
+        const fileLabelTemplate = guard(
+            [
+                inputs.path,
+                isDeleted,
+            ],
+            () => {
+                const fileIconTemplate = html`
+                    <img class="file-icon" src=${toFileIconUrl(inputs.path)} alt="" />
+                `;
+                return html`
+                    <span class="file-label">
+                        ${isDeleted
+                            ? fileIconTemplate
+                            : html`
+                                  <button
+                                      type="button"
+                                      class="open-file"
+                                      ${tooltip('Open in Files tab')}
+                                      ${listen('click', () => {
+                                          dispatch(
+                                              new events.openFile({
+                                                  detail: inputs.path,
+                                              }),
+                                          );
+                                      })}
+                                  >
+                                      ${fileIconTemplate}
+                                      <${ViraIcon.assign({
+                                          icon: openFileIcon,
+                                      })}
+                                          class="open-file-icon"
+                                      ></${ViraIcon}>
+                                  </button>
+                              `}
+                        <span class="file-path" ?data-deleted=${isDeleted} ${tooltip(inputs.path)}>
+                            ${inputs.path}
+                        </span>
+                    </span>
+                `;
+            },
+        );
 
         return html`
             <div class="file-name">
-                <span class="file-label">
-                    ${isDeleted
-                        ? fileIconTemplate
-                        : html`
-                              <button
-                                  type="button"
-                                  class="open-file"
-                                  ${tooltip('Open in Files tab')}
-                                  ${listen('click', () => {
-                                      dispatch(
-                                          new events.openFile({
-                                              detail: inputs.path,
-                                          }),
-                                      );
-                                  })}
-                              >
-                                  ${fileIconTemplate}
-                                  <${ViraIcon.assign({
-                                      icon: openFileIcon,
-                                  })}
-                                      class="open-file-icon"
-                                  ></${ViraIcon}>
-                              </button>
-                          `}
-                    <span class="file-path" ?data-deleted=${isDeleted} ${tooltip(inputs.path)}>
-                        ${inputs.path}
-                    </span>
-                </span>
+                ${fileLabelTemplate}
                 <span class="file-stats">
                     <span class="insertions">+${inputs.insertions}</span>
                     <span class="deletions">−${inputs.deletions}</span>
                 </span>
             </div>
-            ${stageLabel
-                ? html`
-                      <${ViraButton.assign({
-                          text: stageLabel,
-                          buttonSize: ViraSize.Small,
-                          color: ViraColorVariant.Neutral,
-                      })}
-                          ${listen('click', () => {
-                              dispatch(
-                                  new events.stageFile({
-                                      detail: undefined,
-                                  }),
-                              );
-                          })}
-                      ></${ViraButton}>
-                  `
+            ${stageButton
+                ? guard([stageButton], () => {
+                      return html`
+                          <${stageButton}
+                              ${listen('click', () => {
+                                  dispatch(
+                                      new events.stageFile({
+                                          detail: undefined,
+                                      }),
+                                  );
+                              })}
+                          ></${ViraButton}>
+                      `;
+                  })
                 : nothing}
         `;
     },

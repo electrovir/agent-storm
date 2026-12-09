@@ -3,28 +3,38 @@ import {HighlightStyle, syntaxHighlighting, type LanguageSupport} from '@codemir
 import {type Extension} from '@codemirror/state';
 import {tags} from '@lezer/highlight';
 
+async function loadJavaScript() {
+    return (await import('@codemirror/lang-javascript')).javascript();
+}
+
+async function loadTypeScript() {
+    return (await import('@codemirror/lang-javascript')).javascript({
+        typescript: true,
+    });
+}
+
+async function loadCss() {
+    return (await import('@codemirror/lang-css')).css();
+}
+
+async function loadHtml() {
+    return (await import('@codemirror/lang-html')).html();
+}
+
+async function loadYaml() {
+    return (await import('@codemirror/lang-yaml')).yaml();
+}
+
 /**
- * File extension (with its leading dot) to the grammar that colors it. Every entry is a dynamic
- * `import()` so a repo of TypeScript never downloads the Python or Markdown grammar — each one is a
- * few tens of kilobytes, and shipping them all up front would undo the size win that motivated
- * dropping the embedded editor.
+ * File extension (with its leading dot) to its grammar. Each loader imports its grammar on demand
+ * to keep the initial editor bundle small.
  */
 const languageLoaders: Readonly<Record<string, () => Promise<LanguageSupport>>> = {
-    async '.cjs'() {
-        return (await import('@codemirror/lang-javascript')).javascript();
-    },
-    async '.css'() {
-        return (await import('@codemirror/lang-css')).css();
-    },
-    async '.htm'() {
-        return (await import('@codemirror/lang-html')).html();
-    },
-    async '.html'() {
-        return (await import('@codemirror/lang-html')).html();
-    },
-    async '.js'() {
-        return (await import('@codemirror/lang-javascript')).javascript();
-    },
+    '.cjs': loadJavaScript,
+    '.css': loadCss,
+    '.htm': loadHtml,
+    '.html': loadHtml,
+    '.js': loadJavaScript,
     async '.json'() {
         return (await import('@codemirror/lang-json')).json();
     },
@@ -36,14 +46,8 @@ const languageLoaders: Readonly<Record<string, () => Promise<LanguageSupport>>> 
     async '.md'() {
         return (await import('@codemirror/lang-markdown')).markdown();
     },
-    async '.mjs'() {
-        return (await import('@codemirror/lang-javascript')).javascript();
-    },
-    async '.mts'() {
-        return (await import('@codemirror/lang-javascript')).javascript({
-            typescript: true,
-        });
-    },
+    '.mjs': loadJavaScript,
+    '.mts': loadTypeScript,
     /** Local, so this one is a plain resolve rather than a network fetch. */
     async '.prisma'() {
         return (await import('./prisma-language.js')).prismaLanguageSupport;
@@ -51,26 +55,16 @@ const languageLoaders: Readonly<Record<string, () => Promise<LanguageSupport>>> 
     async '.py'() {
         return (await import('@codemirror/lang-python')).python();
     },
-    async '.scss'() {
-        return (await import('@codemirror/lang-css')).css();
-    },
-    async '.ts'() {
-        return (await import('@codemirror/lang-javascript')).javascript({
-            typescript: true,
-        });
-    },
+    '.scss': loadCss,
+    '.ts': loadTypeScript,
     async '.tsx'() {
         return (await import('@codemirror/lang-javascript')).javascript({
             jsx: true,
             typescript: true,
         });
     },
-    async '.yaml'() {
-        return (await import('@codemirror/lang-yaml')).yaml();
-    },
-    async '.yml'() {
-        return (await import('@codemirror/lang-yaml')).yaml();
-    },
+    '.yaml': loadYaml,
+    '.yml': loadYaml,
 };
 
 /**
@@ -241,22 +235,25 @@ const plainSyntaxExtensions: ReadonlyArray<Extension> = [
         fallback: true,
     }),
 ];
-const syntaxByFileExtension = new Map<string, Promise<ReadonlyArray<Extension>>>();
+const plainSyntax = Promise.resolve(plainSyntaxExtensions);
+const syntaxByLoader = new WeakMap<
+    (typeof languageLoaders)[string],
+    Promise<ReadonlyArray<Extension>>
+>();
 
 /**
  * Editor extensions that color one file's contents. An unrecognized extension still gets the
  * highlight style, which is harmless — with no grammar to produce tokens it simply colors nothing,
  * and the file renders as plain text rather than as an error.
  */
-export async function loadSyntaxExtensions(path: string) {
-    const extension = extractExtension(path).extension.toLowerCase();
-    const cached = syntaxByFileExtension.get(extension);
-    if (cached) {
-        return await cached;
-    }
-    const loadLanguage = languageLoaders[extension];
+export function loadSyntaxExtensions(path: string) {
+    const loadLanguage = languageLoaders[extractExtension(path).extension.toLowerCase()];
     if (!loadLanguage) {
-        return plainSyntaxExtensions;
+        return plainSyntax;
+    }
+    const cached = syntaxByLoader.get(loadLanguage);
+    if (cached) {
+        return cached;
     }
     const loading = loadLanguage().then(
         (support) => {
@@ -266,10 +263,10 @@ export async function loadSyntaxExtensions(path: string) {
             ];
         },
         () => {
-            syntaxByFileExtension.delete(extension);
+            syntaxByLoader.delete(loadLanguage);
             return plainSyntaxExtensions;
         },
     );
-    syntaxByFileExtension.set(extension, loading);
-    return await loading;
+    syntaxByLoader.set(loadLanguage, loading);
+    return loading;
 }

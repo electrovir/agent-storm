@@ -1,7 +1,6 @@
 // cspell:words meslo menlo
 
-import {GitDiffSide, GitFileChange} from '@agent-storm/common';
-import {extractExtension} from '@augment-vir/common';
+import {GitDiffSide, GitFileChange, splitFilePath} from '@agent-storm/common';
 import {css, html, type CSSResult} from 'element-vir';
 import {LucideFileStackIcon, createSizedIcon, viraThemeByKeys} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
@@ -37,12 +36,6 @@ export const sideLabels: Readonly<Record<GitDiffSide, string>> = {
     [GitDiffSide.PullRequest]: 'Pull request',
 };
 
-/** A path's final segment. */
-export function basename(path: string) {
-    const parts = extractExtension(path);
-    return `${parts.basename}${parts.extension}`;
-}
-
 export function reviewButtonTitle({
     side,
     reviewSide,
@@ -61,12 +54,13 @@ export function reviewButtonTitle({
  * {@link fileRowStyles}.
  */
 export function fileRowContents(file: Readonly<GitDiffFile>) {
+    const pathParts = splitFilePath(file.path);
     return html`
         <img class="file-icon" src=${toFileIconUrl(file.path)} alt="" />
         <span class="file-basename" ?data-deleted=${file.change === GitFileChange.Deleted}>
-            ${basename(file.path)}
+            ${pathParts.name}
         </span>
-        <span class="file-folder">${extractExtension(file.path).dirname.replace(/\/$/, '')}</span>
+        <span class="file-folder">${pathParts.folder}</span>
     `;
 }
 

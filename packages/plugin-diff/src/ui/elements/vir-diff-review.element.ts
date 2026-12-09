@@ -1,6 +1,7 @@
 import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, html, repeat} from 'element-vir';
+import {getOrSetFromMap} from '@augment-vir/common';
+import {css, html, keyed, repeat} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
@@ -9,7 +10,7 @@ import {getReviewCommentLookup} from './diff-pane-comments.js';
 import {probeScrollJumps} from './diff-scroll-probe.js';
 import {VirDiffReviewFile} from './vir-diff-review-file.element.js';
 
-const fileKeys = new WeakMap<Readonly<GitDiffFile>, Readonly<{scope: string; key: string}>>();
+const fileKeys = new WeakMap<Readonly<GitDiffFile>, string>();
 
 type PendingStageScroll = Readonly<{
     stagedPath: string;
@@ -42,12 +43,8 @@ export const VirDiffReview = defineAppElement<{
     reviewComments: ReadonlyArray<ReviewComment>;
     enableComments: boolean;
     /** Where the open comment composer is writing, if anywhere. */
-    commentDraft:
-        | Readonly<{
-              path: string;
-              line: number;
-          }>
-        | undefined;
+    commentingPath: string | undefined;
+    commentingLine: number | undefined;
     /** Draws each file's diff instead of the built-in CodeMirror view. */
     renderCodeView?: RenderDiffCodeView | undefined;
     /**
@@ -174,55 +171,46 @@ export const VirDiffReview = defineAppElement<{
             inputs.baseCommit,
             inputs.headCommit,
         ]);
-        return html`
-            ${repeat(
-                inputs.files,
-                (file) => {
-                    const cached = fileKeys.get(file);
-                    if (cached?.scope === scope) {
-                        return cached.key;
-                    }
-                    const key = JSON.stringify([
-                        scope,
+        const rows = repeat(
+            inputs.files,
+            (file) => {
+                return getOrSetFromMap(fileKeys, file, () => {
+                    return JSON.stringify([
                         file.path,
                         file.oldPath,
                     ]);
-                    fileKeys.set(file, {
-                        scope,
-                        key,
-                    });
-                    return key;
-                },
-                (file) => {
-                    return html`
-                        <${VirDiffReviewFile.assign({
-                            folder: inputs.folder,
-                            side: inputs.side,
-                            baseCommit: inputs.baseCommit,
-                            headCommit: inputs.headCommit,
-                            file,
-                            scrollRoot: host,
-                            hideWhitespace: inputs.hideWhitespace,
-                            unified: inputs.unified,
-                            collapseUnchanged: inputs.collapseUnchanged,
-                            softWrap: inputs.softWrap,
-                            isDark: inputs.isDark,
-                            isMobile: inputs.isMobile,
-                            enableComments: inputs.enableComments,
-                            reviewComments: findFileComments(file.path),
-                            commentingLine:
-                                inputs.commentDraft?.path === file.path
-                                    ? inputs.commentDraft.line
-                                    : undefined,
-                            renderCodeView: inputs.renderCodeView,
-                            isExplanationShown: !!inputs.fileExplanations,
-                            explanation: inputs.fileExplanations?.[file.path],
-                        })}
-                            data-path=${file.path}
-                        ></${VirDiffReviewFile}>
-                    `;
-                },
-            )}
+                });
+            },
+            (file) => {
+                return html`
+                    <${VirDiffReviewFile.assign({
+                        folder: inputs.folder,
+                        side: inputs.side,
+                        baseCommit: inputs.baseCommit,
+                        headCommit: inputs.headCommit,
+                        file,
+                        scrollRoot: host,
+                        hideWhitespace: inputs.hideWhitespace,
+                        unified: inputs.unified,
+                        collapseUnchanged: inputs.collapseUnchanged,
+                        softWrap: inputs.softWrap,
+                        isDark: inputs.isDark,
+                        isMobile: inputs.isMobile,
+                        enableComments: inputs.enableComments,
+                        reviewComments: findFileComments(file.path),
+                        commentingLine:
+                            inputs.commentingPath === file.path ? inputs.commentingLine : undefined,
+                        renderCodeView: inputs.renderCodeView,
+                        isExplanationShown: !!inputs.fileExplanations,
+                        explanation: inputs.fileExplanations?.[file.path],
+                    })}
+                        data-path=${file.path}
+                    ></${VirDiffReviewFile}>
+                `;
+            },
+        );
+        return html`
+            ${keyed(scope, rows)}
         `;
     },
 });

@@ -4,7 +4,16 @@ import {check} from '@augment-vir/assert';
 import {clamp} from '@augment-vir/common';
 import {type Text} from '@codemirror/state';
 import {EditorView} from '@codemirror/view';
-import {asyncProp, css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
+import {
+    asyncProp,
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    listen,
+    nothing,
+    onDomCreated,
+} from 'element-vir';
 import {tooltip, viraThemeByKeys} from 'vira';
 import {type GitDiffFileContents} from '../../diff-api.js';
 import {loadSyntaxExtensions} from '../../util/diff-syntax.js';
@@ -392,33 +401,35 @@ export const VirDiffCodeView = defineAppElement<{
 
         const rulerTemplate =
             state.rulerMarks.length && content && !content.tooLargeOrBinary && !content.isImage
-                ? html`
-                      <div class="ruler">
-                          ${state.rulerMarks.map((mark, index) => {
-                              return html`
-                                  <button
-                                      type="button"
-                                      class="ruler-mark"
-                                      ${tooltip(`Jump to change ${index + 1}`)}
-                                      style=${css`
-                                          top: ${mark.topPercent}%;
-                                          height: ${mark.heightPercent}%;
-                                          background: ${mark.color};
-                                      `}
-                                      ${listen('click', () => {
-                                          if (scrollToChunk(index)) {
-                                              dispatch(
-                                                  new events.chunkActivate({
-                                                      detail: index,
-                                                  }),
-                                              );
-                                          }
-                                      })}
-                                  ></button>
-                              `;
-                          })}
-                      </div>
-                  `
+                ? guard([state.rulerMarks], () => {
+                      return html`
+                          <div class="ruler">
+                              ${state.rulerMarks.map((mark, index) => {
+                                  return html`
+                                      <button
+                                          type="button"
+                                          class="ruler-mark"
+                                          ${tooltip(`Jump to change ${index + 1}`)}
+                                          style=${css`
+                                              top: ${mark.topPercent}%;
+                                              height: ${mark.heightPercent}%;
+                                              background: ${mark.color};
+                                          `}
+                                          ${listen('click', () => {
+                                              if (scrollToChunk(index)) {
+                                                  dispatch(
+                                                      new events.chunkActivate({
+                                                          detail: index,
+                                                      }),
+                                                  );
+                                              }
+                                          })}
+                                      ></button>
+                                  `;
+                              })}
+                          </div>
+                      `;
+                  })
                 : nothing;
 
         return html`

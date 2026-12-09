@@ -1,12 +1,11 @@
 import {
     GitFileChange,
-    toAncestorPaths,
+    splitFilePath,
     type PluginCallRequest,
     type PluginCallResponse,
 } from '@agent-storm/common';
 import {defineAppElement, VirSidebarSearch} from '@agent-storm/core/frontend';
 import {
-    basename,
     changeBadgeColors,
     changeBadges,
     fileRowStyles,
@@ -289,7 +288,7 @@ export const VirFilesTree = defineAppElement<{
             } else if (results.paths.length) {
                 return html`
                     ${results.paths.map((path) => {
-                        const folderPath = toAncestorPaths(path).at(-1);
+                        const pathParts = splitFilePath(path);
                         return html`
                             <button
                                 type="button"
@@ -302,10 +301,10 @@ export const VirFilesTree = defineAppElement<{
                                 })}
                             >
                                 <img class="file-icon" src=${toFileIconUrl(path)} alt="" />
-                                <span class="file-basename">${basename(path)}</span>
-                                ${folderPath
+                                <span class="file-basename">${pathParts.name}</span>
+                                ${pathParts.folder
                                     ? html`
-                                          <span class="result-folder">${folderPath}</span>
+                                          <span class="result-folder">${pathParts.folder}</span>
                                       `
                                     : nothing}
                             </button>
