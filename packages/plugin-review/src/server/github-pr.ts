@@ -19,8 +19,14 @@ import {
 } from '@agent-storm/common';
 import {type RepoSlug} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
-import {chunkArray, DeferredPromise, getObjectTypedEntries, wrapInTry} from '@augment-vir/common';
-import {normalizePath, runGh} from 'agent-storm-util';
+import {
+    chunkArray,
+    DeferredPromise,
+    extractErrorMessage,
+    getObjectTypedEntries,
+    wrapInTry,
+} from '@augment-vir/common';
+import {extractCommandStderr, looksRateLimited, normalizePath, runGh} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {
     assertWrapValidShape,
@@ -273,6 +279,16 @@ const graphqlResponseShape = defineShape({
     ]),
 });
 
+/** Whether `error` is GitHub rejecting a request for going over its rate limits. */
+export function isGitHubRateLimitError(error: unknown) {
+    return looksRateLimited(
+        [
+            extractErrorMessage(error),
+            extractCommandStderr(error),
+        ].join('\n'),
+    );
+}
+
 /**
  * Run one GraphQL document through `gh api graphql` and hand back its `data`, for the caller to
  * validate against the shape of what it asked for. Variables go through `-f` (always strings),
@@ -318,7 +334,10 @@ export async function runGraphql(query: string, variables: Readonly<Record<strin
     }
     const errorMessage = parsed.errors?.map((error) => error.message).join('; ');
     if (errorMessage) {
-        throw new Error(`GitHub rejected the request: ${errorMessage}`);
+        /** `isGitHubRateLimitError` finds a rate limit in the error's `stderr`. */
+        throw Object.assign(new Error(`GitHub rejected the request: ${errorMessage}`), {
+            stderr: result.stderr,
+        });
     } else if (result.exitCode === 0) {
         return parsed.data;
     } else {

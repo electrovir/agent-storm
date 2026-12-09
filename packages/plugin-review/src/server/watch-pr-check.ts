@@ -40,6 +40,7 @@ import {
 } from 'object-shape-tester';
 import {
     findOwnPr,
+    isGitHubRateLimitError,
     prStatusFields,
     rawPrStatusFields,
     runGraphql,
@@ -86,6 +87,11 @@ const rawRequestedReviewerShape = defineShape(
     }),
 );
 
+export enum RawReviewRequestEventType {
+    Requested = 'ReviewRequestedEvent',
+    Removed = 'ReviewRequestRemovedEvent',
+}
+
 /**
  * A PR in the flattened form `gh pr view --json` prints, which is what {@link classifyPrCheck}
  * reads.
@@ -126,10 +132,27 @@ const rawPrViewFields = {
             commit: nullableShape({
                 oid: '',
             }),
+            body: nullableShape(''),
+            comments: nullableShape({
+                nodes: [
+                    {
+                        body: '',
+                    },
+                ],
+            }),
         },
     ],
     reviewRequests: [
         rawRequestedReviewerShape,
+    ],
+    /** Oldest first. */
+    reviewRequestEvents: [
+        {
+            __typename: enumShape(RawReviewRequestEventType),
+            createdAt: '',
+            /** Empty for a team, or a reviewer who deleted their account. */
+            requestedReviewer: nullableShape(rawRequestedReviewerShape),
+        },
     ],
     statusCheckRollup: nullableShape([
         rawStatusCheckShape,
@@ -224,6 +247,9 @@ const rawWatchedPrFields = {
     },
     reviews: {
         nodes: rawPrViewFields.reviews,
+    },
+    reviewRequestEvents: {
+        nodes: rawPrViewFields.reviewRequestEvents,
     },
     reviewRequests: {
         totalCount: openPrNodeShape.default.reviewRequests.totalCount,
@@ -320,6 +346,11 @@ export enum ThreadStatus {
     HumanReplied = 'human-replied',
     /** The AI handed this thread to a human and nobody has answered yet. */
     AwaitingHuman = 'awaiting-human',
+    /**
+     * The AI left this thread for a human to resolve, such as a merge guard holding the PR until
+     * another one deploys, and nobody has answered yet.
+     */
+    LeftForHuman = 'left-for-human',
     NeedsViewerThumbsUp = 'needs-viewer-thumbs-up',
 }
 
@@ -345,6 +376,11 @@ const threadStatusRoles: Readonly<
         awaitsHumanAnswer: false,
     },
     [ThreadStatus.AwaitingHuman]: {
+        isWork: false,
+        awaitsViewerThumbsUp: false,
+        awaitsHumanAnswer: true,
+    },
+    [ThreadStatus.LeftForHuman]: {
         isWork: false,
         awaitsViewerThumbsUp: false,
         awaitsHumanAnswer: true,
@@ -461,10 +497,16 @@ export function classifyThread({
                 trustedBotLogins,
             })
         ) {
-            if (isAssigneeThread || reply.body.includes(leftForHumanMarker)) {
-                return hasHumanReply ? ThreadStatus.HumanReplied : ThreadStatus.AwaitingHuman;
+            const isLeftForHuman = reply.body.includes(leftForHumanMarker);
+            if (hasHumanReply && (isAssigneeThread || isLeftForHuman)) {
+                return ThreadStatus.HumanReplied;
+            } else if (isLeftForHuman) {
+                return ThreadStatus.LeftForHuman;
+            } else if (isAssigneeThread) {
+                return ThreadStatus.AwaitingHuman;
+            } else {
+                break;
             }
-            break;
         }
         hasHumanReply ||= isHumanComment(reply);
     }
@@ -565,6 +607,52 @@ function groupChecksByWorkflow(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) 
         return checkStartedAt(statusCheck) > checkStartedAt(than);
     }
 
+    function indexRunningChecks(runningChecks: ReadonlyArray<Readonly<RawStatusCheck>>) {
+        const latestByName = new Map<string, Readonly<RawStatusCheck>>();
+        let highestRunId = -Infinity;
+        let latestStart = '';
+        let latestStartWithoutRunId = '';
+        runningChecks.forEach((statusCheck) => {
+            const startedAt = checkStartedAt(statusCheck);
+            latestStart = startedAt > latestStart ? startedAt : latestStart;
+            const runId = workflowRunId(statusCheck);
+            if (runId == undefined) {
+                latestStartWithoutRunId =
+                    startedAt > latestStartWithoutRunId ? startedAt : latestStartWithoutRunId;
+                return;
+            }
+            highestRunId = Math.max(highestRunId, runId);
+            const name = checkName(statusCheck);
+            const latest = latestByName.get(name);
+            if (
+                !latest ||
+                isNewerCheck({
+                    statusCheck,
+                    than: latest,
+                })
+            ) {
+                latestByName.set(name, statusCheck);
+            }
+        });
+        return function hasNewerRunningCheck(failed: Readonly<RawStatusCheck>) {
+            const runId = workflowRunId(failed);
+            const startedAt = checkStartedAt(failed);
+            if (runId == undefined) {
+                return latestStart > startedAt;
+            } else if (highestRunId > runId || latestStartWithoutRunId > startedAt) {
+                return true;
+            }
+            const latest = latestByName.get(checkName(failed));
+            return (
+                !!latest &&
+                isNewerCheck({
+                    statusCheck: latest,
+                    than: failed,
+                })
+            );
+        };
+    }
+
     const checksByWorkflow = new Map<
         string,
         {
@@ -608,7 +696,7 @@ function groupChecksByWorkflow(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) 
     });
     return {
         workflows: checksByWorkflow.values(),
-        isNewerCheck,
+        indexRunningChecks,
     };
 }
 
@@ -675,49 +763,46 @@ export function classifyPrCheck({
 }>) {
     const assignees = pr.assignees.map(toLogin).filter(check.isTruthy);
     const authorLogin = toLogin(pr.author);
-    const unresolvedThreads = threads
-        .filter((thread) => {
-            return (
-                !thread.isResolved &&
-                !thread.comments.nodes[0]?.body.includes(reviewRequestNoteMarker)
-            );
-        })
-        .map((thread) => {
-            const status = classifyThread({
-                thread,
-                assignees,
-                trustedBotLogins,
-            });
-            const participants = new Set<string>();
-            const humanReplyIds: string[] = [];
-            thread.comments.nodes.forEach((comment, index) => {
-                const login = toLogin(comment.author);
-                if (login) {
-                    participants.add(login);
-                }
-                if (index > 0 && isHumanComment(comment)) {
-                    humanReplyIds.push(comment.id);
-                }
-            });
-            return {
-                id: thread.id,
-                status,
-                openedBy: toLogin(thread.comments.nodes[0]?.author) || 'unknown',
-                participants: [...participants],
-                humanReplyIds,
-            };
-        });
+    const unresolvedThreads = [];
     const actionableThreadIds: string[] = [];
     const actionableHumanReplyIds: string[] = [];
     const openThreadAuthors = new Set<string>();
     let isAwaitingViewerThumbsUp = false;
     let isAwaitingHumanAnswer = false;
     let isAwaitingViewerThreadAnswer = false;
-    for (const {id, status, openedBy, humanReplyIds} of unresolvedThreads) {
+    for (const thread of threads) {
+        if (thread.isResolved || thread.comments.nodes[0]?.body.includes(reviewRequestNoteMarker)) {
+            continue;
+        }
+        const status = classifyThread({
+            thread,
+            assignees,
+            trustedBotLogins,
+        });
+        const participants = new Set<string>();
+        const humanReplyIds: string[] = [];
+        thread.comments.nodes.forEach((comment, index) => {
+            const login = toLogin(comment.author);
+            if (login) {
+                participants.add(login);
+            }
+            if (index > 0 && isHumanComment(comment)) {
+                humanReplyIds.push(comment.id);
+            }
+        });
+        const openedBy = toLogin(thread.comments.nodes[0]?.author) || 'unknown';
+        unresolvedThreads.push({
+            id: thread.id,
+            status,
+            openedBy,
+            participants: [...participants],
+            humanReplyIds,
+        });
+
         const roles = threadStatusRoles[status];
         openThreadAuthors.add(openedBy);
         if (roles.isWork) {
-            actionableThreadIds.push(id);
+            actionableThreadIds.push(thread.id);
             humanReplyIds.forEach((replyId) => {
                 actionableHumanReplyIds.push(replyId);
             });
@@ -737,8 +822,9 @@ export function classifyPrCheck({
     let pendingCount = 0;
     let gatingPendingCount = 0;
     let hasGatingFailure = false;
-    const {workflows, isNewerCheck} = groupChecksByWorkflow(pr.statusCheckRollup || []);
+    const {workflows, indexRunningChecks} = groupChecksByWorkflow(pr.statusCheckRollup || []);
     for (const {latestByName, runningChecks} of workflows) {
+        let hasNewerRunningCheck: ReturnType<typeof indexRunningChecks> | undefined;
         for (const [
             name,
             statusCheck,
@@ -755,15 +841,13 @@ export function classifyPrCheck({
              * run of the same workflow is still going, an older failure of a job it hasn't created
              * yet is stale.
              */
-            if (
-                isFailed(statusCheck) &&
-                !runningChecks.some((running) => {
-                    return isNewerCheck({
-                        statusCheck: running,
-                        than: statusCheck,
-                    });
-                })
-            ) {
+            if (isFailed(statusCheck)) {
+                if (runningChecks.length) {
+                    hasNewerRunningCheck ??= indexRunningChecks(runningChecks);
+                    if (hasNewerRunningCheck(statusCheck)) {
+                        continue;
+                    }
+                }
                 failingCheckNames.add(name);
             }
         }
@@ -777,8 +861,25 @@ export function classifyPrCheck({
         .map((request) => request.login || request.name || request.slug || '')
         .filter(check.isTruthy);
     const requestedReviewerNames = new Set(requestedReviewers);
-    const collaboratorReviews = pr.latestReviews.filter((review) => {
-        return collaboratorAssociations[review.authorAssociation];
+    const collaboratorLogins = new Set<string>();
+    let latestReviewAt = '';
+    const reviews = pr.latestReviews.map(({author, authorAssociation, state, submittedAt}) => {
+        const login = toLogin(author);
+        if (collaboratorAssociations[authorAssociation]) {
+            collaboratorLogins.add(login);
+            latestReviewAt = submittedAt > latestReviewAt ? submittedAt : latestReviewAt;
+        }
+        return {
+            login,
+            state,
+        };
+    });
+    const changeRequestsByLogin = new Map<string, boolean>();
+    pr.reviews.forEach((review) => {
+        const login = toLogin(review.author);
+        if (login && (supersedesChangeRequest[review.state] || !changeRequestsByLogin.has(login))) {
+            changeRequestsByLogin.set(login, review.state === RawReviewState.ChangesRequested);
+        }
     });
     /**
      * A changes-requested review whose threads are all resolved has been answered, so it belongs
@@ -787,24 +888,29 @@ export function classifyPrCheck({
     const viewerVerdict = pr.reviews.findLast((review) => {
         return (
             toLogin(review.author) === viewerLogin &&
-            [
-                RawReviewState.Approved,
-                RawReviewState.ChangesRequested,
-            ].includes(review.state)
+            (review.state === RawReviewState.Approved ||
+                review.state === RawReviewState.ChangesRequested)
         );
     });
-    const changeRequestsByLogin = new Map<string, boolean>();
-    pr.reviews.forEach(({author, state}) => {
-        const login = toLogin(author);
-        if (login && (supersedesChangeRequest[state] || !changeRequestsByLogin.has(login))) {
-            changeRequestsByLogin.set(login, state === RawReviewState.ChangesRequested);
-        }
+    /**
+     * A note or thread reply posted from the viewer's account through the AI files as a review by
+     * the viewer, so it is left out here.
+     */
+    const viewerReviewedAt = pr.reviews.reduce((latestAt, review) => {
+        return toLogin(review.author) === viewerLogin &&
+            review.submittedAt &&
+            review.submittedAt > latestAt &&
+            !isAiBody(review.body || review.comments?.nodes[0]?.body || '')
+            ? review.submittedAt
+            : latestAt;
+    }, '');
+    const viewerRequestEvent = pr.reviewRequestEvents.findLast((event) => {
+        return event.requestedReviewer?.login === viewerLogin;
     });
     /** Logins whose latest approval, change request, or dismissal is a change request. */
     const changesRequestedBy = [...changeRequestsByLogin.keys()].filter((login) => {
         return changeRequestsByLogin.get(login);
     });
-    const collaboratorLogins = new Set(collaboratorReviews.map((review) => toLogin(review.author)));
     /**
      * From `reviews` rather than `latestReviews`, where a later comment hides the change request,
      * such as a pass's reply posted from the viewer's account. The viewer is left out: GitHub drops
@@ -850,9 +956,6 @@ export function classifyPrCheck({
         ...baseNeeds,
         isBlockedWithNothingOpen && !isAwaitingRequestedReview && PrNeed.MergeBlocked,
     ].filter(check.isTruthy);
-    const latestReviewAt = collaboratorReviews.reduce((latestAt, {submittedAt}) => {
-        return submittedAt > latestAt ? submittedAt : latestAt;
-    }, '');
     const humanActivityAt = threads.reduce((latestAt, {comments}) => {
         return comments.nodes.reduce((latestCommentAt, comment) => {
             return comment.createdAt > latestCommentAt && isHumanComment(comment)
@@ -879,12 +982,7 @@ export function classifyPrCheck({
         mergeState,
         mergeable,
         isConflicted,
-        reviews: pr.latestReviews.map((review) => {
-            return {
-                login: toLogin(review.author),
-                state: review.state,
-            };
-        }),
+        reviews,
         requestedReviewers,
         unresolvedThreads,
         actionableThreadIds,
@@ -906,6 +1004,17 @@ export function classifyPrCheck({
         viewerVerdictAt: viewerVerdict?.submittedAt || '',
         /** The commit the viewer's latest approval or change request was on. */
         viewerVerdictSha: viewerVerdict?.commit?.oid || '',
+        /** ISO time of the viewer's latest review written by the viewer, empty when there is none. */
+        viewerReviewedAt,
+        /**
+         * The viewer's review is still requested, but GitHub no longer lists the request: any
+         * review by the viewer clears it, including a note posted from the viewer's account through
+         * the AI, and that leaves no removal event.
+         */
+        isViewerRequestDropped:
+            viewerRequestEvent?.__typename === RawReviewRequestEventType.Requested &&
+            viewerRequestEvent.createdAt > viewerReviewedAt &&
+            !requestedReviewerNames.has(viewerLogin),
         changesRequestedBy,
         /**
          * Every thread from the viewer's change request is resolved, and the head has moved past
@@ -998,7 +1107,8 @@ const watchedPrQuery = [
     '  author { __typename login }',
     '  assignees(first: 100) { nodes { login } }',
     '  latestReviews(first: 100) { nodes { author { login } authorAssociation state submittedAt } }',
-    '  reviews(last: 100) { nodes { author { login } state submittedAt commit { oid } } }',
+    '  reviews(last: 100) { nodes { author { login } state submittedAt commit { oid } body comments(first: 1) { nodes { body } } } }',
+    '  reviewRequestEvents: timelineItems(last: 100, itemTypes: [REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]) { nodes { __typename ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } ... on ReviewRequestRemovedEvent { createdAt requestedReviewer { ... on User { login } } } } }',
     '  reviewRequests(first: 100) { totalCount nodes { requestedReviewer { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { name slug } } } }',
     '}',
     'fragment WatchedOpenPr on PullRequest {',
@@ -1063,17 +1173,38 @@ async function* fetchCheckContextPages({
     }
 }
 
-const pendingCheckContextReads = new Map<
-    string,
-    Promise<Array<typeof rawCheckContextShape.runtimeType>>
->();
+function toStatusCheck({
+    name,
+    context,
+    checkSuite,
+    status,
+    conclusion,
+    state,
+    startedAt,
+    createdAt,
+    detailsUrl,
+}: Readonly<typeof rawCheckContextShape.runtimeType>) {
+    return {
+        name: name || '',
+        context: context || '',
+        workflowName: checkSuite?.workflowRun?.workflow.name || '',
+        status: status || '',
+        conclusion: conclusion || '',
+        state: state || '',
+        startedAt: startedAt || '',
+        createdAt: createdAt || '',
+        detailsUrl: detailsUrl || '',
+    } satisfies RawStatusCheck;
+}
+
+const pendingCheckContextReads = new Map<string, Promise<ReadonlyArray<RawStatusCheck>>>();
 
 async function readCheckContexts({
     state,
     ...params
 }: Readonly<Parameters<typeof fetchCheckContextPages>[0] & {state: RawCheckResult}>) {
     if (!params.page.pageInfo.hasNextPage) {
-        return params.page.nodes;
+        return params.page.nodes.map(toStatusCheck);
     }
     const key = createHash('sha256')
         .update(
@@ -1090,7 +1221,7 @@ async function readCheckContexts({
         return await pending;
     }
     const fetching = fromAsyncIterable(fetchCheckContextPages(params)).then((pages) => {
-        return pages.flat();
+        return pages.flat().map(toStatusCheck);
     });
     pendingCheckContextReads.set(key, fetching);
     try {
@@ -1121,8 +1252,7 @@ const checkContextCache = new Map<
         sha: string;
         state: RawCheckResult;
         firstPage: Readonly<typeof rawCheckContextPageShape.runtimeType>;
-        contexts: ReadonlyArray<typeof rawCheckContextShape.runtimeType>;
-        canReuseContexts: boolean;
+        contexts: ReadonlyArray<RawStatusCheck>;
     }
 >();
 
@@ -1267,8 +1397,8 @@ async function fetchBranchChangeKeys({
 
 /**
  * The {@link toBranchChangeKeys} key of `branch`, from one call shared with every branch of the same
- * repo checked recently. Empty when the branch has no open PR or the call failed, which the caller
- * treats as changed.
+ * repo checked recently. An empty result prompts a full PR check. Rate limits reject so Watch can
+ * pause before making another request.
  */
 export async function readBranchChangeKey({
     owner,
@@ -1344,13 +1474,16 @@ export async function readBranchChangeKey({
     });
     try {
         return (await batch.fetching)[batch.branchIndexes?.get(branch) ?? -1] || '';
-    } catch {
+    } catch (error) {
         const current = branchChangeCache.get(repoKey);
         if (current?.batch === batch) {
             branchChangeCache.set(repoKey, {
                 ...current,
                 batch: undefined,
             });
+        }
+        if (isGitHubRateLimitError(error)) {
+            throw error;
         }
         return '';
     }
@@ -1395,6 +1528,14 @@ export function findQueuedSuiteChecks(suites: ReadonlyArray<Readonly<RawCheckSui
     });
 }
 
+const pendingWatchedPrReads = new Map<
+    string,
+    Readonly<{
+        checkedAt: string;
+        response: Promise<typeof watchedPrResponseShape.runtimeType>;
+    }>
+>();
+
 /** The current GitHub login and the PR of `branch`. `prCheck` is undefined when there is no PR. */
 export async function fetchPrCheck({
     folder,
@@ -1407,19 +1548,28 @@ export async function fetchPrCheck({
     repoName: string;
     branch: string;
 }>) {
-    const checkedAt = toUtcIsoString(getNowInUtcTimezone());
-    const {repository, viewer} = assertWrapValidShape(
-        await runGraphql(watchedPrQuery, {
+    const fullRepoName = `${owner}/${repoName}`;
+    const branchKey = `${fullRepoName.toLowerCase()}>${branch}`;
+    const pending = pendingWatchedPrReads.get(branchKey);
+    const read = pending ?? {
+        checkedAt: toUtcIsoString(getNowInUtcTimezone()),
+        response: runGraphql(watchedPrQuery, {
             owner,
             repo: repoName,
             branch,
-        }),
-        watchedPrResponseShape,
-    );
+        })
+            .then((response) => assertWrapValidShape(response, watchedPrResponseShape))
+            .finally(() => {
+                pendingWatchedPrReads.delete(branchKey);
+            }),
+    };
+    if (!pending) {
+        pendingWatchedPrReads.set(branchKey, read);
+    }
+    const {repository, viewer} = await read.response;
     if (!viewer.login) {
         throw new Error('GitHub did not return the current account login.');
     }
-    const fullRepoName = `${owner}/${repoName}`;
     /** A branch reused for a new PR keeps its closed ones, so the open one wins. */
     const openPr = findOwnPr(repository?.open.nodes || [], fullRepoName);
     const closedPr = openPr ? undefined : findOwnPr(repository?.closed.nodes || [], fullRepoName);
@@ -1450,13 +1600,11 @@ export async function fetchPrCheck({
     });
     /** Watch stops for closed and merged PRs regardless of their check results. */
     const headCommit = pr.state === RawPrState.Open ? pr.commits.nodes[0]?.commit : undefined;
-    const checkContextCacheKey = `${fullRepoName.toLowerCase()}>${branch}`;
-    const cachedCheckContexts = checkContextCache.get(checkContextCacheKey);
+    const cachedCheckContexts = checkContextCache.get(branchKey);
     const checkContexts = headCommit?.statusCheckRollup
         ? headCommit.statusCheckRollup.contexts.pageInfo.hasNextPage &&
           cachedCheckContexts?.sha === headCommit.oid &&
           cachedCheckContexts.state === headCommit.statusCheckRollup.state &&
-          cachedCheckContexts.canReuseContexts &&
           check.deepEquals(cachedCheckContexts.firstPage, headCommit.statusCheckRollup.contexts)
             ? cachedCheckContexts.contexts
             : await readCheckContexts({
@@ -1468,22 +1616,29 @@ export async function fetchPrCheck({
               })
         : [];
     if (headCommit?.statusCheckRollup && checkContexts !== cachedCheckContexts?.contexts) {
-        checkContextCache.set(checkContextCacheKey, {
-            sha: headCommit.oid,
-            state: headCommit.statusCheckRollup.state,
-            firstPage: headCommit.statusCheckRollup.contexts,
-            contexts: checkContexts,
-            /**
-             * A `FAILURE` rollup holds while other checks still run, and their finishing changes
-             * neither the state nor the count.
-             */
-            canReuseContexts:
-                headCommit.statusCheckRollup.contexts.pageInfo.hasNextPage &&
-                finishedRollupStates.includes(headCommit.statusCheckRollup.state) &&
-                !checkContexts.some(({status, state}) => {
-                    return isStatusRunning(status || '') || state === RawCheckResult.Pending;
-                }),
-        });
+        /**
+         * A `FAILURE` rollup holds while other checks still run, and their finishing changes
+         * neither the state nor the count.
+         */
+        if (
+            headCommit.statusCheckRollup.contexts.pageInfo.hasNextPage &&
+            finishedRollupStates.includes(headCommit.statusCheckRollup.state) &&
+            !checkContexts.some(({status, state}) => {
+                return isStatusRunning(status) || state === RawCheckResult.Pending;
+            })
+        ) {
+            checkContextCache.set(branchKey, {
+                sha: headCommit.oid,
+                state: headCommit.statusCheckRollup.state,
+                firstPage: headCommit.statusCheckRollup.contexts,
+                contexts: checkContexts,
+            });
+        } else if (
+            cachedCheckContexts &&
+            checkContextCache.get(branchKey) === cachedCheckContexts
+        ) {
+            checkContextCache.delete(branchKey);
+        }
     }
     const [
         settings,
@@ -1509,23 +1664,12 @@ export async function fetchPrCheck({
             assignees: pr.assignees.nodes,
             latestReviews: pr.latestReviews.nodes,
             reviews: pr.reviews.nodes,
+            reviewRequestEvents: pr.reviewRequestEvents.nodes,
             reviewRequests: pr.reviewRequests.nodes
                 .map((request) => request.requestedReviewer)
                 .filter(check.isTruthy),
             statusCheckRollup: [
-                ...checkContexts.map((checkContext): RawStatusCheck => {
-                    return {
-                        name: checkContext.name || '',
-                        context: checkContext.context || '',
-                        workflowName: checkContext.checkSuite?.workflowRun?.workflow.name || '',
-                        status: checkContext.status || '',
-                        conclusion: checkContext.conclusion || '',
-                        state: checkContext.state || '',
-                        startedAt: checkContext.startedAt || '',
-                        createdAt: checkContext.createdAt || '',
-                        detailsUrl: checkContext.detailsUrl || '',
-                    };
-                }),
+                ...checkContexts,
                 /**
                  * A rerun can sit queued for days without creating a job, which leaves it out of
                  * the rollup, so it counts as pending here until the stuck-checks pass clears it.
@@ -1537,7 +1681,7 @@ export async function fetchPrCheck({
         },
         threads: pr.reviewThreads.nodes,
         viewerLogin: viewer.login,
-        checkedAt,
+        checkedAt: read.checkedAt,
         trustedBotLogins: [
             ...settings.forges[ForgeType.Github].trustedBotLogins,
             ...folderSettings.flatMap(({forges}) => {

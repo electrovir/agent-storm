@@ -24,7 +24,7 @@ If one is in progress, skip every other section and do this instead:
 
 ## Find the base
 
-1. The base is the PR's base branch: `gh pr view --json baseRefName --jq .baseRefName`. With no PR, it is the repo's default branch: `gh repo view --json defaultBranchRef --jq .defaultBranchRef.name`.
+1. The base is the PR's base branch: `gh pr view --json baseRefName --jq .baseRefName`.
 2. A base other than the default branch means a stacked PR: this branch carries copies of its parent branch's commits. Re-implementing would sweep the parent's commits in as this branch's own, so move it instead:
     1. Find the parent's old tip with `git merge-base --fork-point <base> HEAD`. It reads the branch's reflog to find where this branch forked off the parent before the parent was rewritten. If it prints nothing, stop and report it rather than guessing: guessing too low replays the parent's old commits on top of their new copies.
     2. Run `git rebase --onto <base> <that sha>`, finishing any conflict per the section above. Use the local `<base>` branch, since worktrees share local branches and it may hold a parent rewrite that is not pushed yet. Fall back to `origin/<base>` when there is no local branch, or when `origin/<base>` is ahead of it.
@@ -66,7 +66,7 @@ When the lockfile differs from the old base, reinstall dependencies with the loc
 Work through the commits oldest first, so each lands on top of the ones before it. For each:
 
 1. Re-implement `commit-N.patch` on the new base: read the affected files in their new state and make the same logical change, adapting to renamed symbols, moved files, and changed APIs. When the base already contains an equivalent change, skip that part and note it. Never blindly `git apply` the patch. For a large, self-contained change, `git apply --3way "$SCRATCH_DIR/commit-N.patch"` is an acceptable starting point, as long as you inspect every hunk and resolve rejects by hand.
-2. With the last commit, also reapply `staged.patch` and `unstaged.patch`.
+2. After committing the last one, reapply `staged.patch` and `unstaged.patch` and leave them uncommitted: watch mode never commits changes it did not make.
 3. If the commit added a migration whose file or directory name starts with a timestamp, rename it so it sorts after every migration on the new base. Use the repo's migration tooling when it has a rename or re-timestamp command. Never rename a migration the base already has.
 4. Format the files it touched with the repo's formatter.
 5. Commit it with the original message, byte for byte:

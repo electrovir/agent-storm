@@ -22,6 +22,7 @@ import {
     hasNewPrWork,
     leftForHumanMarker,
     PrNeed,
+    RawReviewRequestEventType,
     reviewRequestNoteMarker,
     ThreadStatus,
     toBranchChangeKeys,
@@ -55,6 +56,7 @@ const baseRawPr: RawPrView = {
     latestReviews: [],
     reviews: [],
     reviewRequests: [],
+    reviewRequestEvents: [],
     statusCheckRollup: [],
 };
 
@@ -344,6 +346,46 @@ describe(classifyPrCheck.name, () => {
                     PrNeed.Tests,
                 ],
             },
+        );
+    });
+
+    it('compares start times when a running job has no run ID', () => {
+        const failure = {
+            workflowName: 'CI',
+            conclusion: RawCheckResult.Failure,
+            detailsUrl: 'https://github.com/owner/name/actions/runs/300/job/3000',
+        };
+        assert.deepEquals(
+            classifyPrCheck({
+                trustedBotLogins: [],
+                pr: {
+                    ...baseRawPr,
+                    statusCheckRollup: [
+                        {
+                            ...failure,
+                            name: 'lint',
+                            startedAt: '2026-10-01T00:00:00Z',
+                        },
+                        {
+                            ...failure,
+                            name: 'test',
+                            startedAt: '2026-10-01T00:02:00Z',
+                        },
+                        {
+                            name: 'build',
+                            workflowName: 'CI',
+                            status: RawCheckStatus.InProgress,
+                            createdAt: '2026-10-01T00:01:00Z',
+                        },
+                    ],
+                },
+                threads: [],
+                viewerLogin: 'viewer',
+                checkedAt: '2026-10-31T00:00:00Z',
+            }).failingChecks,
+            [
+                'test',
+            ],
         );
     });
 
@@ -764,7 +806,89 @@ describe(classifyPrCheck.name, () => {
         );
     });
 
-    it("finds the viewer's latest verdict past a later comment", () => {
+    it("counts the viewer's request as dropped only when a note from their account cleared it", () => {
+        const requestedPr: RawPrView = {
+            ...baseRawPr,
+            reviewRequestEvents: [
+                {
+                    __typename: RawReviewRequestEventType.Requested,
+                    createdAt: '2026-10-02T00:00:00Z',
+                    requestedReviewer: {
+                        login: 'viewer',
+                    },
+                },
+            ],
+        };
+        const viewerReview = {
+            author: {
+                login: 'viewer',
+            },
+            state: RawReviewState.Commented,
+            submittedAt: '2026-10-03T00:00:00Z',
+        };
+        assert.deepEquals(
+            [
+                [
+                    {
+                        ...viewerReview,
+                        body: 'AI: Updated the PR description.',
+                    },
+                ],
+                [
+                    {
+                        ...viewerReview,
+                        body: '',
+                        comments: {
+                            nodes: [
+                                {
+                                    body: 'AI: Renamed it.',
+                                },
+                            ],
+                        },
+                    },
+                ],
+                [
+                    {
+                        ...viewerReview,
+                        state: RawReviewState.Approved,
+                    },
+                ],
+            ].map((reviews) => {
+                return selectFrom(
+                    classifyPrCheck({
+                        trustedBotLogins: [],
+                        pr: {
+                            ...requestedPr,
+                            reviews,
+                        },
+                        threads: [],
+                        viewerLogin: 'viewer',
+                        checkedAt: '2026-10-31T00:00:00Z',
+                    }),
+                    {
+                        viewerReviewedAt: true,
+                        isViewerRequestDropped: true,
+                    },
+                );
+            }),
+            [
+                {
+                    viewerReviewedAt: '',
+                    isViewerRequestDropped: true,
+                },
+                {
+                    viewerReviewedAt: '',
+                    isViewerRequestDropped: true,
+                },
+                {
+                    viewerReviewedAt: '2026-10-03T00:00:00Z',
+                    isViewerRequestDropped: false,
+                },
+            ],
+        );
+    });
+
+    it("keeps the viewer's latest verdict after a comment and dismissal", () => {
         assert.deepEquals(
             selectFrom(
                 classifyPrCheck({
@@ -776,7 +900,7 @@ describe(classifyPrCheck.name, () => {
                                 author: {
                                     login: 'viewer',
                                 },
-                                state: RawReviewState.Approved,
+                                state: RawReviewState.ChangesRequested,
                                 submittedAt: '2026-10-02T00:00:00Z',
                                 commit: {
                                     oid: 'abc1234',
@@ -792,6 +916,13 @@ describe(classifyPrCheck.name, () => {
                                     oid: 'abc1234',
                                 },
                             },
+                            {
+                                author: {
+                                    login: 'viewer',
+                                },
+                                state: RawReviewState.Dismissed,
+                                submittedAt: '2026-10-04T00:00:00Z',
+                            },
                         ],
                     },
                     threads: [],
@@ -801,11 +932,13 @@ describe(classifyPrCheck.name, () => {
                 {
                     viewerVerdictAt: true,
                     viewerVerdictSha: true,
+                    changesRequestedBy: true,
                 },
             ),
             {
                 viewerVerdictAt: '2026-10-02T00:00:00Z',
                 viewerVerdictSha: 'abc1234',
+                changesRequestedBy: [],
             },
         );
     });
@@ -919,7 +1052,7 @@ describe(classifyThread.name, () => {
                 ],
             ].map(classify),
             [
-                ThreadStatus.AwaitingHuman,
+                ThreadStatus.LeftForHuman,
                 ThreadStatus.HumanReplied,
                 ThreadStatus.Actionable,
             ],

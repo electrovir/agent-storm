@@ -29,7 +29,8 @@ export function filterPullRequestsBySearch(
     if (cached?.needle === needle) {
         return cached.matches;
     }
-    const matches = pullRequests.filter((pr) => {
+    const candidates = cached && needle.includes(cached.needle) ? cached.matches : pullRequests;
+    const matches = candidates.filter((pr) => {
         return (
             pr.title.toLowerCase().includes(needle) ||
             toRepoKey(pr).toLowerCase().includes(needle) ||

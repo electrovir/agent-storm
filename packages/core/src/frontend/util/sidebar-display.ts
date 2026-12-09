@@ -1,36 +1,20 @@
-import {
-    finishedPrStatuses,
-    type FolderInfo,
-    PaneStatus,
-    PrStatus,
-    SidebarSorting,
-} from '@agent-storm/common';
-import {html} from 'element-vir';
+import {finishedPrStatuses, type FolderInfo, PrStatus, SidebarSorting} from '@agent-storm/common';
 import {
     createColoredIcon,
     createSizedIcon,
     LucideCheckIcon,
-    LucideHourglassIcon,
-    LucideLoaderIcon,
-    LucideMinusIcon,
     LucideXIcon,
     Ring116Icon,
     Ring216Icon,
     Ring316Icon,
     Ring416Icon,
     Ring4Dot16Icon,
-    tooltip,
     type TooltipOptions,
-    ViraIcon,
     type ViraIconSvg,
     viraThemeByKeys,
     ViraThemeColorName,
 } from 'vira';
 
-const paneBusyIcon = createSizedIcon(LucideLoaderIcon, 12);
-const paneIdleIcon = createSizedIcon(LucideMinusIcon, 12);
-const paneExitedIcon = createSizedIcon(LucideXIcon, 12);
-const paneStalledIcon = createSizedIcon(LucideHourglassIcon, 12);
 const mergedCheckIcon = createColoredIcon(createSizedIcon(LucideCheckIcon, 14), {
     'vira-icon-stroke-color': viraThemeByKeys.green.foreground.header.foreground.value,
 });
@@ -149,41 +133,3 @@ export const sidebarSortingLabels: Readonly<Record<SidebarSorting, string>> = {
     [SidebarSorting.Status]: 'Sort by status',
     [SidebarSorting.Manual]: 'Sort manually',
 };
-
-const paneStatusColor: Record<PaneStatus, string> = {
-    [PaneStatus.None]: String(viraThemeByKeys.grey.foreground.decoration.foreground.value),
-    [PaneStatus.Busy]: String(viraThemeByKeys.pink.foreground.header.foreground.value),
-    [PaneStatus.Stalled]: String(viraThemeByKeys.yellow.foreground.header.foreground.value),
-    [PaneStatus.Idle]: String(viraThemeByKeys.grey.foreground.header.foreground.value),
-    [PaneStatus.Exited]: String(viraThemeByKeys.red.foreground.header.foreground.value),
-};
-
-const paneStatusIcon: Record<PaneStatus, ViraIconSvg> = {
-    [PaneStatus.None]: paneIdleIcon,
-    [PaneStatus.Busy]: paneBusyIcon,
-    [PaneStatus.Stalled]: paneStalledIcon,
-    [PaneStatus.Idle]: paneIdleIcon,
-    [PaneStatus.Exited]: paneExitedIcon,
-};
-
-/** Expects the rendering element's styles to define the `.chip` class. */
-export function renderPaneChip(label: string, status: PaneStatus) {
-    if (status === PaneStatus.None) {
-        return html`
-            <span class="chip" ${tooltip(`${label} pane: ${status}`, sidebarTooltipOptions)}></span>
-        `;
-    }
-    const icon = paneStatusIcon[status];
-    return html`
-        <span
-            class="chip"
-            ?data-busy=${status === PaneStatus.Busy}
-            style="color: ${paneStatusColor[status]};"
-            ${tooltip(`${label} pane: ${status}`, sidebarTooltipOptions)}
-        >
-            <${ViraIcon.assign({
-                icon,
-            })}></${ViraIcon}>
-        </span>
-    `;
-}

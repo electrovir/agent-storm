@@ -1,35 +1,110 @@
 // cspell:words meslo menlo
 
-import {type ReviewQueuePr} from '@agent-storm/common';
+import {PaneStatus, type ReviewQueuePr} from '@agent-storm/common';
 import {
     defineAppElement,
     prStatusIcons,
-    renderPaneChip,
     sidebarContextMenuOffset,
     sidebarTooltipOptions,
     spinAnimationCss,
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
 import {colorCss} from '@electrovir/color';
-import {css, defineElementEvent, html, listen, nothing, unsafeHTML} from 'element-vir';
 import {
+    css,
+    defineElementEvent,
+    html,
+    type HTMLTemplateResult,
+    listen,
+    nothing,
+    unsafeHTML,
+} from 'element-vir';
+import {
+    createSizedIcon,
+    LucideCircleExclamationPointIcon,
     LucideEyeIcon,
     LucideEyeOffIcon,
+    LucideLoaderIcon,
     LucideRotateCwIcon,
+    LucideShieldQuestionMarkIcon,
     PopoverAnchor,
     PopoverTrigger,
     renderMenuItemEntries,
     tooltip,
     ViraIcon,
+    type ViraIconSvg,
     ViraLink,
     ViraMenuTrigger,
     viraThemeByKeys,
+    ViraThemeColorName,
 } from 'vira';
 import {sanitizeGitHubHtml} from '../../util/github-markdown.js';
 import {PrQueueKind} from '../../util/pr-queues.js';
 import {queuePrStatusDisplays} from './review-sidebar-display.js';
 
-/** One pull request in the Review sidebar, with its pane chips, assignees, status, and menu. */
+function renderAiStatus({
+    className,
+    statusTooltip,
+    icon,
+    color,
+    label,
+}: Readonly<{
+    className: string;
+    statusTooltip: string;
+    icon: ViraIconSvg;
+    color: ViraThemeColorName;
+    label: string | undefined;
+}>) {
+    return html`
+        <span
+            class=${className}
+            ${tooltip(statusTooltip, sidebarTooltipOptions)}
+            style=${css`
+                color: ${viraThemeByKeys[color].foreground.body.foreground.value};
+            `}
+        >
+            <${ViraIcon.assign({
+                icon,
+            })}></${ViraIcon}>
+            ${label || nothing}
+        </span>
+    `;
+}
+
+/** Matches the Build sidebar's thread statuses: the spinner sits in the row's left padding. */
+const busyAiStatus = renderAiStatus({
+    className: 'leading spinner',
+    statusTooltip: 'The AI is working on this pull request.',
+    icon: createSizedIcon(LucideLoaderIcon, 12),
+    color: ViraThemeColorName.pink,
+    label: undefined,
+});
+
+/**
+ * Idle and missing AI threads show nothing, like idle Build threads. Busy shows as the leading
+ * `busyAiStatus` spinner instead.
+ */
+const trailingAiStatuses: Record<PaneStatus, HTMLTemplateResult | undefined> = {
+    [PaneStatus.None]: undefined,
+    [PaneStatus.Idle]: undefined,
+    [PaneStatus.Busy]: undefined,
+    [PaneStatus.Stalled]: renderAiStatus({
+        className: 'status',
+        statusTooltip: 'The AI is waiting for your answer or approval.',
+        icon: createSizedIcon(LucideShieldQuestionMarkIcon, 12),
+        color: ViraThemeColorName.yellow,
+        label: 'Needs you',
+    }),
+    [PaneStatus.Exited]: renderAiStatus({
+        className: 'status',
+        statusTooltip: 'The AI session ended with an error. Open the pull request to see why.',
+        icon: createSizedIcon(LucideCircleExclamationPointIcon, 12),
+        color: ViraThemeColorName.red,
+        label: 'Failed',
+    }),
+};
+
+/** One pull request in the Review sidebar, with its AI status, assignees, PR status, and menu. */
 export const VirReviewSidebarRow = defineAppElement<{
     pr: Readonly<ReviewQueuePr>;
     /** Decides which statuses get an icon and what their tooltips say. */
@@ -66,14 +141,21 @@ export const VirReviewSidebarRow = defineAppElement<{
 
         /* The menu trigger wraps the row in a button, which centers its text. */
         .row {
+            position: relative;
             flex-grow: 1;
+            box-sizing: border-box;
+            min-height: 22px;
             text-align: start;
             display: flex;
             align-items: center;
-            gap: 6px;
-            padding: 0 5px 0 0;
+            gap: 10px;
+            padding: 1px 5px 1px 20px;
             cursor: pointer;
             user-select: none;
+            font-size: 13px;
+            font-weight: 400;
+            letter-spacing: normal;
+            color: ${viraThemeByKeys.grey.foreground['small-body'].foreground.value};
 
             &:hover,
             &[data-menu-open] {
@@ -92,8 +174,30 @@ export const VirReviewSidebarRow = defineAppElement<{
 
             &[data-mobile] {
                 min-height: 48px;
-                padding: 6px 16px 6px 30px;
+                gap: 12px;
+                padding: 6px 16px 6px 32px;
+                font-size: 16px;
             }
+        }
+
+        .leading {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 4px;
+            display: flex;
+            width: 12px;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .spinner ${ViraIcon} {
+            ${spinAnimationCss}
+        }
+
+        .row[data-mobile] .leading {
+            left: 10px;
+            width: 16px;
         }
 
         .chain-connector {
@@ -101,35 +205,31 @@ export const VirReviewSidebarRow = defineAppElement<{
             flex-shrink: 0;
             width: 8px;
             height: 0.7em;
+            margin-right: -6px;
             border-left: 1px solid ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
             border-bottom: 1px solid ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
         }
 
-        .avatars,
-        .chips {
+        .avatars {
             display: flex;
             align-items: center;
-            align-self: flex-start;
             flex-shrink: 0;
-            height: 1lh;
-            padding-top: 2px;
+            margin-right: -6px;
         }
 
-        /* Pulls the avatars in closer than the row's gap allows. */
-        .chips {
-            margin-right: -4px;
+        .trailing {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            gap: 6px;
         }
 
-        .chip {
-            width: 12px;
-            height: 12px;
+        .status {
             display: inline-flex;
             align-items: center;
-            justify-content: center;
-        }
-
-        .chip[data-busy] ${ViraIcon} {
-            ${spinAnimationCss}
+            gap: 4px;
+            font-size: 11px;
+            font-weight: 500;
         }
 
         .pr-status {
@@ -165,15 +265,6 @@ export const VirReviewSidebarRow = defineAppElement<{
                 font-size: 0.85em;
                 ${colorCss(viraThemeByKeys.grey['behind-fg']['small-body'])};
             }
-        }
-
-        .row[data-mobile] .name {
-            padding: 4px 0;
-        }
-
-        .row[data-mobile] .avatars,
-        .row[data-mobile] .chips {
-            padding-top: 4px;
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
@@ -214,7 +305,7 @@ export const VirReviewSidebarRow = defineAppElement<{
                         );
                     })}
                 >
-                    <span class="chips">${renderPaneChip('AI', inputs.pr.threadStatus)}</span>
+                    ${inputs.pr.threadStatus === PaneStatus.Busy ? busyAiStatus : nothing}
                     ${inputs.isUnderParent
                         ? html`
                               <span class="chain-connector"></span>
@@ -237,21 +328,24 @@ export const VirReviewSidebarRow = defineAppElement<{
                             ? unsafeHTML(sanitizeGitHubHtml(inputs.pr.titleHtml))
                             : inputs.pr.title}
                     </span>
-                    ${statusIcon
-                        ? html`
-                              <span
-                                  class="pr-status"
-                                  ${tooltip(
-                                      statusDisplay.tooltips[inputs.pr.prStatus],
-                                      sidebarTooltipOptions,
-                                  )}
-                              >
-                                  <${ViraIcon.assign({
-                                      icon: statusIcon,
-                                  })}></${ViraIcon}>
-                              </span>
-                          `
-                        : nothing}
+                    <span class="trailing">
+                        ${trailingAiStatuses[inputs.pr.threadStatus] || nothing}
+                        ${statusIcon
+                            ? html`
+                                  <span
+                                      class="pr-status"
+                                      ${tooltip(
+                                          statusDisplay.tooltips[inputs.pr.prStatus],
+                                          sidebarTooltipOptions,
+                                      )}
+                                  >
+                                      <${ViraIcon.assign({
+                                          icon: statusIcon,
+                                      })}></${ViraIcon}>
+                                  </span>
+                              `
+                            : nothing}
+                    </span>
                 </div>
                 ${renderMenuItemEntries([
                     {

@@ -1,3 +1,5 @@
+// cspell:words unpushed
+
 import {
     ThreadStatus as AiThreadStatus,
     busyPaneStatuses,
@@ -34,12 +36,10 @@ import {
     type MaybePromise,
 } from '@augment-vir/common';
 import {
-    extractCommandStderr,
     gitTimeout,
     instanceName,
     isFolderTrusted,
     isReviewFolder,
-    looksRateLimited,
     normalizePath,
     reviewBranchPrefix,
     runCommand,
@@ -64,6 +64,7 @@ import {
     unknownShape,
 } from 'object-shape-tester';
 import {isSafeBranchName} from './branch-name.js';
+import {isGitHubRateLimitError} from './github-pr.js';
 import {listenToAssigneeQueue} from './github-review-queue.js';
 import {
     listenToManualReviewState,
@@ -98,13 +99,12 @@ const watchModePassDir = resolve(userDataDir, 'watch-mode');
 
 /** Work an AI pass can be handed. The order is the order the pass does it in. */
 enum WatchTask {
-    LocalChanges = 'local changes',
-    OpenPr = 'open the PR',
     MergeConflict = 'merge conflict',
     Tests = 'tests',
     Comments = 'comments',
     MergeBlocked = 'merge blocked',
     StuckChecks = 'stuck checks',
+    MergeGuards = 'merge guards',
     LinearTicket = 'Linear ticket',
 }
 
@@ -156,11 +156,6 @@ const watchEntryShape = defineShape({
     idleBaseSha: '',
     /** Unix milliseconds when `idleStateKey` was set. */
     idleAt: 0,
-    /**
-     * The local work, from {@link createLocalStateKey}, that the last local changes pass did not
-     * push. No local changes pass is sent again until that work changes.
-     */
-    localChangesIdleKey: '',
     failureCount: 0,
     /** Passes in a row whose Watch thread failed before finishing. */
     exitedPassCount: 0,
@@ -171,6 +166,8 @@ const watchEntryShape = defineShape({
     closedPrNumber: 0,
     /** Unix milliseconds. */
     lastCheckAt: 0,
+    /** Unix milliseconds of the last pass sent to check whether a merge guard's condition is met. */
+    mergeGuardCheckAt: 0,
     /**
      * The local HEAD and the app's shared PR polling's fingerprint of the PR, as of the last full
      * check. Checks skip asking GitHub about the PR while it holds still.
@@ -257,10 +254,18 @@ export function isWatchModeBusy(folder: string) {
 
 /** Spares each sidebar read from rebuilding a folder's info while its entry is unchanged. */
 const watchModeInfoByEntry = new WeakMap<Readonly<WatchEntry>, Readonly<FolderInfo['watchMode']>>();
+const offWatchModeInfo = Object.freeze({
+    status: WatchModeStatus.Off,
+    message: '',
+    sessionId: '',
+});
 
 /** What the sidebar shows for a folder. */
 export function getWatchModeInfo(folder: string) {
-    const entry = watchState.entries[folder] || defaultEntry;
+    const entry = watchState.entries[folder];
+    if (!entry) {
+        return offWatchModeInfo;
+    }
     const cached = watchModeInfoByEntry.get(entry);
     if (cached) {
         return cached;
@@ -797,20 +802,19 @@ export async function createLocalStateKey(folder: string, signal?: AbortSignal) 
         listAllUntrackedFiles: true,
     });
     signal?.throwIfAborted();
-    const statusLines = status?.split('\n');
+    const hasTrackedChanges = status == undefined || /(?:^|\n)(?!\? )[^\n]/.test(status);
+    const hasUntrackedFiles = status != undefined && /(?:^|\n)\? /.test(status);
     const [
         trackedDiff,
         untrackedState,
     ] = await Promise.all([
-        statusLines?.every((line) => !line || line.startsWith('? '))
-            ? ''
-            : runGit(folder, [
+        hasTrackedChanges
+            ? runGit(folder, [
                   'diff',
                   'HEAD',
-              ]),
-        statusLines?.some((line) => line.startsWith('? '))
-            ? readUntrackedState(folder, signal)
-            : undefined,
+              ])
+            : '',
+        hasUntrackedFiles ? readUntrackedState(folder, signal) : undefined,
     ]);
     signal?.throwIfAborted();
     return createHash('sha256')
@@ -1163,24 +1167,26 @@ async function mergePr({
 }
 
 /** Linear identifiers in the PR's title, branch, or body, for the AI to confirm. */
-function findTicketCandidates(prCheck: Readonly<PrCheck> | undefined, branch: string) {
-    return removeDuplicates(
-        [
-            prCheck?.title || '',
-            branch,
-            ...[...(prCheck?.body || '').matchAll(/linear\.app\/\S*?\/issue\/([a-z]+-\d+)/gi)].map(
-                (match) => match[1] || '',
-            ),
-        ]
-            .flatMap((text) => text.match(/\b[a-z]+-\d+/gi) || [])
-            .map((candidate) => candidate.toUpperCase()),
-    );
+function* findTicketCandidates(prCheck: Readonly<PrCheck> | undefined, branch: string) {
+    for (const text of [
+        prCheck?.title || '',
+        branch,
+    ]) {
+        for (const match of text.matchAll(/\b[a-z]+-\d+/gi)) {
+            yield match[0].toUpperCase();
+        }
+    }
+    for (const match of (prCheck?.body || '').matchAll(
+        /linear\.app\/\S*?\/issue\/([a-z]+-\d+)/gi,
+    )) {
+        yield assertWrap.isDefined(match[1]).toUpperCase();
+    }
 }
 
 type WatchPassRequest = Readonly<{
     folder: string;
     tasks: ReadonlyArray<WatchTask>;
-    prCheck: Readonly<PrCheck> | undefined;
+    prCheck: Readonly<PrCheck>;
     branch: string;
 }>;
 
@@ -1212,7 +1218,9 @@ async function writePassFile({folder, tasks, prCheck, branch}: WatchPassRequest)
                 if (task !== WatchTask.LinearTicket) {
                     return `- ${task}`;
                 }
-                const ticketCandidates = findTicketCandidates(prCheck, branch);
+                const ticketCandidates = removeDuplicates([
+                    ...findTicketCandidates(prCheck, branch),
+                ]);
                 const ticketNote = ticketCandidates.length
                     ? `candidates to confirm: ${ticketCandidates.join(', ')}`
                     : 'no candidates found';
@@ -1221,7 +1229,7 @@ async function writePassFile({folder, tasks, prCheck, branch}: WatchPassRequest)
             '',
             '## PR check',
             '',
-            prCheck ? formatPrCheck(prCheck) : 'The branch has no PR yet.',
+            formatPrCheck(prCheck),
             '',
         ].join('\n'),
     );
@@ -1273,7 +1281,7 @@ async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
         await build.sendToPluginThread({
             cwd: folder,
             origin: ThreadOrigin.Watch,
-            prUrl: prCheck?.url || '',
+            prUrl: prCheck.url,
             text: `Agent Storm watch mode pass for: ${orderedTasks.join(', ')}. Read this pass's new file ${passFilePath} and follow ${watchModeInstructionsPath} for its tasks and PR check. Re-read that file every pass, since it changes.`,
         });
         if (isCurrent()) {
@@ -1282,11 +1290,9 @@ async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
                 message: `Working on: ${orderedTasks.join(', ')}.`,
                 pass: {
                     sentAt: Date.now(),
-                    headSha: prCheck?.headSha || '',
+                    headSha: prCheck.headSha,
                     tasks: orderedTasks,
-                    ...(prCheck && {
-                        work: pickObjectKeys(prCheck, getObjectTypedKeys(watchPrWorkShape.default)),
-                    }),
+                    work: pickObjectKeys(prCheck, getObjectTypedKeys(watchPrWorkShape.default)),
                 },
             });
         }
@@ -1597,19 +1603,16 @@ async function checkFolder({
             : unsyncedLocal;
     const isFirstCheck = !entry.hasChecked;
     const ticketTasks =
-        isFirstCheck && !findTicketCandidates(prCheck, branch).length
+        isFirstCheck && findTicketCandidates(prCheck, branch).next().done
             ? [WatchTask.LinearTicket]
             : [];
-    const localTasks = local.isDirty || local.aheadCount > 0 ? [WatchTask.LocalChanges] : [];
-    const localStateKey = localTasks.length ? await createLocalStateKey(folder, signal) : '';
-    signal.throwIfAborted();
     const isNewPush = !!finishedPass && !!prCheck && prCheck.headSha !== finishedPass.headSha;
-    const localChangesIdleKey =
-        finishedPass?.tasks.includes(WatchTask.LocalChanges) && !isPassExited && !isNewPush
-            ? localStateKey
-            : entry.localChangesIdleKey;
+    /**
+     * Another checkout, such as a reviewer's own watch mode, can push this branch while the pass
+     * runs. That push leaves this checkout behind instead of on the new head.
+     */
+    const isPassPush = isNewPush && unsyncedLocal.localHeadSha === prCheck.headSha;
     await updateEntry(folder, {
-        localChangesIdleKey,
         hasPendingChecks: !!prCheck?.pendingCount,
         hasChecked: true,
         failureCount: 0,
@@ -1629,39 +1632,9 @@ async function checkFolder({
             });
             return;
         }
-        const noPrIdleStateKey = JSON.stringify([
-            WatchTask.OpenPr,
-            local.localHeadSha || undefined,
-            localStateKey || false,
-        ]);
-        /** A pass that chose not to open the PR would otherwise be started again on every check. */
-        if (
-            (finishedPass && !isPassExited ? noPrIdleStateKey : entry.idleStateKey) ===
-            noPrIdleStateKey
-        ) {
-            await updateEntry(folder, {
-                pass: undefined,
-                idleStateKey: noPrIdleStateKey,
-                status: WatchModeStatus.Watching,
-                message:
-                    'The last pass opened no PR. Waiting for a new commit or local change. Check the Watch thread.',
-            });
-            return;
-        }
-        if (finishedPass) {
-            await updateEntry(folder, {
-                pass: undefined,
-            });
-            signal.throwIfAborted();
-        }
-        await startPass({
+        await stopWatching({
             folder,
-            tasks: [
-                WatchTask.OpenPr,
-                WatchTask.LinearTicket,
-            ],
-            prCheck,
-            branch,
+            message: 'This branch has no open PR.',
         });
         return;
     }
@@ -1681,15 +1654,15 @@ async function checkFolder({
      * previous push finishes that push rather than starting a new one.
      */
     const isCiFixUp =
-        isNewPush &&
+        isPassPush &&
         !hasNewHumanActivity &&
         !!entry.pushLog.length &&
         finishedPass.tasks.every((task) => task === WatchTask.Tests);
     const pushCount =
-        (hasNewHumanActivity ? 0 : entry.pushCount) + (isNewPush && !isCiFixUp ? 1 : 0);
+        (hasNewHumanActivity ? 0 : entry.pushCount) + (isPassPush && !isCiFixUp ? 1 : 0);
     const pushLog = [
         ...(hasNewHumanActivity ? [] : entry.pushLog),
-        ...(isNewPush
+        ...(isPassPush
             ? [
                   `${prCheck.headSha.slice(0, 7)}: ${finishedPass.tasks.join(', ')}`,
               ]
@@ -1726,7 +1699,7 @@ async function checkFolder({
     });
     signal.throwIfAborted();
     /** Someone who hasn't reviewed the PR yet will read all of it anyway, pushes included. */
-    const hasViewerReviewed = prCheck.reviews.some((review) => review.login === viewerLogin);
+    const hasViewerReviewed = !!prCheck.viewerReviewedAt;
     /**
      * Assignees resolve their own threads, so the all-resolved re-request below never reaches them.
      * A pass that answered their threads, with a code push or only a reply asking them something,
@@ -1745,7 +1718,7 @@ async function checkFolder({
           })
         : [];
     const isCodePush =
-        isNewPush &&
+        isPassPush &&
         (hasViewerReviewed || !!answeredAssignees.length) &&
         !(await isRebaseOnlyPush({
             folder,
@@ -1810,24 +1783,31 @@ async function checkFolder({
     function isReviewRequestCurrent() {
         return reviewRequestEntry.isEnabled && watchState.entries[folder] === reviewRequestEntry;
     }
-    if (viewerReviewOwed) {
+    const isViewerRequestOwed = !!viewerReviewOwed || prCheck.isViewerRequestDropped;
+    if (isViewerRequestOwed) {
         await requestReviews({
             folder,
             prCheck,
             logins: [viewerLogin],
-            reason: viewerReviewOwed.reason,
-            isRepeat: reviewRequestEntry.viewerReviewNotedAt === viewerReviewOwed.at,
+            reason: viewerReviewOwed?.reason || '',
+            /**
+             * A dropped request is still in the viewer's queue as far as they know, so needs no new
+             * note.
+             */
+            isRepeat:
+                prCheck.isViewerRequestDropped ||
+                reviewRequestEntry.viewerReviewNotedAt === viewerReviewOwed?.at,
             async onNotePosted() {
                 reviewRequestEntry = await updateEntry(folder, {
-                    viewerReviewNotedAt: viewerReviewOwed.at,
+                    viewerReviewNotedAt: viewerReviewOwed?.at || '',
                 });
             },
             shouldStart: isReviewRequestCurrent,
         });
     }
-    /** `viewerReviewOwed` handles the viewer whenever it is set. */
+    /** The request above handles the viewer whenever it is made. */
     const answeredLogins = answeredAssignees.filter((login) => {
-        return !viewerReviewOwed || login !== viewerLogin;
+        return !isViewerRequestOwed || login !== viewerLogin;
     });
     if (answeredLogins.length) {
         await requestReviews({
@@ -1905,24 +1885,15 @@ async function checkFolder({
                 'Waiting for the local branch to catch up with the PR. If it has truly diverged, sync it by hand.',
         });
         return;
-    } else if (localTasks.length && localStateKey !== localChangesIdleKey) {
-        /** The waits below can last days, and the local work belongs in the PR before then. */
-        await startPass({
-            folder,
-            tasks: [
-                ...localTasks,
-                ...needTaskList,
-                ...ticketTasks,
-            ],
-            prCheck,
-            branch,
-        });
-        return;
-    } else if (localTasks.length) {
+    } else if (local.isDirty || local.aheadCount > 0) {
+        /**
+         * Passes commit and push only their own work, and any push would publish unpushed commits
+         * too, so the user's local work holds every pass and the merge until it is pushed or gone.
+         */
         await updateEntry(folder, {
-            status: WatchModeStatus.Paused,
+            status: WatchModeStatus.Watching,
             message:
-                'The last pass did not commit the local changes. Its reason is in the Watch thread. Commit them yourself, or turn watch mode off and on to retry.',
+                "Waiting for this checkout's uncommitted changes or unpushed commits to be pushed or discarded. Watch mode only pushes its own work.",
         });
         return;
     } else if (prCheck.isAwaitingViewerReview) {
@@ -1960,7 +1931,6 @@ async function checkFolder({
             folder,
             tasks: [
                 ...needTaskList,
-                ...localTasks,
                 ...ticketTasks,
             ],
             prCheck,
@@ -1968,19 +1938,6 @@ async function checkFolder({
         });
         return;
     } else if (prCheck.isReadyToMerge) {
-        if (localTasks.length || local.localHeadSha !== prCheck.headSha) {
-            /** Merging now would strand the local work outside the PR. */
-            await startPass({
-                folder,
-                tasks: [
-                    ...localTasks,
-                    ...ticketTasks,
-                ],
-                prCheck,
-                branch,
-            });
-            return;
-        }
         const mergeEntry = watchState.entries[folder];
         if (!mergeEntry?.isEnabled) {
             return;
@@ -2046,13 +2003,33 @@ async function checkFolder({
             },
         });
         return;
-    } else if (isFirstCheck && (localTasks.length || ticketTasks.length)) {
+    } else if (ticketTasks.length) {
         await startPass({
             folder,
-            tasks: [
-                ...localTasks,
-                ...ticketTasks,
-            ],
+            tasks: ticketTasks,
+            prCheck,
+            branch,
+        });
+        return;
+    } else if (
+        prCheck.unresolvedThreads.some((thread) => thread.status === ThreadStatus.LeftForHuman) &&
+        Date.now() - entry.mergeGuardCheckAt >=
+            convertDuration(
+                {
+                    hours: 3,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds
+    ) {
+        /** Guards usually wait on a deploy or another PR, which takes hours, and each pass costs AI. */
+        await updateEntry(folder, {
+            mergeGuardCheckAt: Date.now(),
+        });
+        await startPass({
+            folder,
+            tasks: [WatchTask.MergeGuards],
             prCheck,
             branch,
         });
@@ -2208,14 +2185,7 @@ async function runFolder(
         }
         const failureCount = (watchState.entries[folder]?.failureCount || 0) + 1;
         const message = extractErrorMessage(error);
-        if (
-            looksRateLimited(
-                [
-                    message,
-                    extractCommandStderr(error),
-                ].join('\n'),
-            )
-        ) {
+        if (isGitHubRateLimitError(error)) {
             /** The next run shows the pause. */
             await readReviewHost().pauseGitHubForRateLimit(message);
             return;
