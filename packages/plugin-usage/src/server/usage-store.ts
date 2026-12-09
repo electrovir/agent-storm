@@ -1,8 +1,10 @@
+import {ThreadOrigin} from '@agent-storm/common';
 import {assertWrap} from '@augment-vir/assert';
 import {
     arrayToObject,
     awaitedForEach,
     createCuid2,
+    getObjectTypedEntries,
     getObjectTypedValues,
     getOrSetFromMap,
     groupArrayBy,
@@ -37,7 +39,6 @@ import {
     type UsageGroup,
     UsageProvider,
     usageProviderLabels,
-    UsageSource,
     UsageSpeed,
     type UsageTotals,
 } from '../usage-api.js';
@@ -255,6 +256,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 name: true,
                 provider: true,
                 authMethod: true,
+                customProviderName: true,
                 isHidden: true,
             },
         });
@@ -268,6 +270,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     `${usageProviderLabels[provider]} login ${loginAuthMethodSuffixes[authMethod]}`,
                 provider,
                 authMethod,
+                customProviderName: row.customProviderName || undefined,
                 isHidden: row.isHidden,
             };
         });
@@ -320,13 +323,14 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     select: {
                         key: true,
                         name: true,
+                        customProviderName: true,
                     },
                 });
-                const namesByKey = new Map(
-                    rows.map(({key, name}) => {
+                const rowsByKey = new Map(
+                    rows.map((row) => {
                         return [
-                            key,
-                            name,
+                            row.key,
+                            row,
                         ];
                     }),
                 );
@@ -338,28 +342,37 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         ];
                     }),
                 );
-                const changed = [...lastById.values()].filter(({id, name}) => {
-                    return namesByKey.get(id) !== name;
+                const changed = [...lastById.values()].filter(({id, name, customProviderName}) => {
+                    const row = rowsByKey.get(id);
+                    return (
+                        row?.name !== name ||
+                        (row.customProviderName || undefined) !== (customProviderName || undefined)
+                    );
                 });
-                await awaitedForEach(changed, async ({id, name, provider, authMethod}) => {
-                    await transaction.knownAuthMethod.upsert({
-                        where: {
-                            key: id,
-                        },
-                        create: {
-                            key: id,
-                            name,
-                            provider,
-                            authMethod,
-                        },
-                        update: {
-                            name,
-                        },
-                        select: {
-                            id: true,
-                        },
-                    });
-                });
+                await awaitedForEach(
+                    changed,
+                    async ({id, name, provider, authMethod, customProviderName}) => {
+                        await transaction.knownAuthMethod.upsert({
+                            where: {
+                                key: id,
+                            },
+                            create: {
+                                key: id,
+                                name,
+                                provider,
+                                authMethod,
+                                customProviderName: customProviderName || null,
+                            },
+                            update: {
+                                name,
+                                customProviderName: customProviderName || null,
+                            },
+                            select: {
+                                id: true,
+                            },
+                        });
+                    },
+                );
             });
             authMethods.forEach(({id}) => knownAuthMethodKeys.add(id));
         },
@@ -434,7 +447,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     const data = {
                         occurredAt,
                         day: toLocalDay(occurredAt),
-                        source: record.source,
+                        origin: record.origin,
                         provider: record.provider,
                         model: record.model,
                         speed: record.speed,
@@ -471,6 +484,48 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 }),
             );
             return hasNewAuthMethod;
+        },
+        async fillThreadOrigins(
+            readThreads: () => Promise<ReadonlyArray<Readonly<{id: string; origin: ThreadOrigin}>>>,
+        ) {
+            const hasFillableRecord = await prismaClient.usageRecord.findFirst({
+                where: {
+                    origin: null,
+                    threadId: {
+                        not: null,
+                    },
+                },
+                select: {
+                    id: true,
+                },
+            });
+            if (!hasFillableRecord) {
+                return;
+            }
+            const threads = await readThreads();
+            /**
+             * One update per origin: a single update that looks up each row's thread scans the
+             * whole thread list again for every row.
+             */
+            await awaitedForEach(
+                getObjectTypedEntries(groupArrayBy(threads, ({origin}) => origin)),
+                async ([
+                    origin,
+                    originThreads,
+                ]) => {
+                    await prismaClient.usageRecord.updateMany({
+                        where: {
+                            origin: null,
+                            threadId: {
+                                in: originThreads.map(({id}) => id),
+                            },
+                        },
+                        data: {
+                            origin,
+                        },
+                    });
+                },
+            );
         },
         async readThreadsCost({
             threadIds,
@@ -844,7 +899,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     rows: await transaction.usageRecord.groupBy({
                         by: [
                             'day',
-                            'source',
+                            'origin',
                             'provider',
                             'model',
                             'speed',
@@ -874,7 +929,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
             });
             function toGroupKey(row: (typeof rows)[number]) {
                 return {
-                    source: row.source,
+                    origin: row.origin,
                     provider: row.provider,
                     repoPath: row.repoPath,
                     folder: row.folder,
@@ -920,10 +975,12 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     }).map(({key, totals, fastTotals}): UsageGroup => {
                         return {
                             ...omitObjectKeys(key, [
-                                'source',
+                                'origin',
                                 'provider',
                             ]),
-                            source: assertWrap.isEnumValue(key.source, UsageSource),
+                            origin: key.origin
+                                ? assertWrap.isEnumValue(key.origin, ThreadOrigin)
+                                : undefined,
                             provider: assertWrap.isEnumValue(key.provider, UsageProvider),
                             label: groupLabels.get(JSON.stringify(key))?.label,
                             totals,

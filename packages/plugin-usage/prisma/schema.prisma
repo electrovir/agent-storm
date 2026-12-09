@@ -9,15 +9,23 @@ datasource db {
   provider = "sqlite"
 }
 
-enum UsageSource {
-  build
+/// Who started the thread that spent the tokens. Matches Build's `ThreadOrigin`.
+enum ThreadOrigin {
+  user
   review
+  watch
+  sideChat
+  paneChat
+  selfImprove
+  bot
 }
 
 enum UsageProvider {
   claude
   codex
   antigravity
+  /// A custom provider the user added. `KnownAuthMethod.customProviderName` names which.
+  custom
 }
 
 /// How the provider was signed in: a subscription plan's login or an API key.
@@ -44,7 +52,8 @@ model UsageRecord {
   occurredAt       Float
   /// The server's local day of `occurredAt`, as YYYY-MM-DD, which the daily totals group by.
   day              String
-  source           UsageSource
+  /// Unset when the thread that spent the tokens isn't known.
+  origin           ThreadOrigin?
   provider         UsageProvider
   model            String
   speed            UsageSpeed      @default(standard)
@@ -71,7 +80,7 @@ model UsageRecord {
   label            String?
 
   /// Covers the columns `readUsage` groups and sums, so its query reads only this index.
-  @@index([day, authMethodKey, source, provider, model, speed, repoPath, folder, threadId, prUrl, isCostEstimated, isPlanCovered, label, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd], map: "UsageRecord_usage_totals_idx")
+  @@index([day, authMethodKey, origin, provider, model, speed, repoPath, folder, threadId, prUrl, isCostEstimated, isPlanCovered, label, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd], map: "UsageRecord_usage_totals_idx")
   @@index([costUsd])
 }
 
@@ -147,6 +156,8 @@ model KnownAuthMethod {
   name       String?
   provider   UsageProvider
   authMethod UsageAuthMethod
+  /// The name of the custom provider a `custom` auth method logs in to. Unset for every other provider.
+  customProviderName String?
   /// Left out of the Usage page.
   isHidden   Boolean         @default(false)
 }

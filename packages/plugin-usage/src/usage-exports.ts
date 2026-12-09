@@ -1,14 +1,13 @@
-import {definePluginServerExportsKey} from '@agent-storm/common';
+import {definePluginServerExportsKey, type ThreadOrigin} from '@agent-storm/common';
 import {type PartialWithUndefined} from '@augment-vir/common';
 import {
+    usagePluginId,
     type AuthMethodColor,
     type PlanLimitPoint,
     type PlanLimits,
     type UsageAuthMethod,
     type UsageProvider,
-    type UsageSource,
     type UsageSpeed,
-    usagePluginId,
 } from './usage-api.js';
 
 /** Tokens one model spent on one AI run. */
@@ -16,7 +15,7 @@ export type UsageRecordInput = Readonly<
     {
         /** Recording the same key again replaces the earlier record instead of adding to it. */
         dedupeKey: string;
-        source: UsageSource;
+        origin: ThreadOrigin;
         provider: UsageProvider;
         model: string;
         speed: UsageSpeed;
@@ -69,6 +68,9 @@ export type UsageServerExports = Readonly<{
                 provider: UsageProvider;
                 authMethod: UsageAuthMethod;
                 color?: AuthMethodColor | undefined;
+                /** The custom provider a `UsageProvider.Custom` auth method logs in to. */
+                customProviderName?: string | undefined;
+                customProviderColor?: AuthMethodColor | undefined;
             }>
         >,
     ): Promise<void>;
@@ -83,6 +85,13 @@ export type UsageServerExports = Readonly<{
              */
             overageSpentUsd?: number | undefined;
         }>,
+    ): Promise<void>;
+    /**
+     * Sets the origin of the recorded usage that has none, for each thread `readThreads` returns.
+     * `readThreads` isn't called when no usage lacks an origin.
+     */
+    fillThreadOrigins(
+        readThreads: () => Promise<ReadonlyArray<Readonly<{id: string; origin: ThreadOrigin}>>>,
     ): Promise<void>;
     /**
      * What the threads' AI runs since `since` (epoch milliseconds) cost together. With

@@ -1,5 +1,6 @@
 // cspell:word ultrafast
 
+import {ThreadOrigin} from '@agent-storm/common';
 import {assert, assertWrap} from '@augment-vir/assert';
 import {createArray, getObjectTypedKeys, selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
@@ -9,7 +10,7 @@ import {createUtcFullDate, toJsDate} from 'date-vir';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {UsageAuthMethod, UsageProvider, UsageSource, UsageSpeed} from '../usage-api.js';
+import {UsageAuthMethod, UsageProvider, UsageSpeed} from '../usage-api.js';
 import {type UsageRecordInput} from '../usage-exports.js';
 import {type PrismaClient} from './generated/client.js';
 import {
@@ -53,7 +54,7 @@ const prices: ModelPriceHistory = {
 };
 
 const baseRecord = {
-    source: UsageSource.Build,
+    origin: ThreadOrigin.User,
     provider: UsageProvider.Codex,
     model: 'gpt-6.2-test',
     speed: UsageSpeed.Ultrafast,
@@ -223,6 +224,83 @@ describe('readThreadsCost', () => {
                     costUsd: 5,
                     hasUnpricedTokens: true,
                 },
+            );
+        });
+    });
+});
+
+describe('fillThreadOrigins', () => {
+    it('fills only the usage that has no origin, of the given threads', async () => {
+        await withUsageStore(async ({store, prismaClient}) => {
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'unset',
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'already-set',
+                        threadId: 'thread-2',
+                        origin: ThreadOrigin.Watch,
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'unknown-thread',
+                        threadId: 'thread-3',
+                    },
+                ],
+                prices,
+            );
+            await prismaClient.usageRecord.updateMany({
+                where: {
+                    threadId: {
+                        in: [
+                            'thread-1',
+                            'thread-3',
+                        ],
+                    },
+                },
+                data: {
+                    origin: null,
+                },
+            });
+            await store.fillThreadOrigins(() => {
+                return Promise.resolve([
+                    {
+                        id: 'thread-1',
+                        origin: ThreadOrigin.Review,
+                    },
+                    {
+                        id: 'thread-2',
+                        origin: ThreadOrigin.Bot,
+                    },
+                ]);
+            });
+            assert.deepEquals(
+                await prismaClient.usageRecord.findMany({
+                    select: {
+                        threadId: true,
+                        origin: true,
+                    },
+                    orderBy: {
+                        threadId: 'asc',
+                    },
+                }),
+                [
+                    {
+                        threadId: 'thread-1',
+                        origin: ThreadOrigin.Review,
+                    },
+                    {
+                        threadId: 'thread-2',
+                        origin: ThreadOrigin.Watch,
+                    },
+                    {
+                        threadId: 'thread-3',
+                        origin: null,
+                    },
+                ],
             );
         });
     });
@@ -970,6 +1048,32 @@ describe('readUsage', () => {
             assert.strictEquals(
                 (await store.readAuthMethods()).find(({key}) => key === method.id)?.label,
                 newName,
+            );
+        });
+    });
+
+    it("follows a custom provider's renames when syncing", async () => {
+        await withUsageStore(async ({store}) => {
+            const method = {
+                id: 'together-key',
+                name: 'Together key',
+                provider: UsageProvider.Custom,
+                authMethod: UsageAuthMethod.ApiKey,
+                customProviderName: 'Together AI',
+            };
+            await store.syncSavedAuthMethods([
+                method,
+            ]);
+            await store.syncSavedAuthMethods([
+                {
+                    ...method,
+                    customProviderName: 'Together',
+                },
+            ]);
+            assert.strictEquals(
+                (await store.readAuthMethods()).find(({key}) => key === method.id)
+                    ?.customProviderName,
+                'Together',
             );
         });
     });

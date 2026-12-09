@@ -1,31 +1,45 @@
 // cspell:word ultrafast
 
-import {definePluginApi} from '@agent-storm/common';
+import {definePluginApi, ThreadOrigin} from '@agent-storm/common';
 import {defineShape, enumShape, nullableShape} from 'object-shape-tester';
 
 export const usagePluginId = 'usage';
 
-/** The plugin whose AI run spent the tokens. */
-export enum UsageSource {
-    Build = 'build',
-    Review = 'review',
-}
-
-export const usageSourceLabels: Readonly<Record<UsageSource, string>> = {
-    [UsageSource.Build]: 'Build',
-    [UsageSource.Review]: 'Review',
+/** The plugin whose AI run spent the tokens, by who started the thread that ran it. */
+export const threadOriginPluginLabels: Readonly<Record<ThreadOrigin, string>> = {
+    [ThreadOrigin.User]: 'Build',
+    [ThreadOrigin.SideChat]: 'Build',
+    [ThreadOrigin.PaneChat]: 'Build',
+    [ThreadOrigin.Review]: 'Review',
+    [ThreadOrigin.Watch]: 'Review',
+    [ThreadOrigin.SelfImprove]: 'Build',
+    [ThreadOrigin.Bot]: 'Build',
 };
 
 export enum UsageProvider {
     Claude = 'claude',
     Codex = 'codex',
     Antigravity = 'antigravity',
+    /** A custom provider the user added. Its `AuthMethodInfo` names which. */
+    Custom = 'custom',
 }
 
 export const usageProviderLabels: Readonly<Record<UsageProvider, string>> = {
     [UsageProvider.Claude]: 'Claude',
     [UsageProvider.Codex]: 'Codex',
     [UsageProvider.Antigravity]: 'Antigravity',
+    [UsageProvider.Custom]: 'Custom',
+};
+
+/**
+ * Whether the Usage page shows the provider's usage split by its auth methods'
+ * `customProviderName`, and shows nothing for it until it has an auth method.
+ */
+export const isSplitByCustomProvider: Readonly<Record<UsageProvider, boolean>> = {
+    [UsageProvider.Claude]: false,
+    [UsageProvider.Codex]: false,
+    [UsageProvider.Antigravity]: false,
+    [UsageProvider.Custom]: true,
 };
 
 /** How the provider was signed in when it spent the tokens. */
@@ -35,7 +49,7 @@ export enum UsageAuthMethod {
     ApiKey = 'apiKey',
 }
 
-/** A color an auth method shows in, named as Vira's theme colors are. */
+/** A color an auth method or custom provider shows in, named as Vira's theme colors are. */
 export enum AuthMethodColor {
     Red = 'red',
     Yellow = 'yellow',
@@ -64,6 +78,10 @@ export const authMethodInfoShape = defineShape({
     authMethod: enumShape(UsageAuthMethod),
     /** Unset when the user picked none, and for a provider's own login. */
     color: nullableShape(enumShape(AuthMethodColor)),
+    /** The custom provider a `UsageProvider.Custom` auth method logs in to. */
+    customProviderName: nullableShape(''),
+    /** The color the user picked for that custom provider. */
+    customProviderColor: nullableShape(enumShape(AuthMethodColor)),
     /** The user left it out of the Usage page. */
     isHidden: false,
 });
@@ -175,7 +193,7 @@ export type DailyUsage = typeof dailyUsageShape.runtimeType;
 
 /** Usage for one place a plugin ran AI: a folder, a thread, or a PR. */
 export const usageGroupShape = defineShape({
-    source: enumShape(UsageSource),
+    origin: nullableShape(enumShape(ThreadOrigin)),
     provider: enumShape(UsageProvider),
     repoPath: '',
     folder: '',

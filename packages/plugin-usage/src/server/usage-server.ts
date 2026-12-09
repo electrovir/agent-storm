@@ -14,7 +14,7 @@ import {
 import {type AnyDuration, convertDuration} from 'date-vir';
 import {randomUUID} from 'node:crypto';
 import {
-    type AuthMethodColor,
+    type AuthMethodInfo,
     type PlanLimits,
     type PlanLimitWindow,
     type PlanResetCredit,
@@ -63,6 +63,7 @@ const planLimitReaders: Readonly<
     [UsageProvider.Claude]: undefined,
     [UsageProvider.Codex]: readCodexPlanLimits,
     [UsageProvider.Antigravity]: undefined,
+    [UsageProvider.Custom]: undefined,
 };
 
 const loginReadProviders = getEnumValues(UsageProvider).filter((provider) => {
@@ -98,10 +99,15 @@ export default definePluginServer({
             planHistoryRevision: string;
             visiblePlanLimitKeys: ReadonlySet<string> | undefined;
             /**
-             * Each Agent Storm auth method's color, by auth method key, as the Build plugin last
-             * synced them. Kept out of the database since only existing auth methods have one.
+             * Each Agent Storm auth method's color and its custom provider's, by auth method key,
+             * as the Build plugin last synced them. Kept out of the database since only existing
+             * auth methods have them.
              */
-            authMethodColors: Readonly<Partial<Record<string, AuthMethodColor>>>;
+            syncedColors: Readonly<
+                Partial<
+                    Record<string, Readonly<Pick<AuthMethodInfo, 'color' | 'customProviderColor'>>>
+                >
+            >;
             /** Each provider login's reading in progress. */
             planReads: PartialWithUndefined<Record<UsageProvider, Promise<void>>>;
             /** Each provider login's reading waiting out the gap between readings. */
@@ -158,7 +164,7 @@ export default definePluginServer({
             ),
             planHistoryRevision: randomUUID(),
             visiblePlanLimitKeys: undefined,
-            authMethodColors: {},
+            syncedColors: {},
             planReads: {},
             planReadTimers: {},
             usageEventTimer: undefined,
@@ -389,7 +395,7 @@ export default definePluginServer({
                     authMethods: usage.authMethods.map((authMethod) => {
                         return {
                             ...authMethod,
-                            color: state.authMethodColors[authMethod.key],
+                            ...state.syncedColors[authMethod.key],
                         };
                     }),
                 };
@@ -416,12 +422,18 @@ export default definePluginServer({
                         ...loginReadProviders.map(toLoginPlanKey),
                         ...authMethods.map(({id}) => id),
                     ]);
-                    state.authMethodColors = arrayToObject(authMethods, ({id, color}) => {
-                        return {
-                            key: id,
-                            value: color,
-                        };
-                    });
+                    state.syncedColors = arrayToObject(
+                        authMethods,
+                        ({id, color, customProviderColor}) => {
+                            return {
+                                key: id,
+                                value: {
+                                    color,
+                                    customProviderColor,
+                                },
+                            };
+                        },
+                    );
                     await store.syncSavedAuthMethods(authMethods);
                     announceAuthMethods();
                     emitPlanLimits();
@@ -461,6 +473,9 @@ export default definePluginServer({
                             savedPlanLimitWrites.delete(savedAuthMethodId);
                         }
                     }
+                },
+                async fillThreadOrigins(readThreads) {
+                    await store.fillThreadOrigins(readThreads);
                 },
                 async readThreadsCost(params) {
                     return await store.readThreadsCost(params);

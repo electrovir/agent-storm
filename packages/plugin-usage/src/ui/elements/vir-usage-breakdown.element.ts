@@ -1,14 +1,14 @@
+import {type ThreadOrigin} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {type PartialWithUndefined} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {tooltip, ViraButton, viraColorPalette, ViraEmphasis, ViraSize, viraThemeByKeys} from 'vira';
 import {
     type AuthMethodColor,
+    threadOriginPluginLabels,
     type UsageGroup,
     type UsageProvider,
     usageProviderLabels,
-    type UsageSource,
-    usageSourceLabels,
     type UsageTotals,
 } from '../../usage-api.js';
 import {
@@ -47,7 +47,7 @@ export type UsageBreakdownRow = Readonly<
         /** Shown under `name`. */
         location: string;
         /** The table shows a Plugin column when any row sets this. */
-        source: UsageSource;
+        origin: ThreadOrigin;
         /** Drawn as a dot before `name` when the table `hasColorDots`. */
         color: AuthMethodColor;
         /** The part of `totals` spent at a faster speed. */
@@ -60,7 +60,7 @@ export function toGroupBreakdownRow(group: Readonly<UsageGroup>) {
         name: findGroupName(group),
         location: findGroupLocation(group),
         provider: group.provider,
-        source: group.source,
+        origin: group.origin || undefined,
         totals: group.totals,
         fastTotals: group.fastTotals || undefined,
     };
@@ -161,7 +161,7 @@ export const VirUsageBreakdown = defineAppElement<{
             `;
         }
         const isCollapsed = !state.isShowingAll && inputs.rows.length > collapsedRowCount;
-        const hasSourceColumn = inputs.rows.some((row) => row.source);
+        const hasSourceColumn = inputs.rows.some((row) => row.origin);
         return html`
             <table>
                 <thead>
@@ -187,7 +187,9 @@ export const VirUsageBreakdown = defineAppElement<{
                                     ${hasSourceColumn
                                         ? html`
                                               <td>
-                                                  ${row.source ? usageSourceLabels[row.source] : ''}
+                                                  ${row.origin
+                                                      ? threadOriginPluginLabels[row.origin]
+                                                      : ''}
                                               </td>
                                           `
                                         : nothing}
