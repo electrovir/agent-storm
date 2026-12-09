@@ -1,3 +1,4 @@
+import {PromiseQueue} from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
 import {resolve} from 'node:path';
 import {defineShape, parseJsonWithShape} from 'object-shape-tester';
@@ -24,6 +25,7 @@ const trustedFoldersCache: {
 } = {
     snapshot: undefined,
 };
+const trustWrites = new PromiseQueue();
 
 /**
  * Every folder an admin trusted, each of which also trusts every folder beneath it.
@@ -58,6 +60,9 @@ export function findTrustingFolder({
     folder: string;
     trustedFolders: ReadonlyArray<string>;
 }>) {
+    if (!trustedFolders.length) {
+        return undefined;
+    }
     const normalizedFolder = normalizePath(folder);
     return trustedFolders.reduce<string | undefined>((nearest, trustedFolder) => {
         if (nearest != undefined && trustedFolder.length <= nearest.length) {
@@ -111,22 +116,24 @@ export async function saveFolderTrust({
     isTrusted: boolean;
 }>) {
     const normalizedFolder = normalizePath(folder);
-    const otherFolders = (await readTrustedFolders()).filter(
-        (trustedFolder) => trustedFolder !== normalizedFolder,
-    );
-    await writeFileAtomically({
-        path: trustedFoldersPath,
-        contents: JSON.stringify(
-            {
-                folders: isTrusted
-                    ? [
-                          ...otherFolders,
-                          normalizedFolder,
-                      ]
-                    : otherFolders,
-            },
-            undefined,
-            4,
-        ),
+    await trustWrites.add(async () => {
+        const otherFolders = (await readTrustedFolders()).filter(
+            (trustedFolder) => trustedFolder !== normalizedFolder,
+        );
+        await writeFileAtomically({
+            path: trustedFoldersPath,
+            contents: JSON.stringify(
+                {
+                    folders: isTrusted
+                        ? [
+                              ...otherFolders,
+                              normalizedFolder,
+                          ]
+                        : otherFolders,
+                },
+                undefined,
+                4,
+            ),
+        });
     });
 }

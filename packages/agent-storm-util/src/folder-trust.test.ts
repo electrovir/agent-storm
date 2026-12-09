@@ -64,6 +64,25 @@ describe(saveFolderTrust.name, () => {
     const parent = join(dataDir, 'repos');
     const child = join(parent, 'app');
 
+    it('keeps both concurrent updates to different folders', async () => {
+        await rm(trustedFoldersPath, {
+            force: true,
+        });
+        const folders = [
+            parent,
+            child,
+        ];
+        await Promise.all(
+            folders.map((folder) => {
+                return saveFolderTrust({
+                    folder,
+                    isTrusted: true,
+                });
+            }),
+        );
+        assert.deepEquals(await readTrustedFolders(), folders);
+    });
+
     it('forgets only the folder named, so a trusted parent still covers it', async () => {
         await rm(trustedFoldersPath, {
             force: true,
