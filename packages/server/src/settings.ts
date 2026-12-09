@@ -41,31 +41,35 @@ import {unknownObjectShape} from './unknown-object-shape.js';
 import {getUserStore} from './users-database.js';
 
 /**
- * Moves the top-level `terminalClickableLinks` to the terminal plugin's `clickableLinks` setting. A
- * value the file already has under the plugin wins. Returns `undefined` when the settings have no
- * `terminalClickableLinks`.
+ * Moves the links setting from where older files kept it (the top-level `terminalClickableLinks`,
+ * then the terminal plugin's `clickableLinks`) to the top-level `clickableLinks`. The newest place
+ * that has a value wins. Returns `undefined` when neither old place is in the settings.
  */
-export function migrateTerminalClickableLinks(
-    parsed: Readonly<UnknownObject>,
-): UnknownObject | undefined {
-    if (!check.hasKey(parsed, 'terminalClickableLinks')) {
-        return undefined;
-    }
+export function migrateClickableLinks(parsed: Readonly<UnknownObject>): UnknownObject | undefined {
     const pluginSettings = checkValidShape(parsed.pluginSettings, unknownObjectShape)
         ? parsed.pluginSettings
         : {};
     const terminalSettings = checkValidShape(pluginSettings[terminalPluginId], unknownObjectShape)
         ? pluginSettings[terminalPluginId]
         : {};
+    const hasPluginValue = check.hasKey(terminalSettings, 'clickableLinks');
+    if (!hasPluginValue && !check.hasKey(parsed, 'terminalClickableLinks')) {
+        return undefined;
+    }
+    const remainingTerminalSettings = omitObjectKeys(terminalSettings, ['clickableLinks']);
     return {
         ...omitObjectKeys(parsed, ['terminalClickableLinks']),
-        pluginSettings: {
-            ...pluginSettings,
-            [terminalPluginId]: {
-                clickableLinks: parsed.terminalClickableLinks,
-                ...terminalSettings,
-            },
-        },
+        clickableLinks: check.hasKey(parsed, 'clickableLinks')
+            ? parsed.clickableLinks
+            : hasPluginValue
+              ? terminalSettings.clickableLinks
+              : parsed.terminalClickableLinks,
+        pluginSettings: Object.keys(remainingTerminalSettings).length
+            ? {
+                  ...pluginSettings,
+                  [terminalPluginId]: remainingTerminalSettings,
+              }
+            : omitObjectKeys(pluginSettings, [terminalPluginId]),
     };
 }
 
@@ -269,7 +273,7 @@ export function parseSettings({
     const merged = withSettingsDefaults({
         defaults: defaultSettings,
         /** Files written while self-improvement was built in may still have its setting. */
-        saved: omitObjectKeys(migrateTerminalClickableLinks(rawSettings) || rawSettings, [
+        saved: omitObjectKeys(migrateClickableLinks(rawSettings) || rawSettings, [
             'disableSelfImprovement',
         ]),
     });

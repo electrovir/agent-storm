@@ -34,12 +34,14 @@ const coreSettingsSections: Readonly<
             'scrollback',
             'https',
             'logs',
+            'links',
         ],
         schemaCardTitle: undefined,
         schemaKeys: [
             'disableUpdateCheck',
             'tlsCertPath',
             'enableDebugLogs',
+            'clickableLinks',
         ],
     },
     [SettingsSection.Typography]: {
