@@ -28,7 +28,7 @@ const imageExtensions: ReadonlyArray<string> = [
  * An absolute path to a file named the way `saveUpload` names uploads: a timestamp, a cuid, then
  * the sanitized original name.
  */
-const uploadPathRegExp = /^\/(?:.*\/)?\d+-[a-z][a-z\d]{23}-([^/]+)$/;
+const uploadPathRegExp = /^\/(?:\S*\/)?\d+-[a-z][a-z\d]{23}-([^/\s]+)$/;
 
 /** Whether `path` is a file the composer uploaded, such as an attachment on a sent message. */
 export function isUploadPath(path: string) {
@@ -58,15 +58,26 @@ export function toMessageAttachment(path: string): MessageAttachment {
     };
 }
 
+/**
+ * A space also separates upload paths from the text, because the server prefixes a new worktree
+ * thread's first message with the open-worktree command, on the same line as an attachment-only
+ * message's first path. `findMessageTextEnd` walks back over the same separators; keep them in
+ * sync.
+ */
+const attachmentSeparatorRegExp = /[\n ]/;
+
 function findMessageTextEnd(message: string) {
     /** Walks back from the end instead of splitting, so a large message isn't copied line by line. */
     let textEnd = message.length;
     while (textEnd > 0) {
-        const lineBreak = message.lastIndexOf('\n', textEnd - 1);
-        if (!isUploadPath(message.slice(lineBreak + 1, textEnd))) {
+        const separator = Math.max(
+            message.lastIndexOf('\n', textEnd - 1),
+            message.lastIndexOf(' ', textEnd - 1),
+        );
+        if (!isUploadPath(message.slice(separator + 1, textEnd))) {
             break;
         }
-        textEnd = lineBreak;
+        textEnd = separator;
     }
     return textEnd;
 }
@@ -85,7 +96,7 @@ export function splitMessageAttachments(message: string) {
                 ? []
                 : message
                       .slice(textEnd + 1)
-                      .split('\n')
+                      .split(attachmentSeparatorRegExp)
                       .map(toMessageAttachment),
     };
 }

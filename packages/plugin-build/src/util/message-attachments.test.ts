@@ -1,6 +1,6 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {splitMessageAttachments} from './message-attachments.js';
+import {splitMessageAttachments, toMessageAttachment} from './message-attachments.js';
 
 const uploadsDir = '/var/folders/xy/T/agent-storm-plugins/build';
 
@@ -32,6 +32,20 @@ describe(splitMessageAttachments.name, () => {
                         isPastedText: true,
                     },
                 ],
+            },
+        );
+    });
+    it('splits an upload path off the open-worktree command on its line', () => {
+        const upload = `${uploadsDir}/1763500000000-a12345678901234567890123-pasted-text.txt`;
+
+        assert.deepEquals(
+            splitMessageAttachments(`/agent-storm:open-worktree ${upload}\n${upload}`),
+            {
+                text: '/agent-storm:open-worktree',
+                attachments: [
+                    upload,
+                    upload,
+                ].map(toMessageAttachment),
             },
         );
     });
