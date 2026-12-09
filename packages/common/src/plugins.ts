@@ -176,6 +176,10 @@ export type PluginTurnedOff = typeof pluginTurnedOffShape.runtimeType;
  * activities and panes list in.
  */
 export const pluginsResponseShape = defineShape({
+    /** The revision of this exact catalog, also reported by folder polls. */
+    revision: optionalShape('', {
+        alsoUndefined: true,
+    }),
     /** The `@agent-storm/core` version the running app supplies to plugins. */
     coreVersion: '',
     /** Where external plugins go: each folder, or symlink to one, in here is a plugin. */

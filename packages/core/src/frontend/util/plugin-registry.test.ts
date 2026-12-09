@@ -38,17 +38,23 @@ function createCatalog(status: PluginStatus) {
     };
 }
 
-function createRegistryFixture(readPluginResponse: (path: string) => MaybePromise<Response>) {
+const startupRevision = 'current-revision';
+
+function createRegistryFixture(
+    readPluginResponse: (path: string) => MaybePromise<Response>,
+    folderListingReady?: Promise<unknown>,
+) {
     const originalFetch = client.fetchOverride;
     const originalSnapshot = localStorageClient.sidebarSnapshot.read();
-    let pluginsRevision = 'current-revision';
+    let pluginsRevision = startupRevision;
     client.fetchOverride = (_url, _request, {path}) => {
         if (path === foldersEndpoint.path) {
-            return Response.json({
+            const response = Response.json({
                 ...foldersEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok].responseData
                     .default,
                 pluginsRevision,
             });
+            return folderListingReady ? folderListingReady.then(() => response) : response;
         } else if (path === settingsEndpoint.path) {
             return Response.json(settingsShape.default);
         } else if (path === updateCheckEndpoint.path) {
@@ -101,6 +107,56 @@ function createRegistryFixture(readPluginResponse: (path: string) => MaybePromis
 }
 
 describe(createPluginRegistry.name, () => {
+    it('reuses a catalog that already has the reported revision', async () => {
+        const folderListingReady = new DeferredPromise<undefined>();
+        const initialCatalog = {
+            ...createCatalog(PluginStatus.Disabled),
+            revision: startupRevision,
+        };
+        const changedCatalog = {
+            ...createCatalog(PluginStatus.Blocked),
+            revision: 'received-revision',
+        };
+        let catalogReads = 0;
+        const fixture = createRegistryFixture((path) => {
+            assert.strictEquals(path, pluginsEndpoint.path);
+            return Response.json(++catalogReads === 1 ? initialCatalog : changedCatalog);
+        }, folderListingReady.promise);
+        const initialLoaded = new DeferredPromise<undefined>();
+        const changedLoaded = new DeferredPromise<undefined>();
+        const stopListening = fixture.registry.listen(true, ({response}) => {
+            if (response?.revision === initialCatalog.revision) {
+                initialLoaded.resolve(undefined);
+            } else if (response?.revision === changedCatalog.revision) {
+                changedLoaded.resolve(undefined);
+            }
+        });
+        try {
+            await initialLoaded.promise;
+            folderListingReady.resolve(undefined);
+            await fixture.refresh();
+            const startupReads = catalogReads;
+
+            await fixture.refresh('requested-revision');
+            await changedLoaded.promise;
+            await fixture.refresh(changedCatalog.revision);
+            assert.deepEquals(
+                {
+                    startupReads,
+                    catalogReads,
+                },
+                {
+                    startupReads: 1,
+                    catalogReads: 2,
+                },
+            );
+        } finally {
+            folderListingReady.resolve(undefined);
+            stopListening();
+            fixture.destroy();
+        }
+    });
+
     [
         {
             outcome: 'answers late',

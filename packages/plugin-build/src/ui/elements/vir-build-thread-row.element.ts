@@ -14,6 +14,7 @@ import {extractEventTarget} from '@augment-vir/web';
 import {
     css,
     defineElementEvent,
+    type DirectiveOutput,
     guard,
     html,
     type HTMLTemplateResult,
@@ -49,10 +50,7 @@ import {
 } from './thread-display.js';
 import {unapprovedSettingsIcons} from './vir-folder-settings-modal.element.js';
 
-const prStatusMarkupByFolder = new WeakMap<
-    Readonly<FolderInfo>,
-    ReturnType<typeof renderFolderStatus>
->();
+const prStatusMarkupByFolder = new WeakMap<Readonly<FolderInfo>, DirectiveOutput>();
 const folderStatusIconBindings = new WeakMap<
     Readonly<ViraIconSvg>,
     ReturnType<typeof ViraIcon.assign>
@@ -463,7 +461,15 @@ export const VirBuildThreadRow = defineAppElement<{
               (folderInfo?.parentRepoPath ? folderInfo.branch : undefined);
         const folderStatus = hasPrUrl
             ? getOrSetFromMap(prStatusMarkupByFolder, folderInfo, () => {
-                  return renderFolderStatus(getPrRingDisplay(folderInfo));
+                  const display = getPrRingDisplay(folderInfo);
+                  const markup = renderFolderStatus(display);
+                  return guard(
+                      [
+                          display.icon,
+                          display.tooltip,
+                      ],
+                      () => markup,
+                  );
               })
             : worktreeBranch
               ? guard([worktreeBranch], () => {

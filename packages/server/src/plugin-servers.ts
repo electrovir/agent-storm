@@ -391,46 +391,15 @@ export async function startPluginServers(sendEvent: SendPluginEvent) {
     await queuePluginServerSync();
 }
 
-function waitForPluginStarts(starts: typeof pluginServers.starts) {
-    return Promise.all(
-        getObjectTypedEntries(starts).map(
-            async ([
+async function collectPluginOnboardingSteps(starts: typeof pluginServers.starts) {
+    const running = await Promise.all(
+        getObjectTypedKeys(starts).map(async (pluginId) => {
+            return {
                 pluginId,
-                start,
-            ]) => {
-                return {
-                    pluginId,
-                    server: (await start.readRunning()).server,
-                };
-            },
-        ),
+                server: (await starts[pluginId]?.readRunning())?.server,
+            };
+        }),
     );
-}
-
-/**
- * The plugin list for one set of starts, so later calls reuse it instead of waiting on every start
- * again.
- */
-const runningPluginsByStarts = new WeakMap<
-    typeof pluginServers.starts,
-    MaybePromise<Awaited<ReturnType<typeof waitForPluginStarts>>>
->();
-
-/** Every running plugin's setup steps, once each active plugin has finished starting. */
-export async function readPluginOnboardingSteps() {
-    if (pluginServers.sync !== idlePluginSync) {
-        await pluginServers.sync;
-    }
-    const starts = pluginServers.starts;
-    const cached = runningPluginsByStarts.get(starts);
-    const reading = cached ?? waitForPluginStarts(starts);
-    if (!cached) {
-        runningPluginsByStarts.set(starts, reading);
-    }
-    const running = check.isPromise(reading) ? await reading : reading;
-    if (!cached) {
-        runningPluginsByStarts.set(starts, running);
-    }
     const steps: {
         id: ReturnType<typeof buildPluginOnboardingStepId>;
         isDone: NonNullable<
@@ -456,6 +425,29 @@ export async function readPluginOnboardingSteps() {
             );
         }
     });
+    return steps;
+}
+
+const onboardingStepsByStarts = new WeakMap<
+    typeof pluginServers.starts,
+    MaybePromise<Awaited<ReturnType<typeof collectPluginOnboardingSteps>>>
+>();
+
+/** Every running plugin's setup steps, once each active plugin has finished starting. */
+export async function readPluginOnboardingSteps() {
+    if (pluginServers.sync !== idlePluginSync) {
+        await pluginServers.sync;
+    }
+    const starts = pluginServers.starts;
+    const cached = onboardingStepsByStarts.get(starts);
+    const reading = cached ?? collectPluginOnboardingSteps(starts);
+    if (!cached) {
+        onboardingStepsByStarts.set(starts, reading);
+    }
+    const steps = check.isPromise(reading) ? await reading : reading;
+    if (!cached) {
+        onboardingStepsByStarts.set(starts, steps);
+    }
     return steps;
 }
 

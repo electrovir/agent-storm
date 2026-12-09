@@ -23,6 +23,7 @@ function createGroup({
         worktreeBranch: null,
         provider: AiProvider.Claude,
         model: '',
+        isUltracodeEnabled: false,
         runtimeMode: RuntimeMode.FullAccess,
         title: threadTitle || '',
         status: ThreadStatus.Idle,
@@ -146,6 +147,39 @@ describe(arrangeRepoGroups.name, () => {
                 folderInfo,
             }),
             alphabetical,
+        );
+    });
+    it('reuses alphabetical sorting while status ranking cannot change the order', () => {
+        const params = {
+            groups,
+            folderInfo: new Map(),
+            repos: [],
+            sorting: SidebarSorting.Status,
+            onlyShowRecent: false,
+            showHidden: true,
+            searchQuery: '',
+        };
+        const alphabetical = arrangeRepoGroups(params);
+        const withStatus = {
+            ...params,
+            folderInfo: new Map([
+                [
+                    '/repos/beta',
+                    {
+                        ...folderInfoShape.default,
+                        path: '/repos/beta',
+                        prStatus: PrStatus.Merged,
+                    },
+                ],
+            ]),
+        };
+        assert.strictEquals(arrangeRepoGroups(withStatus), alphabetical);
+        assert.strictEquals(
+            arrangeRepoGroups({
+                ...withStatus,
+                sortFolders: true,
+            })[0]?.repo.name,
+            'beta',
         );
     });
     it('hides folders without threads or recent use and sorts the rest', () => {

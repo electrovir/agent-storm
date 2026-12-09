@@ -7,26 +7,30 @@ export function listSlowestEntries<Entry>(
     getMilliseconds: (entry: Readonly<Entry>) => number,
     limit: number,
 ) {
-    const slowest: Readonly<Entry>[] = [];
     const lastIndex = (Math.trunc(limit) || 0) - 1;
     if (lastIndex < 0) {
-        return slowest;
+        return [];
     }
+    const slowest: {entry: Readonly<Entry>; milliseconds: number}[] = [];
     for (const entry of entries) {
         const milliseconds = getMilliseconds(entry);
         const lastListed = slowest[lastIndex];
         if (lastListed != undefined) {
-            if (milliseconds <= getMilliseconds(lastListed)) {
+            if (milliseconds <= lastListed.milliseconds) {
                 continue;
             }
             slowest.pop();
         }
-        const index = slowest.findIndex((listed) => milliseconds > getMilliseconds(listed));
+        const index = slowest.findIndex((listed) => milliseconds > listed.milliseconds);
+        const rankedEntry = {
+            entry,
+            milliseconds,
+        };
         if (index === -1) {
-            slowest.push(entry);
+            slowest.push(rankedEntry);
         } else {
-            slowest.splice(index, 0, entry);
+            slowest.splice(index, 0, rankedEntry);
         }
     }
-    return slowest;
+    return slowest.map(({entry}) => entry);
 }

@@ -1,5 +1,6 @@
 import {PaneStatus} from '@agent-storm/common';
-import {css, html, nothing, type HtmlInterpolation} from 'element-vir';
+import {mapObjectValues} from '@augment-vir/common';
+import {css, guard, html, nothing, type HtmlInterpolation} from 'element-vir';
 import {
     createSizedIcon,
     LucideHourglassIcon,
@@ -12,28 +13,40 @@ import {
 import {defineAppElement} from '../define-app-element.js';
 import {spinAnimationCss, spinKeyframesCss} from './spin-styles.js';
 
-const activityIndicators: Readonly<
-    Record<
-        PaneStatus,
-        | Readonly<{
-              icon: ViraIconSvg;
-              title: string;
-          }>
-        | undefined
-    >
-> = {
-    [PaneStatus.None]: undefined,
-    [PaneStatus.Busy]: {
-        icon: createSizedIcon(LucideLoaderIcon, 12),
-        title: 'Working',
+const activityIndicators = mapObjectValues(
+    {
+        [PaneStatus.None]: undefined,
+        [PaneStatus.Busy]: {
+            icon: createSizedIcon(LucideLoaderIcon, 12),
+            title: 'Working',
+        },
+        [PaneStatus.Stalled]: {
+            icon: createSizedIcon(LucideHourglassIcon, 12),
+            title: 'Unfinished work, but no sign of activity for a while. It may be stuck.',
+        },
+        [PaneStatus.Idle]: undefined,
+        [PaneStatus.Exited]: undefined,
+    } satisfies Record<PaneStatus, Readonly<{icon: ViraIconSvg; title: string}> | undefined>,
+    (status, indicator) => {
+        const template = html`
+            <span
+                class="activity"
+                ${indicator ? tooltip(indicator.title) : nothing}
+                ?data-busy=${status === PaneStatus.Busy}
+                ?data-stalled=${status === PaneStatus.Stalled}
+            >
+                ${indicator
+                    ? html`
+                          <${ViraIcon.assign({
+                              icon: indicator.icon,
+                          })}></${ViraIcon}>
+                      `
+                    : nothing}
+            </span>
+        `;
+        return guard([status], () => template);
     },
-    [PaneStatus.Stalled]: {
-        icon: createSizedIcon(LucideHourglassIcon, 12),
-        title: 'Unfinished work, but no sign of activity for a while. It may be stuck.',
-    },
-    [PaneStatus.Idle]: undefined,
-    [PaneStatus.Exited]: undefined,
-};
+);
 
 /**
  * A pane tab's label: its kind's icon, its name, and what its session is doing. It renders inside
@@ -80,33 +93,17 @@ export const VirPaneTabLabel = defineAppElement<{
         ${spinKeyframesCss}
     `,
     render({inputs}) {
-        const indicator = inputs.status ? activityIndicators[inputs.status] : undefined;
         return html`
             ${inputs.iconContent ??
-            html`
-                <${ViraIcon.assign({
-                    icon: inputs.icon,
-                })}></${ViraIcon}>
-            `}
+            guard([inputs.icon], () => {
+                return html`
+                    <${ViraIcon.assign({
+                        icon: inputs.icon,
+                    })}></${ViraIcon}>
+                `;
+            })}
             <span>${inputs.labelContent ?? inputs.label}</span>
-            ${inputs.status
-                ? html`
-                      <span
-                          class="activity"
-                          ${indicator?.title ? tooltip(indicator.title) : nothing}
-                          ?data-busy=${inputs.status === PaneStatus.Busy}
-                          ?data-stalled=${inputs.status === PaneStatus.Stalled}
-                      >
-                          ${indicator
-                              ? html`
-                                    <${ViraIcon.assign({
-                                        icon: indicator.icon,
-                                    })}></${ViraIcon}>
-                                `
-                              : nothing}
-                      </span>
-                  `
-                : nothing}
+            ${inputs.status ? activityIndicators[inputs.status] : nothing}
         `;
     },
 });

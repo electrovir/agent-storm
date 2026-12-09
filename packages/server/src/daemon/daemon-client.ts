@@ -133,9 +133,10 @@ export async function fetchPaneStatuses(): Promise<StatusEntry[]> {
      * A daemon started by a release that still had AI terminal tabs reports their panes until
      * {@link killLegacyPanes} kills them.
      */
-    return response.panes.filter(({kind}) => {
+    function isSupported({kind}: Readonly<StatusEntry>) {
         return getOrSetFromMap(isSupportedByKind, kind, () => check.isEnumValue(kind, PaneKind));
-    });
+    }
+    return response.panes.every(isSupported) ? response.panes : response.panes.filter(isSupported);
 }
 
 /**

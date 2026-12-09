@@ -426,13 +426,14 @@ async function readPluginsNow({
 }
 
 type PluginsRead = Awaited<ReturnType<typeof readPluginsNow>>;
+type VersionedPluginsResponse = PluginsRead['response'] & {revision: string};
 
 const pluginsCache: {
     /** Dropped whenever a watched folder or a decision changes. */
     read:
         | {
-              result: Promise<PluginsRead & {revision: string}>;
-              response: Promise<PluginsRead['response']> | undefined;
+              result: Promise<Omit<PluginsRead, 'response'> & {response: VersionedPluginsResponse}>;
+              response: Promise<VersionedPluginsResponse> | undefined;
               revision: Promise<string> | undefined;
           }
         | undefined;
@@ -517,7 +518,10 @@ function readPluginsCached() {
             }
             return {
                 ...read,
-                revision,
+                response: {
+                    ...read.response,
+                    revision,
+                },
             };
         });
         pluginsCache.read = {
@@ -544,7 +548,7 @@ export function readPlugins() {
 /** Changes whenever {@link readPlugins} would answer differently. */
 export function readPluginsRevision() {
     const read = readPluginsCached();
-    read.revision ??= read.result.then(({revision}) => revision);
+    read.revision ??= read.result.then(({response}) => response.revision);
     return read.revision;
 }
 

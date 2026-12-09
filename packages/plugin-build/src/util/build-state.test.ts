@@ -460,4 +460,28 @@ describe(findThreadRepos.name, () => {
             folderData.destroy();
         }
     });
+    it('drops removed repos after an unchanged prefix', () => {
+        const folderData = createFolderData();
+        try {
+            setRepoNames(folderData, {
+                '/repo': 'repo',
+                '/removed': 'removed',
+            });
+            const first = findThreadRepos({
+                folderData,
+            });
+            setRepoNames(folderData, {
+                '/repo': 'repo',
+            });
+
+            assert.deepEquals(
+                findThreadRepos({
+                    folderData,
+                }),
+                first.slice(0, 1),
+            );
+        } finally {
+            folderData.destroy();
+        }
+    });
 });

@@ -18,12 +18,12 @@ import {
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {
+    filterMap,
     getObjectTypedEntries,
     getObjectTypedValues,
-    getOrSet,
     getOrSetFromMap,
 } from '@augment-vir/common';
-import {css, html, listen, nothing} from 'element-vir';
+import {css, guard, html, listen, nothing} from 'element-vir';
 import {type FullSpaRoute} from 'spa-router-vir';
 import {
     createColoredIcon,
@@ -207,11 +207,27 @@ function groupPaneAttentionScopes(context: AppContext) {
             });
             if (attention) {
                 scopesByAttention ??= {};
-                getOrSet(scopesByAttention, attention, () => new Set()).add(scope);
+                const scopes = (scopesByAttention[attention] ??= new Set());
+                scopes.add(scope);
             }
         }
     }
-    return scopesByAttention;
+    if (!scopesByAttention) {
+        return undefined;
+    }
+    return filterMap(
+        paneAttentionPriority,
+        (attention) => {
+            const scopes = scopesByAttention[attention];
+            return (
+                scopes && {
+                    attention,
+                    scopes,
+                }
+            );
+        },
+        check.isDefined,
+    );
 }
 
 function findTabAttention(
@@ -221,14 +237,19 @@ function findTabAttention(
     if (!paneAttentionScopes || !tab.findShownPaneAttentions) {
         return undefined;
     }
-    for (const attention of paneAttentionPriority) {
-        const scopes = paneAttentionScopes[attention];
-        if (!scopes) {
-            continue;
-        }
+    const shownAttentionsByScope =
+        paneAttentionScopes.length > 1
+            ? new Map<string | undefined, ReadonlyArray<PaneAttention>>()
+            : undefined;
+    for (const {attention, scopes} of paneAttentionScopes) {
         for (const scope of scopes) {
-            if (tab.findShownPaneAttentions(scope).includes(attention)) {
+            const cached = shownAttentionsByScope?.get(scope);
+            const shownAttentions = cached ?? tab.findShownPaneAttentions(scope);
+            if (shownAttentions.includes(attention)) {
                 return attention;
+            }
+            if (!cached) {
+                shownAttentionsByScope?.set(scope, shownAttentions);
             }
         }
     }
@@ -252,15 +273,6 @@ export const VirMainTabs = defineAppElement<{
     state() {
         return {
             isVisibilityMenuOpen: false,
-            /** Where a dragged tab would land, relative to the host. */
-            dropLine: undefined as
-                | Readonly<{
-                      left: number;
-                      top: number;
-                      width: number;
-                      height: number;
-                  }>
-                | undefined,
         };
     },
     styles: css`
@@ -361,7 +373,7 @@ export const VirMainTabs = defineAppElement<{
                         keepOpenAfterInteraction: true,
                         onClick() {
                             setActivityEnabled({
-                                context,
+                                context: host.instanceInputs.context,
                                 activity,
                                 isEnabled: !isEnabled,
                             });
@@ -407,6 +419,7 @@ export const VirMainTabs = defineAppElement<{
                 return;
             }
             const dropTargets = elements.toSpliced(draggedIndex, 1);
+            const dropLine = host.shadowRoot.querySelector<HTMLDivElement>('.drop-line');
             function findInsertIndex({clientX, clientY}: Readonly<PointerEvent>) {
                 return countElementsBefore({
                     elements: dropTargets,
@@ -420,6 +433,9 @@ export const VirMainTabs = defineAppElement<{
                 captureElement: host,
                 onStart() {},
                 onMove(moveEvent) {
+                    if (!dropLine) {
+                        return;
+                    }
                     const insertIndex = findInsertIndex(moveEvent);
                     const hostRect = host.getBoundingClientRect();
                     const edge =
@@ -430,29 +446,28 @@ export const VirMainTabs = defineAppElement<{
                             isVertical ? 'bottom' : 'right'
                         ] ??
                         0;
-                    const nextDropLine = isVertical
-                        ? {
-                              left: 0,
-                              top: edge - hostRect.top - dropLineThicknessPx / 2,
-                              width: hostRect.width,
-                              height: dropLineThicknessPx,
-                          }
-                        : {
-                              left: edge - hostRect.left - dropLineThicknessPx / 2,
-                              top: 0,
-                              width: dropLineThicknessPx,
-                              height: hostRect.height,
-                          };
-                    if (!check.deepEquals(host.instanceState.dropLine, nextDropLine)) {
-                        updateState({
-                            dropLine: nextDropLine,
-                        });
-                    }
+                    Object.assign(
+                        dropLine.style,
+                        isVertical
+                            ? {
+                                  left: '0px',
+                                  top: `${edge - hostRect.top - dropLineThicknessPx / 2}px`,
+                                  width: `${hostRect.width}px`,
+                                  height: `${dropLineThicknessPx}px`,
+                              }
+                            : {
+                                  left: `${edge - hostRect.left - dropLineThicknessPx / 2}px`,
+                                  top: '0px',
+                                  width: `${dropLineThicknessPx}px`,
+                                  height: `${hostRect.height}px`,
+                              },
+                    );
+                    dropLine.hidden = false;
                 },
                 onEnd(endEvent) {
-                    updateState({
-                        dropLine: undefined,
-                    });
+                    if (dropLine) {
+                        dropLine.hidden = true;
+                    }
                     if (!endEvent) {
                         return;
                     }
@@ -476,8 +491,6 @@ export const VirMainTabs = defineAppElement<{
                 },
             });
         }
-
-        const dropLine = state.dropLine;
 
         return html`
             ${isVertical ? brandMark : nothing}
@@ -558,22 +571,19 @@ export const VirMainTabs = defineAppElement<{
                     })}
                         slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
                     ></${ViraTabs}>
-                    ${state.isVisibilityMenuOpen ? renderVisibilityMenu() : nothing}
+                    ${state.isVisibilityMenuOpen
+                        ? guard(
+                              [
+                                  order,
+                                  enabledActivities,
+                                  pendingActivityIds,
+                              ],
+                              renderVisibilityMenu,
+                          )
+                        : nothing}
                 </${ViraMenuTrigger}>
             </div>
-            ${dropLine
-                ? html`
-                      <div
-                          class="drop-line"
-                          style=${css`
-                              left: ${dropLine.left}px;
-                              top: ${dropLine.top}px;
-                              width: ${dropLine.width}px;
-                              height: ${dropLine.height}px;
-                          `}
-                      ></div>
-                  `
-                : nothing}
+            <div class="drop-line" hidden></div>
         `;
     },
 });

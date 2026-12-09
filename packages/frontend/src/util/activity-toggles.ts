@@ -3,7 +3,8 @@ import {
     type AnyActivityDefinition,
     type AppContext,
 } from '@agent-storm/core/frontend';
-import {getOrSetFromMap} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {filterMap, getOrSetFromMap} from '@augment-vir/common';
 
 const emptyPendingActivityIds: ReadonlySet<string> = new Set();
 const pendingActivityIdsByList = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
@@ -29,21 +30,27 @@ export function listActivityToggles({
     activities: ReadonlyArray<AnyActivityDefinition>;
 }>) {
     const pendingActivityIds = getPendingActivityIdSet(context.plugins.value.pendingActivityIds);
-    const toggles = activities
-        .filter((activity) => !pendingActivityIds.has(activity.id))
-        .map((activity) => {
-            return {
-                activity,
-                isEnabled: isActivityEnabled(context, activity),
-            };
-        });
-    const enabledCount = toggles.filter((toggle) => toggle.isEnabled).length;
-    return toggles.map((toggle) => {
-        return {
-            ...toggle,
-            isLastEnabled: toggle.isEnabled && enabledCount === 1,
-        };
-    });
+    const toggles = filterMap(
+        activities,
+        (activity) => {
+            return pendingActivityIds.has(activity.id)
+                ? undefined
+                : {
+                      activity,
+                      isEnabled: isActivityEnabled(context, activity),
+                      isLastEnabled: false,
+                  };
+        },
+        check.isDefined,
+    );
+    const firstEnabledIndex = toggles.findIndex((toggle) => toggle.isEnabled);
+    const firstEnabled = toggles[firstEnabledIndex];
+    return firstEnabled && firstEnabledIndex === toggles.findLastIndex((toggle) => toggle.isEnabled)
+        ? toggles.with(firstEnabledIndex, {
+              ...firstEnabled,
+              isLastEnabled: true,
+          })
+        : toggles;
 }
 
 /** Shows or hides one activity's main tab, keeping every other activity's setting. */

@@ -27,6 +27,11 @@ export function findPathName(path: string) {
     return path.split('/').findLast(Boolean) || path;
 }
 
+const listedPathsByRepos = new WeakMap<
+    ReadonlyArray<ThreadRepo>,
+    ReadonlySet<ThreadRepo['path']>
+>();
+
 /**
  * Groups threads in saved repo order. Repos missing from `repos` get groups at the end, ordered by
  * path.
@@ -47,7 +52,9 @@ export function groupThreadsByRepo({
             };
         });
     }
-    const listedPaths = new Set(repos.map((repo) => repo.path));
+    const listedPaths = getOrSetFromMap(listedPathsByRepos, repos, () => {
+        return new Set(repos.map(({path}) => path));
+    });
     const threadsByRepo = Map.groupBy(threads, ({repoPath}) => repoPath);
     const unlistedRepoPaths: string[] = [];
     for (const repoPath of threadsByRepo.keys()) {
@@ -110,7 +117,20 @@ export function upsertItems({
     changedItems.forEach((item) => {
         mergedItems.push(item);
     });
-    return mergedItems.sort((first, second) => first.order - second.order);
+    /**
+     * Streamed items normally arrive in order, so a backwards scan for an out-of-order pair skips
+     * the sort in the common case.
+     */
+    let followingOrder = Infinity;
+    for (let itemIndex = mergedItems.length - 1; itemIndex >= 0; itemIndex--) {
+        const order = assertWrap.isDefined(mergedItems[itemIndex]).order;
+        if (order <= followingOrder) {
+            followingOrder = order;
+        } else {
+            return mergedItems.sort((first, second) => first.order - second.order);
+        }
+    }
+    return mergedItems;
 }
 
 /** Appends a streamed `delta` to the matching item's text. An unknown item id changes nothing. */

@@ -37,6 +37,8 @@ export function createBuildState() {
         /** Active sidebar threads. Live updates can fill this before the first full list loads. */
         threads: new Observable<ReadonlyArray<Readonly<Thread>> | undefined>({
             defaultValue: undefined,
+            /** The default comparison walks unchanged thread objects even when they are shared. */
+            equalityCheck: check.deepEquals,
         }),
         hasLoadedInitialThreads: new Observable<boolean>({
             defaultValue: false,
@@ -44,6 +46,7 @@ export function createBuildState() {
         /** Every `ThreadOrigin.SideChat` thread that isn't archived. */
         sideChats: new Observable<ReadonlyArray<Readonly<Thread>>>({
             defaultValue: [],
+            equalityCheck: check.deepEquals,
         }),
         /**
          * Every thread that isn't archived and isn't a `User` or side chat thread. Other plugins
@@ -51,6 +54,7 @@ export function createBuildState() {
          */
         paneThreads: new Observable<ReadonlyArray<Readonly<Thread>>>({
             defaultValue: [],
+            equalityCheck: check.deepEquals,
         }),
         /** Whether the sidebar shows the folders the user hid. */
         showHiddenRepos: new Observable<boolean>({
@@ -418,31 +422,37 @@ export function findThreadRepos({folderData}: Readonly<Pick<AppContext, 'folderD
     if (cached?.folderInfo === folderInfo) {
         return cached.repos;
     }
-    const listedRepos: ThreadRepo[] = [];
+    /**
+     * Copies only from the first changed repo onward, so an unchanged folder list allocates nothing
+     * and keeps the cached array.
+     */
+    let changedRepos: ThreadRepo[] | undefined;
+    let repoIndex = 0;
     for (const folder of folderInfo.values()) {
         if (folder.parentRepoPath) {
             continue;
         }
         const name = folder.name || findPathName(folder.path);
-        const previousRepo = cached?.repos[listedRepos.length];
-        listedRepos.push(
-            previousRepo?.path === folder.path && previousRepo.name === name
-                ? previousRepo
-                : {
-                      path: folder.path,
-                      name,
-                  },
-        );
+        const previousRepo = cached?.repos[repoIndex];
+        if (previousRepo?.path === folder.path && previousRepo.name === name) {
+            changedRepos?.push(previousRepo);
+        } else {
+            changedRepos ??= cached?.repos.slice(0, repoIndex) ?? [];
+            changedRepos.push({
+                path: folder.path,
+                name,
+            });
+        }
+        repoIndex++;
     }
     /**
      * The sidebar keys its group cache on this array, so it stays the same one while paths and
      * names are unchanged.
      */
     const repos =
-        cached?.repos.length === listedRepos.length &&
-        listedRepos.every((repo, index) => repo === cached.repos[index])
-            ? cached.repos
-            : listedRepos;
+        changedRepos ??
+        (cached?.repos.length === repoIndex ? cached.repos : cached?.repos.slice(0, repoIndex)) ??
+        [];
     threadReposByFolderData.set(folderData, {
         folderInfo,
         repos,

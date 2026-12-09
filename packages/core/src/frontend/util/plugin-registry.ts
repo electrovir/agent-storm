@@ -72,17 +72,17 @@ async function fetchPlugins() {
 }
 
 const sharedModuleImports: Readonly<Record<SharedModuleName, () => Promise<unknown>>> = {
-    async [SharedModuleName.ElementVir]() {
-        return await import('element-vir');
+    [SharedModuleName.ElementVir]() {
+        return import('element-vir');
     },
-    async [SharedModuleName.Vira]() {
-        return await import('vira');
+    [SharedModuleName.Vira]() {
+        return import('vira');
     },
-    async [SharedModuleName.Common]() {
-        return await import('@agent-storm/common');
+    [SharedModuleName.Common]() {
+        return import('@agent-storm/common');
     },
-    async [SharedModuleName.CoreFrontend]() {
-        return await import('../index.js');
+    [SharedModuleName.CoreFrontend]() {
+        return import('../index.js');
     },
 };
 
@@ -96,8 +96,8 @@ const sharedModulesExposure: {
  * Hands the app's own copy of each shared package to plugins. Run only once one loads, since it
  * pulls in all of vira, icons included.
  */
-async function exposeSharedModules() {
-    sharedModulesExposure.promise ||= Promise.all(
+function exposeSharedModules() {
+    sharedModulesExposure.promise ??= Promise.all(
         getObjectTypedValues(SharedModuleName).map(async (name) => {
             return [
                 name,
@@ -111,7 +111,7 @@ async function exposeSharedModules() {
             typedObjectFromEntries(entries),
         );
     });
-    await sharedModulesExposure.promise;
+    return sharedModulesExposure.promise;
 }
 
 function listIds(entries: ReadonlyArray<Readonly<{id: string}>> | undefined) {
@@ -750,18 +750,22 @@ export function createPluginRegistry({
     function dropCollisions(candidates: ReadonlyArray<PluginDefinition>) {
         const takenIds = new Set<string>(hostPanes.map((pane) => pane.id));
         const problems = new Map<PluginDefinition['id'], string>();
+        function isTaken({id}: Readonly<{id: string}>) {
+            return takenIds.has(id);
+        }
         const plugins = candidates.filter((plugin) => {
-            const ids = [
-                plugin.id,
-                ...(plugin.activities || []).map((activity) => activity.id),
-                ...(plugin.panes || []).map((pane) => pane.id),
-            ];
-            const collision = ids.find((id) => takenIds.has(id));
+            const collision = isTaken(plugin)
+                ? plugin.id
+                : (plugin.activities?.find(isTaken) ?? plugin.panes?.find(isTaken))?.id;
             if (collision) {
                 problems.set(plugin.id, `Another plugin already uses the id '${collision}'.`);
                 return false;
             }
-            ids.forEach((id) => {
+            takenIds.add(plugin.id);
+            plugin.activities?.forEach(({id}) => {
+                takenIds.add(id);
+            });
+            plugin.panes?.forEach(({id}) => {
                 takenIds.add(id);
             });
             return true;
@@ -1005,16 +1009,24 @@ export function createPluginRegistry({
     }
 
     async function load(revision: string | undefined) {
-        const request = {
+        let request = {
             revision,
             isPending: true,
         };
         tracking.lastLoadRequest = request;
         try {
             const response = await fetchPlugins();
-            if (tracking.lastLoadRequest === request) {
-                await applyResponse(response);
+            if (tracking.lastLoadRequest !== request) {
+                return;
             }
+            if (response.revision && response.revision !== request.revision) {
+                request = {
+                    ...request,
+                    revision: response.revision,
+                };
+                tracking.lastLoadRequest = request;
+            }
+            await applyResponse(response);
         } catch {
             if (tracking.lastLoadRequest !== request) {
                 return;

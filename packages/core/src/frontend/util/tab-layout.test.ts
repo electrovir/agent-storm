@@ -859,6 +859,51 @@ describe(findMobileDisplayedTabId.name, () => {
 });
 
 describe(listDisplayedTabIds.name, () => {
+    it('checks availability again on the same layout', () => {
+        const layout = createTwoGroups();
+        const available = new Set([
+            'a',
+            'b',
+            'c',
+        ]);
+        function readDisplayed(isMobile: boolean) {
+            return listDisplayedTabIds({
+                layout,
+                isAvailable(tabId) {
+                    return available.has(tabId);
+                },
+                isMobile,
+            });
+        }
+        const first = [
+            readDisplayed(false),
+            readDisplayed(true),
+        ];
+        available.delete('a');
+
+        assert.deepEquals(
+            {
+                first,
+                desktop: readDisplayed(false),
+                mobile: readDisplayed(true),
+            },
+            {
+                first: [
+                    [
+                        'a',
+                        'c',
+                    ],
+                    ['a'],
+                ],
+                desktop: [
+                    'b',
+                    'c',
+                ],
+                mobile: ['b'],
+            },
+        );
+    });
+
     it('falls back to the first available tab per group, or across groups on mobile', () => {
         const layout = selectTab(createFolderLayout(), 'shell:sh1');
         function isAvailable(tabId: string) {

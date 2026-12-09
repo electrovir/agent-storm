@@ -470,13 +470,16 @@ type FolderSettingsSnapshot = Readonly<{
     hasUnapprovedSettings: boolean;
 }>;
 
-const folderSettingsCache = new Map<
-    string,
-    {
-        expiresAtMs: number;
-        snapshot: MaybePromise<FolderSettingsSnapshot>;
-    }
->();
+type FolderSettingsCacheEntry = Readonly<{
+    expiresAtMs: number;
+    snapshot: MaybePromise<FolderSettingsSnapshot>;
+}>;
+
+const folderSettingsCache = new Map<string, FolderSettingsCacheEntry>();
+
+function readCachedFolderSettings(entry: FolderSettingsCacheEntry | undefined, now: number) {
+    return entry && entry.expiresAtMs > now ? entry.snapshot : undefined;
+}
 
 const approvalsByPathByList = new WeakMap<
     FolderSettingsDecisions['approvals'],
@@ -571,9 +574,9 @@ function loadFolderSettingsSnapshot(
     >,
 ) {
     const now = Date.now();
-    const cached = folderSettingsCache.get(normalizedFolder);
-    if (cached && cached.expiresAtMs > now) {
-        return cached.snapshot;
+    const cached = readCachedFolderSettings(folderSettingsCache.get(normalizedFolder), now);
+    if (cached) {
+        return cached;
     }
     /** Map insertion order is expiry order because every entry uses the same lifetime. */
     for (const [
@@ -660,7 +663,16 @@ export async function readFoldersWithSettingsApproval(
         },
     };
     const entries = folders.map((folder) => {
-        const normalizedFolder = normalizePath(folder.path);
+        const entry = folderSettingsCache.get(folder.path);
+        const cached = entry && readCachedFolderSettings(entry, Date.now());
+        if (cached && check.isNotPromise(cached)) {
+            return {
+                folder,
+                hasUnapprovedSettings: cached.hasUnapprovedSettings,
+            };
+        }
+        const normalizedFolder = entry ? folder.path : normalizePath(folder.path);
+        /** Review copies only load approved settings, so their resolved badge is false. */
         const snapshot = isReviewFolder(normalizedFolder)
             ? undefined
             : loadFolderSettingsSnapshot(normalizedFolder, readOptions);

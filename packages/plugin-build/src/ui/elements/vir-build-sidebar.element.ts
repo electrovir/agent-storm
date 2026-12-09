@@ -575,7 +575,6 @@ export const VirBuildSidebar = defineAppElement<{
         const {folderInfo: folderInfoByPath, snapshot} = inputs.context.folderData.value;
         const repos = snapshot?.repos || emptySavedRepos;
         const showHidden = inputs.buildState.showHiddenRepos.value;
-        const reposByPath = getSavedReposByPath(repos);
         const groups = arrangeRepoGroups({
             groups: allGroups,
             folderInfo: folderInfoByPath,
@@ -598,6 +597,7 @@ export const VirBuildSidebar = defineAppElement<{
         }
         const isManualSorting = snapshot?.settings.sidebarSorting === SidebarSorting.Manual;
         const isSearching = !!search.query.trim();
+        const reposByPath = showHidden || isSearching ? getSavedReposByPath(repos) : undefined;
         /** A collapsed folder would hide the threads a search matched. */
         const collapsedRepoPathList =
             groups.length && !isSearching ? inputs.buildState.collapsedRepoPaths.value : undefined;
@@ -1028,7 +1028,7 @@ export const VirBuildSidebar = defineAppElement<{
                             const allThreads = allThreadsByRepo[group.repo.path] ?? group.threads;
                             /** Counted before search filtering. */
                             const threadCount = allThreads.length;
-                            const isHidden = !!reposByPath.get(group.repo.path)?.hiddenAtMs;
+                            const isHidden = !!reposByPath?.get(group.repo.path)?.hiddenAtMs;
                             const menuItems = state.openFolderMenuRepoPaths.includes(
                                 group.repo.path,
                             )

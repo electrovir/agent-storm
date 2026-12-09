@@ -38,6 +38,40 @@ describe(listSlowestEntries.name, () => {
         );
     });
 
+    it('reads each duration once while ranking entries', () => {
+        const durations = [
+            12,
+            7,
+            3,
+            4,
+            9,
+            2,
+        ];
+        const reads: number[] = [];
+        const slowest = listSlowestEntries<number>(
+            durations,
+            (duration) => {
+                reads.push(duration);
+                return duration;
+            },
+            3,
+        );
+        assert.deepEquals(
+            {
+                reads,
+                slowest,
+            },
+            {
+                reads: durations,
+                slowest: [
+                    12,
+                    9,
+                    7,
+                ],
+            },
+        );
+    });
+
     it('handles windows shorter than the limit and a zero limit', () => {
         const entries = [
             {

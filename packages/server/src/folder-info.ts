@@ -1272,17 +1272,14 @@ export function computeRepoPrRefreshTtlByRepo({
             ttlByRepo.set(key, hotRepoPrTtl);
             return;
         }
-        const isWorktreeGroup = groupTargets.some(
-            (target) => target.isWorktreeRoot || !!target.parentRepoPath,
-        );
         const msSinceInteraction = nowMs - repoActivityLookup(key);
         const isActive = msSinceInteraction < recentInteraction.milliseconds;
-        const isEligible = isActive || isWorktreeGroup || everHadPrPaths.has(key);
-        const isVisible =
-            !onlyShowRecent ||
-            isWorktreeGroup ||
-            msSinceInteraction < sidebarRecencyWindow.milliseconds;
-        if (!isEligible || !isVisible) {
+        const isVisibleWithoutWorktrees =
+            !onlyShowRecent || msSinceInteraction < sidebarRecencyWindow.milliseconds;
+        const shouldRefresh =
+            (isVisibleWithoutWorktrees && (isActive || everHadPrPaths.has(key))) ||
+            groupTargets.some((target) => target.isWorktreeRoot || !!target.parentRepoPath);
+        if (!shouldRefresh) {
             ttlByRepo.set(key, undefined);
             return;
         }

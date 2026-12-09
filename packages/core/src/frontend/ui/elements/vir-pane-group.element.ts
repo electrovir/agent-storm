@@ -91,6 +91,10 @@ const sessionStatusesBySnapshot = new WeakMap<
     ReadonlyArray<Readonly<PaneSessionStatus>>,
     ReadonlyMap<string, PaneStatus>
 >();
+const sessionMenusByGroup = new WeakMap<
+    FolderSessionsObservable,
+    WeakMap<SessionTab, Readonly<{label: string; entries: ReadonlyArray<ViraMenuItemEntry>}>>
+>();
 
 const paneDefinitionsBySnapshot = new WeakMap<
     AppContext['panes'],
@@ -685,22 +689,31 @@ export const VirPaneGroup = defineAppElement<{
             return window.prompt('Tab name (empty to use its type):', label) ?? undefined;
         }
 
-        function buildSessionMenu({
-            sessionTab: {kind, session},
+        const sessionMenus = getOrSetFromMap(
+            sessionMenusByGroup,
+            folderSessions,
+            () => new WeakMap(),
+        );
+        function getSessionMenu({
+            sessionTab,
             label,
         }: Readonly<{
             sessionTab: SessionTab;
             label: string;
-        }>): ViraMenuItemEntry[] {
-            return [
+        }>) {
+            const cached = sessionMenus.get(sessionTab);
+            if (cached?.label === label) {
+                return cached.entries;
+            }
+            const entries: ViraMenuItemEntry[] = [
                 {
                     content: 'Rename…',
                     onClick() {
                         const name = promptTabName(label);
                         if (name != undefined) {
                             void folderSessions?.rename({
-                                kind,
-                                sessionId: session.id,
+                                kind: sessionTab.kind,
+                                sessionId: sessionTab.session.id,
                                 name,
                             });
                         }
@@ -710,8 +723,8 @@ export const VirPaneGroup = defineAppElement<{
                     content: 'Restart',
                     onClick() {
                         void restartSession({
-                            kind,
-                            sessionId: session.id,
+                            kind: sessionTab.kind,
+                            sessionId: sessionTab.session.id,
                         }).catch((error: unknown) => folderSessions?.reportError(error));
                     },
                 },
@@ -719,12 +732,17 @@ export const VirPaneGroup = defineAppElement<{
                     content: 'Close',
                     onClick() {
                         void folderSessions?.close({
-                            kind,
-                            sessionId: session.id,
+                            kind: sessionTab.kind,
+                            sessionId: sessionTab.session.id,
                         });
                     },
                 },
             ];
+            sessionMenus.set(sessionTab, {
+                label,
+                entries,
+            });
+            return entries;
         }
 
         function describeTab(tab: Readonly<PaneTab>): TabHostTab {
@@ -760,24 +778,33 @@ export const VirPaneGroup = defineAppElement<{
                 context: inputs.context,
             });
             const label = name || kindLabel;
-            const kindTooltip = renderKindTooltip({
-                name,
-                kindLabel,
-            });
             if (sessionTab) {
                 const status = statusByTabId?.get(tab.id) ?? PaneStatus.None;
                 return {
-                    label: html`
-                        <${VirPaneTabLabel.assign({
+                    label: guard(
+                        [
                             label,
-                            icon: definition.icon,
+                            definition.icon,
                             status,
-                        })}
-                            ${kindTooltip}
-                        ></${VirPaneTabLabel}>
-                    `,
+                            name ? kindLabel : undefined,
+                        ],
+                        () => {
+                            return html`
+                                <${VirPaneTabLabel.assign({
+                                    label,
+                                    icon: definition.icon,
+                                    status,
+                                })}
+                                    ${renderKindTooltip({
+                                        name,
+                                        kindLabel,
+                                    })}
+                                ></${VirPaneTabLabel}>
+                            `;
+                        },
+                    ),
                     isAvailable: true,
-                    menuEntries: buildSessionMenu({
+                    menuEntries: getSessionMenu({
                         sessionTab,
                         label,
                     }),
@@ -799,7 +826,10 @@ export const VirPaneGroup = defineAppElement<{
                                   context: inputs.context,
                               }),
                     })}
-                        ${kindTooltip}
+                        ${renderKindTooltip({
+                            name,
+                            kindLabel,
+                        })}
                     ></${VirPaneTabLabel}>
                 `,
                 isAvailable: isAvailable(tab.id),

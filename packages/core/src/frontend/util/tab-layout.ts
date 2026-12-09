@@ -16,6 +16,7 @@ import {
     getObjectTypedEntries,
     getObjectTypedKeys,
     getObjectTypedValues,
+    getOrSetFromMap,
     groupArrayBy,
     mapObjectValues,
     omitObjectKeys,
@@ -952,6 +953,12 @@ function findTabIdInGroups(
     return undefined;
 }
 
+const displayGroupOrderByLayout = new WeakMap<Readonly<TabLayout>, ReadonlyArray<string>>();
+
+function readDisplayGroupOrder(layout: Readonly<TabLayout>) {
+    return getOrSetFromMap(displayGroupOrderByLayout, layout, () => listGroupIds(layout));
+}
+
 /** The tab mobile's single strip shows: the active tab, else the first available one. */
 export function findMobileDisplayedTabId(
     layout: Readonly<TabLayout>,
@@ -960,7 +967,7 @@ export function findMobileDisplayedTabId(
     const activeTabId = findActiveTabId(layout);
     return activeTabId && isAvailable(activeTabId)
         ? activeTabId
-        : findTabIdInGroups(layout, listGroupIds(layout), isAvailable);
+        : findTabIdInGroups(layout, readDisplayGroupOrder(layout), isAvailable);
 }
 
 /** Every tab that's on screen: one per group on desktop, one in total on mobile. */
@@ -982,7 +989,7 @@ export function listDisplayedTabIds({
               ];
     }
     return filterMap(
-        listGroupIds(layout),
+        readDisplayGroupOrder(layout),
         (groupId) => {
             return findDisplayedTabId(layout, {
                 groupId,

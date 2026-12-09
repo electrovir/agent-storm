@@ -44,9 +44,13 @@ function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
     };
 }
 
-const timingsByNameByWindow = new WeakMap<
+const timingMergesByPreviousWindow = new WeakMap<
     ReadonlyArray<Readonly<PerfTiming>>,
-    ReadonlyMap<string, Readonly<PerfTiming>>
+    Readonly<{
+        previousByName: ReadonlyMap<string, Readonly<PerfTiming>>;
+        current: ReadonlyArray<Readonly<PerfTiming>>;
+        merged: ReadonlyArray<Readonly<PerfTiming>>;
+    }>
 >();
 
 /** Sums timings with the same name, across the windows they came from. */
@@ -60,11 +64,19 @@ function mergeTimings({
     if (!previous.length || !current.length) {
         return previous.length ? previous : current;
     }
-    const previousByName = getOrSetFromMap(timingsByNameByWindow, previous, () => {
-        return previous.reduce((byName, timing) => {
+    const cachedMerge = timingMergesByPreviousWindow.get(previous);
+    /** `recordPerf` replaces the timing object on every sample. */
+    if (
+        cachedMerge?.current.length === current.length &&
+        current.every((timing, index) => timing === cachedMerge.current[index])
+    ) {
+        return cachedMerge.merged;
+    }
+    const previousByName =
+        cachedMerge?.previousByName ??
+        previous.reduce((byName, timing) => {
             return byName.set(timing.name, timing);
         }, new Map<string, Readonly<PerfTiming>>());
-    });
     const merged = current.reduce((byName, timing) => {
         const existing = byName.get(timing.name);
         if (!existing) {
@@ -77,9 +89,15 @@ function mergeTimings({
             maxMilliseconds: Math.max(existing.maxMilliseconds || 0, timing.maxMilliseconds),
         });
     }, new Map(previousByName));
-    return [
+    const timings = [
         ...merged.values(),
     ];
+    timingMergesByPreviousWindow.set(previous, {
+        previousByName,
+        current,
+        merged: timings,
+    });
+    return timings;
 }
 
 /** The sorted result per timings array, so the same array is never sorted twice. */

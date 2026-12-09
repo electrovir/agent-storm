@@ -715,22 +715,6 @@ export const VirTabHost = defineAppElement<{
             displayedTabId: string | undefined;
             groupId: string | undefined;
         }>) {
-            const viraTabs = filterMap(
-                tabIds,
-                (tabId): ViraTab | undefined => {
-                    const tab = inputs.tabs[tabId];
-                    if (!tab?.isAvailable) {
-                        return undefined;
-                    }
-                    return {
-                        label: tab.label,
-                        icon: tab.icon,
-                        contextMenuEntries: tab.menuEntries,
-                        paths: getTabPaths(layout.tabs[tabId], tabId),
-                    };
-                },
-                check.isDefined,
-            );
             function buildNewTabEntries(splitEdge: SplitEdge | undefined) {
                 return inputs.newTabOptions.map((option): ViraMenuItemEntry => {
                     return {
@@ -754,7 +738,15 @@ export const VirTabHost = defineAppElement<{
                     };
                 });
             }
-            const newTabMenu = renderMenuItemEntries(buildNewTabEntries(undefined));
+            const newTabMenuKey = [
+                inputs.newTabOptions,
+                groupId,
+            ];
+            let newTabMenuItems: ReturnType<typeof renderMenuItemEntries> | undefined;
+            const newTabMenu = guard(newTabMenuKey, () => {
+                newTabMenuItems ??= renderMenuItemEntries(buildNewTabEntries(undefined));
+                return newTabMenuItems;
+            });
             /**
              * `ViraTabs` gives its overflow dropdown no tab menus, so the strip's menu stands in:
              * the dropdown itself is the selected tab, and an item in its menu is that item's tab.
@@ -793,8 +785,24 @@ export const VirTabHost = defineAppElement<{
                     stripMenuTabId: findOverflowTabId(event),
                 });
             }
-            return html`
-                <div class="strip">
+            function renderTabs() {
+                const viraTabs = filterMap(
+                    tabIds,
+                    (tabId): ViraTab | undefined => {
+                        const tab = inputs.tabs[tabId];
+                        if (!tab?.isAvailable) {
+                            return undefined;
+                        }
+                        return {
+                            label: tab.label,
+                            icon: tab.icon,
+                            contextMenuEntries: tab.menuEntries,
+                            paths: getTabPaths(layout.tabs[tabId], tabId),
+                        };
+                    },
+                    check.isDefined,
+                );
+                return html`
                     <div
                         class="strip-tabs"
                         ${listen('pointerdown', (event) => {
@@ -887,23 +895,33 @@ export const VirTabHost = defineAppElement<{
                                 : newTabMenu}
                         </${ViraMenuTrigger}>
                     </div>
+                `;
+            }
+            return html`
+                <div class="strip">
+                    ${guard(
+                        [
+                            tabIds,
+                            inputs.tabs,
+                            layout.tabs,
+                            displayedTabId,
+                            inputs.isMobile,
+                            stripMenuEntries,
+                            ...newTabMenuKey,
+                        ],
+                        renderTabs,
+                    )}
                     <div class="strip-actions">
                         <${ViraMenuTrigger}>${newTabButton} ${newTabMenu}</${ViraMenuTrigger}>
                         ${showSplitTabButton
                             ? html`
                                   <${ViraMenuTrigger}>
                                       ${splitTabButton}
-                                      ${guard(
-                                          [
-                                              inputs.newTabOptions,
-                                              groupId,
-                                          ],
-                                          () => {
-                                              return renderMenuItemEntries(
-                                                  buildNewTabEntries(SplitEdge.Right),
-                                              );
-                                          },
-                                      )}
+                                      ${guard(newTabMenuKey, () => {
+                                          return renderMenuItemEntries(
+                                              buildNewTabEntries(SplitEdge.Right),
+                                          );
+                                      })}
                                   </${ViraMenuTrigger}>
                               `
                             : nothing}
@@ -965,6 +983,100 @@ export const VirTabHost = defineAppElement<{
             `;
         }
 
+        function renderDivider(
+            splitId: string,
+            dividerIndex: number,
+            split: Readonly<TabLayout['splits'][string]>,
+        ) {
+            return guard(
+                [
+                    splitId,
+                    dividerIndex,
+                    split,
+                ],
+                () => {
+                    const isColumn = split.direction === SplitDirection.Column;
+                    return html`
+                        <${VirResizeDivider.assign({
+                            isHorizontal: isColumn,
+                        })}
+                            ${listen(VirResizeDivider.events.dragStarted, (event) => {
+                                const rect = extractEventTarget(
+                                    event,
+                                    HTMLElement,
+                                ).parentElement?.getBoundingClientRect();
+                                updateState({
+                                    resizing: {
+                                        splitId,
+                                        index: dividerIndex,
+                                        startSizes: split.sizes,
+                                        containerPx: (isColumn ? rect?.height : rect?.width) || 0,
+                                        sizes: split.sizes,
+                                    },
+                                });
+                            })}
+                            ${listen(VirResizeDivider.events.dragged, (event) => {
+                                const resizing = host.instanceState.resizing;
+                                if (resizing?.splitId !== splitId || resizing.containerPx <= 0) {
+                                    return;
+                                }
+                                const before = resizing.startSizes[resizing.index] ?? 0;
+                                const pairTotal =
+                                    before + (resizing.startSizes[resizing.index + 1] ?? 0);
+                                const minShare = Math.min(minSplitShare, pairTotal / 2);
+                                const resized = clamp(
+                                    before +
+                                        (isColumn ? event.detail.deltaY : event.detail.deltaX) /
+                                            resizing.containerPx,
+                                    {
+                                        min: minShare,
+                                        max: pairTotal - minShare,
+                                    },
+                                );
+                                const nextSize = pairTotal - resized;
+                                if (
+                                    Object.is(resized, resizing.sizes[resizing.index]) &&
+                                    Object.is(nextSize, resizing.sizes[resizing.index + 1])
+                                ) {
+                                    return;
+                                }
+                                updateState({
+                                    resizing: {
+                                        ...resizing,
+                                        sizes: resizing.startSizes
+                                            .with(resizing.index, resized)
+                                            .with(resizing.index + 1, nextSize),
+                                    },
+                                });
+                            })}
+                            ${listen(VirResizeDivider.events.dragEnded, () => {
+                                const resizing = host.instanceState.resizing;
+                                updateState({
+                                    resizing: undefined,
+                                });
+                                if (resizing) {
+                                    changeLayout((current) => {
+                                        return resizeSplit(current, {
+                                            splitId,
+                                            sizes: resizing.sizes,
+                                        });
+                                    });
+                                }
+                            })}
+                            ${listen(VirResizeDivider.events.resetRequested, () => {
+                                changeLayout((current) => {
+                                    return resizeSplit(current, {
+                                        splitId,
+                                        sizes: split.childIds.map(() => 1),
+                                    });
+                                });
+                            })}
+                        ></${VirResizeDivider}>
+                    `;
+                },
+            );
+        }
+
         /** Recursive, so its return type can't be inferred. */
         function renderNode(nodeId: string, flexGrow: number): HtmlInterpolation {
             const split = layout.splits[nodeId];
@@ -983,103 +1095,7 @@ export const VirTabHost = defineAppElement<{
                 >
                     ${split.childIds.map((childId, index) => {
                         return html`
-                            ${index
-                                ? html`
-                                      <${VirResizeDivider.assign({
-                                          isHorizontal: isColumn,
-                                      })}
-                                          ${listen(VirResizeDivider.events.dragStarted, (event) => {
-                                              const rect = extractEventTarget(
-                                                  event,
-                                                  HTMLElement,
-                                              ).parentElement?.getBoundingClientRect();
-                                              updateState({
-                                                  resizing: {
-                                                      splitId: nodeId,
-                                                      index: index - 1,
-                                                      startSizes: split.sizes,
-                                                      containerPx:
-                                                          (isColumn ? rect?.height : rect?.width) ||
-                                                          0,
-                                                      sizes: split.sizes,
-                                                  },
-                                              });
-                                          })}
-                                          ${listen(VirResizeDivider.events.dragged, (event) => {
-                                              const resizing = host.instanceState.resizing;
-                                              if (
-                                                  resizing?.splitId !== nodeId ||
-                                                  resizing.containerPx <= 0
-                                              ) {
-                                                  return;
-                                              }
-                                              const before =
-                                                  resizing.startSizes[resizing.index] ?? 0;
-                                              const pairTotal =
-                                                  before +
-                                                  (resizing.startSizes[resizing.index + 1] ?? 0);
-                                              const minShare = Math.min(
-                                                  minSplitShare,
-                                                  pairTotal / 2,
-                                              );
-                                              const resized = clamp(
-                                                  before +
-                                                      (isColumn
-                                                          ? event.detail.deltaY
-                                                          : event.detail.deltaX) /
-                                                          resizing.containerPx,
-                                                  {
-                                                      min: minShare,
-                                                      max: pairTotal - minShare,
-                                                  },
-                                              );
-                                              const nextSize = pairTotal - resized;
-                                              if (
-                                                  Object.is(
-                                                      resized,
-                                                      resizing.sizes[resizing.index],
-                                                  ) &&
-                                                  Object.is(
-                                                      nextSize,
-                                                      resizing.sizes[resizing.index + 1],
-                                                  )
-                                              ) {
-                                                  return;
-                                              }
-                                              updateState({
-                                                  resizing: {
-                                                      ...resizing,
-                                                      sizes: resizing.startSizes
-                                                          .with(resizing.index, resized)
-                                                          .with(resizing.index + 1, nextSize),
-                                                  },
-                                              });
-                                          })}
-                                          ${listen(VirResizeDivider.events.dragEnded, () => {
-                                              const resizing = host.instanceState.resizing;
-                                              updateState({
-                                                  resizing: undefined,
-                                              });
-                                              if (resizing) {
-                                                  changeLayout((current) => {
-                                                      return resizeSplit(current, {
-                                                          splitId: nodeId,
-                                                          sizes: resizing.sizes,
-                                                      });
-                                                  });
-                                              }
-                                          })}
-                                          ${listen(VirResizeDivider.events.resetRequested, () => {
-                                              changeLayout((current) => {
-                                                  return resizeSplit(current, {
-                                                      splitId: nodeId,
-                                                      sizes: split.childIds.map(() => 1),
-                                                  });
-                                              });
-                                          })}
-                                      ></${VirResizeDivider}>
-                                  `
-                                : nothing}
+                            ${index ? renderDivider(nodeId, index - 1, split) : nothing}
                             ${renderNode(childId, sizes[index] ?? 1)}
                         `;
                     })}

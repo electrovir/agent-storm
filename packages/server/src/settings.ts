@@ -77,11 +77,10 @@ const settingsPathCache: {
     current: undefined,
 };
 
-const settingsPathRead = createSingleFlight(async () => {
-    const directory = await stat(userDataDir, {
+const settingsPathRead = createSingleFlight(() => {
+    return stat(userDataDir, {
         bigint: true,
-    }).catch(() => undefined);
-    return await findSettingsPathForDirectory(directory);
+    }).then(findSettingsPathForDirectory, () => findSettingsPathForDirectory(undefined));
 });
 
 /**
@@ -296,7 +295,10 @@ export async function loadSettings(): Promise<Settings> {
     });
 }
 
-const userSettingsFileRead = createSingleFlight(loadSettings);
+const settingsSnapshotRead = createSingleFlight<Readonly<Settings>>(loadSettings);
+
+/** Like {@link loadSettings}, with one shared file read for overlapping callers. */
+export const loadSettingsSnapshot = settingsSnapshotRead.run.bind(settingsSnapshotRead);
 
 /**
  * Always writes `settings.json`, atomically: a non-atomic write leaves a brief empty-file window,
@@ -306,7 +308,7 @@ const userSettingsFileRead = createSingleFlight(loadSettings);
 async function writeSettings(settings: Readonly<Settings>): Promise<void> {
     const normalized = normalizeSettings(settings);
     settingsPathRead.discard();
-    userSettingsFileRead.discard();
+    settingsSnapshotRead.discard();
     try {
         const existingPath = await findSettingsPath().catch(() => undefined);
         await writeFileAtomically({
@@ -340,7 +342,7 @@ async function writeSettings(settings: Readonly<Settings>): Promise<void> {
         /** Reads that started while the write ran may hold the pre-write contents. */
         settingsPathRead.discard();
         settingsRevisionRead.discard();
-        userSettingsFileRead.discard();
+        settingsSnapshotRead.discard();
     }
 }
 
@@ -421,7 +423,7 @@ export async function loadUserSettings(userId: PublicUser['id'] | undefined): Pr
         settings,
         accountSettings,
     ] = await Promise.all([
-        userSettingsFileRead.run(),
+        loadSettingsSnapshot(),
         userId ? loadAccountSettings(userId) : undefined,
     ]);
     return {

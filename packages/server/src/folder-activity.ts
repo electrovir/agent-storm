@@ -19,6 +19,7 @@ import {readFileIfExists} from '@augment-vir/node';
 import {normalizePath, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {rm} from 'node:fs/promises';
+import {isAbsolute} from 'node:path';
 import {checkValidShape, defineShape, parseJsonWithShape} from 'object-shape-tester';
 import {updateAppState} from './app-state.js';
 import {appStatePath, folderActivityPath, userActivityPath} from './file-paths.js';
@@ -349,11 +350,15 @@ function readActivityTimestamp(
     timestampTables: ReadonlyArray<Timestamps> | undefined,
     normalizedPath: string,
 ) {
-    return (
-        timestampTables?.reduce((latest, timestamps) => {
+    if (!timestampTables?.length) {
+        return 0;
+    } else if (check.isLengthExactly(timestampTables, 1)) {
+        return Math.max(0, timestampTables[0][normalizedPath] || 0);
+    } else {
+        return timestampTables.reduce((latest, timestamps) => {
             return Math.max(latest, timestamps[normalizedPath] || 0);
-        }, 0) ?? 0
-    );
+        }, 0);
+    }
 }
 
 export function getActivityLookup({
@@ -374,12 +379,19 @@ export function getActivityLookup({
         fallbackKind == undefined
             ? undefined
             : visibleActivity.map((activity) => activity[fallbackKind]);
-    return (path: string) => {
-        const normalizedPath = normalizePath(path);
+    function readTimestamp(path: string) {
         return (
-            readActivityTimestamp(timestampTables, normalizedPath) ||
-            readActivityTimestamp(fallbackTables, normalizedPath)
+            readActivityTimestamp(timestampTables, path) ||
+            readActivityTimestamp(fallbackTables, path)
         );
+    }
+    return (path: string) => {
+        const timestamp = isAbsolute(path) ? readTimestamp(path) : undefined;
+        if (timestamp) {
+            return timestamp;
+        }
+        const normalizedPath = normalizePath(path);
+        return isAbsolute(path) && normalizedPath === path ? 0 : readTimestamp(normalizedPath);
     };
 }
 
@@ -403,7 +415,7 @@ export function forgetActivity({
         return;
     }
     function forget(activity: Activity): Activity {
-        return visible.includes(activity)
+        return folder in activity[kind] && visible.includes(activity)
             ? {
                   ...activity,
                   [kind]: omitObjectKeys(activity[kind], [folder]),
@@ -419,21 +431,37 @@ export function forgetActivity({
     persistStore();
 }
 
+type SavedRepoPath = Readonly<Pick<SavedRepo, 'path'>>;
+
+const canonicalActivityPaths = new WeakMap<SavedRepoPath, string>();
+
+function readRepoActivityPath(repo: SavedRepoPath) {
+    if (canonicalActivityPaths.get(repo) === repo.path) {
+        return repo.path;
+    }
+    const resolved = normalizePath(repo.path);
+    /** Relative paths and home aliases can resolve differently if the process environment changes. */
+    if (resolved === repo.path) {
+        canonicalActivityPaths.set(repo, repo.path);
+    }
+    return resolved;
+}
+
 /** The saved repos, each with when `user` last opened it or one of its worktrees, and hid it. */
 export function addRepoActivity({
     repos,
     user,
 }: Readonly<{
-    repos: ReadonlyArray<Readonly<Pick<SavedRepo, 'path'>>>;
+    repos: ReadonlyArray<SavedRepoPath>;
     user: Readonly<PublicUser> | undefined;
 }>): SavedRepo[] {
     const visibleActivity = listVisibleActivity(user);
     const interactionTables = visibleActivity.map((activity) => activity[ActivityKind.Repo]);
     const hiddenTables = visibleActivity.map((activity) => activity[ActivityKind.Hidden]);
-    return repos.map(({path}) => {
-        const activityPath = normalizePath(path);
+    return repos.map((repo) => {
+        const activityPath = visibleActivity.length ? readRepoActivityPath(repo) : repo.path;
         return {
-            path,
+            path: repo.path,
             lastInteractedAtMs: readActivityTimestamp(interactionTables, activityPath) || undefined,
             hiddenAtMs: readActivityTimestamp(hiddenTables, activityPath) || undefined,
         };
