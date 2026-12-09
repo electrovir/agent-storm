@@ -5,6 +5,7 @@ import {check} from '@augment-vir/assert';
 import {
     getObjectTypedEntries,
     type MaybePromise,
+    type Overwrite,
     type PartialWithUndefined,
     typedObjectFromEntries,
 } from '@augment-vir/common';
@@ -167,6 +168,8 @@ export type SessionModelSettings = Readonly<{
     effort: ReasoningEffort | undefined;
     /** The model's faster service tier, by its id. Unset for standard speed. */
     speedTier: string | undefined;
+    /** Only Claude models that support it honor this. */
+    isUltracodeEnabled: boolean;
 }>;
 
 /** Lists and changes the MCP servers a provider's session connects to. */
@@ -243,6 +246,11 @@ export type ProviderAdapter = Readonly<{
     listModels(
         params: Readonly<{
             cwd: string;
+            /**
+             * Replaces the environment the provider runs with, which also picks the login it lists
+             * models for. Unset inherits the server's.
+             */
+            env: Record<string, string> | undefined;
         }>,
     ): Promise<ProviderModel[]>;
     /**
@@ -287,6 +295,11 @@ export type ProviderAdapter = Readonly<{
             /** Empty for the provider's default model. */
             model: string;
             prompt: string;
+            /**
+             * Replaces the environment the provider runs with, which also picks the login it runs
+             * with. Unset inherits the server's.
+             */
+            env: Record<string, string> | undefined;
         }>,
     ): Promise<string>;
     /**
@@ -330,6 +343,8 @@ export type ProviderAdapter = Readonly<{
             effort: ReasoningEffort | undefined;
             /** The model's faster service tier, by its id. Unset for standard speed. */
             speedTier: string | undefined;
+            /** Only Claude models that support it honor this. */
+            isUltracodeEnabled: boolean;
             runtimeMode: RuntimeMode;
             /** Resumes this conversation when set. */
             providerSessionId: string | null;
@@ -343,8 +358,23 @@ export type ProviderAdapter = Readonly<{
              * variables logs in with the key from here, never from the folder's own variables.
              */
             ownerEnv: Readonly<Record<string, string>>;
-            /** Unset for a thread whose tools only its runtime mode and folder set. */
-            tools: PluginThreadTools | undefined;
+            /**
+             * Unset for a thread whose tools only its runtime mode and folder set. Each MCP server
+             * gets its `env` from the thread's owner plugin.
+             */
+            tools:
+                | Overwrite<
+                      PluginThreadTools,
+                      {
+                          mcpServers: Record<
+                              string,
+                              PluginThreadTools['mcpServers'][string] & {
+                                  env: Readonly<Record<string, string>>;
+                              }
+                          >;
+                      }
+                  >
+                | undefined;
             processHost: ProviderProcessHost;
         }>,
     ): Promise<ProviderSession>;

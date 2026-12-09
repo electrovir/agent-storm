@@ -3,7 +3,7 @@ import {describe, it} from '@augment-vir/test';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AiProvider, ComposerCommandKind, ComposerCommandSource} from '../build-api.js';
+import {ComposerCommandKind, ComposerCommandSource} from '../build-api.js';
 import {openListingCache} from './listing-cache.js';
 
 describe(openListingCache.name, () => {
@@ -21,12 +21,12 @@ describe(openListingCache.name, () => {
         try {
             const first = await openListingCache(dir);
             assert.isUndefined(first.readCommands('claude:/repo'));
-            first.saveModels(AiProvider.Claude, []);
+            first.saveModels('claude:', []);
             first.saveCommands('claude:/repo', commands);
             await waitUntil.deepEquals(commands, async () => {
                 return (await openListingCache(dir)).readCommands('claude:/repo');
             });
-            assert.deepEquals((await openListingCache(dir)).readModels(AiProvider.Claude), []);
+            assert.deepEquals((await openListingCache(dir)).readModels('claude:'), []);
         } finally {
             await rm(dir, {
                 recursive: true,

@@ -278,17 +278,23 @@ async function initializeAntigravity({
 }
 
 /**
- * Runs `use` in a session started only for it, in the user's own login, then deletes the
- * conversation, which `agy` otherwise lists with the user's.
+ * Runs `use` in a session started only for it, then deletes the conversation, which `agy` otherwise
+ * lists with the user's.
  */
 async function useThrowawaySession<T>({
     dataDir,
     cwd,
+    env,
     onNotification,
     use,
 }: Readonly<{
     dataDir: string;
     cwd: string;
+    /**
+     * Replaces the environment `agy` runs with, and picks its login as a thread's owner environment
+     * does. Unset runs in the user's own login.
+     */
+    env: Record<string, string> | undefined;
     onNotification?: ((method: string, params: unknown) => void) | undefined;
     use(
         params: Readonly<{
@@ -302,7 +308,7 @@ async function useThrowawaySession<T>({
 }>) {
     const login = findAntigravityLogin({
         dataDir,
-        ownerEnv: {},
+        ownerEnv: env || {},
     });
     const exit = Promise.withResolvers<never>();
     /** Only raced against `use`'s own work, so an exit after that finishes is no failure. */
@@ -310,7 +316,7 @@ async function useThrowawaySession<T>({
     const rpc = await startAntigravity({
         login,
         cwd,
-        env: undefined,
+        env,
         onNotification(method, params) {
             onNotification?.(method, params);
         },
@@ -369,10 +375,11 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
          * A model's thinking levels are listed only while it's the session's model, so each model
          * is picked in turn.
          */
-        async listModels({cwd}) {
+        async listModels({cwd, env}) {
             return await useThrowawaySession({
                 dataDir,
                 cwd,
+                env,
                 async use({rpc, sessionId, settings}) {
                     const modelOption = findConfigOption({
                         configOptions: readConfigOptions(settings.configOptions),
@@ -403,6 +410,7 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
                             ),
                             defaultEffort: parseReasoningEffort(thoughtLevel?.currentValue),
                             speedTiers: [],
+                            supportsUltracode: false,
                         };
                     });
                 },
@@ -414,6 +422,7 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
             return await useThrowawaySession({
                 dataDir,
                 cwd,
+                env: undefined,
                 onNotification(method, params) {
                     if (
                         method === 'session/update' &&
@@ -448,13 +457,14 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
                 },
             });
         },
-        async generateTitle({cwd, model, prompt}) {
+        async generateTitle({cwd, model, prompt, env}) {
             const reply = {
                 text: '',
             };
             return await useThrowawaySession({
                 dataDir,
                 cwd,
+                env,
                 onNotification(method, params) {
                     if (
                         method === 'session/update' &&
@@ -556,6 +566,7 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
                     model,
                     effort,
                     speedTier: undefined,
+                    isUltracodeEnabled: false,
                 },
                 configOptions: [],
                 modeId: '',

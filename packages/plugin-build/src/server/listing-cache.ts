@@ -2,9 +2,8 @@ import {extractErrorMessage, log, wrapInTry} from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {defineShape, enumShape, parseJsonWithShape} from 'object-shape-tester';
+import {defineShape, parseJsonWithShape} from 'object-shape-tester';
 import {
-    AiProvider,
     composerCommandShape,
     providerModelShape,
     type ComposerCommand,
@@ -14,7 +13,7 @@ import {
 const storedListingsShape = defineShape({
     models: [
         {
-            provider: enumShape(AiProvider),
+            key: '',
             models: [
                 providerModelShape,
             ],
@@ -44,9 +43,9 @@ async function readStoredListings(filePath: string) {
 }
 
 /**
- * Each provider's models and each folder's commands as last listed, kept in `dataDir` so the
- * settings and composer show them right after a restart while a fresh listing runs (listing starts
- * a provider CLI, which takes seconds).
+ * Each provider's models for each auth method and each folder's commands as last listed, kept in
+ * `dataDir` so the settings and composer show them right after a restart while a fresh listing runs
+ * (listing starts a provider CLI, which takes seconds).
  */
 export async function openListingCache(dataDir: string) {
     const filePath = join(dataDir, 'listing-cache.json');
@@ -54,7 +53,7 @@ export async function openListingCache(dataDir: string) {
     const models = new Map(
         stored.models.map((entry) => {
             return [
-                entry.provider,
+                entry.key,
                 entry.models,
             ];
         }),
@@ -79,12 +78,12 @@ export async function openListingCache(dataDir: string) {
                         ...models,
                     ].map(
                         ([
-                            provider,
-                            providerModels,
+                            key,
+                            keyModels,
                         ]) => {
                             return {
-                                provider,
-                                models: providerModels,
+                                key,
+                                models: keyModels,
                             };
                         },
                     ),
@@ -118,11 +117,12 @@ export async function openListingCache(dataDir: string) {
         });
     }
     return {
-        readModels(provider: AiProvider) {
-            return models.get(provider);
+        /** `key` is `provider:authMethodId`, with an empty id for the server's own login. */
+        readModels(key: string) {
+            return models.get(key);
         },
-        saveModels(provider: AiProvider, providerModels: ProviderModel[]) {
-            models.set(provider, providerModels);
+        saveModels(key: string, keyModels: ProviderModel[]) {
+            models.set(key, keyModels);
             save();
         },
         /** `key` is `provider:folder`. */
