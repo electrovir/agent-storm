@@ -2,6 +2,7 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {Chunk} from '@codemirror/merge';
 import {EditorState, Text} from '@codemirror/state';
+import {diffConfig} from '../../util/vscode-diff.js';
 import {chunkSelectionsAtPointer, stageScopeLabel, toLineRange} from './diff-selection.js';
 
 describe(chunkSelectionsAtPointer.name, () => {
@@ -48,6 +49,64 @@ describe(chunkSelectionsAtPointer.name, () => {
                 ],
                 label: 'line',
             },
+        );
+    });
+
+    it('includes a deletion at the selection start and excludes a replacement at its end', () => {
+        const contextLines = [
+            'keep one',
+            'keep two',
+        ];
+        const oldText = Text.of([
+            'before',
+            'removed',
+            ...contextLines,
+            'old value',
+            'tail',
+        ]);
+        const newText = Text.of([
+            'before',
+            ...contextLines,
+            'new value',
+            'tail',
+        ]);
+        const anchor = newText.line(2).from;
+        const selections = chunkSelectionsAtPointer({
+            view: {
+                state: EditorState.create({
+                    doc: newText,
+                    selection: {
+                        anchor,
+                        head: newText.line(4).from,
+                    },
+                }),
+                posAtCoords() {
+                    return anchor;
+                },
+            },
+            chunks: Chunk.build(oldText, newText, diffConfig),
+            event: {
+                clientX: 0,
+                clientY: 0,
+            },
+            oldText,
+        });
+
+        assert.deepEquals(
+            selections.map(({chunk, newLines}) => {
+                return {
+                    from: chunk.fromB,
+                    to: chunk.toB,
+                    newLines,
+                };
+            }),
+            [
+                {
+                    from: anchor,
+                    to: anchor,
+                    newLines: undefined,
+                },
+            ],
         );
     });
 });

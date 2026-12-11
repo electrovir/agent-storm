@@ -1,3 +1,4 @@
+import {assertWrap} from '@augment-vir/assert';
 import type {Chunk} from '@codemirror/merge';
 import type {Text} from '@codemirror/state';
 import type {EditorView} from '@codemirror/view';
@@ -123,43 +124,63 @@ function selectedChunksInRange({
                   from,
                   to,
               });
-    return chunks
-        .filter((chunk) => {
-            if (chunk.fromB === chunk.toB) {
-                return chunk.fromB >= from && chunk.fromB <= to;
-            }
-            return from === to
-                ? chunk.fromB <= from && from <= chunk.toB
-                : chunk.fromB < to && chunk.toB > from;
-        })
-        .map((chunk) => {
-            if (selectedLines) {
-                const oldLines = toLineRange({
-                    text: oldText,
-                    from: chunk.fromA,
-                    to: chunk.toA,
+    /**
+     * CodeMirror emits chunks in document order. Search their ends so a deletion at `from` stays in
+     * range.
+     */
+    let first = 0;
+    let end = chunks.length;
+    while (first < end) {
+        const middle = Math.floor((first + end) / 2);
+        if (assertWrap.isDefined(chunks[middle]).toB < from) {
+            first = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+
+    const selections: SelectedChunk[] = [];
+    for (let index = first; index < chunks.length; index++) {
+        const chunk = assertWrap.isDefined(chunks[index]);
+        if (chunk.fromB > to) {
+            break;
+        }
+        if (
+            chunk.fromB !== chunk.toB &&
+            from !== to &&
+            (chunk.fromB === to || chunk.toB === from)
+        ) {
+            continue;
+        }
+        if (selectedLines) {
+            const oldLines = toLineRange({
+                text: oldText,
+                from: chunk.fromA,
+                to: chunk.toA,
+            });
+            if (oldLines.from === oldLines.to) {
+                const chunkLines = toLineRange({
+                    text: newText,
+                    from: chunk.fromB,
+                    to: chunk.toB,
                 });
-                if (oldLines.from === oldLines.to) {
-                    const chunkLines = toLineRange({
-                        text: newText,
-                        from: chunk.fromB,
-                        to: chunk.toB,
-                    });
-                    const narrowed = {
-                        from: Math.max(chunkLines.from, selectedLines.from),
-                        to: Math.min(chunkLines.to, selectedLines.to),
-                    };
-                    return {
-                        chunk,
-                        newLines: narrowed.to > narrowed.from ? narrowed : undefined,
-                    };
-                }
+                const narrowed = {
+                    from: Math.max(chunkLines.from, selectedLines.from),
+                    to: Math.min(chunkLines.to, selectedLines.to),
+                };
+                selections.push({
+                    chunk,
+                    newLines: narrowed.to > narrowed.from ? narrowed : undefined,
+                });
+                continue;
             }
-            return {
-                chunk,
-                newLines: undefined,
-            };
+        }
+        selections.push({
+            chunk,
+            newLines: undefined,
         });
+    }
+    return selections;
 }
 
 /**
