@@ -14,10 +14,12 @@ import {
     extractErrorMessage,
     filterMap,
     getObjectTypedKeys,
+    getOrSetFromMap,
     log,
     removeDuplicates,
     typedObjectFromEntries,
     type MaybePromise,
+    type ReadonlyDeep,
     type UnknownObject,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
@@ -27,9 +29,11 @@ import {
     manualReviewSkillDir,
     manualReviewStatePath,
     readManualReviewFile,
+    readManualReviewFileSnapshot,
     runCommand,
     withManualReviewStateLock,
     writeFileAtomically,
+    type ManualReviewFile,
 } from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {lstat} from 'node:fs/promises';
@@ -94,11 +98,8 @@ export type ListedManualReviewEntry = ReturnType<
     typeof listManualReviewEntries<typeof manualReviewEntryShape>
 >[number];
 
-async function readManualReviewEntryLookup(statePath = manualReviewStatePath) {
-    const file = await readManualReviewFile(statePath).catch(() => undefined);
-    const repoKeysByLowercase = Map.groupBy(file ? getObjectTypedKeys(file) : [], (key) => {
-        return key.toLowerCase();
-    });
+function createManualReviewEntryLookup(file: ReadonlyDeep<ManualReviewFile> | undefined) {
+    let repoKeysByLowercase: Map<string, string[]> | undefined;
     return ({owner, repoName, branchName, number, url}: Readonly<ManualReviewTarget>) => {
         function findMatchingEntry(repoKey: string) {
             const branches = file?.[repoKey];
@@ -116,9 +117,12 @@ async function readManualReviewEntryLookup(statePath = manualReviewStatePath) {
 
         const repoKey = `${owner}/${repoName}`;
         const exactMatch = findMatchingEntry(repoKey);
-        if (exactMatch) {
+        if (exactMatch || !file) {
             return exactMatch;
         }
+        repoKeysByLowercase ??= Map.groupBy(getObjectTypedKeys(file), (key) => {
+            return key.toLowerCase();
+        });
         const matches = filterMap(
             repoKeysByLowercase.get(repoKey.toLowerCase()) || [],
             findMatchingEntry,
@@ -128,9 +132,27 @@ async function readManualReviewEntryLookup(statePath = manualReviewStatePath) {
     };
 }
 
+const manualReviewStatusLookups = new WeakMap<
+    ReadonlyDeep<ManualReviewFile>,
+    ReturnType<typeof createManualReviewEntryLookup>
+>();
+const missingManualReviewLookup = createManualReviewEntryLookup(undefined);
+
+async function readManualReviewStatusEntryLookup(statePath = manualReviewStatePath) {
+    const file = await readManualReviewFileSnapshot(statePath).catch(() => undefined);
+    if (!file) {
+        return missingManualReviewLookup;
+    }
+    return getOrSetFromMap(manualReviewStatusLookups, file, () => {
+        return createManualReviewEntryLookup(file);
+    });
+}
+
 /** Undefined when there's no saved review for the target or the state file can't be read. */
 export async function readManualReviewEntry(branch: Readonly<ManualReviewTarget>) {
-    return (await readManualReviewEntryLookup())(branch);
+    return createManualReviewEntryLookup(
+        await readManualReviewFile(manualReviewStatePath).catch(() => undefined),
+    )(branch);
 }
 
 function toManualReviewState(entry: Readonly<ManualReviewEntry> | undefined) {
@@ -147,11 +169,11 @@ function toManualReviewState(entry: Readonly<ManualReviewEntry> | undefined) {
 
 /** Falls back to the recorded branch status when the PR's identity is unavailable. */
 export async function readManualReviewState(branch: Readonly<ManualReviewTarget>) {
-    return toManualReviewState(await readManualReviewEntry(branch));
+    return toManualReviewState((await readManualReviewStatusEntryLookup())(branch));
 }
 
 export async function readManualReviewStateLookup(statePath?: string) {
-    const findEntry = await readManualReviewEntryLookup(statePath);
+    const findEntry = await readManualReviewStatusEntryLookup(statePath);
     return (branch: Readonly<ManualReviewTarget>) => toManualReviewState(findEntry(branch));
 }
 
@@ -173,11 +195,7 @@ const manualReviewWatch: {
 };
 
 function toEntryKey({owner, repoName, branchName}: Readonly<PullRequestBranch>) {
-    return [
-        owner,
-        repoName,
-        branchName,
-    ].join('/');
+    return `${owner}/${repoName}/${branchName}`;
 }
 
 /**
@@ -587,26 +605,26 @@ async function pollManualReviewFile(stopPolling: () => void) {
             return;
         }
         const previousEntries = manualReviewWatch.previousEntries;
-        manualReviewWatch.previousEntries = new Map<string, ManualReviewEntry>(
-            entries.map((listed) => {
-                return [
-                    toEntryKey(listed),
-                    listed.entry,
-                ];
-            }),
-        );
-        if (!previousEntries) {
-            return;
-        }
-        const changedEntries = entries.filter((listed) => {
-            const previous = previousEntries.get(toEntryKey(listed));
-            return (
+        const currentEntries = new Map<string, ManualReviewEntry>();
+        const changedEntries: ListedManualReviewEntry[] = [];
+        /** One pass builds the next snapshot and collects the changed entries together. */
+        entries.forEach((listed) => {
+            const key = toEntryKey(listed);
+            currentEntries.set(key, listed.entry);
+            if (!previousEntries) {
+                return;
+            }
+            const previous = previousEntries.get(key);
+            if (
                 !previous ||
                 previous.status !== listed.entry.status ||
                 previous.isPending !== listed.entry.isPending ||
                 previous.lastUpdatedAt !== listed.entry.lastUpdatedAt
-            );
+            ) {
+                changedEntries.push(listed);
+            }
         });
+        manualReviewWatch.previousEntries = currentEntries;
         if (!changedEntries.length) {
             return;
         }

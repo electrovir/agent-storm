@@ -29,13 +29,13 @@ import {
     type ReviewQueue,
     type ReviewQueuePr,
 } from '@agent-storm/common';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     arrayToObject,
     awaitedBlockingMap,
     DeferredPromise,
     extractErrorMessage,
-    fromAsyncIterable,
+    filterMap,
     getOrSetFromMap,
     groupArrayBy,
     log,
@@ -331,34 +331,32 @@ async function fetchFirstSearchPage(searchQuery: string) {
 
 /** Starts the first pages of these searches, packed into as few 1-point calls as fit. */
 function fetchFirstSearchPages(searchQueries: ReadonlyArray<string>) {
-    return new Map(
-        packGraphqlParts({
-            parts: removeDuplicates(searchQueries).map((searchQuery) => {
-                return {
-                    searchQuery,
-                    pageSize: Math.min(
-                        searchPageSize,
-                        (matchCountBySearch.get(searchQuery) ?? searchPageSize) + newMatchAllowance,
-                    ),
-                };
-            }),
-            /** The search, plus the four lists inside each PR. */
-            countRequests(part) {
-                return 1 + 4 * part.pageSize;
-            },
-        }).flatMap((group) => {
-            const pages = fetchSearchPageGroup(group);
-            return group.map((part, index) => {
-                return [
-                    part.searchQuery,
-                    pages.then((groupPages) => assertWrap.isDefined(groupPages[index])),
-                ] satisfies [
-                    string,
-                    Promise<SearchPage>,
-                ];
-            });
+    const groups = packGraphqlParts({
+        parts: removeDuplicates(searchQueries).map((searchQuery) => {
+            return {
+                searchQuery,
+                pageSize: Math.min(
+                    searchPageSize,
+                    (matchCountBySearch.get(searchQuery) ?? searchPageSize) + newMatchAllowance,
+                ),
+            };
         }),
-    );
+        /** The search, plus the four lists inside each PR. */
+        countRequests(part) {
+            return 1 + 4 * part.pageSize;
+        },
+    });
+    const pagesByQuery = new Map<string, Promise<SearchPage>>();
+    groups.forEach((group) => {
+        const pages = fetchSearchPageGroup(group);
+        group.forEach(({searchQuery}, index) => {
+            pagesByQuery.set(
+                searchQuery,
+                pages.then((groupPages) => assertWrap.isDefined(groupPages[index])),
+            );
+        });
+    });
+    return pagesByQuery;
 }
 
 async function fetchSearchPageGroup(
@@ -1062,13 +1060,13 @@ async function deleteClosedReviewFolders(
 }
 
 async function listSubfolderNames(folder: string) {
-    return (
+    return filterMap(
         await readdir(folder, {
             withFileTypes: true,
-        }).catch(() => [])
-    )
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name);
+        }).catch(() => []),
+        (entry) => (entry.isDirectory() ? entry.name : undefined),
+        check.isDefined,
+    );
 }
 
 /** Every `<owner>/<repo>/<PR number>` folder in {@link manualReviewSkillDir}. */
@@ -1078,28 +1076,26 @@ async function listReviewFolders() {
         await Promise.all(
             owners.map(async (owner) => {
                 const repoNames = await listSubfolderNames(join(manualReviewSkillDir, owner));
-                return (
-                    await Promise.all(
-                        repoNames.map(async (repoName) => {
-                            return (
-                                await listSubfolderNames(
-                                    join(manualReviewSkillDir, owner, repoName),
-                                )
-                            )
-                                .filter((name) => /^[1-9]\d*$/.test(name))
-                                .map((name) => {
-                                    return {
-                                        owner,
-                                        repoName,
-                                        number: Number(name),
-                                    };
-                                });
-                        }),
-                    )
-                ).flat();
+                return await Promise.all(
+                    repoNames.map(async (repoName) => {
+                        return filterMap(
+                            await listSubfolderNames(join(manualReviewSkillDir, owner, repoName)),
+                            (name) => {
+                                return /^[1-9]\d*$/.test(name)
+                                    ? {
+                                          owner,
+                                          repoName,
+                                          number: Number(name),
+                                      }
+                                    : undefined;
+                            },
+                            check.isDefined,
+                        );
+                    }),
+                );
             }),
         )
-    ).flat();
+    ).flat(2);
 }
 
 const prStateResponseShape = defineShape({
@@ -1413,25 +1409,50 @@ const olderReviewsPageShape = defineShape({
     }),
 });
 
-/**
- * Review pages from newest to oldest, with each page's reviews in chronological order. Each inline
- * comment posted on its own is a review, so a long-running PR passes one page.
- */
-async function* fetchReviewPages({
+/** GitHub returns the newest page first, with the reviews within each page ordered oldest first. */
+async function fetchReviewTimeline({
     owner,
     repoName,
     number,
-    page,
+    page: firstPage,
+    viewerLogin,
 }: Readonly<
     PullRequestRef & {
         page: Readonly<typeof rawReviewPageShape.runtimeType>;
+        viewerLogin: string;
     }
 >) {
-    let pageInfo = page.pageInfo;
     const seenCursors = new Set<string>();
-    yield page.nodes;
-    while (pageInfo.hasPreviousPage) {
-        const cursor = pageInfo.startCursor;
+    const reviews: GitHubReview[] = [];
+    let page = firstPage;
+    /** Walks each page backward by index, so no page is copied or reversed. */
+    for (;;) {
+        for (let reviewIndex = page.nodes.length - 1; reviewIndex >= 0; reviewIndex--) {
+            const rawReview = assertWrap.isDefined(page.nodes[reviewIndex]);
+            if (
+                rawReview.author?.login !== viewerLogin &&
+                rawReview.state !== RawReviewState.Approved &&
+                rawReview.state !== RawReviewState.ChangesRequested
+            ) {
+                continue;
+            }
+            const review = toReview(rawReview);
+            /**
+             * Every inline comment or reply posted on its own lands in a body-less "commented"
+             * review, which would only repeat the thread it belongs to. An unsubmitted review isn't
+             * one yet.
+             */
+            if (
+                review.state !== GitHubReviewState.Pending &&
+                (!!review.body || review.state !== GitHubReviewState.Commented)
+            ) {
+                reviews.push(review);
+            }
+        }
+        if (!page.pageInfo.hasPreviousPage) {
+            break;
+        }
+        const cursor = page.pageInfo.startCursor;
         if (!cursor || seenCursors.has(cursor)) {
             throw new Error(
                 'The GitHub cursor for the previous page of PR reviews is missing or repeated.',
@@ -1449,9 +1470,9 @@ async function* fetchReviewPages({
             throw new Error(`GitHub has no ${owner}/${repoName}#${number}.`);
         }
         seenCursors.add(cursor);
-        pageInfo = previousPage.pageInfo;
-        yield previousPage.nodes;
+        page = previousPage;
     }
+    return reviews.toReversed();
 }
 
 const rawReviewRequestedEventShape = defineShape({
@@ -1572,27 +1593,26 @@ export function toReviewers({
     requests: ReadonlyArray<Readonly<GitHubReviewRequest>>;
     verdicts: ReadonlyArray<Readonly<GitHubReview>>;
 }>) {
-    const requested = requests.map((request) => {
-        return {
-            login: request.reviewer,
-            avatarUrl: request.reviewerAvatarUrl,
+    const reviewers: ReviewPr['reviewers'] = [];
+    const requestedLogins = new Set<string>();
+    requests.forEach(({reviewer, reviewerAvatarUrl}) => {
+        requestedLogins.add(reviewer);
+        reviewers.push({
+            login: reviewer,
+            avatarUrl: reviewerAvatarUrl,
             state: GitHubReviewState.Pending,
-        };
+        });
     });
-    const requestedLogins = new Set(requested.map(({login}) => login));
-    const reviewed = verdicts
-        .filter((verdict) => !requestedLogins.has(verdict.author))
-        .map((verdict) => {
-            return {
+    verdicts.forEach((verdict) => {
+        if (!requestedLogins.has(verdict.author)) {
+            reviewers.push({
                 login: verdict.author,
                 avatarUrl: verdict.authorAvatarUrl,
                 state: verdict.state,
-            };
-        });
-    return [
-        ...requested,
-        ...reviewed,
-    ].toSorted((a, b) => a.login.localeCompare(b.login));
+            });
+        }
+    });
+    return reviewers.toSorted((first, second) => first.login.localeCompare(second.login));
 }
 
 /** Exported for tests. */
@@ -1603,17 +1623,19 @@ export function toViewerReviewRequests({
     events: ReadonlyArray<Readonly<RawReviewRequestedEvent>>;
     login: string;
 }>) {
-    return events
-        .filter((event) => event.requestedReviewer?.login === login)
-        .map((event, index) => {
-            return {
+    const requests: ReviewPr['reviewRequests'] = [];
+    events.forEach((event) => {
+        if (event.requestedReviewer?.login === login) {
+            requests.push({
                 id: event.id,
                 requester: event.actor?.login || '',
                 requesterAvatarUrl: event.actor?.avatarUrl || '',
                 createdAt: event.createdAt,
-                isReRequest: index > 0,
-            };
-        });
+                isReRequest: requests.length > 0,
+            });
+        }
+    });
+    return requests;
 }
 
 /**
@@ -1648,6 +1670,33 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
             }
         }
         return false;
+    }
+    function readPushes({
+        commits,
+        forcePushes,
+    }: Readonly<Pick<NonNullable<typeof pullRequest>, 'commits' | 'forcePushes'>>) {
+        const pushes: ReviewPr['pushes'] = [];
+        commits.nodes.forEach((item) => {
+            pushes.push({
+                id: item.id,
+                pusher: item.commit.author?.user?.login || '',
+                pusherAvatarUrl: item.commit.author?.avatarUrl || '',
+                createdAt: item.commit.committedDate,
+                isForcePush: false,
+                commitHash: item.commit.abbreviatedOid,
+            });
+        });
+        forcePushes.nodes.forEach((event) => {
+            pushes.push({
+                id: event.id,
+                pusher: event.actor?.login || '',
+                pusherAvatarUrl: event.actor?.avatarUrl || '',
+                createdAt: event.createdAt,
+                isForcePush: true,
+                commitHash: event.afterCommit?.abbreviatedOid || '',
+            });
+        });
+        return pushes.toSorted((first, second) => first.createdAt.localeCompare(second.createdAt));
     }
     return {
         updatedAt: pullRequest.updatedAt,
@@ -1689,63 +1738,18 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
                       }
                     : thread;
             }),
-            reviews: (
-                await fromAsyncIterable(
-                    fetchReviewPages({
-                        owner,
-                        repoName,
-                        number,
-                        page: pullRequest.reviews,
-                    }),
-                )
-            )
-                .toReversed()
-                .flat()
-                .filter((rawReview) => {
-                    return (
-                        rawReview.author?.login === page.viewer.login ||
-                        rawReview.state === RawReviewState.Approved ||
-                        rawReview.state === RawReviewState.ChangesRequested
-                    );
-                })
-                .map(toReview)
-                .filter((review) => {
-                    /**
-                     * Every inline comment or reply posted on its own lands in a body-less
-                     * "commented" review, which would only repeat the thread it belongs to. An
-                     * unsubmitted review isn't one yet.
-                     */
-                    return (
-                        review.state !== GitHubReviewState.Pending &&
-                        (!!review.body || review.state !== GitHubReviewState.Commented)
-                    );
-                }),
+            reviews: await fetchReviewTimeline({
+                owner,
+                repoName,
+                number,
+                page: pullRequest.reviews,
+                viewerLogin: page.viewer.login,
+            }),
             reviewRequests: toViewerReviewRequests({
                 events: pullRequest.timelineItems.nodes,
                 login: page.viewer.login,
             }),
-            pushes: [
-                ...pullRequest.commits.nodes.map((item) => {
-                    return {
-                        id: item.id,
-                        pusher: item.commit.author?.user?.login || '',
-                        pusherAvatarUrl: item.commit.author?.avatarUrl || '',
-                        createdAt: item.commit.committedDate,
-                        isForcePush: false,
-                        commitHash: item.commit.abbreviatedOid,
-                    };
-                }),
-                ...pullRequest.forcePushes.nodes.map((event) => {
-                    return {
-                        id: event.id,
-                        pusher: event.actor?.login || '',
-                        pusherAvatarUrl: event.actor?.avatarUrl || '',
-                        createdAt: event.createdAt,
-                        isForcePush: true,
-                        commitHash: event.afterCommit?.abbreviatedOid || '',
-                    };
-                }),
-            ].toSorted((first, second) => first.createdAt.localeCompare(second.createdAt)),
+            pushes: readPushes(pullRequest),
             fetchedAt: Date.now(),
         },
     };
@@ -1960,20 +1964,20 @@ function organizePrs({
     trustedBotLogins: ReadonlyArray<string>;
     sortNumber: (pr: Readonly<RawReviewPr>) => number;
 }>): ReviewQueuePr[] {
-    const safePrs = prs.filter((pr) => {
+    const prsByOwner = new Map<string, Readonly<RawReviewPr>[]>();
+    prs.forEach((pr) => {
         const branchName = pr.headRef?.name || '';
-        if (!branchName || isSafeBranchName(branchName)) {
-            return true;
+        if (branchName && !isSafeBranchName(branchName)) {
+            if (!loggedUnsafeBranchPrUrls.has(pr.url)) {
+                loggedUnsafeBranchPrUrls.add(pr.url);
+                log.warning(
+                    `Leaving ${pr.url} out of the queue: unsafe branch name ${JSON.stringify(branchName)}.`,
+                );
+            }
+            return;
         }
-        if (!loggedUnsafeBranchPrUrls.has(pr.url)) {
-            loggedUnsafeBranchPrUrls.add(pr.url);
-            log.warning(
-                `Leaving ${pr.url} out of the queue: unsafe branch name ${JSON.stringify(branchName)}.`,
-            );
-        }
-        return false;
+        getOrSetFromMap(prsByOwner, pr.baseRepository.owner.login, () => []).push(pr);
     });
-    const prsByOwner = Map.groupBy(safePrs, (pr) => pr.baseRepository.owner.login);
 
     return [...prsByOwner.keys()].toSorted().flatMap((owner) => {
         return listChainedPrs({
@@ -1996,7 +2000,7 @@ function organizePrs({
                 prStatus: toOpenPrStatus(pr),
                 isViewerAuthor: !!login && pr.author?.login === login,
                 isAwaitingViewerReview: !!pr.viewerLatestReviewRequest,
-                hasViewerReviewed: latestReviewTime(pr) != undefined,
+                hasViewerReviewed: !!pr.viewerLatestReview?.submittedAt,
                 threadStatus: PaneStatus.None,
                 author: pr.author?.login || '',
                 authorAvatarUrl: pr.author?.avatarUrl || '',
@@ -2083,20 +2087,12 @@ function compareLatestReviews({
     return first - second;
 }
 
-function headKey(pr: Readonly<RawReviewPr>) {
-    return [
-        pr.headRepository?.owner.login,
-        pr.headRepository?.name,
-        pr.headRef?.name,
-    ].join('/');
+function headKey({headRepository, headRef}: Readonly<RawReviewPr>) {
+    return `${headRepository?.owner.login || ''}/${headRepository?.name || ''}/${headRef?.name || ''}`;
 }
 
-function baseKey(pr: Readonly<RawReviewPr>) {
-    return [
-        pr.baseRepository.owner.login,
-        pr.baseRepository.name,
-        pr.baseRef?.name,
-    ].join('/');
+function baseKey({baseRepository, baseRef}: Readonly<RawReviewPr>) {
+    return `${baseRepository.owner.login}/${baseRepository.name}/${baseRef?.name || ''}`;
 }
 
 /**
@@ -2142,14 +2138,20 @@ function listChainedPrs({
         ancestorUrls.delete(pr.url);
     }
 
-    prs.filter((pr) => !headKeys.has(baseKey(pr)))
-        .map((pr) => {
+    filterMap(
+        prs,
+        (pr) => {
+            if (headKeys.has(baseKey(pr))) {
+                return undefined;
+            }
             return {
                 pr,
                 reviewTime: latestReviewTime(pr),
                 readyTime: readyForReviewTime(pr),
             };
-        })
+        },
+        check.isDefined,
+    )
         .sort((first, second) => {
             const reviewOrder = compareLatestReviews({
                 first: first.reviewTime,

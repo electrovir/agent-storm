@@ -23,6 +23,7 @@ import {
     chunkArray,
     DeferredPromise,
     extractErrorMessage,
+    filterMap,
     getObjectTypedEntries,
     wrapInTry,
 } from '@augment-vir/common';
@@ -454,6 +455,12 @@ export async function addReactionGroups<
     threads: ReadonlyArray<Thread>;
     comments: ReadonlyArray<Readonly<typeof rawCommentShape.runtimeType>>;
 }>) {
+    if (!threads.length && !comments.length) {
+        return {
+            threads: [],
+            comments: [],
+        };
+    }
     const commentIds = new Set<string>();
     threads.forEach((thread) => {
         thread.comments.nodes.forEach(({id}) => {
@@ -463,11 +470,11 @@ export async function addReactionGroups<
     comments.forEach(({id}) => {
         commentIds.add(id);
     });
-    const reactions = await fetchReactionGroups([...commentIds]);
+    const reactions = commentIds.size ? await fetchReactionGroups([...commentIds]) : undefined;
     function addTo<Comment extends Readonly<typeof rawCommentShape.runtimeType>>(comment: Comment) {
         return {
             ...comment,
-            reactionGroups: reactions.get(comment.id),
+            reactionGroups: reactions?.get(comment.id),
         };
     }
     return {
@@ -645,25 +652,30 @@ const deletedAuthorLogin = 'ghost';
 function toReactionGroups(
     raw: ReadonlyArray<Readonly<typeof rawReactionGroupShape.runtimeType>> | null | undefined,
 ) {
-    return (
-        (raw || [])
-            .map((group) => {
+    return filterMap(
+        raw || [],
+        (group) => {
+            /** GitHub returns a group per reaction kind whether or not anyone used it. */
+            const count = group.reactors.totalCount;
+            if (
+                count > 0 &&
                 /** Drop any reaction GitHub adds later that this build doesn't know how to render. */
-                if (!check.isEnumValue(group.content, GitHubReaction)) {
-                    return undefined;
-                }
+                check.isEnumValue(group.content, GitHubReaction)
+            ) {
                 return {
                     reaction: group.content,
-                    count: group.reactors.totalCount,
+                    count,
                     viewerHasReacted: group.viewerHasReacted,
-                    reactors: group.reactors.nodes
-                        .map((node) => node?.login)
-                        .filter(check.isTruthy),
+                    reactors: filterMap(
+                        group.reactors.nodes,
+                        (node) => node?.login,
+                        check.isTruthy,
+                    ),
                 };
-            })
-            .filter(check.isTruthy)
-            /** GitHub returns a group per reaction kind whether or not anyone used it. */
-            .filter((group) => group.count > 0)
+            }
+            return undefined;
+        },
+        check.isDefined,
     );
 }
 
@@ -718,14 +730,20 @@ export function toReview(raw: Readonly<typeof rawReviewShape.runtimeType>) {
 export function toReviewRequests(
     raw: ReadonlyArray<Readonly<typeof rawReviewRequestShape.runtimeType>>,
 ) {
-    return raw
-        .map((node) => {
+    return filterMap(
+        raw,
+        ({requestedReviewer}) => {
+            const reviewer = requestedReviewer?.login || requestedReviewer?.name;
+            if (!reviewer) {
+                return undefined;
+            }
             return {
-                reviewer: node.requestedReviewer?.login || node.requestedReviewer?.name || '',
-                reviewerAvatarUrl: node.requestedReviewer?.avatarUrl || '',
+                reviewer,
+                reviewerAvatarUrl: requestedReviewer.avatarUrl || '',
             };
-        })
-        .filter((request) => !!request.reviewer);
+        },
+        check.isDefined,
+    );
 }
 
 type RawCheckContext = typeof rawCheckContextShape.runtimeType;
