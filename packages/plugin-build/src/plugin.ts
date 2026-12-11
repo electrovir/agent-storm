@@ -1,6 +1,7 @@
 import {definePlugin} from '@agent-storm/core/frontend';
 import {getObjectTypedValues} from '@augment-vir/common';
 import {buildPluginId} from './build-api.js';
+import {buildSettings} from './build-settings.js';
 import {buildNotificationTypes} from './notification-types.js';
 import {aiChatPane} from './ui/elements/ai-chat-pane.js';
 import {
@@ -45,4 +46,5 @@ export const buildPlugin = definePlugin({
     ],
     shortcutActions: getObjectTypedValues(composerShortcutActions),
     notificationTypes: getObjectTypedValues(buildNotificationTypes),
+    settings: buildSettings,
 });

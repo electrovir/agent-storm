@@ -14,6 +14,7 @@ export * from './ui/elements/vir-sidebar-options-menu.element.js';
 export * from './ui/elements/vir-sidebar-repo-header.element.js';
 export * from './ui/elements/vir-sidebar-search.element.js';
 export * from './ui/elements/vir-tab-host.element.js';
+export * from './ui/elements/vir-tab-layouts-modal.element.js';
 export * from './ui/icons/agent-storm-mark.icon.js';
 export * from './ui/icons/provider-logo.icon.js';
 export * from './util/api-client.js';

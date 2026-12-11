@@ -19,6 +19,7 @@ import {
     HourCycle,
     isAdminLoggedIn,
     localStorageClient,
+    newThreadLayoutRowText,
     readLoginState,
     restoreShortcuts,
     ScreenSize,
@@ -26,6 +27,7 @@ import {
     settingsCardCss,
     SettingsSection,
     staticTabRouter,
+    toNewThreadLayoutChoiceKey,
     toStaticTabRoute,
     VirSettingsRow,
     type AppContext,
@@ -647,6 +649,61 @@ export const VirSettingsModal = defineAppElement<{
             });
         }
 
+        /** The saved layout every folder's new threads start with, unless the folder picks another. */
+        function renderNewThreadLayoutEntry(): SettingsEntry {
+            const uiLayout = inputs.context.uiLayout;
+            const key = toNewThreadLayoutChoiceKey();
+            const choice = uiLayout.getTabLayoutChoice(key) || '';
+            const {rowTitle, description, builtInLabel} = newThreadLayoutRowText;
+            function choose(name: string) {
+                uiLayout.setTabLayoutChoice({
+                    key,
+                    name,
+                });
+            }
+            return {
+                section: SettingsSection.Folders,
+                cardTitle: 'Defaults',
+                searchText: [
+                    rowTitle,
+                    description,
+                ],
+                template: html`
+                    <${VirSettingsRow.assign({
+                        rowTitle,
+                        description: `${description} A folder can pick its own below. Save layouts from the layout button beside a thread's tabs.`,
+                        isModified: !!choice,
+                    })}
+                        ${listen(VirSettingsRow.events.reset, () => {
+                            choose('');
+                        })}
+                    >
+                        <${ViraDropdown.assign({
+                            options: [
+                                {
+                                    value: '',
+                                    label: builtInLabel,
+                                },
+                                ...uiLayout.listNamedTabLayoutNames().map((name) => {
+                                    return {
+                                        value: name,
+                                        label: name,
+                                    };
+                                }),
+                            ],
+                            selected: [
+                                choice,
+                            ],
+                        })}
+                            ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                                choose(event.detail[0] || '');
+                            })}
+                        ></${ViraDropdown}>
+                    </${VirSettingsRow}>
+                `,
+            };
+        }
+
         /** Every row the modal renders itself, so search can show each one outside its section. */
         function buildEntries(settings: Readonly<Settings>): ReadonlyArray<SettingsEntry> {
             const onboardingStatus = state.onboardingStatus.lastResolvedValue;
@@ -836,6 +893,7 @@ export const VirSettingsModal = defineAppElement<{
                             };
                         });
                 }),
+                renderNewThreadLayoutEntry(),
                 ...forgeCards.flatMap((card) => {
                     return card.properties.map(
                         ([
@@ -1037,6 +1095,7 @@ export const VirSettingsModal = defineAppElement<{
                         ? html`
                               <${VirSettingsFolders.assign({
                                   settings,
+                                  uiLayout: inputs.context.uiLayout,
                                   folderInfo: inputs.context.folderData.value.folderInfo,
                                   folder: target.folder,
                               })}

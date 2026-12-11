@@ -20,6 +20,7 @@ import {
     type HtmlInterpolation,
 } from 'element-vir';
 import {
+    LucideLayoutDashboardIcon,
     LucidePanelRightIcon,
     LucidePlusIcon,
     PopoverAnchor,
@@ -50,6 +51,7 @@ import {
     extractTabSelection,
     findDisplayedTabId,
     findMobileDisplayedTabId,
+    listGroupIds,
     listTabIds,
     moveTab,
     resizeSplit,
@@ -83,6 +85,7 @@ function renderNewTabButton(icon: ViraIconSvg, tooltipLabel: string) {
 
 const newTabButton = renderNewTabButton(LucidePlusIcon, 'New tab');
 const splitTabButton = renderNewTabButton(LucidePanelRightIcon, 'New tab in right split');
+const layoutButton = renderNewTabButton(LucideLayoutDashboardIcon, 'Layouts');
 /** Whether a splits table has a row split, so renders scan each table once. */
 const hasRowSplitByTable = new WeakMap<Readonly<TabLayout['splits']>, boolean>();
 const tabPathsByTab = new WeakMap<Readonly<PaneTab>, ViraTab['paths']>();
@@ -303,6 +306,11 @@ export const VirTabHost = defineAppElement<{
     tabs: Readonly<Record<string, Readonly<TabHostTab>>>;
     newTabOptions: ReadonlyArray<Readonly<TabHostNewTabOption>>;
     isMobile: boolean;
+    /**
+     * The menu of a layout button beside the first group's tabs, in groups split by dividers. No
+     * button when every group is empty.
+     */
+    layoutMenuGroups?: ReadonlyArray<ReadonlyArray<ViraMenuItemEntry>> | undefined;
 }>()({
     tagName: 'vir-tab-host',
     events: {
@@ -345,6 +353,12 @@ export const VirTabHost = defineAppElement<{
         debugTabHosts.delete(host);
     },
     styles: css`
+        .menu-divider {
+            margin: 4px 0;
+            border-top: 1px solid
+                ${viraTheme.colors['vira-grey-foreground-decoration'].foreground.value};
+        }
+
         :host {
             display: flex;
             flex-direction: column;
@@ -749,6 +763,8 @@ export const VirTabHost = defineAppElement<{
                     (split) => split.direction === SplitDirection.Row,
                 );
             });
+        const layoutMenuGroups = (inputs.layoutMenuGroups || []).filter((group) => group.length);
+        const firstGroupId = layoutMenuGroups.length ? listGroupIds(layout)[0] : undefined;
 
         function renderStrip({
             tabIds,
@@ -958,6 +974,26 @@ export const VirTabHost = defineAppElement<{
                         renderTabs,
                     )}
                     <div class="strip-actions">
+                        ${layoutMenuGroups.length && (!groupId || groupId === firstGroupId)
+                            ? html`
+                                  <${ViraMenuTrigger}>
+                                      ${layoutButton}
+                                      ${layoutMenuGroups.map((group, index) => {
+                                          return html`
+                                              ${index
+                                                  ? html`
+                                                        <div
+                                                            class="menu-divider"
+                                                            role="separator"
+                                                        ></div>
+                                                    `
+                                                  : nothing}
+                                              ${renderMenuItemEntries(group)}
+                                          `;
+                                      })}
+                                  </${ViraMenuTrigger}>
+                              `
+                            : nothing}
                         <${ViraMenuTrigger}>${newTabButton} ${newTabMenu}</${ViraMenuTrigger}>
                         ${showSplitTabButton
                             ? html`

@@ -6,6 +6,7 @@ import {
     sessionScopeMoveEndpoint,
     SplitEdge,
     toPaneGroupKey,
+    type PaneTab,
 } from '@agent-storm/common';
 import {
     addTab,
@@ -22,8 +23,10 @@ import {
     paneAttentionPriority,
     selectTab,
     splitTab,
+    TabLayoutsModalMode,
     updateTabState,
     VirPaneGroup,
+    VirTabLayoutsModal,
     type TabLayout,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
@@ -35,8 +38,9 @@ import {
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, keyed, listen, nothing} from 'element-vir';
-import {viraThemeByKeys} from 'vira';
-import {ThreadStatus, toThreadScope, type Thread} from '../../build-api.js';
+import {viraThemeByKeys, type ViraMenuItemEntry} from 'vira';
+import {buildPluginId, ThreadStatus, toThreadScope, type Thread} from '../../build-api.js';
+import {buildSettings} from '../../build-settings.js';
 import {buildClient} from '../../util/build-client.js';
 import {buildMemory} from '../../util/build-memory.js';
 import {
@@ -49,12 +53,32 @@ import {
     startThreadSync,
     type BuildState,
 } from '../../util/build-state.js';
+import {
+    createThreadLayoutFromTemplate,
+    findThreadLayoutName,
+    removeSideChatTabs,
+    restartFollowingDrafts,
+} from '../../util/default-thread-layout.js';
 import {isReviewTabsWanted, readShownThreadStatus} from '../../util/thread-activity.js';
 import {findChatTab, showViewerTab} from '../../util/viewer-placement.js';
 import {aiChatPane} from './ai-chat-pane.js';
 import {VirAiChat} from './vir-ai-chat.element.js';
 import {VirBuildSidebar} from './vir-build-sidebar.element.js';
 
+/**
+ * The shown pane group's layout menu, rebuilt only when that pane group, the saved layouts, or the
+ * one it's set to change, so its tab host doesn't re-render with every Build render.
+ */
+const shownLayoutMenu: {
+    value:
+        | Readonly<{
+              cacheKey: string;
+              groups: ReadonlyArray<ReadonlyArray<ViraMenuItemEntry>>;
+          }>
+        | undefined;
+} = {
+    value: undefined,
+};
 const approvalCountsByThreadList = new WeakMap<
     NonNullable<BuildState['threads']['value']>,
     number
@@ -185,12 +209,16 @@ export const buildActivity = defineActivity({
             return (!isFolderGone(thread.cwd) && thread.cwd) || thread.repoPath;
         }
         /**
-         * A thread usually has its layout well before its PR waits on the viewer, so `defaultTabs`
-         * alone would miss it. Done once per PR so closing the tabs keeps them closed. The shown
-         * thread waits until the user leaves it, so its tabs don't move while they're reading
+         * A thread usually has its layout well before its PR waits on the viewer, so its first
+         * layout alone would miss it. Done once per PR so closing the tabs keeps them closed. The
+         * shown thread waits until the user leaves it, so its tabs don't move while they're reading
          * them.
          */
-        if (context.uiLayout.value.layout) {
+        const isReviewTabsAutomatic = context.readPluginSettings({
+            id: buildPluginId,
+            settings: buildSettings,
+        }).isReviewTabsAutomatic;
+        if (context.uiLayout.value.layout && isReviewTabsAutomatic) {
             const openedReviewTabs = buildMemory.reviewTabsPrUrl.read();
             state.threads.value?.forEach((sidebarThread) => {
                 if (sidebarThread.id === threadId) {
@@ -303,10 +331,12 @@ export const buildActivity = defineActivity({
             scope,
         });
         const folderPr = folderInfo.get(folder);
-        const isReviewWanted = isReviewTabsWanted({
-            thread,
-            folder: folderPr,
-        });
+        const isReviewWanted =
+            isReviewTabsAutomatic &&
+            isReviewTabsWanted({
+                thread,
+                folder: folderPr,
+            });
         const tabLayouts = context.uiLayout.value.layout?.tabLayouts;
         const isLayoutMissing = !!thread && !!tabLayouts && !tabLayouts[layoutKey];
         /**
@@ -345,6 +375,7 @@ export const buildActivity = defineActivity({
                           tab.state?.threadId !== threadId &&
                           !tab.state?.parentThreadId &&
                           (!check.isString(tab.state?.threadId) ||
+                              !tab.state.threadId ||
                               !!findStateThread(state, tab.state.threadId))
                           ? ([
                                 tabId,
@@ -409,8 +440,8 @@ export const buildActivity = defineActivity({
             });
         }
         /**
-         * A shown thread without a layout gets its review tabs from `defaultTabs` or with the tabs
-         * it brings from its previous folder, so leaving it mustn't rearrange them again.
+         * A shown thread without a layout gets its review tabs from `createThreadLayout` or with
+         * the tabs it brings from its previous folder, so leaving it mustn't rearrange them again.
          */
         if (thread && folderPr?.prUrl && isReviewWanted && isLayoutMissing) {
             buildMemory.reviewTabsPrUrl.writeFolder({
@@ -418,32 +449,158 @@ export const buildActivity = defineActivity({
                 value: folderPr.prUrl,
             });
         }
-        const chatTab = {
-            kind: aiChatPane.id,
-            state: {
-                threadId: threadId || '',
-            },
-        };
         /** A PR waiting on the viewer opens on its diff, with the Review tab beside it. */
-        const defaultTabs = isReviewWanted
-            ? [
-                  [
-                      {
-                          kind: diffPaneId,
-                      },
-                      chatTab,
-                  ],
-                  [
-                      {
-                          kind: reviewPaneId,
-                      },
-                  ],
-              ]
-            : [
-                  [
-                      chatTab,
-                  ],
-              ];
+        function listBuiltInTabs(layoutThreadId: string): PaneTab[][] {
+            return [
+                [
+                    {
+                        id: createTabId(aiChatPane.id),
+                        kind: aiChatPane.id,
+                        state: {
+                            threadId: layoutThreadId,
+                        },
+                    },
+                ],
+            ];
+        }
+
+        /** The sidebar group the shown thread or draft is in. */
+        const groupPath = thread?.repoPath || folder;
+        const uiLayout = context.uiLayout;
+        /**
+         * A new thread starts from the named layout its folder uses, else the one every folder
+         * uses, else just its chat. A PR waiting on the viewer adds the Diff and Review tabs.
+         */
+        function createThreadLayout(
+            params: Readonly<{
+                layoutThreadId: string;
+                isReview: boolean;
+                repoPath: string;
+            }>,
+        ) {
+            const layoutName = findThreadLayoutName({
+                repoPath: params.repoPath,
+                readChoice(key) {
+                    return uiLayout.getTabLayoutChoice(key);
+                },
+            });
+            const template = layoutName && uiLayout.getNamedTabLayout(layoutName);
+            const layout =
+                layoutName && template
+                    ? createThreadLayoutFromTemplate({
+                          template,
+                          threadId: params.layoutThreadId,
+                          layoutName,
+                      })
+                    : createTabLayout(listBuiltInTabs(params.layoutThreadId));
+            return params.isReview ? showReviewTabs(layout) : layout;
+        }
+        function isReviewDraft(draftFolder: string) {
+            return (
+                isReviewTabsAutomatic &&
+                isReviewTabsWanted({
+                    thread: undefined,
+                    folder: folderInfo.get(draftFolder),
+                })
+            );
+        }
+        restartFollowingDrafts({
+            uiLayout,
+            createDraftLayout(draftFolder) {
+                return createThreadLayout({
+                    layoutThreadId: '',
+                    isReview: isReviewDraft(draftFolder),
+                    repoPath: draftFolder,
+                });
+            },
+        });
+        /** Sets this thread's tabs to exactly the named layout's, closing every other tab. */
+        function applyNamedLayout(layoutName: string) {
+            const template = uiLayout.getNamedTabLayout(layoutName);
+            if (!template) {
+                return;
+            }
+            uiLayout.updateTabLayout({
+                folder: layoutKey,
+                update(current) {
+                    return createThreadLayoutFromTemplate({
+                        template,
+                        threadId: threadId || '',
+                        layoutName,
+                        keptLayout: current,
+                    });
+                },
+            });
+        }
+        /** Saves this thread's tabs as `layoutName`, which this thread is then set to. */
+        function saveNamedLayout(layoutName: string) {
+            const current = uiLayout.getTabLayout(layoutKey);
+            if (!current) {
+                return;
+            }
+            uiLayout.setNamedTabLayout({
+                name: layoutName,
+                layout: removeSideChatTabs(current),
+            });
+            uiLayout.updateTabLayout({
+                folder: layoutKey,
+                update(latest) {
+                    return (
+                        latest && {
+                            ...latest,
+                            layoutName,
+                        }
+                    );
+                },
+            });
+        }
+        const layoutNames = uiLayout.listNamedTabLayoutNames();
+        const shownLayoutName = uiLayout.getTabLayout(layoutKey)?.layoutName;
+        const layoutMenuCacheKey = [
+            layoutKey,
+            shownLayoutName || '',
+            ...layoutNames,
+        ].join('\0');
+        const cachedLayoutMenu = shownLayoutMenu.value;
+        /** Split by a divider: picking a layout, then saving and editing layouts. */
+        const layoutMenuGroups: ReadonlyArray<ReadonlyArray<ViraMenuItemEntry>> =
+            cachedLayoutMenu?.cacheKey === layoutMenuCacheKey
+                ? cachedLayoutMenu.groups
+                : [
+                      layoutNames.map((layoutName): ViraMenuItemEntry => {
+                          return {
+                              content: layoutName,
+                              selected: layoutName === shownLayoutName,
+                              onClick() {
+                                  applyNamedLayout(layoutName);
+                              },
+                          };
+                      }),
+                      [
+                          {
+                              content: 'Save layout…',
+                              onClick() {
+                                  state.layoutsModalMode.setValue(TabLayoutsModalMode.Save);
+                              },
+                          },
+                          ...(layoutNames.length
+                              ? [
+                                    {
+                                        content: 'Edit layouts…',
+                                        onClick() {
+                                            state.layoutsModalMode.setValue(
+                                                TabLayoutsModalMode.Edit,
+                                            );
+                                        },
+                                    },
+                                ]
+                              : []),
+                      ],
+                  ];
+        shownLayoutMenu.value = {
+            cacheKey: layoutMenuCacheKey,
+            groups: layoutMenuGroups,
+        };
 
         return keyed(
             `${scope}:${folder}`,
@@ -453,7 +610,14 @@ export const buildActivity = defineActivity({
                     active: true,
                     context,
                     scope,
-                    defaultTabs,
+                    createDefaultLayout() {
+                        return createThreadLayout({
+                            layoutThreadId: threadId || '',
+                            isReview: isReviewWanted,
+                            repoPath: groupPath,
+                        });
+                    },
+                    layoutMenuGroups,
                 })}
                     ${listen(VirAiChat.events.threadCreated, async (event) => {
                         const newThreadId = event.detail.thread.id;
@@ -504,16 +668,11 @@ export const buildActivity = defineActivity({
                         context.uiLayout.updateTabLayout({
                             folder: layoutKey,
                             update() {
-                                return createTabLayout(
-                                    defaultTabs.map((groupTabs) => {
-                                        return groupTabs.map((tab) => {
-                                            return {
-                                                ...tab,
-                                                id: createTabId(tab.kind),
-                                            };
-                                        });
-                                    }),
-                                );
+                                return createThreadLayout({
+                                    layoutThreadId: '',
+                                    isReview: isReviewWanted,
+                                    repoPath: groupPath,
+                                });
                             },
                         });
                         state.draftRepoPath.setValue(undefined);
@@ -551,6 +710,26 @@ export const buildActivity = defineActivity({
                         }
                     })}
                 ></${VirPaneGroup}>
+                <${VirTabLayoutsModal.assign({
+                    mode: state.layoutsModalMode.value,
+                    names: layoutNames,
+                })}
+                    ${listen(VirTabLayoutsModal.events.close, () => {
+                        state.layoutsModalMode.setValue(undefined);
+                    })}
+                    ${listen(VirTabLayoutsModal.events.save, (event) => {
+                        saveNamedLayout(event.detail);
+                    })}
+                    ${listen(VirTabLayoutsModal.events.rename, (event) => {
+                        uiLayout.renameNamedTabLayout(event.detail);
+                    })}
+                    ${listen(VirTabLayoutsModal.events.delete, (event) => {
+                        uiLayout.setNamedTabLayout({
+                            name: event.detail,
+                            layout: undefined,
+                        });
+                    })}
+                ></${VirTabLayoutsModal}>
             `,
         );
     },
