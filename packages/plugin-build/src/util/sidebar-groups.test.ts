@@ -648,6 +648,101 @@ describe(arrangeRepoGroups.name, () => {
             },
         );
     });
+    it('sorts threads that share a status by latest activity', () => {
+        const beta = assertWrap.isDefined(groups.find((group) => group.repo.name === 'beta'));
+        const betaThread = assertWrap.isDefined(beta.threads[0]);
+        assert.deepEquals(
+            arrangeRepoGroups({
+                groups: [
+                    {
+                        ...beta,
+                        threads: [
+                            betaThread,
+                            {
+                                ...betaThread,
+                                id: 'newer',
+                                lastUserMessageAt: 2,
+                            },
+                        ],
+                    },
+                ],
+                folderInfo: new Map(),
+                repos: [],
+                sorting: SidebarSorting.Status,
+                onlyShowRecent: false,
+                showHidden: false,
+                searchQuery: '',
+            }).map((group) => group.threads.map((thread) => thread.id)),
+            [
+                [
+                    'newer',
+                    'beta',
+                ],
+            ],
+        );
+    });
+    it('counts side chat messages as activity in the thread holding them', () => {
+        const beta = assertWrap.isDefined(groups.find((group) => group.repo.name === 'beta'));
+        const betaThread = assertWrap.isDefined(beta.threads[0]);
+        const params = {
+            groups: [
+                ...groups.filter((group) => group !== beta),
+                {
+                    ...beta,
+                    threads: [
+                        {
+                            ...betaThread,
+                            id: 'newer',
+                            lastUserMessageAt: 2,
+                        },
+                        betaThread,
+                    ],
+                },
+            ],
+            folderInfo: new Map(),
+            repos: [],
+            sorting: SidebarSorting.Activity,
+            sortFolders: true,
+            sideChatMessageAt: new Map([
+                [
+                    betaThread.id,
+                    4,
+                ],
+            ]),
+            onlyShowRecent: true,
+            showHidden: false,
+            searchQuery: '',
+        };
+        assert.deepEquals(
+            arrangeRepoGroups(params).map((group) => {
+                return {
+                    name: group.repo.name,
+                    threadIds: group.threads.map((thread) => thread.id),
+                };
+            }),
+            [
+                {
+                    name: 'beta',
+                    threadIds: [
+                        betaThread.id,
+                        'newer',
+                    ],
+                },
+                {
+                    name: 'gamma',
+                    threadIds: [
+                        'gamma',
+                    ],
+                },
+                {
+                    name: 'alpha',
+                    threadIds: [
+                        'alpha',
+                    ],
+                },
+            ],
+        );
+    });
     it('sorts manually with unlisted folders last and unlisted threads first', () => {
         const alpha = createGroup({
             name: 'alpha',

@@ -436,16 +436,53 @@ export const settingsJsonSchema = {
                 additionalProperties: true,
             },
         },
+        /** Each account has its own value. */
         sidebarGrouping: {
             type: 'string',
             enum: [
-                SidebarGrouping.Repo,
-                SidebarGrouping.Status,
+                SidebarGrouping.Off,
+                SidebarGrouping.Parent,
+                SidebarGrouping.Manual,
             ],
-            default: SidebarGrouping.Repo,
+            default: SidebarGrouping.Off,
             title: 'Sidebar grouping',
             description:
-                'How the sidebar arranges folders. "repo" keeps the existing layout (worktrees nested under their repo root); "status" regroups folders by their AI pane status. Selectable from the filter icon next to the Add button in the sidebar as well.',
+                'How the Build sidebar gathers folders under group headers. "parent" groups folders that share a parent folder; "manual" uses the groups made by dragging folders onto each other. Selectable from the filter icon next to the Add button in the sidebar.',
+        },
+        /** Written by dragging folders onto each other while `sidebarGrouping` is `manual`. */
+        sidebarFolderGroups: {
+            type: 'array',
+            default: [],
+            title: 'Sidebar folder groups',
+            description:
+                'The groups "manual" sidebar grouping shows, in order, each with the folder paths in it.',
+            items: {
+                type: 'object',
+                additionalProperties: false,
+                title: 'Sidebar folder group',
+                properties: {
+                    id: {
+                        type: 'string',
+                        title: 'Group id',
+                    },
+                    name: {
+                        type: 'string',
+                        title: 'Group name',
+                    },
+                    folders: {
+                        type: 'array',
+                        title: 'Folder paths',
+                        items: {
+                            type: 'string',
+                        },
+                    },
+                },
+                required: [
+                    'id',
+                    'name',
+                    'folders',
+                ],
+            },
         },
         sidebarSorting: {
             type: 'string',
@@ -708,7 +745,6 @@ export const settingsJsonSchema = {
         'typography',
         'forges',
         'useWebgl',
-        'sidebarGrouping',
     ],
 } as const satisfies JSONSchema;
 
@@ -721,6 +757,8 @@ const accountSettingsSelection = {
     diffCollapseUnchanged: true,
     diffSoftWrap: true,
     diffHideAiExplanations: true,
+    sidebarGrouping: true,
+    sidebarFolderGroups: true,
     sidebarSorting: true,
     sortSidebarFolders: true,
     sidebarFolderOrder: true,
@@ -1872,12 +1910,7 @@ export function toPaneGroupKey({
     folder: string;
     scope?: string | undefined;
 }>) {
-    return scope
-        ? [
-              folder,
-              scope,
-          ].join(paneGroupKeySeparator)
-        : folder;
+    return scope ? `${folder}${paneGroupKeySeparator}${scope}` : folder;
 }
 
 /** Reverses {@link toPaneGroupKey}. */

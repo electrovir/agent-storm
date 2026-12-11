@@ -3,6 +3,7 @@ import {
     hideRepoEndpoint,
     removeRepoEndpoint,
     settingsEndpoint,
+    SidebarGrouping,
     SidebarSorting,
     touchRepoEndpoint,
     unhideRepoEndpoint,
@@ -27,7 +28,12 @@ import {
 } from '@agent-storm/core/frontend';
 import {reviewClient} from '@agent-storm/plugin-review';
 import {check} from '@augment-vir/assert';
-import {arrayToObject, extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getOrSetFromMap,
+    randomString,
+    type PartialWithUndefined,
+} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {HttpMethod, type EndpointRequestType} from '@rest-vir/api';
 import {classMap, css, guard, html, listen, nothing, repeat} from 'element-vir';
@@ -58,13 +64,14 @@ import {
     storeThread,
     type BuildState,
 } from '../../util/build-state.js';
+import {groupSidebarFolders, moveFolderToGroup} from '../../util/sidebar-folder-groups.js';
 import {
     arrangeRepoGroups,
     getSavedReposByPath,
     moveInManualOrder,
 } from '../../util/sidebar-groups.js';
 import {isThreadWorking} from '../../util/thread-activity.js';
-import {groupThreadsByRepo} from '../../util/thread-timeline.js';
+import {groupThreadsByRepo, type ThreadRepoGroup} from '../../util/thread-timeline.js';
 import {folderSettingsSection} from './build-settings-sections.js';
 import {
     paneThreadSidebarStatus,
@@ -73,6 +80,7 @@ import {
 } from './thread-display.js';
 import {VirBuildAddFolderModal} from './vir-build-add-folder-modal.element.js';
 import {VirBuildArchivedThreadsModal} from './vir-build-archived-threads-modal.element.js';
+import {VirBuildSidebarFolderGroup} from './vir-build-sidebar-folder-group.element.js';
 import {VirBuildSidebarHeader} from './vir-build-sidebar-header.element.js';
 import {VirBuildThreadRow} from './vir-build-thread-row.element.js';
 import {VirFolderSettingsModal} from './vir-folder-settings-modal.element.js';
@@ -126,6 +134,41 @@ const groupsByRepos = new WeakMap<
     WeakMap<NonNullable<BuildState['threads']['value']>, ReturnType<typeof groupSidebarThreads>>
 >();
 
+const folderGroupsByList = new WeakMap<
+    ReturnType<typeof arrangeRepoGroups>,
+    Readonly<
+        Omit<Parameters<typeof groupSidebarFolders>[0], 'folders' | 'allFolderPaths'> & {
+            allGroups: ReadonlyArray<ThreadRepoGroup>;
+            folderGroups: ReturnType<typeof groupSidebarFolders>;
+        }
+    >
+>();
+
+/**
+ * Whether the pointer is over `element`, leaving out `edgeFraction` of its height at its top and
+ * bottom.
+ */
+function isPointerOver({
+    element,
+    clientX,
+    clientY,
+    edgeFraction,
+}: Readonly<{
+    element: Element;
+    clientX: number;
+    clientY: number;
+    edgeFraction: number;
+}>) {
+    const rect = element.getBoundingClientRect();
+    const edge = rect.height * edgeFraction;
+    return (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top + edge &&
+        clientY <= rect.bottom - edge
+    );
+}
+
 const folderDotByThreads = new WeakMap<
     ReadonlyArray<Readonly<Thread>>,
     (typeof sidebarStatusDisplays)[Thread['status']]['folderDot']
@@ -141,6 +184,7 @@ function collectSideChatActivity(sideChats: BuildState['sideChats']['value']) {
     const workingParentIds = new Set<Thread['id']>();
     const askingParentIds = new Set<Thread['id']>();
     const unreadParentIds = new Set<Thread['id']>();
+    const messageAtByParentId = new Map<Thread['id'], number>();
     sideChats.forEach((sideChat) => {
         const parentThreadId = sideChat.parentThreadId;
         if (parentThreadId == undefined) {
@@ -155,11 +199,16 @@ function collectSideChatActivity(sideChats: BuildState['sideChats']['value']) {
         if (sideChat.hasUnreadReply) {
             unreadParentIds.add(parentThreadId);
         }
+        messageAtByParentId.set(
+            parentThreadId,
+            Math.max(messageAtByParentId.get(parentThreadId) ?? 0, sideChat.lastUserMessageAt),
+        );
     });
     return {
         workingParentIds,
         askingParentIds,
         unreadParentIds,
+        messageAtByParentId,
     };
 }
 
@@ -182,14 +231,13 @@ function collectPaneActivity(paneThreads: BuildState['paneThreads']['value']) {
 
 function groupSidebarThreads(grouping: Parameters<typeof groupThreadsByRepo>[0]) {
     const allGroups = groupThreadsByRepo(grouping);
+    const allThreadsByRepo = new Map<Thread['repoPath'], ReadonlyArray<Readonly<Thread>>>();
+    allGroups.forEach(({repo, threads}) => {
+        allThreadsByRepo.set(repo.path, threads);
+    });
     return {
         allGroups,
-        allThreadsByRepo: arrayToObject(allGroups, ({repo, threads}) => {
-            return {
-                key: repo.path,
-                value: threads,
-            };
-        }),
+        allThreadsByRepo,
     };
 }
 
@@ -271,6 +319,8 @@ export const VirBuildSidebar = defineAppElement<{
                 | undefined,
             /** The folder whose settings files the approval modal shows. Undefined while closed. */
             settingsModalFolder: undefined as string | undefined,
+            /** The manual folder group a drag just made, whose name opens for editing. */
+            newFolderGroupId: undefined as string | undefined,
         };
     },
     hostClasses: {
@@ -386,10 +436,16 @@ export const VirBuildSidebar = defineAppElement<{
                         .value};
                 }
 
-                &.drafting {
+                &.drafting,
+                &[data-drop-target] {
                     background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
                         .value};
                 }
+            }
+
+            .folder-group[data-drop-target] {
+                outline: 1px solid ${viraThemeByKeys.blue.foreground.body.foreground.value};
+                outline-offset: -1px;
             }
 
             /* Only the chevron collapses the folder, so it gets a hit area bigger than its icon. */
@@ -545,6 +601,7 @@ export const VirBuildSidebar = defineAppElement<{
     },
     render({inputs, state, updateState, host}) {
         const isAdmin = isAdminLoggedIn();
+        const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
         const search = state.search;
         const threads = inputs.buildState.threads.value;
         const sideChats = inputs.buildState.sideChats.value;
@@ -559,6 +616,7 @@ export const VirBuildSidebar = defineAppElement<{
         const draftRepoPath = inputs.buildState.draftRepoPath.value;
         const activeThreadId =
             inputs.route.subPaths[0] === newThreadSubPath ? undefined : inputs.route.subPaths[0];
+        const markedUnreadThreadId = inputs.buildState.markedUnreadThreadId.value;
         const threadRepos = findThreadRepos(inputs.context);
         const groupsByThreadList = getOrSetFromMap(groupsByRepos, threadRepos, () => new WeakMap());
         const threadList = threads || emptyThreads;
@@ -583,19 +641,49 @@ export const VirBuildSidebar = defineAppElement<{
             sortFolders: snapshot?.settings.sortSidebarFolders,
             folderOrder: snapshot?.settings.sidebarFolderOrder,
             threadOrder: snapshot?.settings.sidebarThreadOrder,
+            sideChatMessageAt: sideChatActivity.messageAtByParentId,
             onlyShowRecent: snapshot?.settings.onlyShowRecent,
             showHidden,
             searchQuery: search.query,
         });
-        const shownOpenFolderMenuRepoPaths = state.openFolderMenuRepoPaths.filter((repoPath) => {
-            return groups.some((group) => group.repo.path === repoPath);
-        });
-        if (shownOpenFolderMenuRepoPaths.length !== state.openFolderMenuRepoPaths.length) {
-            updateState({
-                openFolderMenuRepoPaths: shownOpenFolderMenuRepoPaths,
-            });
+        if (state.openFolderMenuRepoPaths.length) {
+            const shownOpenFolderMenuRepoPaths = state.openFolderMenuRepoPaths.filter(
+                (repoPath) => {
+                    return groups.some((group) => group.repo.path === repoPath);
+                },
+            );
+            if (shownOpenFolderMenuRepoPaths.length !== state.openFolderMenuRepoPaths.length) {
+                updateState({
+                    openFolderMenuRepoPaths: shownOpenFolderMenuRepoPaths,
+                });
+            }
         }
         const isManualSorting = snapshot?.settings.sidebarSorting === SidebarSorting.Manual;
+        const canReorderFolders = isManualSorting && !!snapshot.settings.sortSidebarFolders;
+        const grouping = snapshot?.settings.sidebarGrouping;
+        const isManualGrouping = grouping === SidebarGrouping.Manual;
+        const manualGroups = snapshot?.settings.sidebarFolderGroups;
+        const cachedFolderGroups = folderGroupsByList.get(groups);
+        const folderGroups =
+            cachedFolderGroups &&
+            cachedFolderGroups.grouping === grouping &&
+            cachedFolderGroups.manualGroups === manualGroups &&
+            cachedFolderGroups.allGroups === allGroups
+                ? cachedFolderGroups.folderGroups
+                : groupSidebarFolders({
+                      folders: groups,
+                      allFolderPaths: allGroups.map(({repo}) => repo.path),
+                      grouping,
+                      manualGroups,
+                  });
+        if (folderGroups !== cachedFolderGroups?.folderGroups) {
+            folderGroupsByList.set(groups, {
+                grouping,
+                manualGroups,
+                allGroups,
+                folderGroups,
+            });
+        }
         const isSearching = !!search.query.trim();
         const reposByPath = showHidden || isSearching ? getSavedReposByPath(repos) : undefined;
         /** A collapsed folder would hide the threads a search matched. */
@@ -641,18 +729,28 @@ export const VirBuildSidebar = defineAppElement<{
         }
 
         /**
-         * Drags `row` among the other `li`s in its list and reports where it was dropped. A press
-         * in the rename input stays a press, so it can place the caret.
+         * Drags `row` among the other `li`s in its list and reports where it was dropped, or which
+         * of `dropTargets` it was dropped on. A press in the rename input stays a press, so it can
+         * place the caret.
          */
         function startManualDrag({
             event,
             row,
             onDrop,
-        }: Readonly<{
-            event: PointerEvent;
-            row: Element;
-            onDrop: (insertIndex: number) => Promise<void>;
-        }>) {
+            dropTargets,
+        }: Readonly<
+            {
+                event: PointerEvent;
+                row: Element;
+                /** Undefined when the row can only be dropped on one of `dropTargets`. */
+                onDrop: ((insertIndex: number) => Promise<void>) | undefined;
+            } & PartialWithUndefined<{
+                dropTargets: Readonly<{
+                    find: (clientX: number, clientY: number) => HTMLElement | undefined;
+                    onDrop: (target: HTMLElement) => Promise<void>;
+                }>;
+            }>
+        >) {
             if (event.composedPath().some((target) => target instanceof HTMLInputElement)) {
                 return;
             }
@@ -660,9 +758,16 @@ export const VirBuildSidebar = defineAppElement<{
             const startIndex = rows.indexOf(row);
             const others = rows.filter((element) => element !== row);
             const dropLine = host.shadowRoot.querySelector<HTMLDivElement>('.drop-line');
-            const dropPreview: {clientY: number; frameId: number | undefined} = {
+            const dropPreview: {
+                clientX: number;
+                clientY: number;
+                frameId: number | undefined;
+                target: HTMLElement | undefined;
+            } = {
+                clientX: event.clientX,
                 clientY: event.clientY,
                 frameId: undefined,
+                target: undefined,
             };
 
             function findInsertIndex(position: number) {
@@ -673,17 +778,31 @@ export const VirBuildSidebar = defineAppElement<{
                 });
             }
 
+            function markDropTarget(target: HTMLElement | undefined) {
+                if (target !== dropPreview.target) {
+                    dropPreview.target?.removeAttribute('data-drop-target');
+                    target?.setAttribute('data-drop-target', '');
+                    dropPreview.target = target;
+                }
+            }
+
             trackPointerDrag({
                 event,
                 captureElement: host,
                 onStart() {},
-                onMove({clientY}) {
-                    if (!dropLine) {
-                        return;
-                    }
+                onMove({clientX, clientY}) {
+                    dropPreview.clientX = clientX;
                     dropPreview.clientY = clientY;
                     dropPreview.frameId ??= requestAnimationFrame(() => {
                         dropPreview.frameId = undefined;
+                        const target = dropTargets?.find(dropPreview.clientX, dropPreview.clientY);
+                        markDropTarget(target);
+                        if (!dropLine) {
+                            return;
+                        } else if (target || !onDrop) {
+                            dropLine.hidden = true;
+                            return;
+                        }
                         const insertIndex = findInsertIndex(dropPreview.clientY);
                         const edge =
                             others[insertIndex]?.getBoundingClientRect().top ??
@@ -700,15 +819,35 @@ export const VirBuildSidebar = defineAppElement<{
                     if (dropLine) {
                         dropLine.hidden = true;
                     }
-                    const insertIndex = endEvent && findInsertIndex(endEvent.clientY);
-                    if (insertIndex != undefined && insertIndex !== startIndex) {
+                    markDropTarget(undefined);
+                    if (!endEvent) {
+                        return;
+                    }
+                    const target = dropTargets?.find(endEvent.clientX, endEvent.clientY);
+                    const insertIndex = findInsertIndex(endEvent.clientY);
+                    if (target) {
+                        await dropTargets?.onDrop(target);
+                    } else if (onDrop && insertIndex !== startIndex) {
                         await onDrop(insertIndex);
                     }
                 },
             });
         }
 
-        function startFolderDrag(event: PointerEvent, repoPath: SavedRepo['path']) {
+        /**
+         * Reorders the folder among `siblings`, the folders listed with it, while folders are
+         * sorted manually. While grouping manually, dropping it on another folder's header or on
+         * another group moves it into that group instead.
+         */
+        function startFolderDrag({
+            event,
+            repoPath,
+            siblings,
+        }: Readonly<{
+            event: PointerEvent;
+            repoPath: SavedRepo['path'];
+            siblings: ReadonlyArray<ThreadRepoGroup>;
+        }>) {
             const row = extractEventTarget(event, HTMLElement).closest('li');
             if (!row) {
                 return;
@@ -716,19 +855,103 @@ export const VirBuildSidebar = defineAppElement<{
             startManualDrag({
                 event,
                 row,
-                async onDrop(insertIndex) {
-                    await updateSettings({
-                        sidebarFolderOrder: moveInManualOrder({
-                            order:
-                                inputs.context.folderData.value.snapshot?.settings
-                                    .sidebarFolderOrder ?? [],
-                            existing: allGroups.map(({repo}) => repo.path),
-                            shown: groups.map(({repo}) => repo.path),
-                            moved: repoPath,
-                            insertIndex,
-                        }),
-                    });
-                },
+                onDrop: canReorderFolders
+                    ? async (insertIndex) => {
+                          await updateSettings({
+                              sidebarFolderOrder: moveInManualOrder({
+                                  order:
+                                      inputs.context.folderData.value.snapshot?.settings
+                                          .sidebarFolderOrder ?? [],
+                                  existing: allGroups.map(({repo}) => repo.path),
+                                  shown: siblings.map(({repo}) => repo.path),
+                                  moved: repoPath,
+                                  insertIndex,
+                              }),
+                          });
+                      }
+                    : undefined,
+                dropTargets: isManualGrouping
+                    ? {
+                          find(clientX, clientY) {
+                              /**
+                               * While folders also reorder, a header's top and bottom edges are
+                               * where a drop reorders.
+                               */
+                              const folderHeader = [
+                                  ...host.shadowRoot.querySelectorAll<HTMLElement>(
+                                      '[data-drop-folder]',
+                                  ),
+                              ].find((element) => {
+                                  return (
+                                      element.dataset.dropFolder !== repoPath &&
+                                      isPointerOver({
+                                          element,
+                                          clientX,
+                                          clientY,
+                                          edgeFraction: canReorderFolders ? 0.25 : 0,
+                                      })
+                                  );
+                              });
+                              return (
+                                  folderHeader ||
+                                  [
+                                      ...host.shadowRoot.querySelectorAll<HTMLElement>(
+                                          '.folder-group',
+                                      ),
+                                  ].find((element) => {
+                                      return (
+                                          !element.contains(row) &&
+                                          isPointerOver({
+                                              element,
+                                              clientX,
+                                              clientY,
+                                              edgeFraction: 0,
+                                          })
+                                      );
+                                  })
+                              );
+                          },
+                          async onDrop(target) {
+                              const targetFolder = target.dataset.dropFolder;
+                              const targetGroup = folderGroups?.find((folderGroup) => {
+                                  return targetFolder
+                                      ? folderGroup.folders.some(
+                                            (folder) => folder.repo.path === targetFolder,
+                                        )
+                                      : folderGroup.key === target.dataset.folderGroup;
+                              });
+                              const newGroup =
+                                  targetFolder && !targetGroup?.manualGroup
+                                      ? {
+                                            id: randomString(),
+                                            name: 'New group',
+                                            folders: [
+                                                targetFolder,
+                                                repoPath,
+                                            ],
+                                        }
+                                      : undefined;
+                              if (newGroup) {
+                                  updateState({
+                                      newFolderGroupId: newGroup.id,
+                                  });
+                              }
+                              await updateSettings({
+                                  sidebarFolderGroups: moveFolderToGroup({
+                                      manualGroups: manualGroups ?? [],
+                                      folder: repoPath,
+                                      target: newGroup
+                                          ? {
+                                                newGroup,
+                                            }
+                                          : targetGroup?.manualGroup && {
+                                                groupId: targetGroup.manualGroup.id,
+                                            },
+                                  }),
+                              });
+                          },
+                      }
+                    : undefined,
             });
         }
 
@@ -839,12 +1062,355 @@ export const VirBuildSidebar = defineAppElement<{
             }
         }
 
+        function renderFolder(
+            group: Readonly<ThreadRepoGroup>,
+            siblings: ReadonlyArray<ThreadRepoGroup>,
+        ) {
+            const repoFolderInfo = folderInfoByPath.get(group.repo.path);
+            /** A worktree root's changes show on each worktree's thread instead. */
+            const isRepoDirty =
+                !!repoFolderInfo && !repoFolderInfo.isWorktreeRoot && repoFolderInfo.git.dirty;
+            const isCollapsed = collapsedRepoPaths?.has(group.repo.path) ?? false;
+            const isDrafting =
+                draftRepoPath === group.repo.path && inputs.route.subPaths[0] === newThreadSubPath;
+            const folderDot =
+                isCollapsed && group.threads.length
+                    ? getOrSetFromMap(folderDotByThreads, group.threads, () => {
+                          const threadWithDot = group.threads.find(
+                              ({status}) => sidebarStatusDisplays[status].folderDot,
+                          );
+                          return (
+                              threadWithDot && sidebarStatusDisplays[threadWithDot.status].folderDot
+                          );
+                      })
+                    : undefined;
+            const allThreads = allThreadsByRepo.get(group.repo.path) ?? group.threads;
+            /** Counted before search filtering. */
+            const threadCount = allThreads.length;
+            const isHidden = !!reposByPath?.get(group.repo.path)?.hiddenAtMs;
+            const menuItems = state.openFolderMenuRepoPaths.includes(group.repo.path)
+                ? renderMenuItemEntries([
+                      {
+                          content: 'New thread',
+                          async onClick() {
+                              await startDraft(group.repo.path);
+                          },
+                      },
+                      {
+                          content: 'Settings…',
+                          onClick() {
+                              inputs.context.openSettings(
+                                  createSettingsTarget({
+                                      section: folderSettingsSection,
+                                      details: {
+                                          folder: group.repo.path,
+                                      },
+                                  }),
+                              );
+                          },
+                      },
+                      {
+                          content: 'Archived threads…',
+                          onClick() {
+                              updateState({
+                                  archivedThreadsModal: {
+                                      repoPath: group.repo.path,
+                                  },
+                              });
+                          },
+                      },
+                      {
+                          content: isHidden ? 'Unhide folder' : 'Hide folder',
+                          async onClick() {
+                              await runAction(async () => {
+                                  await fetchApi(
+                                      isHidden ? unhideRepoEndpoint : hideRepoEndpoint,
+                                      HttpMethod.Post,
+                                      {
+                                          requestData: {
+                                              folder: group.repo.path,
+                                          },
+                                      },
+                                  );
+                                  await inputs.context.folderData.refresh();
+                              });
+                          },
+                      },
+                      ...inputs.context.folderMenuSources
+                          .flatMap((source) => {
+                              return source.findEntries({
+                                  folder: group.repo.path,
+                                  context: inputs.context,
+                              });
+                          })
+                          .map((entry): ViraMenuItemEntry => {
+                              return {
+                                  ...entry,
+                                  async onClick(params) {
+                                      await runAction(async () => {
+                                          await entry.onClick?.(params);
+                                      });
+                                  },
+                              };
+                          }),
+                      ...(isAdmin
+                          ? [
+                                {
+                                    content: 'Remove folder',
+                                    async onClick() {
+                                        if (
+                                            !globalThis.confirm(
+                                                [
+                                                    `Remove ${group.repo.name} from Agent Storm?`,
+                                                    ...(allThreads.length
+                                                        ? [
+                                                              allThreads.length === 1
+                                                                  ? 'Its thread will be stopped and archived.'
+                                                                  : `Its ${allThreads.length} threads will be stopped and archived.`,
+                                                          ]
+                                                        : []),
+                                                    'Nothing is deleted from disk.',
+                                                ].join('\n\n'),
+                                            )
+                                        ) {
+                                            return;
+                                        }
+                                        await runAction(async () => {
+                                            await Promise.all(
+                                                allThreads.map(async (thread) => {
+                                                    await buildClient.call('archiveThread', {
+                                                        threadId: thread.id,
+                                                    });
+                                                    removeThread(inputs.buildState, thread.id);
+                                                }),
+                                            );
+                                            await fetchApi(removeRepoEndpoint, HttpMethod.Post, {
+                                                requestData: {
+                                                    folder: group.repo.path,
+                                                },
+                                            });
+                                            await inputs.context.folderData.refresh();
+                                            if (
+                                                allThreads.some((thread) => {
+                                                    return thread.id === inputs.route.subPaths[0];
+                                                })
+                                            ) {
+                                                inputs.route.navigate([]);
+                                            }
+                                        });
+                                    },
+                                },
+                            ]
+                          : []),
+                  ])
+                : nothing;
+            const newThreadLabel = `New thread in ${group.repo.name}`;
+            return html`
+                <li class="project">
+                    <${isCollapsed ? collapsedRepoWrapper : expandedRepoWrapper}
+                        ${listen(ViraCollapsibleWrapper.events.expandChange, async (event) => {
+                            if (!group.threads.length) {
+                                return;
+                            }
+                            await setRepoCollapsed({
+                                repoPath: group.repo.path,
+                                isCollapsed: !event.detail,
+                            });
+                        })}
+                    >
+                        <${folderMenuTrigger}
+                            slot=${ViraCollapsibleWrapper.slotNames[
+                                'vira-collapsible-wrapper-header'
+                            ]}
+                            ${listen(ViraMenuTrigger.events.openChange, (event) => {
+                                if (
+                                    event.target === event.currentTarget &&
+                                    state.openFolderMenuRepoPaths.includes(group.repo.path) !==
+                                        event.detail
+                                ) {
+                                    updateState({
+                                        openFolderMenuRepoPaths: event.detail
+                                            ? [
+                                                  ...state.openFolderMenuRepoPaths,
+                                                  group.repo.path,
+                                              ]
+                                            : state.openFolderMenuRepoPaths.filter((repoPath) => {
+                                                  return repoPath !== group.repo.path;
+                                              }),
+                                    });
+                                }
+                            })}
+                            ${listen('click', async (event) => {
+                                /**
+                                 * The menu and the whole header sit inside the collapsible header's
+                                 * button, which toggles on any click that reaches it, so only a
+                                 * chevron click may.
+                                 */
+                                const clickedClasses = event.composedPath().flatMap((target) => {
+                                    return target instanceof HTMLElement
+                                        ? [
+                                              ...target.classList,
+                                          ]
+                                        : [];
+                                });
+                                if (clickedClasses.includes('chevron')) {
+                                    return;
+                                }
+                                event.stopPropagation();
+                                if (clickedClasses.includes('project-header')) {
+                                    await startDraft(group.repo.path);
+                                }
+                            })}
+                        >
+                            <div
+                                class=${classMap({
+                                    'project-header': true,
+                                    drafting: isDrafting,
+                                })}
+                                ${guard([group.repo.path], () => {
+                                    return tooltip(group.repo.path);
+                                })}
+                                @pointerdown=${canReorderFolders || isManualGrouping
+                                    ? (event: PointerEvent) => {
+                                          startFolderDrag({
+                                              event,
+                                              repoPath: group.repo.path,
+                                              siblings,
+                                          });
+                                      }
+                                    : nothing}
+                                data-drop-folder=${group.repo.path}
+                                data-sidebar-search-result
+                                slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
+                            >
+                                <span class="project-label">
+                                    <span
+                                        class=${classMap({
+                                            'project-name': true,
+                                            'hidden-folder': isHidden,
+                                        })}
+                                    >
+                                        ${group.repo.name}${isRepoDirty ? '*' : ''}
+                                    </span>
+                                    ${threadCount > 1
+                                        ? html`
+                                              <span class="thread-count">(${threadCount})</span>
+                                          `
+                                        : nothing}
+                                </span>
+                                ${folderDot
+                                    ? html`
+                                          <span
+                                              class="folder-dot"
+                                              style=${css`
+                                                  background-color: ${viraThemeByKeys[
+                                                      folderDot.color
+                                                  ].foreground.body.foreground.value};
+                                              `}
+                                          >
+                                              <span class="screen-reader-only">
+                                                  ${folderDot.label}
+                                              </span>
+                                          </span>
+                                      `
+                                    : nothing}
+                                ${group.threads.length
+                                    ? isCollapsed
+                                        ? collapsedRepoChevron
+                                        : expandedRepoChevron
+                                    : nothing}
+                            </div>
+                            ${menuItems}
+                        </${ViraMenuTrigger}>
+                        <ul>
+                            ${repeat(
+                                group.threads,
+                                (thread) => thread.id,
+                                (thread) => {
+                                    const folderInfo =
+                                        thread.cwd === group.repo.path
+                                            ? repoFolderInfo
+                                            : folderInfoByPath.get(thread.cwd);
+                                    const companionSpinner = sideChatActivity.workingParentIds.has(
+                                        thread.id,
+                                    )
+                                        ? sideChatSidebarStatus
+                                        : paneActivity.workingFolders.has(thread.cwd)
+                                          ? paneThreadSidebarStatus
+                                          : undefined;
+                                    return html`
+                                        <li
+                                            data-sidebar-search-result
+                                            @pointerdown=${isManualSorting
+                                                ? (event: PointerEvent) => {
+                                                      startThreadDrag({
+                                                          event,
+                                                          threadId: thread.id,
+                                                          threads: group.threads,
+                                                      });
+                                                  }
+                                                : nothing}
+                                        >
+                                            <${VirBuildThreadRow.assign({
+                                                thread,
+                                                folderInfo,
+                                                priorityTooltip: findPriorityTooltip({
+                                                    thread,
+                                                    folderInfo,
+                                                    context: inputs.context,
+                                                }),
+                                                isActive: thread.id === activeThreadId,
+                                                isMarkedUnread: markedUnreadThreadId === thread.id,
+                                                isArchiving: state.archivingThreadIds.includes(
+                                                    thread.id,
+                                                ),
+                                                hasUnreadReply:
+                                                    thread.hasUnreadReply ||
+                                                    sideChatActivity.unreadParentIds.has(thread.id),
+                                                companionSpinner,
+                                                isCompanionAsking:
+                                                    sideChatActivity.askingParentIds.has(
+                                                        thread.id,
+                                                    ) || paneActivity.askingFolders.has(thread.cwd),
+                                                mobileModal: isMobile,
+                                            })}></${VirBuildThreadRow}>
+                                        </li>
+                                    `;
+                                },
+                            )}
+                        </ul>
+                    </${ViraCollapsibleWrapper}>
+                    <span
+                        class=${classMap({
+                            'new-thread-wrapper': true,
+                            'empty-project': !group.threads.length,
+                        })}
+                    >
+                        <button
+                            type="button"
+                            class="new-thread"
+                            aria-label=${newThreadLabel}
+                            ${guard([newThreadLabel], () => {
+                                return tooltip(newThreadLabel);
+                            })}
+                            ${listen('click', async () => {
+                                await startDraft(group.repo.path);
+                            })}
+                        >
+                            <${newThreadIcon}></${ViraIcon}>
+                        </button>
+                    </span>
+                </li>
+            `;
+        }
+
         return html`
             <${VirBuildSidebarHeader.assign({
-                mobileModal: inputs.context.screenSize === ScreenSize.Mobile,
+                mobileModal: isMobile,
                 searchQuery: search.query,
                 hasSearchResult: isSearching && !!groups.length,
                 sidebarSorting: snapshot?.settings.sidebarSorting,
+                sidebarGrouping: grouping,
                 sortFolders: snapshot?.settings.sortSidebarFolders,
                 onlyShowRecent: snapshot?.settings.onlyShowRecent,
                 showHidden,
@@ -874,6 +1440,11 @@ export const VirBuildSidebar = defineAppElement<{
                 ${listen(VirBuildSidebarHeader.events.sortingSelect, async (event) => {
                     await updateSettings({
                         sidebarSorting: event.detail,
+                    });
+                })}
+                ${listen(VirBuildSidebarHeader.events.groupingSelect, async (event) => {
+                    await updateSettings({
+                        sidebarGrouping: event.detail,
                     });
                 })}
                 ${listen(VirBuildSidebarHeader.events.sortFoldersChange, async (event) => {
@@ -999,399 +1570,92 @@ export const VirBuildSidebar = defineAppElement<{
                         });
                     })}
                 >
-                    ${repeat(
-                        groups,
-                        (group) => group.repo.path,
-                        (group) => {
-                            const repoFolderInfo = folderInfoByPath.get(group.repo.path);
-                            /** A worktree root's changes show on each worktree's thread instead. */
-                            const isRepoDirty =
-                                !!repoFolderInfo &&
-                                !repoFolderInfo.isWorktreeRoot &&
-                                repoFolderInfo.git.dirty;
-                            const isCollapsed = collapsedRepoPaths?.has(group.repo.path) ?? false;
-                            const isDrafting =
-                                draftRepoPath === group.repo.path &&
-                                inputs.route.subPaths[0] === newThreadSubPath;
-                            const folderDot =
-                                isCollapsed && group.threads.length
-                                    ? getOrSetFromMap(folderDotByThreads, group.threads, () => {
-                                          const threadWithDot = group.threads.find(
-                                              ({status}) => sidebarStatusDisplays[status].folderDot,
-                                          );
-                                          return (
-                                              threadWithDot &&
-                                              sidebarStatusDisplays[threadWithDot.status].folderDot
-                                          );
-                                      })
-                                    : undefined;
-                            const allThreads = allThreadsByRepo[group.repo.path] ?? group.threads;
-                            /** Counted before search filtering. */
-                            const threadCount = allThreads.length;
-                            const isHidden = !!reposByPath?.get(group.repo.path)?.hiddenAtMs;
-                            const menuItems = state.openFolderMenuRepoPaths.includes(
-                                group.repo.path,
-                            )
-                                ? renderMenuItemEntries([
-                                      {
-                                          content: 'New thread',
-                                          async onClick() {
-                                              await startDraft(group.repo.path);
-                                          },
-                                      },
-                                      {
-                                          content: 'Settings…',
-                                          onClick() {
-                                              inputs.context.openSettings(
-                                                  createSettingsTarget({
-                                                      section: folderSettingsSection,
-                                                      details: {
-                                                          folder: group.repo.path,
-                                                      },
-                                                  }),
-                                              );
-                                          },
-                                      },
-                                      {
-                                          content: 'Archived threads…',
-                                          onClick() {
-                                              updateState({
-                                                  archivedThreadsModal: {
-                                                      repoPath: group.repo.path,
-                                                  },
-                                              });
-                                          },
-                                      },
-                                      {
-                                          content: isHidden ? 'Unhide folder' : 'Hide folder',
-                                          async onClick() {
-                                              await runAction(async () => {
-                                                  await fetchApi(
-                                                      isHidden
-                                                          ? unhideRepoEndpoint
-                                                          : hideRepoEndpoint,
-                                                      HttpMethod.Post,
-                                                      {
-                                                          requestData: {
-                                                              folder: group.repo.path,
-                                                          },
-                                                      },
-                                                  );
-                                                  await inputs.context.folderData.refresh();
-                                              });
-                                          },
-                                      },
-                                      ...inputs.context.folderMenuSources
-                                          .flatMap((source) => {
-                                              return source.findEntries({
-                                                  folder: group.repo.path,
-                                                  context: inputs.context,
-                                              });
-                                          })
-                                          .map((entry): ViraMenuItemEntry => {
-                                              return {
-                                                  ...entry,
-                                                  async onClick(params) {
-                                                      await runAction(async () => {
-                                                          await entry.onClick?.(params);
+                    ${folderGroups
+                        ? repeat(
+                              folderGroups,
+                              (folderGroup) => folderGroup.key,
+                              (folderGroup) => {
+                                  return html`
+                                      <li class="folder-group" data-folder-group=${folderGroup.key}>
+                                          <${VirBuildSidebarFolderGroup.assign({
+                                              name: folderGroup.name,
+                                              isCollapsed:
+                                                  collapsedRepoPaths?.has(folderGroup.key) ?? false,
+                                              isManual: !!folderGroup.manualGroup,
+                                              startsRenaming:
+                                                  !!folderGroup.manualGroup &&
+                                                  folderGroup.manualGroup.id ===
+                                                      state.newFolderGroupId,
+                                              mobileModal: isMobile,
+                                          })}
+                                              ${listen(
+                                                  VirBuildSidebarFolderGroup.events.collapseChange,
+                                                  async (event) => {
+                                                      await setRepoCollapsed({
+                                                          repoPath: folderGroup.key,
+                                                          isCollapsed: event.detail,
                                                       });
                                                   },
-                                              };
-                                          }),
-                                      ...(isAdmin
-                                          ? [
-                                                {
-                                                    content: 'Remove folder',
-                                                    async onClick() {
-                                                        if (
-                                                            !globalThis.confirm(
-                                                                [
-                                                                    `Remove ${group.repo.name} from Agent Storm?`,
-                                                                    ...(allThreads.length
-                                                                        ? [
-                                                                              allThreads.length ===
-                                                                              1
-                                                                                  ? 'Its thread will be stopped and archived.'
-                                                                                  : `Its ${allThreads.length} threads will be stopped and archived.`,
-                                                                          ]
-                                                                        : []),
-                                                                    'Nothing is deleted from disk.',
-                                                                ].join('\n\n'),
-                                                            )
-                                                        ) {
-                                                            return;
-                                                        }
-                                                        await runAction(async () => {
-                                                            await Promise.all(
-                                                                allThreads.map(async (thread) => {
-                                                                    await buildClient.call(
-                                                                        'archiveThread',
-                                                                        {
-                                                                            threadId: thread.id,
-                                                                        },
-                                                                    );
-                                                                    removeThread(
-                                                                        inputs.buildState,
-                                                                        thread.id,
-                                                                    );
-                                                                }),
-                                                            );
-                                                            await fetchApi(
-                                                                removeRepoEndpoint,
-                                                                HttpMethod.Post,
-                                                                {
-                                                                    requestData: {
-                                                                        folder: group.repo.path,
-                                                                    },
-                                                                },
-                                                            );
-                                                            await inputs.context.folderData.refresh();
-                                                            if (
-                                                                allThreads.some((thread) => {
-                                                                    return (
-                                                                        thread.id ===
-                                                                        inputs.route.subPaths[0]
-                                                                    );
-                                                                })
-                                                            ) {
-                                                                inputs.route.navigate([]);
-                                                            }
-                                                        });
-                                                    },
-                                                },
-                                            ]
-                                          : []),
-                                  ])
-                                : nothing;
-                            const newThreadLabel = `New thread in ${group.repo.name}`;
-                            return html`
-                                <li class="project">
-                                    <${isCollapsed ? collapsedRepoWrapper : expandedRepoWrapper}
-                                        ${listen(
-                                            ViraCollapsibleWrapper.events.expandChange,
-                                            async (event) => {
-                                                if (!group.threads.length) {
-                                                    return;
-                                                }
-                                                await setRepoCollapsed({
-                                                    repoPath: group.repo.path,
-                                                    isCollapsed: !event.detail,
-                                                });
-                                            },
-                                        )}
-                                    >
-                                        <${folderMenuTrigger}
-                                            slot=${ViraCollapsibleWrapper.slotNames[
-                                                'vira-collapsible-wrapper-header'
-                                            ]}
-                                            ${listen(ViraMenuTrigger.events.openChange, (event) => {
-                                                if (
-                                                    event.target === event.currentTarget &&
-                                                    state.openFolderMenuRepoPaths.includes(
-                                                        group.repo.path,
-                                                    ) !== event.detail
-                                                ) {
-                                                    updateState({
-                                                        openFolderMenuRepoPaths: event.detail
-                                                            ? [
-                                                                  ...state.openFolderMenuRepoPaths,
-                                                                  group.repo.path,
-                                                              ]
-                                                            : state.openFolderMenuRepoPaths.filter(
-                                                                  (repoPath) => {
-                                                                      return (
-                                                                          repoPath !==
-                                                                          group.repo.path
-                                                                      );
-                                                                  },
-                                                              ),
-                                                    });
-                                                }
-                                            })}
-                                            ${listen('click', async (event) => {
-                                                /**
-                                                 * The menu and the whole header sit inside the
-                                                 * collapsible header's button, which toggles on any
-                                                 * click that reaches it, so only a chevron click
-                                                 * may.
-                                                 */
-                                                const clickedClasses = event
-                                                    .composedPath()
-                                                    .flatMap((target) => {
-                                                        return target instanceof HTMLElement
-                                                            ? [
-                                                                  ...target.classList,
-                                                              ]
-                                                            : [];
-                                                    });
-                                                if (clickedClasses.includes('chevron')) {
-                                                    return;
-                                                }
-                                                event.stopPropagation();
-                                                if (clickedClasses.includes('project-header')) {
-                                                    await startDraft(group.repo.path);
-                                                }
-                                            })}
-                                        >
-                                            <div
-                                                class=${classMap({
-                                                    'project-header': true,
-                                                    drafting: isDrafting,
-                                                })}
-                                                ${guard([group.repo.path], () => {
-                                                    return tooltip(group.repo.path);
-                                                })}
-                                                @pointerdown=${isManualSorting &&
-                                                snapshot.settings.sortSidebarFolders
-                                                    ? (event: PointerEvent) => {
-                                                          startFolderDrag(event, group.repo.path);
-                                                      }
-                                                    : nothing}
-                                                data-sidebar-search-result
-                                                slot=${ViraMenuTrigger.slotNames[
-                                                    'vira-menu-trigger-trigger'
-                                                ]}
-                                            >
-                                                <span class="project-label">
-                                                    <span
-                                                        class=${classMap({
-                                                            'project-name': true,
-                                                            'hidden-folder': isHidden,
-                                                        })}
-                                                    >
-                                                        ${group.repo.name}${isRepoDirty ? '*' : ''}
-                                                    </span>
-                                                    ${threadCount > 1
-                                                        ? html`
-                                                              <span class="thread-count">
-                                                                  (${threadCount})
-                                                              </span>
-                                                          `
-                                                        : nothing}
-                                                </span>
-                                                ${folderDot
-                                                    ? html`
-                                                          <span
-                                                              class="folder-dot"
-                                                              style=${css`
-                                                                  background-color: ${viraThemeByKeys[
-                                                                      folderDot.color
-                                                                  ].foreground.body.foreground
-                                                                      .value};
-                                                              `}
-                                                          >
-                                                              <span class="screen-reader-only">
-                                                                  ${folderDot.label}
-                                                              </span>
-                                                          </span>
-                                                      `
-                                                    : nothing}
-                                                ${group.threads.length
-                                                    ? isCollapsed
-                                                        ? collapsedRepoChevron
-                                                        : expandedRepoChevron
-                                                    : nothing}
-                                            </div>
-                                            ${menuItems}
-                                        </${ViraMenuTrigger}>
-                                        <ul>
-                                            ${repeat(
-                                                group.threads,
-                                                (thread) => thread.id,
-                                                (thread) => {
-                                                    const folderInfo =
-                                                        thread.cwd === group.repo.path
-                                                            ? repoFolderInfo
-                                                            : folderInfoByPath.get(thread.cwd);
-                                                    const companionSpinner =
-                                                        sideChatActivity.workingParentIds.has(
-                                                            thread.id,
-                                                        )
-                                                            ? sideChatSidebarStatus
-                                                            : paneActivity.workingFolders.has(
-                                                                    thread.cwd,
-                                                                )
-                                                              ? paneThreadSidebarStatus
-                                                              : undefined;
-                                                    return html`
-                                                        <li
-                                                            data-sidebar-search-result
-                                                            @pointerdown=${isManualSorting
-                                                                ? (event: PointerEvent) => {
-                                                                      startThreadDrag({
-                                                                          event,
-                                                                          threadId: thread.id,
-                                                                          threads: group.threads,
-                                                                      });
-                                                                  }
-                                                                : nothing}
-                                                        >
-                                                            <${VirBuildThreadRow.assign({
-                                                                thread,
-                                                                folderInfo,
-                                                                priorityTooltip:
-                                                                    findPriorityTooltip({
-                                                                        thread,
-                                                                        folderInfo,
-                                                                        context: inputs.context,
-                                                                    }),
-                                                                isActive:
-                                                                    thread.id === activeThreadId,
-                                                                isMarkedUnread:
-                                                                    inputs.buildState
-                                                                        .markedUnreadThreadId
-                                                                        .value === thread.id,
-                                                                isArchiving:
-                                                                    state.archivingThreadIds.includes(
-                                                                        thread.id,
-                                                                    ),
-                                                                hasUnreadReply:
-                                                                    thread.hasUnreadReply ||
-                                                                    sideChatActivity.unreadParentIds.has(
-                                                                        thread.id,
-                                                                    ),
-                                                                companionSpinner,
-                                                                isCompanionAsking:
-                                                                    sideChatActivity.askingParentIds.has(
-                                                                        thread.id,
-                                                                    ) ||
-                                                                    paneActivity.askingFolders.has(
-                                                                        thread.cwd,
-                                                                    ),
-                                                                mobileModal:
-                                                                    inputs.context.screenSize ===
-                                                                    ScreenSize.Mobile,
-                                                            })}></${VirBuildThreadRow}>
-                                                        </li>
-                                                    `;
-                                                },
-                                            )}
-                                        </ul>
-                                    </${ViraCollapsibleWrapper}>
-                                    <span
-                                        class=${classMap({
-                                            'new-thread-wrapper': true,
-                                            'empty-project': !group.threads.length,
-                                        })}
-                                    >
-                                        <button
-                                            type="button"
-                                            class="new-thread"
-                                            aria-label=${newThreadLabel}
-                                            ${guard([newThreadLabel], () => {
-                                                return tooltip(newThreadLabel);
-                                            })}
-                                            ${listen('click', async () => {
-                                                await startDraft(group.repo.path);
-                                            })}
-                                        >
-                                            <${newThreadIcon}></${ViraIcon}>
-                                        </button>
-                                    </span>
-                                </li>
-                            `;
-                        },
-                    )}
+                                              )}
+                                              ${listen(
+                                                  VirBuildSidebarFolderGroup.events.renamed,
+                                                  async (event) => {
+                                                      updateState({
+                                                          newFolderGroupId: undefined,
+                                                      });
+                                                      await updateSettings({
+                                                          sidebarFolderGroups: manualGroups?.map(
+                                                              (manualGroup) => {
+                                                                  return manualGroup.id ===
+                                                                      folderGroup.manualGroup?.id
+                                                                      ? {
+                                                                            ...manualGroup,
+                                                                            name: event.detail,
+                                                                        }
+                                                                      : manualGroup;
+                                                              },
+                                                          ),
+                                                      });
+                                                  },
+                                              )}
+                                              ${listen(
+                                                  VirBuildSidebarFolderGroup.events.ungrouped,
+                                                  async () => {
+                                                      await updateSettings({
+                                                          sidebarFolderGroups: manualGroups?.filter(
+                                                              (manualGroup) => {
+                                                                  return (
+                                                                      manualGroup.id !==
+                                                                      folderGroup.manualGroup?.id
+                                                                  );
+                                                              },
+                                                          ),
+                                                      });
+                                                  },
+                                              )}
+                                          >
+                                              <ul>
+                                                  ${repeat(
+                                                      folderGroup.folders,
+                                                      (group) => group.repo.path,
+                                                      (group) => {
+                                                          return renderFolder(
+                                                              group,
+                                                              folderGroup.folders,
+                                                          );
+                                                      },
+                                                  )}
+                                              </ul>
+                                          </${VirBuildSidebarFolderGroup}>
+                                      </li>
+                                  `;
+                              },
+                          )
+                        : repeat(
+                              groups,
+                              (group) => group.repo.path,
+                              (group) => renderFolder(group, groups),
+                          )}
                 </ul>
             </div>
             <div class="drop-line" hidden></div>

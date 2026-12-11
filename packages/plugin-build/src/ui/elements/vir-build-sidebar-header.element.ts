@@ -1,4 +1,4 @@
-import {SidebarSorting} from '@agent-storm/common';
+import {SidebarGrouping, SidebarSorting} from '@agent-storm/common';
 import {
     defineAppElement,
     sidebarSortingLabels,
@@ -29,6 +29,13 @@ const mobileButtonIconSize = 24;
 const mobilePlusIcon = createSizedIcon(LucidePlusIcon, mobileButtonIconSize);
 const mobileFilterIcon = createSizedIcon(LucideListFilterIcon, mobileButtonIconSize);
 
+/** In the order the filter menu lists them. */
+const sidebarGroupingLabels: Readonly<Record<SidebarGrouping, string>> = {
+    [SidebarGrouping.Manual]: 'Group Manually',
+    [SidebarGrouping.Parent]: 'Group by Parent',
+    [SidebarGrouping.Off]: 'Groups Off',
+};
+
 /**
  * The Build sidebar's top bar: search, add-folder button, and the filter and options menus. The
  * search's and options menu's events bubble out of it unchanged.
@@ -40,6 +47,7 @@ export const VirBuildSidebarHeader = defineAppElement<{
     hasSearchResult: boolean;
     sidebarSorting: SidebarSorting | undefined;
     sortFolders: boolean | undefined;
+    sidebarGrouping: SidebarGrouping | undefined;
     onlyShowRecent: boolean | undefined;
     showHidden: boolean;
     themeClient: Readonly<ViraThemeClient>;
@@ -49,6 +57,7 @@ export const VirBuildSidebarHeader = defineAppElement<{
         addFolderRequest: defineElementEvent<void>(),
         sortingSelect: defineElementEvent<SidebarSorting>(),
         sortFoldersChange: defineElementEvent<boolean>(),
+        groupingSelect: defineElementEvent<SidebarGrouping>(),
         hideInactiveChange: defineElementEvent<boolean>(),
         showHiddenChange: defineElementEvent<boolean>(),
         archivedThreadsRequest: defineElementEvent<void>(),
@@ -100,6 +109,7 @@ export const VirBuildSidebarHeader = defineAppElement<{
     render({inputs, dispatch, events}) {
         const buttonSize = inputs.mobileModal ? ViraSize.Large : ViraSize.Small;
         const selectedSorting = inputs.sidebarSorting ?? SidebarSorting.Name;
+        const selectedGrouping = inputs.sidebarGrouping ?? SidebarGrouping.Off;
 
         return html`
             <span class="header-actions">
@@ -142,6 +152,25 @@ export const VirBuildSidebarHeader = defineAppElement<{
                                         dispatch(
                                             new events.sortingSelect({
                                                 detail: sorting,
+                                            }),
+                                        );
+                                    }
+                                },
+                            };
+                        }),
+                    )}
+                    <hr class="menu-divider" />
+                    ${renderMenuItemEntries(
+                        getObjectTypedKeys(sidebarGroupingLabels).map((grouping) => {
+                            return {
+                                content: sidebarGroupingLabels[grouping],
+                                iconOverride:
+                                    selectedGrouping === grouping ? LucideCheckIcon : undefined,
+                                onClick() {
+                                    if (selectedGrouping !== grouping) {
+                                        dispatch(
+                                            new events.groupingSelect({
+                                                detail: grouping,
                                             }),
                                         );
                                     }

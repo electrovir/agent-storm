@@ -17,6 +17,8 @@ type RepoGroupSortInputs = Readonly<{
     folderOrder: ReadonlyArray<string>;
     /** Thread ids in the order manual sorting shows them. */
     threadOrder: ReadonlyArray<string>;
+    /** Epoch milliseconds of the latest user message in each thread's side chats, by thread id. */
+    sideChatMessageAt: ReadonlyMap<Thread['id'], number>;
 }>;
 
 type RepoGroupSortParams = RepoGroupSortInputs &
@@ -38,6 +40,7 @@ type RepoGroupSort<InputKey extends keyof RepoGroupSortInputs = keyof RepoGroupS
             threadSortKey: (
                 thread: Readonly<Thread>,
                 inputs: Pick<RepoGroupSortInputs, NoInfer<InputKey>>,
+                activity: number,
             ) => number;
         }>
     >;
@@ -65,7 +68,6 @@ const sortedGroupsByList = new WeakMap<
         Readonly<{sortedGroups: ReturnType<typeof sortRepoGroups>}>
 >();
 const hasMultipleThreadsByGroupList = new WeakMap<RepoGroupSortParams['groups'], boolean>();
-const hasMultipleCheckoutsByThreadList = new WeakMap<ReadonlyArray<Readonly<Thread>>, boolean>();
 const alphabeticalGroupsByList = new WeakMap<
     RepoGroupSortParams['groups'],
     ReadonlyArray<ThreadRepoGroup>
@@ -90,6 +92,7 @@ const searchTextByThread = new WeakMap<
 >();
 
 const emptyOrder: ReadonlyArray<string> = [];
+const emptySideChatMessageAt: RepoGroupSortInputs['sideChatMessageAt'] = new Map();
 const orderIndexesByList = new WeakMap<ReadonlyArray<string>, ReadonlyMap<string, number>>();
 
 const repoNameCollator = new Intl.Collator(undefined, {
@@ -128,6 +131,14 @@ function defineRepoGroupSort<const InputKey extends keyof RepoGroupSortInputs>(
     return definition;
 }
 
+/** A message in a side chat counts as activity in the thread that holds it. */
+function getThreadActivity(
+    thread: Readonly<Thread>,
+    sideChatMessageAt: RepoGroupSortInputs['sideChatMessageAt'],
+) {
+    return Math.max(thread.lastUserMessageAt, sideChatMessageAt.get(thread.id) ?? 0);
+}
+
 function getThreadRingRank(
     thread: Readonly<Thread> | undefined,
     folderInfo: RepoGroupSortInputs['folderInfo'],
@@ -137,8 +148,8 @@ function getThreadRingRank(
 }
 
 /**
- * Larger keys come first. Group ties use the repo name, then latest activity. Thread ties keep
- * their order.
+ * Larger keys come first. Group ties use the repo name, then latest activity. Thread ties use
+ * latest activity.
  */
 const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
     [SidebarSorting.Name]: defineRepoGroupSort({
@@ -153,14 +164,23 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
         },
     }),
     [SidebarSorting.Activity]: defineRepoGroupSort({
-        inputKeys: [],
-        groupSortKey(group) {
-            return group.threads[0]?.lastUserMessageAt ?? 0;
+        inputKeys: [
+            'sideChatMessageAt',
+        ],
+        groupSortKey(group, {sideChatMessageAt}, highestThreadSortKey) {
+            return (
+                highestThreadSortKey ??
+                (group.threads[0] ? getThreadActivity(group.threads[0], sideChatMessageAt) : 0)
+            );
+        },
+        threadSortKey(_thread, _inputs, activity) {
+            return activity;
         },
     }),
     [SidebarSorting.Status]: defineRepoGroupSort({
         inputKeys: [
             'folderInfo',
+            'sideChatMessageAt',
         ],
         /** A folder ranks as its highest-ranked thread. */
         groupSortKey(group, {folderInfo}, highestThreadSortKey) {
@@ -175,6 +195,7 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
         inputKeys: [
             'folderOrder',
             'threadOrder',
+            'sideChatMessageAt',
         ],
         /** Folders added since the last drag go last. */
         groupSortKey(group, {folderOrder}) {
@@ -234,20 +255,28 @@ function filterBySearch(
             ) {
                 return group;
             }
-            const threads = group.threads.filter((thread) => {
+            /**
+             * Runs for every group on each search keystroke, so a group with no match allocates no
+             * array.
+             */
+            let threads: Thread[] | undefined;
+            group.threads.forEach((thread) => {
                 const searchText = getOrSetFromMap(searchTextByThread, thread, () => {
                     return {
                         title: thread.title.toLowerCase(),
                         worktreeBranch: thread.worktreeBranch?.toLowerCase() || '',
                     };
                 });
-                return (
+                if (
                     searchText.title.includes(needle) ||
                     searchText.worktreeBranch.includes(needle) ||
                     (thread.cwd !== group.repo.path && folderMatchesNeedle(thread.cwd))
-                );
+                ) {
+                    threads ??= [];
+                    threads.push(thread);
+                }
             });
-            if (!threads.length) {
+            if (!threads) {
                 return undefined;
             }
             return threads.length === group.threads.length
@@ -350,6 +379,7 @@ export function arrangeRepoGroups({
     sortFolders,
     folderOrder,
     threadOrder,
+    sideChatMessageAt,
     onlyShowRecent,
     showHidden,
     searchQuery,
@@ -360,7 +390,10 @@ export function arrangeRepoGroups({
             sorting: SidebarSorting | undefined;
             searchQuery: string;
         } & PartialWithUndefined<
-            Pick<RepoGroupSortParams, 'sortFolders' | 'folderOrder' | 'threadOrder'>
+            Pick<
+                RepoGroupSortParams,
+                'sortFolders' | 'folderOrder' | 'threadOrder' | 'sideChatMessageAt'
+            >
         >
     >) {
     const trimmedQuery = searchQuery.trim();
@@ -390,6 +423,7 @@ export function arrangeRepoGroups({
         folderInfo,
         folderOrder: folderOrder || emptyOrder,
         threadOrder: threadOrder || emptyOrder,
+        sideChatMessageAt: sideChatMessageAt || emptySideChatMessageAt,
     };
     const {inputKeys} = repoGroupSorts[sortParams.sorting];
     const cachedSort = sortedGroupsByList.get(groups);
@@ -424,61 +458,67 @@ const compareRepoGroups: NonNullable<
     );
 };
 
+const compareRankedThreads: NonNullable<
+    Parameters<ReadonlyArray<Readonly<{sortKey: number; activity: number}>>['toSorted']>[0]
+> = function compareRankedThreads(first, second) {
+    return second.sortKey - first.sortKey || second.activity - first.activity;
+};
+
 function sortRepoGroups({groups, sorting, sortFolders, ...inputs}: RepoGroupSortParams) {
     const {threadSortKey} = repoGroupSorts[sorting];
     const groupSortKey = sortFolders ? repoGroupSorts[sorting].groupSortKey : undefined;
     if (!groupSortKey && !threadSortKey) {
         return groups.toSorted(compareRepoGroups);
     }
-    const orderedGroups = groupSortKey
-        ? groups
-        : getOrSetFromMap(alphabeticalGroupsByList, groups, () => {
-              return groups.toSorted(compareRepoGroups);
-          });
-    const rankedGroups = orderedGroups.map((group) => {
-        const rankedThreads =
-            threadSortKey &&
-            group.threads.length > 1 &&
-            /**
-             * Status keys threads by their checkout, so a group whose threads share one checkout
-             * ties on every key and sorting would change nothing.
-             */
-            (sorting !== SidebarSorting.Status ||
-                getOrSetFromMap(hasMultipleCheckoutsByThreadList, group.threads, () => {
-                    const firstCheckout = group.threads[0]?.cwd;
-                    return group.threads.some(({cwd}) => cwd !== firstCheckout);
-                }))
-                ? group.threads.map((thread) => {
-                      return {
-                          thread,
-                          sortKey: threadSortKey(thread, inputs),
-                      };
-                  })
-                : undefined;
-        /** Threads already in the order the sort below produces skip it and keep their group as is. */
-        const threadsToSort = rankedThreads?.some(({sortKey}, index) => {
-            return sortKey > (rankedThreads[index - 1]?.sortKey ?? Infinity);
-        })
-            ? rankedThreads
+    function rankGroupThreads(group: Readonly<ThreadRepoGroup>) {
+        return threadSortKey && group.threads.length > 1
+            ? group.threads.map((thread) => {
+                  const activity = getThreadActivity(thread, inputs.sideChatMessageAt);
+                  return {
+                      thread,
+                      sortKey: threadSortKey(thread, inputs, activity),
+                      activity,
+                  };
+              })
             : undefined;
-        if (threadsToSort) {
-            threadsToSort.sort((first, second) => second.sortKey - first.sortKey);
+    }
+
+    function sortGroupThreads(
+        group: Readonly<ThreadRepoGroup>,
+        rankedThreads: ReturnType<typeof rankGroupThreads>,
+    ) {
+        /** Threads already in the order the sort below produces skip it and keep their group as is. */
+        if (
+            rankedThreads?.some((ranked, index) => {
+                const previous = rankedThreads[index - 1];
+                return previous && compareRankedThreads(previous, ranked) > 0;
+            })
+        ) {
+            rankedThreads.sort(compareRankedThreads);
+            return {
+                ...group,
+                threads: rankedThreads.map(({thread}) => thread),
+            };
         }
+        return group;
+    }
+
+    if (!groupSortKey) {
+        const alphabeticalGroups = getOrSetFromMap(alphabeticalGroupsByList, groups, () => {
+            return groups.toSorted(compareRepoGroups);
+        });
+        return alphabeticalGroups.map((group) => sortGroupThreads(group, rankGroupThreads(group)));
+    }
+    const rankedGroups = groups.map((group) => {
+        const rankedThreads = rankGroupThreads(group);
         return {
-            group: threadsToSort
-                ? {
-                      ...group,
-                      threads: threadsToSort.map(({thread}) => thread),
-                  }
-                : group,
-            sortKey: groupSortKey?.(group, inputs, rankedThreads?.[0]?.sortKey) ?? 0,
+            group: sortGroupThreads(group, rankedThreads),
+            sortKey: groupSortKey(group, inputs, rankedThreads?.[0]?.sortKey),
         };
     });
-    if (groupSortKey) {
-        rankedGroups.sort((first, second) => {
-            return second.sortKey - first.sortKey || compareRepoGroups(first.group, second.group);
-        });
-    }
+    rankedGroups.sort((first, second) => {
+        return second.sortKey - first.sortKey || compareRepoGroups(first.group, second.group);
+    });
     return rankedGroups.map(({group}) => group);
 }
 
@@ -508,12 +548,16 @@ export function moveInManualOrder({
     const reorderedIds = new Set(reordered);
     const refills = reordered.values();
     const orderIndexes = getOrderIndexes(order);
-    return [
-        ...order
-            .filter((item, index) => existingIds.has(item) && orderIndexes.get(item) === index)
-            .map((item) => {
-                return reorderedIds.has(item) ? assertWrap.isDefined(refills.next().value) : item;
-            }),
-        ...refills,
-    ];
+    const updatedOrder: string[] = [];
+    order.forEach((item, index) => {
+        if (existingIds.has(item) && orderIndexes.get(item) === index) {
+            updatedOrder.push(
+                reorderedIds.has(item) ? assertWrap.isDefined(refills.next().value) : item,
+            );
+        }
+    });
+    for (const refill of refills) {
+        updatedOrder.push(refill);
+    }
+    return updatedOrder;
 }
