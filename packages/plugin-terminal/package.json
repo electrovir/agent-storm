@@ -48,7 +48,7 @@
         "@types/node": "^26.6.11"
     },
     "engines": {
-        "node": ">=22"
+        "node": ">=24.6"
     },
     "publishConfig": {
         "access": "public"

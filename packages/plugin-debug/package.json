@@ -34,7 +34,7 @@
         "element-vir": "^27.0.2"
     },
     "engines": {
-        "node": ">=22"
+        "node": ">=24.6"
     },
     "publishConfig": {
         "access": "public"

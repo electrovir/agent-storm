@@ -54,7 +54,7 @@
         "typedoc": "^0.28.20"
     },
     "engines": {
-        "node": ">=22"
+        "node": ">=24.6"
     },
     "publishConfig": {
         "access": "public"
