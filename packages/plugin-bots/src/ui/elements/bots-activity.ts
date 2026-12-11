@@ -7,7 +7,8 @@ import {
 import {html} from 'element-vir';
 import {botsPluginId, isBotsScope} from '../../bots-api.js';
 import {botsMemory} from '../../util/bots-memory.js';
-import {createBotsState, findSelectedBotsTarget, startBotsState} from '../../util/bots-state.js';
+import {createBotsState, startBotsState} from '../../util/bots-state.js';
+import {findSelectedBotsTarget} from '../../util/bots-targets.js';
 import {VirBotsSidebar} from './vir-bots-sidebar.element.js';
 import {VirBotsStage} from './vir-bots-stage.element.js';
 

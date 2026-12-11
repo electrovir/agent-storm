@@ -1,7 +1,8 @@
 import {defineAppElement, type AppContext} from '@agent-storm/core/frontend';
 import {css, html, repeat, type Observable} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
-import {findBotsTargetByScope, type BotsSnapshot} from '../../util/bots-state.js';
+import {type BotsSnapshot} from '../../util/bots-state.js';
+import {findBotsTargetByScope} from '../../util/bots-targets.js';
 import {VirBotsBotView} from './vir-bots-bot-view.element.js';
 import {VirBotsRepoView} from './vir-bots-repo-view.element.js';
 

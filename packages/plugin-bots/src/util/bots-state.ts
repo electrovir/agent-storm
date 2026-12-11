@@ -2,15 +2,7 @@ import {type AppContext, type AppServices} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
 import {extractErrorMessage} from '@augment-vir/common';
 import {Observable} from 'element-vir';
-import {
-    BotConfigApproval,
-    botsPluginId,
-    toBotScope,
-    toBotsConfigScope,
-    type BotInfo,
-    type BotRepo,
-    type BotsState,
-} from '../bots-api.js';
+import {botsPluginId, type BotsState} from '../bots-api.js';
 import {addBotThreadTab} from './bot-tabs.js';
 import {botsClient} from './bots-client.js';
 
@@ -40,89 +32,6 @@ export function findBotsState({activityStates}: Readonly<Pick<AppContext, 'activ
     return assertWrap.isDefined(
         activityStates[botsPluginId],
     ) satisfies unknown as BotsActivityState;
-}
-
-/** The repos with Allow Bots on, the only ones the Bots activity shows. */
-export function filterApprovedRepos(repos: ReadonlyArray<Readonly<BotRepo>>) {
-    return repos.filter((repo) => repo.approval === BotConfigApproval.Approved);
-}
-
-/** What one bots pane group shows: a bot, or a repo's config before it has a bot to show. */
-export type BotsTarget = Readonly<{
-    repo: Readonly<BotRepo>;
-    bot: Readonly<BotInfo> | undefined;
-    scope: string;
-}>;
-
-function toBotTarget(repo: Readonly<BotRepo>, bot: Readonly<BotInfo>): BotsTarget {
-    return {
-        repo,
-        bot,
-        scope: toBotScope(bot.botId),
-    };
-}
-
-/**
- * The target of the Bots activity's route segment, a bot id or a repo id. A repo id opens on the
- * repo's first bot once its bots list.
- */
-export function findSelectedBotsTarget({
-    repos,
-    selectedId,
-}: Readonly<{
-    repos: ReadonlyArray<Readonly<BotRepo>>;
-    selectedId: string | undefined;
-}>) {
-    if (selectedId == undefined) {
-        return undefined;
-    }
-    const approvedRepos = filterApprovedRepos(repos);
-    for (const repo of approvedRepos) {
-        const bot = repo.bots.find((bot) => bot.botId === selectedId);
-        if (bot) {
-            return toBotTarget(repo, bot);
-        }
-    }
-    const repo = approvedRepos.find((candidate) => candidate.repoId === selectedId);
-    if (!repo) {
-        return undefined;
-    }
-    const firstBot = repo.listError ? undefined : repo.bots[0];
-    if (firstBot) {
-        return toBotTarget(repo, firstBot);
-    }
-    return {
-        repo,
-        bot: undefined,
-        scope: toBotsConfigScope(repo.repoId),
-    } satisfies BotsTarget;
-}
-
-/** The target whose pane group has `scope`. */
-export function findBotsTargetByScope({
-    repos,
-    scope,
-}: Readonly<{
-    repos: ReadonlyArray<Readonly<BotRepo>>;
-    scope: string | undefined;
-}>) {
-    if (scope == undefined) {
-        return undefined;
-    }
-    for (const repo of filterApprovedRepos(repos)) {
-        const matchesConfig = toBotsConfigScope(repo.repoId) === scope;
-        const bot = matchesConfig
-            ? undefined
-            : repo.bots.find((bot) => toBotScope(bot.botId) === scope);
-        if (matchesConfig || bot) {
-            return {
-                repo,
-                bot,
-                scope,
-            } satisfies BotsTarget;
-        }
-    }
-    return undefined;
 }
 
 /**

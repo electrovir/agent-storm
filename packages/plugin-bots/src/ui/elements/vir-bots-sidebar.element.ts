@@ -9,11 +9,8 @@ import {
 import {css, html, listen, nothing} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {BotState} from '../../bots-api.js';
-import {
-    filterApprovedRepos,
-    findSelectedBotsTarget,
-    type BotsSnapshot,
-} from '../../util/bots-state.js';
+import {type BotsSnapshot} from '../../util/bots-state.js';
+import {filterApprovedRepos, findSelectedBotsTarget} from '../../util/bots-targets.js';
 import {botStateTags, listErrorTag, renderTag} from './bots-display.js';
 import {VirBotsTimeUntil} from './vir-bots-time-until.element.js';
 
@@ -159,30 +156,25 @@ export const VirBotsSidebar = defineAppElement<{
         const activeId = target?.bot?.botId || target?.repo.repoId;
         const query = state.searchQuery.trim().toLowerCase();
 
-        function isMatch(...texts: ReadonlyArray<string>) {
-            return !query || texts.some((text) => text.toLowerCase().includes(query));
+        function isMatch(text: string) {
+            return text.toLowerCase().includes(query);
         }
 
         const configRowName = 'agent-storm.config';
         const shownRepos = repos
             .map((repo) => {
+                const isRepoMatch = !query || isMatch(repo.name);
                 return {
                     repo,
-                    hasConfigRow: !!repo.listError && isMatch(repo.name, configRowName),
-                    bots: repo.bots.filter((bot) => isMatch(repo.name, bot.name)),
+                    hasConfigRow: !!repo.listError && (isRepoMatch || isMatch(configRowName)),
+                    bots: isRepoMatch ? repo.bots : repo.bots.filter((bot) => isMatch(bot.name)),
                 };
             })
             .filter(({hasConfigRow, bots}) => hasConfigRow || bots.length);
-        const firstResultId = shownRepos.flatMap(({repo, hasConfigRow, bots}) => {
-            return [
-                ...(hasConfigRow
-                    ? [
-                          repo.repoId,
-                      ]
-                    : []),
-                ...bots.map((bot) => bot.botId),
-            ];
-        })[0];
+        const firstResult = shownRepos[0];
+        const firstResultId = firstResult?.hasConfigRow
+            ? firstResult.repo.repoId
+            : firstResult?.bots[0]?.botId;
 
         function renderList() {
             if (!inputs.snapshot.state) {

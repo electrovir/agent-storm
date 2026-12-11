@@ -13,7 +13,8 @@ import {css, html, repeat} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {botPaneId} from '../../bots-api.js';
 import {botsMemory} from '../../util/bots-memory.js';
-import {findSelectedBotsTarget, type BotsSnapshot} from '../../util/bots-state.js';
+import {type BotsSnapshot} from '../../util/bots-state.js';
+import {findSelectedBotsTarget} from '../../util/bots-targets.js';
 
 /** The Bots tab's content: the selected bot's or repo config's tabs. */
 export const VirBotsStage = defineAppElement<{
