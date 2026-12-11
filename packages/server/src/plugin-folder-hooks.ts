@@ -1,7 +1,12 @@
-import {type FolderInfo, type PrStatus} from '@agent-storm/common';
+import {type PrStatus} from '@agent-storm/common';
 import {type PluginFolderHooks} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
-import {ensureError, filterMap, getObjectTypedValues, omitObjectKeys} from '@augment-vir/common';
+import {
+    ensureError,
+    getObjectTypedValues,
+    mapObjectValuesSync,
+    omitObjectKeys,
+} from '@augment-vir/common';
 
 /**
  * Each running plugin server's folder hooks, by plugin id. Kept apart from `plugin-servers.ts` so
@@ -9,10 +14,15 @@ import {ensureError, filterMap, getObjectTypedValues, omitObjectKeys} from '@aug
  */
 const pluginFolderHooks: {
     byPluginId: Readonly<Record<string, PluginFolderHooks>>;
-    orderedHooks: ReadonlyArray<PluginFolderHooks>;
+    byMethod: Readonly<Record<keyof PluginFolderHooks, ReadonlyArray<PluginFolderHooks>>>;
 } = {
     byPluginId: {},
-    orderedHooks: [],
+    byMethod: {
+        overridePrStatus: [],
+        readWatchMode: [],
+        setWatchMode: [],
+        isFolderBusy: [],
+    },
 };
 
 /** Sets the plugin's folder hooks, or removes them when `hooks` is undefined. */
@@ -23,6 +33,9 @@ export function setPluginFolderHooks({
     pluginId: string;
     hooks: PluginFolderHooks | undefined;
 }>) {
+    if (!hooks && !Object.hasOwn(pluginFolderHooks.byPluginId, pluginId)) {
+        return;
+    }
     const others = omitObjectKeys(pluginFolderHooks.byPluginId, [
         pluginId,
     ]);
@@ -33,11 +46,14 @@ export function setPluginFolderHooks({
           }
         : others;
     pluginFolderHooks.byPluginId = byPluginId;
-    pluginFolderHooks.orderedHooks = getObjectTypedValues(byPluginId);
+    const orderedHooks = getObjectTypedValues(byPluginId);
+    pluginFolderHooks.byMethod = mapObjectValuesSync(pluginFolderHooks.byMethod, (method) => {
+        return orderedHooks.filter((hooks) => method in hooks);
+    });
 }
 
 /** The branch's PR status after every running plugin's `overridePrStatus`, in turn. */
-export async function applyPluginPrStatusOverrides({
+export function applyPluginPrStatusOverrides({
     prStatus,
     ...branch
 }: Readonly<{
@@ -48,59 +64,67 @@ export async function applyPluginPrStatusOverrides({
     branchName: string;
     url?: string | undefined;
 }>) {
-    return await pluginFolderHooks.orderedHooks.reduce((statusRead, hooks) => {
+    const statusRead = pluginFolderHooks.byMethod.overridePrStatus.reduce<
+        Promise<PrStatus> | undefined
+    >((previousStatus, hooks) => {
         const {overridePrStatus} = hooks;
         if (!overridePrStatus) {
-            return statusRead;
+            return previousStatus;
         }
-        return statusRead.then((status) => {
+        return (previousStatus ?? Promise.resolve(prStatus)).then((status) => {
             return overridePrStatus.call(hooks, {
                 ...branch,
                 prStatus: status,
             });
         });
-    }, Promise.resolve(prStatus));
+    }, undefined);
+    return statusRead ?? prStatus;
 }
 
 /** Whether any running plugin's `isFolderBusy` is true for the folder. */
 export async function isFolderBusyInPlugins(folder: string) {
-    const checks = filterMap(
-        pluginFolderHooks.orderedHooks,
-        (hooks) => {
-            try {
-                const result = hooks.isFolderBusy?.(folder);
-                return result == undefined ? undefined : Promise.resolve(result);
-            } catch (error) {
-                return Promise.reject(ensureError(error));
+    let isBusy = false;
+    /**
+     * Created on the first hook that answers asynchronously or throws, so a sync poll allocates
+     * none.
+     */
+    let pendingChecks: Promise<boolean>[] | undefined;
+    for (const hooks of pluginFolderHooks.byMethod.isFolderBusy) {
+        try {
+            const result = hooks.isFolderBusy?.(folder);
+            if (check.isBoolean(result)) {
+                isBusy ||= result;
+            } else if (result != undefined) {
+                pendingChecks ??= [];
+                pendingChecks.push(Promise.resolve(result));
             }
-        },
-        check.isDefined,
-    );
-    return checks.length > 0 && (await Promise.all(checks)).some(Boolean);
+        } catch (error) {
+            pendingChecks ??= [];
+            pendingChecks.push(Promise.reject(ensureError(error)));
+        }
+    }
+    return pendingChecks ? (await Promise.all(pendingChecks)).some(Boolean) || isBusy : isBusy;
 }
 
 /** Turns the folder's watch mode on or off through the first running plugin that has it. */
 export async function setPluginWatchMode(params: Readonly<{folder: string; isEnabled: boolean}>) {
-    const hooks = pluginFolderHooks.orderedHooks.find((entry) => entry.setWatchMode);
-    if (!hooks?.setWatchMode) {
-        throw new Error('No running plugin has watch mode. Turn on the Review plugin.');
+    for (const hooks of pluginFolderHooks.byMethod.setWatchMode) {
+        const setWatchMode = hooks.setWatchMode;
+        if (setWatchMode) {
+            await setWatchMode.call(hooks, params);
+            return;
+        }
     }
-    await hooks.setWatchMode(params);
+    throw new Error('No running plugin has watch mode. Turn on the Review plugin.');
 }
 
-/** The first running plugin's answer for the folder's watch mode, or `fallback` when none has one. */
-export function readPluginWatchMode({
-    folder,
-    fallback,
-}: Readonly<{
-    folder: string;
-    fallback: FolderInfo['watchMode'];
-}>) {
-    for (const hooks of pluginFolderHooks.orderedHooks) {
+/** The first running plugin's answer for the folder's watch mode, if any. */
+export function readPluginWatchMode(folder: string) {
+    for (const hooks of pluginFolderHooks.byMethod.readWatchMode) {
         const watchMode = hooks.readWatchMode?.(folder);
         if (watchMode != undefined) {
             return watchMode;
         }
     }
-    return fallback;
+    return undefined;
 }

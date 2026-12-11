@@ -1,5 +1,5 @@
 import {check, waitUntil} from '@augment-vir/assert';
-import {getObjectTypedEntries} from '@augment-vir/common';
+import {getObjectTypedEntries, getObjectTypedKeys, type ReadonlyDeep} from '@augment-vir/common';
 import {doesPathContain, readFileIfExists} from '@augment-vir/node';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdir, rm, stat} from 'node:fs/promises';
@@ -71,14 +71,48 @@ export const manualReviewFileShape = defineShape(
 /** @category Internal */
 export type ManualReviewFile = typeof manualReviewFileShape.runtimeType;
 
+function parseManualReviewContents(contents: string | undefined) {
+    return contents == undefined ? {} : parseJsonWithShape(contents, manualReviewFileShape);
+}
+
+const manualReviewSnapshot: {
+    last:
+        | Readonly<{
+              statePath: string;
+              contents: string | undefined;
+              file: ReadonlyDeep<ManualReviewFile>;
+          }>
+        | undefined;
+} = {
+    last: undefined,
+};
+
 /**
  * `{}` when the skill hasn't written the file yet. Throws when it can't be parsed.
  *
  * @category Util
  */
 export async function readManualReviewFile(statePath: string) {
+    return parseManualReviewContents(await readFileIfExists(statePath));
+}
+
+/**
+ * Reads the file on each call and reuses the parsed snapshot while its contents match.
+ *
+ * @category Util
+ */
+export async function readManualReviewFileSnapshot(statePath: string) {
     const contents = await readFileIfExists(statePath);
-    return contents == undefined ? {} : parseJsonWithShape(contents, manualReviewFileShape);
+    const previous = manualReviewSnapshot.last;
+    if (previous?.statePath === statePath && previous.contents === contents) {
+        return previous.file;
+    }
+    manualReviewSnapshot.last = {
+        statePath,
+        contents,
+        file: parseManualReviewContents(contents),
+    };
+    return manualReviewSnapshot.last.file;
 }
 
 /**
@@ -96,45 +130,48 @@ export function listManualReviewEntries<const EntryShape extends Shape>({
     entryShape: EntryShape;
     branchName?: string | undefined;
 }>) {
-    return getObjectTypedEntries(file).flatMap(
+    /**
+     * Pushes straight into one array, instead of building and flattening an array per repo and
+     * branch.
+     */
+    const entries: {
+        owner: string;
+        repoName: string;
+        branchName: string;
+        entry: EntryShape['runtimeType'];
+    }[] = [];
+    getObjectTypedEntries(file).forEach(
         ([
             repoKey,
             branches,
         ]) => {
             const repoParts = repoKey.split('/');
-            if (!check.isLengthExactly(repoParts, 2)) {
-                return [];
+            if (
+                !check.isLengthExactly(repoParts, 2) ||
+                (branchName != undefined && !Object.hasOwn(branches, branchName))
+            ) {
+                return;
             }
-            const branchEntries =
+            const branchNames =
                 branchName == undefined
-                    ? getObjectTypedEntries(branches)
-                    : Object.hasOwn(branches, branchName)
-                      ? [
-                            [
-                                branchName,
-                                branches[branchName],
-                            ] as const,
-                        ]
-                      : [];
-            return branchEntries.flatMap(
-                ([
-                    savedBranchName,
-                    entry,
-                ]) => {
-                    return checkValidShape(entry, entryShape)
-                        ? [
-                              {
-                                  owner: repoParts[0],
-                                  repoName: repoParts[1],
-                                  branchName: savedBranchName,
-                                  entry,
-                              },
-                          ]
-                        : [];
-                },
-            );
+                    ? getObjectTypedKeys(branches)
+                    : [
+                          branchName,
+                      ];
+            branchNames.forEach((savedBranchName) => {
+                const entry = branches[savedBranchName];
+                if (checkValidShape(entry, entryShape)) {
+                    entries.push({
+                        owner: repoParts[0],
+                        repoName: repoParts[1],
+                        branchName: savedBranchName,
+                        entry,
+                    });
+                }
+            });
         },
     );
+    return entries;
 }
 
 /** As old as the skill's `review-state.ts` lets a lock get before it takes the lock over. */

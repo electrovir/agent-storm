@@ -621,8 +621,13 @@ export function packGraphqlParts<Part>({
     parts: ReadonlyArray<Part>;
     countRequests: (part: Part) => number;
 }>) {
-    return parts
-        .toSorted((first, second) => countRequests(second) - countRequests(first))
+    const sortedParts = parts.toSorted(
+        (first, second) => countRequests(second) - countRequests(first),
+    );
+    if (sortedParts.every((part) => countRequests(part) > maxRequestsPerPoint / 2)) {
+        return sortedParts.map((part) => [part]);
+    }
+    return sortedParts
         .reduce<
             {
                 parts: Part[];

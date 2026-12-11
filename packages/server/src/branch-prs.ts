@@ -2,12 +2,12 @@ import {PrStatus} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {filterObject} from '@augment-vir/common';
-import {convertDuration} from 'date-vir';
+import {type AnyDuration} from 'date-vir';
 import {type PrInfo, type RepoSlug} from './git.js';
 
 type RepoPrCacheEntry = {
     fetchedAt: number;
-    prsByBranch: Map<string, PrInfo>;
+    prsByBranch: ReadonlyMap<string, PrInfo>;
 };
 
 /**
@@ -57,12 +57,16 @@ const heldStatusReplacements: Readonly<Record<PrStatus, ReadonlyArray<PrStatus>>
     [PrStatus.Closed]: [],
 };
 
+const heldPrDuration = {
+    milliseconds: 15 * 60_000,
+} as const satisfies AnyDuration;
+
 /** By PR url. */
 const heldPrStatuses = new Map<
     string,
     Readonly<{
         status: PrStatus;
-        heldAt: number;
+        expiresAtMs: number;
     }>
 >();
 
@@ -80,11 +84,25 @@ export function holdPrStatus({
     if (status) {
         heldPrStatuses.set(url, {
             status,
-            heldAt: Date.now(),
+            expiresAtMs: Date.now() + heldPrDuration.milliseconds,
         });
     } else {
         heldPrStatuses.delete(url);
     }
+}
+
+function readHeldPrStatus({url, status}: Readonly<Pick<PrInfo, 'url' | 'status'>>) {
+    const held = heldPrStatuses.get(url);
+    if (!held) {
+        return undefined;
+    }
+    const isHeld =
+        heldStatusReplacements[held.status].includes(status) && Date.now() < held.expiresAtMs;
+    if (!isHeld) {
+        heldPrStatuses.delete(url);
+        return undefined;
+    }
+    return held.status;
 }
 
 /**
@@ -92,29 +110,13 @@ export function holdPrStatus({
  * or a hold GitHub never confirmed, ends the hold.
  */
 export function applyHeldPrStatus(prInfo: Readonly<PrInfo>) {
-    const held = heldPrStatuses.get(prInfo.url);
-    if (!held) {
-        return prInfo;
-    }
-    const isHeld =
-        heldStatusReplacements[held.status].includes(prInfo.status) &&
-        Date.now() - held.heldAt <
-            convertDuration(
-                {
-                    minutes: 15,
-                },
-                {
-                    milliseconds: true,
-                },
-            ).milliseconds;
-    if (!isHeld) {
-        heldPrStatuses.delete(prInfo.url);
-        return prInfo;
-    }
-    return {
-        ...prInfo,
-        status: held.status,
-    };
+    const status = readHeldPrStatus(prInfo);
+    return status == undefined
+        ? prInfo
+        : {
+              ...prInfo,
+              status,
+          };
 }
 
 /**
@@ -139,12 +141,13 @@ export function recordBranchPr({
     });
     const cached = repoPrCache.get(key);
     const recorded = cached?.prsByBranch.get(branchName);
+    const previous = recorded?.url === prInfo.url ? recorded : undefined;
     const updated = {
         ...prInfo,
-        ...(recorded?.url === prInfo.url ? recorded : undefined),
-        ...filterObject(prInfo, (_key, value) => value !== undefined),
+        ...previous,
+        ...(previous && filterObject(prInfo, (_key, value) => value !== undefined)),
     };
-    if (check.deepEquals(recorded, updated)) {
+    if (previous && check.deepEquals(previous, updated)) {
         return updated;
     }
     repoPrCache.set(key, {
@@ -174,6 +177,6 @@ export function readBranchPrStatus({
     return prInfo?.url === url &&
         (baseBranch == undefined || prInfo.baseBranch === baseBranch) &&
         (awaitedReviewerCount == undefined || prInfo.awaitedReviewerCount === awaitedReviewerCount)
-        ? applyHeldPrStatus(prInfo).status
+        ? (readHeldPrStatus(prInfo) ?? prInfo.status)
         : undefined;
 }

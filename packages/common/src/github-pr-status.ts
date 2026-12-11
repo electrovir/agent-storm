@@ -88,9 +88,7 @@ export function parseInsertedCodeOwners(body: string) {
         .split('\n')
         .filter((line) => !/^\s*-\s/.test(line))
         .join('\n');
-    return removeDuplicates(
-        Array.from(ownerLines.matchAll(/@[\w-]+/g)).map((tag) => tag[0].slice(1)),
-    );
+    return removeDuplicates([...ownerLines.matchAll(/@[\w-]+/g)].map(([tag]) => tag.slice(1)));
 }
 
 type ReviewedPr = Readonly<
@@ -105,18 +103,24 @@ type ReviewedPr = Readonly<
 >;
 
 /** Pull-request-vir skips the author's own rules and counts only approvals. */
-function listUnapprovedCodeOwners({body, author, latestOpinionatedReviews}: ReviewedPr) {
-    return (parseInsertedCodeOwners(body) || []).filter((owner) => {
-        return (
-            owner.toLowerCase() !== author?.login.toLowerCase() &&
-            !latestOpinionatedReviews.nodes.some((review) => {
+function countUnapprovedCodeOwners({body, author, latestOpinionatedReviews}: ReviewedPr) {
+    const owners = parseInsertedCodeOwners(body);
+    if (!owners?.length) {
+        return 0;
+    }
+    const authorLogin = author?.login.toLowerCase();
+    return owners.reduce((count, owner) => {
+        const login = owner.toLowerCase();
+        return login === authorLogin ||
+            latestOpinionatedReviews.nodes.some((review) => {
                 return (
                     review.state === RawReviewState.Approved &&
-                    review.author?.login.toLowerCase() === owner.toLowerCase()
+                    review.author?.login.toLowerCase() === login
                 );
             })
-        );
-    });
+            ? count
+            : count + 1;
+    }, 0);
 }
 
 /**
@@ -133,11 +137,11 @@ export function countAwaitedReviewers({
 }: Readonly<ReviewedPr & Pick<OpenPrNode, 'reviewRequests'>>) {
     return Math.max(
         reviewRequests.totalCount,
-        listUnapprovedCodeOwners({
+        countUnapprovedCodeOwners({
             body,
             author,
             latestOpinionatedReviews,
-        }).length,
+        }),
     );
 }
 
@@ -182,32 +186,26 @@ export function toOpenPrStatus({
         }
     >
 >) {
-    const reviews = latestOpinionatedReviews.nodes;
-    const viewerReviewState = reviews.find((review) => review.viewerDidAuthor)?.state;
-    /** GitHub doesn't let a PR's author approve or request changes on it. */
-    const viewerVerdict =
-        !viewerDidAuthor && check.isEnumValue(viewerReviewState, RawReviewState)
-            ? viewerReviewPrStatuses[viewerReviewState]
-            : undefined;
-    const rollupState = headRef?.target?.statusCheckRollup?.state;
-    const hasUnresolvedThread = reviewThreads.nodes.some((thread) => !thread.isResolved);
-    const isViewerSignedOff = viewerDidAuthor || viewerVerdict === PrStatus.Approved;
-    const isViewerDone = isViewerSignedOff && !hasUnresolvedThread;
-    const hasUnapprovedCodeOwner = !!listUnapprovedCodeOwners({
-        body,
-        author,
-        latestOpinionatedReviews,
-    }).length;
     /**
      * `CLEAN` only means GitHub would allow the merge, which it does with the viewer's review
      * request still open when the repo doesn't require reviews.
      */
+    if (mergeStateStatus === RawMergeState.Clean && !viewerLatestReviewRequest) {
+        return PrStatus.ReadyToMerge;
+    }
+    const reviews = latestOpinionatedReviews.nodes;
+    /** GitHub doesn't let a PR's author approve or request changes on it. */
+    const viewerReviewState = viewerDidAuthor
+        ? undefined
+        : reviews.find((review) => review.viewerDidAuthor)?.state;
+    const viewerVerdict = check.isEnumValue(viewerReviewState, RawReviewState)
+        ? viewerReviewPrStatuses[viewerReviewState]
+        : undefined;
+    const isViewerSignedOff = viewerDidAuthor || viewerVerdict === PrStatus.Approved;
     if (viewerLatestReviewRequest) {
         return viewerVerdict === PrStatus.ChangesRequested
             ? PrStatus.ReReviewRequested
             : PrStatus.AwaitingReview;
-    } else if (mergeStateStatus === RawMergeState.Clean) {
-        return PrStatus.ReadyToMerge;
     } else if (
         isViewerSignedOff &&
         reviews.some((review) => {
@@ -215,19 +213,27 @@ export function toOpenPrStatus({
         })
     ) {
         return PrStatus.OthersRequestedChanges;
-    } else if (
+    }
+    const rollupState = headRef?.target?.statusCheckRollup?.state;
+    const hasUnresolvedThread = reviewThreads.nodes.some((thread) => !thread.isResolved);
+    const isViewerDone = isViewerSignedOff && !hasUnresolvedThread;
+    if (
         isViewerDone &&
-        /**
-         * Pull-request-vir enforces code-owner review with a CI check rather than GitHub's own
-         * rule, which leaves `reviewDecision` at `APPROVED` while a code owner still hasn't.
-         */
         (reviewDecision === RawReviewDecision.ReviewRequired ||
-            hasUnapprovedCodeOwner ||
             /**
              * Re-requesting a review leaves that reviewer's old approval in
              * `latestOpinionatedReviews`, while pull-request-vir counts them as not approved.
              */
-            reviewRequests.totalCount > 0)
+            reviewRequests.totalCount > 0 ||
+            /**
+             * Pull-request-vir enforces code-owner review with a CI check rather than GitHub's own
+             * rule, which leaves `reviewDecision` at `APPROVED` while a code owner still hasn't.
+             */
+            countUnapprovedCodeOwners({
+                body,
+                author,
+                latestOpinionatedReviews,
+            }) > 0)
     ) {
         return PrStatus.AwaitingOtherReviews;
     } else if (
