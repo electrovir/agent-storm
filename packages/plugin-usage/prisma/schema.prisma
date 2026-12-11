@@ -158,6 +158,8 @@ model KnownAuthMethod {
   authMethod UsageAuthMethod
   /// The name of the custom provider a `custom` auth method logs in to. Unset for every other provider.
   customProviderName String?
+  /// The base URL of that custom provider's API, which says whose prices its models cost.
+  customProviderBaseUrl String?
   /// Left out of the Usage page.
   isHidden   Boolean         @default(false)
 }

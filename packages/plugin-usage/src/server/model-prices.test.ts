@@ -1,4 +1,4 @@
-// cspell:word ultrafast
+// cspell:word kimi moonshotai nebius ultrafast
 
 import {assert, assertWrap} from '@augment-vir/assert';
 import {selectFrom} from '@augment-vir/common';
@@ -71,6 +71,7 @@ describe(findModelPriceChange.name, () => {
             ].map((model) => {
                 return findModelPriceChange({
                     history,
+                    customProviderBaseUrl: undefined,
                     model,
                     occurredAt: 1500,
                 })?.price;
@@ -91,6 +92,7 @@ describe(findModelPriceChange.name, () => {
             ].map((occurredAt) => {
                 return findModelPriceChange({
                     history,
+                    customProviderBaseUrl: undefined,
                     model: 'claude-opus-5',
                     occurredAt,
                 })?.price;
@@ -99,6 +101,46 @@ describe(findModelPriceChange.name, () => {
                 prices['claude-opus-5'],
                 prices['claude-opus-5'],
                 raisedPrice,
+            ],
+        );
+    });
+});
+
+describe('findModelPriceChange for a custom provider', () => {
+    it("takes the price list's entry for the custom provider's host first", () => {
+        const model = 'moonshotai/Kimi-K3.1-Pro';
+        const hostedHistory: ModelPriceHistory = {
+            [model]: assertWrap.isDefined(history['claude-opus-5']),
+            [`together_ai/${model}`]: [
+                {
+                    effectiveAt: 0,
+                    price: raisedPrice,
+                },
+            ],
+            [`nebius/${model}`]: [
+                {
+                    effectiveAt: 0,
+                    price: assertWrap.isDefined(prices['gpt-5.5']),
+                },
+            ],
+        };
+        assert.deepEquals(
+            [
+                'https://api.together.ai/v1',
+                'http://127.0.0.1:1234/v1',
+                undefined,
+            ].map((customProviderBaseUrl) => {
+                return findModelPriceChange({
+                    history: hostedHistory,
+                    model,
+                    customProviderBaseUrl,
+                    occurredAt: 1500,
+                })?.price;
+            }),
+            [
+                raisedPrice,
+                prices['claude-opus-5'],
+                prices['claude-opus-5'],
             ],
         );
     });

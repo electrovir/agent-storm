@@ -82,6 +82,8 @@ export const authMethodInfoShape = defineShape({
     customProviderName: nullableShape(''),
     /** The color the user picked for that custom provider. */
     customProviderColor: nullableShape(enumShape(AuthMethodColor)),
+    /** That custom provider's logo, as a PNG data URL. */
+    customProviderLogoDataUrl: nullableShape(''),
     /** The user left it out of the Usage page. */
     isHidden: false,
 });

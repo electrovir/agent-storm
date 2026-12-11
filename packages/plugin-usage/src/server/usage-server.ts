@@ -99,13 +99,21 @@ export default definePluginServer({
             planHistoryRevision: string;
             visiblePlanLimitKeys: ReadonlySet<string> | undefined;
             /**
-             * Each Agent Storm auth method's color and its custom provider's, by auth method key,
-             * as the Build plugin last synced them. Kept out of the database since only existing
-             * auth methods have them.
+             * Each Agent Storm auth method's color and its custom provider's color and logo, by
+             * auth method key, as the Build plugin last synced them. Kept out of the database since
+             * only existing auth methods have them.
              */
-            syncedColors: Readonly<
+            syncedLooks: Readonly<
                 Partial<
-                    Record<string, Readonly<Pick<AuthMethodInfo, 'color' | 'customProviderColor'>>>
+                    Record<
+                        string,
+                        Readonly<
+                            Pick<
+                                AuthMethodInfo,
+                                'color' | 'customProviderColor' | 'customProviderLogoDataUrl'
+                            >
+                        >
+                    >
                 >
             >;
             /** Each provider login's reading in progress. */
@@ -164,7 +172,7 @@ export default definePluginServer({
             ),
             planHistoryRevision: randomUUID(),
             visiblePlanLimitKeys: undefined,
-            syncedColors: {},
+            syncedLooks: {},
             planReads: {},
             planReadTimers: {},
             usageEventTimer: undefined,
@@ -395,7 +403,7 @@ export default definePluginServer({
                     authMethods: usage.authMethods.map((authMethod) => {
                         return {
                             ...authMethod,
-                            ...state.syncedColors[authMethod.key],
+                            ...state.syncedLooks[authMethod.key],
                         };
                     }),
                 };
@@ -422,19 +430,23 @@ export default definePluginServer({
                         ...loginReadProviders.map(toLoginPlanKey),
                         ...authMethods.map(({id}) => id),
                     ]);
-                    state.syncedColors = arrayToObject(
+                    state.syncedLooks = arrayToObject(
                         authMethods,
-                        ({id, color, customProviderColor}) => {
+                        ({id, color, customProviderColor, customProviderLogoDataUrl}) => {
                             return {
                                 key: id,
                                 value: {
                                     color,
                                     customProviderColor,
+                                    customProviderLogoDataUrl,
                                 },
                             };
                         },
                     );
-                    await store.syncSavedAuthMethods(authMethods);
+                    if (await store.syncSavedAuthMethods(authMethods)) {
+                        await store.estimateMissingCosts(state.prices);
+                        announceUsage();
+                    }
                     announceAuthMethods();
                     emitPlanLimits();
                 },

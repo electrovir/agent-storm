@@ -276,6 +276,31 @@ export function createUsageStore(prismaClient: PrismaClient) {
         });
     }
 
+    /** Each custom provider auth method's base URL, by its key. */
+    async function readCustomProviderBaseUrls(
+        reader: Readonly<Pick<PrismaClient, 'knownAuthMethod'>> = prismaClient,
+    ) {
+        const rows = await reader.knownAuthMethod.findMany({
+            where: {
+                customProviderBaseUrl: {
+                    not: null,
+                },
+            },
+            select: {
+                key: true,
+                customProviderBaseUrl: true,
+            },
+        });
+        return new Map(
+            rows.map((row) => {
+                return [
+                    row.key,
+                    row.customProviderBaseUrl || undefined,
+                ];
+            }),
+        );
+    }
+
     return {
         /**
          * Adds a row for each auth method that spent tokens, and for the plan of each provider
@@ -312,18 +337,23 @@ export function createUsageStore(prismaClient: PrismaClient) {
             ]);
         },
         readAuthMethods,
+        /**
+         * Returns whether a custom provider's base URL changed, which can price records saved
+         * without one.
+         */
         async syncSavedAuthMethods(
             authMethods: Parameters<UsageServerExports['syncSavedAuthMethods']>[0],
         ) {
             if (!authMethods.length) {
-                return;
+                return false;
             }
-            await prismaClient.$transaction(async (transaction) => {
+            const didBaseUrlChange = await prismaClient.$transaction(async (transaction) => {
                 const rows = await transaction.knownAuthMethod.findMany({
                     select: {
                         key: true,
                         name: true,
                         customProviderName: true,
+                        customProviderBaseUrl: true,
                     },
                 });
                 const rowsByKey = new Map(
@@ -342,16 +372,37 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         ];
                     }),
                 );
-                const changed = [...lastById.values()].filter(({id, name, customProviderName}) => {
-                    const row = rowsByKey.get(id);
+                function isBaseUrlChanged({
+                    id,
+                    customProviderBaseUrl,
+                }: Readonly<{
+                    id: string;
+                    customProviderBaseUrl?: string | undefined;
+                }>) {
                     return (
-                        row?.name !== name ||
-                        (row.customProviderName || undefined) !== (customProviderName || undefined)
+                        (rowsByKey.get(id)?.customProviderBaseUrl || undefined) !==
+                        (customProviderBaseUrl || undefined)
+                    );
+                }
+                const changed = [...lastById.values()].filter((authMethod) => {
+                    const row = rowsByKey.get(authMethod.id);
+                    return (
+                        row?.name !== authMethod.name ||
+                        (row.customProviderName || undefined) !==
+                            (authMethod.customProviderName || undefined) ||
+                        isBaseUrlChanged(authMethod)
                     );
                 });
                 await awaitedForEach(
                     changed,
-                    async ({id, name, provider, authMethod, customProviderName}) => {
+                    async ({
+                        id,
+                        name,
+                        provider,
+                        authMethod,
+                        customProviderName,
+                        customProviderBaseUrl,
+                    }) => {
                         await transaction.knownAuthMethod.upsert({
                             where: {
                                 key: id,
@@ -362,10 +413,12 @@ export function createUsageStore(prismaClient: PrismaClient) {
                                 provider,
                                 authMethod,
                                 customProviderName: customProviderName || null,
+                                customProviderBaseUrl: customProviderBaseUrl || null,
                             },
                             update: {
                                 name,
                                 customProviderName: customProviderName || null,
+                                customProviderBaseUrl: customProviderBaseUrl || null,
                             },
                             select: {
                                 id: true,
@@ -373,8 +426,10 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         });
                     },
                 );
+                return changed.some(isBaseUrlChanged);
             });
             authMethods.forEach(({id}) => knownAuthMethodKeys.add(id));
+            return didBaseUrlChange;
         },
         async setHiddenAuthMethods(authMethodKeys: ReadonlyArray<string>) {
             const keys = [
@@ -428,12 +483,14 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     };
                 }),
             );
+            const customProviderBaseUrls = await readCustomProviderBaseUrls();
             await prismaClient.$transaction(
                 keyedRecords.map(({record, authMethodKey}) => {
                     const occurredAt = record.occurredAt ?? Date.now();
                     const price = findModelPriceChange({
                         history,
                         model: record.model,
+                        customProviderBaseUrl: customProviderBaseUrls.get(authMethodKey),
                         occurredAt,
                     })?.price;
                     const estimatedCost =
@@ -699,16 +756,19 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 by: [
                     'model',
                     'speed',
+                    'authMethodKey',
                 ],
                 where: {
                     costUsd: null,
                 },
             });
-            await awaitedForEach(models, async ({model, speed}) => {
+            const customProviderBaseUrls = await readCustomProviderBaseUrls();
+            await awaitedForEach(models, async ({model, speed, authMethodKey}) => {
                 await awaitedForEach(
                     listPricePeriods({
                         history,
                         model,
+                        customProviderBaseUrl: customProviderBaseUrls.get(authMethodKey),
                         speed: assertWrap.isEnumValue(speed, UsageSpeed),
                     }),
                     async ({startsAt, endsAt, price, speedMultiplier}) => {
@@ -724,6 +784,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                                 ),
                                 "isCostEstimated" = true
                             WHERE "costUsd" IS NULL AND "model" = ${model} AND "speed" = ${speed}
+                                AND "authMethodKey" = ${authMethodKey}
                                 AND "occurredAt" >= ${startsAt} AND "occurredAt" < ${endsAt}
                         `;
                     },
@@ -887,46 +948,49 @@ export function createUsageStore(prismaClient: PrismaClient) {
             );
         },
         async readUsage(sinceDay: string, history: Readonly<ModelPriceHistory>) {
-            const {authMethods, rows} = await prismaClient.$transaction(async (transaction) => {
-                const authMethods = await readAuthMethods(transaction);
-                return {
-                    authMethods,
-                    /**
-                     * One query for every breakdown, grouped by all of their columns, which the
-                     * covering index answers without reading any rows. Three narrower queries would
-                     * each read every row in range.
-                     */
-                    rows: await transaction.usageRecord.groupBy({
-                        by: [
-                            'day',
-                            'origin',
-                            'provider',
-                            'model',
-                            'speed',
-                            'authMethodKey',
-                            'repoPath',
-                            'folder',
-                            'threadId',
-                            'prUrl',
-                            'isPlanCovered',
-                        ],
-                        where: {
-                            day: {
-                                gte: sinceDay,
+            const {authMethods, customProviderBaseUrls, rows} = await prismaClient.$transaction(
+                async (transaction) => {
+                    const authMethods = await readAuthMethods(transaction);
+                    return {
+                        authMethods,
+                        customProviderBaseUrls: await readCustomProviderBaseUrls(transaction),
+                        /**
+                         * One query for every breakdown, grouped by all of their columns, which the
+                         * covering index answers without reading any rows. Three narrower queries
+                         * would each read every row in range.
+                         */
+                        rows: await transaction.usageRecord.groupBy({
+                            by: [
+                                'day',
+                                'origin',
+                                'provider',
+                                'model',
+                                'speed',
+                                'authMethodKey',
+                                'repoPath',
+                                'folder',
+                                'threadId',
+                                'prUrl',
+                                'isPlanCovered',
+                            ],
+                            where: {
+                                day: {
+                                    gte: sinceDay,
+                                },
+                                authMethodKey: {
+                                    notIn: authMethods
+                                        .filter((authMethod) => authMethod.isHidden)
+                                        .map((authMethod) => authMethod.key),
+                                },
                             },
-                            authMethodKey: {
-                                notIn: authMethods
-                                    .filter((authMethod) => authMethod.isHidden)
-                                    .map((authMethod) => authMethod.key),
+                            _max: {
+                                label: true,
                             },
-                        },
-                        _max: {
-                            label: true,
-                        },
-                        ...summedFields,
-                    }),
-                };
-            });
+                            ...summedFields,
+                        }),
+                    };
+                },
+            );
             function toGroupKey(row: (typeof rows)[number]) {
                 return {
                     origin: row.origin,
@@ -948,6 +1012,23 @@ export function createUsageStore(prismaClient: PrismaClient) {
                       })
                     : labels;
             }, new Map<string, {day: string; label: string}>());
+            /**
+             * The base URL a custom provider's model ran through, which picks its price. A model
+             * run through two custom providers shows the price of either one.
+             */
+            const modelBaseUrls = new Map(
+                rows.flatMap((row) => {
+                    const baseUrl = customProviderBaseUrls.get(row.authMethodKey);
+                    return baseUrl
+                        ? [
+                              [
+                                  `${row.provider}/${row.model}`,
+                                  baseUrl,
+                              ] as const,
+                          ]
+                        : [];
+                }),
+            );
             const modelPriceDays = new Map<number, ReturnType<typeof toLocalDay>>();
             return {
                 authMethods,
@@ -998,6 +1079,9 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         const priceChange = findModelPriceChange({
                             history,
                             model: key.model,
+                            customProviderBaseUrl: modelBaseUrls.get(
+                                `${key.provider}/${key.model}`,
+                            ),
                             occurredAt: Date.now(),
                         });
                         return {

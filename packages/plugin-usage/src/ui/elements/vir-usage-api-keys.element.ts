@@ -71,6 +71,7 @@ export const VirUsageApiKeys = defineAppElement<{
                 <section class="provider">
                     ${renderUsageCardHeader({
                         provider: apiKey.provider,
+                        logoDataUrl: apiKey.customProviderLogoDataUrl,
                         name: apiKey.label,
                         color: apiKey.color,
                         details: html`

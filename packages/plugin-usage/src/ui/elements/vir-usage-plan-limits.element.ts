@@ -68,6 +68,15 @@ export const usageCardStyles = css`
         align-items: center;
         gap: 8px;
 
+        & ${ViraIcon}, & .logo {
+            flex-shrink: 0;
+        }
+
+        & .logo {
+            width: 16px;
+            height: 16px;
+        }
+
         & h3 {
             margin: 0;
             font-size: 14px;
@@ -90,11 +99,14 @@ export const usageCardStyles = css`
 /** A card's provider logo and name, in the auth method's color, with `details` under the name. */
 export function renderUsageCardHeader({
     provider,
+    logoDataUrl,
     name,
     color,
     details,
 }: Readonly<{
     provider: UsageProvider;
+    /** A custom provider's logo, shown instead of the provider's. */
+    logoDataUrl: string | null | undefined;
     name: string;
     /** The color the user picked for the auth method in Agent Storm. Unset leaves the text color. */
     color: AuthMethodColor | null | undefined;
@@ -102,9 +114,15 @@ export function renderUsageCardHeader({
 }>) {
     return html`
         <div class="provider-header">
-            <${ViraIcon.assign({
-                icon: providerLogos[provider],
-            })}></${ViraIcon}>
+            ${logoDataUrl
+                ? html`
+                      <img class="logo" src=${logoDataUrl} alt="" />
+                  `
+                : html`
+                      <${ViraIcon.assign({
+                          icon: providerLogos[provider],
+                      })}></${ViraIcon}>
+                  `}
             <div>
                 <h3
                     style=${color
@@ -242,6 +260,7 @@ export const VirUsagePlanLimits = defineAppElement<{
                 >
                     ${renderUsageCardHeader({
                         provider: limits.provider,
+                        logoDataUrl: authMethod?.customProviderLogoDataUrl,
                         name: authMethod?.label || usageProviderLabels[limits.provider],
                         color: authMethod?.color,
                         details: html`

@@ -17,8 +17,17 @@ import {
     ViraIcon,
     viraThemeByKeys,
 } from 'vira';
-import {authMethodKinds, type AuthMethod} from '../../build-api.js';
-import {buildClient, listenToAuthMethods} from '../../util/build-client.js';
+import {
+    authMethodKinds,
+    type AuthMethod,
+    type CustomProvider,
+    type CustomProviderSummary,
+} from '../../build-api.js';
+import {
+    buildClient,
+    listenToAuthMethods,
+    listenToCustomProviders,
+} from '../../util/build-client.js';
 import {
     getAuthMethodColor,
     standaloneAuthMethodKinds,
@@ -37,6 +46,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
             /** Undefined until the list loads. */
             authMethods: undefined as ReadonlyArray<AuthMethod> | undefined,
             loadError: undefined as string | undefined,
+            customProviders: [] as ReadonlyArray<CustomProvider | CustomProviderSummary>,
             /** The method being edited, `true` while adding one, or undefined for neither. */
             editing: undefined as string | true | undefined,
             error: undefined as string | undefined,
@@ -56,6 +66,13 @@ export const VirAiChatAuthMethods = defineAppElement()({
                     onError(loadError) {
                         updateState({
                             loadError,
+                        });
+                    },
+                }),
+                listenToCustomProviders({
+                    onList({customProviders}) {
+                        updateState({
+                            customProviders,
                         });
                     },
                 }),
@@ -146,6 +163,9 @@ export const VirAiChatAuthMethods = defineAppElement()({
             <div class="card">
                 ${(state.authMethods || []).map((authMethod) => {
                     const kind = authMethodKinds[authMethod.kind];
+                    const logoDataUrl = state.customProviders.find(
+                        ({id}) => id === authMethod.customProviderId,
+                    )?.logoDataUrl;
                     return state.editing === authMethod.id
                         ? renderForm(authMethod)
                         : html`
@@ -158,9 +178,22 @@ export const VirAiChatAuthMethods = defineAppElement()({
                                               gap: 8px;
                                           `}
                                       >
-                                          <${ViraIcon.assign({
-                                              icon: providerIcons[kind.provider],
-                                          })}></${ViraIcon}>
+                                          ${logoDataUrl
+                                              ? html`
+                                                    <img
+                                                        src=${logoDataUrl}
+                                                        alt=""
+                                                        style=${css`
+                                                            width: 16px;
+                                                            height: 16px;
+                                                        `}
+                                                    />
+                                                `
+                                              : html`
+                                                    <${ViraIcon.assign({
+                                                        icon: providerIcons[kind.provider],
+                                                    })}></${ViraIcon}>
+                                                `}
                                           <span
                                               style=${authMethod.color
                                                   ? css`

@@ -1,7 +1,12 @@
 // cspell:word ultrafast
 
 import {assertWrap, check} from '@augment-vir/assert';
-import {getObjectTypedEntries, mapObjectValues, typedObjectFromEntries} from '@augment-vir/common';
+import {
+    getObjectTypedEntries,
+    getObjectTypedKeys,
+    mapObjectValues,
+    typedObjectFromEntries,
+} from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {readFile} from 'node:fs/promises';
@@ -116,16 +121,41 @@ export function parseModelPrices(list: unknown): ModelPrices {
 
 /**
  * Finds `model`'s price changes under the names providers report it by, which can carry a
- * context-window suffix such as `[1m]` or a release date the list leaves off.
+ * context-window suffix such as `[1m]` or a release date the list leaves off. The list prices a
+ * model each host serves under the host's own prefix, such as `together_ai/` for `api.together.ai`,
+ * and hosts charge different prices for the same model. So a custom provider's model takes its
+ * host's price first.
  */
-function findModelPriceChanges(history: ModelPriceHistory, model: string) {
+function findModelPriceChanges({
+    history,
+    model,
+    customProviderBaseUrl,
+}: Readonly<{
+    history: ModelPriceHistory;
+    model: string;
+    customProviderBaseUrl: string | undefined;
+}>) {
     const withoutSuffix =
         model.endsWith(']') && model.includes('[') ? model.slice(0, model.lastIndexOf('[')) : model;
     const withoutDate = withoutSuffix.replace(/-\d{8}$/, '');
-    return [
+    const names = [
         model,
         withoutSuffix,
         withoutDate,
+    ];
+    const hostName = customProviderBaseUrl
+        ? URL.parse(customProviderBaseUrl)?.hostname.split('.').at(-2)
+        : undefined;
+    const hostPrefixes = hostName
+        ? new Set(
+              getObjectTypedKeys(history)
+                  .map((name) => name.split('/')[0] || '')
+                  .filter((prefix) => prefix.split(/[_-]/)[0] === hostName),
+          )
+        : new Set<string>();
+    return [
+        ...[...hostPrefixes].flatMap((prefix) => names.map((name) => `${prefix}/${name}`)),
+        ...names,
     ]
         .map((name) => history[name])
         .find(check.isDefined);
@@ -133,15 +163,14 @@ function findModelPriceChanges(history: ModelPriceHistory, model: string) {
 
 /** The price change in effect for `model` at `occurredAt` (epoch milliseconds). */
 export function findModelPriceChange({
-    history,
-    model,
     occurredAt,
-}: Readonly<{
-    history: ModelPriceHistory;
-    model: string;
-    occurredAt: number;
-}>) {
-    const changes = findModelPriceChanges(history, model);
+    ...params
+}: Readonly<
+    Parameters<typeof findModelPriceChanges>[0] & {
+        occurredAt: number;
+    }
+>) {
+    const changes = findModelPriceChanges(params);
     return changes?.findLast((change) => change.effectiveAt <= occurredAt) ?? changes?.[0];
 }
 
@@ -225,15 +254,14 @@ export const speedPriceChangesAt = ultrafastLaunchPrice.endsAt;
  * while `model` has no known price.
  */
 export function listPricePeriods({
-    history,
-    model,
     speed,
-}: Readonly<{
-    history: ModelPriceHistory;
-    model: string;
-    speed: UsageSpeed;
-}>) {
-    const changes = findModelPriceChanges(history, model);
+    ...params
+}: Readonly<
+    Parameters<typeof findModelPriceChanges>[0] & {
+        speed: UsageSpeed;
+    }
+>) {
+    const changes = findModelPriceChanges(params);
     if (!changes) {
         return [];
     }
@@ -241,7 +269,7 @@ export function listPricePeriods({
         0,
         ...changes.map((change) => change.effectiveAt),
         ...(ultrafastLaunchPrice.appliesTo({
-            model,
+            model: params.model,
             speed,
         })
             ? [speedPriceChangesAt]
@@ -258,13 +286,12 @@ export function listPricePeriods({
             endsAt: assertWrap.isDefined(boundaries[index + 1]),
             price: assertWrap.isDefined(
                 findModelPriceChange({
-                    history,
-                    model,
+                    ...params,
                     occurredAt: startsAt,
                 })?.price,
             ),
             speedMultiplier: findSpeedPriceMultiplier({
-                model,
+                model: params.model,
                 speed,
                 occurredAt: startsAt,
             }),

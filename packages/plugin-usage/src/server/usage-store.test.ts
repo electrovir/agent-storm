@@ -1,4 +1,4 @@
-// cspell:word ultrafast
+// cspell:word kimi moonshotai ultrafast
 
 import {ThreadOrigin} from '@agent-storm/common';
 import {assert, assertWrap} from '@augment-vir/assert';
@@ -360,6 +360,7 @@ describe('estimateMissingCosts', () => {
                                 findModelPriceChange({
                                     history: prices,
                                     model: baseRecord.model,
+                                    customProviderBaseUrl: undefined,
                                     occurredAt,
                                 })?.price,
                             ),
@@ -367,6 +368,80 @@ describe('estimateMissingCosts', () => {
                         isCostEstimated: true,
                     };
                 }),
+            );
+        });
+    });
+});
+
+describe('custom provider pricing', () => {
+    it("prices a custom provider's records at its host's price once its base URL syncs", async () => {
+        await withUsageStore(async ({store, prismaClient}) => {
+            const customRecord = {
+                ...baseRecord,
+                provider: UsageProvider.Custom,
+                model: 'moonshotai/Kimi-K3.1-Pro',
+                speed: UsageSpeed.Standard,
+                savedAuthMethodId: 'together-key',
+            };
+            const hostedPrices: ModelPriceHistory = {
+                [`together_ai/${customRecord.model}`]: assertWrap.isDefined(prices['gpt-6.2-test']),
+            };
+            await store.recordUsages(
+                [
+                    {
+                        ...customRecord,
+                        dedupeKey: 'before-sync',
+                    },
+                ],
+                hostedPrices,
+            );
+            const isBaseUrlNew = await store.syncSavedAuthMethods([
+                {
+                    id: customRecord.savedAuthMethodId,
+                    name: 'Together key',
+                    provider: UsageProvider.Custom,
+                    authMethod: UsageAuthMethod.ApiKey,
+                    customProviderName: 'Together AI',
+                    customProviderBaseUrl: 'https://api.together.ai/v1',
+                },
+            ]);
+            await store.estimateMissingCosts(hostedPrices);
+            await store.recordUsages(
+                [
+                    {
+                        ...customRecord,
+                        dedupeKey: 'after-sync',
+                    },
+                ],
+                hostedPrices,
+            );
+
+            assert.deepEquals(
+                {
+                    isBaseUrlNew,
+                    records: await prismaClient.usageRecord.findMany({
+                        select: {
+                            dedupeKey: true,
+                            costUsd: true,
+                        },
+                        orderBy: {
+                            dedupeKey: 'asc',
+                        },
+                    }),
+                },
+                {
+                    isBaseUrlNew: true,
+                    records: [
+                        {
+                            dedupeKey: 'after-sync',
+                            costUsd: 4321,
+                        },
+                        {
+                            dedupeKey: 'before-sync',
+                            costUsd: 4321,
+                        },
+                    ],
+                },
             );
         });
     });

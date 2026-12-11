@@ -57,8 +57,9 @@ export type UsageServerExports = Readonly<{
      */
     notifyRateLimitsChanged(provider: UsageProvider): void;
     /**
-     * Names and colors Agent Storm's auth methods. A method missing from `authMethods` keeps its
-     * name for the usage it already spent, and its plan limits stop showing.
+     * Gives Agent Storm's auth methods their names, colors, and logos. A method missing from
+     * `authMethods` keeps its name for the usage it already spent, and its plan limits stop
+     * showing.
      */
     syncSavedAuthMethods(
         authMethods: ReadonlyArray<
@@ -70,7 +71,11 @@ export type UsageServerExports = Readonly<{
                 color?: AuthMethodColor | undefined;
                 /** The custom provider a `UsageProvider.Custom` auth method logs in to. */
                 customProviderName?: string | undefined;
+                /** The base URL of that custom provider's API. */
+                customProviderBaseUrl?: string | undefined;
                 customProviderColor?: AuthMethodColor | undefined;
+                /** That custom provider's logo, as a PNG data URL. */
+                customProviderLogoDataUrl?: string | undefined;
             }>
         >,
     ): Promise<void>;
