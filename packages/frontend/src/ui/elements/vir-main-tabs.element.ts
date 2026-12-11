@@ -19,7 +19,7 @@ import {
 import {check} from '@augment-vir/assert';
 import {
     filterMap,
-    getObjectTypedEntries,
+    getObjectTypedKeys,
     getObjectTypedValues,
     getOrSetFromMap,
 } from '@augment-vir/common';
@@ -85,13 +85,42 @@ const shownTabsByOrder = new WeakMap<
     Readonly<{
         enabledActivities: Readonly<UiLayout['enabledActivities']> | undefined;
         tabs: AppContext['activities'];
+        attentionTabIds: ReadonlyArray<string>;
     }>
 >();
+
+function readShownTabs(order: AppContext['activities'], context: Readonly<AppContext>) {
+    const enabledActivities = context.uiLayout.value.layout?.enabledActivities;
+    const cached = shownTabsByOrder.get(order);
+    if (cached && cached.enabledActivities === enabledActivities) {
+        return cached;
+    }
+    const tabs: AppContext['activities'][number][] = [];
+    const attentionTabIds: string[] = [];
+    order.forEach((tab) => {
+        if (!isActivityEnabled(context, tab)) {
+            return;
+        }
+        tabs.push(tab);
+        const attentionTabId = tab.findShownPaneAttentions ? tab.id : undefined;
+        if (check.isDefined(attentionTabId)) {
+            attentionTabIds.push(attentionTabId);
+        }
+    });
+    const shown = {
+        enabledActivities,
+        tabs,
+        attentionTabIds,
+    };
+    shownTabsByOrder.set(order, shown);
+    return shown;
+}
 
 const mainTabDisplaysByActivity = new WeakMap<
     AppContext['activities'][number],
     Readonly<{
-        labelText: string;
+        label: string;
+        count: number | undefined;
         isPending: boolean;
         tab: ViraTab;
     }>
@@ -111,72 +140,77 @@ function createMainTabPaths(activityId: string) {
 
 type SavedTabLayouts = Readonly<UiLayout['tabLayouts']>;
 type SavedPaneTabs = Readonly<SavedTabLayouts[string]['tabs']>;
-const paneAttentionIndexByList = new WeakMap<
+const paneAttentionReadersByList = new WeakMap<
     AppContext['panes'],
-    Readonly<{
-        panesById: ReadonlyMap<AnyPaneDefinition['id'], AnyPaneDefinition>;
-        sourcesByTabs: WeakMap<SavedPaneTabs, ReturnType<typeof collectTabAttentionSources>>;
-    }>
->();
-const attentionGroupsByLayout = new WeakMap<
-    SavedTabLayouts,
-    WeakMap<AppContext['panes'], ReturnType<typeof collectPaneAttentionGroups>>
+    ReturnType<typeof createPaneAttentionGroupReader>
 >();
 
-function collectTabAttentionSources(
-    tabs: SavedPaneTabs,
-    panesById: ReadonlyMap<AnyPaneDefinition['id'], AnyPaneDefinition>,
+function createTabAttentionSource(
+    tab: Readonly<SavedPaneTabs[string]>,
+    pane: Readonly<AnyPaneDefinition>,
 ) {
-    /** One pass that skips panes with no attention check, so no array of every tab is built. */
-    const sources = [];
-    for (const tab of getObjectTypedValues(tabs)) {
-        const pane = panesById.get(tab.kind);
-        if (pane?.findAttention) {
-            sources.push({
-                pane,
-                tabState: resolvePaneTabState({
-                    tabStateShape: pane.tabStateShape,
-                    tab,
-                }),
-            });
-        }
-    }
-    return sources;
+    return {
+        pane,
+        tabState: resolvePaneTabState({
+            tabStateShape: pane.tabStateShape,
+            tab,
+        }),
+    };
 }
 
-function collectPaneAttentionGroups({
-    tabLayouts,
-    panes,
-}: Readonly<{
-    tabLayouts: SavedTabLayouts;
-    panes: AppContext['panes'];
-}>) {
-    const layouts = getObjectTypedEntries(tabLayouts);
-    if (!layouts.length) {
-        return [];
+function createPaneAttentionGroupReader(panes: AppContext['panes']) {
+    if (!panes.some((pane) => 'findAttention' in pane)) {
+        return undefined;
     }
-    const index = getOrSetFromMap(paneAttentionIndexByList, panes, () => {
-        return {
-            panesById: indexContributionsById(panes),
-            sourcesByTabs: new WeakMap(),
-        };
-    });
-    const groups = [];
-    for (const [
-        key,
-        layout,
-    ] of layouts) {
-        const sources = getOrSetFromMap(index.sourcesByTabs, layout.tabs, () => {
-            return collectTabAttentionSources(layout.tabs, index.panesById);
-        });
-        if (sources.length) {
-            groups.push({
-                scope: parsePaneGroupKey(key).scope,
-                sources,
+    const sourcesByTab = new WeakMap<
+        Readonly<SavedPaneTabs[string]>,
+        ReturnType<typeof createTabAttentionSource> | undefined
+    >();
+    const sourcesByTabs = new WeakMap<
+        SavedPaneTabs,
+        ReturnType<typeof collectTabAttentionSources>
+    >();
+    let panesById: ReadonlyMap<AnyPaneDefinition['id'], AnyPaneDefinition> | undefined;
+
+    function collectTabAttentionSources(tabs: SavedPaneTabs) {
+        const sources = [];
+        for (const tab of getObjectTypedValues(tabs)) {
+            const source = getOrSetFromMap(sourcesByTab, tab, () => {
+                panesById ??= indexContributionsById(panes);
+                const pane = panesById.get(tab.kind);
+                return pane?.findAttention ? createTabAttentionSource(tab, pane) : undefined;
             });
+            if (source) {
+                sources.push(source);
+            }
         }
+        return sources;
     }
-    return groups;
+
+    function collectGroups(tabLayouts: SavedTabLayouts) {
+        const groups = [];
+        for (const key of getObjectTypedKeys(tabLayouts)) {
+            const tabs = tabLayouts[key]?.tabs;
+            if (!tabs) {
+                continue;
+            }
+            const sources = getOrSetFromMap(sourcesByTabs, tabs, () => {
+                return collectTabAttentionSources(tabs);
+            });
+            if (sources.length) {
+                groups.push({
+                    scope: parsePaneGroupKey(key).scope,
+                    sources,
+                });
+            }
+        }
+        return groups;
+    }
+
+    const groupsByLayout = new WeakMap<SavedTabLayouts, ReturnType<typeof collectGroups>>();
+    return (tabLayouts: SavedTabLayouts) => {
+        return getOrSetFromMap(groupsByLayout, tabLayouts, () => collectGroups(tabLayouts));
+    };
 }
 
 function groupPaneAttentionScopes(context: AppContext) {
@@ -184,17 +218,13 @@ function groupPaneAttentionScopes(context: AppContext) {
     if (!tabLayouts) {
         return undefined;
     }
-    const groupsByPaneList = getOrSetFromMap(
-        attentionGroupsByLayout,
-        tabLayouts,
-        () => new WeakMap(),
-    );
-    const groups = getOrSetFromMap(groupsByPaneList, context.panes, () => {
-        return collectPaneAttentionGroups({
-            tabLayouts,
-            panes: context.panes,
-        });
+    const readGroups = getOrSetFromMap(paneAttentionReadersByList, context.panes, () => {
+        return createPaneAttentionGroupReader(context.panes);
     });
+    if (!readGroups) {
+        return undefined;
+    }
+    const groups = readGroups(tabLayouts);
     /** Stays undefined while no pane reports attention, so most renders allocate no sets. */
     let scopesByAttention:
         | Partial<Record<PaneAttention, Set<(typeof groups)[number]['scope']>>>
@@ -217,12 +247,17 @@ function groupPaneAttentionScopes(context: AppContext) {
     }
     return filterMap(
         paneAttentionPriority,
-        (attention) => {
+        (attention, index) => {
             const scopes = scopesByAttention[attention];
             return (
                 scopes && {
                     attention,
                     scopes,
+                    laterScopes: filterMap(
+                        paneAttentionPriority.slice(index + 1),
+                        (laterAttention) => scopesByAttention[laterAttention],
+                        check.isDefined,
+                    ),
                 }
             );
         },
@@ -237,19 +272,21 @@ function findTabAttention(
     if (!paneAttentionScopes || !tab.findShownPaneAttentions) {
         return undefined;
     }
-    const shownAttentionsByScope =
-        paneAttentionScopes.length > 1
-            ? new Map<string | undefined, ReadonlyArray<PaneAttention>>()
-            : undefined;
-    for (const {attention, scopes} of paneAttentionScopes) {
+    let shownAttentionsByScope: Map<string | undefined, ReadonlyArray<PaneAttention>> | undefined;
+    for (const {attention, scopes, laterScopes} of paneAttentionScopes) {
         for (const scope of scopes) {
             const cached = shownAttentionsByScope?.get(scope);
             const shownAttentions = cached ?? tab.findShownPaneAttentions(scope);
             if (shownAttentions.includes(attention)) {
                 return attention;
             }
-            if (!cached) {
-                shownAttentionsByScope?.set(scope, shownAttentions);
+            if (
+                !cached &&
+                laterScopes.length &&
+                laterScopes.some((candidate) => candidate.has(scope))
+            ) {
+                shownAttentionsByScope ??= new Map();
+                shownAttentionsByScope.set(scope, shownAttentions);
             }
         }
     }
@@ -340,24 +377,11 @@ export const VirMainTabs = defineAppElement<{
         }
         const layout = context.uiLayout.value.layout;
         const order = orderMainTabs(layout?.mainTabOrder, context.activities);
-        const enabledActivities = layout?.enabledActivities;
-        const cachedShownTabs = shownTabsByOrder.get(order);
-        const shownTabs =
-            cachedShownTabs && cachedShownTabs.enabledActivities === enabledActivities
-                ? cachedShownTabs.tabs
-                : order.filter((tab) => isActivityEnabled(context, tab));
-        if (shownTabs !== cachedShownTabs?.tabs) {
-            shownTabsByOrder.set(order, {
-                enabledActivities,
-                tabs: shownTabs,
-            });
-        }
+        const {tabs: shownTabs, attentionTabIds, enabledActivities} = readShownTabs(order, context);
         const pendingActivityIds = getPendingActivityIdSet(
             context.plugins.value.pendingActivityIds,
         );
-        const paneAttentionScopes = shownTabs.some((tab) => {
-            return !!tab.findShownPaneAttentions && !pendingActivityIds.has(tab.id);
-        })
+        const paneAttentionScopes = attentionTabIds.some((id) => !pendingActivityIds.has(id))
             ? groupPaneAttentionScopes(context)
             : undefined;
         function renderVisibilityMenu() {
@@ -383,29 +407,24 @@ export const VirMainTabs = defineAppElement<{
             );
         }
 
+        function readRestoredSubPaths(tabId: string) {
+            const tab = findActivityById(host.instanceInputs.context.activities, tabId);
+            return tab?.findRestoredSubPaths?.({
+                context: host.instanceInputs.context,
+                state: host.instanceInputs.context.activityStates[tabId],
+            });
+        }
+
         /** A main tab returns to what it last had selected. */
-        function toTargetRoute(route: Readonly<Partial<FullSpaRoute>>) {
-            const tabId = route.paths?.[0] || inputs.activityId;
-            const tab = findActivityById(context.activities, tabId);
+        function toTargetRoute(tabId: string | undefined) {
+            const targetId = tabId || host.instanceInputs.activityId;
             return {
                 paths: [
-                    tabId,
-                    ...(tab?.findRestoredSubPaths?.({
-                        context,
-                        state: context.activityStates[tabId],
-                    }) || []),
+                    targetId,
+                    ...(readRestoredSubPaths(targetId) || []),
                 ],
             };
         }
-
-        const mainTabRouter: (typeof ViraTabs.InputsType)['router'] = {
-            createRouteUrl(route) {
-                return router.createRouteUrl(toTargetRoute(route));
-            },
-            setRouteOnDirectNavigation(route, event) {
-                return router.setRouteOnDirectNavigation(toTargetRoute(route), event);
-            },
-        };
 
         function onPointerDown(event: PointerEvent) {
             const elements = listInlineTabElements(host.shadowRoot.querySelector(ViraTabs.tagName));
@@ -420,62 +439,88 @@ export const VirMainTabs = defineAppElement<{
             }
             const dropTargets = elements.toSpliced(draggedIndex, 1);
             const dropLine = host.shadowRoot.querySelector<HTMLDivElement>('.drop-line');
-            function findInsertIndex({clientX, clientY}: Readonly<PointerEvent>) {
+            const dropPreview: {position: number; frameId: number | undefined} = {
+                position: 0,
+                frameId: undefined,
+            };
+
+            function findInsertIndex(position: number) {
                 return countElementsBefore({
                     elements: dropTargets,
-                    position: isVertical ? clientY : clientX,
+                    position,
                     isVertical,
                 });
+            }
+
+            function drawDropPreview(line: HTMLDivElement) {
+                const insertIndex = findInsertIndex(dropPreview.position);
+                const hostRect = host.getBoundingClientRect();
+                const edge =
+                    dropTargets[insertIndex]?.getBoundingClientRect()[
+                        isVertical ? 'top' : 'left'
+                    ] ??
+                    dropTargets[insertIndex - 1]?.getBoundingClientRect()[
+                        isVertical ? 'bottom' : 'right'
+                    ] ??
+                    0;
+                Object.assign(
+                    line.style,
+                    isVertical
+                        ? {
+                              left: '0px',
+                              top: `${edge - hostRect.top - dropLineThicknessPx / 2}px`,
+                              width: `${hostRect.width}px`,
+                              height: `${dropLineThicknessPx}px`,
+                          }
+                        : {
+                              left: `${edge - hostRect.left - dropLineThicknessPx / 2}px`,
+                              top: '0px',
+                              width: `${dropLineThicknessPx}px`,
+                              height: `${hostRect.height}px`,
+                          },
+                );
+                line.hidden = false;
             }
 
             trackPointerDrag({
                 event,
                 captureElement: host,
                 onStart() {},
-                onMove(moveEvent) {
-                    if (!dropLine) {
-                        return;
+                onMove({clientX, clientY}) {
+                    if (dropLine) {
+                        dropPreview.position = isVertical ? clientY : clientX;
+                        dropPreview.frameId ??= requestAnimationFrame(() => {
+                            dropPreview.frameId = undefined;
+                            drawDropPreview(dropLine);
+                        });
                     }
-                    const insertIndex = findInsertIndex(moveEvent);
-                    const hostRect = host.getBoundingClientRect();
-                    const edge =
-                        dropTargets[insertIndex]?.getBoundingClientRect()[
-                            isVertical ? 'top' : 'left'
-                        ] ??
-                        dropTargets[insertIndex - 1]?.getBoundingClientRect()[
-                            isVertical ? 'bottom' : 'right'
-                        ] ??
-                        0;
-                    Object.assign(
-                        dropLine.style,
-                        isVertical
-                            ? {
-                                  left: '0px',
-                                  top: `${edge - hostRect.top - dropLineThicknessPx / 2}px`,
-                                  width: `${hostRect.width}px`,
-                                  height: `${dropLineThicknessPx}px`,
-                              }
-                            : {
-                                  left: `${edge - hostRect.left - dropLineThicknessPx / 2}px`,
-                                  top: '0px',
-                                  width: `${dropLineThicknessPx}px`,
-                                  height: `${hostRect.height}px`,
-                              },
-                    );
-                    dropLine.hidden = false;
                 },
                 onEnd(endEvent) {
+                    if (dropPreview.frameId != undefined) {
+                        cancelAnimationFrame(dropPreview.frameId);
+                    }
                     if (dropLine) {
                         dropLine.hidden = true;
                     }
                     if (!endEvent) {
                         return;
                     }
-                    const insertIndex = findInsertIndex(endEvent);
-                    const reorderedIds = shownTabs
-                        .filter((tab) => tab !== draggedTab)
-                        .toSpliced(insertIndex, 0, draggedTab)
-                        .map((tab) => tab.id);
+                    const insertIndex = findInsertIndex(
+                        isVertical ? endEvent.clientY : endEvent.clientX,
+                    );
+                    const reorderedIds: string[] = [];
+                    shownTabs.forEach((tab) => {
+                        if (tab === draggedTab) {
+                            return;
+                        }
+                        if (reorderedIds.length === insertIndex) {
+                            reorderedIds.push(draggedTab.id);
+                        }
+                        reorderedIds.push(tab.id);
+                    });
+                    if (reorderedIds.length <= insertIndex) {
+                        reorderedIds.push(draggedTab.id);
+                    }
                     /** Hidden tabs keep their saved order after the shown ones. */
                     if (shownTabs.length < order.length) {
                         const shownTabSet = new Set(shownTabs);
@@ -491,6 +536,70 @@ export const VirMainTabs = defineAppElement<{
                 },
             });
         }
+
+        const tabDisplays = shownTabs.map((tab): ViraTab => {
+            const count = tab.findCount?.({
+                context,
+                state: context.activityStates[tab.id],
+            });
+            const isPending = pendingActivityIds.has(tab.id);
+            const label = tab.label;
+            const attention = isPending ? undefined : findTabAttention(tab, paneAttentionScopes);
+            const icon = isPending ? pendingActivityIcon : attention && attentionIcons[attention];
+            const cached = mainTabDisplaysByActivity.get(tab);
+            if (
+                cached?.label === label &&
+                Object.is(cached.count, count) &&
+                cached.tab.icon === icon &&
+                cached.isPending === isPending
+            ) {
+                return cached.tab;
+            }
+            const labelText = count == undefined ? label : `${label} (${count})`;
+            const tabDisplay = {
+                label: isPending
+                    ? html`
+                          <span
+                              style=${css`
+                                  opacity: 0.6;
+                              `}
+                          >
+                              ${labelText}
+                          </span>
+                      `
+                    : labelText,
+                icon,
+                paths: cached?.tab.paths ?? createMainTabPaths(tab.id),
+            } satisfies ViraTab;
+            mainTabDisplaysByActivity.set(tab, {
+                label,
+                count,
+                isPending,
+                tab: tabDisplay,
+            });
+            return tabDisplay;
+        });
+        const tabStripDependencies: unknown[] = [];
+        tabDisplays.forEach((display) => {
+            const tabId = display.paths.fullPaths[0];
+            const destinationPaths = tabId
+                ? readRestoredSubPaths(tabId)
+                : toTargetRoute(tabId).paths;
+            /** Lit compares a flat list, so include the length to keep each tab's paths distinct. */
+            tabStripDependencies.push(display, destinationPaths?.length ?? 0);
+            if (destinationPaths) {
+                for (const path of destinationPaths) {
+                    tabStripDependencies.push(path);
+                }
+            }
+        });
+        tabStripDependencies.push(
+            router.createRouteUrl({
+                paths: [],
+            }).url,
+            currentRoute,
+            isVertical,
+        );
 
         return html`
             ${isVertical ? brandMark : nothing}
@@ -515,62 +624,33 @@ export const VirMainTabs = defineAppElement<{
                         }
                     })}
                 >
-                    <${ViraTabs.assign({
-                        tabs: shownTabs.map((tab): ViraTab => {
-                            const count = tab.findCount?.({
-                                context,
-                                state: context.activityStates[tab.id],
-                            });
-                            const isPending = pendingActivityIds.has(tab.id);
-                            const label =
-                                count == undefined ? tab.label : `${tab.label} (${count})`;
-                            const attention = isPending
-                                ? undefined
-                                : findTabAttention(tab, paneAttentionScopes);
-                            const icon = isPending
-                                ? pendingActivityIcon
-                                : attention && attentionIcons[attention];
-                            const cached = mainTabDisplaysByActivity.get(tab);
-                            if (
-                                cached?.labelText === label &&
-                                cached.tab.icon === icon &&
-                                cached.isPending === isPending
-                            ) {
-                                return cached.tab;
-                            }
-                            const tabDisplay = {
-                                label: isPending
-                                    ? html`
-                                          <span
-                                              style=${css`
-                                                  opacity: 0.6;
-                                              `}
-                                          >
-                                              ${label}
-                                          </span>
-                                      `
-                                    : label,
-                                icon,
-                                paths: cached?.tab.paths ?? createMainTabPaths(tab.id),
-                            } satisfies ViraTab;
-                            mainTabDisplaysByActivity.set(tab, {
-                                labelText: label,
-                                isPending,
-                                tab: tabDisplay,
-                            });
-                            return tabDisplay;
-                        }),
-                        router: mainTabRouter,
-                        currentRoute,
-                        barDirection: isVertical
-                            ? ViraTabsBarDirection.Right
-                            : ViraTabsBarDirection.Bottom,
-                        color: ViraThemeColorName.blue,
-                        shouldFillWidth: !isVertical,
-                        shouldRotateLabels: isVertical,
+                    ${guard(tabStripDependencies, () => {
+                        return html`
+                            <${ViraTabs.assign({
+                                tabs: tabDisplays,
+                                router: {
+                                    createRouteUrl({paths}) {
+                                        return router.createRouteUrl(toTargetRoute(paths?.[0]));
+                                    },
+                                    setRouteOnDirectNavigation({paths}, event) {
+                                        return router.setRouteOnDirectNavigation(
+                                            toTargetRoute(paths?.[0]),
+                                            event,
+                                        );
+                                    },
+                                },
+                                currentRoute,
+                                barDirection: isVertical
+                                    ? ViraTabsBarDirection.Right
+                                    : ViraTabsBarDirection.Bottom,
+                                color: ViraThemeColorName.blue,
+                                shouldFillWidth: !isVertical,
+                                shouldRotateLabels: isVertical,
+                            })}
+                                slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
+                            ></${ViraTabs}>
+                        `;
                     })}
-                        slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
-                    ></${ViraTabs}>
                     ${state.isVisibilityMenuOpen
                         ? guard(
                               [

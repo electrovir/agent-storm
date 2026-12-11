@@ -17,6 +17,24 @@ export function getPendingActivityIdSet(pendingActivityIds: ReadonlyArray<string
         : emptyPendingActivityIds;
 }
 
+/** One pass that stops at the second enabled activity, so it skips a `findLastIndex` scan. */
+function findOnlyEnabledIndex<Activity>(
+    activities: ReadonlyArray<Activity>,
+    isEnabled: (activity: Activity) => boolean,
+) {
+    let onlyEnabledIndex = -1;
+    const hasMultiple = activities.some((activity, index) => {
+        if (!isEnabled(activity)) {
+            return false;
+        } else if (onlyEnabledIndex >= 0) {
+            return true;
+        }
+        onlyEnabledIndex = index;
+        return false;
+    });
+    return hasMultiple ? -1 : onlyEnabledIndex;
+}
+
 /**
  * Each of `activities` that the user can show or hide, in the given order. A pending plugin's
  * activities are stand-ins, so they are left out. `isLastEnabled` marks the only one still shown,
@@ -43,11 +61,11 @@ export function listActivityToggles({
         },
         check.isDefined,
     );
-    const firstEnabledIndex = toggles.findIndex((toggle) => toggle.isEnabled);
-    const firstEnabled = toggles[firstEnabledIndex];
-    return firstEnabled && firstEnabledIndex === toggles.findLastIndex((toggle) => toggle.isEnabled)
-        ? toggles.with(firstEnabledIndex, {
-              ...firstEnabled,
+    const onlyEnabledIndex = findOnlyEnabledIndex(toggles, (toggle) => toggle.isEnabled);
+    const onlyEnabled = toggles[onlyEnabledIndex];
+    return onlyEnabled
+        ? toggles.with(onlyEnabledIndex, {
+              ...onlyEnabled,
               isLastEnabled: true,
           })
         : toggles;
@@ -63,14 +81,17 @@ export function setActivityEnabled({
     activity: Readonly<Pick<AnyActivityDefinition, 'id'>>;
     isEnabled: boolean;
 }>) {
-    if (
-        !isEnabled &&
-        listActivityToggles({
-            context,
-            activities: context.plugins.value.contributions.activities,
-        }).some((toggle) => toggle.isLastEnabled && toggle.activity.id === activity.id)
-    ) {
-        return;
+    if (!isEnabled) {
+        const activities = context.plugins.value.contributions.activities;
+        const pendingActivityIds = getPendingActivityIdSet(
+            context.plugins.value.pendingActivityIds,
+        );
+        const onlyEnabledIndex = findOnlyEnabledIndex(activities, (candidate) => {
+            return !pendingActivityIds.has(candidate.id) && isActivityEnabled(context, candidate);
+        });
+        if (activities[onlyEnabledIndex]?.id === activity.id) {
+            return;
+        }
     }
     context.uiLayout.setActivityBar({
         enabledActivities: {

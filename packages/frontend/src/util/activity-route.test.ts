@@ -93,6 +93,48 @@ function findRedirect(
 }
 
 describe(resolveActivityRoute.name, () => {
+    it('reuses the subpaths until the route segments change', () => {
+        const context = createContext({
+            enabledActivities: {},
+            arePluginsLoading: false,
+        });
+        const paths = [
+            'first',
+            'original',
+            'detail',
+        ];
+        const routeInput = {
+            paths,
+            context,
+        };
+        const original = resolveActivityRoute(routeInput);
+        assert.strictEquals(resolveActivityRoute(routeInput).subPaths, original.subPaths);
+
+        paths[1] = 'updated';
+        const updated = resolveActivityRoute(routeInput);
+        paths.pop();
+        const shortened = resolveActivityRoute(routeInput);
+
+        assert.deepEquals(
+            [
+                original.subPaths,
+                updated.subPaths,
+                shortened.subPaths,
+            ],
+            [
+                [
+                    'original',
+                    'detail',
+                ],
+                [
+                    'updated',
+                    'detail',
+                ],
+                ['updated'],
+            ],
+        );
+    });
+
     it('replaces segments that cannot be valid with the redirect', () => {
         assert.deepEquals(
             findRedirect([

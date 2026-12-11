@@ -78,6 +78,16 @@ export const notificationShape = defineShape({
 
 export type AppNotification = typeof notificationShape.runtimeType;
 
+export function doNotificationRoutesMatch({
+    paths,
+    otherPaths,
+}: Readonly<{paths: ReadonlyArray<string>; otherPaths: ReadonlyArray<string>}>) {
+    return (
+        paths.length === otherPaths.length &&
+        paths.every((path, index) => path === otherPaths[index])
+    );
+}
+
 /**
  * Whether a window on `route` shows what a notification that opens `paths` is about. A
  * notification's route can end by repeating the segment before it, such as a Build thread's id to

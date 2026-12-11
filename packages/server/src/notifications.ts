@@ -1,4 +1,5 @@
 import {
+    doNotificationRoutesMatch,
     isInAudience,
     isNotificationEnabled,
     isNotificationRouteShown,
@@ -145,16 +146,6 @@ function sendSocketMessage(socket: NotificationSocket, message: Readonly<Notific
     }
 }
 
-function routesMatch({
-    paths,
-    otherPaths,
-}: Readonly<{paths: ReadonlyArray<string>; otherPaths: ReadonlyArray<string>}>) {
-    return (
-        paths.length === otherPaths.length &&
-        paths.every((path, index) => path === otherPaths[index])
-    );
-}
-
 /** Shows `user`'s saved persistent toasts in the window that just connected with `socket`. */
 export async function sendSavedNotifications({
     socket,
@@ -177,7 +168,7 @@ export async function sendSavedNotifications({
                 pending.some((message) => {
                     return 'id' in message
                         ? message.id === notification.id ||
-                              routesMatch({
+                              doNotificationRoutesMatch({
                                   paths: message.paths,
                                   otherPaths: notification.paths,
                               })
@@ -247,7 +238,7 @@ export async function rescindNotifications({
             .filter((notification) => {
                 return (
                     notification.typeId === type.id &&
-                    routesMatch({
+                    doNotificationRoutesMatch({
                         paths: notification.paths,
                         otherPaths: paths,
                     })
@@ -473,7 +464,7 @@ export async function sendNotification({
             const retained = (state.notifications || []).filter((saved) => {
                 return !(
                     saved.audience?.ownerUserId === audience?.ownerUserId &&
-                    routesMatch({
+                    doNotificationRoutesMatch({
                         paths: saved.paths,
                         otherPaths: notification.paths,
                     })

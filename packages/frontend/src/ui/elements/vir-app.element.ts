@@ -1,4 +1,8 @@
-import {isNotificationRouteShown, type AppNotification} from '@agent-storm/common';
+import {
+    doNotificationRoutesMatch,
+    isNotificationRouteShown,
+    type AppNotification,
+} from '@agent-storm/common';
 import {
     applyThemeMode,
     applyTypography,
@@ -18,16 +22,18 @@ import {
     ScreenSize,
     SettingsSection,
     VirBook,
+    type ActivityRoute,
+    type AnyActivityDefinition,
     type AppContext,
+    type NavigateOptions,
     type SettingsTarget,
 } from '@agent-storm/core/frontend';
-import {check} from '@augment-vir/assert';
 import {wait} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
-import {css, guard, html, listen, nothing, Observable, repeat} from 'element-vir';
+import {css, html, listen, nothing, Observable, repeat} from 'element-vir';
 import {themeDefaultKey} from 'theme-vir';
 import {viraTheme, ViraThemeClient} from 'vira';
-import {resolveActivityRoute} from '../../util/activity-route.js';
+import {emptyActivitySubPaths, resolveActivityRoute} from '../../util/activity-route.js';
 import {startInAppNotifications} from '../../util/in-app-notifications.js';
 import {closePushNotifications, startPushNotifications} from '../../util/push-notifications.js';
 import {bookRouteBase, router} from '../../util/router.js';
@@ -44,6 +50,70 @@ installClientErrorLog();
 installChunkErrorReload();
 installClientPerfLog();
 startUserInputReports();
+
+const windowRoutesByActivity = new WeakMap<Readonly<AnyActivityDefinition>, ActivityRoute>();
+const shownActivitiesByHost = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        activities: AppContext['activities'];
+        shown: Set<AnyActivityDefinition>;
+    }>
+>();
+
+function readShownActivities(host: HTMLElement, activities: AppContext['activities']) {
+    const cached = shownActivitiesByHost.get(host);
+    if (cached?.activities === activities) {
+        return cached.shown;
+    }
+    const shown = new Set<AnyActivityDefinition>();
+    if (cached?.shown.size) {
+        activities.forEach((activity) => {
+            if (cached.shown.has(activity)) {
+                shown.add(activity);
+            }
+        });
+    }
+    shownActivitiesByHost.set(host, {
+        activities,
+        shown,
+    });
+    return shown;
+}
+
+function navigateWindow(paths: ReadonlyArray<string>, options?: Readonly<NavigateOptions>) {
+    router.setRoute(
+        {
+            paths,
+        },
+        {
+            replace: options?.replace,
+        },
+    );
+}
+
+function readWindowActivityRoute(
+    activity: Readonly<AnyActivityDefinition>,
+    subPaths: ReadonlyArray<string>,
+) {
+    const cached = windowRoutesByActivity.get(activity);
+    if (cached?.subPaths === subPaths) {
+        return cached;
+    }
+    const route = {
+        subPaths,
+        navigate(paths, options) {
+            navigateWindow(
+                [
+                    activity.id,
+                    ...paths,
+                ],
+                options,
+            );
+        },
+    } satisfies ActivityRoute;
+    windowRoutesByActivity.set(activity, route);
+    return route;
+}
 
 function dismissNotifications(
     notifications: Observable<ReadonlyArray<AppNotification>>,
@@ -179,7 +249,12 @@ export const VirApp = defineAppElement()({
             async onNotification(notification) {
                 state.notifications.setValue([
                     ...state.notifications.value
-                        .filter((existing) => !check.jsonEquals(existing.paths, notification.paths))
+                        .filter((existing) => {
+                            return !doNotificationRoutesMatch({
+                                paths: existing.paths,
+                                otherPaths: notification.paths,
+                            });
+                        })
                         .slice(-4),
                     notification,
                 ]);
@@ -248,15 +323,17 @@ export const VirApp = defineAppElement()({
             ],
         });
     },
-    cleanup({state}) {
+    cleanup({state, host}) {
+        shownActivitiesByHost.delete(host);
         state.disposers.forEach((dispose) => dispose());
         state.folderData.destroy();
         state.uiLayout.destroy();
         state.plugins.destroy();
         state.hourCycle.destroy();
     },
-    render({state}) {
+    render({state, host}) {
         if (state.route.paths[0] === bookRouteBase) {
+            shownActivitiesByHost.delete(host);
             return html`
                 <${VirBook.assign({
                     subPaths: state.route.paths.slice(1),
@@ -278,16 +355,7 @@ export const VirApp = defineAppElement()({
             hourCycle: state.hourCycle.value,
             folderData: state.folderData,
             themeClient: state.themeClient,
-            navigate(paths, options) {
-                router.setRoute(
-                    {
-                        paths,
-                    },
-                    {
-                        replace: options?.replace,
-                    },
-                );
-            },
+            navigate: navigateWindow,
             ...state.plugins.value.contributions,
             activityStates: state.plugins.value.activityStates,
             plugins: state.plugins,
@@ -375,9 +443,13 @@ export const VirApp = defineAppElement()({
             state: resolved.state,
             subPaths: resolved.subPaths,
         });
-        document.title = title ? `Agent Storm • ${title}` : 'Agent Storm';
+        const documentTitle = title ? `Agent Storm • ${title}` : 'Agent Storm';
+        if (document.title !== documentTitle) {
+            document.title = documentTitle;
+        }
         const isMobile = state.screenSize === ScreenSize.Mobile;
         const activityId = resolved.activity?.id || '';
+        const shownActivities = readShownActivities(host, context.activities);
 
         return html`
             ${isMobile
@@ -393,30 +465,22 @@ export const VirApp = defineAppElement()({
                 (activity) => activity,
                 (activity) => {
                     const isShown = activity.id === activityId;
-                    function renderPanel() {
-                        return html`
-                            <${VirActivityPanel.assign({
-                                context,
-                                activity,
-                                route: {
-                                    subPaths: isShown ? resolved.subPaths : [],
-                                    navigate(subPaths, options) {
-                                        context.navigate(
-                                            [
-                                                activity.id,
-                                                ...subPaths,
-                                            ],
-                                            options,
-                                        );
-                                    },
-                                },
-                                isShown,
-                            })}></${VirActivityPanel}>
-                        `;
+                    if (isShown) {
+                        shownActivities.add(activity);
+                    } else if (!activity.isKeptMounted || !shownActivities.has(activity)) {
+                        return nothing;
                     }
-                    return isShown || activity.isKeptMounted
-                        ? renderPanel()
-                        : guard([activity], renderPanel);
+                    return html`
+                        <${VirActivityPanel.assign({
+                            context,
+                            activity,
+                            route: readWindowActivityRoute(
+                                activity,
+                                isShown ? resolved.subPaths : emptyActivitySubPaths,
+                            ),
+                            isShown,
+                        })}></${VirActivityPanel}>
+                    `;
                 },
             )}
             ${isMobile && resolved.activity?.mobileMenuTitle != undefined

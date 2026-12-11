@@ -21,7 +21,7 @@ import {
 import {findActivityById} from '../../util/activity-route.js';
 import {listenToDrawerSwipes} from '../../util/drawer-swipes.js';
 import {VirMainTabs} from './vir-main-tabs.element.js';
-import {VirUpdateBanner} from './vir-update-banner.element.js';
+import {renderUpdateBanner, VirUpdateBanner} from './vir-update-banner.element.js';
 
 const slideDuration = {
     milliseconds: 250,
@@ -362,10 +362,10 @@ export const VirMobileSidebar = defineAppElement<{
                                         },
                                     },
                                 })}
-                                <${VirUpdateBanner.assign({
+                                ${renderUpdateBanner({
                                     screenSize: context.screenSize,
                                     updateStatus: context.folderData.value.live?.updateStatus,
-                                })}></${VirUpdateBanner}>
+                                })}
                             </div>
                         `;
                     })}

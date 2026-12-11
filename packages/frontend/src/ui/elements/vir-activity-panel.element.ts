@@ -2,13 +2,37 @@ import {
     type ActivityRoute,
     type AnyActivityDefinition,
     type AppContext,
+    type Setting,
+    defineAppElement,
     ScreenSize,
     VirSidebarLayout,
-    defineAppElement,
 } from '@agent-storm/core/frontend';
 import {css, html, nothing} from 'element-vir';
 import {VirMainTabs} from './vir-main-tabs.element.js';
-import {VirUpdateBanner} from './vir-update-banner.element.js';
+import {renderUpdateBanner, VirUpdateBanner} from './vir-update-banner.element.js';
+
+const shownSidebarLayouts = new WeakMap<
+    Readonly<Setting<number>>,
+    ReturnType<typeof VirSidebarLayout.assign>
+>();
+const hiddenSidebarLayouts = new WeakMap<
+    Readonly<Setting<number>>,
+    ReturnType<typeof VirSidebarLayout.assign>
+>();
+
+function assignSidebarLayout(widthSetting: Readonly<Setting<number>>, isSidebarHidden: boolean) {
+    const layouts = isSidebarHidden ? hiddenSidebarLayouts : shownSidebarLayouts;
+    const existing = layouts.get(widthSetting);
+    if (existing) {
+        return existing;
+    }
+    const assignment = VirSidebarLayout.assign({
+        widthSetting,
+        isSidebarHidden,
+    });
+    layouts.set(widthSetting, assignment);
+    return assignment;
+}
 
 /** One activity's area: its sidebar beside its content, or its content alone. */
 export const VirActivityPanel = defineAppElement<{
@@ -23,12 +47,6 @@ export const VirActivityPanel = defineAppElement<{
         'vir-activity-panel-hidden'({inputs}) {
             return !inputs.isShown;
         },
-    },
-    state() {
-        return {
-            /** Set when the activity first shows, and never reset. */
-            hasShown: false,
-        };
     },
     styles({hostClasses}) {
         return css`
@@ -68,35 +86,25 @@ export const VirActivityPanel = defineAppElement<{
             }
         `;
     },
-    render({inputs, state, updateState}) {
+    render({inputs}) {
         const definition = inputs.activity;
-        const isShown = inputs.isShown;
-        if (!isShown && !(definition.isKeptMounted && state.hasShown)) {
-            return '';
-        }
-        const params = {
-            context: inputs.context,
-            state: inputs.context.activityStates[definition.id],
-            route: inputs.route,
-        };
-        if (isShown && !state.hasShown) {
-            updateState({
-                hasShown: true,
-            });
-        }
+        const context = inputs.context;
+        const activityState = context.activityStates[definition.id];
+        const route = inputs.route;
         /** An Activity tab has no room for the mobile menu, so it lays out as on desktop. */
-        const isMobile =
-            inputs.context.screenSize === ScreenSize.Mobile && !inputs.context.isInActivityTab;
+        const isMobile = context.screenSize === ScreenSize.Mobile && !context.isInActivityTab;
         const content = definition.render({
-            ...params,
-            isShown,
+            context,
+            state: activityState,
+            route,
+            isShown: inputs.isShown,
         });
 
         return html`
             ${isMobile && definition.mobileMenuTitle == undefined
                 ? html`
                       <${VirMainTabs.assign({
-                          context: inputs.context,
+                          context,
                           activityId: definition.id,
                           isHorizontal: true,
                       })}></${VirMainTabs}>
@@ -104,10 +112,7 @@ export const VirActivityPanel = defineAppElement<{
                 : nothing}
             ${definition.sidebar
                 ? html`
-                      <${VirSidebarLayout.assign({
-                          widthSetting: definition.sidebar.widthSetting,
-                          isSidebarHidden: isMobile,
-                      })}>
+                      <${assignSidebarLayout(definition.sidebar.widthSetting, isMobile)}>
                           ${isMobile
                               ? nothing
                               : html`
@@ -117,12 +122,16 @@ export const VirActivityPanel = defineAppElement<{
                                             'vir-sidebar-layout-sidebar'
                                         ]}
                                     >
-                                        ${definition.sidebar.render(params)}
-                                        <${VirUpdateBanner.assign({
-                                            screenSize: inputs.context.screenSize,
+                                        ${definition.sidebar.render({
+                                            context,
+                                            state: activityState,
+                                            route,
+                                        })}
+                                        ${renderUpdateBanner({
+                                            screenSize: context.screenSize,
                                             updateStatus:
-                                                inputs.context.folderData.value.live?.updateStatus,
-                                        })}></${VirUpdateBanner}>
+                                                context.folderData.value.live?.updateStatus,
+                                        })}
                                     </div>
                                 `}
                           ${content}

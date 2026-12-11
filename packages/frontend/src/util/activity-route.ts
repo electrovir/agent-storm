@@ -4,8 +4,27 @@ import {
     type AnyActivityDefinition,
     type AppContext,
 } from '@agent-storm/core/frontend';
-import {check} from '@augment-vir/assert';
-import {filterMap, getOrSetFromMap} from '@augment-vir/common';
+import {getOrSetFromMap} from '@augment-vir/common';
+
+export const emptyActivitySubPaths: ReadonlyArray<string> = Object.freeze([]);
+
+const subPathsByPathList = new WeakMap<ReadonlyArray<string>, ReadonlyArray<string>>();
+
+function readActivitySubPaths(paths: ReadonlyArray<string>) {
+    if (paths.length <= 1) {
+        return emptyActivitySubPaths;
+    }
+    const cached = subPathsByPathList.get(paths);
+    if (
+        cached?.length === paths.length - 1 &&
+        cached.every((path, index) => path === paths[index + 1])
+    ) {
+        return cached;
+    }
+    const subPaths = Object.freeze(paths.slice(1));
+    subPathsByPathList.set(paths, subPaths);
+    return subPaths;
+}
 
 const indexesByActivityList = new WeakMap<
     ReadonlyArray<AnyActivityDefinition>,
@@ -41,11 +60,20 @@ export function orderMainTabs(
     }
     const {byId, orders} = getActivityListIndex(activities);
     return getOrSetFromMap(orders, storedOrder, () => {
-        const listed = new Set(filterMap(storedOrder, (id) => byId.get(id), check.isDefined));
-        return [
-            ...listed,
-            ...activities.filter((activity) => !listed.has(activity)),
-        ];
+        const listed = new Set<AnyActivityDefinition>();
+        storedOrder.forEach((id) => {
+            const activity = byId.get(id);
+            if (activity) {
+                listed.add(activity);
+            }
+        });
+        const ordered = [...listed];
+        activities.forEach((activity) => {
+            if (!listed.has(activity)) {
+                ordered.push(activity);
+            }
+        });
+        return ordered;
     });
 }
 
@@ -72,23 +100,25 @@ export function resolveActivityRoute({
 }>) {
     const activity = findActivityById(context.activities, paths[0]);
     if (!activity) {
-        const fallback = findFirstEnabledActivity(context) || context.activities[0];
+        const fallback =
+            !context.plugins.value.isLoading && context.uiLayout.value.layout
+                ? findFirstEnabledActivity(context) || context.activities[0]
+                : undefined;
         return {
             activity: undefined,
-            subPaths: [],
+            subPaths: emptyActivitySubPaths,
             state: undefined,
-            redirect:
-                fallback && !context.plugins.value.isLoading && context.uiLayout.value.layout
-                    ? {
-                          paths: [
-                              fallback.id,
-                          ],
-                          replace: true,
-                      }
-                    : undefined,
+            redirect: fallback
+                ? {
+                      paths: [
+                          fallback.id,
+                      ],
+                      replace: true,
+                  }
+                : undefined,
         };
     }
-    const subPaths = paths.slice(1);
+    const subPaths = readActivitySubPaths(paths);
     const state = context.activityStates[activity.id];
     /** No activity counts as turned off until the layout holding the setting loads. */
     const enabledFallback =

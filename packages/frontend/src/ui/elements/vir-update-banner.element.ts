@@ -12,10 +12,10 @@ import {
     sidebarTooltipOptions,
 } from '@agent-storm/core/frontend';
 import {waitUntil} from '@augment-vir/assert';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
 import {HttpMethod} from '@rest-vir/api';
-import {css, html, listen, nothing} from 'element-vir';
+import {css, guard, html, listen, nothing, type DirectiveOutput} from 'element-vir';
 import {tooltip, viraThemeByKeys} from 'vira';
 
 async function waitForUpdateStatus({
@@ -300,3 +300,36 @@ export const VirUpdateBanner = defineAppElement<{
         }
     },
 });
+
+const bannersWithoutStatus = new Map<ScreenSize, DirectiveOutput>();
+const bannersByStatus = new WeakMap<Readonly<UpdateStatus>, typeof bannersWithoutStatus>();
+
+export function renderUpdateBanner({
+    screenSize,
+    updateStatus,
+}: Readonly<(typeof VirUpdateBanner)['InputsType']>) {
+    const banners = updateStatus
+        ? getOrSetFromMap(bannersByStatus, updateStatus, () => new Map())
+        : bannersWithoutStatus;
+    const cached = banners.get(screenSize);
+    if (cached) {
+        return cached;
+    }
+    const inputs = {
+        screenSize,
+        updateStatus,
+    };
+    const banner = guard(
+        [
+            screenSize,
+            updateStatus,
+        ],
+        () => {
+            return html`
+                <${VirUpdateBanner.assign(inputs)}></${VirUpdateBanner}>
+            `;
+        },
+    );
+    banners.set(screenSize, banner);
+    return banner;
+}

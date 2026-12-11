@@ -4,7 +4,7 @@ import {assert} from '@augment-vir/assert';
 import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {html} from 'element-vir';
-import {listActivityToggles} from './activity-toggles.js';
+import {listActivityToggles, setActivityEnabled} from './activity-toggles.js';
 
 const activities = [
     'first',
@@ -24,32 +24,44 @@ const activities = [
     });
 });
 
+function createToggleContext(
+    enabledActivities: Readonly<Record<string, boolean>>,
+    setActivityBar: AppContext['uiLayout']['setActivityBar'] = () => {},
+) {
+    return {
+        plugins: {
+            value: {
+                pendingActivityIds: [
+                    'pending',
+                ],
+                contributions: {
+                    activities,
+                },
+            },
+        },
+        uiLayout: {
+            setActivityBar,
+            value: {
+                layout: {
+                    ...uiLayoutShape.default,
+                    enabledActivities,
+                },
+                selections: {},
+            },
+        },
+    } satisfies {
+        plugins: {
+            value: Pick<AppContext['plugins']['value'], 'pendingActivityIds'> & {
+                contributions: Pick<AppContext['plugins']['value']['contributions'], 'activities'>;
+            };
+        };
+        uiLayout: Pick<AppContext['uiLayout'], 'value' | 'setActivityBar'>;
+    } as unknown as AppContext;
+}
+
 function listToggles(enabledActivities: Readonly<Record<string, boolean>>) {
     return listActivityToggles({
-        /** Only what `listActivityToggles` reads. */
-        context: {
-            plugins: {
-                value: {
-                    pendingActivityIds: [
-                        'pending',
-                    ],
-                },
-            },
-            uiLayout: {
-                value: {
-                    layout: {
-                        ...uiLayoutShape.default,
-                        enabledActivities,
-                    },
-                    selections: {},
-                },
-            },
-        } satisfies {
-            plugins: {
-                value: Pick<AppContext['plugins']['value'], 'pendingActivityIds'>;
-            };
-            uiLayout: Pick<AppContext['uiLayout'], 'value'>;
-        } as unknown as AppContext,
+        context: createToggleContext(enabledActivities),
         activities,
     }).map((toggle) => {
         return selectFrom(toggle, {
@@ -106,5 +118,48 @@ describe(listActivityToggles.name, () => {
                 ],
             ],
         );
+    });
+});
+
+describe(setActivityEnabled.name, () => {
+    it('keeps the last enabled tab visible when another plugin is pending', () => {
+        const writes: Parameters<AppContext['uiLayout']['setActivityBar']>[0][] = [];
+        function write(change: (typeof writes)[number]) {
+            writes.push(change);
+        }
+
+        setActivityEnabled({
+            context: createToggleContext(
+                {
+                    second: false,
+                },
+                write,
+            ),
+            activity: {
+                id: 'first',
+            },
+            isEnabled: false,
+        });
+        setActivityEnabled({
+            context: createToggleContext(
+                {
+                    second: true,
+                },
+                write,
+            ),
+            activity: {
+                id: 'first',
+            },
+            isEnabled: false,
+        });
+
+        assert.deepEquals(writes, [
+            {
+                enabledActivities: {
+                    first: false,
+                    second: true,
+                },
+            },
+        ]);
     });
 });
