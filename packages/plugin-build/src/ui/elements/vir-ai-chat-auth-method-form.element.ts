@@ -183,6 +183,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             fallbackAuthMethodId: undefined as string | undefined,
             scopes: [] as ReadonlyArray<AuthScope>,
             isDisabled: false,
+            allowsRestrictedData: false,
             isSaving: false,
             error: undefined as string | undefined,
             /** A sign-in, running or holding a secret to add. */
@@ -206,6 +207,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             fallbackAuthMethodId: inputs.authMethod?.fallbackAuthMethodId || undefined,
             scopes: inputs.authMethod?.scopes || getEnumValues(AuthScope),
             isDisabled: !!inputs.authMethod?.isDisabled,
+            allowsRestrictedData: !!inputs.authMethod?.allowsRestrictedData,
             removers: [
                 buildClient.listen('planSignInDone', ({sessionId, errorMessage}) => {
                     const signIn = host.instanceState.signIn;
@@ -300,7 +302,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             kindDetails?.billing === AuthBilling.ClaudePlan
                 ? inputs.authMethods.filter((authMethod) => {
                       return (
-                          authMethodKinds[authMethod.kind].billing === AuthBilling.ClaudePlan &&
+                          authMethodKinds[authMethod.kind].provider === kindDetails.provider &&
                           authMethod.id !== inputs.authMethod?.id
                       );
                   })
@@ -330,6 +332,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                             ...state.scopes,
                         ],
                         isDisabled: state.isDisabled,
+                        allowsRestrictedData: state.allowsRestrictedData,
                     });
                     dispatch(
                         new events.saved({
@@ -342,6 +345,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                                     ...state.scopes,
                                 ],
                                 isDisabled: state.isDisabled,
+                                allowsRestrictedData: state.allowsRestrictedData,
                             },
                         }),
                     );
@@ -355,6 +359,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                               scopes: [
                                   ...state.scopes,
                               ],
+                              allowsRestrictedData: state.allowsRestrictedData,
                           })
                         : await buildClient.call('addAuthMethod', {
                               name: state.name,
@@ -366,6 +371,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                               scopes: [
                                   ...state.scopes,
                               ],
+                              allowsRestrictedData: state.allowsRestrictedData,
                           });
                     /** The server dropped the sign-in once it saved the token. */
                     updateState({
@@ -649,7 +655,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                           options: [
                               {
                                   value: '',
-                                  label: 'No other plan',
+                                  label: "Don't switch",
                               },
                               ...fallbackOptions.map((option) => {
                                   return {
@@ -678,6 +684,21 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                       ></${ViraDropdown}>
                   `
                 : nothing}
+            <${ViraCheckbox.assign({
+                label: 'Allow restricted data (such as PHI)',
+                value: state.allowsRestrictedData,
+                useHorizontalLabel: true,
+                isDisabled: state.isSaving,
+            })}
+                ${listen(ViraCheckbox.events.valueChange, (event) => {
+                    if (state.isSaving) {
+                        return;
+                    }
+                    updateState({
+                        allowsRestrictedData: event.detail,
+                    });
+                })}
+            ></${ViraCheckbox}>
             ${inputs.authMethod
                 ? html`
                       <${ViraCheckbox.assign({

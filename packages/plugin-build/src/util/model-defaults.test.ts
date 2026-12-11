@@ -10,7 +10,7 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {AiProvider, ReasoningEffort} from '../build-api.js';
 import {type ModelDefault, writeModelDefaults} from './model-default-settings.js';
-import {saveFolderModelDefault} from './model-defaults.js';
+import {saveFolderAuthDefault, saveFolderModelDefault} from './model-defaults.js';
 
 const folder = '/repos/example';
 
@@ -127,6 +127,37 @@ describe(saveFolderModelDefault.name, () => {
                 );
             }),
             1,
+        );
+    });
+});
+
+describe(saveFolderAuthDefault.name, () => {
+    it('saves a default when none is set', async () => {
+        assert.isLengthExactly(
+            await recordRequests(async (context) => {
+                await assert.throws(
+                    saveFolderAuthDefault({
+                        context,
+                        folder,
+                        provider: AiProvider.Claude,
+                        authMethodId: 'fixture-auth-method',
+                    }),
+                );
+            }),
+            1,
+        );
+    });
+
+    it('saves nothing for a custom provider', async () => {
+        assert.isEmpty(
+            await recordRequests(async (context) => {
+                await saveFolderAuthDefault({
+                    context,
+                    folder,
+                    provider: AiProvider.Custom,
+                    authMethodId: 'fixture-auth-method',
+                });
+            }),
         );
     });
 });

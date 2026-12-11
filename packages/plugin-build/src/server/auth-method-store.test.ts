@@ -31,6 +31,7 @@ describe(openAuthMethodStore.name, () => {
                 id: first.id,
                 name: 'Work API key',
                 secret: undefined,
+                allowsRestrictedData: true,
             });
             await store.remove(second.id);
 
@@ -40,6 +41,7 @@ describe(openAuthMethodStore.name, () => {
                     name: 'Work API key',
                     kind: AuthMethodKind.ClaudeApiKey,
                     secret: 'sk-ant-first',
+                    allowsRestrictedData: true,
                 },
             ]);
             assert.deepEquals(await store.list(), [
@@ -53,6 +55,7 @@ describe(openAuthMethodStore.name, () => {
                     isDisabled: undefined,
                     planLimitResetsAt: undefined,
                     customProviderId: undefined,
+                    allowsRestrictedData: true,
                 },
             ]);
             assert.strictEquals((await stat(join(dir, 'auth-methods.json'))).mode & 0o777, 0o600);
@@ -64,14 +67,61 @@ describe(openAuthMethodStore.name, () => {
         }
     });
 
-    it('falls back only to another plan login and forgets a deleted fallback', async () => {
+    it('lists methods by name, however they were added or renamed', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
         try {
             const store = openAuthMethodStore(dir);
+            const work = await store.add({
+                name: 'Work key',
+                kind: AuthMethodKind.ClaudeApiKey,
+                secret: 'sk-ant-work',
+            });
+            await store.add({
+                name: 'Personal plan',
+                kind: AuthMethodKind.ClaudePlan,
+                secret: '/plans/personal',
+            });
+            await store.add({
+                name: 'Backup key',
+                kind: AuthMethodKind.ClaudeApiKey,
+                secret: 'sk-ant-backup',
+            });
+            await store.update({
+                id: work.id,
+                name: 'Alpha key',
+                secret: undefined,
+            });
+
+            assert.deepEquals(
+                (await store.list()).map(({name}) => name),
+                [
+                    'Alpha key',
+                    'Backup key',
+                    'Personal plan',
+                ],
+            );
+        } finally {
+            await rm(dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('falls back only to another Claude login and forgets a deleted fallback', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
+        try {
+            const store = openAuthMethodStore(dir);
+            const apiKey = await store.add({
+                name: 'Work key',
+                kind: AuthMethodKind.ClaudeApiKey,
+                secret: 'sk-ant-first',
+            });
             const team = await store.add({
                 name: 'Team plan',
                 kind: AuthMethodKind.ClaudePlan,
                 secret: '/plans/team',
+                fallbackAuthMethodId: apiKey.id,
             });
             const backup = await store.add({
                 name: 'Backup plan',
@@ -79,48 +129,50 @@ describe(openAuthMethodStore.name, () => {
                 secret: '/plans/backup',
                 fallbackAuthMethodId: team.id,
             });
-            const apiKey = await store.add({
-                name: 'Work key',
-                kind: AuthMethodKind.ClaudeApiKey,
-                secret: 'sk-ant-first',
+            const codexKey = await store.add({
+                name: 'Codex key',
+                kind: AuthMethodKind.CodexApiKey,
+                secret: 'sk-codex',
             });
             await assert.throws(
                 store.update({
                     id: team.id,
                     name: 'Team plan',
                     secret: undefined,
-                    fallbackAuthMethodId: apiKey.id,
+                    fallbackAuthMethodId: codexKey.id,
                 }),
                 {
                     matchMessage: 'Pick a different',
                 },
             );
+            assert.strictEquals(
+                (await store.list()).find(({id}) => id === team.id)?.fallbackAuthMethodId,
+                apiKey.id,
+            );
             await store.remove(team.id);
 
-            assert.deepEquals(await store.list(), [
-                {
-                    id: backup.id,
-                    name: 'Backup plan',
-                    kind: AuthMethodKind.ClaudePlan,
-                    color: undefined,
-                    fallbackAuthMethodId: undefined,
-                    scopes: undefined,
-                    isDisabled: undefined,
-                    planLimitResetsAt: undefined,
-                    customProviderId: undefined,
-                },
-                {
-                    id: apiKey.id,
-                    name: 'Work key',
-                    kind: AuthMethodKind.ClaudeApiKey,
-                    color: undefined,
-                    fallbackAuthMethodId: undefined,
-                    scopes: undefined,
-                    isDisabled: undefined,
-                    planLimitResetsAt: undefined,
-                    customProviderId: undefined,
-                },
-            ]);
+            assert.deepEquals(
+                (await store.list()).map(({id, fallbackAuthMethodId}) => {
+                    return {
+                        id,
+                        fallbackAuthMethodId,
+                    };
+                }),
+                [
+                    {
+                        id: backup.id,
+                        fallbackAuthMethodId: undefined,
+                    },
+                    {
+                        id: codexKey.id,
+                        fallbackAuthMethodId: undefined,
+                    },
+                    {
+                        id: apiKey.id,
+                        fallbackAuthMethodId: undefined,
+                    },
+                ],
+            );
         } finally {
             await rm(dir, {
                 recursive: true,
@@ -189,8 +241,8 @@ describe(openAuthMethodStore.name, () => {
                 ],
                 [
                     [
-                        resetsAt,
                         undefined,
+                        resetsAt,
                     ],
                     [
                         undefined,

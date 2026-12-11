@@ -1,7 +1,9 @@
-import {settingsEndpoint} from '@agent-storm/common';
+import {settingsEndpoint, type Settings} from '@agent-storm/common';
 import {fetchApi, type AppContext} from '@agent-storm/core/frontend';
 import {omitObjectKeys, pickObjectKeys} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
+import {usesCustomProvider, type AiProvider} from '../build-api.js';
+import {readAuthDefaults, writeAuthDefaults, type AuthDefaults} from './auth-default-settings.js';
 import {
     readModelDefaults,
     writeModelDefaults,
@@ -53,6 +55,51 @@ function isSameModelDefault({
 }
 
 /**
+ * Saves the defaults `update` returns, or nothing when it returns `undefined`. Checks the defaults
+ * the app already has first, so an unchanged default costs no request.
+ */
+async function patchSettingsDefaults<Defaults>({
+    context,
+    read,
+    write,
+    update,
+}: Readonly<{
+    context: Pick<AppContext, 'folderData'>;
+    read: (settings: Readonly<Pick<Settings, 'accountPluginSettings'>> | undefined) => Defaults;
+    write: (
+        params: Readonly<{
+            settings: Readonly<Settings>;
+            defaults: Readonly<Defaults>;
+        }>,
+    ) => Settings;
+    update: (defaults: Readonly<Defaults>) => Defaults | undefined;
+}>) {
+    if (
+        !update(
+            read((context.folderData.value.live || context.folderData.value.snapshot)?.settings),
+        )
+    ) {
+        return;
+    }
+    const settings = await fetchApi(settingsEndpoint, HttpMethod.Get);
+    const updated = update(read(settings));
+    if (!updated) {
+        return;
+    }
+    await fetchApi(settingsEndpoint, HttpMethod.Patch, {
+        requestData: pickObjectKeys(
+            write({
+                settings,
+                defaults: updated,
+            }),
+            [
+                'accountPluginSettings',
+            ],
+        ),
+    });
+}
+
+/**
  * Makes `modelDefault` the folder's default, or clears the folder's default when `modelDefault`
  * matches the global one. Sets the global default too when it isn't set yet.
  */
@@ -65,63 +112,38 @@ export async function saveFolderModelDefault({
     folder: string;
     modelDefault: Readonly<ModelDefault>;
 }>) {
-    function applyDefault(defaults: Readonly<ModelDefaults>): ModelDefaults {
-        const global = defaults.global || modelDefault;
-        return {
-            ...defaults,
-            global,
-            folders: isSameModelDefault({
-                first: global,
-                second: modelDefault,
-            })
-                ? omitObjectKeys(defaults.folders, [
-                      folder,
-                  ])
-                : {
-                      ...defaults.folders,
-                      [folder]: modelDefault,
-                  },
-        };
-    }
-
-    function isChanged(defaults: Readonly<ModelDefaults>) {
-        const updated = applyDefault(defaults);
-        return (
-            !isSameModelDefault({
+    await patchSettingsDefaults({
+        context,
+        read: readModelDefaults,
+        write: writeModelDefaults,
+        update(defaults) {
+            const global = defaults.global || modelDefault;
+            const updated: ModelDefaults = {
+                ...defaults,
+                global,
+                folders: isSameModelDefault({
+                    first: global,
+                    second: modelDefault,
+                })
+                    ? omitObjectKeys(defaults.folders, [
+                          folder,
+                      ])
+                    : {
+                          ...defaults.folders,
+                          [folder]: modelDefault,
+                      },
+            };
+            return isSameModelDefault({
                 first: updated.global,
                 second: defaults.global,
-            }) ||
-            !isSameModelDefault({
-                first: updated.folders[folder],
-                second: defaults.folders[folder],
-            })
-        );
-    }
-
-    if (
-        !isChanged(
-            readModelDefaults(
-                (context.folderData.value.live || context.folderData.value.snapshot)?.settings,
-            ),
-        )
-    ) {
-        return;
-    }
-    const settings = await fetchApi(settingsEndpoint, HttpMethod.Get);
-    const defaults = readModelDefaults(settings);
-    if (!isChanged(defaults)) {
-        return;
-    }
-    await fetchApi(settingsEndpoint, HttpMethod.Patch, {
-        requestData: pickObjectKeys(
-            writeModelDefaults({
-                settings,
-                defaults: applyDefault(defaults),
-            }),
-            [
-                'accountPluginSettings',
-            ],
-        ),
+            }) &&
+                isSameModelDefault({
+                    first: updated.folders[folder],
+                    second: defaults.folders[folder],
+                })
+                ? undefined
+                : updated;
+        },
     });
 }
 
@@ -142,43 +164,79 @@ export async function fillMissingModelDefaults({
         return existing && (existing.effort || !modelDefault.effort) ? existing : modelDefault;
     }
 
-    function isMissing(defaults: Readonly<ModelDefaults>) {
-        return (
-            pickDefault(defaults.global) !== defaults.global ||
-            pickDefault(defaults.folders[folder]) !== defaults.folders[folder]
-        );
+    await patchSettingsDefaults({
+        context,
+        read: readModelDefaults,
+        write: writeModelDefaults,
+        update(defaults) {
+            const global = pickDefault(defaults.global);
+            const folderDefault = pickDefault(defaults.folders[folder]);
+            return global === defaults.global && folderDefault === defaults.folders[folder]
+                ? undefined
+                : {
+                      ...defaults,
+                      global,
+                      folders: {
+                          ...defaults.folders,
+                          [folder]: folderDefault,
+                      },
+                  };
+        },
+    });
+}
+
+/**
+ * Makes `authMethodId` the folder's default for `provider`, or clears the folder's default when it
+ * matches the global one. Sets the global default too when it isn't set yet. Does nothing for a
+ * custom provider, which has no auth defaults.
+ */
+export async function saveFolderAuthDefault({
+    context,
+    folder,
+    provider,
+    authMethodId,
+}: Readonly<{
+    context: Pick<AppContext, 'folderData'>;
+    folder: string;
+    provider: AiProvider;
+    authMethodId: string;
+}>) {
+    if (usesCustomProvider[provider]) {
+        return;
     }
 
-    if (
-        !isMissing(
-            readModelDefaults(
-                (context.folderData.value.live || context.folderData.value.snapshot)?.settings,
-            ),
-        )
-    ) {
-        return;
-    }
-    const settings = await fetchApi(settingsEndpoint, HttpMethod.Get);
-    const defaults = readModelDefaults(settings);
-    if (!isMissing(defaults)) {
-        return;
-    }
-    await fetchApi(settingsEndpoint, HttpMethod.Patch, {
-        requestData: pickObjectKeys(
-            writeModelDefaults({
-                settings,
-                defaults: {
-                    ...defaults,
-                    global: pickDefault(defaults.global),
-                    folders: {
-                        ...defaults.folders,
-                        [folder]: pickDefault(defaults.folders[folder]),
-                    },
+    await patchSettingsDefaults({
+        context,
+        read: readAuthDefaults,
+        write: writeAuthDefaults,
+        update(defaults) {
+            const global = defaults.global[provider]
+                ? defaults.global
+                : {
+                      ...defaults.global,
+                      [provider]: authMethodId,
+                  };
+            const folderDefaults = defaults.folders[folder] || {};
+            const updated: AuthDefaults = {
+                ...defaults,
+                global,
+                folders: {
+                    ...defaults.folders,
+                    [folder]:
+                        global[provider] === authMethodId
+                            ? omitObjectKeys(folderDefaults, [
+                                  provider,
+                              ])
+                            : {
+                                  ...folderDefaults,
+                                  [provider]: authMethodId,
+                              },
                 },
-            }),
-            [
-                'accountPluginSettings',
-            ],
-        ),
+            };
+            return updated.global[provider] === defaults.global[provider] &&
+                updated.folders[folder]?.[provider] === defaults.folders[folder]?.[provider]
+                ? undefined
+                : updated;
+        },
     });
 }

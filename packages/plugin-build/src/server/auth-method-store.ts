@@ -64,13 +64,14 @@ const storedAuthMethodsShape = defineShape({
             isDisabled: nullableShape(false),
             planLimitResetsAt: nullableShape(0),
             customProviderId: nullableShape(''),
+            allowsRestrictedData: nullableShape(false),
         },
     ],
 });
 
 export type StoredAuthMethod = (typeof storedAuthMethodsShape.runtimeType)['authMethods'][number];
 
-/** Only a method billing a Claude plan falls back, and only to another one. */
+/** Only a method billing a Claude plan falls back, and only to another Claude login or API key. */
 function checkFallback({
     id,
     kind,
@@ -88,10 +89,10 @@ function checkFallback({
     if (
         authMethodKinds[kind].billing !== AuthBilling.ClaudePlan ||
         !fallback ||
-        authMethodKinds[fallback.kind].billing !== AuthBilling.ClaudePlan ||
+        authMethodKinds[fallback.kind].provider !== authMethodKinds[kind].provider ||
         fallback.id === id
     ) {
-        throw new Error('Pick a different saved Claude plan login to fall back to.');
+        throw new Error('Pick a different saved Claude login or API key to fall back to.');
     }
 }
 
@@ -108,8 +109,8 @@ function toStoredScopes(scopes: ReadonlyArray<AuthScope> | null | undefined) {
 }
 
 /**
- * The saved auth methods with their secrets, in a file only the user's account can read.
- * Overlapping reads share the file read. The next read after it settles picks up hand edits.
+ * The saved auth methods with their secrets, in a file only the user's account can read, listed by
+ * name. Overlapping reads share the file read. The next read after it settles picks up hand edits.
  */
 export function openAuthMethodStore(dataDir: string) {
     const filePath = join(dataDir, 'auth-methods.json');
@@ -129,7 +130,9 @@ export function openAuthMethodStore(dataDir: string) {
             return [];
         }
         try {
-            return parseJsonWithShape(contents, storedAuthMethodsShape).authMethods;
+            return parseJsonWithShape(contents, storedAuthMethodsShape).authMethods.toSorted(
+                (first, second) => first.name.localeCompare(second.name),
+            );
         } catch (error) {
             /** Saving over a file that didn't parse would lose every secret in it. */
             throw new Error(
@@ -167,6 +170,9 @@ export function openAuthMethodStore(dataDir: string) {
     }
 
     return {
+        async listIds() {
+            return (await readStored()).map(({id}) => id);
+        },
         /** Without secrets. */
         async list() {
             return (await readStored()).map((authMethod) => {
@@ -182,6 +188,7 @@ export function openAuthMethodStore(dataDir: string) {
                         ? authMethod.planLimitResetsAt
                         : undefined,
                     customProviderId: authMethod.customProviderId,
+                    allowsRestrictedData: authMethod.allowsRestrictedData,
                 };
             });
         },
@@ -199,6 +206,7 @@ export function openAuthMethodStore(dataDir: string) {
             fallbackAuthMethodId,
             scopes,
             customProviderId,
+            allowsRestrictedData,
         }: Readonly<Omit<StoredAuthMethod, 'id' | 'isDisabled' | 'planLimitResetsAt'>>) {
             const id = createCuid2();
             const storedScopes = toStoredScopes(scopes);
@@ -223,6 +231,7 @@ export function openAuthMethodStore(dataDir: string) {
                         fallbackAuthMethodId,
                         scopes: storedScopes,
                         customProviderId,
+                        allowsRestrictedData: allowsRestrictedData || undefined,
                     },
                 ];
             });
@@ -234,6 +243,7 @@ export function openAuthMethodStore(dataDir: string) {
                 fallbackAuthMethodId,
                 scopes: storedScopes,
                 customProviderId,
+                allowsRestrictedData: allowsRestrictedData || undefined,
             };
         },
         async update({
@@ -244,6 +254,7 @@ export function openAuthMethodStore(dataDir: string) {
             fallbackAuthMethodId,
             scopes,
             isDisabled,
+            allowsRestrictedData,
         }: Readonly<
             {
                 id: string;
@@ -258,6 +269,7 @@ export function openAuthMethodStore(dataDir: string) {
                 /** Unset for every tab. */
                 scopes: ReadonlyArray<AuthScope>;
                 isDisabled: boolean;
+                allowsRestrictedData: boolean;
             }>
         >) {
             const storedScopes = toStoredScopes(scopes);
@@ -282,6 +294,7 @@ export function openAuthMethodStore(dataDir: string) {
                               fallbackAuthMethodId,
                               scopes: storedScopes,
                               isDisabled: isDisabled || undefined,
+                              allowsRestrictedData: allowsRestrictedData || undefined,
                               /** A new token may be on another plan. */
                               planLimitResetsAt: secret ? undefined : authMethod.planLimitResetsAt,
                           }
