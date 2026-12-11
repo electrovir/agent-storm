@@ -187,9 +187,9 @@ export function canInstallLoginItem() {
     return !!loginItemPlatforms[currentOperatingSystem];
 }
 
-const loginItemRead = createSingleFlight(async () => {
+const loginItemRead = createSingleFlight(() => {
     const platform = loginItemPlatforms[currentOperatingSystem];
-    return !!platform && (await checkLoginItemFile(platform.filePath));
+    return platform ? checkLoginItemFile(platform.filePath) : Promise.resolve(false);
 });
 
 function checkLoginItemFile(filePath: string) {

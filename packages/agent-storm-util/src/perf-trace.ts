@@ -103,6 +103,16 @@ export function tracePerfSpan<Result>(
 }
 
 /**
+ * Records how long an already-started promise takes to settle from this call onward.
+ *
+ * @category Util
+ */
+export function tracePerfPromise<Result>(name: string, promise: Promise<Result>) {
+    const recordSpan = beginPerfSpan(name);
+    return recordSpan ? runTracedSpan(recordSpan, () => promise) : Promise.resolve(promise);
+}
+
+/**
  * Synchronous counterpart of {@link tracePerfSpan}. Callback errors propagate immediately.
  *
  * @category Util

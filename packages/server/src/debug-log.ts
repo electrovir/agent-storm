@@ -197,28 +197,32 @@ export async function logPluginCallDebug({
     /** From `Date.now()`. */
     startedAt: number;
 }>) {
-    /** Taken first, so {@link startRequestDebugLog} doesn't log this request a second time. */
-    const trace = takeDebugLogTrace();
-    const milliseconds = Date.now() - startedAt;
-    if (!(await isDebugLogEnabled())) {
-        return;
-    }
-    await appendDebugLog({
-        windowId: 'server',
-        pageUrl: '',
-        entries: [
-            {
-                at: formatDebugLogTime(Date.now()),
-                event: TimedDebugLogEvent.PluginCall,
-                details: {
-                    pluginId,
-                    call,
-                    milliseconds,
-                    ...summarizePerfTrace(trace),
+    try {
+        /** Taken first, so {@link startRequestDebugLog} doesn't log this request a second time. */
+        const trace = takeDebugLogTrace();
+        const milliseconds = Date.now() - startedAt;
+        if (!(await isDebugLogEnabled())) {
+            return;
+        }
+        await appendDebugLog({
+            windowId: 'server',
+            pageUrl: '',
+            entries: [
+                {
+                    at: formatDebugLogTime(Date.now()),
+                    event: TimedDebugLogEvent.PluginCall,
+                    details: {
+                        pluginId,
+                        call,
+                        milliseconds,
+                        ...summarizePerfTrace(trace),
+                    },
                 },
-            },
-        ],
-    });
+            ],
+        });
+    } catch {
+        /* ignore debug log failures */
+    }
 }
 
 function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {

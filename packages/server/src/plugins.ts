@@ -202,12 +202,14 @@ function isPluginFolderEntry(entry: Readonly<Pick<Dirent, 'isDirectory' | 'isSym
 }
 
 async function readExternalPluginFolders(includeGitRemote: boolean) {
-    await mkdir(pluginsDir, {
-        recursive: true,
-    });
     const entries = await readdir(pluginsDir, {
         withFileTypes: true,
-    }).catch(() => undefined);
+    }).catch(async () => {
+        await mkdir(pluginsDir, {
+            recursive: true,
+        });
+        return undefined;
+    });
     const directoryNames = (
         entries
             ? entries
@@ -219,8 +221,8 @@ async function readExternalPluginFolders(includeGitRemote: boolean) {
               )
     ).toSorted();
     return await Promise.all(
-        directoryNames.map(async (name) => {
-            return await readPluginFolder({
+        directoryNames.map((name) => {
+            return readPluginFolder({
                 folderPath: join(pluginsDir, name),
                 isBuiltIn: false,
                 includeGitRemote,
@@ -240,8 +242,8 @@ async function readPluginFolders(includeGitRemote: boolean) {
         externalFolders,
     ] = await Promise.all([
         Promise.all(
-            builtInPlugins.map(async (builtIn) => {
-                return await readPluginFolder({
+            builtInPlugins.map((builtIn) => {
+                return readPluginFolder({
                     folderPath: findBuiltInPluginDir(builtIn.id),
                     isBuiltIn: true,
                     includeGitRemote,
@@ -374,35 +376,42 @@ function applyDependencies(plugins: ReadonlyArray<Readonly<PluginEntry>>) {
     });
 }
 
+const decisionIndexesByList = new WeakMap<
+    ReadonlyArray<Readonly<PluginDecisionRecord>>,
+    ReadonlyMap<PluginDecisionRecord['pluginId'], Readonly<PluginDecisionRecord>>
+>();
+
 async function readPluginsNow({
     includeGitRemote = false,
 }: Readonly<{includeGitRemote?: boolean | undefined}> = {}) {
     const [
         {folders, foldersById},
-        appState,
+        {pluginDecisions},
         coreVersion,
     ] = await Promise.all([
         readPluginFolders(includeGitRemote),
         loadAppStateSnapshot(),
         readRunningCoreVersion(),
     ]);
-    const decisions =
-        appState.pluginDecisions?.map((decision) => {
-            return {
-                ...decision,
-            };
-        }) || [];
-    const decisionsByPluginId = new Map<PluginDecisionRecord['pluginId'], PluginDecisionRecord>();
-    decisions.forEach((decision) => {
-        getOrSetFromMap(decisionsByPluginId, decision.pluginId, () => decision);
-    });
+    const decisionsByPluginId = pluginDecisions?.length
+        ? getOrSetFromMap(decisionIndexesByList, pluginDecisions, () => {
+              const byId = new Map<
+                  PluginDecisionRecord['pluginId'],
+                  Readonly<PluginDecisionRecord>
+              >();
+              pluginDecisions.forEach((decision) => {
+                  getOrSetFromMap(byId, decision.pluginId, () => decision);
+              });
+              return byId;
+          })
+        : undefined;
     const plugins = applyDependencies(
         folders.map((folder) => {
             return {
                 ...folder.plugin,
                 status: findOwnPluginStatus({
                     plugin: folder.plugin,
-                    decision: decisionsByPluginId.get(folder.plugin.id),
+                    decision: decisionsByPluginId?.get(folder.plugin.id),
                     coreVersion,
                 }),
             };
@@ -420,7 +429,12 @@ async function readPluginsNow({
             pluginsDir,
             coreVersion,
             plugins,
-            decisions,
+            decisions:
+                pluginDecisions?.map((decision) => {
+                    return {
+                        ...decision,
+                    };
+                }) || [],
         },
     };
 }
@@ -437,7 +451,7 @@ const pluginsCache: {
               revision: Promise<string> | undefined;
           }
         | undefined;
-    watchers: ReadonlyMap<string, FSWatcher>;
+    watchers: Map<string, FSWatcher>;
 } = {
     read: undefined,
     watchers: new Map(),
@@ -466,19 +480,19 @@ function syncWatchers({folders}: Readonly<PluginsRead>) {
             dirs.add(dir);
         });
     });
+    /** `dirs.delete` also drains `dirs`, leaving only the directories that still need a watcher. */
     pluginsCache.watchers.forEach((watcher, dir) => {
-        if (!dirs.has(dir)) {
+        if (!dirs.delete(dir)) {
             watcher.close();
+            pluginsCache.watchers.delete(dir);
         }
     });
-    const watchers = new Map<string, FSWatcher>();
     dirs.forEach((dir) => {
-        const watcher = pluginsCache.watchers.get(dir) || createWatcher(dir);
+        const watcher = createWatcher(dir);
         if (watcher) {
-            watchers.set(dir, watcher);
+            pluginsCache.watchers.set(dir, watcher);
         }
     });
-    pluginsCache.watchers = watchers;
 }
 
 const pluginChanges: {

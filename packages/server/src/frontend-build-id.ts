@@ -1,22 +1,55 @@
 import {type MaybePromise} from '@augment-vir/common';
+import {type BigIntStats} from 'node:fs';
 import {readFile, stat} from 'node:fs/promises';
 import {frontendIndexPath} from './file-paths.js';
 
 const frontendBuildCache: {
-    current: Readonly<{revision: string; buildId: MaybePromise<string>}> | undefined;
+    current: Readonly<{revision: Readonly<BigIntStats>; buildId: MaybePromise<string>}> | undefined;
     inFlightRead: Promise<string> | undefined;
 } = {
     current: undefined,
     inFlightRead: undefined,
 };
 
-async function readFrontendIndexRevision() {
-    const index = await stat(frontendIndexPath, {
-        bigint: true,
-    }).catch(() => undefined);
-    return index?.isFile()
-        ? `${index.dev}:${index.ino}:${index.mtimeNs}:${index.ctimeNs}:${index.size}`
-        : undefined;
+function isSameFrontendIndexRevision({
+    current,
+    expected,
+}: Readonly<{
+    current: Readonly<BigIntStats>;
+    expected: Readonly<BigIntStats>;
+}>) {
+    return (
+        current.dev === expected.dev &&
+        current.ino === expected.ino &&
+        current.mtimeNs === expected.mtimeNs &&
+        current.ctimeNs === expected.ctimeNs &&
+        current.size === expected.size
+    );
+}
+
+const frontendIndexStatOptions = {
+    bigint: true,
+} as const;
+
+async function readBuildIdForRevision(revision: Readonly<BigIntStats>) {
+    try {
+        const indexHtml = await readFile(frontendIndexPath, 'utf8');
+        const buildId = /<script type="module"[^>]*\ssrc="([^"]+)"/.exec(indexHtml)?.[1];
+        if (!buildId) {
+            return '';
+        }
+        /** Checking after the read drops an id read while a build was rewriting `index.html`. */
+        const current = await stat(frontendIndexPath, frontendIndexStatOptions);
+        return current.isFile() &&
+            isSameFrontendIndexRevision({
+                current,
+                expected: revision,
+            })
+            ? buildId
+            : '';
+    } catch {
+        return '';
+    }
 }
 
 /**
@@ -29,29 +62,30 @@ export function readFrontendBuildId() {
 }
 
 async function readFrontendBuildIdNow() {
-    const revision = await readFrontendIndexRevision().finally(() => {
-        frontendBuildCache.inFlightRead = undefined;
-    });
-    if (revision == undefined) {
+    let revision: BigIntStats;
+    try {
+        revision = await stat(frontendIndexPath, frontendIndexStatOptions);
+        if (!revision.isFile()) {
+            return '';
+        }
+    } catch {
         return '';
+    } finally {
+        frontendBuildCache.inFlightRead = undefined;
     }
     const cached = frontendBuildCache.current;
-    if (cached?.revision === revision) {
+    if (
+        cached &&
+        isSameFrontendIndexRevision({
+            current: cached.revision,
+            expected: revision,
+        })
+    ) {
         return cached.buildId;
     }
     const pending = {
         revision,
-        buildId: readFile(frontendIndexPath, 'utf8')
-            .then(async (indexHtml) => {
-                const buildId =
-                    /<script type="module"[^>]*\ssrc="([^"]+)"/.exec(indexHtml)?.[1] || '';
-                /**
-                 * Checking the revision again after the read drops an id read while a build was
-                 * rewriting `index.html`.
-                 */
-                return buildId && (await readFrontendIndexRevision()) === revision ? buildId : '';
-            })
-            .catch(() => ''),
+        buildId: readBuildIdForRevision(revision),
     };
     frontendBuildCache.current = pending;
     const buildId = await pending.buildId;

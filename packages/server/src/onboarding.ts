@@ -1,7 +1,8 @@
 // cspell:words ctype
 
 import {OnboardingStep, type OnboardingStatus, type Settings} from '@agent-storm/common';
-import {getEnumValues, getOrSetFromMap, omitObjectKeys} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {ensureError, getEnumValues, getOrSetFromMap, omitObjectKeys} from '@augment-vir/common';
 import {PortEnvVar} from 'agent-storm';
 import {InstanceEnvVar, instanceName, launcherLogPath} from 'agent-storm-util';
 import {delimiter, dirname} from 'node:path';
@@ -152,26 +153,30 @@ export async function finishEditedNotificationsStep(settings: Readonly<Settings>
 
 type PluginOnboardingSteps = Readonly<Awaited<ReturnType<typeof readPluginOnboardingSteps>>>;
 
+type OnboardingProgress = Readonly<{
+    appState: OnboardingFacts['appState'];
+    coreStepsToCheck: ReadonlyArray<OnboardingStep>;
+    finishedStepIds: ReadonlySet<string>;
+    stepsToCheckByList: WeakMap<PluginOnboardingSteps, PluginOnboardingSteps>;
+}>;
+
 const coreStepIds = getEnumValues(OnboardingStep);
-const onboardingProgressBySnapshot = new WeakMap<
-    OnboardingFacts['appState'],
+const onboardingProgressBySnapshot = new WeakMap<OnboardingFacts['appState'], OnboardingProgress>();
+const onboardingProgressByStateRead = new WeakMap<
+    ReturnType<typeof loadAppStateSnapshot>,
     Readonly<{
-        appState: OnboardingFacts['appState'];
-        coreStepsToCheck: ReadonlyArray<OnboardingStep>;
-        finishedStepIds: ReadonlySet<string>;
-        stepsToCheckByList: WeakMap<PluginOnboardingSteps, PluginOnboardingSteps>;
+        progressRead: Promise<OnboardingProgress>;
+        settingsRead: Promise<OnboardingFacts['settings']>;
     }>
 >();
 
-/**
- * The setup status, with core's steps before the plugins'. A step found already done is recorded as
- * finished, so undoing it later (such as turning off start at login in Settings) doesn't open setup
- * again.
- */
-export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
-    const pluginStepsRead = readPluginOnboardingSteps();
-    const isStartAtLoginAvailable = canStartAtLogin();
-    const onboardingStateRead = loadAppStateSnapshot().then((appState) => {
+function readOnboardingProgress() {
+    const stateRead = loadAppStateSnapshot();
+    const pending = onboardingProgressByStateRead.get(stateRead);
+    if (pending) {
+        return pending;
+    }
+    const progressRead = stateRead.then((appState) => {
         return getOrSetFromMap(onboardingProgressBySnapshot, appState, () => {
             const finishedStepIds = new Set(appState.finishedOnboardingSteps);
             return {
@@ -182,27 +187,71 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
             };
         });
     });
-    const checkedPluginStepsRead = Promise.all([
-        onboardingStateRead,
-        pluginStepsRead,
-    ]).then(
-        ([
-            {finishedStepIds, stepsToCheckByList},
-            pluginSteps,
-        ]) => {
-            async function checkStep(step: Readonly<PluginOnboardingSteps[number]>) {
-                return {
-                    id: step.id,
-                    isDone: await step.isDone(),
-                };
-            }
+    const reads = {
+        progressRead,
+        settingsRead: progressRead.then(({finishedStepIds}) => {
+            return finishedStepIds.has(OnboardingStep.Notifications)
+                ? undefined
+                : loadSettingsSnapshot().catch(() => undefined);
+        }),
+    };
+    onboardingProgressByStateRead.set(stateRead, reads);
+    return reads;
+}
 
-            const stepsToCheck = getOrSetFromMap(stepsToCheckByList, pluginSteps, () => {
-                return pluginSteps.filter(({id}) => !finishedStepIds.has(id));
-            });
-            return stepsToCheck.length ? Promise.all(stepsToCheck.map(checkStep)) : [];
-        },
-    );
+function checkPluginOnboardingSteps(
+    {finishedStepIds, stepsToCheckByList}: OnboardingProgress,
+    pluginSteps: PluginOnboardingSteps,
+) {
+    if (!pluginSteps.length) {
+        return undefined;
+    }
+    const stepsToCheck = finishedStepIds.size
+        ? getOrSetFromMap(stepsToCheckByList, pluginSteps, () => {
+              return pluginSteps.filter(({id}) => !finishedStepIds.has(id));
+          })
+        : pluginSteps;
+    if (!stepsToCheck.length) {
+        return undefined;
+    }
+    return Promise.all(
+        stepsToCheck.map((step) => {
+            try {
+                return Promise.resolve(step.isDone());
+            } catch (error) {
+                return Promise.reject(ensureError(error));
+            }
+        }),
+    ).then((doneFlags) => {
+        return {
+            stepsToCheck,
+            doneFlags,
+        };
+    });
+}
+
+/**
+ * The setup status, with core's steps before the plugins'. A step found already done is recorded as
+ * finished, so undoing it later (such as turning off start at login in Settings) doesn't open setup
+ * again.
+ */
+export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
+    const pluginStepsRead = readPluginOnboardingSteps();
+    const isStartAtLoginAvailable = canStartAtLogin();
+    const {progressRead, settingsRead} = readOnboardingProgress();
+    const checkedPluginStepsRead = check.isArray(pluginStepsRead)
+        ? pluginStepsRead.length
+            ? progressRead.then((progress) => checkPluginOnboardingSteps(progress, pluginStepsRead))
+            : undefined
+        : Promise.all([
+              progressRead,
+              pluginStepsRead,
+          ]).then(
+              ([
+                  progress,
+                  pluginSteps,
+              ]) => checkPluginOnboardingSteps(progress, pluginSteps),
+          );
     const [
         {appState, coreStepsToCheck},
         isGitHubConnected,
@@ -210,14 +259,10 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
         settings,
         checkedPluginSteps,
     ] = await Promise.all([
-        onboardingStateRead,
+        progressRead,
         isGhAvailable(),
         isStartAtLoginAvailable && isLoginItemInstalled(),
-        onboardingStateRead.then(({finishedStepIds}) => {
-            return finishedStepIds.has(OnboardingStep.Notifications)
-                ? undefined
-                : loadSettingsSnapshot().catch(() => undefined);
-        }),
+        settingsRead,
         checkedPluginStepsRead,
     ]);
     const status: OnboardingStatus = {
@@ -226,22 +271,36 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
         isStartAtLoginEnabled,
         pendingSteps: [],
     };
+    if (!coreStepsToCheck.length && !checkedPluginSteps) {
+        return status;
+    }
     const facts: OnboardingFacts = {
         status,
         appState,
         settings,
     };
     /** Each step goes into its list in one pass, instead of filtering all checked steps twice. */
-    const doneSteps: OnboardingStatus['pendingSteps'] = [];
+    let doneSteps: OnboardingStatus['pendingSteps'] | undefined;
     coreStepsToCheck.forEach((id) => {
-        if (onboardingStepChecks[id].isAvailable(facts)) {
-            (onboardingStepChecks[id].isDone(facts) ? doneSteps : status.pendingSteps).push(id);
+        if (!onboardingStepChecks[id].isAvailable(facts)) {
+            return;
+        }
+        if (onboardingStepChecks[id].isDone(facts)) {
+            doneSteps ??= [];
+            doneSteps.push(id);
+        } else {
+            status.pendingSteps.push(id);
         }
     });
-    checkedPluginSteps.forEach(({id, isDone}) => {
-        (isDone ? doneSteps : status.pendingSteps).push(id);
+    checkedPluginSteps?.stepsToCheck.forEach(({id}, index) => {
+        if (checkedPluginSteps.doneFlags[index]) {
+            doneSteps ??= [];
+            doneSteps.push(id);
+        } else {
+            status.pendingSteps.push(id);
+        }
     });
-    if (doneSteps.length) {
+    if (doneSteps) {
         await finishOnboardingSteps(doneSteps);
     }
     return status;
@@ -255,20 +314,19 @@ export async function finishOnboardingSteps(steps: ReadonlyArray<string>) {
         const finishedSteps = state.finishedOnboardingSteps ?? [];
         const finishedStepIds = new Set(finishedSteps);
         /** One shared set keeps this linear, and also drops a step repeated within `steps`. */
-        const newSteps = steps.filter((step) => {
+        const updatedSteps = steps.reduce<string[] | undefined>((updated, step) => {
             if (finishedStepIds.has(step)) {
-                return false;
+                return updated;
             }
             finishedStepIds.add(step);
-            return true;
-        });
-        return newSteps.length
+            const next = updated ?? [...finishedSteps];
+            next.push(step);
+            return next;
+        }, undefined);
+        return updatedSteps
             ? {
                   ...state,
-                  finishedOnboardingSteps: [
-                      ...finishedSteps,
-                      ...newSteps,
-                  ],
+                  finishedOnboardingSteps: updatedSteps,
               }
             : undefined;
     });

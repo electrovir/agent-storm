@@ -1,7 +1,7 @@
 import {listSlowestEntries, type PerfTiming} from '@agent-storm/common';
 import {PromiseQueue} from '@augment-vir/common';
 import {convertDuration, getNowInUtcTimezone, toUtcIsoString, type AnyDuration} from 'date-vir';
-import {type FastifyInstance} from 'fastify';
+import {type FastifyInstance, type FastifyRequest} from 'fastify';
 import {appendFile, rename, stat} from 'node:fs/promises';
 import {monitorEventLoopDelay, performance} from 'node:perf_hooks';
 import {perfLogPath} from './file-paths.js';
@@ -65,6 +65,14 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
      * the server being measured.
      */
     const requestTimings = new Map<string, PerfTiming>();
+    const requestNamesByRoute = new WeakMap<
+        FastifyRequest['routeOptions']['config'],
+        Readonly<{
+            method: string;
+            url: string;
+            name: string;
+        }>
+    >();
     const tracking = {
         windowStartedAt: performance.now(),
         quietWindowCount: 0,
@@ -84,15 +92,36 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
             done();
             return;
         }
-        const name = `${request.method} ${request.routeOptions.url || request.url.split('?')[0]}`;
+        const {config, url} = request.routeOptions;
+        const method = request.method;
+        /** Fastify returns fresh route options around the same registered config. */
+        const cached = url ? requestNamesByRoute.get(config) : undefined;
+        const name =
+            cached?.method === method && cached.url === url
+                ? cached.name
+                : `${method} ${url || request.url.split('?')[0]}`;
+        if (url && name !== cached?.name) {
+            requestNamesByRoute.set(config, {
+                method,
+                url,
+                name,
+            });
+        }
         const existing = requestTimings.get(name);
         const elapsedMilliseconds = reply.elapsedTime;
-        requestTimings.set(name, {
+        const timing = existing || {
             name,
-            count: (existing?.count || 0) + 1,
-            totalMilliseconds: (existing?.totalMilliseconds || 0) + elapsedMilliseconds,
-            maxMilliseconds: Math.max(existing?.maxMilliseconds || 0, elapsedMilliseconds),
-        });
+            count: 0,
+            totalMilliseconds: 0,
+            maxMilliseconds: 0,
+        };
+        /** Updates the stored timing in place, so a request allocates no new timing object. */
+        timing.count++;
+        timing.totalMilliseconds = (timing.totalMilliseconds || 0) + elapsedMilliseconds;
+        timing.maxMilliseconds = Math.max(timing.maxMilliseconds || 0, elapsedMilliseconds);
+        if (!existing) {
+            requestTimings.set(name, timing);
+        }
         done();
     });
 

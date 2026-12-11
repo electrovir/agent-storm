@@ -1,7 +1,13 @@
 import {assert} from '@augment-vir/assert';
 import {awaitedForEach, createArray, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {startPerfTrace, takePerfTrace, tracePerfSpan, traceSyncPerfSpan} from './perf-trace.js';
+import {
+    startPerfTrace,
+    takePerfTrace,
+    tracePerfPromise,
+    tracePerfSpan,
+    traceSyncPerfSpan,
+} from './perf-trace.js';
 
 describe(tracePerfSpan.name, () => {
     it('records spans into the trace its async context runs in', async () => {
@@ -146,6 +152,45 @@ describe(tracePerfSpan.name, () => {
         assert.deepEquals(
             namedSpans,
             trace.spans.map(({name}) => name),
+        );
+    });
+});
+
+describe(tracePerfPromise.name, () => {
+    it('records settlement only while a trace is active', async () => {
+        const pending = Promise.resolve('result');
+        assert.strictEquals(tracePerfPromise('outside', pending), pending);
+
+        const trace = await startPerfTrace(async () => {
+            assert.strictEquals(await tracePerfPromise('success', pending), 'result');
+            await assert.throws(
+                tracePerfPromise('failure', Promise.reject(new Error('Promise rejected.'))),
+                {
+                    matchMessage: 'Promise rejected.',
+                },
+            );
+            const taken = takePerfTrace();
+            assert.strictEquals(tracePerfPromise('late', pending), pending);
+            return taken;
+        });
+
+        assert.deepEquals(
+            trace?.spans.map(({name, isFailed}) => {
+                return {
+                    name,
+                    isFailed,
+                };
+            }),
+            [
+                {
+                    name: 'success',
+                    isFailed: false,
+                },
+                {
+                    name: 'failure',
+                    isFailed: true,
+                },
+            ],
         );
     });
 });
