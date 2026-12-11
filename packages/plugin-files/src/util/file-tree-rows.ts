@@ -59,31 +59,34 @@ export function buildFileTreeRows({
     );
     const changedFolders = new Set(tree.changes.flatMap(({path}) => toAncestorPaths(path)));
 
-    /** Annotated because it recurses, which TypeScript can't infer a return type through. */
-    function toRows(listing: Readonly<FolderListing>, depth: number): FileTreeRow[] {
-        return listing.entries.flatMap((entry) => {
+    const rows: FileTreeRow[] = [];
+    function appendRows(listing: Readonly<FolderListing>, depth: number) {
+        listing.entries.forEach((entry) => {
             const path = joinFolderPath({
                 parentPath: listing.path,
                 name: entry.name,
             });
             const isExpanded = entry.isFolder && expandedPathSet.has(path);
             const childListing = isExpanded ? listings.get(path) : undefined;
-            return [
-                {
-                    path,
-                    name: entry.name,
-                    depth,
-                    isFolder: entry.isFolder,
-                    isExpanded,
-                    isIgnored: entry.isIgnored,
-                    change: entry.isFolder ? undefined : changes.get(path),
-                    hasChanges: entry.isFolder && changedFolders.has(path),
-                },
-                ...(childListing ? toRows(childListing, depth + 1) : []),
-            ];
+            rows.push({
+                path,
+                name: entry.name,
+                depth,
+                isFolder: entry.isFolder,
+                isExpanded,
+                isIgnored: entry.isIgnored,
+                change: entry.isFolder ? undefined : changes.get(path),
+                hasChanges: entry.isFolder && changedFolders.has(path),
+            });
+            if (childListing) {
+                appendRows(childListing, depth + 1);
+            }
         });
     }
 
     const root = listings.get('');
-    return root ? toRows(root, 0) : [];
+    if (root) {
+        appendRows(root, 0);
+    }
+    return rows;
 }

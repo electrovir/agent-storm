@@ -124,20 +124,35 @@ async function readFolderListing({
             entries: [],
         };
     }
-    const listed = await Promise.all(
-        entries
-            .filter((entry) => entry.name !== '.git')
-            .map(async (entry): Promise<FolderEntry> => {
-                const linkedTarget = entry.isSymbolicLink()
-                    ? await stat(join(absolutePath, entry.name)).catch(() => undefined)
-                    : undefined;
-                return {
-                    name: entry.name,
-                    isFolder: linkedTarget?.isDirectory() ?? entry.isDirectory(),
-                    isIgnored: false,
-                };
-            }),
-    );
+    const listed: FolderEntry[] = [];
+    const pendingLinks: Promise<void>[] = [];
+    entries.forEach((entry) => {
+        if (entry.name === '.git') {
+            return;
+        }
+        const listedEntry = {
+            name: entry.name,
+            isFolder: entry.isDirectory(),
+            isIgnored: false,
+        };
+        const index = listed.push(listedEntry) - 1;
+        if (entry.isSymbolicLink()) {
+            pendingLinks.push(
+                stat(join(absolutePath, entry.name)).then(
+                    (target) => {
+                        listed[index] = {
+                            ...listedEntry,
+                            isFolder: target.isDirectory(),
+                        };
+                    },
+                    () => undefined,
+                ),
+            );
+        }
+    });
+    if (pendingLinks.length) {
+        await Promise.all(pendingLinks);
+    }
     return {
         path,
         isMissing: false,
@@ -256,8 +271,8 @@ export async function readTree({
         changes,
     ] = await Promise.all([
         Promise.all(
-            paths.map(async (path) => {
-                return await readFolderListing({
+            paths.map((path) => {
+                return readFolderListing({
                     folder,
                     path,
                 });
@@ -438,92 +453,83 @@ export function rankSearchMatches({
     if (!words.length) {
         return [];
     }
-    return paths
-        .flatMap((path) => {
-            const lowerPath = path.toLowerCase();
-            if (!words.every((word) => lowerPath.includes(word))) {
-                return [];
-            }
-            const name = lowerPath.slice(lowerPath.lastIndexOf('/') + 1);
-            return [
-                {
-                    path,
-                    isNameMatch: words.every((word) => name.includes(word)),
-                },
-            ];
-        })
-        .toSorted((first, second) => {
-            return first.isNameMatch === second.isNameMatch
-                ? first.path.length - second.path.length ||
-                      entryCollator.compare(first.path, second.path)
-                : first.isNameMatch
-                  ? -1
-                  : 1;
-        })
-        .map(({path}) => path);
+    const matches: {path: string; isNameMatch: boolean}[] = [];
+    paths.forEach((path) => {
+        const lowerPath = path.toLowerCase();
+        if (words.every((word) => lowerPath.includes(word))) {
+            const nameStart = lowerPath.lastIndexOf('/') + 1;
+            matches.push({
+                path,
+                isNameMatch: words.every((word) => lowerPath.includes(word, nameStart)),
+            });
+        }
+    });
+    matches.sort((first, second) => {
+        return first.isNameMatch === second.isNameMatch
+            ? first.path.length - second.path.length ||
+                  entryCollator.compare(first.path, second.path)
+            : first.isNameMatch
+              ? -1
+              : 1;
+    });
+    return matches.map(({path}) => path);
 }
 
-/**
- * Every file under the folder, for a folder outside git: walks one level of `folderPaths` at a
- * time, skipping `skippedFolderNames`. Symlinks aren't followed, so a link cycle can't loop.
- * Annotated because it recurses, which TypeScript can't infer a return type through.
- */
-async function listFolderFiles({
-    folder,
-    folderPaths,
-    filePaths,
-}: Readonly<{
-    folder: string;
-    folderPaths: ReadonlyArray<string>;
-    filePaths: ReadonlyArray<string>;
-}>): Promise<{paths: string[]; isCapped: boolean}> {
-    if (filePaths.length > maxListedFiles) {
-        return {
-            paths: filePaths.slice(0, maxListedFiles),
-            isCapped: true,
-        };
-    } else if (!folderPaths.length) {
-        return {
-            paths: [...filePaths],
-            isCapped: false,
-        };
-    }
-    const entries = (
-        await Promise.all(
+/** Lists files breadth-first outside git, skipping `skippedFolderNames` and leaving symlinks alone. */
+async function listFolderFiles(folder: string) {
+    const paths: string[] = [];
+    let folderPaths = [
+        '',
+    ];
+    while (folderPaths.length) {
+        const listings = await Promise.all(
             folderPaths.map(async (parentPath) => {
-                const folderEntries = await readdir(
-                    resolveFolderPath({
-                        folder,
-                        path: parentPath,
-                    }),
-                    {
-                        withFileTypes: true,
-                    },
-                ).catch(() => []);
-                return folderEntries.map((entry) => {
-                    return {
-                        entry,
-                        path: joinFolderPath({
+                return {
+                    parentPath,
+                    entries: await readdir(
+                        resolveFolderPath({
+                            folder,
+                            path: parentPath,
+                        }),
+                        {
+                            withFileTypes: true,
+                        },
+                    ).catch(() => []),
+                };
+            }),
+        );
+        const nextFolderPaths: string[] = [];
+        for (const {parentPath, entries} of listings) {
+            for (const entry of entries) {
+                if (entry.isFile()) {
+                    if (paths.length === maxListedFiles) {
+                        return {
+                            paths,
+                            isCapped: true,
+                        };
+                    }
+                    paths.push(
+                        joinFolderPath({
                             parentPath,
                             name: entry.name,
                         }),
-                    };
-                });
-            }),
-        )
-    ).flat();
-    return await listFolderFiles({
-        folder,
-        folderPaths: entries
-            .filter(({entry}) => {
-                return entry.isDirectory() && !skippedFolderNames.includes(entry.name);
-            })
-            .map(({path}) => path),
-        filePaths: [
-            ...filePaths,
-            ...entries.filter(({entry}) => entry.isFile()).map(({path}) => path),
-        ],
-    });
+                    );
+                } else if (entry.isDirectory() && !skippedFolderNames.includes(entry.name)) {
+                    nextFolderPaths.push(
+                        joinFolderPath({
+                            parentPath,
+                            name: entry.name,
+                        }),
+                    );
+                }
+            }
+        }
+        folderPaths = nextFolderPaths;
+    }
+    return {
+        paths,
+        isCapped: false,
+    };
 }
 
 /** Lists the folder's files with git, so ignored files stay out, or by walking it outside git. */
@@ -536,18 +542,18 @@ async function readSearchablePaths(folder: string) {
         '--deduplicate',
         '-z',
     ]);
-    return output == undefined
-        ? await listFolderFiles({
-              folder,
-              folderPaths: [
-                  '',
-              ],
-              filePaths: [],
-          })
-        : {
-              paths: output.split('\0').filter((path) => path),
-              isCapped: false,
-          };
+    if (output == undefined) {
+        return await listFolderFiles(folder);
+    }
+    const paths: string[] = [];
+    const readRecord = createNulRecordReader(output);
+    for (let path = readRecord(); path != undefined; path = readRecord()) {
+        paths.push(path);
+    }
+    return {
+        paths,
+        isCapped: false,
+    };
 }
 
 export async function searchFolderFiles({

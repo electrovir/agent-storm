@@ -14,7 +14,12 @@ import {
     buildMarkdownDocument,
     viewerFrameSandboxes,
 } from '@agent-storm/plugin-build/src/util/viewer-document.js';
-import {extractErrorMessage, extractExtension, removeDuplicates} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    extractExtension,
+    getOrSetFromMap,
+    removeDuplicates,
+} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
 import {
@@ -50,6 +55,7 @@ const previewIcon = createSizedIcon(LucideEyeIcon, 14);
 const sourceIcon = createSizedIcon(LucideCodeIcon, 14);
 const softWrapIcon = createSizedIcon(LucideTextWrapIcon, 14);
 const saveIcon = createSizedIcon(LucideSaveIcon, 14);
+const visibleFolderKeysByExpansion = new WeakMap<ReadonlyArray<string>, string>();
 
 enum PreviewKind {
     Markdown = 'markdown',
@@ -372,10 +378,12 @@ export const VirPaneFiles = defineAppElement<{
     `,
     render({inputs, state, updateState, dispatch, events, host}) {
         const openPath = inputs.tabState.openPath;
-        const treeRequestKey = [
-            inputs.folder,
-            ...toVisibleFolderPaths(inputs.tabState.expandedPaths),
-        ].join('\0');
+        const visibleFolderKey = getOrSetFromMap(
+            visibleFolderKeysByExpansion,
+            inputs.tabState.expandedPaths,
+            () => toVisibleFolderPaths(inputs.tabState.expandedPaths).join('\0'),
+        );
+        const treeRequestKey = `${inputs.folder}\0${visibleFolderKey}`;
         if (treeRequestKey !== state.treeRequestKey) {
             const isNewFolder = !state.treeRequestKey.startsWith(`${inputs.folder}\0`);
             updateState({
