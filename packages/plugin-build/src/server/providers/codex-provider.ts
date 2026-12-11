@@ -1,14 +1,7 @@
 // cspell:word cwds
 import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
-import {
-    arrayToObject,
-    awaitedForEach,
-    getObjectTypedEntries,
-    removeDuplicates,
-    wrapInTry,
-} from '@augment-vir/common';
+import {awaitedForEach, removeDuplicates, wrapInTry} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
-import {convertDuration} from 'date-vir';
 import {sep} from 'node:path';
 import {
     assertValidShape,
@@ -30,10 +23,10 @@ import {
 } from '../../build-api.js';
 import {parseReasoningEffort, parseReasoningEfforts} from '../../util/reasoning-effort.js';
 import {agentStormSkillsDir, claudePluginName} from '../agent-storm-skills.js';
-import {agentToolServerName, agentToolTimeout} from '../agent-tool-server.js';
 import {syncedSkillsFolder} from './claude-commands.js';
 import {codexCliUpdater} from './codex-cli-updater.js';
 import {codexDecisions, describeCodexItem, readCodexTokenUsage} from './codex-items.js';
+import {createCodexMcpConfig, createCodexMcpControl} from './codex-mcp.js';
 import {
     codexVariantsByCapability,
     findLegacyCodexModelIds,
@@ -126,13 +119,6 @@ const rateLimitsNotificationShape = defineShape({
 /** The turn an item or delta notification belongs to. */
 const turnIdParamsShape = defineShape({
     turnId: '',
-});
-
-const errorNotificationShape = defineShape({
-    error: {
-        message: '',
-    },
-    willRetry: false,
 });
 
 const approvalRequestShape = defineShape({
@@ -434,6 +420,42 @@ export const codexProvider: ProviderAdapter = {
             rpc.stop();
         }
     },
+    async openMcpControl({cwd, env, agentTools}) {
+        const rpc = await startCodexRpc({
+            cwd,
+            env,
+            onNotification() {},
+            onRequest(method) {
+                throw new Error(`Agent Storm doesn't support Codex's ${method} request.`);
+            },
+            onExit() {},
+        });
+        try {
+            await initializeCodexRpc(rpc);
+            /** Codex lists a thread's servers only with the thread, which gets the hub's servers. */
+            const threadResponse = await rpc.request('thread/start', {
+                cwd,
+                ephemeral: true,
+                config: createCodexMcpConfig({
+                    agentTools,
+                    mcpServers: {},
+                }),
+            });
+            assertValidShape(threadResponse, threadResponseShape);
+            return {
+                ...createCodexMcpControl({
+                    rpc,
+                    threadId: threadResponse.thread.id,
+                }),
+                close() {
+                    rpc.stop();
+                },
+            };
+        } catch (error) {
+            rpc.stop();
+            throw error;
+        }
+    },
     async generateTitle({cwd, model, prompt, env}) {
         const reply = {
             text: '',
@@ -604,11 +626,6 @@ export const codexProvider: ProviderAdapter = {
                     await sink.setStatus(ThreadStatus.Failed);
                 } else {
                     await sink.setStatus(ThreadStatus.Idle);
-                }
-            },
-            async error(params) {
-                if (checkValidShape(params, errorNotificationShape) && !params.willRetry) {
-                    await sink.addErrorNotice(params.error.message);
                 }
             },
             async 'thread/tokenUsage/updated'(params) {
@@ -809,27 +826,10 @@ export const codexProvider: ProviderAdapter = {
                      * dropping the rest of a large repo's instructions.
                      */
                     project_doc_max_bytes: 1024 * 1024,
-                    ...arrayToObject(
-                        getObjectTypedEntries(tools?.mcpServers || {}),
-                        ([
-                            name,
-                            server,
-                        ]) => {
-                            return {
-                                key: `mcp_servers.${name}`,
-                                value: server,
-                            };
-                        },
-                    ),
-                    [`mcp_servers.${agentToolServerName}`]: {
-                        url: agentTools.url,
-                        http_headers: {
-                            Authorization: `Bearer ${agentTools.token}`,
-                        },
-                        tool_timeout_sec: convertDuration(agentToolTimeout, {
-                            seconds: true,
-                        }).seconds,
-                    },
+                    ...createCodexMcpConfig({
+                        agentTools,
+                        mcpServers: tools?.mcpServers || {},
+                    }),
                 },
             };
             const threadResponse = await rpc.request(
@@ -919,6 +919,10 @@ export const codexProvider: ProviderAdapter = {
 
         function createSession(codexThreadId: string): ProviderSession {
             return {
+                mcp: createCodexMcpControl({
+                    rpc,
+                    threadId: codexThreadId,
+                }),
                 async send({text}) {
                     const turnModel = await resolveTurnModel();
                     const turnResponse = await rpc.request('turn/start', {

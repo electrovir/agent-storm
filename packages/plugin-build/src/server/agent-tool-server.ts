@@ -1,6 +1,6 @@
 // cspell:word streamable
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, log} from '@augment-vir/common';
+import {arrayToObject, extractErrorMessage, log} from '@augment-vir/common';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {CallToolRequestSchema, ListToolsRequestSchema} from '@modelcontextprotocol/sdk/types.js';
@@ -10,7 +10,9 @@ import {readFile, writeFile} from 'node:fs/promises';
 import {createServer, type Server} from 'node:http';
 import {join} from 'node:path';
 import {checkValidShape, defineShape} from 'object-shape-tester';
+import {isFolderMcpTargetKey} from '../build-api.js';
 import {type AgentTool, type AgentToolContext} from './agent-tools.js';
+import {type McpHub} from './mcp-hub.js';
 
 /** The MCP server name both providers list Agent Storm's tools under. */
 export const agentToolServerName = 'agent-storm';
@@ -25,6 +27,12 @@ export type AgentToolConnection = Readonly<{
     url: string;
     /** Identifies the calling thread. Sent as a bearer token. */
     token: string;
+    mcpHub: McpHub;
+    /**
+     * Each of the hub's servers by the URL on this server that reaches it with the hub's login,
+     * which takes the same token. Read again for servers added or removed since.
+     */
+    readMcpHubUrls(): Record<string, string>;
 }>;
 
 /**
@@ -65,9 +73,11 @@ export async function startAgentToolServer({
     context,
     instructions,
     dataDir,
+    mcpHub,
 }: Readonly<{
     tools: ReadonlyArray<AgentTool>;
     context: AgentToolContext;
+    mcpHub: McpHub;
     /** What both providers show their agent about the tools as a whole. */
     instructions: string;
     /** Where the port and token secret are kept between runs. */
@@ -173,6 +183,33 @@ export async function startAgentToolServer({
     const httpServer = createServer(async (request, response) => {
         const token = request.headers.authorization?.replace(/^Bearer /, '');
         const callerId = token ? readTokenThreadId(token) : undefined;
+        const hubServerName = /^\/mcp-hub\/([^/?]+)/.exec(request.url || '')?.[1];
+        if (hubServerName != undefined) {
+            /**
+             * A provider listing its MCP servers without a thread reaches the hub with its folder's
+             * token, which has no thread to check.
+             */
+            if (
+                !callerId ||
+                (!isFolderMcpTargetKey(callerId) && !(await context.isThreadActive(callerId)))
+            ) {
+                response.writeHead(401).end();
+                return;
+            }
+            try {
+                await mcpHub.proxy({
+                    serverName: decodeURIComponent(hubServerName),
+                    request,
+                    response,
+                });
+            } catch (error) {
+                log.warning(`An MCP hub request failed: ${extractErrorMessage(error)}`);
+                if (!response.headersSent) {
+                    response.writeHead(400).end();
+                }
+            }
+            return;
+        }
         /**
          * An archived or deleted thread's token stops working. Claude's MCP client sends several
          * requests a second even while its thread is idle, so this check must stay cheap.
@@ -222,14 +259,23 @@ export async function startAgentToolServer({
             mode: 0o600,
         },
     );
-    const url = `http://127.0.0.1:${address.port}/mcp`;
+    const origin = `http://127.0.0.1:${address.port}`;
 
     return {
         /** The connection a session of the thread uses, the same one each time. */
         connect(threadId: string) {
             return {
-                url,
+                url: `${origin}/mcp`,
                 token: `${threadId}.${signThreadId(threadId)}`,
+                mcpHub,
+                readMcpHubUrls() {
+                    return arrayToObject(mcpHub.listServerNames(), (name) => {
+                        return {
+                            key: name,
+                            value: `${origin}/mcp-hub/${encodeURIComponent(name)}`,
+                        };
+                    });
+                },
             };
         },
         async stop() {

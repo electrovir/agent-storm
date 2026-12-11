@@ -15,6 +15,7 @@ function createServer(state: McpServerState): McpServer {
         scope: 'user',
         toolCount: 0,
         isSignInSupported: false,
+        isRemovable: false,
     };
 }
 

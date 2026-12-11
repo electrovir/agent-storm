@@ -1,7 +1,12 @@
 // cspell:words agy pingdotgg
 import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
-import {awaitedBlockingMap, extractErrorMessage, wrapPromiseInTimeout} from '@augment-vir/common';
+import {
+    awaitedBlockingMap,
+    extractErrorMessage,
+    getObjectTypedEntries,
+    wrapPromiseInTimeout,
+} from '@augment-vir/common';
 import {randomUUID} from 'node:crypto';
 import {readdir} from 'node:fs/promises';
 import {
@@ -855,6 +860,24 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
                     const sessionParams = {
                         cwd,
                         mcpServers: [
+                            ...getObjectTypedEntries(agentTools.readMcpHubUrls()).map(
+                                ([
+                                    name,
+                                    url,
+                                ]) => {
+                                    return {
+                                        type: 'http',
+                                        name,
+                                        url,
+                                        headers: [
+                                            {
+                                                name: 'Authorization',
+                                                value: `Bearer ${agentTools.token}`,
+                                            },
+                                        ],
+                                    };
+                                },
+                            ),
                             {
                                 type: 'http',
                                 name: agentToolServerName,

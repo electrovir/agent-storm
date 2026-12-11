@@ -1,10 +1,13 @@
 import {assert} from '@augment-vir/assert';
+import {pickObjectKeys} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {parseUrl} from 'url-vir';
 import {type AgentToolConnection, startAgentToolServer} from './agent-tool-server.js';
 import {type AgentToolContext} from './agent-tools.js';
+import {startMcpHub} from './mcp-hub.js';
 
 const archivedThreadId = 'archived-thread';
 
@@ -18,6 +21,9 @@ async function startTestServer(dataDir: string) {
         } satisfies Partial<AgentToolContext> as AgentToolContext,
         instructions: '',
         dataDir,
+        mcpHub: await startMcpHub({
+            dataDir,
+        }),
     });
 }
 
@@ -96,6 +102,63 @@ describe(startAgentToolServer.name, () => {
         });
     });
 
+    it("rejects an archived thread's hub requests but not a folder's", async () => {
+        await withDataDir(async (dataDir) => {
+            const server = await startTestServer(dataDir);
+            try {
+                const statuses = await Promise.all(
+                    [
+                        'thread-1',
+                        archivedThreadId,
+                        'claude:/fixture/folder',
+                    ].map(async (key) => {
+                        const connection = server.connect(key);
+                        const response = await fetch(
+                            `${parseUrl(connection.url).origin}/mcp-hub/missing`,
+                            {
+                                method: 'POST',
+                                headers: {
+                                    authorization: `Bearer ${connection.token}`,
+                                },
+                            },
+                        );
+                        await response.body?.cancel();
+                        return response.status;
+                    }),
+                );
+                assert.deepEquals(
+                    statuses,
+                    [
+                        404,
+                        401,
+                        404,
+                    ],
+                );
+            } finally {
+                await server.stop();
+            }
+        });
+    });
+
+    it("answers a hub request whose server name can't be decoded with 400", async () => {
+        await withDataDir(async (dataDir) => {
+            const server = await startTestServer(dataDir);
+            try {
+                const connection = server.connect('thread-1');
+                const response = await fetch(`${parseUrl(connection.url).origin}/mcp-hub/%`, {
+                    method: 'POST',
+                    headers: {
+                        authorization: `Bearer ${connection.token}`,
+                    },
+                });
+                await response.body?.cancel();
+                assert.strictEquals(response.status, 400);
+            } finally {
+                await server.stop();
+            }
+        });
+    });
+
     it("keeps the last run's port and tokens", async () => {
         await withDataDir(async (dataDir) => {
             const firstServer = await startTestServer(dataDir);
@@ -105,11 +168,17 @@ describe(startAgentToolServer.name, () => {
             try {
                 assert.deepEquals(
                     {
-                        connection: secondServer.connect('thread-1'),
+                        connection: pickObjectKeys(secondServer.connect('thread-1'), [
+                            'url',
+                            'token',
+                        ]),
                         status: await requestStatus(firstConnection),
                     },
                     {
-                        connection: firstConnection,
+                        connection: pickObjectKeys(firstConnection, [
+                            'url',
+                            'token',
+                        ]),
                         status: 200,
                     },
                 );

@@ -1,0 +1,313 @@
+import {assert, check} from '@augment-vir/assert';
+import {describe, it} from '@augment-vir/test';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {createServer, type Server} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {McpServerState} from '../build-api.js';
+import {startMcpHub, type McpHub} from './mcp-hub.js';
+
+async function listenOnFreePort(server: Server) {
+    await new Promise<void>((resolve) => {
+        server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = server.address();
+    if (!address || check.isString(address)) {
+        throw new Error('The test server did not get a port.');
+    }
+    return `http://127.0.0.1:${address.port}`;
+}
+
+/**
+ * Starts an MCP server that accepts only `validAccessToken`, beside a token endpoint that refreshes
+ * to it, then a hub signed in to it with `accessToken`, and a server proxying to the hub.
+ */
+async function withHub(
+    {
+        accessToken,
+        validAccessToken,
+    }: Readonly<{
+        accessToken: string | undefined;
+        validAccessToken: string;
+    }>,
+    callback: (
+        params: Readonly<{
+            hub: McpHub;
+            proxyUrl: string;
+            serverUrl: string;
+            dataDir: string;
+            requests: ReadonlyArray<string>;
+        }>,
+    ) => Promise<void>,
+) {
+    const requests: string[] = [];
+    const upstream = createServer(async (request, response) => {
+        const body = Buffer.concat(await request.toArray()).toString();
+        requests.push(`${request.url} ${request.headers.authorization || ''} ${body}`);
+        if (request.url === '/token') {
+            response.writeHead(200, {
+                'content-type': 'application/json',
+            });
+            response.end(
+                JSON.stringify({
+                    access_token: validAccessToken,
+                    expires_in: 3600,
+                }),
+            );
+        } else if (request.headers.authorization === `Bearer ${validAccessToken}`) {
+            response.writeHead(200, {
+                'content-type': 'text/event-stream',
+                'mcp-session-id': 'session-1',
+            });
+            response.end('data: {}\n\n');
+        } else {
+            response.writeHead(401, {
+                'www-authenticate': 'Bearer',
+            });
+            response.end();
+        }
+    });
+    const upstreamUrl = await listenOnFreePort(upstream);
+    const dataDir = await mkdtemp(join(tmpdir(), 'mcp-hub-test-'));
+    await writeFile(
+        join(dataDir, 'mcp-hub.json'),
+        JSON.stringify({
+            test: {
+                serverUrl: `${upstreamUrl}/mcp`,
+                authorizationEndpoint: `${upstreamUrl}/authorize`,
+                tokenEndpoint: `${upstreamUrl}/token`,
+                clientId: 'client-1',
+                redirectUri: 'http://localhost:1/callback',
+                scope: '',
+                ...(accessToken
+                    ? {
+                          login: {
+                              accessToken,
+                              refreshToken: 'refresh-1',
+                          },
+                      }
+                    : {}),
+            },
+        }),
+    );
+    const hub = await startMcpHub({
+        dataDir,
+    });
+    const proxy = createServer(async (request, response) => {
+        await hub.proxy({
+            serverName: 'test',
+            request,
+            response,
+        });
+    });
+    const proxyUrl = await listenOnFreePort(proxy);
+    try {
+        await callback({
+            hub,
+            proxyUrl,
+            serverUrl: `${upstreamUrl}/mcp`,
+            dataDir,
+            requests,
+        });
+    } finally {
+        hub.stop();
+        proxy.close();
+        upstream.close();
+        await rm(dataDir, {
+            recursive: true,
+            force: true,
+        });
+    }
+}
+
+async function postThroughProxy(proxyUrl: string) {
+    const response = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: {
+            'content-type': 'application/json',
+            authorization: 'Bearer agent-storm-token',
+        },
+        body: '{"id":1}',
+    });
+    return {
+        status: response.status,
+        sessionId: response.headers.get('mcp-session-id'),
+        authenticate: response.headers.get('www-authenticate'),
+        body: await response.text(),
+    };
+}
+
+describe(startMcpHub.name, () => {
+    it("sends a request on with the server's login", async () => {
+        await withHub(
+            {
+                accessToken: 'access-1',
+                validAccessToken: 'access-1',
+            },
+            async ({proxyUrl, requests}) => {
+                assert.deepEquals(
+                    {
+                        response: await postThroughProxy(proxyUrl),
+                        requests,
+                    },
+                    {
+                        response: {
+                            status: 200,
+                            sessionId: 'session-1',
+                            authenticate: null,
+                            body: 'data: {}\n\n',
+                        },
+                        requests: [
+                            '/mcp Bearer access-1 {"id":1}',
+                        ],
+                    },
+                );
+            },
+        );
+    });
+
+    it('refreshes a rejected login once and saves it', async () => {
+        await withHub(
+            {
+                accessToken: 'expired',
+                validAccessToken: 'access-2',
+            },
+            async ({proxyUrl, serverUrl, dataDir, requests}) => {
+                const response = await postThroughProxy(proxyUrl);
+                const saved = await readFile(join(dataDir, 'mcp-hub.json'), 'utf8');
+                assert.deepEquals(
+                    {
+                        status: response.status,
+                        requests,
+                        login: JSON.parse(saved).test.login,
+                    },
+                    {
+                        status: 200,
+                        requests: [
+                            '/mcp Bearer expired {"id":1}',
+                            `/token  ${new URLSearchParams({
+                                grant_type: 'refresh_token',
+                                refresh_token: 'refresh-1',
+                                client_id: 'client-1',
+                                resource: serverUrl,
+                            }).toString()}`,
+                            '/mcp Bearer access-2 {"id":1}',
+                        ],
+                        login: {
+                            accessToken: 'access-2',
+                            refreshToken: 'refresh-1',
+                            expiresAt: JSON.parse(saved).test.login.expiresAt,
+                        },
+                    },
+                );
+            },
+        );
+    });
+
+    it('answers 401 while signed out', async () => {
+        await withHub(
+            {
+                accessToken: undefined,
+                validAccessToken: 'access-1',
+            },
+            async ({proxyUrl, requests}) => {
+                assert.deepEquals(
+                    {
+                        response: await postThroughProxy(proxyUrl),
+                        requests,
+                    },
+                    {
+                        response: {
+                            status: 401,
+                            sessionId: null,
+                            authenticate: null,
+                            body: '',
+                        },
+                        requests: [],
+                    },
+                );
+            },
+        );
+    });
+
+    it('refuses a server the user turned off, and lists it as off', async () => {
+        await withHub(
+            {
+                accessToken: 'access-1',
+                validAccessToken: 'access-1',
+            },
+            async ({hub, proxyUrl, requests}) => {
+                const control = hub.wrapMcpControl(undefined);
+                await control.setServerEnabled({
+                    serverName: 'test',
+                    isEnabled: false,
+                });
+                const offResponse = await postThroughProxy(proxyUrl);
+                const offServers = await control.listServers();
+                await control.setServerEnabled({
+                    serverName: 'test',
+                    isEnabled: true,
+                });
+                const onResponse = await postThroughProxy(proxyUrl);
+                assert.deepEquals(
+                    {
+                        statuses: [
+                            offResponse.status,
+                            onResponse.status,
+                        ],
+                        requests,
+                        states: [
+                            ...offServers,
+                            ...(await control.listServers()),
+                        ].map(({state}) => state),
+                    },
+                    {
+                        statuses: [
+                            403,
+                            200,
+                        ],
+                        requests: [
+                            '/mcp Bearer access-1 {"id":1}',
+                        ],
+                        states: [
+                            McpServerState.Disabled,
+                            McpServerState.Connected,
+                        ],
+                    },
+                );
+            },
+        );
+    });
+    it('refuses a taken name, and stops reaching a removed server', async () => {
+        await withHub(
+            {
+                accessToken: 'valid',
+                validAccessToken: 'valid',
+            },
+            async ({hub, proxyUrl, dataDir}) => {
+                await assert.throws(
+                    hub.addServer({
+                        serverName: 'test',
+                        serverUrl: 'https://example.com/mcp',
+                    }),
+                    {
+                        matchMessage: 'already exists',
+                    },
+                );
+                await hub.removeServer('test');
+                assert.deepEquals(
+                    {
+                        names: hub.listServerNames(),
+                        saved: JSON.parse(await readFile(join(dataDir, 'mcp-hub.json'), 'utf8')),
+                        status: (await postThroughProxy(proxyUrl)).status,
+                    },
+                    {
+                        names: [],
+                        saved: {},
+                        status: 404,
+                    },
+                );
+            },
+        );
+    });
+});

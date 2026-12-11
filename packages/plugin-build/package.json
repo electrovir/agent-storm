@@ -53,6 +53,7 @@
         "micromark-extension-gfm": "^3.0.0",
         "object-shape-tester": "^6.15.3",
         "schema-vir": "^0.9.0",
+        "url-vir": "^2.2.2",
         "vira": "^33.20.0"
     },
     "devDependencies": {

@@ -202,8 +202,9 @@ export type McpControl = Readonly<{
         }>,
     ): Promise<void>;
     /**
-     * Connects servers added to the config since the session started, which it otherwise only reads
-     * at startup. Unset where a session can't take new servers.
+     * Connects servers added to the config or the MCP hub since the session started, which it
+     * otherwise only reads at startup, and drops hub servers removed since. Unset where a session
+     * can't take new servers.
      */
     loadNewServers?: (() => Promise<void>) | undefined;
 }>;
@@ -276,6 +277,7 @@ export type ProviderAdapter = Readonly<{
                   cwd: string;
                   /** Replaces the environment the provider runs with. Unset inherits the server's. */
                   env: Record<string, string> | undefined;
+                  agentTools: AgentToolConnection;
               }>,
           ) => Promise<McpControl & Readonly<{close(): void}>>)
         | undefined;

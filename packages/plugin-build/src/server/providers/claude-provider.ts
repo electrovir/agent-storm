@@ -48,7 +48,11 @@ import {
 } from '../../build-api.js';
 import {parseReasoningEfforts} from '../../util/reasoning-effort.js';
 import {agentStormSkillsDir, claudePluginDir} from '../agent-storm-skills.js';
-import {agentToolServerName, agentToolTimeout} from '../agent-tool-server.js';
+import {
+    agentToolServerName,
+    agentToolTimeout,
+    type AgentToolConnection,
+} from '../agent-tool-server.js';
 import {providerAuthEnvNames} from '../auth-method-store.js';
 import {
     classifyClaudeCommands,
@@ -195,17 +199,21 @@ function readClaudeFastModeCheck({
     if (fastModeState == undefined || disabledReason === 'pending') {
         return undefined;
     }
-    return fastModeState === 'on'
+    /**
+     * `off` without a reason means nothing blocks fast mode. A turn that fast mode was turned on
+     * during reports this, and the next turn runs fast.
+     */
+    return fastModeState === 'cooldown'
         ? {
-              problem: undefined,
-              isLasting: true,
+              problem: 'Fast mode is paused after a rate limit.',
+              isLasting: false,
           }
-        : fastModeState === 'cooldown'
-          ? {
-                problem: 'Fast mode is paused after a rate limit.',
-                isLasting: false,
-            }
-          : claudeFastModeProblems[disabledReason || 'unknown'];
+        : disabledReason
+          ? claudeFastModeProblems[disabledReason]
+          : {
+                problem: undefined,
+                isLasting: true,
+            };
 }
 
 /**
@@ -480,6 +488,7 @@ function createClaudeMcpControl(claudeQuery: Query): McpControl {
                             toolCount: server.tools?.length ?? 0,
                             isSignInSupported:
                                 server.config?.type === 'http' || server.config?.type === 'sse',
+                            isRemovable: false,
                         };
                     })
             );
@@ -686,6 +695,22 @@ async function readConfiguredMcpServers({
     }
 }
 
+/**
+ * The MCP hub's servers, which replace any of the same name in Claude Code's own config, so a
+ * session uses the hub's login instead of Claude Code's.
+ */
+function createClaudeHubServers(agentTools: AgentToolConnection) {
+    return mapObjectValues(agentTools.readMcpHubUrls(), (name, url): McpServerConfig => {
+        return {
+            type: 'http',
+            url,
+            headers: {
+                Authorization: `Bearer ${agentTools.token}`,
+            },
+        };
+    });
+}
+
 /** Gives a session Agent Storm's own skills. */
 const agentStormPlugins = [
     {
@@ -809,13 +834,14 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 });
             }
         },
-        openMcpControl({cwd, env}) {
+        openMcpControl({cwd, env, agentTools}) {
             const prompt = createMessageQueue();
             const claudeQuery = query({
                 prompt,
                 options: {
                     cwd,
                     env: createClaudeEnv(env),
+                    mcpServers: createClaudeHubServers(agentTools),
                 },
             });
             return Promise.resolve({
@@ -1137,7 +1163,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 }
             };
 
-            const sessionMcpServers = {
+            const ownMcpServers = {
                 ...mapObjectValues(tools?.mcpServers || {}, (name, server): McpServerConfig => {
                     return {
                         type: 'stdio',
@@ -1157,6 +1183,15 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     alwaysLoad: true,
                 },
             } satisfies Record<string, McpServerConfig>;
+
+            /** Reads the hub's servers again, so the session picks up ones added or removed since. */
+            function readSessionMcpServers() {
+                return {
+                    ...state.addedMcpServers,
+                    ...createClaudeHubServers(agentTools),
+                    ...ownMcpServers,
+                };
+            }
 
             const claudeQuery = query({
                 prompt: messages,
@@ -1237,7 +1272,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                             spawnOptions,
                         });
                     },
-                    mcpServers: sessionMcpServers,
+                    mcpServers: readSessionMcpServers(),
                     plugins: agentStormPlugins,
                     hooks: {
                         PreToolUse: [
@@ -1347,7 +1382,16 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     } else if (message.error === 'rate_limit' && state.isPlanLogin) {
                         state.isPlanLimitReached = true;
                     }
-                    await handleAssistantMessage(message.message);
+                    /** Claude Code sends a failed request's error as an assistant message. */
+                    if (message.error) {
+                        await sink.addErrorNotice(
+                            message.message.content
+                                .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+                                .join('\n') || `Claude failed: ${message.error}.`,
+                        );
+                    } else {
+                        await handleAssistantMessage(message.message);
+                    }
                 } else if (message.type === 'user') {
                     await handleToolResults(message.message.content);
                 } else if (message.type === 'result') {
@@ -1370,7 +1414,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                             await sink.setStatus(ThreadStatus.Idle);
                         }
                     } else {
-                        /** An `is_error` success already showed its error as an assistant message. */
+                        /** An `is_error` success already showed its assistant message's error. */
                         if (message.subtype !== 'success') {
                             await sink.addErrorNotice(
                                 message.errors.join('\n') || `Claude stopped: ${message.subtype}.`,
@@ -1620,12 +1664,14 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             }
 
             /**
-             * Claude Code gives up on an MCP server after a few failed reconnects, so a process
-             * that outlived an Agent Storm restart can have given up on the tool server while it
-             * was down.
+             * A process that outlived an Agent Storm restart keeps the MCP servers it started with,
+             * which can predate the hub's, and Claude Code gives up on an MCP server after a few
+             * failed reconnects, so it can have given up on the tool server while it was down.
+             * Setting servers that already match changes nothing.
              */
-            async function reconnectAgentTools() {
+            async function syncMcpServers() {
                 try {
+                    await claudeQuery.setMcpServers(readSessionMcpServers());
                     const servers = await claudeQuery.mcpServerStatus();
                     if (
                         servers.some((server) => {
@@ -1642,7 +1688,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             }
 
             void readPlanLogin();
-            void reconnectAgentTools();
+            void syncMcpServers();
             void readMessages(sink);
 
             return Promise.resolve({
@@ -1663,19 +1709,13 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         const newServers = configured.filter(
                             (server) => !loadedNames.includes(server.name),
                         );
-                        if (!newServers.length) {
-                            return;
-                        }
                         state.addedMcpServers = newServers.reduce((servers, server) => {
                             return {
                                 ...servers,
                                 [server.name]: server.config,
                             };
                         }, state.addedMcpServers);
-                        await claudeQuery.setMcpServers({
-                            ...sessionMcpServers,
-                            ...state.addedMcpServers,
-                        });
+                        await claudeQuery.setMcpServers(readSessionMcpServers());
                     },
                 },
                 async send({text, userTextStart}) {
