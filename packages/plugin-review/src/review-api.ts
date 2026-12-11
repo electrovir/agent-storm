@@ -262,6 +262,16 @@ export const reviewApi = definePluginApi({
                 ],
             }),
         },
+        /**
+         * The newest Build thread in the branch's local checkout. Undefined when there's none, or
+         * when the branch is its repo's default branch.
+         */
+        readBranchThread: {
+            requestShape: pullRequestBranchShape,
+            responseShape: defineShape({
+                threadId: nullableShape(''),
+            }),
+        },
         /** Where the manual-review skill says the review of one PR branch stands. */
         readManualReviewState: {
             requestShape: manualReviewTargetShape,

@@ -1,14 +1,15 @@
 // cspell:words meslo menlo
 
-import {type ReviewQueuePr} from '@agent-storm/common';
+import {type PullRequestBranch, type ReviewQueuePr} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {wait} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
-import {css, defineElementEvent, html, listen, nothing, unsafeHTML} from 'element-vir';
+import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LucideCopyCheckIcon,
     LucideCopyIcon,
+    LucideMessageSquareIcon,
     LucideRotateCwIcon,
     tooltip,
     ViraButton,
@@ -18,11 +19,13 @@ import {
     ViraSize,
     viraThemeByKeys,
 } from 'vira';
-import {sanitizeGitHubHtml} from '../../util/github-markdown.js';
+import {renderGitHubHtml} from '../../util/github-markdown.js';
+import {reviewClient} from '../../util/review-client.js';
 import {commentHeaderStyles} from './review-pane-styles.js';
 
 const copyIcon = createSizedIcon(LucideCopyIcon, 14);
 const copiedIcon = createSizedIcon(LucideCopyCheckIcon, 14);
+const threadIcon = createSizedIcon(LucideMessageSquareIcon, 14);
 
 /** The Review pane's PR author, title, branch, link, and refresh button. */
 export const VirReviewPaneHeader = defineAppElement<{
@@ -31,15 +34,25 @@ export const VirReviewPaneHeader = defineAppElement<{
     pullRequest: Readonly<
         Pick<ReviewQueuePr, 'title' | 'titleHtml' | 'url' | 'branchName' | 'baseBranchName'>
     >;
+    repo: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName'>>;
     isRefreshing: boolean;
 }>()({
     tagName: 'vir-review-pane-header',
     events: {
         refreshRequested: defineElementEvent<void>(),
+        /** Carries the id of the Build thread in the base branch's checkout. */
+        baseBranchThreadOpened: defineElementEvent<string>(),
     },
     state() {
         return {
             isUrlCopied: false,
+            baseBranchThreadId: asyncProp({
+                async updateCallback(branch: Readonly<PullRequestBranch>) {
+                    return branch.branchName
+                        ? (await reviewClient.call('readBranchThread', branch)).threadId
+                        : undefined;
+                },
+            }),
         };
     },
     styles: css`
@@ -105,6 +118,12 @@ export const VirReviewPaneHeader = defineAppElement<{
             }
         }
 
+        .branch-line {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+
         .branch-name {
             font-family: monospace;
             color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
@@ -124,6 +143,14 @@ export const VirReviewPaneHeader = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
+        state.baseBranchThreadId.update({
+            owner: inputs.repo.owner,
+            repoName: inputs.repo.repoName,
+            branchName: inputs.pullRequest.baseBranchName,
+        });
+        const baseBranchThreadId = state.baseBranchThreadId.isResolved()
+            ? state.baseBranchThreadId.value
+            : undefined;
         return html`
             ${inputs.author
                 ? html`
@@ -144,14 +171,37 @@ export const VirReviewPaneHeader = defineAppElement<{
             <div class="heading">
                 <h2>
                     ${inputs.pullRequest.titleHtml
-                        ? unsafeHTML(sanitizeGitHubHtml(inputs.pullRequest.titleHtml))
+                        ? renderGitHubHtml(inputs.pullRequest.titleHtml)
                         : inputs.pullRequest.title}
                 </h2>
-                <span class="branch-name">
-                    ${inputs.pullRequest.branchName}${inputs.pullRequest.baseBranchName
-                        ? ` → ${inputs.pullRequest.baseBranchName}`
-                        : ''}
-                </span>
+                <div class="branch-line">
+                    <span class="branch-name">
+                        ${inputs.pullRequest.branchName}${inputs.pullRequest.baseBranchName
+                            ? ` → ${inputs.pullRequest.baseBranchName}`
+                            : ''}
+                    </span>
+                    ${baseBranchThreadId
+                        ? html`
+                              <${ViraButton.assign({
+                                  buttonSize: ViraSize.Small,
+                                  buttonEmphasis: ViraEmphasis.Subtle,
+                                  color: ViraColorVariant.Neutral,
+                                  icon: threadIcon,
+                              })}
+                                  ${tooltip(
+                                      `Open the Build thread of ${inputs.pullRequest.baseBranchName}.`,
+                                  )}
+                                  ${listen('click', () => {
+                                      dispatch(
+                                          new events.baseBranchThreadOpened({
+                                              detail: baseBranchThreadId,
+                                          }),
+                                      );
+                                  })}
+                              ></${ViraButton}>
+                          `
+                        : nothing}
+                </div>
                 <div class="pr-url">
                     <${ViraLink.assign({
                         link: {

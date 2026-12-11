@@ -32,9 +32,16 @@ import {
 } from './review-comments.js';
 import {readReviewExplanations} from './review-explanations.js';
 import {findManualReviewCopy, sweepDeletingReviewFolders} from './review-folders.js';
-import {readReviewBuild, setReviewBuild, setReviewHost} from './review-host.js';
+import {readReviewBuild, readReviewHost, setReviewBuild, setReviewHost} from './review-host.js';
 import {startReviewNotifications} from './review-notifications.js';
-import {getWatchModeInfo, isWatchModeBusy, setWatchMode, startWatchMode} from './watch-mode.js';
+import {findReviewedCheckouts} from './reviewed-checkouts.js';
+import {
+    getWatchModeInfo,
+    isWatchModeBusy,
+    readDefaultBranch,
+    setWatchMode,
+    startWatchMode,
+} from './watch-mode.js';
 
 const ok = {
     ok: true,
@@ -199,6 +206,28 @@ export default definePluginServer({
                                 origin: thread.origin,
                             };
                         }),
+                    };
+                },
+                async readBranchThread(branch) {
+                    const [folder] = await findReviewedCheckouts({
+                        deps: readReviewHost(),
+                        branches: [
+                            branch,
+                        ],
+                    });
+                    if (!folder || (await readDefaultBranch(folder)) === branch.branchName) {
+                        return {
+                            threadId: undefined,
+                        };
+                    }
+                    const thread = await (
+                        await readReviewBuild()
+                    ).findPluginThread({
+                        cwd: folder,
+                        origin: ThreadOrigin.User,
+                    });
+                    return {
+                        threadId: thread?.id,
                     };
                 },
                 async readManualReviewState(request) {

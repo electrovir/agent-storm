@@ -1,4 +1,11 @@
-import {diffPaneId, DiffView, PaneKind, reviewPaneId, type DiffTabState} from '@agent-storm/common';
+import {
+    buildPluginId,
+    diffPaneId,
+    DiffView,
+    PaneKind,
+    reviewPaneId,
+    type DiffTabState,
+} from '@agent-storm/common';
 import {
     addTab,
     createTabId,
@@ -16,6 +23,7 @@ import {createSizedIcon, LucideScanEyeIcon} from 'vira';
 import {isReviewFolder, reviewExtension} from '../../util/review-extension.js';
 import {findReviewState} from '../../util/review-state.js';
 import {VirPaneReview} from './vir-pane-review.element.js';
+import {VirReviewPaneHeader} from './vir-review-pane-header.element.js';
 import {VirReviewPane} from './vir-review-pane.element.js';
 
 function renderReview(params: PaneRenderParams) {
@@ -51,6 +59,12 @@ function renderReview(params: PaneRenderParams) {
                     );
                 });
                 paneReview.setManualReviewStarting(true);
+            })}
+            ${listen(VirReviewPaneHeader.events.baseBranchThreadOpened, (event) => {
+                params.context.navigate([
+                    buildPluginId,
+                    event.detail,
+                ]);
             })}
         ></${VirPaneReview}>
     `;

@@ -6,8 +6,8 @@ import {
 } from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {convertDuration} from 'date-vir';
-import {css, defineElementEvent, html, listen, nothing, unsafeHTML} from 'element-vir';
-import {sanitizeGitHubHtml} from '../../util/github-markdown.js';
+import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {renderGitHubHtml} from '../../util/github-markdown.js';
 import {type ReviewPanePr} from '../../util/pane-review.js';
 import {reviewPrKey, ReviewVerdict, type PrReviewsObservable} from '../../util/pr-reviews.js';
 import {loadReviewPanePr} from './review-pane-load.js';
@@ -210,6 +210,7 @@ export const VirReviewPane = defineAppElement<{
                 author: inputs.pullRequest.author,
                 authorAvatarUrl: inputs.pullRequest.authorAvatarUrl,
                 pullRequest: shownPr,
+                repo: inputs.pullRequest,
                 isRefreshing,
             })}
                 ${listen(VirReviewPaneHeader.events.refreshRequested, async () => {
@@ -236,9 +237,7 @@ export const VirReviewPane = defineAppElement<{
             ></${VirReviewPaneActions}>
             ${shownPr.bodyHtml
                 ? html`
-                      <div class="description markdown">
-                          ${unsafeHTML(sanitizeGitHubHtml(shownPr.bodyHtml))}
-                      </div>
+                      <div class="description markdown">${renderGitHubHtml(shownPr.bodyHtml)}</div>
                   `
                 : nothing}
             <${VirReviewPaneConversations.assign({
