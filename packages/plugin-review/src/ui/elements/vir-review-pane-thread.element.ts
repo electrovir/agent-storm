@@ -134,7 +134,7 @@ export const VirReviewPaneThread = defineAppElement<{
                               })}
                                   class="thread-time"
                               >
-                                  ${relativeTime(starter.createdAt)}
+                                  ${relativeTime(starter)}
                               </${ViraLink}>
                           `
                         : nothing}

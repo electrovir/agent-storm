@@ -10,15 +10,7 @@ import {
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
 import {colorCss} from '@electrovir/color';
-import {
-    css,
-    defineElementEvent,
-    html,
-    type HTMLTemplateResult,
-    listen,
-    nothing,
-    unsafeHTML,
-} from 'element-vir';
+import {css, defineElementEvent, html, type HTMLTemplateResult, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LucideCircleExclamationPointIcon,
@@ -38,7 +30,7 @@ import {
     viraThemeByKeys,
     ViraThemeColorName,
 } from 'vira';
-import {sanitizeGitHubHtml} from '../../util/github-markdown.js';
+import {renderGitHubHtml} from '../../util/github-markdown.js';
 import {PrQueueKind} from '../../util/pr-queues.js';
 import {queuePrStatusDisplays} from './review-sidebar-display.js';
 
@@ -325,7 +317,7 @@ export const VirReviewSidebarRow = defineAppElement<{
                     </span>
                     <span class="name">
                         ${inputs.pr.titleHtml
-                            ? unsafeHTML(sanitizeGitHubHtml(inputs.pr.titleHtml))
+                            ? renderGitHubHtml(inputs.pr.titleHtml)
                             : inputs.pr.title}
                     </span>
                     <span class="trailing">

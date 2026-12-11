@@ -1,5 +1,4 @@
 import {defineActivity, noPaneAttentions, PaneAttention} from '@agent-storm/core/frontend';
-import {check} from '@augment-vir/assert';
 import {getObjectTypedValues} from '@augment-vir/common';
 import {html} from 'element-vir';
 import {reviewActivityId} from '../../review-api.js';
@@ -72,13 +71,22 @@ export const reviewActivity = defineActivity({
     },
     findRestoredSubPaths({context, state}) {
         const reviewablePrs = getReviewablePrsByRouteKey(state.prQueues.value);
-        const pullRequest = context.uiLayout
-            .readRemembered(reviewMemory.selectedPullRequest)
-            .map((rememberedKey) => {
-                return reviewablePrs?.get(rememberedKey);
-            })
-            .find(check.isDefined);
-        return pullRequest ? subPathsForPullRequest(pullRequest) : undefined;
+        if (!reviewablePrs?.size) {
+            return undefined;
+        }
+        /**
+         * A loop instead of `.map().find()` so it stops at the first remembered key that still
+         * matches.
+         */
+        for (const rememberedKey of context.uiLayout.readRemembered(
+            reviewMemory.selectedPullRequest,
+        )) {
+            const pullRequest = reviewablePrs.get(rememberedKey);
+            if (pullRequest) {
+                return subPathsForPullRequest(pullRequest);
+            }
+        }
+        return undefined;
     },
     findRedirect({subPaths}) {
         return subPaths.length && subPaths.length !== 3 ? [] : undefined;

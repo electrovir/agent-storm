@@ -102,7 +102,7 @@ export const VirReviewPaneReview = defineAppElement<{
                                 newTab: true,
                             },
                         })}>
-                            ${relativeTime(inputs.review.createdAt)}
+                            ${relativeTime(inputs.review)}
                         </${ViraLink}>
                     </div>
                 </div>

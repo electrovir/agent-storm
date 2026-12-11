@@ -201,6 +201,10 @@ export function getShownPrQueues({
         const verdictSentPrs: ReviewQueuePr[] = [];
         let pullRequests: ReviewQueuePr[] | undefined;
         shownQueue.pullRequests.forEach((pr, index) => {
+            if (!prReviews.verdicts[pr.url]) {
+                pullRequests?.push(pr);
+                return;
+            }
             const shouldMoveToReviewed =
                 kind === PrQueueKind.Review &&
                 hasRecentVerdict({

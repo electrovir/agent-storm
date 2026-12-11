@@ -27,6 +27,8 @@ export const reactionNames: Readonly<Record<GitHubReaction, string>> = {
 /** In declaration order, which is the order GitHub's own reaction picker uses. */
 export const allReactions = getEnumValues(GitHubReaction);
 
+const reactorListFormatter = new Intl.ListFormat('en');
+
 /**
  * The hover text github.com shows on a reaction, such as "alice, bob, and 3 more reacted with
  * heart".
@@ -34,7 +36,7 @@ export const allReactions = getEnumValues(GitHubReaction);
 export function describeReactors({reaction, count, reactors}: Readonly<GitHubReactionGroup>) {
     const hiddenCount = count - reactors.length;
     return [
-        new Intl.ListFormat('en').format(
+        reactorListFormatter.format(
             hiddenCount > 0
                 ? [
                       ...reactors,

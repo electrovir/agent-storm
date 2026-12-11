@@ -1,6 +1,6 @@
 import {type GitHubComment, type GitHubReaction} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, defineElementEvent, html, listen, nothing, unsafeHTML} from 'element-vir';
+import {css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LoaderAnimated24Icon,
@@ -17,7 +17,7 @@ import {
     ViraTextArea,
     ViraThemeColorName,
 } from 'vira';
-import {sanitizeGitHubHtml} from '../../util/github-markdown.js';
+import {renderGitHubHtml} from '../../util/github-markdown.js';
 import {
     allReactions,
     describeReactors,
@@ -85,12 +85,12 @@ export const VirReviewPaneComment = defineAppElement<{
             gap: 8px;
         }
     `,
-    render({inputs, dispatch, events}) {
+    render({inputs, dispatch, events, host}) {
         function toggleReaction(reaction: GitHubReaction) {
             dispatch(
                 new events.reactionToggled({
                     detail: {
-                        comment: inputs.comment,
+                        comment: host.instanceInputs.comment,
                         reaction,
                     },
                 }),
@@ -121,9 +121,7 @@ export const VirReviewPaneComment = defineAppElement<{
         const bodyTemplate =
             editDraft == undefined
                 ? html`
-                      <div class="markdown">
-                          ${unsafeHTML(sanitizeGitHubHtml(inputs.comment.bodyHtml))}
-                      </div>
+                      <div class="markdown">${renderGitHubHtml(inputs.comment.bodyHtml)}</div>
                   `
                 : html`
                       <${ViraTextArea.assign({
@@ -195,7 +193,7 @@ export const VirReviewPaneComment = defineAppElement<{
                         newTab: true,
                     },
                 })}>
-                    ${relativeTime(inputs.comment.createdAt)}
+                    ${relativeTime(inputs.comment)}
                 </${ViraLink}>
             </div>
             ${bodyTemplate}
@@ -230,16 +228,18 @@ export const VirReviewPaneComment = defineAppElement<{
                         slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
                         ${tooltip('Add reaction')}
                     ></${ViraButton}>
-                    ${renderMenuItemEntries(
-                        allReactions.map((reaction) => {
-                            return {
-                                content: `${reactionEmoji[reaction]} ${reactionNames[reaction]}`,
-                                onClick() {
-                                    toggleReaction(reaction);
-                                },
-                            };
-                        }),
-                    )}
+                    ${guard([host], () => {
+                        return renderMenuItemEntries(
+                            allReactions.map((reaction) => {
+                                return {
+                                    content: `${reactionEmoji[reaction]} ${reactionNames[reaction]}`,
+                                    onClick() {
+                                        toggleReaction(reaction);
+                                    },
+                                };
+                            }),
+                        );
+                    })}
                 </${ViraMenuTrigger}>
                 ${inputs.comment.viewerCanEdit && editDraft == undefined
                     ? html`

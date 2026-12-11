@@ -9,6 +9,8 @@
  * let through still has to be on the list here to survive.
  */
 
+import {guard, unsafeHTML} from 'element-vir';
+
 /**
  * Elements GitHub-flavored markdown can legitimately produce. Everything else is unwrapped or
  * dropped. `DETAILS` / `SUMMARY` are here because collapsible sections are ordinary GFM and work
@@ -153,11 +155,15 @@ function scrubElement(element: Element): void {
  * Scrub one of GitHub's rendered HTML strings down to the allow-list above. Returns a string so it
  * can go through lit's `unsafeHTML`; it is only "unsafe" in the sense that lit doesn't escape it.
  */
-export function sanitizeGitHubHtml(html: string): string {
+function sanitizeGitHubHtml(html: string): string {
     if (!html) {
         return '';
     }
     const parsed = new DOMParser().parseFromString(html, 'text/html');
     Array.from(parsed.body.children).forEach(scrubElement);
     return parsed.body.innerHTML;
+}
+
+export function renderGitHubHtml(html: string) {
+    return guard([html], () => unsafeHTML(sanitizeGitHubHtml(html)));
 }

@@ -27,40 +27,23 @@ export function parseDiffHunkTail(diffHunk: string) {
         ...lines
     ] = diffHunk.split('\n');
     const startLines = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(header);
+    /** The counters advance inside one map pass so no accumulator array is copied per line. */
+    let oldLineNumber = Number(startLines?.[1] || 1);
+    let newLineNumber = Number(startLines?.[2] || 1);
     return lines
         .filter((line) => !line.startsWith('\\'))
-        .reduce<{
-            lines: DiffHunkLine[];
-            oldLineNumber: number;
-            newLineNumber: number;
-        }>(
-            (result, line) => {
-                const type = line.startsWith('+')
-                    ? DiffLineType.Added
-                    : line.startsWith('-')
-                      ? DiffLineType.Removed
-                      : DiffLineType.Context;
-                return {
-                    lines: [
-                        ...result.lines,
-                        {
-                            type,
-                            oldLineNumber:
-                                type === DiffLineType.Added ? undefined : result.oldLineNumber,
-                            newLineNumber:
-                                type === DiffLineType.Removed ? undefined : result.newLineNumber,
-                            text: line.slice(1),
-                        },
-                    ],
-                    oldLineNumber: result.oldLineNumber + (type === DiffLineType.Added ? 0 : 1),
-                    newLineNumber: result.newLineNumber + (type === DiffLineType.Removed ? 0 : 1),
-                };
-            },
-            {
-                lines: [],
-                oldLineNumber: Number(startLines?.[1] || 1),
-                newLineNumber: Number(startLines?.[2] || 1),
-            },
-        )
-        .lines.slice(-shownDiffLineCount);
+        .map((line) => {
+            const type = line.startsWith('+')
+                ? DiffLineType.Added
+                : line.startsWith('-')
+                  ? DiffLineType.Removed
+                  : DiffLineType.Context;
+            return {
+                type,
+                oldLineNumber: type === DiffLineType.Added ? undefined : oldLineNumber++,
+                newLineNumber: type === DiffLineType.Removed ? undefined : newLineNumber++,
+                text: line.slice(1),
+            } satisfies DiffHunkLine;
+        })
+        .slice(-shownDiffLineCount);
 }

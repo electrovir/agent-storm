@@ -9,6 +9,7 @@ import {
 } from '@agent-storm/common';
 import {defineAppElement, spinAnimationCss, spinKeyframesCss} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {css, html, listen, nothing, repeat} from 'element-vir';
 import {createSizedIcon, LucideLoaderIcon, ViraDropdown, ViraIcon} from 'vira';
 import {type PrReviewsObservable} from '../../util/pr-reviews.js';
@@ -32,6 +33,74 @@ const conversationSortDirections: Record<ConversationSortOrder, number> = {
     [ConversationSortOrder.NewestFirst]: -1,
     [ConversationSortOrder.OldestFirst]: 1,
 };
+
+function buildConversationTimeline({threads, reviews, reviewRequests, pushes}: Readonly<ReviewPr>) {
+    /** GitHub's UTC ISO 8601 timestamps sort chronologically as plain strings. */
+    const oldestFirst = [
+        ...threads.map((thread) => {
+            return {
+                id: thread.id,
+                createdAt: thread.comments[0]?.createdAt || '',
+                thread,
+            };
+        }),
+        ...reviews.map((review) => {
+            return {
+                id: review.id,
+                createdAt: review.createdAt,
+                review,
+            };
+        }),
+        ...reviewRequests.map((request) => {
+            return {
+                id: request.id,
+                createdAt: request.createdAt,
+                request,
+            };
+        }),
+        ...pushes.map((push) => {
+            return {
+                id: push.id,
+                createdAt: push.createdAt,
+                push,
+            };
+        }),
+    ].toSorted((first, second) => first.createdAt.localeCompare(second.createdAt));
+    /**
+     * A run of pushes from one author reads as a single push, shown as the run's latest push (its
+     * time and whether it was forced).
+     */
+    return oldestFirst.filter((entry, index) => {
+        const next = oldestFirst[index + 1];
+        return !(
+            'push' in entry &&
+            next &&
+            'push' in next &&
+            next.push.pusher === entry.push.pusher
+        );
+    });
+}
+
+const conversationTimelinesByPr = new WeakMap<
+    Readonly<ReviewPr>,
+    Partial<Record<ConversationSortOrder, ReturnType<typeof buildConversationTimeline>>>
+>();
+
+function readConversationTimeline(pr: Readonly<ReviewPr>, sortOrder: ConversationSortOrder) {
+    const timelines = getOrSetFromMap(conversationTimelinesByPr, pr, () => {
+        return {};
+    });
+    timelines[ConversationSortOrder.OldestFirst] ??= buildConversationTimeline(pr);
+    timelines[sortOrder] ??= timelines[ConversationSortOrder.OldestFirst].toSorted(
+        (first, second) => {
+            return (
+                conversationSortDirections[sortOrder] *
+                first.createdAt.localeCompare(second.createdAt)
+            );
+        },
+    );
+    return timelines[sortOrder];
+}
 
 /**
  * The PR's review threads, reviews, and review requests in one sorted list. Owns every reply, edit,
@@ -184,7 +253,7 @@ export const VirReviewPaneConversations = defineAppElement<{
                         : nothing}
                     <span class="comment-author">${request.requester || 'Someone'}</span>
                     ${request.isReRequest ? 're-requested your review' : 'requested your review'}
-                    <span>${relativeTime(request.createdAt)}</span>
+                    <span>${relativeTime(request)}</span>
                 </div>
             `;
         }
@@ -204,7 +273,7 @@ export const VirReviewPaneConversations = defineAppElement<{
                               <span class="commit-hash">${push.commitHash}</span>
                           `
                         : nothing}
-                    <span>${relativeTime(push.createdAt)}</span>
+                    <span>${relativeTime(push)}</span>
                 </div>
             `;
         }
@@ -229,57 +298,7 @@ export const VirReviewPaneConversations = defineAppElement<{
         }
 
         const sortOrder = state.sortOrder;
-        /** GitHub's UTC ISO 8601 timestamps sort chronologically as plain strings. */
-        const oldestFirst = [
-            ...inputs.prDetails.threads.map((thread) => {
-                return {
-                    id: thread.id,
-                    createdAt: thread.comments[0]?.createdAt || '',
-                    thread,
-                };
-            }),
-            ...inputs.prDetails.reviews.map((review) => {
-                return {
-                    id: review.id,
-                    createdAt: review.createdAt,
-                    review,
-                };
-            }),
-            ...inputs.prDetails.reviewRequests.map((request) => {
-                return {
-                    id: request.id,
-                    createdAt: request.createdAt,
-                    request,
-                };
-            }),
-            ...inputs.prDetails.pushes.map((push) => {
-                return {
-                    id: push.id,
-                    createdAt: push.createdAt,
-                    push,
-                };
-            }),
-        ].toSorted((first, second) => first.createdAt.localeCompare(second.createdAt));
-        /**
-         * A run of pushes from one author reads as a single push, shown as the run's latest push
-         * (its time and whether it was forced).
-         */
-        const timeline = oldestFirst
-            .filter((entry, index) => {
-                const next = oldestFirst[index + 1];
-                return !(
-                    'push' in entry &&
-                    next &&
-                    'push' in next &&
-                    next.push.pusher === entry.push.pusher
-                );
-            })
-            .toSorted((first, second) => {
-                return (
-                    conversationSortDirections[sortOrder] *
-                    first.createdAt.localeCompare(second.createdAt)
-                );
-            });
+        const timeline = readConversationTimeline(inputs.prDetails, sortOrder);
 
         return html`
             <div class="threads-header">
