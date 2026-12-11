@@ -54,6 +54,7 @@
         "element-vir": "^27.0.2",
         "istanbul-smart-text-reporter": "^1.1.5",
         "typescript": "^6.0.3",
+        "url-vir": "^2.2.2",
         "vira": "^33.20.0"
     },
     "peerDependencies": {

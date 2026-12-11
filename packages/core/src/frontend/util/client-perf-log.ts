@@ -61,15 +61,14 @@ function mergeTimings({
     previous: ReadonlyArray<Readonly<PerfTiming>>;
     current: ReadonlyArray<Readonly<PerfTiming>>;
 }>) {
-    if (!previous.length || !current.length) {
-        return previous.length ? previous : current;
+    if (!current.length) {
+        return previous;
+    } else if (!previous.length) {
+        return current;
     }
     const cachedMerge = timingMergesByPreviousWindow.get(previous);
-    /** `recordPerf` replaces the timing object on every sample. */
-    if (
-        cachedMerge?.current.length === current.length &&
-        current.every((timing, index) => timing === cachedMerge.current[index])
-    ) {
+    /** The perf window keeps its category snapshot until another sample arrives. */
+    if (cachedMerge?.current === current) {
         return cachedMerge.merged;
     }
     const previousByName =
@@ -102,14 +101,29 @@ function mergeTimings({
 
 /** The sorted result per timings array, so the same array is never sorted twice. */
 const slowestByTimings = new WeakMap<ReadonlyArray<Readonly<PerfTiming>>, PerfTiming[]>();
+const emptySlowestTimings: PerfTiming[] = [];
 
 function listSlowest(timings: ReadonlyArray<Readonly<PerfTiming>>) {
+    if (!timings.length) {
+        return emptySlowestTimings;
+    }
     return getOrSetFromMap(slowestByTimings, timings, () => {
         return listSlowestEntries(
             timings,
             ({totalMilliseconds}) => totalMilliseconds,
             listedEntryCount,
         ).map(roundTiming);
+    });
+}
+
+const renderCountsByTimings = new WeakMap<ReadonlyArray<Readonly<PerfTiming>>, number>();
+
+function countRenders(timings: ReadonlyArray<Readonly<PerfTiming>>) {
+    if (!timings.length) {
+        return 0;
+    }
+    return getOrSetFromMap(renderCountsByTimings, timings, () => {
+        return timings.reduce((sum, render) => sum + render.count, 0);
     });
 }
 
@@ -196,7 +210,7 @@ export function installClientPerfLog() {
             csrfHeaderName,
             csrfToken: readCsrfToken(),
             activity: {
-                totalRenderCount: renders.reduce((sum, render) => sum + render.count, 0),
+                totalRenderCount: countRenders(renders),
                 renders: listSlowest(renders),
                 requests: listSlowest(
                     mergeTimings({
@@ -243,11 +257,13 @@ export function installClientPerfLog() {
                 blockedMilliseconds < suspendedMilliseconds &&
                 document.visibilityState === 'visible'
             ) {
-                recordPerf({
-                    category: PerfCategory.Stall,
-                    name: 'main thread',
-                    milliseconds: blockedMilliseconds,
-                });
+                recordPerf(
+                    {
+                        category: PerfCategory.Stall,
+                        name: 'main thread',
+                    },
+                    blockedMilliseconds,
+                );
             }
         }, stallCheckMilliseconds);
     }
@@ -262,7 +278,7 @@ export function installClientPerfLog() {
             const requests = readCategory(PerfCategory.Request);
             tracking.previousRenders = renders;
             tracking.previousRequests = requests;
-            const totalRenderCount = renders.reduce((sum, render) => sum + render.count, 0);
+            const totalRenderCount = countRenders(renders);
             const isSlow =
                 !!stalls ||
                 totalRenderCount >= busyRenderCount ||

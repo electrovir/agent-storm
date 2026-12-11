@@ -1,14 +1,15 @@
-import {definePluginApi, publicUserShape, UserRole} from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {clientErrorEndpoint, definePluginApi, publicUserShape, UserRole} from '@agent-storm/common';
+import {assert, check} from '@augment-vir/assert';
 import {DeferredPromise} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {CommonWebSocketState, MockWebSocket} from '@rest-vir/api';
 import {defineShape} from 'object-shape-tester';
+import {parseUrl} from 'url-vir';
 import {client} from './api-client.js';
 import {createPluginApiClient} from './plugin-api-client.js';
 
 describe(createPluginApiClient.name, () => {
-    it('delivers events in order and applies new subscriptions to the next message', async () => {
+    it('keeps delivering events and reconnecting when listeners fail', async () => {
         const eventShape = defineShape('');
         const api = definePluginApi({
             pluginId: 'fixture',
@@ -24,16 +25,38 @@ describe(createPluginApiClient.name, () => {
             pluginId: 'other-fixture',
         });
         const messages: string[] = [];
+        const reports: string[] = [];
+        const reported = new DeferredPromise<void>();
+        const reportedReconnectError = new DeferredPromise<void>();
         const removers: (() => Promise<void>)[] = [];
+        const reconnectRemovers: (() => void)[] = [];
         const opened = new DeferredPromise<MockWebSocket>();
+        const sockets: MockWebSocket[] = [];
+        const connected = new DeferredPromise<void>();
         const originalSocketConstructor = client.webSocketConstructor;
+        const originalConnect = client.connectWebSocket.bind(client);
         const originalFetch = globalThis.fetch;
         const originalCookie = Object.getOwnPropertyDescriptor(globalThis.document, 'cookie');
         Object.defineProperty(globalThis.document, 'cookie', {
             configurable: true,
             value: 'auth-vir-csrf=fixture-csrf',
         });
-        globalThis.fetch = () => {
+        globalThis.fetch = (input, init) => {
+            const url = parseUrl(input instanceof Request ? input.url : input);
+            if (url.pathname === clientErrorEndpoint.path) {
+                assert.isString(init?.body);
+                reports.push(init.body);
+                if (reports.length === 2) {
+                    reported.resolve();
+                } else if (reports.length === 4) {
+                    reportedReconnectError.resolve();
+                }
+                return Promise.resolve(
+                    Response.json({
+                        ok: true,
+                    }),
+                );
+            }
             return Promise.resolve(
                 Response.json({
                     hasUsers: true,
@@ -49,10 +72,25 @@ describe(createPluginApiClient.name, () => {
             constructor(...params: ConstructorParameters<typeof MockWebSocket>) {
                 super(...params);
                 this.addEventListener('open', () => {
-                    opened.resolve(this);
+                    sockets.push(this);
+                    if (sockets.length === 1) {
+                        opened.resolve(this);
+                    }
                 });
             }
         };
+        client.connectWebSocket = new Proxy(originalConnect, {
+            apply(target, thisArg, params) {
+                const connection: unknown = Reflect.apply(target, thisArg, params);
+                if (!connected.isSettled && check.isPromiseLike(connection)) {
+                    void Promise.resolve(connection).then(
+                        () => connected.resolve(),
+                        (error: unknown) => connected.reject(error),
+                    );
+                }
+                return connection;
+            },
+        });
         try {
             removers.push(
                 pluginClient.listen('updated', (data) => {
@@ -63,7 +101,9 @@ describe(createPluginApiClient.name, () => {
                                 messages.push(`Added ${laterData}`);
                             }),
                         );
+                        throw new Error('Fixture listener threw.');
                     }
+                    return Promise.reject(new Error('Fixture listener rejected.'));
                 }),
                 pluginClient.listen('updated', (data) => {
                     messages.push(`Second ${data}`);
@@ -75,6 +115,7 @@ describe(createPluginApiClient.name, () => {
                     messages.push('Other plugin');
                 }),
             );
+            await connected.promise;
             const socket = await opened.promise;
             socket.sendFromHost({
                 pluginId: api.pluginId,
@@ -93,8 +134,44 @@ describe(createPluginApiClient.name, () => {
                 'Second two',
                 'Added two',
             ]);
+            await reported.promise;
+            assert.isTrue(reports.some((body) => body.includes('Fixture listener threw.')));
+            assert.isTrue(reports.some((body) => body.includes('Fixture listener rejected.')));
+
+            const reconnectAttempted = new DeferredPromise<void>();
+            const reconnectOrder: string[] = [];
+            reconnectRemovers.push(
+                pluginClient.listenToReconnect(() => {
+                    reconnectOrder.push('First');
+                    reconnectAttempted.resolve();
+                    throw new Error('Fixture reconnect listener threw.');
+                }),
+                pluginClient.listenToReconnect(() => {
+                    reconnectOrder.push('Second');
+                    return Promise.reject(new Error('Fixture reconnect listener rejected.'));
+                }),
+                pluginClient.listenToReconnect(() => {
+                    reconnectOrder.push('Third');
+                }),
+            );
+            socket.close();
+            await reconnectAttempted.promise;
+            assert.deepEquals(reconnectOrder, [
+                'First',
+                'Second',
+                'Third',
+            ]);
+            await reportedReconnectError.promise;
+            assert.isTrue(
+                reports.some((body) => body.includes('Fixture reconnect listener threw.')),
+            );
+            assert.isTrue(
+                reports.some((body) => body.includes('Fixture reconnect listener rejected.')),
+            );
         } finally {
+            reconnectRemovers.forEach((remove) => remove());
             await Promise.all(removers.map((remove) => remove()));
+            client.connectWebSocket = originalConnect;
             client.webSocketConstructor = originalSocketConstructor;
             globalThis.fetch = originalFetch;
             if (originalCookie) {
@@ -103,6 +180,12 @@ describe(createPluginApiClient.name, () => {
                 Reflect.deleteProperty(globalThis.document, 'cookie');
             }
         }
-        assert.strictEquals((await opened.promise).readyState, CommonWebSocketState.Closed);
+        assert.deepEquals(
+            sockets.map((socket) => socket.readyState),
+            [
+                CommonWebSocketState.Closed,
+                CommonWebSocketState.Closed,
+            ],
+        );
     });
 });

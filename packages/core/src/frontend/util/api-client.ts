@@ -1,11 +1,6 @@
 import {agentStormService, clientDebugLogEndpoint, pluginCallEndpoint} from '@agent-storm/common';
 import {assertWrap} from '@augment-vir/assert';
-import {
-    type BivariantFunction,
-    getOrSetFromMap,
-    HttpStatus,
-    mapObjectValuesSync,
-} from '@augment-vir/common';
+import {type BivariantFunction, HttpStatus, mapObjectValuesSync} from '@augment-vir/common';
 import {
     type ClientFetch,
     type DefinableHttpMethod,
@@ -18,7 +13,7 @@ import {
 } from '@rest-vir/api';
 import {csrfHeaderName, ensureLoggedIn, recheckLogin} from './auth.js';
 import {notifyBackendFailure, notifyBackendSuccess} from './backend-watchdog.js';
-import {logRequestTiming, setDebugLogSender} from './debug-log.js';
+import {isDebugLogEnabled, logRequestTiming, setDebugLogSender} from './debug-log.js';
 import {PerfCategory, recordPerf} from './perf-stats.js';
 import {getBackendBaseUrl} from './service-origin.js';
 
@@ -61,6 +56,7 @@ const requestsByEndpoint = new WeakMap<
                 DefinableHttpMethod,
                 Readonly<{
                     fetch: ReturnType<typeof client.fetch>[DefinableHttpMethod];
+                    category: PerfCategory.Request;
                     name: string;
                 }>
             >
@@ -68,6 +64,26 @@ const requestsByEndpoint = new WeakMap<
         isTimingLogged: boolean;
     }>
 >();
+
+function cacheEndpointRequests(endpoint: Parameters<typeof client.fetch>[0]) {
+    const path = endpoint.path;
+    const requests = {
+        methods: mapObjectValuesSync(client.fetch(endpoint), (method, fetch) => {
+            return {
+                fetch,
+                category: PerfCategory.Request,
+                name: `${method} ${path}`,
+            } as const;
+        }),
+        /**
+         * Plugin calls are logged by their call's name instead. Logging the debug log's own sends
+         * would log a send for every send.
+         */
+        isTimingLogged: path !== pluginCallEndpoint.path && path !== clientDebugLogEndpoint.path,
+    };
+    requestsByEndpoint.set(endpoint, requests);
+    return requests;
+}
 
 /** Unwraps the `Ok` response data and starts a fresh login check on `401`. */
 export async function fetchApi<
@@ -85,23 +101,12 @@ export async function fetchApi<
      * this endpoint's fetch with its own params is asserted once here. The signature above is what
      * callers are checked against.
      */
-    const {methods, isTimingLogged} = getOrSetFromMap(requestsByEndpoint, endpoint, () => {
-        const path = endpoint.path;
-        return {
-            methods: mapObjectValuesSync(client.fetch(endpoint), (method, fetch) => {
-                return {
-                    fetch,
-                    name: `${method} ${path}`,
-                };
-            }),
-            /**
-             * Plugin calls are logged by their call's name instead. Logging the debug log's own
-             * sends would log a send for every send.
-             */
-            isTimingLogged:
-                path !== pluginCallEndpoint.path && path !== clientDebugLogEndpoint.path,
-        };
-    });
+    /**
+     * Runs on every request, so the lookup skips the factory closure `getOrSetFromMap` would
+     * allocate.
+     */
+    const {methods, isTimingLogged} =
+        requestsByEndpoint.get(endpoint) ?? cacheEndpointRequests(endpoint);
     const request = assertWrap.isDefined(methods[method]);
     const runFetch = request.fetch satisfies BivariantFunction<any, Promise<unknown>> as (
         ...fetchParams: typeof params
@@ -113,12 +118,8 @@ export async function fetchApi<
     try {
         result = await pendingResult;
     } finally {
-        recordPerf({
-            category: PerfCategory.Request,
-            name: request.name,
-            milliseconds: performance.now() - startedAt,
-        });
-        if (isTimingLogged) {
+        recordPerf(request, performance.now() - startedAt);
+        if (isTimingLogged && isDebugLogEnabled()) {
             logRequestTiming({
                 name: request.name,
                 startedAt,

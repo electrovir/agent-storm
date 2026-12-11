@@ -17,58 +17,95 @@ export enum PerfCategory {
     Stall = 'stall',
 }
 
+type PerfTimingEntry = {
+    timing: PerfTiming;
+    hasBeenRead: boolean;
+};
+
 function createPerfWindow() {
-    return mapEnumToObject(PerfCategory, () => {
-        return new Map<string, PerfTiming>();
-    });
+    const categories = mapEnumToObject(
+        PerfCategory,
+        (): {
+            entries: Map<string, PerfTimingEntry>;
+            snapshot: ReadonlyArray<Readonly<PerfTiming>> | undefined;
+        } => {
+            return {
+                entries: new Map(),
+                snapshot: undefined,
+            };
+        },
+    );
+    return {
+        categories,
+        readCategory(this: void, category: PerfCategory) {
+            const state = categories[category];
+            state.snapshot ??= Array.from(state.entries.values(), (entry) => {
+                entry.hasBeenRead = true;
+                return entry.timing;
+            });
+            return state.snapshot;
+        },
+    };
 }
 
 /**
  * Mutated in place: renders are recorded on every element update, so a render loop would otherwise
  * copy these maps thousands of times a second, which is the very slowdown being measured.
  */
-const currentWindow = {
-    timings: createPerfWindow(),
-};
+let currentWindow = createPerfWindow();
 
 /** Adds one timed run of `name` to the current window. */
-export function recordPerf({
-    category,
-    name,
-    milliseconds,
-}: Readonly<{
-    category: PerfCategory;
-    name: string;
-    milliseconds: number;
-}>) {
-    const byName = currentWindow.timings[category];
-    const existing = byName.get(name);
-    byName.set(name, {
+export function recordPerf(
+    {
+        category,
         name,
-        count: (existing?.count || 0) + 1,
-        totalMilliseconds: (existing?.totalMilliseconds || 0) + milliseconds,
-        maxMilliseconds: Math.max(existing?.maxMilliseconds || 0, milliseconds),
-    });
-}
-
-function createCategoryReader(
-    timings: Readonly<Record<PerfCategory, ReadonlyMap<string, PerfTiming>>>,
+    }: Readonly<{
+        category: PerfCategory;
+        name: string;
+    }>,
+    milliseconds: number,
 ) {
-    return function readCategory(category: PerfCategory) {
-        return [
-            ...timings[category].values(),
-        ];
+    const state = currentWindow.categories[category];
+    const entry = state.entries.get(name);
+    const previous = entry?.timing;
+    const count = (previous?.count || 0) + 1;
+    const totalMilliseconds = (previous?.totalMilliseconds || 0) + milliseconds;
+    const maxMilliseconds = Math.max(previous?.maxMilliseconds || 0, milliseconds);
+    if (entry && !entry.hasBeenRead) {
+        entry.timing.count = count;
+        entry.timing.totalMilliseconds = totalMilliseconds;
+        entry.timing.maxMilliseconds = maxMilliseconds;
+        return;
+    }
+    state.snapshot = undefined;
+    const timing = {
+        name,
+        count,
+        totalMilliseconds,
+        maxMilliseconds,
     };
+    if (entry) {
+        entry.timing = timing;
+        entry.hasBeenRead = false;
+    } else {
+        state.entries.set(name, {
+            timing,
+            hasBeenRead: false,
+        });
+    }
 }
 
-/** Returns every timing recorded since the last {@link takePerfWindow}, by category. */
+/**
+ * Returns a reader for the current window. A category shares its snapshot until its next sample,
+ * and earlier snapshots keep their values.
+ */
 export function peekPerfWindow() {
-    return createCategoryReader(currentWindow.timings);
+    return currentWindow.readCategory;
 }
 
 /** Same as {@link peekPerfWindow}, but also starts a new window. */
 export function takePerfWindow() {
-    const taken = currentWindow.timings;
-    currentWindow.timings = createPerfWindow();
-    return createCategoryReader(taken);
+    const taken = currentWindow;
+    currentWindow = createPerfWindow();
+    return taken.readCategory;
 }

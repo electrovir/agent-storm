@@ -280,6 +280,8 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
                 });
             }
             return;
+        } else if (updated === existing) {
+            return;
         }
         const {shared, selection} = splitTabLayout(updated);
         const isSharedChanged = !check.deepEquals(current.tabLayouts[folder], shared);

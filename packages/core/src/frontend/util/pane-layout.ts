@@ -1,5 +1,10 @@
 import {type PaneTab, type TabState} from '@agent-storm/common';
-import {getObjectTypedEntries, getOrSetFromMap, typedObjectFromEntries} from '@augment-vir/common';
+import {
+    getObjectTypedEntries,
+    getObjectTypedKeys,
+    getOrSetFromMap,
+    typedObjectFromEntries,
+} from '@augment-vir/common';
 import {checkValidShape, partialShape, type Shape} from 'object-shape-tester';
 
 const partialTabStateShapes = new WeakMap<Shape, Shape>();
@@ -17,37 +22,35 @@ export function resolveTabState<const TabStateShape extends Shape>({
     tabState: Readonly<TabState> | undefined;
 }>) {
     const defaults: Readonly<TabState> = tabStateShape.default;
-    const defaultEntries = getObjectTypedEntries(defaults);
-    if (tabState == undefined || !defaultEntries.length) {
+    if (tabState == undefined) {
         return typedObjectFromEntries(
-            defaultEntries,
+            getObjectTypedEntries(defaults),
         ) satisfies TabState as TabStateShape['runtimeType'];
+    }
+    const defaultKeys = getObjectTypedKeys(defaults);
+    if (!defaultKeys.length) {
+        return {} satisfies TabState as TabStateShape['runtimeType'];
     }
     /** `checkValidShape` keeps the compiled checker on the partial shape. */
     const ownValueShape = getOrSetFromMap(partialTabStateShapes, tabStateShape, () => {
         return partialShape(tabStateShape);
     });
     return typedObjectFromEntries(
-        defaultEntries.map(
-            ([
+        defaultKeys.map((key) => {
+            const value = tabState[key];
+            const isValid =
+                value !== undefined &&
+                checkValidShape(
+                    {
+                        [key]: value,
+                    },
+                    ownValueShape,
+                );
+            return [
                 key,
-                defaultValue,
-            ]) => {
-                const value = tabState[key];
-                const isValid =
-                    value !== undefined &&
-                    checkValidShape(
-                        {
-                            [key]: value,
-                        },
-                        ownValueShape,
-                    );
-                return [
-                    key,
-                    isValid ? value : defaultValue,
-                ];
-            },
-        ),
+                isValid ? value : defaults[key],
+            ];
+        }),
     ) satisfies TabState as TabStateShape['runtimeType'];
 }
 
@@ -64,6 +67,11 @@ export function resolvePaneTabState<const TabStateShape extends Shape>({
     }) satisfies TabState as TabStateShape['runtimeType'];
 }
 
+function trimUnusedLanes<Lanes extends ReadonlyArray<string | undefined>>(lanes: Lanes) {
+    const usedLength = lanes.findLastIndex((key) => key != undefined) + 1;
+    return usedLength === lanes.length ? lanes : lanes.slice(0, usedLength);
+}
+
 /**
  * Gives each key a fixed index for as long as it stays in `keys`. A new key takes the first index
  * no key holds, and the result is trimmed after its last key.
@@ -76,14 +84,18 @@ export function placeInLanes({
     keys: ReadonlyArray<string>;
 }>) {
     const activeKeys = new Set(keys);
+    const keptKeys = new Set<string>();
     const keptLanes = lanes.map((key) => {
-        return key != undefined && activeKeys.has(key) ? key : undefined;
+        if (key != undefined && activeKeys.has(key)) {
+            keptKeys.add(key);
+            return key;
+        }
+        return undefined;
     });
-    const keptKeys = new Set(keptLanes);
     const newKeys = keys.filter((key) => !keptKeys.has(key)).values();
     const firstKey = newKeys.next();
     if (firstKey.done) {
-        return keptLanes.slice(0, keptLanes.findLastIndex((key) => key != undefined) + 1);
+        return trimUnusedLanes(keptLanes);
     }
 
     /** `indexOf` skips sparse holes. Later keys can fill those holes as `Array.from` visits them. */
@@ -100,7 +112,7 @@ export function placeInLanes({
     }
     const nextKey = newKeys.next();
     return nextKey.done
-        ? filledLanes.slice(0, filledLanes.findLastIndex((key) => key != undefined) + 1)
+        ? trimUnusedLanes(filledLanes)
         : [
               ...filledLanes,
               nextKey.value,

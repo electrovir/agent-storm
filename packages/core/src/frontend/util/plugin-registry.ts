@@ -15,6 +15,7 @@ import {
     filterMap,
     getObjectTypedEntries,
     getObjectTypedValues,
+    getOrSetFromMap,
     typedObjectFromEntries,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
@@ -258,7 +259,7 @@ async function readPluginCode(plugin: Readonly<PluginEntry>) {
         },
     });
     if (cache) {
-        await storePluginCode({
+        void storePluginCode({
             cache,
             pluginId: plugin.id,
             contentHash,
@@ -449,6 +450,19 @@ export function indexContributionsById<const Entry extends Readonly<{id: string}
     return byId;
 }
 
+function reuseContributionList<Contribution>({
+    previous,
+    next,
+}: Readonly<{
+    previous: ReadonlyArray<Contribution>;
+    next: ReadonlyArray<Contribution>;
+}>) {
+    return previous.length === next.length &&
+        next.every((entry, index) => entry === previous[index])
+        ? previous
+        : next;
+}
+
 const isStatusPending: Readonly<Record<PluginStatus, boolean>> = {
     [PluginStatus.Active]: false,
     [PluginStatus.NeedsApproval]: true,
@@ -561,6 +575,11 @@ export function createPluginRegistry({
         },
     });
     const destroyObservable = observable.destroy.bind(observable);
+    const lazyContributionsByPlugin = new WeakMap<
+        Readonly<PluginEntry>,
+        Pick<PluginContributions, 'activities' | 'panes'> &
+            Readonly<{lazy: ReadonlyArray<AnyActivityDefinition | AnyPaneDefinition>}>
+    >();
     const tracking: {
         lastLoadRequest:
             | Readonly<{
@@ -782,23 +801,22 @@ export function createPluginRegistry({
         }
         const applyCount = ++tracking.applyCount;
         tracking.response = response;
-        const activePlugins = (response?.plugins || []).filter((plugin) => {
-            return plugin.status === PluginStatus.Active;
-        });
+        const activePlugins: PluginEntry[] = [];
         const requestedIds = new Set(
-            tracking.isAllRequested
-                ? activePlugins.map((plugin) => plugin.id)
-                : [
-                      ...tracking.requestedPluginIds,
-                      ...activePlugins
-                          .filter((plugin) => {
-                              return plugin.manifest?.activities.some(
-                                  (activity) => activity.isStartedWithApp,
-                              );
-                          })
-                          .map((plugin) => plugin.id),
-                  ],
+            tracking.isAllRequested ? undefined : tracking.requestedPluginIds,
         );
+        response?.plugins.forEach((plugin) => {
+            if (plugin.status !== PluginStatus.Active) {
+                return;
+            }
+            activePlugins.push(plugin);
+            if (
+                tracking.isAllRequested ||
+                plugin.manifest?.activities.some((activity) => activity.isStartedWithApp)
+            ) {
+                requestedIds.add(plugin.id);
+            }
+        });
         const activePluginsById = requestedIds.size
             ? Map.groupBy(activePlugins, (plugin) => plugin.id)
             : new Map<PluginEntry['id'], PluginEntry[]>();
@@ -851,45 +869,58 @@ export function createPluginRegistry({
             return;
         }
         const pendingPlugins = (response?.plugins || []).filter(isPluginPending);
+        const outdatedPluginIds: string[] = [];
         const {plugins: runningPlugins, problems: collisionProblems} = dropCollisions(
-            loaded.map((entry) => entry.definition).filter(check.isTruthy),
+            filterMap(
+                loaded,
+                ({definition, isOutdated, plugin}) => {
+                    if (definition && isOutdated) {
+                        outdatedPluginIds.push(plugin.id);
+                    }
+                    return definition;
+                },
+                check.isDefined,
+            ),
         );
         const runningPluginsById = indexContributionsById(runningPlugins);
         const byPlugin = activePlugins.map((plugin) => {
-            const running = runningPluginsById.get(plugin.id);
             const lazyManifest = requestedIds.has(plugin.id) ? undefined : plugin.manifest;
-            function load() {
-                requestPlugins([
-                    plugin.id,
-                ]);
+            if (!lazyManifest) {
+                const running = runningPluginsById.get(plugin.id);
+                return {
+                    activities: running?.activities || [],
+                    panes: running?.panes || [],
+                    lazy: [],
+                };
             }
-            const lazyActivities = (lazyManifest?.activities || []).map((contribution) => {
-                return createLazyActivity({
-                    contribution,
-                    load,
+            return getOrSetFromMap(lazyContributionsByPlugin, plugin, () => {
+                function load() {
+                    requestPlugins([
+                        plugin.id,
+                    ]);
+                }
+                const activities = lazyManifest.activities.map((contribution) => {
+                    return createLazyActivity({
+                        contribution,
+                        load,
+                    });
                 });
-            });
-            const lazyPanes = (lazyManifest?.panes || []).map((contribution) => {
-                return createLazyPane({
-                    contribution,
-                    viraModule,
-                    load,
+                const panes = lazyManifest.panes.map((contribution) => {
+                    return createLazyPane({
+                        contribution,
+                        viraModule,
+                        load,
+                    });
                 });
+                return {
+                    activities,
+                    panes,
+                    lazy: [
+                        ...activities,
+                        ...panes,
+                    ],
+                };
             });
-            return {
-                activities: [
-                    ...(running?.activities || []),
-                    ...lazyActivities,
-                ],
-                panes: [
-                    ...(running?.panes || []),
-                    ...lazyPanes,
-                ],
-                lazy: [
-                    ...lazyActivities,
-                    ...lazyPanes,
-                ],
-            };
         });
         const lazyDefinitions = new Set<AnyActivityDefinition | AnyPaneDefinition>(
             byPlugin.flatMap((entry) => entry.lazy),
@@ -901,51 +932,62 @@ export function createPluginRegistry({
             ...byPlugin.flatMap((entry) => entry.panes),
             ...hostPanes,
         ]);
-        const pendingActivities = pendingPlugins.flatMap((plugin) => {
-            return (plugin.manifest?.activities || [])
-                .filter((contribution) => {
-                    return !activitiesById.has(contribution.id);
-                })
-                .map((contribution) => {
-                    return createPendingActivity({
-                        plugin,
-                        contribution,
-                    });
+        const activities = [...activitiesById.values()];
+        const pendingActivityIds: string[] = [];
+        const pendingPanes: PluginPaneContribution[] = [];
+        pendingPlugins.forEach((plugin) => {
+            plugin.manifest?.activities.forEach((contribution) => {
+                if (activitiesById.has(contribution.id)) {
+                    return;
+                }
+                const activity = createPendingActivity({
+                    plugin,
+                    contribution,
                 });
+                activities.push(activity);
+                pendingActivityIds.push(activity.id);
+            });
+            plugin.manifest?.panes.forEach((contribution) => {
+                if (!panesById.has(contribution.id)) {
+                    pendingPanes.push(contribution);
+                }
+            });
         });
         ensureActivityStates(runningPlugins.flatMap((plugin) => plugin.activities || []));
         syncStarted(runningPluginsById);
+        const previousContributions = observable.value.contributions;
+        const unloadedIds: string[] = [];
+        if (lazyDefinitions.size) {
+            function collectUnloadedId(entry: Readonly<AnyActivityDefinition | AnyPaneDefinition>) {
+                if (lazyDefinitions.has(entry)) {
+                    unloadedIds.push(entry.id);
+                }
+            }
+            activitiesById.forEach(collectUnloadedId);
+            panesById.forEach(collectUnloadedId);
+        }
         observable.setValue({
             ...observable.value,
             response,
             isLoading: false,
             runningPlugins,
             pendingPlugins,
-            pendingActivityIds: pendingActivities.map((activity) => activity.id),
-            pendingPanes: pendingPlugins
-                .flatMap((plugin) => plugin.manifest?.panes || [])
-                .filter((contribution) => {
-                    return !panesById.has(contribution.id);
-                }),
-            unloadedIds: lazyDefinitions.size
-                ? [
-                      ...activitiesById.values(),
-                      ...panesById.values(),
-                  ]
-                      .filter((entry) => lazyDefinitions.has(entry))
-                      .map((entry) => entry.id)
-                : [],
+            pendingActivityIds,
+            pendingPanes,
+            unloadedIds,
             contributions: {
-                activities: [
-                    ...activitiesById.values(),
-                    ...pendingActivities,
-                ],
-                panes: [
-                    ...panesById.values(),
-                ],
-                paneGroupExtensions: runningPlugins.flatMap(
-                    (plugin) => plugin.paneGroupExtensions || [],
-                ),
+                activities: reuseContributionList({
+                    previous: previousContributions.activities,
+                    next: activities,
+                }),
+                panes: reuseContributionList({
+                    previous: previousContributions.panes,
+                    next: [...panesById.values()],
+                }),
+                paneGroupExtensions: reuseContributionList({
+                    previous: previousContributions.paneGroupExtensions,
+                    next: runningPlugins.flatMap((plugin) => plugin.paneGroupExtensions || []),
+                }),
                 settingsSections: runningPlugins.flatMap((plugin) => {
                     return [
                         ...(plugin.settingsSections || []),
@@ -979,9 +1021,7 @@ export function createPluginRegistry({
                 ),
                 ...collisionProblems,
             },
-            outdatedPluginIds: loaded
-                .filter((entry) => entry.isOutdated && entry.definition)
-                .map((entry) => entry.plugin.id),
+            outdatedPluginIds,
             activityStates: tracking.activityStates,
         });
     }

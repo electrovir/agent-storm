@@ -16,12 +16,19 @@ import {reloadOnce} from './backend-watchdog.js';
 import {setDebugLogEnabled} from './debug-log.js';
 import {localStorageClient, type SidebarSnapshot} from './local-storage-client.js';
 
+type FolderListing = Awaited<
+    ReturnType<typeof fetchApi<typeof foldersEndpoint, typeof HttpMethod.Get>>
+>;
+type FolderSettingsSnapshot = Readonly<
+    Pick<FolderListing, 'settingsRevision' | 'accountSettingsRevision'> & {
+        value: Settings;
+    }
+>;
+
 export type FolderData = PartialWithUndefined<{
     /** The server's answers from this page load. */
     live: {
-        listing: Awaited<
-            ReturnType<typeof fetchApi<typeof foldersEndpoint, typeof HttpMethod.Get>>
-        >;
+        listing: FolderListing;
         settings: Settings;
         /** Undefined when the update check itself failed. */
         updateStatus: UpdateStatus | undefined;
@@ -75,7 +82,7 @@ export function createFolderData() {
         id: undefined,
     };
     const fetched: {
-        settings: {revision: string; value: Settings} | undefined;
+        settings: FolderSettingsSnapshot | undefined;
         updateStatus: UpdateStatus | undefined;
         updateCheckedAtMs: number;
     } = {
@@ -83,7 +90,7 @@ export function createFolderData() {
         updateStatus: undefined,
         updateCheckedAtMs: 0,
     };
-    const pendingSettings = new Map<string, Promise<Settings>>();
+    const pendingSettings = new Map<string, Promise<FolderSettingsSnapshot>>();
     let startedRefreshCount = 0;
     let lastHandledRefresh = 0;
     let isDestroyed = false;
@@ -96,9 +103,11 @@ export function createFolderData() {
         if (checkedAtMs !== fetched.updateCheckedAtMs || isDestroyed) {
             return;
         }
-        fetched.updateStatus = updateStatus;
         const {live} = observable.value;
-        if (live && !check.deepEquals(live.updateStatus, updateStatus)) {
+        const previousStatus = live ? live.updateStatus : fetched.updateStatus;
+        const hasStatusChanged = !check.deepEquals(previousStatus, updateStatus);
+        fetched.updateStatus = hasStatusChanged ? updateStatus : previousStatus;
+        if (live && hasStatusChanged) {
             observable.setValue({
                 ...observable.value,
                 live: {
@@ -109,17 +118,36 @@ export function createFolderData() {
         }
     }
 
-    function readSettings(revision: string) {
-        if (fetched.settings?.revision === revision) {
-            return fetched.settings.value;
+    function readSettings({
+        settingsRevision,
+        accountSettingsRevision,
+    }: Readonly<Pick<FolderListing, 'settingsRevision' | 'accountSettingsRevision'>>) {
+        const accountRevision = accountSettingsRevision ?? undefined;
+        if (
+            fetched.settings?.settingsRevision === settingsRevision &&
+            fetched.settings.accountSettingsRevision === accountRevision
+        ) {
+            return fetched.settings;
         }
+        const revision = `${settingsRevision}:${accountRevision ?? ''}`;
         const pending = pendingSettings.get(revision);
         if (pending) {
             return pending;
         }
-        const response = fetchApi(settingsEndpoint, HttpMethod.Get).finally(() => {
-            pendingSettings.delete(revision);
-        });
+        const response = fetchApi(settingsEndpoint, HttpMethod.Get).then(
+            (value) => {
+                pendingSettings.delete(revision);
+                return {
+                    settingsRevision,
+                    accountSettingsRevision: accountRevision,
+                    value,
+                };
+            },
+            (error: unknown) => {
+                pendingSettings.delete(revision);
+                throw error;
+            },
+        );
         pendingSettings.set(revision, response);
         return response;
     }
@@ -150,17 +178,16 @@ export function createFolderData() {
                 reloadOnce();
                 return;
             }
-            const revision = `${listing.settingsRevision}:${listing.accountSettingsRevision ?? ''}`;
-            const settingsRead = readSettings(revision);
-            const settings = check.isPromise(settingsRead) ? await settingsRead : settingsRead;
+            const settingsRead = readSettings(listing);
+            const settingsSnapshot = check.isPromise(settingsRead)
+                ? await settingsRead
+                : settingsRead;
             if (isStale(refreshNumber)) {
                 return;
             }
             lastHandledRefresh = refreshNumber;
-            fetched.settings = {
-                revision,
-                value: settings,
-            };
+            fetched.settings = settingsSnapshot;
+            const settings = settingsSnapshot.value;
             setDebugLogEnabled(!!settings.enableDebugLogs);
             const previous = observable.value;
             const previousSnapshot = previous.snapshot;

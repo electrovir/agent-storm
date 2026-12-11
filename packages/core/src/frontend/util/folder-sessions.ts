@@ -52,7 +52,7 @@ export function createFolderSessions({
         sessions:
             | {
                   all: FolderSessions;
-                  idsByKind: Readonly<Record<PaneKind, ReadonlySet<string>>>;
+                  idsByKind: Readonly<Record<PaneKind, ReadonlySet<string>>> | undefined;
                   lastKnownStatuses: ReadonlyArray<Readonly<PaneSessionStatus>> | undefined;
               }
             | undefined;
@@ -108,14 +108,7 @@ export function createFolderSessions({
             folderWide.lastAppliedOrder = reloadOrder ?? ++folderWide.updateOrder;
             folderWide.sessions = {
                 all: allSessions,
-                idsByKind: mapEnumToObject(PaneKind, (kind) => {
-                    /** Adds straight into the set, without an id array built first. */
-                    const ids = new Set<string>();
-                    allSessions[kind].forEach(({id}) => {
-                        ids.add(id);
-                    });
-                    return ids;
-                }),
+                idsByKind: undefined,
                 lastKnownStatuses: undefined,
             };
             update({
@@ -125,12 +118,11 @@ export function createFolderSessions({
             return sessions;
         } catch (error) {
             if (discoveredSessionIds?.length) {
-                const failedIds = new Set(discoveredSessionIds);
-                folderWide.reloadedSessionIds = new Set(
-                    [
-                        ...folderWide.reloadedSessionIds,
-                    ].filter((sessionId) => !failedIds.has(sessionId)),
-                );
+                const reloadedSessionIds = new Set(folderWide.reloadedSessionIds);
+                discoveredSessionIds.forEach((sessionId) => {
+                    reloadedSessionIds.delete(sessionId);
+                });
+                folderWide.reloadedSessionIds = reloadedSessionIds;
             }
             if (reloadOrder == undefined || reloadOrder >= folderWide.lastAppliedOrder) {
                 reportError(error);
@@ -180,11 +172,21 @@ export function createFolderSessions({
             }
             if (
                 !sessions ||
+                !sessionStatuses.length ||
                 discoverySnapshots.has(discoverySnapshot) ||
                 sessions.lastKnownStatuses === sessionStatuses
             ) {
                 return;
             }
+            /** Built once and kept on `sessions`, so later renders reuse the id sets. */
+            const idsByKind = (sessions.idsByKind ??= mapEnumToObject(PaneKind, (kind) => {
+                /** Adds straight into the set, without an id array built first. */
+                const ids = new Set<string>();
+                sessions.all[kind].forEach(({id}) => {
+                    ids.add(id);
+                });
+                return ids;
+            }));
             /**
              * A tab the server opened on its own, like watch mode's, appears as a live session
              * first.
@@ -193,13 +195,14 @@ export function createFolderSessions({
              * One pass finds both whether any session is missing and which still need a reload.
              * This runs on every pane group render, so it avoids an array per question.
              */
-            const unlistedSessionIds: string[] = [];
+            let unlistedSessionIds: string[] | undefined;
             const hasMissingSession = sessionStatuses.reduce(
                 (foundMissingSession, {kind, sessionId}) => {
-                    if (!sessionId || sessions.idsByKind[kind].has(sessionId)) {
+                    if (!sessionId || idsByKind[kind].has(sessionId)) {
                         return foundMissingSession;
                     }
                     if (!folderWide.reloadedSessionIds.has(sessionId)) {
+                        unlistedSessionIds ??= [];
                         unlistedSessionIds.push(sessionId);
                     }
                     return true;
@@ -209,14 +212,15 @@ export function createFolderSessions({
             if (!hasMissingSession) {
                 sessions.lastKnownStatuses = sessionStatuses;
                 return;
-            } else if (!unlistedSessionIds.length) {
+            } else if (!unlistedSessionIds) {
                 return;
             }
             discoverySnapshots.add(discoverySnapshot);
-            folderWide.reloadedSessionIds = new Set([
-                ...folderWide.reloadedSessionIds,
-                ...unlistedSessionIds,
-            ]);
+            const reloadedSessionIds = new Set(folderWide.reloadedSessionIds);
+            unlistedSessionIds.forEach((sessionId) => {
+                reloadedSessionIds.add(sessionId);
+            });
+            folderWide.reloadedSessionIds = reloadedSessionIds;
             void reload(unlistedSessionIds);
         },
         create(kind: PaneKind) {

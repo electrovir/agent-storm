@@ -7,6 +7,7 @@ import {
     type PluginCallResponse,
     type PluginEventData,
 } from '@agent-storm/common';
+import {check} from '@augment-vir/assert';
 import {extractErrorMessage, getOrSetFromMap, log, wait} from '@augment-vir/common';
 import {HttpMethod, type ClientWebSocket} from '@rest-vir/api';
 import {type AnyDuration} from 'date-vir';
@@ -95,7 +96,7 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
             return undefined;
         }
         if (pluginEvents.hasConnected) {
-            pluginEvents.reconnectListeners.forEach((listener) => listener());
+            pluginEvents.reconnectListeners.forEach((listener) => runPluginListener(listener));
         }
         pluginEvents.hasConnected = true;
         return socket;
@@ -141,7 +142,7 @@ async function replaceSilentSocket() {
     await (await silentSocket)?.close();
 }
 
-async function addPluginEventListener({pluginId, event, callback}: PluginEventListener) {
+function addPluginEventListener({pluginId, event, callback}: PluginEventListener) {
     const listenersByEvent = getOrSetFromMap(
         pluginEvents.listenersByPlugin,
         pluginId,
@@ -155,7 +156,6 @@ async function addPluginEventListener({pluginId, event, callback}: PluginEventLi
     pluginEvents.silenceCheckTimer ??= setInterval(() => {
         void replaceSilentSocket();
     }, pluginEventsHeartbeatInterval.milliseconds);
-    await pluginEvents.socket;
 }
 
 async function removePluginEventListener({pluginId, event, callback}: PluginEventListener) {
@@ -184,6 +184,27 @@ async function removePluginEventListener({pluginId, event, callback}: PluginEven
     if (!pluginEvents.listenersByPlugin.size && pluginEvents.socket === socketPromise) {
         pluginEvents.socket = undefined;
         await socket?.close();
+    }
+}
+
+function reportPluginListenerError(error: unknown) {
+    reportClientError({
+        error,
+        source: 'plugin event listener',
+    });
+}
+
+function runPluginListener<Args extends unknown[]>(
+    callback: (...args: Args) => unknown,
+    ...args: Args
+) {
+    try {
+        const result = callback(...args);
+        if (check.isPromiseLike(result)) {
+            void Promise.resolve(result).catch(reportPluginListenerError);
+        }
+    } catch (error) {
+        reportPluginListenerError(error);
     }
 }
 
@@ -244,15 +265,13 @@ export function createPluginApiClient<const Api extends AnyPluginApiDefinition>(
                             error: new Error(message),
                             source: 'plugin events',
                         });
-                        return;
+                        return undefined;
                     }
-                    callback(data);
+                    runPluginListener(callback, data);
                 },
             };
-            void addPluginEventListener(listener);
-            return async () => {
-                await removePluginEventListener(listener);
-            };
+            addPluginEventListener(listener);
+            return () => removePluginEventListener(listener);
         },
         /**
          * Runs `callback` each time the events socket opens again after closing, so a caller can

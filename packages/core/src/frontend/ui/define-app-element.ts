@@ -9,6 +9,10 @@ import {PerfCategory, recordPerf} from '../util/perf-stats.js';
  */
 export const defineAppElement = wrapDefineElement<`vir-${string}`>({
     transformInputs(init) {
+        const timing = {
+            category: PerfCategory.Render,
+            name: init.tagName,
+        };
         return {
             ...init,
             render(params) {
@@ -18,11 +22,7 @@ export const defineAppElement = wrapDefineElement<`vir-${string}`>({
                         ? traceFreezeSpan(`render ${init.tagName}`, () => init.render(params))
                         : init.render(params);
                 } finally {
-                    recordPerf({
-                        category: PerfCategory.Render,
-                        name: init.tagName,
-                        milliseconds: performance.now() - startedAt,
-                    });
+                    recordPerf(timing, performance.now() - startedAt);
                 }
             },
             options: {
