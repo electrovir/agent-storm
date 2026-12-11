@@ -125,15 +125,12 @@ type PaneReviewState = {
     reviewCopyPollHandle: ReturnType<typeof setInterval> | undefined;
     /** Looks for the folder's review and watch mode threads while the group is active. */
     threadPollHandle: ReturnType<typeof setInterval> | undefined;
-    /**
-     * The thread tabs this page has added, so a tab the user closes stays closed until the page
-     * reloads.
-     */
-    addedThreadTabIds: ReadonlyArray<string>;
     /** The last `ReviewStart` typed, for the renders between typing it and it being marked sent. */
     sentReviewStart: Readonly<ReviewStart> | undefined;
     /** Keeps the Diff tab on the manual review while its copy is still being made. */
     isManualReviewStarting: boolean;
+    /** Whether `pullRequest` is a review folder's PR rather than a Build folder's `buildPr`. */
+    isReviewFolder: boolean;
 };
 
 /**
@@ -168,6 +165,7 @@ export function createPaneReview({
     folderSessions,
     prReviews,
     folderData,
+    selectNextReviewPr,
 }: Readonly<{
     folder: string;
     /** Keys the pane group's tabs in `uiLayout`. */
@@ -179,6 +177,8 @@ export function createPaneReview({
     /** Shows this review's errors. */
     folderSessions: FolderSessionsObservable;
     prReviews: PrReviewsObservable;
+    /** Moves the Review tab on from a review folder's PR once its verdict is requested. */
+    selectNextReviewPr: (pullRequest: Readonly<ReviewPanePr>) => void;
 }>) {
     const observable = new Observable<PaneReviewState>({
         defaultValue: {
@@ -197,9 +197,9 @@ export function createPaneReview({
             reviewCopyFolder: undefined,
             reviewCopyPollHandle: undefined,
             threadPollHandle: undefined,
-            addedThreadTabIds: [],
             sentReviewStart: undefined,
             isManualReviewStarting: false,
+            isReviewFolder: false,
         },
     });
     const destroyObservable = observable.destroy.bind(observable);
@@ -207,6 +207,8 @@ export function createPaneReview({
     const reviewCopyPollOrder = createPollResponseOrder();
     const threadPollOrder = createPollResponseOrder();
     const verdictResponseOrder = createPollResponseOrder();
+    /** A thread tab the user closes stays closed until the page reloads. */
+    const addedThreadTabIds = new Set<string>();
 
     function update(partial: Partial<PaneReviewState>) {
         observable.setValue({
@@ -340,14 +342,7 @@ export function createPaneReview({
         isShown: boolean;
     }>) {
         const tabId = `${aiChatPaneId}:${threadId}`;
-        if (!observable.value.addedThreadTabIds.includes(tabId)) {
-            update({
-                addedThreadTabIds: [
-                    ...observable.value.addedThreadTabIds,
-                    tabId,
-                ],
-            });
-        }
+        addedThreadTabIds.add(tabId);
         uiLayout.updateTabLayout({
             folder: layoutKey,
             update(current) {
@@ -392,9 +387,7 @@ export function createPaneReview({
             }
             threads
                 .filter((thread) => {
-                    return !observable.value.addedThreadTabIds.includes(
-                        `${aiChatPaneId}:${thread.threadId}`,
-                    );
+                    return !addedThreadTabIds.has(`${aiChatPaneId}:${thread.threadId}`);
                 })
                 .forEach((thread) => {
                     addThreadTab({
@@ -505,6 +498,7 @@ export function createPaneReview({
             if (pullRequest !== observable.value.pullRequest) {
                 update({
                     pullRequest,
+                    isReviewFolder: !!reviewPullRequest,
                 });
             }
             const reviewTarget = pullRequest
@@ -675,9 +669,13 @@ export function createPaneReview({
             verdict: ReviewVerdict;
             isMobile: boolean;
         }>) {
-            const {review, pullRequest} = observable.value;
+            const {review, pullRequest, isReviewFolder} = observable.value;
             if (!review || !canPostVerdict(observable.value) || !pullRequest) {
                 return;
+            }
+            /** Before the verdict moves the PR out of the sidebar's list, which loses its place. */
+            if (isReviewFolder) {
+                selectNextReviewPr(pullRequest);
             }
             verdictResponseOrder.discardPendingResponses();
             const requestNumber = verdictResponseOrder.startRequest();

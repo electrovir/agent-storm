@@ -1,7 +1,8 @@
-import {reviewQueuePrShape} from '@agent-storm/common';
+import {reviewQueuePrShape, reviewQueueResponseShape} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {filterPullRequestsBySearch} from './review-sidebar-display.js';
+import {PrQueueKind} from '../../util/pr-queues.js';
+import {filterPullRequestsBySearch, findNextListedPullRequest} from './review-sidebar-display.js';
 
 describe(filterPullRequestsBySearch.name, () => {
     it('reuses normalized searches and restores matches when the query broadens', () => {
@@ -47,5 +48,62 @@ describe(filterPullRequestsBySearch.name, () => {
         assert.deepEquals(filterPullRequestsBySearch(pullRequests, 'logs'), [
             logs,
         ]);
+    });
+});
+
+describe(findNextListedPullRequest.name, () => {
+    const otherRepoPr = {
+        ...reviewQueuePrShape.default,
+        owner: 'owner',
+        repoName: 'second',
+        number: 1,
+    };
+    const firstPr = {
+        ...otherRepoPr,
+        repoName: 'first',
+        number: 2,
+    };
+    const hiddenPr = {
+        ...firstPr,
+        number: 3,
+    };
+    const queues = {
+        [PrQueueKind.Review]: {
+            queue: {
+                ...reviewQueueResponseShape.default,
+                pullRequests: [
+                    otherRepoPr,
+                    firstPr,
+                    hiddenPr,
+                ],
+            },
+            loadError: undefined,
+        },
+        [PrQueueKind.Local]: {
+            queue: undefined,
+            loadError: undefined,
+        },
+    };
+
+    it('follows the sidebar order, skipping hidden rows', () => {
+        assert.deepEquals(
+            [
+                firstPr,
+                otherRepoPr,
+            ].map((pullRequest) => {
+                return findNextListedPullRequest({
+                    pullRequest,
+                    queues,
+                    queueKind: PrQueueKind.Review,
+                    hiddenPullRequests: [
+                        'owner/first/3',
+                    ],
+                });
+            }),
+            [
+                otherRepoPr,
+                undefined,
+            ],
+        );
     });
 });

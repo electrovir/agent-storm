@@ -7,7 +7,12 @@ import {
     getOrSetFromMap,
     groupArrayBy,
 } from '@augment-vir/common';
-import {PrQueueKind} from '../../util/pr-queues.js';
+import {
+    getHiddenPullRequestKeys,
+    groupPullRequestsByHidden,
+    PrQueueKind,
+    pullRequestRouteKey,
+} from '../../util/pr-queues.js';
 import {toRepoKey} from '../../util/pr-reviews.js';
 
 /** Spares each render from re-filtering a queue while the queue and the search text are unchanged. */
@@ -187,4 +192,33 @@ function collectRepoGroups(pullRequests: ReadonlyArray<ReviewQueuePr>) {
             },
         )
         .toSorted((first, second) => first.repo.localeCompare(second.repo));
+}
+
+/**
+ * The PR in the row below `pullRequest` in the sidebar's `queueKind` list, ignoring the sidebar's
+ * search. Undefined when `pullRequest` is the list's last row or isn't in the list.
+ */
+export function findNextListedPullRequest({
+    pullRequest,
+    queues,
+    queueKind,
+    hiddenPullRequests,
+}: Readonly<{
+    pullRequest: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number'>>;
+    queues: ReviewSidebarQueues;
+    queueKind: PrQueueKind;
+    hiddenPullRequests: ReadonlyArray<string>;
+}>) {
+    const queuedPullRequests = queues[queueKind].queue?.pullRequests || [];
+    const hiddenKeys = getHiddenPullRequestKeys(hiddenPullRequests);
+    const listedPullRequests = groupByRepo(
+        hiddenKeys
+            ? groupPullRequestsByHidden(queuedPullRequests, hiddenKeys).get(false) || []
+            : queuedPullRequests,
+    ).flatMap((group) => group.pullRequests);
+    const routeKey = pullRequestRouteKey(pullRequest);
+    const index = listedPullRequests.findIndex((listedPullRequest) => {
+        return pullRequestRouteKey(listedPullRequest) === routeKey;
+    });
+    return index === -1 ? undefined : listedPullRequests[index + 1];
 }

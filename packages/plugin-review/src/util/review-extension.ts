@@ -5,7 +5,12 @@ import {
     type PaneGroupExtensionInputs,
     type PaneGroupView,
 } from '@agent-storm/core/frontend';
+import {reviewActivityId} from '../review-api.js';
+import {findNextListedPullRequest} from '../ui/elements/review-sidebar-display.js';
 import {createPaneReview, type PaneReviewObservable} from './pane-review.js';
+import {getShownPrQueues, PrQueueKind} from './pr-queues.js';
+import {reviewMemory} from './review-memory.js';
+import {subPathsForPullRequest} from './review-route.js';
 import {findReviewState} from './review-state.js';
 
 /** Set by the Review stage on a pull request's review folder's pane group. */
@@ -17,13 +22,34 @@ export type ReviewExtensionInputs = Readonly<{
 export const reviewExtension: PaneGroupExtension<ReviewExtensionInputs, PaneReviewObservable> = {
     id: 'review',
     create({folder, layoutKey, context, folderSessions}) {
+        const reviewState = findReviewState(context);
         return createPaneReview({
             folder,
             layoutKey,
             uiLayout: context.uiLayout,
             folderSessions,
-            prReviews: findReviewState(context).prReviews,
+            prReviews: reviewState.prReviews,
             folderData: context.folderData,
+            selectNextReviewPr(pullRequest) {
+                const nextPullRequest = findNextListedPullRequest({
+                    pullRequest,
+                    queues: getShownPrQueues({
+                        prQueues: reviewState.prQueues.value,
+                        prReviews: reviewState.prReviews.value,
+                    }),
+                    queueKind:
+                        reviewState.queue.value ||
+                        reviewMemory.selectedQueue.read() ||
+                        PrQueueKind.Review,
+                    hiddenPullRequests: reviewState.hiddenPullRequests.value,
+                });
+                if (nextPullRequest) {
+                    context.navigate([
+                        reviewActivityId,
+                        ...subPathsForPullRequest(nextPullRequest),
+                    ]);
+                }
+            },
         });
     },
     sync({run, inputs, view, displayedTabIds, prUrl, branchName}) {
