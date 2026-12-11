@@ -8,8 +8,11 @@ import {buffer} from 'node:stream/consumers';
 import {type CustomProvider} from '../build-api.js';
 import {startCustomProviderRelay} from './custom-provider-relay.js';
 
-/** Starts a local server standing in for a custom provider, recording each request it gets. */
-async function startUpstream() {
+/**
+ * Starts a local server standing in for a custom provider, recording each request it gets. It
+ * answers the first `rateLimitedCount` requests with a 429.
+ */
+async function startUpstream({rateLimitedCount}: Readonly<{rateLimitedCount: number}>) {
     const requests: {url: string; authorization: string | undefined; body: unknown}[] = [];
     const httpServer = createServer(async (request, response) => {
         requests.push({
@@ -17,6 +20,10 @@ async function startUpstream() {
             authorization: request.headers.authorization,
             body: JSON.parse((await buffer(request)).toString('utf8')),
         });
+        if (requests.length <= rateLimitedCount) {
+            response.writeHead(429).end('busy');
+            return;
+        }
         response
             .writeHead(201, {
                 'content-type': 'application/json',
@@ -90,7 +97,9 @@ const baseProvider: CustomProvider = {
 
 describe(startCustomProviderRelay.name, () => {
     it('passes a request on with its key, its query, and the extra body fields winning', async () => {
-        const upstream = await startUpstream();
+        const upstream = await startUpstream({
+            rateLimitedCount: 0,
+        });
         try {
             await withRelay({
                 customProviders: [
@@ -148,7 +157,9 @@ describe(startCustomProviderRelay.name, () => {
     });
 
     it('answers 404 for an unknown provider and 502 with the reason when the provider is down', async () => {
-        const upstream = await startUpstream();
+        const upstream = await startUpstream({
+            rateLimitedCount: 0,
+        });
         await upstream.close();
         await withRelay({
             customProviders: [
@@ -185,6 +196,46 @@ describe(startCustomProviderRelay.name, () => {
                 ]);
             },
         });
+    });
+
+    it('sends a request again after a 429', async () => {
+        const upstream = await startUpstream({
+            rateLimitedCount: 1,
+        });
+        try {
+            await withRelay({
+                customProviders: [
+                    {
+                        ...baseProvider,
+                        baseUrl: upstream.baseUrl,
+                    },
+                ],
+                async callback({relay}) {
+                    const response = await fetch(
+                        `${relay.buildBaseUrl(baseProvider.id)}/responses`,
+                        {
+                            method: 'POST',
+                            body: '{"model": "gpt-oss-120b"}',
+                        },
+                    );
+
+                    assert.deepEquals(
+                        {
+                            status: response.status,
+                            body: await response.text(),
+                            requestCount: upstream.requests.length,
+                        },
+                        {
+                            status: 201,
+                            body: '{"id":"response-1"}',
+                            requestCount: 2,
+                        },
+                    );
+                },
+            });
+        } finally {
+            await upstream.close();
+        }
     });
 
     it('takes its saved port again on its next start', async () => {
