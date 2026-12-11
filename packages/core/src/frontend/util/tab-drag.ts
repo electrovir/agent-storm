@@ -1,15 +1,19 @@
 /** How far the pointer moves before a press becomes a drag, so a plain click still clicks. */
 const dragThresholdPx = 5;
 
+/** A static DOM list of the visible tabs, or an empty array if there is no shadow root. */
+export function queryInlineTabElements(viraTabs: Element | null | undefined) {
+    return (
+        viraTabs?.shadowRoot?.querySelectorAll('.tabs-container:not(.tabs-measure) .tab-item') || []
+    );
+}
+
 /**
  * The tabs a `ViraTabs` shows in its bar, in order. Tabs it hid or collapsed into its overflow menu
  * aren't among them.
  */
 export function listInlineTabElements(viraTabs: Element | null | undefined) {
-    return Array.from(
-        viraTabs?.shadowRoot?.querySelectorAll('.tabs-container:not(.tabs-measure) .tab-item') ||
-            [],
-    );
+    return Array.from(queryInlineTabElements(viraTabs));
 }
 
 /**
@@ -21,11 +25,11 @@ export function findElementIndexAt({
     clientX,
     clientY,
 }: Readonly<{
-    elements: ReadonlyArray<Element>;
+    elements: ArrayLike<Element>;
     clientX: number;
     clientY: number;
 }>) {
-    return elements.findIndex((element) => {
+    return Array.prototype.findIndex.call(elements, (element: Element) => {
         const rect = element.getBoundingClientRect();
         return (
             clientX >= rect.left &&

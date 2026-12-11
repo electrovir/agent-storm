@@ -1,4 +1,5 @@
 import {PaneStatus} from '@agent-storm/common';
+import {check} from '@augment-vir/assert';
 import {mapObjectValues} from '@augment-vir/common';
 import {css, guard, html, nothing, type HtmlInterpolation} from 'element-vir';
 import {
@@ -28,12 +29,14 @@ const activityIndicators = mapObjectValues(
         [PaneStatus.Exited]: undefined,
     } satisfies Record<PaneStatus, Readonly<{icon: ViraIconSvg; title: string}> | undefined>,
     (status, indicator) => {
+        const isBusy = status === PaneStatus.Busy;
+        const isStalled = status === PaneStatus.Stalled;
         const template = html`
             <span
                 class="activity"
                 ${indicator ? tooltip(indicator.title) : nothing}
-                ?data-busy=${status === PaneStatus.Busy}
-                ?data-stalled=${status === PaneStatus.Stalled}
+                ?data-busy=${isBusy}
+                ?data-stalled=${isStalled}
             >
                 ${indicator
                     ? html`
@@ -44,9 +47,31 @@ const activityIndicators = mapObjectValues(
                     : nothing}
             </span>
         `;
-        return guard([status], () => template);
+        /**
+         * The template varies only by indicator, busy and stalled, so statuses without any share
+         * one key.
+         */
+        return guard([isBusy || isStalled || indicator ? status : undefined], () => template);
     },
 );
+
+const defaultIconBindings = new WeakMap<ViraIconSvg, HtmlInterpolation>();
+
+function createDefaultIconBinding(icon: ViraIconSvg | undefined) {
+    const binding = guard([icon], () => {
+        return html`
+            <${ViraIcon.assign({
+                icon,
+            })}></${ViraIcon}>
+        `;
+    });
+    if (icon) {
+        defaultIconBindings.set(icon, binding);
+    }
+    return binding;
+}
+
+const missingIconBinding = createDefaultIconBinding(undefined);
 
 /**
  * A pane tab's label: its kind's icon, its name, and what its session is doing. It renders inside
@@ -95,13 +120,9 @@ export const VirPaneTabLabel = defineAppElement<{
     render({inputs}) {
         return html`
             ${inputs.iconContent ??
-            guard([inputs.icon], () => {
-                return html`
-                    <${ViraIcon.assign({
-                        icon: inputs.icon,
-                    })}></${ViraIcon}>
-                `;
-            })}
+            (check.isDefined(inputs.icon)
+                ? (defaultIconBindings.get(inputs.icon) ?? createDefaultIconBinding(inputs.icon))
+                : missingIconBinding)}
             <span>${inputs.labelContent ?? inputs.label}</span>
             ${inputs.status ? activityIndicators[inputs.status] : nothing}
         `;

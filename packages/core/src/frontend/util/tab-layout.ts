@@ -13,11 +13,9 @@ import {
     clamp,
     filterMap,
     getEnumValues,
-    getObjectTypedEntries,
     getObjectTypedKeys,
     getObjectTypedValues,
     getOrSetFromMap,
-    groupArrayBy,
     mapObjectValues,
     omitObjectKeys,
     randomString,
@@ -29,6 +27,8 @@ import {
     type AnyPaneDefinition,
     type PaneGroupExtensionInputs,
 } from './plugin-api.js';
+
+export const sessionPaneKinds = Object.freeze(getEnumValues(PaneKind));
 
 /** A folder's shared layout joined with this window's {@link TabSelection}. */
 export type TabLayout = Omit<SharedTabLayout, 'groups'> & {
@@ -74,7 +74,7 @@ const splitEdgePlacements: Readonly<
  * `PaneKind` values.
  */
 export function findSessionPaneKind(tabKind: string) {
-    return check.isEnumValue(tabKind, PaneKind) ? tabKind : undefined;
+    return check.isIn(tabKind, sessionPaneKinds) ? tabKind : undefined;
 }
 
 export function toSessionTabId({
@@ -154,9 +154,15 @@ export function listGroupIds(layout: Readonly<SharedTabLayout>) {
     return collectLayoutGroups(layout, layout.rootId)?.groupIds || [];
 }
 
+const groupOrderByLayout = new WeakMap<Readonly<SharedTabLayout>, ReadonlyArray<string>>();
+
+function readGroupOrder(layout: Readonly<SharedTabLayout>) {
+    return getOrSetFromMap(groupOrderByLayout, layout, () => listGroupIds(layout));
+}
+
 /** Every tab in the layout, group by group. This is the order mobile's single tab strip shows. */
 export function listTabIds(layout: Readonly<SharedTabLayout>) {
-    return listGroupIds(layout).flatMap((groupId) => layout.groups[groupId]?.tabIds || []);
+    return readGroupOrder(layout).flatMap((groupId) => layout.groups[groupId]?.tabIds || []);
 }
 
 export function findTabGroupId(layout: Readonly<TabLayout>, tabId: string) {
@@ -362,33 +368,47 @@ function insertBeside(
  * group showing and the first group active.
  */
 export function createTabLayout(groupTabs: ReadonlyArray<ReadonlyArray<PaneTab>>): TabLayout {
-    const nonEmptyGroups = groupTabs.filter((tabs) => tabs.length);
-    const groups = nonEmptyGroups.length ? nonEmptyGroups : [[]];
-    const groupIds = groups.map((tabs, index) => `n${index}`);
+    const groupIds: string[] = [];
+    const tabEntries: [
+        PaneTab['id'],
+        PaneTab,
+    ][] = [];
+    function collectGroup(tabs: ReadonlyArray<PaneTab>) {
+        const groupId = `n${groupIds.length}`;
+        groupIds.push(groupId);
+        const tabIds = tabs.map((tab) => {
+            tabEntries.push([
+                tab.id,
+                {
+                    ...tab,
+                },
+            ]);
+            return tab.id;
+        });
+        return [
+            groupId,
+            {
+                tabIds,
+                activeTabId: tabIds[0] || '',
+            },
+        ] satisfies [
+            string,
+            TabLayout['groups'][string],
+        ];
+    }
+    const groupEntries = filterMap(
+        groupTabs,
+        (tabs) => (tabs.length ? collectGroup(tabs) : undefined),
+        check.isDefined,
+    );
+    const groupsById = typedObjectFromEntries(
+        groupEntries.length ? groupEntries : [collectGroup([])],
+    );
     const splitId = `n${groupIds.length}`;
     const isSplit = groupIds.length > 1;
     return {
-        tabs: typedObjectFromEntries(
-            groups.flat().map((tab) => {
-                return [
-                    tab.id,
-                    {
-                        ...tab,
-                    },
-                ];
-            }),
-        ),
-        groups: typedObjectFromEntries(
-            groups.map((tabs, index) => {
-                return [
-                    `n${index}`,
-                    {
-                        tabIds: tabs.map((tab) => tab.id),
-                        activeTabId: tabs[0]?.id || '',
-                    },
-                ];
-            }),
-        ),
+        tabs: typedObjectFromEntries(tabEntries),
+        groups: groupsById,
         splits: isSplit
             ? {
                   [splitId]: {
@@ -429,40 +449,28 @@ export function createDefaultTabLayout({
     panes: ReadonlyArray<Readonly<Pick<AnyPaneDefinition, 'id' | 'defaultPlacement'>>>;
     extensionInputs: PaneGroupExtensionInputs;
 }>) {
-    const placedTabs = filterMap(
-        panes,
-        (pane) => {
-            const placement = pane.defaultPlacement?.({
-                extensionInputs,
-            });
-            return placement
-                ? {
-                      placement,
-                      tab: {
-                          id: pane.id,
-                          kind: pane.id,
-                      } satisfies PaneTab,
-                  }
-                : undefined;
-        },
-        check.isDefined,
-    );
-    const placedTabsByGroup = groupArrayBy(placedTabs, (entry) => entry.placement.group);
+    const placedTabsByGroup = new Map<PaneKind, Map<DefaultTabPosition, PaneTab[]>>();
+    panes.forEach((pane) => {
+        const placement = pane.defaultPlacement?.({
+            extensionInputs,
+        });
+        if (!placement) {
+            return;
+        }
+        const tabsByPosition = getOrSetFromMap(placedTabsByGroup, placement.group, () => new Map());
+        getOrSetFromMap(tabsByPosition, placement.position, () => []).push({
+            id: pane.id,
+            kind: pane.id,
+        });
+    });
 
     return createTabLayout(
-        getEnumValues(PaneKind).map((group) => {
-            function listPlacedTabs(position: DefaultTabPosition) {
-                return filterMap(
-                    placedTabsByGroup[group] || [],
-                    ({placement, tab}) => (placement.position === position ? tab : undefined),
-                    check.isDefined,
-                );
-            }
-
+        sessionPaneKinds.map((group) => {
+            const tabsByPosition = placedTabsByGroup.get(group);
             return [
-                ...listPlacedTabs(DefaultTabPosition.Start),
+                ...(tabsByPosition?.get(DefaultTabPosition.Start) || []),
                 ...listSessionTabs(sessions, group),
-                ...listPlacedTabs(DefaultTabPosition.End),
+                ...(tabsByPosition?.get(DefaultTabPosition.End) || []),
             ];
         }),
     );
@@ -749,6 +757,11 @@ function findKindGroupId(
     });
 }
 
+const sessionTabsByKindByTable = new WeakMap<
+    Readonly<TabLayout['tabs']>,
+    ReadonlyMap<PaneKind, ReadonlyArray<Readonly<PaneTab>>>
+>();
+
 /**
  * Makes one session kind's tabs match the folder's sessions: tabs whose session is gone close, and
  * missing ones join the group already holding that kind's tabs, else the rightmost group when the
@@ -772,29 +785,54 @@ export function syncSessionTabs(
         }>
     >,
 ): Readonly<TabLayout> {
-    const incomingIds = sessionIds.map((sessionId) => {
-        return toSessionTabId({
-            kind,
-            sessionId,
-        });
-    });
-    const incomingIdSet = new Set(incomingIds);
-    const closedTabIds = getObjectTypedValues(layout.tabs).reduce<Set<string> | undefined>(
-        (ids, tab) => {
-            return tab.kind === kind && !incomingIdSet.has(tab.id) && layout.tabs[tab.id]
-                ? (ids ?? new Set<string>()).add(tab.id)
-                : ids;
-        },
-        undefined,
-    );
+    const incomingIds = sessionIds.length
+        ? sessionIds.map((sessionId) => {
+              return toSessionTabId({
+                  kind,
+                  sessionId,
+              });
+          })
+        : undefined;
+    const savedTabs = getOrSetFromMap(sessionTabsByKindByTable, layout.tabs, () => {
+        const sessionTabs = new Map<PaneKind, Readonly<PaneTab>[]>();
+        /** Pushes straight into each kind's list, without a filtered array per kind. */
+        for (const tab of getObjectTypedValues(layout.tabs)) {
+            const sessionKind = findSessionPaneKind(tab.kind);
+            if (sessionKind != undefined) {
+                getOrSetFromMap(sessionTabs, sessionKind, () => []).push(tab);
+            }
+        }
+        return sessionTabs;
+    }).get(kind);
+    const incomingIdSet = savedTabs && incomingIds ? new Set(incomingIds) : undefined;
+    const closedTabIds = savedTabs?.reduce<Set<string> | undefined>((ids, tab) => {
+        return !incomingIdSet?.has(tab.id) && layout.tabs[tab.id]
+            ? (ids ?? new Set<string>()).add(tab.id)
+            : ids;
+    }, undefined);
     const pruned = closedTabIds
         ? {
               ...[...closedTabIds].reduce(detachTab, layout),
               tabs: typedObjectFromEntries(
-                  getObjectTypedEntries(layout.tabs).filter(([tabId]) => !closedTabIds.has(tabId)),
+                  filterMap(
+                      getObjectTypedKeys(layout.tabs),
+                      (tabId) => {
+                          const tab = closedTabIds.has(tabId) ? undefined : layout.tabs[tabId];
+                          return tab
+                              ? ([
+                                    tabId,
+                                    tab,
+                                ] as const)
+                              : undefined;
+                      },
+                      check.isDefined,
+                  ),
               ),
           }
         : layout;
+    if (!incomingIds) {
+        return pruned;
+    }
     return incomingIds.reduce((current: Readonly<TabLayout>, tabId) => {
         if (current.tabs[tabId]) {
             return current;
@@ -882,7 +920,7 @@ export function findShownTabIdOfKind(layout: Readonly<TabLayout>, kind: string) 
     if (matchesKind(activeTabId)) {
         return activeTabId;
     }
-    const groupIds = listGroupIds(layout);
+    const groupIds = readGroupOrder(layout);
     /** Stops at the first group that matches, where `.map().find()` read every group's tab. */
     for (const groupId of groupIds) {
         const selectedTabId = layout.groups[groupId]?.activeTabId;
@@ -953,12 +991,6 @@ function findTabIdInGroups(
     return undefined;
 }
 
-const displayGroupOrderByLayout = new WeakMap<Readonly<TabLayout>, ReadonlyArray<string>>();
-
-function readDisplayGroupOrder(layout: Readonly<TabLayout>) {
-    return getOrSetFromMap(displayGroupOrderByLayout, layout, () => listGroupIds(layout));
-}
-
 /** The tab mobile's single strip shows: the active tab, else the first available one. */
 export function findMobileDisplayedTabId(
     layout: Readonly<TabLayout>,
@@ -967,7 +999,7 @@ export function findMobileDisplayedTabId(
     const activeTabId = findActiveTabId(layout);
     return activeTabId && isAvailable(activeTabId)
         ? activeTabId
-        : findTabIdInGroups(layout, readDisplayGroupOrder(layout), isAvailable);
+        : findTabIdInGroups(layout, readGroupOrder(layout), isAvailable);
 }
 
 /** Every tab that's on screen: one per group on desktop, one in total on mobile. */
@@ -989,7 +1021,7 @@ export function listDisplayedTabIds({
               ];
     }
     return filterMap(
-        readDisplayGroupOrder(layout),
+        readGroupOrder(layout),
         (groupId) => {
             return findDisplayedTabId(layout, {
                 groupId,
@@ -1024,11 +1056,14 @@ export function isTabLayoutConsistent(layout: Readonly<SharedTabLayout>) {
         return true;
     }
 
-    return (
+    const isConsistent =
         collected.groupIds.every((groupId) => {
             return (layout.groups[groupId]?.tabIds || []).every(claimGroupedTab);
-        }) && groupedTabIds.size === getObjectTypedKeys(layout.tabs).length
-    );
+        }) && groupedTabIds.size === getObjectTypedKeys(layout.tabs).length;
+    if (isConsistent) {
+        groupOrderByLayout.set(layout, collected.groupIds);
+    }
+    return isConsistent;
 }
 
 function findValidSelectionId(
@@ -1055,8 +1090,8 @@ export function joinTabLayout(
     shared: Readonly<SharedTabLayout>,
     selections: ReadonlyArray<Readonly<TabSelection> | undefined>,
 ): TabLayout {
-    const groupIds = listGroupIds(shared);
-    return {
+    const groupIds = readGroupOrder(shared);
+    const joined = {
         ...shared,
         groups: mapObjectValues(shared.groups, (groupId, group) => {
             return {
@@ -1074,6 +1109,8 @@ export function joinTabLayout(
             groupIds[0] ||
             shared.rootId,
     };
+    groupOrderByLayout.set(joined, groupIds);
+    return joined;
 }
 
 export function extractTabSelection(layout: Readonly<TabLayout>) {

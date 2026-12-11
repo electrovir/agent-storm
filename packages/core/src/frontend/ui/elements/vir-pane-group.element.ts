@@ -1,9 +1,9 @@
 import {
-    PaneKind,
     PaneStatus,
     restartPaneEndpoint,
     toPaneGroupKey,
     type FolderSessions,
+    type PaneKind,
     type PaneSessionStatus,
     type PaneTab,
     type PluginPaneContribution,
@@ -13,7 +13,6 @@ import {assertWrap, check} from '@augment-vir/assert';
 import {
     arrayToObject,
     filterMap,
-    getEnumValues,
     getObjectTypedValues,
     getOrSetFromMap,
     typedObjectFromEntries,
@@ -57,6 +56,7 @@ import {
     listDisplayedTabIds,
     moveTab,
     renameTab,
+    sessionPaneKinds,
     showTabKind,
     splitTab,
     syncSessionTabs,
@@ -74,10 +74,55 @@ const pendingPaneLabels = new WeakMap<
     Readonly<PluginPaneContribution>,
     TabHostNewTabOption['label']
 >();
+const newTabOptionsByPane = new WeakMap<
+    AnyPaneDefinition,
+    Readonly<{
+        label: string;
+        icon: AnyPaneDefinition['icon'];
+        option: TabHostNewTabOption;
+    }>
+>();
+const newTabOptionsByGroup = new WeakMap<
+    FolderSessionsObservable,
+    ReadonlyArray<TabHostNewTabOption>
+>();
+
+function readNewTabOption(
+    pane: AnyPaneDefinition,
+    label: string,
+    tabState: TabHostNewTabOption['state'],
+) {
+    const cached = newTabOptionsByPane.get(pane);
+    if (
+        cached?.label === label &&
+        cached.icon === pane.icon &&
+        cached.option.kind === pane.id &&
+        cached.option.state === tabState
+    ) {
+        return cached.option;
+    }
+    const option: TabHostNewTabOption = {
+        label: html`
+            <${VirPaneTabLabel.assign({
+                label,
+                icon: pane.icon,
+            })}></${VirPaneTabLabel}>
+        `,
+        kind: pane.id,
+        state: tabState,
+    };
+    newTabOptionsByPane.set(pane, {
+        label,
+        icon: pane.icon,
+        option,
+    });
+    return option;
+}
 
 /** The last selection logged per pane group, so each render doesn't log an unchanged one. */
 const loggedSelections = new Map<string, string>();
 const sharedLayoutConsistency = new WeakMap<Readonly<SharedTabLayout>, boolean>();
+const unloadedIdSetsByList = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
 const syncedTabTablesBySessions = new WeakMap<
     Readonly<FolderSessions>,
     WeakSet<Readonly<TabLayout['tabs']>>
@@ -87,6 +132,7 @@ const sessionTabsBySnapshot = new WeakMap<
     Readonly<FolderSessions>,
     ReadonlyMap<string, SessionTab>
 >();
+const emptySessionStatuses: ReadonlyArray<Readonly<PaneSessionStatus>> = [];
 const sessionStatusesBySnapshot = new WeakMap<
     ReadonlyArray<Readonly<PaneSessionStatus>>,
     ReadonlyMap<string, PaneStatus>
@@ -105,19 +151,23 @@ const tabListsByTable = new WeakMap<
     Readonly<TabLayout['tabs']>,
     ReadonlyArray<Readonly<PaneTab>>
 >();
+const checkedExtensionsByRuns = new WeakMap<
+    PaneGroupView['extensionRuns'],
+    AppContext['paneGroupExtensions']
+>();
 
 /** Each extension's state for one pane group, re-rendering the pane group whenever one changes. */
 function startExtensionRuns({
     extensions,
     folder,
-    scope,
+    layoutKey,
     context,
     folderSessions,
     host,
 }: Readonly<{
     extensions: AppContext['paneGroupExtensions'];
     folder: string;
-    scope: string | undefined;
+    layoutKey: string;
     context: AppContext;
     folderSessions: FolderSessionsObservable;
     host: Readonly<Pick<HTMLElement & {requestUpdate(): void}, 'requestUpdate'>>;
@@ -127,10 +177,7 @@ function startExtensionRuns({
             key: extension.id,
             value: extension.create({
                 folder,
-                layoutKey: toPaneGroupKey({
-                    folder,
-                    scope,
-                }),
+                layoutKey,
                 context,
                 folderSessions,
             }),
@@ -236,16 +283,19 @@ export const VirPaneGroup = defineAppElement<{
             folder: inputs.folder,
             scope: inputs.scope,
         });
+        const extensions = inputs.context.paneGroupExtensions;
         updateState({
             folderSessions,
-            ...startExtensionRuns({
-                extensions: inputs.context.paneGroupExtensions,
-                folder: inputs.folder,
-                scope: inputs.scope,
-                context: inputs.context,
-                folderSessions,
-                host,
-            }),
+            ...(extensions.length
+                ? startExtensionRuns({
+                      extensions,
+                      folder: inputs.folder,
+                      layoutKey: toPaneGroupKey(inputs),
+                      context: inputs.context,
+                      folderSessions,
+                      host,
+                  })
+                : undefined),
         });
     },
     cleanup({state}) {
@@ -289,13 +339,14 @@ export const VirPaneGroup = defineAppElement<{
         const uiLayout = inputs.context.uiLayout;
         const folderData = inputs.context.folderData.value;
         const info = folderData.folderInfo.get(inputs.folder);
-        const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
-        const extensionInputs = inputs.extensionInputs || {};
+        const sessionStatuses = info?.sessionStatuses.length
+            ? info.sessionStatuses
+            : emptySessionStatuses;
         const sessions = folderSessions.value.sessions;
         const sessionError = folderSessions.value.error;
 
         folderSessions.sync({
-            sessionStatuses: info?.sessionStatuses || [],
+            sessionStatuses,
             watchSessionId: info?.watchMode.sessionId || '',
             folderListing: folderData.live?.listing,
         });
@@ -306,16 +357,16 @@ export const VirPaneGroup = defineAppElement<{
               `
             : nothing;
 
-        const layoutKey = toPaneGroupKey({
-            folder: inputs.folder,
-            scope: inputs.scope,
-        });
-        const sharedLayout = uiLayout.value.layout?.tabLayouts[layoutKey];
         if (!sessions || !uiLayout.value.layout) {
             return html`
                 ${errorLine}
             `;
         }
+
+        const layoutKey = toPaneGroupKey(inputs);
+        const sharedLayout = uiLayout.value.layout.tabLayouts[layoutKey];
+        const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
+        const extensionInputs = inputs.extensionInputs || {};
 
         function writeLayout(change: (current: Readonly<TabLayout>) => Readonly<TabLayout>) {
             uiLayout.updateTabLayout({
@@ -334,21 +385,18 @@ export const VirPaneGroup = defineAppElement<{
             if (syncedTabTables.has(layout.tabs)) {
                 return layout;
             }
-            const syncedLayout = getEnumValues(PaneKind).reduce(
-                (current: Readonly<TabLayout>, kind) => {
-                    const sessionList = sessions?.[kind];
-                    return syncSessionTabs(current, {
-                        kind,
-                        sessionIds: sessionList
-                            ? getOrSetFromMap(sessionIdsByList, sessionList, () => {
-                                  return sessionList.map(({id}) => id);
-                              })
-                            : [],
-                        isNewKindInActiveGroup: inputs.isNewSessionKindInActiveGroup,
-                    });
-                },
-                layout,
-            );
+            const syncedLayout = sessionPaneKinds.reduce((current: Readonly<TabLayout>, kind) => {
+                const sessionList = sessions?.[kind];
+                return syncSessionTabs(current, {
+                    kind,
+                    sessionIds: sessionList
+                        ? getOrSetFromMap(sessionIdsByList, sessionList, () => {
+                              return sessionList.map(({id}) => id);
+                          })
+                        : [],
+                    isNewKindInActiveGroup: inputs.isNewSessionKindInActiveGroup,
+                });
+            }, layout);
             if (syncedLayout === layout) {
                 syncedTabTables.add(layout.tabs);
             }
@@ -367,18 +415,21 @@ export const VirPaneGroup = defineAppElement<{
         /** A pane's `defaultPlacement` is in its plugin's code, so a first layout waits on it. */
         if (isCreatingLayout) {
             const unloadedIds = inputs.context.plugins.value.unloadedIds;
-            const unloadedPaneIds = unloadedIds.length
-                ? filterMap(
-                      inputs.context.panes,
-                      ({id}) => (unloadedIds.includes(id) ? id : undefined),
-                      check.isDefined,
-                  )
-                : undefined;
-            if (unloadedPaneIds?.length) {
-                inputs.context.plugins.requestContributions(unloadedPaneIds);
-                return html`
-                    ${errorLine}
-                `;
+            if (unloadedIds.length) {
+                const unloadedIdSet = getOrSetFromMap(unloadedIdSetsByList, unloadedIds, () => {
+                    return new Set(unloadedIds);
+                });
+                const unloadedPaneIds = filterMap(
+                    inputs.context.panes,
+                    ({id}) => (unloadedIdSet.has(id) ? id : undefined),
+                    check.isDefined,
+                );
+                if (unloadedPaneIds.length) {
+                    inputs.context.plugins.requestContributions(unloadedPaneIds);
+                    return html`
+                        ${errorLine}
+                    `;
+                }
             }
         }
         const initialLayout =
@@ -447,7 +498,9 @@ export const VirPaneGroup = defineAppElement<{
             inputs.active &&
             document.visibilityState === 'visible'
         ) {
-            writeLayout(syncAllSessionTabs);
+            writeLayout((current) => {
+                return current === baseLayout ? layout : syncAllSessionTabs(current);
+            });
         }
 
         /**
@@ -455,7 +508,7 @@ export const VirPaneGroup = defineAppElement<{
          * of reversing a copy of each list.
          */
         const sessionTabsById = getOrSetFromMap(sessionTabsBySnapshot, sessions, () => {
-            return getEnumValues(PaneKind).reduce((sessionIndex, kind) => {
+            return sessionPaneKinds.reduce((sessionIndex, kind) => {
                 return sessions[kind].reduceRight((indexedSessions, session) => {
                     return indexedSessions.set(
                         toSessionTabId({
@@ -471,32 +524,33 @@ export const VirPaneGroup = defineAppElement<{
             }, new Map<string, SessionTab>());
         });
         const statusByTabId =
-            info && sessionTabsById.size
-                ? getOrSetFromMap(sessionStatusesBySnapshot, info.sessionStatuses, () => {
-                      return info.sessionStatuses.reduceRight(
-                          (statuses, {kind, sessionId, status}) => {
-                              return statuses.set(
-                                  toSessionTabId({
-                                      kind,
-                                      sessionId,
-                                  }),
-                                  status,
-                              );
-                          },
-                          new Map<string, PaneStatus>(),
-                      );
+            sessionStatuses.length && sessionTabsById.size
+                ? getOrSetFromMap(sessionStatusesBySnapshot, sessionStatuses, () => {
+                      return sessionStatuses.reduceRight((statuses, {kind, sessionId, status}) => {
+                          return statuses.set(
+                              toSessionTabId({
+                                  kind,
+                                  sessionId,
+                              }),
+                              status,
+                          );
+                      }, new Map<string, PaneStatus>());
                   })
                 : undefined;
 
         /** A plugin that loads after this pane group mounted brings its extension then. */
-        const lateExtensions = inputs.context.paneGroupExtensions.filter((extension) => {
-            return !Object.hasOwn(state.extensionRuns, extension.id);
-        });
-        const lateRuns = lateExtensions.length
+        const extensions = inputs.context.paneGroupExtensions;
+        const lateExtensions =
+            !extensions.length || checkedExtensionsByRuns.get(state.extensionRuns) === extensions
+                ? undefined
+                : extensions.filter((extension) => {
+                      return !Object.hasOwn(state.extensionRuns, extension.id);
+                  });
+        const lateRuns = lateExtensions?.length
             ? startExtensionRuns({
                   extensions: lateExtensions,
                   folder: inputs.folder,
-                  scope: inputs.scope,
+                  layoutKey,
                   context: inputs.context,
                   folderSessions,
                   host,
@@ -508,6 +562,9 @@ export const VirPaneGroup = defineAppElement<{
                   ...lateRuns.extensionRuns,
               }
             : state.extensionRuns;
+        if (lateExtensions) {
+            checkedExtensionsByRuns.set(extensionRuns, extensions);
+        }
         if (lateRuns) {
             updateState({
                 extensionRuns,
@@ -554,17 +611,17 @@ export const VirPaneGroup = defineAppElement<{
             return available;
         }
 
+        function isKnownTabAvailable({kind, id}: Readonly<PaneTab>, pane: AnyPaneDefinition) {
+            return isPaneAvailable(pane) && (!findSessionPaneKind(kind) || sessionTabsById.has(id));
+        }
+
         function isAvailable(tabId: string) {
             const tab = layout.tabs[tabId];
             if (!tab) {
                 return false;
             }
             const pane = panesById[tab.kind];
-            return (
-                !!pane &&
-                isPaneAvailable(pane) &&
-                (!findSessionPaneKind(tab.kind) || sessionTabsById.has(tabId))
-            );
+            return !!pane && isKnownTabAvailable(tab, pane);
         }
 
         const displayedTabIds = listDisplayedTabIds({
@@ -575,13 +632,17 @@ export const VirPaneGroup = defineAppElement<{
         const shownTabIdSet = getOrSetFromMap(shownTabIdsBySnapshot, state.shownTabIds, () => {
             return new Set(state.shownTabIds);
         });
-        const newlyShownTabIds = displayedTabIds.filter((tabId) => !shownTabIdSet.has(tabId));
-        if (newlyShownTabIds.length) {
+        /** Copied only once a tab is newly shown, since most renders show none. */
+        let shownTabIds: string[] | undefined;
+        displayedTabIds.forEach((tabId) => {
+            if (!shownTabIdSet.has(tabId)) {
+                shownTabIds ??= [...state.shownTabIds];
+                shownTabIds.push(tabId);
+            }
+        });
+        if (shownTabIds) {
             updateState({
-                shownTabIds: [
-                    ...state.shownTabIds,
-                    ...newlyShownTabIds,
-                ],
+                shownTabIds,
             });
         }
         inputs.context.paneGroupExtensions.forEach((extension) => {
@@ -810,29 +871,43 @@ export const VirPaneGroup = defineAppElement<{
                     }),
                 };
             }
+            const icon = definition.icon;
+            const iconContent = definition.renderTabIcon?.({
+                tabState,
+                context: inputs.context,
+            });
+            const labelContent = tab.name
+                ? undefined
+                : definition.renderTabLabel?.({
+                      tabState,
+                      context: inputs.context,
+                  });
             return {
-                label: html`
-                    <${VirPaneTabLabel.assign({
+                label: guard(
+                    [
                         label,
-                        icon: definition.icon,
-                        iconContent: definition.renderTabIcon?.({
-                            tabState,
-                            context: inputs.context,
-                        }),
-                        labelContent: tab.name
-                            ? undefined
-                            : definition.renderTabLabel?.({
-                                  tabState,
-                                  context: inputs.context,
-                              }),
-                    })}
-                        ${renderKindTooltip({
-                            name,
-                            kindLabel,
-                        })}
-                    ></${VirPaneTabLabel}>
-                `,
-                isAvailable: isAvailable(tab.id),
+                        icon,
+                        iconContent,
+                        labelContent,
+                        name ? kindLabel : undefined,
+                    ],
+                    () => {
+                        return html`
+                            <${VirPaneTabLabel.assign({
+                                label,
+                                icon,
+                                iconContent,
+                                labelContent,
+                            })}
+                                ${renderKindTooltip({
+                                    name,
+                                    kindLabel,
+                                })}
+                            ></${VirPaneTabLabel}>
+                        `;
+                    },
+                ),
+                isAvailable: isKnownTabAvailable(tab, definition),
                 menuEntries: [
                     {
                         content: 'Rename…',
@@ -871,78 +946,80 @@ export const VirPaneGroup = defineAppElement<{
             };
         }
 
+        const previousNewTabOptions = newTabOptionsByGroup.get(folderSessions);
         /** Pushes into one list, instead of an array per pane that is then concatenated. */
         const newTabOptions: TabHostNewTabOption[] = [];
         inputs.context.panes.filter(isPaneAvailable).forEach((pane) => {
             pane.newTabEntries(view).forEach(({label, state: tabState}) => {
-                newTabOptions.push({
-                    label: html`
-                        <${VirPaneTabLabel.assign({
-                            label,
-                            icon: pane.icon,
-                        })}></${VirPaneTabLabel}>
-                    `,
-                    kind: pane.id,
-                    state: tabState,
-                });
+                newTabOptions.push(readNewTabOption(pane, label, tabState));
             });
         });
         inputs.context.plugins.value.pendingPanes.forEach((pane) => {
+            const label = getOrSetFromMap(pendingPaneLabels, pane, () => {
+                return html`
+                    <${VirPaneTabLabel.assign({
+                        label: `${pane.label} (needs approval)`,
+                        icon: pendingPaneIcon,
+                    })}
+                        style=${css`
+                            opacity: 0.6;
+                        `}
+                    ></${VirPaneTabLabel}>
+                `;
+            });
+            const previous = previousNewTabOptions?.[newTabOptions.length];
+            if (previous?.openInstead && previous.kind === pane.id && previous.label === label) {
+                newTabOptions.push(previous);
+                return;
+            }
             newTabOptions.push({
-                label: getOrSetFromMap(pendingPaneLabels, pane, () => {
-                    return html`
-                        <${VirPaneTabLabel.assign({
-                            label: `${pane.label} (needs approval)`,
-                            icon: pendingPaneIcon,
-                        })}
-                            style=${css`
-                                opacity: 0.6;
-                            `}
-                        ></${VirPaneTabLabel}>
-                    `;
-                }),
+                label,
                 kind: pane.id,
                 state: undefined,
                 openInstead() {
-                    inputs.context.openSettings({
+                    host.instanceInputs.context.openSettings({
                         section: SettingsSection.Plugins,
                     });
                 },
             });
         });
+        const shownNewTabOptions =
+            previousNewTabOptions?.length === newTabOptions.length &&
+            newTabOptions.every((option, index) => option === previousNewTabOptions[index])
+                ? previousNewTabOptions
+                : newTabOptions;
+        if (shownNewTabOptions !== previousNewTabOptions) {
+            newTabOptionsByGroup.set(folderSessions, shownNewTabOptions);
+        }
 
         const displayedTabIdSet = displayedTabIds.length > 1 ? new Set(displayedTabIds) : undefined;
         function isTabDisplayed(tabId: PaneTab['id']) {
             return displayedTabIdSet ? displayedTabIdSet.has(tabId) : displayedTabIds[0] === tabId;
         }
 
-        const shouldMountByMode: Readonly<Record<PaneMounting, (tabId: PaneTab['id']) => boolean>> =
-            {
-                [PaneMounting.WhileDisplayed]: isTabDisplayed,
-                [PaneMounting.OnceDisplayed](tabId) {
-                    return isTabDisplayed(tabId) || shownTabIdSet.has(tabId);
-                },
-                [PaneMounting.Always]: isAvailable,
-            };
+        const shouldMountByMode: Readonly<Record<PaneMounting, typeof isKnownTabAvailable>> = {
+            [PaneMounting.WhileDisplayed]({id}) {
+                return isTabDisplayed(id);
+            },
+            [PaneMounting.OnceDisplayed]({id}) {
+                return isTabDisplayed(id) || shownTabIdSet.has(id);
+            },
+            [PaneMounting.Always]: isKnownTabAvailable,
+        };
         const tabs = getOrSetFromMap(tabListsByTable, layout.tabs, () => {
             return getObjectTypedValues(layout.tabs);
         });
-        const folderRestartCounts = new Map<PaneKind, number>();
+        const folderRestartCounts: Partial<Record<PaneKind, number>> = {};
 
         function readFolderRestartCount(kind: PaneKind) {
-            const cached = folderRestartCounts.get(kind);
-            if (cached != undefined) {
-                return cached;
-            }
-            const count =
+            folderRestartCounts[kind] ??=
                 inputs.context.paneRestarts.value.keys[
                     paneRestartKey({
                         folder: inputs.folder,
                         kind,
                     })
                 ] || 0;
-            folderRestartCounts.set(kind, count);
-            return count;
+            return folderRestartCounts[kind];
         }
 
         /** A map built directly, where `arrayToObject` made an entry object per tab. */
@@ -956,7 +1033,7 @@ export const VirPaneGroup = defineAppElement<{
         >();
         tabs.forEach((tab) => {
             const pane = panesById[tab.kind];
-            if (!pane || !shouldMountByMode[pane.mounting](tab.id)) {
+            if (!pane || !shouldMountByMode[pane.mounting](tab, pane)) {
                 return;
             }
             const sessionTab = sessionTabsById.get(tab.id);
@@ -1006,7 +1083,7 @@ export const VirPaneGroup = defineAppElement<{
                         ];
                     }),
                 ),
-                newTabOptions,
+                newTabOptions: shownNewTabOptions,
                 isMobile,
             })}
                 ${listen(VirTabHost.events.layoutChanged, (event) => {

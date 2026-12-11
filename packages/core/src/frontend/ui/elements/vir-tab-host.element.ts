@@ -45,7 +45,7 @@ import {
 import {isDebugLogEnabled, logDebug} from '../../util/debug-log.js';
 import {type NewTabRequest} from '../../util/plugin-api.js';
 import {staticTabRouter, toStaticTabRoute} from '../../util/static-tab-router.js';
-import {findElementIndexAt, listInlineTabElements, trackPointerDrag} from '../../util/tab-drag.js';
+import {findElementIndexAt, queryInlineTabElements, trackPointerDrag} from '../../util/tab-drag.js';
 import {
     extractTabSelection,
     findDisplayedTabId,
@@ -87,6 +87,29 @@ const splitTabButton = renderNewTabButton(LucidePanelRightIcon, 'New tab in righ
 const hasRowSplitByTable = new WeakMap<Readonly<TabLayout['splits']>, boolean>();
 const tabPathsByTab = new WeakMap<Readonly<PaneTab>, ViraTab['paths']>();
 const mobileTabIdsByLayout = new WeakMap<Readonly<TabLayout>, ReadonlyArray<PaneTab['id']>>();
+const dropOrdersByTabIds = new WeakMap<
+    ReadonlyArray<string>,
+    Readonly<{
+        tabId: string;
+        originalIndex: number;
+        remainingTabIds: ReadonlyArray<string>;
+    }>
+>();
+
+function readDropOrder(tabIds: ReadonlyArray<string>, tabId: string) {
+    const cached = dropOrdersByTabIds.get(tabIds);
+    if (cached?.tabId === tabId) {
+        return cached;
+    }
+    const originalIndex = tabIds.indexOf(tabId);
+    const order = {
+        tabId,
+        originalIndex,
+        remainingTabIds: originalIndex < 0 ? tabIds : tabIds.filter((id) => id !== tabId),
+    };
+    dropOrdersByTabIds.set(tabIds, order);
+    return order;
+}
 
 function getTabPaths(tab: Readonly<PaneTab> | undefined, tabId: string) {
     const cached = tab && tabPathsByTab.get(tab);
@@ -481,27 +504,33 @@ export const VirTabHost = defineAppElement<{
             if (!group) {
                 return undefined;
             }
-            const stripTabIds = group.tabIds.filter(isAvailable);
-            const others = filterMap(
-                listInlineTabElements(stripElement.querySelector(ViraTabs.tagName)),
-                (element, index) => {
-                    const otherTabId = stripTabIds[index];
-                    if (!otherTabId || otherTabId === tabId) {
-                        return undefined;
-                    }
-                    return {
-                        tabId: otherTabId,
-                        rect: element.getBoundingClientRect(),
-                    };
-                },
-                check.isDefined,
-            );
-            const insertBefore = others.filter(({rect}) => {
-                return rect.left + rect.width / 2 < clientX;
-            }).length;
-            const originalIndex = group.tabIds.indexOf(tabId);
-            const remainingTabIds =
-                originalIndex < 0 ? group.tabIds : group.tabIds.filter((id) => id !== tabId);
+            const inlineTabs = queryInlineTabElements(stripElement.querySelector(ViraTabs.tagName));
+            const others: {tabId: string; rect: DOMRect}[] = [];
+            /**
+             * Counted while collecting `others`, so the insertion point needs no second pass over
+             * them.
+             */
+            let inlineIndex = 0;
+            let insertBefore = 0;
+            group.tabIds.forEach((otherTabId) => {
+                if (!isAvailable(otherTabId)) {
+                    return;
+                }
+                const element = inlineTabs[inlineIndex];
+                inlineIndex++;
+                if (!element || !otherTabId || otherTabId === tabId) {
+                    return;
+                }
+                const rect = element.getBoundingClientRect();
+                others.push({
+                    tabId: otherTabId,
+                    rect,
+                });
+                if (rect.left + rect.width / 2 < clientX) {
+                    insertBefore++;
+                }
+            });
+            const {originalIndex, remainingTabIds} = readDropOrder(group.tabIds, tabId);
             const nextEntry = others[insertBefore];
             const previousEntry = others[insertBefore - 1];
             const index = nextEntry
@@ -593,15 +622,13 @@ export const VirTabHost = defineAppElement<{
             clientX: number;
             clientY: number;
         }>) {
-            const groupElement = [...host.shadowRoot.querySelectorAll('[data-group-id]')].find(
-                (element) => {
-                    return isPointInRect({
-                        rect: element.getBoundingClientRect(),
-                        clientX,
-                        clientY,
-                    });
-                },
-            );
+            const groupElements = host.shadowRoot.querySelectorAll('[data-group-id]');
+            const groupIndex = findElementIndexAt({
+                elements: groupElements,
+                clientX,
+                clientY,
+            });
+            const groupElement = groupElements[groupIndex];
             const groupId = groupElement?.getAttribute('data-group-id');
             const stripElement = groupElement?.querySelector('.strip');
             const bodyElement = groupElement?.querySelector('.body');
@@ -648,7 +675,7 @@ export const VirTabHost = defineAppElement<{
                 return;
             }
             const tabIndex = findElementIndexAt({
-                elements: listInlineTabElements(stripTabsElement.querySelector(ViraTabs.tagName)),
+                elements: queryInlineTabElements(stripTabsElement.querySelector(ViraTabs.tagName)),
                 clientX: event.clientX,
                 clientY: event.clientY,
             });
@@ -664,23 +691,40 @@ export const VirTabHost = defineAppElement<{
             if (!tabId || !isDraggable) {
                 return;
             }
+            const previewFrame: {
+                clientX: number;
+                clientY: number;
+                id: number | undefined;
+            } = {
+                clientX: event.clientX,
+                clientY: event.clientY,
+                id: undefined,
+            };
             trackPointerDrag({
                 event,
                 captureElement: host,
                 onStart() {},
-                onMove(moveEvent) {
-                    const dropPreview = findDropTarget({
-                        tabId,
-                        clientX: moveEvent.clientX,
-                        clientY: moveEvent.clientY,
-                    })?.preview;
-                    if (!check.deepEquals(host.instanceState.dropPreview, dropPreview)) {
-                        updateState({
-                            dropPreview,
-                        });
-                    }
+                onMove({clientX, clientY}) {
+                    previewFrame.clientX = clientX;
+                    previewFrame.clientY = clientY;
+                    previewFrame.id ??= requestAnimationFrame(() => {
+                        previewFrame.id = undefined;
+                        const dropPreview = findDropTarget({
+                            tabId,
+                            clientX: previewFrame.clientX,
+                            clientY: previewFrame.clientY,
+                        })?.preview;
+                        if (!check.deepEquals(host.instanceState.dropPreview, dropPreview)) {
+                            updateState({
+                                dropPreview,
+                            });
+                        }
+                    });
                 },
                 onEnd(endEvent) {
+                    if (previewFrame.id != undefined) {
+                        cancelAnimationFrame(previewFrame.id);
+                    }
                     const dropTarget =
                         endEvent &&
                         findDropTarget({
@@ -773,7 +817,7 @@ export const VirTabHost = defineAppElement<{
             function onStripPress(event: MouseEvent) {
                 const isOnTab =
                     findElementIndexAt({
-                        elements: listInlineTabElements(extractEventTarget(event, HTMLElement)),
+                        elements: queryInlineTabElements(extractEventTarget(event, HTMLElement)),
                         clientX: event.clientX,
                         clientY: event.clientY,
                     }) !== -1;
@@ -891,7 +935,9 @@ export const VirTabHost = defineAppElement<{
                                 })}
                             ></${ViraTabs}>
                             ${stripMenuEntries
-                                ? renderMenuItemEntries(stripMenuEntries)
+                                ? guard([stripMenuEntries], () => {
+                                      return renderMenuItemEntries(stripMenuEntries);
+                                  })
                                 : newTabMenu}
                         </${ViraMenuTrigger}>
                     </div>
@@ -954,10 +1000,14 @@ export const VirTabHost = defineAppElement<{
             if (!group) {
                 return nothing;
             }
-            const displayedTabId = findDisplayedTabId(layout, {
-                groupId,
-                isAvailable,
-            });
+            /** A focus event listener can change tab availability before this strip renders. */
+            const displayedTabId =
+                groupId === focusedGroupId && !didFocusChange
+                    ? focusedTabId
+                    : findDisplayedTabId(layout, {
+                          groupId,
+                          isAvailable,
+                      });
             return html`
                 <div
                     class="node group"
@@ -1043,9 +1093,12 @@ export const VirTabHost = defineAppElement<{
                                 updateState({
                                     resizing: {
                                         ...resizing,
-                                        sizes: resizing.startSizes
-                                            .with(resizing.index, resized)
-                                            .with(resizing.index + 1, nextSize),
+                                        sizes: resizing.startSizes.toSpliced(
+                                            resizing.index,
+                                            2,
+                                            resized,
+                                            nextSize,
+                                        ),
                                     },
                                 });
                             })}
@@ -1113,7 +1166,8 @@ export const VirTabHost = defineAppElement<{
                   groupId: focusedGroupId,
                   isAvailable,
               });
-        if (focusedTabId !== state.focusedTabId) {
+        const didFocusChange = focusedTabId !== state.focusedTabId;
+        if (didFocusChange) {
             updateState({
                 focusedTabId,
             });
