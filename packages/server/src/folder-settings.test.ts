@@ -1,9 +1,4 @@
-import {
-    FolderSettingsApproval,
-    FolderSettingsDecision,
-    ForgeType,
-    type FolderInfo,
-} from '@agent-storm/common';
+import {FolderSettingsApproval, FolderSettingsDecision, ForgeType} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {awaitedBlockingMap, type PartialWithUndefined} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
@@ -547,15 +542,15 @@ describe(readFoldersWithSettingsApproval.name, () => {
             const files = await readFolderSettingsFiles({
                 folder,
             });
-            const foldersWithApproval = await readFoldersWithSettingsApproval([
+            const {unapprovedSettingsByIndex} = await readFoldersWithSettingsApproval([
                 {
                     path: folder,
-                } satisfies Pick<FolderInfo, 'path'> as FolderInfo,
+                },
             ]);
             assert.deepEquals(
                 {
                     paths: files.map(({path}) => path),
-                    hasUnapprovedSettings: foldersWithApproval[0]?.hasUnapprovedSettings,
+                    hasUnapprovedSettings: unapprovedSettingsByIndex[0],
                 },
                 {
                     paths: [
@@ -607,23 +602,27 @@ describe(readFoldersWithSettingsApproval.name, () => {
                 nested,
                 unrelated,
                 reviewCopy,
-            ];
+                parent,
+            ].map((path) => {
+                return {
+                    path,
+                };
+            });
             try {
-                const foldersWithApproval = await readFoldersWithSettingsApproval(
-                    folders.map((path) => {
-                        return {
-                            path,
-                        } satisfies Pick<FolderInfo, 'path'> as FolderInfo;
-                    }),
-                );
+                const pending = await readFoldersWithSettingsApproval(folders);
+                const cached = await readFoldersWithSettingsApproval(folders);
+                assert.strictEquals(pending.folders, folders);
+                assert.strictEquals(cached.folders, folders);
+                assert.deepEquals(pending.unapprovedSettingsByIndex, [
+                    true,
+                    true,
+                    false,
+                    false,
+                    true,
+                ]);
                 assert.deepEquals(
-                    foldersWithApproval.map(({hasUnapprovedSettings}) => hasUnapprovedSettings),
-                    [
-                        true,
-                        true,
-                        false,
-                        false,
-                    ],
+                    cached.unapprovedSettingsByIndex,
+                    pending.unapprovedSettingsByIndex,
                 );
             } finally {
                 await rm(unrelated, {

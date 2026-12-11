@@ -10,13 +10,22 @@ const user: PublicUser = {
 };
 
 describe(runAsUser.name, () => {
-    it('lets an async callback find the user', async () => {
+    it('forwards the request and lets an async callback find the user', async () => {
+        const request = {
+            folder: '/test',
+        };
         assert.strictEquals(
-            await runAsUser(user, async () => {
-                await Promise.resolve();
-                return findRequestUser();
-            }),
-            user,
+            await runAsUser(
+                user,
+                async function (this: void, receivedRequest: Readonly<typeof request>) {
+                    await Promise.resolve();
+                    assert.strictEquals(findRequestUser(), user);
+                    assert.isUndefined(this);
+                    return receivedRequest;
+                },
+                request,
+            ),
+            request,
         );
     });
 

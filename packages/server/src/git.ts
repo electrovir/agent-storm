@@ -9,10 +9,10 @@ import {
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
-    awaitedBlockingMap,
     ensureError,
     extractErrorMessage,
     filterMap,
+    getObjectTypedKeys,
     log,
     mapObjectValuesSync,
     wait,
@@ -71,6 +71,7 @@ const cleanGitInfo: GitInfo = {
     dirty: false,
     notPushed: false,
 };
+const gitInfoKeys = getObjectTypedKeys(cleanGitInfo);
 
 /**
  * Looks up a store keyed by normalized path. The raw path is tried first so a caller that already
@@ -142,6 +143,9 @@ const gitInfoStore = new Map<
 >();
 /** Reads in flight, so callers asking at the same time share one `git status`. */
 const pendingGitInfoReads = new Map<string, Promise<GitInfo>>();
+const defaultGitInfoMaxAge = {
+    milliseconds: 2000,
+} as const satisfies AnyDuration;
 
 type GitInfoChange = {
     /** Normalized path. */
@@ -174,46 +178,52 @@ export function forgetGitInfo(folder: string) {
 }
 
 /**
- * The folder's branch, dirty state, and push state from the shared store, read from git first when
- * the stored copy is older than `maxAge`.
+ * The folder's branch, dirty state, and push state. Returns a fresh cached value directly or shares
+ * the pending Git read.
  */
-export async function getGitInfo(
+export function getGitInfo(
     folder: string,
     {
-        maxAge = {
-            seconds: 2,
-        },
+        maxAge = defaultGitInfoMaxAge,
     }: Readonly<{
         maxAge?: AnyDuration | undefined;
     }> = {},
-): Promise<GitInfo> {
-    const {key, stored} = readStoreEntry(gitInfoStore, folder);
-    if (
-        stored &&
-        Date.now() - stored.readAtMs <
-            convertDuration(maxAge, {
-                milliseconds: true,
-            }).milliseconds
-    ) {
-        return stored.info;
-    }
-    const pending = pendingGitInfoReads.get(key);
-    if (pending) {
-        return await pending;
-    }
-    const reading = readGitInfoFromGit(key).then((info) => {
-        if (pendingGitInfoReads.get(key) === reading) {
-            cacheGitInfo(key, info);
-        }
-        return info;
-    });
-    pendingGitInfoReads.set(key, reading);
+) {
     try {
-        return await reading;
-    } finally {
-        if (pendingGitInfoReads.get(key) === reading) {
-            pendingGitInfoReads.delete(key);
+        const {key, stored} = readStoreEntry(gitInfoStore, folder);
+        if (
+            stored &&
+            Date.now() - stored.readAtMs <
+                (maxAge === defaultGitInfoMaxAge
+                    ? defaultGitInfoMaxAge.milliseconds
+                    : convertDuration(maxAge, {
+                          milliseconds: true,
+                      }).milliseconds)
+        ) {
+            return stored.info;
         }
+        const pending = pendingGitInfoReads.get(key);
+        if (pending) {
+            return pending;
+        }
+        async function readStatus() {
+            try {
+                const info = await readGitInfoFromGit(key);
+                if (pendingGitInfoReads.get(key) === reading) {
+                    cacheGitInfo(key, info);
+                }
+                return info;
+            } finally {
+                if (pendingGitInfoReads.get(key) === reading) {
+                    pendingGitInfoReads.delete(key);
+                }
+            }
+        }
+        const reading = readStatus();
+        pendingGitInfoReads.set(key, reading);
+        return reading;
+    } catch (error) {
+        return Promise.reject(ensureError(error));
     }
 }
 
@@ -223,7 +233,7 @@ function cacheGitInfo(folder: string, info: Readonly<GitInfo>) {
         info,
         readAtMs: Date.now(),
     });
-    if (previous && !check.deepEquals(previous, info)) {
+    if (previous && gitInfoKeys.some((key) => previous[key] !== info[key])) {
         gitInfoListeners.forEach((listener) => {
             listener({
                 folder,
@@ -281,18 +291,31 @@ async function readGitInfoFromGit(folder: string): Promise<GitInfo> {
     }
     /**
      * Missing when there's no upstream, and also when the upstream is configured but its remote
-     * branch is gone. Both fall back to commits no remote has.
+     * branch is gone. Both fall back to commits no remote has. With an upstream, `--cherry-pick`
+     * leaves out local commits the upstream has under another hash, as when GitHub's "Update
+     * branch" rebases the PR onto a newer base and the local branch stays on the old one.
      */
     const aheadBehind = readBranchHeader('ab');
-    const notPushed = aheadBehind
-        ? !aheadBehind.startsWith('+0 ')
-        : await tryGit(folder, [
-              'rev-list',
-              '--max-count=1',
-              'HEAD',
-              '--not',
-              '--remotes',
-          ]).then((output) => !!output?.trim());
+    const notPushed =
+        !aheadBehind?.startsWith('+0 ') &&
+        (await tryGit(
+            folder,
+            aheadBehind
+                ? [
+                      'rev-list',
+                      '--max-count=1',
+                      '--cherry-pick',
+                      '--right-only',
+                      '@{upstream}...HEAD',
+                  ]
+                : [
+                      'rev-list',
+                      '--max-count=1',
+                      'HEAD',
+                      '--not',
+                      '--remotes',
+                  ],
+        ).then((output) => !!output?.trim()));
 
     return {
         branch,
@@ -344,16 +367,19 @@ async function findWorktreeRootCheckouts(folder: string) {
     } else if (checkouts.some(({dotGitStat}) => dotGitStat.isFile())) {
         return checkouts;
     }
-    const checks = await Promise.all(
-        checkouts.map(async ({dotGitPath, dotGitStat}) => {
-            if (!dotGitStat.isDirectory()) {
-                return false;
-            }
-            const worktreesStat = await stat(join(dotGitPath, 'worktrees')).catch(() => undefined);
-            return worktreesStat?.isDirectory() || false;
-        }),
+    const checks = filterMap(
+        checkouts,
+        ({dotGitPath, dotGitStat}) => {
+            return dotGitStat.isDirectory()
+                ? stat(join(dotGitPath, 'worktrees')).then(
+                      (worktreesStat) => worktreesStat.isDirectory(),
+                      () => false,
+                  )
+                : undefined;
+        },
+        check.isDefined,
     );
-    return checks.includes(true) ? checkouts : undefined;
+    return checks.length && (await Promise.all(checks)).includes(true) ? checkouts : undefined;
 }
 
 export async function isWorktreeRoot(folder: string) {
@@ -376,12 +402,12 @@ async function listNonBareCheckouts(
     if (!checkouts.length) {
         return [];
     }
-    const results = await Promise.all(
-        checkouts.map(async ({path}) => {
-            return (await isBareGitRepo(path)) ? undefined : path;
-        }),
+    const bareCheckouts = await Promise.all(checkouts.map(({path}) => isBareGitRepo(path)));
+    return filterMap(
+        checkouts,
+        ({path}, index) => (bareCheckouts[index] ? undefined : path),
+        check.isTruthy,
     );
-    return results.filter(check.isTruthy);
 }
 
 async function isBareGitRepo(folder: string): Promise<boolean> {
@@ -688,9 +714,14 @@ function splitIncludedHeaders(stdout: string) {
 }
 
 /** How long a merged or closed PR keeps its branch's "this branch had a PR" marker. */
-const terminalPrDisplayWindow: AnyDuration = {
-    days: 7,
-};
+const terminalPrDisplayWindow = convertDuration(
+    {
+        days: 7,
+    },
+    {
+        milliseconds: true,
+    },
+);
 
 /**
  * Match the three GitHub remote URL shapes we expect to see in a developer's `.git/config`:
@@ -713,16 +744,17 @@ function parseGithubRemote(url: string): RepoSlug | null {
     if (!trimmed) {
         return null;
     }
-    const match = githubRemotePatterns
-        .map((pattern) => pattern.exec(trimmed))
-        .find((candidate) => !!candidate?.[1] && !!candidate[2]);
-    if (!match) {
-        return null;
+    /** A loop returns at the first match without allocating a callback per remote. */
+    for (const pattern of githubRemotePatterns) {
+        const match = pattern.exec(trimmed);
+        if (match?.[1] && match[2]) {
+            return {
+                owner: match[1],
+                name: match[2],
+            };
+        }
     }
-    return {
-        owner: match[1] || '',
-        name: match[2] || '',
-    };
+    return null;
 }
 
 /**
@@ -738,6 +770,7 @@ function parseGithubRemote(url: string): RepoSlug | null {
 const repoSlugStore = new Map<
     string,
     {
+        slug: RepoSlug | null;
         read: Promise<RepoSlug | null>;
         expiresAtMs: number | undefined;
     }
@@ -747,63 +780,79 @@ const missingSlugRecheck = {
     milliseconds: 120_000,
 } as const satisfies AnyDuration;
 
+function readRepoSlugEntry(folder: string) {
+    const entry = readStoreEntry(repoSlugStore, folder);
+    return entry.stored?.expiresAtMs != undefined && Date.now() >= entry.stored.expiresAtMs
+        ? {
+              key: entry.key,
+              stored: undefined,
+          }
+        : entry;
+}
+
+/** A cached slug or `null` is returned directly. A miss shares {@link getRepoSlug}'s promise. */
+export function readRepoSlug(folder: string) {
+    const {key, stored} = readRepoSlugEntry(folder);
+    return stored ? stored.slug : fetchRepoSlug(key);
+}
+
 export function getRepoSlug(folder: string) {
     try {
-        const {key, stored} = readStoreEntry(repoSlugStore, folder);
-        if (stored && (stored.expiresAtMs == undefined || Date.now() < stored.expiresAtMs)) {
-            return stored.read;
-        }
-        const pending = pendingRepoSlugReads.get(key);
-        if (pending) {
-            return pending;
-        }
-        async function readSlug() {
-            try {
-                const slug = await runCommand(
-                    'git',
-                    [
-                        'remote',
-                        'get-url',
-                        'origin',
-                    ],
-                    {
-                        cwd: key,
-                        env: readOnlyGitEnv,
-                        timeout: gitTimeout,
-                    },
-                ).then(
-                    ({stdout}) => parseGithubRemote(stdout),
-                    (error: unknown) => {
-                        /**
-                         * Git exits with a code when there's no `origin`. Git that never finished,
-                         * such as at the user's process limit, says nothing about the remote, so
-                         * that read isn't kept.
-                         */
-                        return checkValidShape(error, gitErrorCodeShape) ? null : undefined;
-                    },
-                );
-                if (slug !== undefined && pendingRepoSlugReads.get(key) === reading) {
-                    repoSlugStore.set(key, {
-                        read: reading,
-                        expiresAtMs: slug
-                            ? undefined
-                            : Date.now() + missingSlugRecheck.milliseconds,
-                    });
-                }
-                return slug ?? null;
-            } finally {
-                if (pendingRepoSlugReads.get(key) === reading) {
-                    pendingRepoSlugReads.delete(key);
-                }
-            }
-        }
-
-        const reading = readSlug();
-        pendingRepoSlugReads.set(key, reading);
-        return reading;
+        const {key, stored} = readRepoSlugEntry(folder);
+        return stored?.read ?? fetchRepoSlug(key);
     } catch (error) {
         return Promise.reject(ensureError(error));
     }
+}
+
+function fetchRepoSlug(key: string) {
+    const pending = pendingRepoSlugReads.get(key);
+    if (pending) {
+        return pending;
+    }
+    async function readSlug() {
+        try {
+            const slug = await runCommand(
+                'git',
+                [
+                    'remote',
+                    'get-url',
+                    'origin',
+                ],
+                {
+                    cwd: key,
+                    env: readOnlyGitEnv,
+                    timeout: gitTimeout,
+                },
+            ).then(
+                ({stdout}) => parseGithubRemote(stdout),
+                (error: unknown) => {
+                    /**
+                     * Git exits with a code when there's no `origin`. Git that never finished, such
+                     * as at the user's process limit, says nothing about the remote, so that read
+                     * isn't kept.
+                     */
+                    return checkValidShape(error, gitErrorCodeShape) ? null : undefined;
+                },
+            );
+            if (slug !== undefined && pendingRepoSlugReads.get(key) === reading) {
+                repoSlugStore.set(key, {
+                    slug,
+                    read: reading,
+                    expiresAtMs: slug ? undefined : Date.now() + missingSlugRecheck.milliseconds,
+                });
+            }
+            return slug ?? null;
+        } finally {
+            if (pendingRepoSlugReads.get(key) === reading) {
+                pendingRepoSlugReads.delete(key);
+            }
+        }
+    }
+
+    const reading = readSlug();
+    pendingRepoSlugReads.set(key, reading);
+    return reading;
 }
 
 /**
@@ -866,26 +915,32 @@ const openPrNodeFields = [
 
 /** One aliased `repository`, `repo<index>`, per open-PR limit, so a group of repos shares one call. */
 function buildRepoPrsQuery(openPrLimits: ReadonlyArray<number>) {
-    return [
+    const lines = [
         `query(${openPrLimits
             .map((_openPrLimit, index) => `$owner${index}: String!, $name${index}: String!`)
             .join(', ')}) {`,
-        ...openPrLimits.flatMap((openPrLimit, index) => {
-            return [
-                `  repo${index}: repository(owner: $owner${index}, name: $name${index}) {`,
-                `    open: pullRequests(states: [OPEN], first: ${openPrLimit}, orderBy: {field: UPDATED_AT, direction: DESC}) {`,
-                '      pageInfo { hasNextPage }',
-                openPrNodeFields,
-                '    }',
-                `    terminal: pullRequests(states: [CLOSED, MERGED], first: ${terminalPrsBatchSize}, orderBy: {field: UPDATED_AT, direction: DESC}) {`,
-                terminalPrNodeFields,
-                '    }',
-                '  }',
-            ];
-        }),
-        '}',
-    ].join('\n');
+    ];
+    openPrLimits.forEach((openPrLimit, index) => {
+        /** Pushes onto `lines` rather than allocating a `flatMap` array per repo. */
+        lines.push(
+            `  repo${index}: repository(owner: $owner${index}, name: $name${index}) {`,
+            `    open: pullRequests(states: [OPEN], first: ${openPrLimit}, orderBy: {field: UPDATED_AT, direction: DESC}) {`,
+            '      pageInfo { hasNextPage }',
+            openPrNodeFields,
+            '    }',
+            `    terminal: pullRequests(states: [CLOSED, MERGED], first: ${terminalPrsBatchSize}, orderBy: {field: UPDATED_AT, direction: DESC}) {`,
+            terminalPrNodeFields,
+            '    }',
+            '  }',
+        );
+    });
+    lines.push('}');
+    return lines.join('\n');
 }
+
+const fullSingleRepoPrsQuery = buildRepoPrsQuery([
+    openPrsBatchSize,
+]);
 
 /** One node of {@link terminalPrNodeFields}. */
 const terminalPrNodeShape = defineShape({
@@ -921,8 +976,8 @@ const repoPrsResponseShape = defineShape({
     ),
 });
 
-type RepoPrsRequest = {
-    slug: Readonly<RepoSlug>;
+type RepoPrsRequest = RepoSlug & {
+    key: ReturnType<typeof repoCacheKey>;
     openPrLimit: number;
 };
 
@@ -943,21 +998,22 @@ export async function fetchRepoPrs(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
         return new Map<string, RepoPrsAnswer>();
     }
     const requests = slugs.map((slug) => {
+        const key = repoCacheKey(slug);
         return {
-            slug,
+            ...slug,
+            key,
             openPrLimit: Math.min(
                 openPrsBatchSize,
-                (openPrCountByRepo.get(repoCacheKey(slug)) ?? openPrsBatchSize) +
-                    newOpenPrAllowance,
+                (openPrCountByRepo.get(key) ?? openPrsBatchSize) + newOpenPrAllowance,
             ),
         };
     });
-    const trimmedAnswers = await fetchRepoPrGroups(requests);
+    const answers = await fetchRepoPrGroups(requests);
     const fullRequests = filterMap(
         requests,
         (request) => {
             return request.openPrLimit < openPrsBatchSize &&
-                trimmedAnswers.get(repoCacheKey(request.slug))?.hasMoreOpenPrs
+                answers.get(request.key)?.hasMoreOpenPrs
                 ? {
                       ...request,
                       openPrLimit: openPrsBatchSize,
@@ -966,66 +1022,61 @@ export async function fetchRepoPrs(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
         },
         check.isDefined,
     );
-    const answers = fullRequests.length
-        ? await mergeFullAnswers({
-              trimmedAnswers,
-              fullRequests,
-          })
-        : trimmedAnswers;
+    if (fullRequests.length) {
+        const fullAnswers = await fetchRepoPrGroups(fullRequests);
+        fullRequests.forEach(({key}) => {
+            if (!fullAnswers.has(key)) {
+                answers.delete(key);
+            }
+        });
+        fullAnswers.forEach((answer, key) => answers.set(key, answer));
+    }
     answers.forEach((answer, key) => {
         openPrCountByRepo.set(key, answer.openPrCount);
     });
     return answers;
 }
 
-async function mergeFullAnswers({
-    trimmedAnswers,
-    fullRequests,
-}: Readonly<{
-    trimmedAnswers: ReadonlyMap<string, RepoPrsAnswer>;
-    fullRequests: ReadonlyArray<Readonly<RepoPrsRequest>>;
-}>) {
-    const fullAnswers = await fetchRepoPrGroups(fullRequests);
-    const incompleteRepoKeys = new Set(
-        fullRequests.map(({slug}) => repoCacheKey(slug)).filter((key) => !fullAnswers.has(key)),
-    );
-    return new Map([
-        ...Array.from(trimmedAnswers).filter(([key]) => !incompleteRepoKeys.has(key)),
-        ...fullAnswers,
-    ]);
-}
-
 /** Each answered repo by {@link repoCacheKey}, one call per group at a time. */
 async function fetchRepoPrGroups(requests: ReadonlyArray<Readonly<RepoPrsRequest>>) {
-    const groupAnswers = await awaitedBlockingMap(
-        packGraphqlParts({
-            parts: requests,
-            /** The open and terminal lists, plus the two lists inside each open PR. */
-            countRequests(request) {
-                return 2 + 2 * request.openPrLimit;
-            },
-        }),
-        fetchRepoPrGroup,
-    );
-    return new Map(groupAnswers.flat());
+    const groups = packGraphqlParts({
+        parts: requests,
+        /** The open and terminal lists, plus the two lists inside each open PR. */
+        countRequests(request) {
+            return 2 + 2 * request.openPrLimit;
+        },
+    });
+    const answers = new Map<string, RepoPrsAnswer>();
+    /** Sequential, in a loop because `awaitedBlockingMap` would build a results array nobody reads. */
+    for (const group of groups) {
+        const groupAnswers = await fetchRepoPrGroup(group);
+        groupAnswers.forEach(
+            ([
+                key,
+                answer,
+            ]) => answers.set(key, answer),
+        );
+    }
+    return answers;
 }
 
 async function fetchRepoPrGroup(group: ReadonlyArray<Readonly<RepoPrsRequest>>) {
-    const result = await runGh([
+    const query =
+        check.isLengthExactly(group, 1) && group[0].openPrLimit === openPrsBatchSize
+            ? fullSingleRepoPrsQuery
+            : buildRepoPrsQuery(group.map((request) => request.openPrLimit));
+    const args = [
         'api',
         'graphql',
         '--include',
         '-f',
-        `query=${buildRepoPrsQuery(group.map((request) => request.openPrLimit))}`,
-        ...group.flatMap((request, index) => {
-            return [
-                '-f',
-                `owner${index}=${request.slug.owner}`,
-                '-f',
-                `name${index}=${request.slug.name}`,
-            ];
-        }),
-    ]);
+        `query=${query}`,
+    ];
+    group.forEach(({owner, name}, index) => {
+        /** Pushes onto `args` rather than allocating a `flatMap` array per repo. */
+        args.push('-f', `owner${index}=${owner}`, '-f', `name${index}=${name}`);
+    });
+    const result = await runGh(args);
     const response = splitIncludedHeaders(result.stdout);
     if (result.exitCode !== 0 && looksRateLimited(result.stderr)) {
         throw new GitHubPollingError(
@@ -1045,24 +1096,26 @@ async function fetchRepoPrGroup(group: ReadonlyArray<Readonly<RepoPrsRequest>>) 
          * prints GitHub's answers for the rest.
          */
         const answers = parseRepoPrsAnswer(response.body);
-        return group.flatMap((request, index) => {
-            const answer = answers[`repo${index}`];
-            return answer
-                ? [
-                      [
-                          repoCacheKey(request.slug),
+        return filterMap(
+            group,
+            ({key}, index) => {
+                const answer = answers[`repo${index}`];
+                return answer
+                    ? ([
+                          key,
                           answer,
                       ] satisfies [
                           string,
                           RepoPrsAnswer,
-                      ],
-                  ]
-                : [];
-        });
+                      ])
+                    : undefined;
+            },
+            check.isDefined,
+        );
     } catch (error) {
         if (result.exitCode === 0) {
             log.warning(
-                `Unreadable PR list for ${group.map((request) => repoCacheKey(request.slug)).join(', ')}: ${extractErrorMessage(error)}`,
+                `Unreadable PR list for ${group.map(({key}) => key).join(', ')}: ${extractErrorMessage(error)}`,
             );
         }
         return [];
@@ -1119,11 +1172,9 @@ export function buildPrsByBranch({
     openNodes: ReadonlyArray<Readonly<OpenPrNode>>;
     terminalNodes: ReadonlyArray<Readonly<typeof terminalPrNodeShape.runtimeType>>;
 }>): Map<string, PrInfo> {
-    const cutoff =
-        Date.now() -
-        convertDuration(terminalPrDisplayWindow, {
-            milliseconds: true,
-        }).milliseconds;
+    const cutoff = terminalNodes.length
+        ? Date.now() - terminalPrDisplayWindow.milliseconds
+        : undefined;
     const map = new Map<string, PrInfo>();
     openNodes.forEach((node) => {
         if (!node.url || !node.headRefName || map.has(node.headRefName)) {
@@ -1136,18 +1187,17 @@ export function buildPrsByBranch({
             awaitedReviewerCount: countAwaitedReviewers(node),
         });
     });
+    if (cutoff == undefined) {
+        return map;
+    }
     terminalNodes.forEach((node) => {
         const status = terminalPrStatuses[node.state];
+        if (!node.url || !node.headRefName || map.has(node.headRefName) || !status) {
+            return;
+        }
         /** Terminal PRs past the window would show a stale "this branch had a PR" marker. */
         const closedAt = maybeCreateFullDate(node.closedAt, utcTimezone);
-        if (
-            !node.url ||
-            !node.headRefName ||
-            map.has(node.headRefName) ||
-            !status ||
-            !closedAt ||
-            toTimestamp(closedAt) < cutoff
-        ) {
+        if (!closedAt || toTimestamp(closedAt) < cutoff) {
             return;
         }
         map.set(node.headRefName, {

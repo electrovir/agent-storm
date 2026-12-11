@@ -7,6 +7,7 @@ import {
     getObjectTypedEntries,
     getObjectTypedKeys,
     getObjectTypedValues,
+    getOrSetFromMap,
     log,
     mapEnumToObject,
     mapObjectValues,
@@ -94,29 +95,20 @@ function parseTimestamps(value: unknown): Timestamps {
     if (!checkValidShape(value, unknownObjectShape)) {
         return {};
     }
-    return typedObjectFromEntries(
-        filterMap(
-            getObjectTypedEntries(value),
-            ([
-                path,
-                timestamp,
-            ]) => {
-                if (
-                    !check.isString(path) ||
-                    !check.isNumber(timestamp) ||
-                    !Number.isFinite(timestamp) ||
-                    timestamp <= 0
-                ) {
-                    return undefined;
-                }
-                return [
-                    normalizePath(path),
-                    timestamp,
-                ] as const;
-            },
-            check.isDefined,
-        ),
-    );
+    /** Filled in place, with no entries array for `typedObjectFromEntries`. */
+    const timestamps: Record<string, number> = {};
+    getObjectTypedKeys(value).forEach((path) => {
+        const timestamp = value[path];
+        if (
+            check.isString(path) &&
+            check.isNumber(timestamp) &&
+            Number.isFinite(timestamp) &&
+            timestamp > 0
+        ) {
+            timestamps[normalizePath(path)] = timestamp;
+        }
+    });
+    return timestamps;
 }
 
 function parseActivity(value: unknown): Activity {
@@ -268,16 +260,21 @@ function schedulePersist(): void {
     storeState.persistTimeout.unref();
 }
 
+const serverActivityByStore = new WeakMap<ActivityStore, ReadonlyArray<Activity>>();
+
 /**
  * The activity `user` sees: their own, plus the unowned activity for an admin. Undefined `user`,
  * the server's own work, sees every account's.
  */
 function listVisibleActivity(user: Readonly<PublicUser> | undefined) {
+    const store = storeState.store;
     if (!user) {
-        return [
-            storeState.store.unowned,
-            ...getObjectTypedValues(storeState.store.byUser),
-        ];
+        return getOrSetFromMap(serverActivityByStore, store, () => {
+            return [
+                store.unowned,
+                ...getObjectTypedValues(store.byUser),
+            ];
+        });
     }
     return filterMap(
         [
@@ -287,8 +284,7 @@ function listVisibleActivity(user: Readonly<PublicUser> | undefined) {
         ],
         (ownerUserId) => {
             if (
-                (ownerUserId != undefined &&
-                    !Object.hasOwn(storeState.store.byUser, ownerUserId)) ||
+                (ownerUserId != undefined && !Object.hasOwn(store.byUser, ownerUserId)) ||
                 !isOwnedByUser({
                     ownerUserId,
                     user,
@@ -296,9 +292,7 @@ function listVisibleActivity(user: Readonly<PublicUser> | undefined) {
             ) {
                 return undefined;
             }
-            return ownerUserId == undefined
-                ? storeState.store.unowned
-                : storeState.store.byUser[ownerUserId];
+            return ownerUserId == undefined ? store.unowned : store.byUser[ownerUserId];
         },
         check.isDefined,
     );
@@ -346,52 +340,55 @@ export function recordActivity({
     schedulePersist();
 }
 
-function readActivityTimestamp(
-    timestampTables: ReadonlyArray<Timestamps> | undefined,
-    normalizedPath: string,
+function createActivityTimestampLookup(
+    visibleActivity: ReadonlyArray<Activity>,
+    kind: ActivityKind,
 ) {
-    if (!timestampTables?.length) {
-        return 0;
-    } else if (check.isLengthExactly(timestampTables, 1)) {
-        return Math.max(0, timestampTables[0][normalizedPath] || 0);
-    } else {
+    if (check.isLengthExactly(visibleActivity, 1)) {
+        const timestamps = visibleActivity[0][kind];
+        return (normalizedPath: string) => Math.max(0, timestamps[normalizedPath] || 0);
+    }
+    const timestampTables = visibleActivity.map((activity) => activity[kind]);
+    return (normalizedPath: string) => {
         return timestampTables.reduce((latest, timestamps) => {
             return Math.max(latest, timestamps[normalizedPath] || 0);
         }, 0);
-    }
+    };
 }
 
 export function getActivityLookup({
     user,
     kind,
     fallbackKind,
+    normalizedPaths,
 }: Readonly<{
     user: Readonly<PublicUser> | undefined;
     kind: ActivityKind;
     fallbackKind?: ActivityKind | undefined;
+    normalizedPaths?: Pick<ReadonlySet<string>, 'has'> | undefined;
 }>) {
     const visibleActivity = listVisibleActivity(user);
     if (!visibleActivity.length) {
         return () => 0;
     }
-    const timestampTables = visibleActivity.map((activity) => activity[kind]);
-    const fallbackTables =
+    const readPrimaryTimestamp = createActivityTimestampLookup(visibleActivity, kind);
+    const readFallbackTimestamp =
         fallbackKind == undefined
             ? undefined
-            : visibleActivity.map((activity) => activity[fallbackKind]);
-    function readTimestamp(path: string) {
-        return (
-            readActivityTimestamp(timestampTables, path) ||
-            readActivityTimestamp(fallbackTables, path)
-        );
-    }
+            : createActivityTimestampLookup(visibleActivity, fallbackKind);
+    const readTimestamp = readFallbackTimestamp
+        ? (path: string) => {
+              return readPrimaryTimestamp(path) || readFallbackTimestamp(path);
+          }
+        : readPrimaryTimestamp;
     return (path: string) => {
-        const timestamp = isAbsolute(path) ? readTimestamp(path) : undefined;
-        if (timestamp) {
-            return timestamp;
+        const isKnownNormalized = normalizedPaths?.has(path);
+        const timestamp = isKnownNormalized || isAbsolute(path) ? readTimestamp(path) : undefined;
+        if (timestamp || isKnownNormalized) {
+            return timestamp || 0;
         }
         const normalizedPath = normalizePath(path);
-        return isAbsolute(path) && normalizedPath === path ? 0 : readTimestamp(normalizedPath);
+        return normalizedPath === path ? 0 : readTimestamp(normalizedPath);
     };
 }
 
@@ -456,14 +453,26 @@ export function addRepoActivity({
     user: Readonly<PublicUser> | undefined;
 }>): SavedRepo[] {
     const visibleActivity = listVisibleActivity(user);
-    const interactionTables = visibleActivity.map((activity) => activity[ActivityKind.Repo]);
-    const hiddenTables = visibleActivity.map((activity) => activity[ActivityKind.Hidden]);
+    if (!visibleActivity.length) {
+        return repos.map(({path}) => {
+            return {
+                path,
+                lastInteractedAtMs: undefined,
+                hiddenAtMs: undefined,
+            };
+        });
+    }
+    const readInteractionTimestamp = createActivityTimestampLookup(
+        visibleActivity,
+        ActivityKind.Repo,
+    );
+    const readHiddenTimestamp = createActivityTimestampLookup(visibleActivity, ActivityKind.Hidden);
     return repos.map((repo) => {
-        const activityPath = visibleActivity.length ? readRepoActivityPath(repo) : repo.path;
+        const activityPath = readRepoActivityPath(repo);
         return {
             path: repo.path,
-            lastInteractedAtMs: readActivityTimestamp(interactionTables, activityPath) || undefined,
-            hiddenAtMs: readActivityTimestamp(hiddenTables, activityPath) || undefined,
+            lastInteractedAtMs: readInteractionTimestamp(activityPath) || undefined,
+            hiddenAtMs: readHiddenTimestamp(activityPath) || undefined,
         };
     });
 }

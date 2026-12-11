@@ -1,6 +1,5 @@
 import {PaneKind} from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
-import {awaitedForEach, getOrSetFromMap, wrapPromiseInTimeout} from '@augment-vir/common';
+import {awaitedForEach, getEnumValues, wrapPromiseInTimeout} from '@augment-vir/common';
 import {tracePerfSpan} from 'agent-storm-util';
 import {type AnyDuration} from 'date-vir';
 import {createConnection, type Socket} from 'node:net';
@@ -51,21 +50,11 @@ const daemonReplyTimeout: AnyDuration = {
  * frame. Rejects on an error reply, when the socket closes first, or past `timeout`. The socket is
  * destroyed either way, since every action but `Attach` gets exactly one reply.
  */
-export async function requestDaemonReply<Response extends {ok: true}>({
-    socket,
-    handshake,
-    timeout,
-}: Readonly<{
-    socket: Socket;
-    handshake: Readonly<ClientHandshake>;
-    timeout: Readonly<AnyDuration>;
-}>) {
-    return await tracePerfSpan(`daemon ${handshake.action}`, async () => {
-        return await readDaemonReply<Response>({
-            socket,
-            handshake,
-            timeout,
-        });
+export function requestDaemonReply<Response extends {ok: true}>(
+    options: Parameters<typeof readDaemonReply>[0],
+) {
+    return tracePerfSpan(`daemon ${options.handshake.action}`, () => {
+        return readDaemonReply<Response>(options);
     });
 }
 
@@ -124,19 +113,23 @@ async function singleShot<Response extends {ok: true}>(handshake: Readonly<Clien
     });
 }
 
+const supportedPaneKinds = new Set(getEnumValues(PaneKind));
+
+function isSupportedPane({kind}: Readonly<StatusEntry>) {
+    return supportedPaneKinds.has(kind);
+}
+
 export async function fetchPaneStatuses(): Promise<StatusEntry[]> {
     const response = await singleShot<StatusResponse>({
         action: DaemonAction.Status,
     });
-    const isSupportedByKind = new Map<StatusEntry['kind'], boolean>();
     /**
      * A daemon started by a release that still had AI terminal tabs reports their panes until
      * {@link killLegacyPanes} kills them.
      */
-    function isSupported({kind}: Readonly<StatusEntry>) {
-        return getOrSetFromMap(isSupportedByKind, kind, () => check.isEnumValue(kind, PaneKind));
-    }
-    return response.panes.every(isSupported) ? response.panes : response.panes.filter(isSupported);
+    return response.panes.every(isSupportedPane)
+        ? response.panes
+        : response.panes.filter(isSupportedPane);
 }
 
 /**
@@ -150,7 +143,7 @@ export async function killLegacyPanes() {
     });
     /** One at a time: an older daemon takes a blocking process table snapshot for each kill. */
     await awaitedForEach(
-        response.panes.filter((pane) => !check.isEnumValue(pane.kind, PaneKind)),
+        response.panes.filter((pane) => !isSupportedPane(pane)),
         async (pane) => {
             await killPaneSession({
                 folder: pane.folder,

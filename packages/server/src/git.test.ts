@@ -22,6 +22,7 @@ import {
     listWorktreeChildren,
     listWorktreeRootChildren,
     parseRepoPrsAnswer,
+    readRepoSlug,
     removeWorktree,
 } from './git.js';
 
@@ -926,6 +927,109 @@ describe(getGitInfo.name, () => {
         });
     });
 
+    it('counts commits as pushed when the upstream has them rebased onto a newer base', async () => {
+        await withCheckout(async (folder) => {
+            async function commit(fileName: string) {
+                await writeFile(join(folder, fileName), `${fileName}\n`);
+                await git({
+                    cwd: folder,
+                    args: [
+                        'add',
+                        fileName,
+                    ],
+                });
+                await git({
+                    cwd: folder,
+                    args: [
+                        '-c',
+                        'user.name=Test User',
+                        '-c',
+                        'user.email=test@example.com',
+                        'commit',
+                        '-m',
+                        fileName,
+                    ],
+                });
+            }
+
+            await git({
+                cwd: folder,
+                args: [
+                    'switch',
+                    '-c',
+                    'feature',
+                ],
+            });
+            await commit('feature.txt');
+            await git({
+                cwd: folder,
+                args: [
+                    'switch',
+                    'main',
+                ],
+            });
+            await commit('newer-base.txt');
+            await git({
+                cwd: folder,
+                args: [
+                    'switch',
+                    '-c',
+                    'rebased-feature',
+                ],
+            });
+            await git({
+                cwd: folder,
+                args: [
+                    '-c',
+                    'user.name=Test User',
+                    '-c',
+                    'user.email=test@example.com',
+                    'cherry-pick',
+                    'feature',
+                ],
+            });
+            await git({
+                cwd: folder,
+                args: [
+                    'switch',
+                    'feature',
+                ],
+            });
+            await git({
+                cwd: folder,
+                args: [
+                    'branch',
+                    '--set-upstream-to=rebased-feature',
+                ],
+            });
+            const rebasedUpstream = await getGitInfo(folder);
+            await commit('local-only.txt');
+
+            assert.deepEquals(
+                [
+                    rebasedUpstream,
+                    await getGitInfo(folder, {
+                        maxAge: {
+                            milliseconds: 0,
+                        },
+                    }),
+                ],
+                [
+                    {
+                        branch: 'feature',
+                        dirty: false,
+                        notPushed: false,
+                    },
+                    {
+                        branch: 'feature',
+                        dirty: false,
+                        notPushed: true,
+                    },
+                ],
+            );
+        });
+    });
+
     it('serves the stored state until a fresh read, which notifies listeners', async () => {
         await withCheckout(async (folder) => {
             const changes: unknown[] = [];
@@ -937,9 +1041,11 @@ describe(getGitInfo.name, () => {
             try {
                 const clean = await getGitInfo(folder);
                 await writeFile(join(folder, 'new.txt'), 'new\n');
+                const cached = getGitInfo(folder);
+                assert.strictEquals(cached, clean);
                 assert.deepEquals(
                     [
-                        await getGitInfo(folder),
+                        cached,
                         changes,
                     ],
                     [
@@ -969,6 +1075,7 @@ describe(getGitInfo.name, () => {
     it('reads status again after forgetting a checkout mid-read', async () => {
         await withCheckout(async (folder) => {
             const pending = getGitInfo(folder);
+            assert.strictEquals(getGitInfo(folder), pending);
             forgetGitInfo(folder);
             assert.isFalse((await pending).dirty);
             await writeFile(join(folder, 'new.txt'), 'new\n');
@@ -1033,10 +1140,11 @@ describe(getRepoSlug.name, () => {
             };
             await startPerfTrace(async (trace) => {
                 const pending = getRepoSlug(folder);
-                const concurrent = getRepoSlug(folder);
+                const concurrent = readRepoSlug(folder);
                 assert.deepEquals(await pending, slug);
                 assert.strictEquals(concurrent, pending);
                 assert.strictEquals(getRepoSlug(folder), pending);
+                assert.deepEquals(readRepoSlug(folder), slug);
                 assert.isLengthExactly(
                     trace.spans.filter(({name}) => name === 'git remote get-url'),
                     1,

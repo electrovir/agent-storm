@@ -1,11 +1,6 @@
 import {PaneKind, PaneStatus, type FolderInfo, type PaneSessionStatus} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {
-    getObjectTypedEntries,
-    getOrSet,
-    getOrSetFromMap,
-    mapEnumToObject,
-} from '@augment-vir/common';
+import {getObjectTypedKeys, getOrSet, getOrSetFromMap, mapEnumToObject} from '@augment-vir/common';
 import {type AnyDuration} from 'date-vir';
 import {fetchPaneStatuses} from './daemon/daemon-client.js';
 import {type StatusEntry} from './daemon/protocol.js';
@@ -32,10 +27,22 @@ const statusPriority: Record<PaneStatus, number> = {
     [PaneStatus.None]: 4,
 };
 
+const isPaneStatusLive: Record<PaneStatus, boolean> = {
+    [PaneStatus.None]: false,
+    [PaneStatus.Busy]: true,
+    [PaneStatus.Stalled]: true,
+    [PaneStatus.Idle]: true,
+    [PaneStatus.Exited]: false,
+};
+
 export function collectPaneStatuses(entries: ReadonlyArray<Readonly<StatusEntry>>) {
     const paneStatusesByFolder = new Map<StatusEntry['folder'], FolderInfo['panes']>();
     const sessionStatuses: Record<StatusEntry['folder'], PaneSessionStatus[]> = {};
+    const livePaneFolders = new Set<StatusEntry['folder']>();
     entries.forEach(({folder, kind, status, sessionId}) => {
+        if (isPaneStatusLive[status]) {
+            livePaneFolders.add(folder);
+        }
         const panes = paneStatusesByFolder.get(folder) ?? emptyPaneStatuses;
         if (statusPriority[status] < statusPriority[panes[kind]]) {
             paneStatusesByFolder.set(folder, {
@@ -55,6 +62,7 @@ export function collectPaneStatuses(entries: ReadonlyArray<Readonly<StatusEntry>
     return {
         paneStatusesByFolder,
         sessionStatuses,
+        livePaneFolders,
     };
 }
 
@@ -136,7 +144,7 @@ export function invalidatePaneStatuses(): void {
     cacheState.generation++;
 }
 
-function definePaneStatusLookup<Lookup extends (...args: never[]) => unknown>(lookup: Lookup) {
+function definePaneStatusLookup<Lookup>(lookup: Lookup) {
     const cachedLookup = Promise.resolve(lookup);
     const pendingLookups = new WeakMap<Promise<void>, Promise<Lookup>>();
     return () => {
@@ -160,12 +168,22 @@ function definePaneStatusLookup<Lookup extends (...args: never[]) => unknown>(lo
 }
 
 /**
- * Returns a lookup over a recent pane status snapshot. The daemon is queried at most once per
- * {@link cacheTtl}. Multiple sessions under the same folder and kind are reduced to one status via
+ * Looks up live folders and their pane and session statuses in the current daemon snapshot.
+ * Multiple sessions under the same folder and kind are reduced to one pane status via
  * {@link statusPriority}.
  */
-export const getPaneStatusLookup = definePaneStatusLookup((folder: string, kind: PaneKind) => {
-    return cacheState.snapshot.paneStatusesByFolder.get(folder)?.[kind] ?? PaneStatus.None;
+export const getPaneStatusLookup = definePaneStatusLookup({
+    hasLivePane(this: void, folder: string) {
+        return cacheState.snapshot.livePaneFolders.has(folder);
+    },
+    readPanes(this: void, folder: string) {
+        return {
+            ...(cacheState.snapshot.paneStatusesByFolder.get(folder) ?? emptyPaneStatuses),
+        };
+    },
+    readSessions(folder: string) {
+        return cacheState.snapshot.sessionStatuses[folder]?.slice() ?? [];
+    },
 });
 
 /**
@@ -178,64 +196,53 @@ export const getPaneSessionStatusLookup = definePaneStatusLookup(
     },
 );
 
-function readFolderPaneStatuses(folder: string) {
-    return {
-        panes: {
-            ...(cacheState.snapshot.paneStatusesByFolder.get(folder) ?? emptyPaneStatuses),
-        },
-        sessionStatuses: cacheState.snapshot.sessionStatuses[folder]?.slice() ?? [],
-    };
-}
-
-/** Status fields for a folder response, from the same daemon snapshot. */
-export const getFolderPaneStatusLookup = definePaneStatusLookup(readFolderPaneStatuses);
-
+const emptyLiveSessionIds: ReadonlyArray<string> = Object.freeze([]);
+const emptyLiveSessionIdsByKind = Object.freeze(
+    mapEnumToObject(PaneKind, () => emptyLiveSessionIds),
+);
 const liveSessionIdsByList = new WeakMap<
     ReadonlyArray<Readonly<PaneSessionStatus>>,
-    ReadonlyMap<PaneKind, ReadonlyArray<string>>
+    typeof emptyLiveSessionIdsByKind
 >();
 
-/**
- * Session ids the daemon currently holds a PTY for, per folder+kind. Used to reconcile the
- * persisted session list against reality so a live PTY always has a tab pointing at it.
- */
-export async function getLivePaneSessionIds(
-    folder: string,
-    kind: PaneKind,
-): Promise<ReadonlyArray<string>> {
-    await ensureFresh();
+function readLiveSessionIdsByKind(folder: string) {
     const sessions = cacheState.snapshot.sessionStatuses[folder];
     if (!check.isArray(sessions)) {
-        return [];
+        return emptyLiveSessionIdsByKind;
     }
-    const idsByKind = getOrSetFromMap(liveSessionIdsByList, sessions, () => {
-        const idsBySessionKind = new Map<PaneKind, string[]>();
-        sessions.forEach(({kind: sessionKind, sessionId}) => {
-            getOrSetFromMap(idsBySessionKind, sessionKind, () => []).push(sessionId);
+    return getOrSetFromMap(liveSessionIdsByList, sessions, () => {
+        const idsByKind: Record<PaneKind, string[]> = mapEnumToObject(PaneKind, () => []);
+        sessions.forEach(({kind, sessionId}) => {
+            idsByKind[kind].push(sessionId);
         });
-        return idsBySessionKind;
+        return Object.freeze(idsByKind);
     });
-    return idsByKind.get(kind) || [];
 }
 
-const isPaneStatusLive: Record<PaneStatus, boolean> = {
-    [PaneStatus.None]: false,
-    [PaneStatus.Busy]: true,
-    [PaneStatus.Stalled]: true,
-    [PaneStatus.Idle]: true,
-    [PaneStatus.Exited]: false,
-};
+/** Session ids the daemon currently holds a PTY for, per folder and kind. */
+export async function getLivePaneSessionIds(folder: string, kind: PaneKind) {
+    await ensureFresh();
+    const idsByKind = readLiveSessionIdsByKind(folder);
+    return Object.hasOwn(idsByKind, kind) ? idsByKind[kind] : emptyLiveSessionIds;
+}
+
+/** Session ids for reconciliation, with every pane kind read from the same daemon snapshot. */
+export async function getLiveFolderSessionIds(folder: string) {
+    await ensureFresh();
+    return readLiveSessionIdsByKind(folder);
+}
 
 /** Live panes with a session id, from the same daemon snapshot as the sidebar statuses. */
 export async function getAllLivePaneSessions() {
     await ensureFresh();
+    const snapshot = cacheState.snapshot;
     /** Pushes into one list, instead of `flatMap` building and copying an array per folder. */
     const liveSessions = [];
-    for (const [
-        folder,
-        statuses,
-    ] of getObjectTypedEntries(cacheState.snapshot.sessionStatuses)) {
-        for (const {kind, sessionId, status} of statuses) {
+    for (const folder of getObjectTypedKeys(snapshot.sessionStatuses)) {
+        if (!snapshot.livePaneFolders.has(folder)) {
+            continue;
+        }
+        for (const {kind, sessionId, status} of snapshot.sessionStatuses[folder] || []) {
             if (isPaneStatusLive[status]) {
                 liveSessions.push({
                     folder,

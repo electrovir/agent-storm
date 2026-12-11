@@ -31,7 +31,6 @@ import {
     notificationsWebSocket,
     onboardingEndpoint,
     paneInputEndpoint,
-    PaneKind,
     pluginCallEndpoint,
     pluginCodeEndpoint,
     pluginDecisionEndpoint,
@@ -65,6 +64,7 @@ import {
     updateUserEndpoint,
     userInputEndpoint,
     usersEndpoint,
+    type PaneKind,
     type PublicUser,
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
@@ -74,7 +74,6 @@ import {
     HttpMethod,
     HttpStatus,
     log,
-    mapEnumToObject,
 } from '@augment-vir/common';
 import {type WebSocketHostMessageType} from '@rest-vir/api';
 import {
@@ -183,7 +182,7 @@ import {
     readPluginsRevision,
     savePluginDecision,
 } from './plugins.js';
-import {getLivePaneSessionIds, invalidatePaneStatuses} from './pty.js';
+import {getLiveFolderSessionIds, invalidatePaneStatuses} from './pty.js';
 import {launcherOriginEnvVar} from './release-build.js';
 import {guardRequests} from './request-guards.js';
 import {runAsUser} from './request-user.js';
@@ -843,7 +842,7 @@ const pluginCallImplementation = implementor.implementEndpoint(pluginCallEndpoin
                 pluginId: requestData.pluginId,
                 call: requestData.call,
                 startedAt,
-            }).catch(() => undefined);
+            });
         }
     },
 });
@@ -1050,7 +1049,7 @@ const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
 const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
     async [HttpMethod.Get]({context}) {
         const [
-            foldersWithApproval,
+            {folders, unapprovedSettingsByIndex},
             settingsRevisions,
             {repos},
             pluginsRevision,
@@ -1067,14 +1066,11 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
         return {
             [HttpStatus.Ok]: {
                 responseData: {
-                    folders: foldersWithApproval.map(({folder, hasUnapprovedSettings}) => {
+                    folders: folders.map((folder, index) => {
                         return {
                             ...folder,
-                            watchMode: readPluginWatchMode({
-                                folder: folder.path,
-                                fallback: folder.watchMode,
-                            }),
-                            hasUnapprovedSettings,
+                            watchMode: readPluginWatchMode(folder.path) ?? folder.watchMode,
+                            hasUnapprovedSettings: unapprovedSettingsByIndex[index],
                             trustedFolder: findTrustingFolder({
                                 folder: folder.path,
                                 trustedFolders,
@@ -1200,9 +1196,7 @@ const sessionListImplementation = implementor.implementEndpoint(sessionListEndpo
                     return await reconcileFolderSessions({
                         folder,
                         readLiveSessionIds() {
-                            return mapEnumToObject(PaneKind, (kind) => {
-                                return getLivePaneSessionIds(folder, kind);
-                            });
+                            return getLiveFolderSessionIds(folder);
                         },
                     });
                 }),

@@ -1,8 +1,8 @@
 import {PaneKind} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
-    awaitedForEach,
     extractErrorMessage,
+    filterMap,
     getObjectTypedKeys,
     log,
     wait,
@@ -51,18 +51,9 @@ export type TrackedPane = PaneId & {
  * panes moments before it kills this server, and forgetting them in that gap would leave nothing to
  * restore.
  */
-const stoppedGracePeriod: AnyDuration = {
-    seconds: 30,
-};
-
-function isWithinGracePeriod({sinceMs, nowMs}: Readonly<{sinceMs: number; nowMs: number}>) {
-    return (
-        nowMs - sinceMs <
-        convertDuration(stoppedGracePeriod, {
-            milliseconds: true,
-        }).milliseconds
-    );
-}
+const stoppedGracePeriod = {
+    milliseconds: 30_000,
+} as const satisfies AnyDuration;
 
 function haveSamePaneOrder({
     first,
@@ -91,13 +82,6 @@ function paneKey({folder, kind, sessionId}: Readonly<PaneId>) {
     ]);
 }
 
-function withPaneKey<Pane extends Readonly<PaneId>>(pane: Pane) {
-    return {
-        pane,
-        key: paneKey(pane),
-    };
-}
-
 /**
  * The next list of panes to restore: every running pane, plus each tracked pane that hasn't been
  * gone for the whole grace period.
@@ -120,42 +104,48 @@ export function trackLivePanes({
     ) {
         return tracked;
     }
-    const livePanes = live.map(withPaneKey);
-    const trackedPanes = tracked.map(withPaneKey);
-    const liveKeys = new Set(livePanes.map(({key}) => key));
-    const trackedKeys = new Set(trackedPanes.map(({key}) => key));
-    const kept = trackedPanes.flatMap(({pane, key}): TrackedPane[] => {
-        const goneSinceMs = liveKeys.has(key) ? undefined : (pane.goneSinceMs ?? nowMs);
-        if (
-            goneSinceMs != undefined &&
-            !isWithinGracePeriod({
-                sinceMs: goneSinceMs,
-                nowMs,
-            })
-        ) {
-            return [];
-        }
-        return [
-            {
-                ...pane,
-                goneSinceMs,
-            },
-        ];
+    const liveKeys = new Set<string>();
+    const livePanes = live.map((pane) => {
+        const key = paneKey(pane);
+        liveKeys.add(key);
+        return {
+            pane,
+            key,
+        };
     });
-    const added = livePanes
-        .filter(({key}) => !trackedKeys.has(key))
-        .map(({pane}): TrackedPane => {
-            return {
+    const trackedKeys = new Set<string>();
+    const nextTracked = filterMap(
+        tracked,
+        (pane) => {
+            const key = paneKey(pane);
+            trackedKeys.add(key);
+            const goneSinceMs = liveKeys.has(key) ? undefined : (pane.goneSinceMs ?? nowMs);
+            const shouldKeepPane =
+                goneSinceMs == undefined || nowMs - goneSinceMs < stoppedGracePeriod.milliseconds;
+            if (!shouldKeepPane) {
+                return undefined;
+            }
+            return goneSinceMs === pane.goneSinceMs
+                ? pane
+                : {
+                      ...pane,
+                      goneSinceMs,
+                  };
+        },
+        check.isDefined,
+    );
+    livePanes.forEach(({pane, key}) => {
+        if (!trackedKeys.has(key)) {
+            /** Appends to the array already built above, not a second array to concatenate. */
+            nextTracked.push({
                 folder: pane.folder,
                 kind: pane.kind,
                 sessionId: pane.sessionId,
                 goneSinceMs: undefined,
-            };
-        });
-    return [
-        ...kept,
-        ...added,
-    ];
+            });
+        }
+    });
+    return nextTracked;
 }
 
 /** What gets saved: every tracked pane, without its tracking state. */
@@ -175,17 +165,20 @@ export function parseRecordedPanes(contents: string) {
         wrapInTry(() => parseJsonWithShape(contents, recordedPanesShape), {
             fallbackValue: undefined,
         })?.panes || [];
-    return panes.flatMap((pane): LivePane[] => {
-        return check.isEnumValue(pane.kind, PaneKind)
-            ? [
-                  {
-                      folder: pane.folder,
-                      kind: pane.kind,
-                      sessionId: pane.sessionId,
-                  },
-              ]
-            : [];
-    });
+    return filterMap(
+        panes,
+        (pane) => {
+            if (check.isEnumValue(pane.kind, PaneKind)) {
+                return {
+                    folder: pane.folder,
+                    kind: pane.kind,
+                    sessionId: pane.sessionId,
+                };
+            }
+            return undefined;
+        },
+        check.isDefined,
+    );
 }
 
 async function readRecordedPanes() {
@@ -200,19 +193,22 @@ async function restorePanes({
     panes: ReadonlyArray<Readonly<LivePane>>;
     live: ReadonlyArray<Readonly<LivePane>>;
 }>) {
-    const liveKeys = new Set(live.map(paneKey));
-    const toRestore = panes.filter((pane) => !liveKeys.has(paneKey(pane)));
-    await awaitedForEach(toRestore, async (pane) => {
+    if (!panes.length) {
+        return;
+    }
+    const liveKeys = live.length
+        ? live.reduce((keys, pane) => keys.add(paneKey(pane)), new Set<string>())
+        : undefined;
+    /** A loop skips `awaitedForEach`'s callback and wrapper promise per pane. */
+    for (const pane of panes) {
+        if (liveKeys?.has(paneKey(pane))) {
+            continue;
+        }
         try {
-            const target = {
-                folder: pane.folder,
-                kind: pane.kind,
-                sessionId: pane.sessionId,
-            };
-            if (!(await hasFolderSession(target))) {
-                return;
+            if (!(await hasFolderSession(pane))) {
+                continue;
             }
-            await spawnPane(target);
+            await spawnPane(pane);
             /**
              * Each spawn returns before its shell finishes starting, so spawning a few hundred
              * panes back to back pegs every core until they all settle.
@@ -225,7 +221,7 @@ async function restorePanes({
                 `Failed to restore ${pane.kind} tab in ${pane.folder}: ${extractErrorMessage(error)}`,
             );
         }
-    });
+    }
 }
 
 /**

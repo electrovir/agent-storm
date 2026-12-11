@@ -34,4 +34,39 @@ describe(collectPaneStatuses.name, () => {
         assert.strictEquals(paneStatusesByFolder.get('/repo')?.[PaneKind.Shell], PaneStatus.Busy);
         assert.isUndefined(sessionStatuses['/repo']);
     });
+
+    it('indexes folders with live panes from each daemon snapshot', () => {
+        const exitedPane = {
+            folder: '/exited',
+            kind: PaneKind.Shell,
+            sessionId: 'exited',
+            status: PaneStatus.Exited,
+        };
+        const {livePaneFolders} = collectPaneStatuses([
+            exitedPane,
+            {
+                folder: '/legacy',
+                kind: PaneKind.Shell,
+                status: PaneStatus.Stalled,
+            },
+            {
+                folder: '/repo',
+                kind: PaneKind.Shell,
+                sessionId: 'live',
+                status: PaneStatus.Idle,
+            },
+            {
+                ...exitedPane,
+                folder: '/repo',
+            },
+        ]);
+        assert.deepEquals(
+            [...livePaneFolders],
+            [
+                '/legacy',
+                '/repo',
+            ],
+        );
+        assert.isEmpty(collectPaneStatuses([exitedPane]).livePaneFolders);
+    });
 });

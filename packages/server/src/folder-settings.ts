@@ -144,27 +144,39 @@ function parseExecutableSettingsFile({
     return parsed;
 }
 
+const pendingFolderRemoteUrls = new Map<string, Promise<string>>();
+
 /**
  * The `origin` URL of the repo holding `folder`, without its protocol, user, port, or `.git`, so
  * the SSH and HTTPS forms of one repo match. Empty when there's no `origin`.
  */
-async function readRemoteUrl(folder: string) {
-    return (
-        (
-            await tryGit(folder, [
-                'remote',
-                'get-url',
-                'origin',
-            ])
-        )
-            ?.trim()
-            .replace(/^[a-z][a-z\d+.-]*:\/\//i, '')
-            .replace(/^[^@/]+@/, '')
-            .replace(/^([^/:]+):(?:\d+\/)?/, '$1/')
-            .replace(/\/$/, '')
-            .replace(/\.git$/, '')
-            .toLowerCase() || ''
-    );
+function readRemoteUrl(folder: string) {
+    const pending = pendingFolderRemoteUrls.get(folder);
+    if (pending) {
+        return pending;
+    }
+    const read = tryGit(folder, [
+        'remote',
+        'get-url',
+        'origin',
+    ])
+        .then((remote) => {
+            return (
+                remote
+                    ?.trim()
+                    .replace(/^[a-z][a-z\d+.-]*:\/\//i, '')
+                    .replace(/^[^@/]+@/, '')
+                    .replace(/^([^/:]+):(?:\d+\/)?/, '$1/')
+                    .replace(/\/$/, '')
+                    .replace(/\.git$/, '')
+                    .toLowerCase() || ''
+            );
+        })
+        .finally(() => {
+            pendingFolderRemoteUrls.delete(folder);
+        });
+    pendingFolderRemoteUrls.set(folder, read);
+    return read;
 }
 
 /** Whether `decision` was made on a copy of the repo `path` is in. */
@@ -262,18 +274,24 @@ async function readFolderSettingsFile({
               });
         assertValidShape(parsed, agentStormConfigShape, {}, 'Invalid Agent Storm config.');
         /** These fields run commands, so they're held back until the user approves the file. */
-        const commandFields = [
-            parsed.postWorktreeCmd ? 'postWorktreeCmd' : '',
-            parsed.review?.initCmd ? 'review.initCmd' : '',
-        ].filter(check.isTruthy);
+        const postWorktreeCommandField = parsed.postWorktreeCmd ? 'postWorktreeCmd' : '';
+        const reviewCommandField = parsed.review?.initCmd ? 'review.initCmd' : '';
         const approval =
             executableApproval ||
-            (commandFields.length
+            (postWorktreeCommandField || reviewCommandField
                 ? findApproval(await readApprovalRemoteUrl())
                 : FolderSettingsApproval.NotNeeded);
         const isHeldBack =
             approval !== FolderSettingsApproval.NotNeeded &&
             approval !== FolderSettingsApproval.Approved;
+        const commandFields = isHeldBack
+            ? [
+                  postWorktreeCommandField,
+                  reviewCommandField,
+              ]
+                  .filter(check.isTruthy)
+                  .join(', ')
+            : '';
         return {
             ...base,
             approval,
@@ -285,8 +303,8 @@ async function readFolderSettingsFile({
                 : parsed,
             problem: isHeldBack
                 ? approval === FolderSettingsApproval.Denied
-                    ? `Ignored, since you denied this file: ${commandFields.join(', ')}.`
-                    : `Ignored until you approve this file, since they run commands: ${commandFields.join(', ')}.`
+                    ? `Ignored, since you denied this file: ${commandFields}.`
+                    : `Ignored until you approve this file, since they run commands: ${commandFields}.`
                 : '',
         };
     } catch (error) {
@@ -476,6 +494,10 @@ type FolderSettingsCacheEntry = Readonly<{
 }>;
 
 const folderSettingsCache = new Map<string, FolderSettingsCacheEntry>();
+const approvalFlagsByPendingSettings = new WeakMap<
+    Promise<FolderSettingsSnapshot>,
+    Promise<boolean>
+>();
 
 function readCachedFolderSettings(entry: FolderSettingsCacheEntry | undefined, now: number) {
     return entry && entry.expiresAtMs > now ? entry.snapshot : undefined;
@@ -628,16 +650,13 @@ function loadFolderSettingsSnapshot(
 
 /** The settings of each of `folder`'s valid settings files, nearest first. */
 export async function loadFolderSettings(folder: string): Promise<AgentStormConfig[]> {
-    return (await loadFolderSettingsSnapshot(normalizePath(folder))).settings.slice();
+    const read = loadFolderSettingsSnapshot(
+        folderSettingsCache.has(folder) ? folder : normalizePath(folder),
+    );
+    return (check.isPromise(read) ? await read : read).settings.slice();
 }
 
-/**
- * Each folder with whether its settings need approval. Shares settings searches for common ancestor
- * directories within one poll.
- */
-export async function readFoldersWithSettingsApproval(
-    folders: ReadonlyArray<Readonly<FolderInfo>>,
-) {
+function createFolderSettingsBatchReaders() {
     const reads: {
         pathsByDirectory: FolderSettingsPathReads | undefined;
         decisions: ReturnType<typeof loadFolderSettingsDecisions> | undefined;
@@ -648,7 +667,7 @@ export async function readFoldersWithSettingsApproval(
         trustedPaths: undefined,
     };
 
-    const readOptions = {
+    return {
         findPaths(params: Readonly<FindConfigFilesUpwardParams>) {
             reads.pathsByDirectory ??= new Map();
             return findFolderSettingsPaths(params, reads.pathsByDirectory);
@@ -662,44 +681,50 @@ export async function readFoldersWithSettingsApproval(
             return reads.trustedPaths;
         },
     };
-    const entries = folders.map((folder) => {
-        const entry = folderSettingsCache.get(folder.path);
-        const cached = entry && readCachedFolderSettings(entry, Date.now());
-        if (cached && check.isNotPromise(cached)) {
-            return {
-                folder,
-                hasUnapprovedSettings: cached.hasUnapprovedSettings,
-            };
-        }
-        const normalizedFolder = entry ? folder.path : normalizePath(folder.path);
-        /** Review copies only load approved settings, so their resolved badge is false. */
-        const snapshot = isReviewFolder(normalizedFolder)
-            ? undefined
-            : loadFolderSettingsSnapshot(normalizedFolder, readOptions);
-        return {
-            folder,
-            hasUnapprovedSettings: check.isPromise(snapshot)
-                ? snapshot.then((read) => read.hasUnapprovedSettings)
-                : (snapshot?.hasUnapprovedSettings ?? false),
-        };
-    });
-    /** Awaiting only when a folder needs a read keeps the usual all-cached poll free of promises. */
-    return entries.every(hasSettledFlag)
-        ? entries
-        : await Promise.all(
-              entries.map(async ({folder, hasUnapprovedSettings}) => {
-                  return {
-                      folder,
-                      hasUnapprovedSettings: await hasUnapprovedSettings,
-                  };
-              }),
-          );
 }
 
-function hasSettledFlag<Folder>(
-    entry: Readonly<{folder: Folder; hasUnapprovedSettings: MaybePromise<boolean>}>,
-): entry is {folder: Folder; hasUnapprovedSettings: boolean} {
-    return check.isNotPromise(entry.hasUnapprovedSettings);
+/**
+ * Returns approval flags in the same order as the folders. Shares settings searches for common
+ * ancestor directories within one poll.
+ */
+export async function readFoldersWithSettingsApproval<Folder extends Pick<FolderInfo, 'path'>>(
+    folders: ReadonlyArray<Readonly<Folder>>,
+) {
+    let readOptions: ReturnType<typeof createFolderSettingsBatchReaders> | undefined;
+    const flags = folders.map(({path}) => {
+        const entry = folderSettingsCache.get(path);
+        const cached = entry && readCachedFolderSettings(entry, Date.now());
+        if (cached && check.isNotPromise(cached)) {
+            return cached.hasUnapprovedSettings;
+        }
+        const normalizedFolder = entry ? path : normalizePath(path);
+        /** Review copies only load approved settings, so their resolved badge is false. */
+        if (isReviewFolder(normalizedFolder)) {
+            return false;
+        }
+        if (!cached) {
+            /** Created on the first cache miss, so an all-cached poll allocates none. */
+            readOptions ??= createFolderSettingsBatchReaders();
+        }
+        const snapshot = cached ?? loadFolderSettingsSnapshot(normalizedFolder, readOptions);
+        if (!check.isPromise(snapshot)) {
+            return snapshot.hasUnapprovedSettings;
+        }
+        const pending = approvalFlagsByPendingSettings.get(snapshot);
+        if (pending) {
+            return pending;
+        }
+        const approvalFlag = snapshot.then(({hasUnapprovedSettings}) => hasUnapprovedSettings);
+        approvalFlagsByPendingSettings.set(snapshot, approvalFlag);
+        return approvalFlag;
+    });
+    /** Awaiting only when a folder needs a read keeps the usual all-cached poll free of promises. */
+    return {
+        folders,
+        unapprovedSettingsByIndex: flags.every(check.isNotPromise)
+            ? flags
+            : await Promise.all(flags.map((flag) => Promise.resolve(flag))),
+    };
 }
 
 /**

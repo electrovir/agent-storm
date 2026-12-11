@@ -71,7 +71,10 @@ export function migrateTerminalClickableLinks(
 
 const settingsPathCache: {
     current:
-        | Readonly<{directoryRevision: string; path: MaybePromise<string | undefined>}>
+        | Readonly<{
+              directoryStats: Readonly<BigIntStats>;
+              path: MaybePromise<string | undefined>;
+          }>
         | undefined;
 } = {
     current: undefined,
@@ -93,27 +96,32 @@ export function findSettingsPath() {
 }
 
 function findSettingsPathForDirectory(directory: Readonly<BigIntStats> | undefined) {
-    const directoryRevision = directory?.isDirectory()
-        ? `${directory.dev}:${directory.ino}:${directory.mtimeNs}:${directory.ctimeNs}`
-        : undefined;
+    const directoryStats = directory?.isDirectory() ? directory : undefined;
     const cached = settingsPathCache.current;
-    if (directoryRevision != undefined && cached?.directoryRevision === directoryRevision) {
+    if (
+        directoryStats &&
+        cached &&
+        cached.directoryStats.dev === directoryStats.dev &&
+        cached.directoryStats.ino === directoryStats.ino &&
+        cached.directoryStats.mtimeNs === directoryStats.mtimeNs &&
+        cached.directoryStats.ctimeNs === directoryStats.ctimeNs
+    ) {
         return cached.path;
     }
     const pathRead = findConfigFile({
         directory: userDataDir,
         baseName: 'settings',
     });
-    if (directoryRevision == undefined) {
+    if (!directoryStats) {
         return pathRead;
     }
     const pending = {
-        directoryRevision,
+        directoryStats,
         path: pathRead.then(
             (path) => {
                 if (settingsPathCache.current === pending) {
                     settingsPathCache.current = {
-                        directoryRevision,
+                        directoryStats,
                         path,
                     };
                 }
@@ -268,9 +276,14 @@ export function parseSettings({
 }>): Settings {
     const merged = withSettingsDefaults({
         defaults: defaultSettings,
-        /** Files written while self-improvement was built in may still have its setting. */
+        /**
+         * Files written while self-improvement was built in may still have its setting, and files
+         * written before `sidebarGrouping` was an account setting may hold a value it no longer
+         * has.
+         */
         saved: omitObjectKeys(migrateTerminalClickableLinks(rawSettings) || rawSettings, [
             'disableSelfImprovement',
+            'sidebarGrouping',
         ]),
     });
     assertValidShape(merged, settingsShape, {}, `Settings from ${source} are invalid.`);
@@ -436,10 +449,13 @@ export async function loadUserSettings(userId: PublicUser['id'] | undefined): Pr
  * {@link loadUserSettings} for the request's user, or, for the app's own work, for the admin who
  * inherits ownerless records.
  */
-export async function loadRequestUserSettings() {
-    return await loadUserSettings(
-        findRequestUser()?.id || (await (await getUserStore()).findOldestActiveAdmin())?.id,
-    );
+export function loadRequestUserSettings() {
+    const userId = findRequestUser()?.id;
+    return userId
+        ? loadUserSettings(userId)
+        : getUserStore()
+              .then((userStore) => userStore.findOldestActiveAdmin())
+              .then((admin) => loadUserSettings(admin?.id));
 }
 
 /**

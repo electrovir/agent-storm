@@ -189,9 +189,13 @@ export async function writeAppState(state: Readonly<AppState>) {
             {
                 ...state,
                 repos: state.repos.map((repo) => {
+                    const path = normalizePath(repo.path);
+                    if (path === repo.path) {
+                        return repo;
+                    }
                     return {
                         ...repo,
-                        path: normalizePath(repo.path),
+                        path,
                     };
                 }),
             },
