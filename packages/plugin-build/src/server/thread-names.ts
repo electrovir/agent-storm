@@ -25,6 +25,36 @@ const promptMessageTags: Partial<Record<ThreadItemKind, string>> = {
 
 export const titleMessageKinds = getObjectTypedKeys(promptMessageTags);
 
+type TitleMessage = Readonly<Pick<ThreadItem, 'kind' | 'text'>>;
+
+function hasPromptText(message: TitleMessage | undefined) {
+    return !!message && !!promptMessageTags[message.kind] && !!message.text.trim();
+}
+
+function selectTitleMessages(items: ReadonlyArray<TitleMessage>) {
+    const firstIndex = items.findIndex(hasPromptText);
+    const firstMessage = items[firstIndex];
+    if (!firstMessage) {
+        return [];
+    }
+    const recentMessages: TitleMessage[] = [];
+    /** Scans back from the end and stops once it has enough, instead of filtering the whole history. */
+    for (
+        let index = items.length - 1;
+        index > firstIndex && recentMessages.length < maxPromptRecentMessages;
+        index--
+    ) {
+        const message = items[index];
+        if (message && hasPromptText(message)) {
+            recentMessages.push(message);
+        }
+    }
+    return [
+        firstMessage,
+        ...recentMessages.toReversed(),
+    ];
+}
+
 /**
  * Asks a model to title a thread from its conversation: the first message and the latest few. With
  * `thread`, the model keeps its current title unless the conversation shows it is vague or
@@ -36,22 +66,13 @@ export function createThreadTitlePrompt({
     isSideChat,
 }: Readonly<
     {
-        items: ReadonlyArray<Readonly<Pick<ThreadItem, 'kind' | 'text'>>>;
+        items: ReadonlyArray<TitleMessage>;
     } & PartialWithUndefined<{
         thread: Readonly<Pick<Thread, 'title'>>;
         isSideChat: boolean;
     }>
 >) {
-    const [
-        firstMessage,
-        ...laterMessages
-    ] = items.filter((item) => promptMessageTags[item.kind] && item.text.trim());
-    const quotedMessages = firstMessage
-        ? [
-              firstMessage,
-              ...laterMessages.slice(-maxPromptRecentMessages),
-          ]
-        : [];
+    const quotedMessages = selectTitleMessages(items);
     return [
         ...(isSideChat
             ? [
@@ -140,11 +161,7 @@ export function parseGeneratedTabName(reply: string) {
 
 /** A thread's title from its first message: the first non-empty line, shortened with `…`. */
 export function createThreadTitle(text: string) {
-    const firstLine =
-        text
-            .split('\n')
-            .map((line) => line.trim())
-            .find(Boolean) || emptyTitle;
+    const firstLine = text.match(/^\s*(\S[^\n]*)/)?.[1]?.trimEnd() || emptyTitle;
     return firstLine.length > maxTitleLength
         ? `${firstLine.slice(0, maxTitleLength - 1).trimEnd()}…`
         : firstLine;

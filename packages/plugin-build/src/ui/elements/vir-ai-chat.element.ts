@@ -57,7 +57,6 @@ import {
     ApprovalKind,
     authScopesByOrigin,
     busyThreadStatuses,
-    mcpControlProviders,
     RuntimeMode,
     ThreadItemKind,
     ThreadStatus,
@@ -75,7 +74,7 @@ import {
     toComposerDraftKey,
     type savedAttachmentShape,
 } from '../../util/build-memory.js';
-import {confirmThreadArchive, findBuildState} from '../../util/build-state.js';
+import {confirmThreadArchive, findBuildState, type BuildState} from '../../util/build-state.js';
 import {buildMinimapTurns} from '../../util/chat-minimap.js';
 import {parseShellCommand} from '../../util/composer-commands.js';
 import {composerShortcutActions} from '../../util/composer-shortcuts.js';
@@ -93,6 +92,7 @@ import {
     fillMissingModelDefaults,
     findModelDefaultsFolder,
     resolveModelDefault,
+    saveFolderAuthDefault,
     saveFolderModelDefault,
 } from '../../util/model-defaults.js';
 import {stickToBottom} from '../../util/stick-to-bottom.js';
@@ -291,6 +291,16 @@ export const VirAiChat = defineAppElement<{
     isSidebarThread?: boolean | undefined;
     /** Set in a pull request's review folder, which offers no way into a new worktree. */
     isReviewFolder?: boolean | undefined;
+    /**
+     * The sidebar thread whose tabs hold this chat. The header shows its title, since a tab's own
+     * thread, such as a side chat or a watch mode thread, isn't what the user opened.
+     */
+    headerThreadId?: string | undefined;
+    /**
+     * Where the header finds `headerThreadId`'s title. Its own input, since element-vir only
+     * re-renders for an Observable assigned directly to an input.
+     */
+    headerThreads?: BuildState['threads'] | undefined;
 }>()({
     tagName: 'vir-ai-chat',
     events: {
@@ -383,9 +393,20 @@ export const VirAiChat = defineAppElement<{
                             folder,
                         },
                     });
+                    const files = response.files.filter((file) => file.contentHash);
+                    const shownApproval = files.reduce<FolderSettingsApproval | undefined>(
+                        (shown, {approval}) => {
+                            return shown == undefined ||
+                                settingsApprovalPriority[approval] < settingsApprovalPriority[shown]
+                                ? approval
+                                : shown;
+                        },
+                        undefined,
+                    );
                     return {
-                        files: response.files.filter((file) => file.contentHash),
+                        files,
                         trustedFolder: response.trustedFolder,
+                        button: shownApproval ? settingsFileButtons[shownApproval] : undefined,
                     };
                 },
             }),
@@ -1190,38 +1211,35 @@ export const VirAiChat = defineAppElement<{
              * pending.
              */
             const saved = buildMemory.composerAttachments.readFolder(folder) || [];
-            const savedById = new Map(
-                saved.map((attachment) => {
-                    return [
-                        attachment.id,
-                        attachment,
-                    ];
-                }),
-            );
-            const previousById = new Map(
-                previous.map((attachment) => {
-                    return [
-                        attachment.id,
-                        attachment,
-                    ];
-                }),
-            );
-            const localIds = new Set([
-                ...previousById.keys(),
-                ...attachments.map(({id}) => id),
-            ]);
-            const uploaded = [
-                ...attachments.flatMap((attachment) => {
-                    if (attachment.path && previousById.get(attachment.id) !== attachment) {
-                        return {
-                            ...attachment,
-                            path: attachment.path,
-                        };
+            const savedById = new Map<ComposerAttachment['id'], (typeof saved)[number]>();
+            saved.forEach((attachment) => {
+                savedById.set(attachment.id, attachment);
+            });
+            const previousById = new Map<ComposerAttachment['id'], Readonly<ComposerAttachment>>();
+            previous.forEach((attachment) => {
+                previousById.set(attachment.id, attachment);
+            });
+            const localIds = new Set(previousById.keys());
+            const uploaded: (typeof saved)[number][] = [];
+            attachments.forEach((attachment) => {
+                localIds.add(attachment.id);
+                if (attachment.path && previousById.get(attachment.id) !== attachment) {
+                    uploaded.push({
+                        ...attachment,
+                        path: attachment.path,
+                    });
+                } else {
+                    const savedAttachment = savedById.get(attachment.id);
+                    if (savedAttachment) {
+                        uploaded.push(savedAttachment);
                     }
-                    return savedById.get(attachment.id) || [];
-                }),
-                ...saved.filter(({id}) => !localIds.has(id)),
-            ];
+                }
+            });
+            saved.forEach((attachment) => {
+                if (!localIds.has(attachment.id)) {
+                    uploaded.push(attachment);
+                }
+            });
             if (
                 uploaded.length === saved.length &&
                 uploaded.every((attachment) => savedById.get(attachment.id) === attachment)
@@ -1840,16 +1858,14 @@ export const VirAiChat = defineAppElement<{
                 authScope: authScopesByOrigin[state.thread?.origin || findNewThreadOrigin(inputs)],
                 threadId: state.thread?.id,
                 isPriority: isDraft ? state.isPriority : undefined,
-                mcpTarget: mcpControlProviders[commandProvider]
-                    ? isDraft
-                        ? {
-                              provider: commandProvider,
-                              cwd,
-                          }
-                        : state.thread && {
-                              threadId: state.thread.id,
-                          }
-                    : undefined,
+                mcpTarget: isDraft
+                    ? {
+                          provider: commandProvider,
+                          cwd,
+                      }
+                    : state.thread && {
+                          threadId: state.thread.id,
+                      },
                 commands,
                 pathListing:
                     state.composerPathListing?.cwd === cwd ? state.composerPathListing : undefined,
@@ -1931,7 +1947,16 @@ export const VirAiChat = defineAppElement<{
                                 modelSelection: event.detail,
                             });
                         }
-                        await (threadId ? fillMissingModelDefaults : saveFolderModelDefault)({
+                        /**
+                         * Only the folder's own new-thread screen sets the folder's default. A new
+                         * chat tab beside an existing thread leaves it alone.
+                         */
+                        const saveModelDefault = threadId
+                            ? fillMissingModelDefaults
+                            : inputs.isSidebarThread
+                              ? saveFolderModelDefault
+                              : undefined;
+                        await saveModelDefault?.({
                             context: inputs.context,
                             folder: modelDefaultsFolder,
                             modelDefault: {
@@ -1963,10 +1988,22 @@ export const VirAiChat = defineAppElement<{
                 })}
                 ${listen(VirAiChatComposer.events.authMethodChange, async (event) => {
                     const threadId = inputs.threadId;
+                    const authMethodId = event.detail;
                     if (!threadId) {
                         setNewThreadSettings({
-                            authMethodId: event.detail,
+                            authMethodId,
                         });
+                        /** Same as the model: only the folder's own new-thread screen saves it. */
+                        if (inputs.isSidebarThread && authMethodId) {
+                            await runAction(async () => {
+                                await saveFolderAuthDefault({
+                                    context: inputs.context,
+                                    folder: modelDefaultsFolder,
+                                    provider: draftSelection.provider,
+                                    authMethodId,
+                                });
+                            });
+                        }
                         return;
                     }
                     await runAction(async () => {
@@ -2155,16 +2192,18 @@ export const VirAiChat = defineAppElement<{
               `
             : composer;
 
-        const [shownApproval] = (folderSettings?.files || [])
-            .map((file) => file.approval)
-            .toSorted((first, second) => {
-                return settingsApprovalPriority[first] - settingsApprovalPriority[second];
-            });
-        const settingsFileButton = shownApproval ? settingsFileButtons[shownApproval] : undefined;
+        const settingsFileButton = folderSettings?.button;
 
         const projectPath = state.thread?.repoPath || inputs.repoPath;
         const projectName = projectPath ? findPathName(projectPath) : '';
         const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
+
+        const headerTitle =
+            inputs.headerThreads?.value?.find((thread) => {
+                return thread.id === inputs.headerThreadId;
+            })?.title ||
+            state.thread?.title ||
+            'New thread';
 
         const header = html`
             <header data-chat-header>
@@ -2181,11 +2220,8 @@ export const VirAiChat = defineAppElement<{
                                   <li class="separator" aria-hidden="true">/</li>
                               `}
                         <li class="title" aria-current="page">
-                            <h2
-                                aria-label=${state.thread?.title || 'New thread'}
-                                ${state.thread?.title ? tooltip(state.thread.title) : nothing}
-                            >
-                                <span class="crumb">${state.thread?.title || 'New thread'}</span>
+                            <h2 aria-label=${headerTitle} ${tooltip(headerTitle)}>
+                                <span class="crumb">${headerTitle}</span>
                             </h2>
                             ${settingsFileButton
                                 ? html`
@@ -2201,7 +2237,7 @@ export const VirAiChat = defineAppElement<{
                                               <div>
                                                   ${settingsFileButton.summary} Click to review it.
                                               </div>
-                                              ${(folderSettings?.files || []).map((file) => {
+                                              ${folderSettings.files.map((file) => {
                                                   return html`
                                                       <div>${file.path}</div>
                                                       ${file.problem

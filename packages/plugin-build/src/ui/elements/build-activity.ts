@@ -28,7 +28,7 @@ import {
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {
-    getObjectTypedEntries,
+    filterMap,
     getObjectTypedKeys,
     getObjectTypedValues,
     getOrSetFromMap,
@@ -335,25 +335,27 @@ export const buildActivity = defineActivity({
          * that thread would otherwise show under both entries. A tab holding a thread another
          * plugin started, such as a review or watch mode thread, stays.
          */
-        const strayChatTabs = threadId
-            ? getObjectTypedEntries(
-                  context.uiLayout.value.layout?.tabLayouts[layoutKey]?.tabs || {},
-              ).filter(
-                  ([
-                      ,
-                      tab,
-                  ]) => {
-                      return (
-                          tab.kind === aiChatPane.id &&
+        const savedTabs = threadId && context.uiLayout.value.layout?.tabLayouts[layoutKey]?.tabs;
+        const strayChatTabs = savedTabs
+            ? filterMap(
+                  getObjectTypedKeys(savedTabs),
+                  (tabId) => {
+                      const tab = savedTabs[tabId];
+                      return tab?.kind === aiChatPane.id &&
                           tab.state?.threadId !== threadId &&
                           !tab.state?.parentThreadId &&
                           (!check.isString(tab.state?.threadId) ||
                               !!findStateThread(state, tab.state.threadId))
-                      );
+                          ? ([
+                                tabId,
+                                tab,
+                            ] as const)
+                          : undefined;
                   },
+                  check.isDefined,
               )
-            : [];
-        if (strayChatTabs.length) {
+            : undefined;
+        if (strayChatTabs?.length) {
             context.uiLayout.updateTabLayout({
                 folder: layoutKey,
                 update(current) {

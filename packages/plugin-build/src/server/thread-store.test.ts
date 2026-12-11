@@ -59,6 +59,76 @@ async function withThreadDatabase(callback: (prismaClient: PrismaClient) => Prom
 }
 
 describe(createThreadStore.name, () => {
+    it('reads the title and provider details in a single query', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            await store.createThread({
+                ...testThread,
+                cwd: '/repo',
+                origin: ThreadOrigin.SideChat,
+                hasCustomTitle: true,
+            });
+            await startPerfTrace(async ({spans}) => {
+                const details = await store.findTitleDetails(testThread.id);
+                assert.deepEquals(
+                    selectFrom(details, {
+                        title: true,
+                        origin: true,
+                        hasCustomTitle: true,
+                        provider: true,
+                        model: true,
+                    }),
+                    {
+                        title: testThread.title,
+                        origin: ThreadOrigin.SideChat,
+                        hasCustomTitle: true,
+                        provider: testThread.provider,
+                        model: testThread.model,
+                    },
+                );
+                assert.deepEquals(
+                    spans
+                        .filter(({name}) => name.startsWith('sqlite SELECT'))
+                        .map(({name}) => name),
+                    [
+                        'sqlite SELECT Thread',
+                    ],
+                );
+            });
+        });
+    });
+
+    it('leaves the saved title alone when generation finishes after archive', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            await store.createThread(testThread);
+            await store.archiveThread(testThread.id);
+            await assert.throws(
+                store.setGeneratedTitle({
+                    threadId: testThread.id,
+                    title: 'Late title',
+                    isFinal: true,
+                }),
+            );
+            assert.strictEquals(
+                (await store.findArchivedThread(testThread.id)).title,
+                testThread.title,
+            );
+        });
+    });
+
     it('finds the newest active plugin thread per checkout in request order, waiting while it asks a question', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({
@@ -577,6 +647,52 @@ describe(createThreadStore.name, () => {
         });
     });
 
+    it('updates a provider item in place without a separate lookup', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const thread = await store.createThread(testThread);
+            const item = {
+                threadId: thread.id,
+                turnId: 'first-turn',
+                kind: ThreadItemKind.Reasoning,
+                providerItemId: 'trace-item',
+                title: '',
+            };
+            const first = await store.putItem({
+                ...item,
+                status: ThreadItemStatus.InProgress,
+                text: 'Draft',
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                const completed = await store.putItem({
+                    ...item,
+                    turnId: 'second-turn',
+                    status: ThreadItemStatus.Completed,
+                    text: 'Final',
+                });
+                assert.deepEquals(completed, {
+                    ...first,
+                    status: ThreadItemStatus.Completed,
+                    text: 'Final',
+                    updatedAt: completed.updatedAt,
+                });
+                assert.deepEquals(
+                    spans.filter(({name}) => name.endsWith(' ThreadItem')).map(({name}) => name),
+                    [
+                        'sqlite UPDATE ThreadItem',
+                    ],
+                );
+            });
+        });
+    });
+
     it('copies a timeline into a fork whose own provider items stay separate', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({
@@ -860,6 +976,64 @@ describe(createThreadStore.name, () => {
             assert.deepEquals(events, [
                 'threadChanged',
             ]);
+        });
+    });
+
+    it('saves a late reply without changing the archived thread', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const events: (keyof typeof buildApi.events)[] = [];
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit(event) {
+                    events.push(event);
+                },
+            });
+            const thread = await store.createThread(testThread);
+            const draft = {
+                threadId: thread.id,
+                turnId: 'first-turn',
+                providerItemId: 'reply-fixture',
+                kind: ThreadItemKind.AssistantMessage,
+                status: ThreadItemStatus.InProgress,
+                title: '',
+                text: 'Draft',
+            };
+            const first = await store.putItem(draft);
+            await store.archiveThread(thread.id);
+            events.length = 0;
+
+            const completed = await store.putItem({
+                ...draft,
+                status: ThreadItemStatus.Completed,
+                text: 'Final',
+            });
+            assert.deepEquals(
+                {
+                    completed: selectFrom(completed, {
+                        id: true,
+                        text: true,
+                    }),
+                    archived: selectFrom(await store.findArchivedThread(thread.id), {
+                        hasUnreadReply: true,
+                        updatedAt: true,
+                    }),
+                    events,
+                },
+                {
+                    completed: {
+                        id: first.id,
+                        text: 'Final',
+                    },
+                    archived: {
+                        hasUnreadReply: false,
+                        updatedAt: thread.updatedAt,
+                    },
+                    events: ['itemsChanged'],
+                },
+            );
         });
     });
 

@@ -19,6 +19,15 @@ describe(createThreadTitlePrompt.name, () => {
             kind: ThreadItemKind.UserMessage,
             text: 'First request.',
         };
+        let omittedTextReads = 0;
+        const omitted = new Proxy(first, {
+            get(message, key, receiver) {
+                if (key === 'text') {
+                    omittedTextReads++;
+                }
+                return Reflect.get(message, key, receiver);
+            },
+        });
         const prompt = createThreadTitlePrompt({
             items: [
                 {
@@ -26,6 +35,7 @@ describe(createThreadTitlePrompt.name, () => {
                     text: 'Unquoted command',
                 },
                 first,
+                omitted,
                 ...createArray(8, (index) => {
                     return {
                         kind: ThreadItemKind.AssistantMessage,
@@ -39,6 +49,7 @@ describe(createThreadTitlePrompt.name, () => {
                 first,
             ],
         });
+        assert.strictEquals(omittedTextReads, 0);
         assert.deepEquals(
             Array.from(prompt.matchAll(/<(?:user|assistant)>\n([^\n]+)/g), (match) => match[1]),
             [

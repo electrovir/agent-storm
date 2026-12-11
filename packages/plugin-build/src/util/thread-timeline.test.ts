@@ -326,7 +326,7 @@ describe(buildTimeline.name, () => {
         );
     });
 
-    it('reuses row groupings when text streams', () => {
+    it('reuses row groupings when text streams into older rows', () => {
         const reads = {
             kind: 0,
         };
@@ -352,6 +352,10 @@ describe(buildTimeline.name, () => {
             createItem({
                 id: 'reply',
                 kind: ThreadItemKind.AssistantMessage,
+            }),
+            createItem({
+                id: 'notice',
+                kind: ThreadItemKind.Notice,
             }),
         ];
         const original = buildTimeline(items);

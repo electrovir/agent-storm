@@ -390,6 +390,7 @@ export const agentToolInstructions = [
     'The chat shows images inline: to show the user an image file, call show_image, or put a Markdown image with its absolute path in your reply, such as ![Chart](/tmp/chart.png).',
     'To show the user a rendered HTML page, Markdown file, CSV or TSV table, or image in a tab beside the chat, call show_file.',
     'When you need the user to approve or decide something, ask through ask_user rather than ending your reply with a question: the sidebar shows a thread as waiting on the user only while its questions are open. If the user replies with a question or objection instead of a choice, answer it in chat and end your turn without asking again.',
+    "When you finish your work in a folder whose list_folders entry has an open PR (a prUrl, with a prStatus other than merged or closed) and watch mode off, and it has changes the PR doesn't have yet (git.dirty or git.notPushed), end your turn by asking through ask_user whether to push them to that PR. A yes is the user's request to commit those changes and push them to the PR's branch.",
 ].join(' ');
 
 export const agentTools: ReadonlyArray<AgentTool> = [

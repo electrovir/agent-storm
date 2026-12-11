@@ -1,5 +1,5 @@
 import {assertWrap, check} from '@augment-vir/assert';
-import {arrayToObject, getOrSetFromMap} from '@augment-vir/common';
+import {getOrSetFromMap, typedObjectFromEntries} from '@augment-vir/common';
 import {ThreadItemKind, type Thread, type ThreadItem} from '../build-api.js';
 
 /** A checkout the sidebar lists threads under. */
@@ -63,17 +63,7 @@ export function groupThreadsByRepo({
         }
     }
     unlistedRepoPaths.sort();
-    const unlistedRepos = unlistedRepoPaths.map((repoPath) => {
-        return {
-            path: repoPath,
-            name: findPathName(repoPath),
-        };
-    });
-
-    return [
-        ...repos,
-        ...unlistedRepos,
-    ].map((repo) => {
+    function buildGroup(repo: ThreadRepo) {
         const repoThreads =
             threadsByRepo
                 .get(repo.path)
@@ -84,7 +74,17 @@ export function groupThreadsByRepo({
             threads: repoThreads,
             latestThreadUpdate: findLatestUpdate(repoThreads),
         };
+    }
+    const groups = Array.from(repos, buildGroup);
+    unlistedRepoPaths.forEach((path) => {
+        groups.push(
+            buildGroup({
+                path,
+                name: findPathName(path),
+            }),
+        );
     });
+    return groups;
 }
 
 /** Replaces the thread with the same id, or adds it first. */
@@ -97,6 +97,21 @@ export function upsertThread(threads: ReadonlyArray<Readonly<Thread>>, thread: R
           ];
 }
 
+function removeItems({
+    items,
+    removedItems,
+}: Readonly<{
+    items: ReadonlyArray<Readonly<ThreadItem>>;
+    removedItems: ReadonlyArray<Readonly<ThreadItem>>;
+}>) {
+    /** Collected without `new Set(removedItems.map(...))`'s intermediate array. */
+    const removedIds = new Set<ThreadItem['id']>();
+    removedItems.forEach(({id}) => {
+        removedIds.add(id);
+    });
+    return items.filter((item) => !removedIds.has(item.id));
+}
+
 /** Replaces items with the same id, adds the rest, and orders the result by timeline position. */
 export function upsertItems({
     items,
@@ -105,15 +120,13 @@ export function upsertItems({
     items: ReadonlyArray<Readonly<ThreadItem>>;
     changedItems: ReadonlyArray<Readonly<ThreadItem>>;
 }>) {
-    /**
-     * Runs for every streamed item change, so ids are collected without `new
-     * Set(changedItems.map(...))`'s intermediate array.
-     */
-    const changedItemIds = new Set<ThreadItem['id']>();
-    changedItems.forEach(({id}) => {
-        changedItemIds.add(id);
-    });
-    const mergedItems = items.filter((item) => !changedItemIds.has(item.id));
+    /** Runs for every streamed item change, so a single changed item skips building a `Set`. */
+    const mergedItems = check.isLengthExactly(changedItems, 1)
+        ? items.filter((item) => item.id !== changedItems[0].id)
+        : removeItems({
+              items,
+              removedItems: changedItems,
+          });
     changedItems.forEach((item) => {
         mergedItems.push(item);
     });
@@ -219,6 +232,24 @@ const timelineLayoutsByItems = new WeakMap<
     }
 >();
 
+function findTimelineRowIndex(rowStarts: ReadonlyArray<number>, itemIndex: number) {
+    let last = rowStarts.length - 1;
+    if (assertWrap.isDefined(rowStarts[last]) <= itemIndex) {
+        return last;
+    }
+    last--;
+    let first = 0;
+    while (first < last) {
+        const middle = Math.ceil((first + last) / 2);
+        if (assertWrap.isDefined(rowStarts[middle]) <= itemIndex) {
+            first = middle;
+        } else {
+            last = middle - 1;
+        }
+    }
+    return first;
+}
+
 /** Splits a thread's ordered items into timeline rows, folding each run of work items into one. */
 export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): TimelineEntry[] {
     const layout = timelineLayoutsByItems.get(items);
@@ -227,7 +258,7 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
         if (changedItemIndex == undefined) {
             return layout.timeline;
         }
-        const rowIndex = layout.rowStarts.findLastIndex((start) => start <= changedItemIndex);
+        const rowIndex = findTimelineRowIndex(layout.rowStarts, changedItemIndex);
         const rowStart = assertWrap.isDefined(layout.rowStarts[rowIndex]);
         const oldEntry = assertWrap.isDefined(layout.timeline[rowIndex]);
         const entry: TimelineEntry = {
@@ -356,15 +387,21 @@ export function findTurnTimings({
             turn.startedAt = Math.min(turn.startedAt, item.createdAt);
             turn.latestUpdate = Math.max(turn.latestUpdate, item.updatedAt);
         });
-        return arrayToObject(Array.from(turns.values()), ({lastItem, startedAt, latestUpdate}) => {
-            return {
-                key: lastItem.id,
-                value: {
-                    startedAt,
-                    endedAt: Math.max(startedAt, latestUpdate),
-                } satisfies TurnTiming,
-            };
-        });
+        /**
+         * Runs again for every streamed change, so this skips the extra arrays and per-turn `{key,
+         * value}` objects `arrayToObject` allocates.
+         */
+        return typedObjectFromEntries(
+            Array.from(turns.values(), ({lastItem, startedAt, latestUpdate}) => {
+                return [
+                    lastItem.id,
+                    {
+                        startedAt,
+                        endedAt: Math.max(startedAt, latestUpdate),
+                    } satisfies TurnTiming,
+                ] as const;
+            }),
+        );
     });
 }
 
@@ -412,13 +449,19 @@ export function summarizeWork(items: ReadonlyArray<Readonly<ThreadItem>>) {
     items.forEach(({kind}) => {
         counts.set(kind, (counts.get(kind) ?? 0) + 1);
     });
-    const summaries = Array.from(
-        counts,
-        ([
-            kind,
-            count,
-        ]) => workSummaries[kind]?.(count),
-    ).filter(check.isDefined);
-    const shown = summaries.slice(0, 2).join(', ');
-    return summaries.length > 2 ? `${shown} +${summaries.length - 2} more` : shown;
+    const summaries: string[] = [];
+    let additionalKinds = 0;
+    counts.forEach((count, kind) => {
+        const summarize = workSummaries[kind];
+        if (!summarize) {
+            return;
+        }
+        if (summaries.length < 2) {
+            summaries.push(summarize(count));
+        } else {
+            additionalKinds++;
+        }
+    });
+    const shown = summaries.join(', ');
+    return additionalKinds ? `${shown} +${additionalKinds} more` : shown;
 }

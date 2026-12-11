@@ -393,6 +393,13 @@ export const VirAiChatComposer = defineAppElement<{
         ${attachmentCardStyles}
 
         .attachment {
+            /** Lets the remove button hang over the card's corner. */
+            overflow: visible;
+
+            & img {
+                border-radius: inherit;
+            }
+
             &.uploaded {
                 cursor: pointer;
             }
@@ -415,8 +422,8 @@ export const VirAiChatComposer = defineAppElement<{
 
             & .remove {
                 position: absolute;
-                top: 4px;
-                right: 4px;
+                top: -8px;
+                right: -8px;
                 width: 22px;
                 height: 22px;
                 opacity: 0;

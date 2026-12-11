@@ -58,6 +58,11 @@ import {type NotifierThread} from './thread-notifications.js';
  */
 export const askUserRequestIdPrefix = 'agent-storm-ask-user:';
 
+export const firstThreadItemOrder = 0;
+
+/** Leave room for Prisma's other bound parameters under SQLite's limit. */
+const sqliteIdBatchSize = 500;
+
 const activeSidebarThreadFilter = {
     deactivatedAt: null,
     origin: {
@@ -106,6 +111,32 @@ const shellCommandRowsShape = defineShape([
         status: true,
     }),
 ]);
+
+const threadAuthSelect = {
+    provider: true,
+    origin: true,
+    repoPath: true,
+    authMethodId: true,
+    customProviderId: true,
+} satisfies Prisma.ThreadSelect;
+
+const threadModelSelect = {
+    provider: true,
+    customProviderId: true,
+    model: true,
+    effort: true,
+    speedTier: true,
+    isUltracodeEnabled: true,
+} satisfies Prisma.ThreadSelect;
+
+const threadSessionSelect = {
+    ...threadAuthSelect,
+    ...threadModelSelect,
+    cwd: true,
+    runtimeMode: true,
+    providerSessionId: true,
+    pluginLaunch: true,
+} satisfies Prisma.ThreadSelect;
 
 const notificationThreadSelect = {
     id: true,
@@ -289,6 +320,33 @@ export function toThread({
     });
 }
 
+function toThreadAuthDetails<
+    Details extends Readonly<Prisma.ThreadGetPayload<{select: typeof threadAuthSelect}>>,
+>({provider, origin, ...details}: Details) {
+    return {
+        ...details,
+        origin: assertWrap.isEnumValue(origin, ThreadOrigin),
+        provider: assertWrap.isEnumValue(provider, AiProvider),
+    };
+}
+
+function toThreadSessionDetails({
+    provider,
+    ...details
+}: Readonly<Prisma.ThreadGetPayload<{select: typeof threadSessionSelect}>>) {
+    return {
+        ...details,
+        origin: assertWrap.isEnumValue(details.origin, ThreadOrigin),
+        effort: details.effort
+            ? assertWrap.isEnumValue(details.effort, ReasoningEffort)
+            : undefined,
+        speedTier: details.speedTier || undefined,
+        runtimeMode: assertWrap.isEnumValue(details.runtimeMode, RuntimeMode),
+        provider: assertWrap.isEnumValue(provider, AiProvider),
+        pluginLaunch: details.pluginLaunch ? parsePluginLaunch(details.pluginLaunch) : undefined,
+    };
+}
+
 function groupActiveThreads<ThreadRow extends Readonly<{origin: StoredThreadOrigin}>>(
     threads: Readonly<Iterable<ThreadRow>>,
 ) {
@@ -422,8 +480,7 @@ export function createThreadStore({
             chunkArray(
                 rows.map(({id}) => id),
                 {
-                    /** Leave room for Prisma's other bound parameters under SQLite's limit. */
-                    chunkSize: 500,
+                    chunkSize: sqliteIdBatchSize,
                 },
             ).map((threadIds) => {
                 return prismaClient.threadItem.groupBy({
@@ -619,15 +676,18 @@ export function createThreadStore({
     }
 
     async function findNextOrder(threadId: string) {
-        const {_max} = await prismaClient.threadItem.aggregate({
+        const latest = await prismaClient.threadItem.findFirst({
             where: {
                 threadId,
             },
-            _max: {
+            orderBy: {
+                order: 'desc',
+            },
+            select: {
                 order: true,
             },
         });
-        return (_max.order ?? -1) + 1;
+        return latest ? latest.order + 1 : firstThreadItemOrder;
     }
 
     return {
@@ -643,6 +703,34 @@ export function createThreadStore({
                 },
             });
             return assertWrap.isEnumValue(status, ThreadStatus);
+        },
+        async hasRunningWork(threadId: string) {
+            const {status, backgroundTaskCount} = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    status: true,
+                    backgroundTaskCount: true,
+                },
+            });
+            return (
+                busyThreadStatuses[assertWrap.isEnumValue(status, ThreadStatus)] ||
+                !!backgroundTaskCount
+            );
+        },
+        async readThreadUpdatedAt(threadId: string) {
+            const {updatedAt} = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    updatedAt: true,
+                },
+            });
+            return updatedAt;
         },
         isThreadActive,
         assertThreadVisible,
@@ -889,6 +977,7 @@ export function createThreadStore({
             const {count} = await prismaClient.thread.updateMany({
                 where: {
                     id: threadId,
+                    deactivatedAt: null,
                     hasCustomTitle: false,
                     ...(isFinal
                         ? {}
@@ -903,10 +992,20 @@ export function createThreadStore({
                     hasCustomTitle: isFinal,
                 },
             });
-            const thread = await findThread(threadId);
-            if (count) {
-                emit('threadChanged', thread);
+            if (!count) {
+                const saved = await prismaClient.thread.findUniqueOrThrow({
+                    where: {
+                        id: threadId,
+                        deactivatedAt: null,
+                    },
+                    select: {
+                        title: true,
+                    },
+                });
+                return saved.title;
             }
+            const thread = await findThread(threadId);
+            emit('threadChanged', thread);
             return thread.title;
         },
         /**
@@ -968,61 +1067,198 @@ export function createThreadStore({
                     pluginLaunch: true,
                 },
             });
-            if (pluginLaunch) {
-                await prismaClient.thread.update({
-                    where: {
-                        id: threadId,
-                    },
-                    data: {
-                        pluginLaunch: serializePluginLaunch({
-                            ...parsePluginLaunch(pluginLaunch),
-                            isUnattended,
-                        }),
-                    },
-                    select: {
-                        id: true,
-                    },
-                });
+            if (!pluginLaunch) {
+                return;
             }
+            const nextLaunch = serializePluginLaunch({
+                ...parsePluginLaunch(pluginLaunch),
+                isUnattended,
+            });
+            if (nextLaunch === pluginLaunch) {
+                return;
+            }
+            await prismaClient.thread.update({
+                where: {
+                    id: threadId,
+                },
+                data: {
+                    pluginLaunch: nextLaunch,
+                },
+                select: {
+                    id: true,
+                },
+            });
         },
-        /** What starting the thread's provider needs, and whether it has a custom title. */
-        async findSessionDetails(threadId: string) {
-            const {provider, ...details} = await prismaClient.thread.findUniqueOrThrow({
+        async readProviderSessionId(threadId: string) {
+            const {providerSessionId} = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    providerSessionId: true,
+                },
+            });
+            return providerSessionId || undefined;
+        },
+        async findAuthDetails(threadId: string) {
+            const details = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    ...threadAuthSelect,
+                    processAuthKey: true,
+                },
+            });
+            return toThreadAuthDetails(details);
+        },
+        async findUsageDetails(threadId: string) {
+            const details = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    ...threadAuthSelect,
+                    cwd: true,
+                    prUrl: true,
+                    title: true,
+                },
+            });
+            return toThreadAuthDetails(details);
+        },
+        async findPluginContinuationDetails(threadId: string) {
+            const row = await prismaClient.thread.findUnique({
                 where: {
                     id: threadId,
                     deactivatedAt: null,
                 },
                 select: {
                     provider: true,
-                    cwd: true,
-                    model: true,
-                    effort: true,
-                    speedTier: true,
-                    isUltracodeEnabled: true,
                     customProviderId: true,
-                    runtimeMode: true,
-                    providerSessionId: true,
-                    hasCustomTitle: true,
-                    pluginLaunch: true,
-                    repoPath: true,
                     authMethodId: true,
-                    processAuthKey: true,
-                    origin: true,
+                    runtimeMode: true,
+                },
+            });
+            return row
+                ? {
+                      ...row,
+                      provider: assertWrap.isEnumValue(row.provider, AiProvider),
+                      runtimeMode: assertWrap.isEnumValue(row.runtimeMode, RuntimeMode),
+                  }
+                : undefined;
+        },
+        async findProviderFolder(threadId: string) {
+            const {cwd, provider} = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    cwd: true,
+                    provider: true,
                 },
             });
             return {
-                ...details,
-                origin: assertWrap.isEnumValue(details.origin, ThreadOrigin),
-                effort: details.effort
-                    ? assertWrap.isEnumValue(details.effort, ReasoningEffort)
-                    : undefined,
-                speedTier: details.speedTier || undefined,
-                runtimeMode: assertWrap.isEnumValue(details.runtimeMode, RuntimeMode),
+                cwd,
                 provider: assertWrap.isEnumValue(provider, AiProvider),
-                pluginLaunch: details.pluginLaunch
-                    ? parsePluginLaunch(details.pluginLaunch)
-                    : undefined,
             };
+        },
+        async findModelDetails(threadId: string) {
+            const {provider, effort, status, ...details} =
+                await prismaClient.thread.findUniqueOrThrow({
+                    where: {
+                        id: threadId,
+                        deactivatedAt: null,
+                    },
+                    select: {
+                        ...threadModelSelect,
+                        status: true,
+                    },
+                });
+            return {
+                ...details,
+                provider: assertWrap.isEnumValue(provider, AiProvider),
+                effort: effort ? assertWrap.isEnumValue(effort, ReasoningEffort) : undefined,
+                status: assertWrap.isEnumValue(status, ThreadStatus),
+            };
+        },
+        async findShellDetails(threadId: string) {
+            const {cwd, status} = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    cwd: true,
+                    status: true,
+                },
+            });
+            return {
+                cwd,
+                status: assertWrap.isEnumValue(status, ThreadStatus),
+            };
+        },
+        /** What starting the thread's provider needs. */
+        async findSessionDetails(threadId: string) {
+            return toThreadSessionDetails(
+                await prismaClient.thread.findUniqueOrThrow({
+                    where: {
+                        id: threadId,
+                        deactivatedAt: null,
+                    },
+                    select: threadSessionSelect,
+                }),
+            );
+        },
+        async findForkDetails(threadId: string) {
+            const {status, parentThreadId, ...details} =
+                await prismaClient.thread.findUniqueOrThrow({
+                    where: {
+                        id: threadId,
+                        deactivatedAt: null,
+                    },
+                    select: {
+                        ...threadSessionSelect,
+                        status: true,
+                        parentThreadId: true,
+                    },
+                });
+            return {
+                ...toThreadSessionDetails(details),
+                status: assertWrap.isEnumValue(status, ThreadStatus),
+                parentThreadId,
+            };
+        },
+        async findTitleDetails(threadId: string) {
+            const details = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    ...threadAuthSelect,
+                    title: true,
+                    hasCustomTitle: true,
+                    cwd: true,
+                    model: true,
+                },
+            });
+            return toThreadAuthDetails(details);
+        },
+        async findWorktreeDetails(threadId: string) {
+            return await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                    deactivatedAt: null,
+                },
+                select: {
+                    cwd: true,
+                    worktreeBranch: true,
+                },
+            });
         },
         /**
          * Gives `ownerUserId` every thread that has no owner, archived threads included, such as
@@ -1464,42 +1700,34 @@ export function createThreadStore({
         async putItem({providerItemId, imagePaths, ...item}: ItemUpdate) {
             const queue = getOrSetFromMap(itemWriteQueues, item.threadId, () => new PromiseQueue());
             const write = queue.add(async () => {
-                const existing = providerItemId
-                    ? await prismaClient.threadItem.findUnique({
+                const savedImagePaths = JSON.stringify(imagePaths ?? []);
+                const [existing] = providerItemId
+                    ? await prismaClient.threadItem.updateManyAndReturn({
                           where: {
-                              threadId_providerItemId: {
-                                  threadId: item.threadId,
-                                  providerItemId,
-                              },
-                          },
-                          select: {
-                              id: true,
-                          },
-                      })
-                    : undefined;
-                const row = existing
-                    ? await prismaClient.threadItem.update({
-                          where: {
-                              id: existing.id,
+                              threadId: item.threadId,
+                              providerItemId,
                           },
                           data: {
                               kind: item.kind,
                               status: item.status,
                               title: item.title,
                               text: item.text,
-                              imagePaths: JSON.stringify(imagePaths ?? []),
+                              imagePaths: savedImagePaths,
                           },
                           select: itemSelect,
                       })
-                    : await prismaClient.threadItem.create({
-                          data: {
-                              ...item,
-                              imagePaths: JSON.stringify(imagePaths ?? []),
-                              providerItemId: providerItemId ?? null,
-                              order: await findNextOrder(item.threadId),
-                          },
-                          select: itemSelect,
-                      });
+                    : [];
+                const row =
+                    existing ??
+                    (await prismaClient.threadItem.create({
+                        data: {
+                            ...item,
+                            imagePaths: savedImagePaths,
+                            providerItemId: providerItemId ?? null,
+                            order: await findNextOrder(item.threadId),
+                        },
+                        select: itemSelect,
+                    }));
                 if (providerItemId) {
                     if (item.status === ThreadItemStatus.InProgress) {
                         getOrSetFromMap(streamingItems, item.threadId, () => new Map()).set(
@@ -1530,6 +1758,7 @@ export function createThreadStore({
                     const {count} = await prismaClient.thread.updateMany({
                         where: {
                             id: item.threadId,
+                            deactivatedAt: null,
                             hasUnreadReply: false,
                         },
                         data: {
@@ -1537,7 +1766,16 @@ export function createThreadStore({
                         },
                     });
                     if (count) {
-                        emit('threadChanged', await findThread(item.threadId));
+                        const thread = await prismaClient.thread.findUnique({
+                            where: {
+                                id: item.threadId,
+                                deactivatedAt: null,
+                            },
+                            select: threadSelect,
+                        });
+                        if (thread) {
+                            emit('threadChanged', toThread(thread));
+                        }
                     }
                 }
                 return threadItem;
@@ -1739,29 +1977,45 @@ export function createThreadStore({
             if (!unfinished.length) {
                 return;
             }
-            const rows = await prismaClient.$transaction(
-                unfinished.map(({id}) => {
-                    const text = streamedTexts?.get(id);
-                    return prismaClient.threadItem.update({
-                        where: {
-                            id,
-                        },
-                        data: {
-                            status: ThreadItemStatus.Failed,
-                            ...(text == undefined
-                                ? {}
-                                : {
-                                      text,
-                                  }),
-                        },
-                        select: itemSelect,
-                    });
-                }),
-            );
-            emit('itemsChanged', {
-                threadId,
-                items: rows.map(toThreadItem),
-            });
+            function failItems(
+                id: NonNullable<Prisma.ThreadItemWhereInput['id']>,
+                text?: string | undefined,
+            ) {
+                return prismaClient.threadItem.updateManyAndReturn({
+                    where: {
+                        id,
+                        status: ThreadItemStatus.InProgress,
+                    },
+                    data: {
+                        status: ThreadItemStatus.Failed,
+                        ...(text == undefined
+                            ? {}
+                            : {
+                                  text,
+                              }),
+                    },
+                    select: itemSelect,
+                });
+            }
+            const updates = streamedTexts
+                ? unfinished.map(({id}) => failItems(id, streamedTexts.get(id)))
+                : chunkArray(
+                      unfinished.map(({id}) => id),
+                      {
+                          chunkSize: sqliteIdBatchSize,
+                      },
+                  ).map((ids) => {
+                      return failItems({
+                          in: ids,
+                      });
+                  });
+            const rows = (await prismaClient.$transaction(updates)).flat();
+            if (rows.length) {
+                emit('itemsChanged', {
+                    threadId,
+                    items: rows.map(toThreadItem),
+                });
+            }
         },
         /**
          * Settles what a previous run left mid-flight. Pending requests are declined unless their

@@ -13,7 +13,7 @@ import {extractErrorMessage} from '@augment-vir/common';
 import {html, keyed, listen} from 'element-vir';
 import {defineShape} from 'object-shape-tester';
 import {createSizedIcon, LucideMessageSquareIcon, ViraIcon} from 'vira';
-import {aiChatPaneId, aiChatTabLabel} from '../../build-api.js';
+import {aiChatPaneId, aiChatTabLabel, parseThreadScope} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 import {
     findActiveThread,
@@ -49,6 +49,8 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
     }
 
     const isSidebarThread = params.scope === newThreadScope;
+    const buildState = findBuildState(params.context);
+    const scopeThreadId = parseThreadScope(params.scope);
     return keyed(
         params.tabState.threadId || `draft:${params.tabId}`,
         html`
@@ -61,6 +63,8 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
                 parentThreadId: params.tabState.parentThreadId || undefined,
                 isSidebarThread,
                 isReviewFolder: isReviewFolder(params),
+                headerThreads: buildState?.threads,
+                headerThreadId: scopeThreadId,
             })}
                 ${listen(VirAiChat.events.threadCreated, async (event) => {
                     const state = findBuildState(params.context);

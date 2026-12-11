@@ -35,46 +35,36 @@ export function buildContextHandoff({
     items: ReadonlyArray<Readonly<Pick<ThreadItem, 'kind' | 'text'>>>;
     text: string;
 }>) {
-    const {history, omittedCount} = items.reduceRight(
-        (kept, item) => {
-            const label = handoffLabels[item.kind];
-            if (!label) {
-                return kept;
-            } else if (kept.omittedCount) {
-                return /\S/.test(item.text)
-                    ? {
-                          ...kept,
-                          omittedCount: kept.omittedCount + 1,
-                      }
-                    : kept;
+    /** Kept outside the reducer so scanning a long history doesn't allocate an accumulator per item. */
+    let omittedCount = 0;
+    const history = items.reduceRight((keptHistory, item) => {
+        const label = handoffLabels[item.kind];
+        if (!label) {
+            return keptHistory;
+        } else if (omittedCount) {
+            if (/\S/.test(item.text)) {
+                omittedCount++;
             }
-            const trimmedText = item.text.trim();
-            if (!trimmedText) {
-                return kept;
-            }
-            const prefix = `[${label}]\n`;
-            const start = Math.max(0, trimmedText.length + prefix.length - maxHandoffCharacters);
-            /** `slice` can leave half a surrogate pair at the start of a clipped message. */
-            const body = trimmedText.slice(
-                (trimmedText.codePointAt(start - 1) ?? 0) > 0xff_ff ? start + 1 : start,
-            );
-            const block = `${prefix}${body}`;
-            const nextHistory = kept.history ? `${block}${handoffSeparator}${kept.history}` : block;
-            return nextHistory.length > maxHandoffCharacters
-                ? {
-                      ...kept,
-                      omittedCount: 1,
-                  }
-                : {
-                      history: nextHistory,
-                      omittedCount: 0,
-                  };
-        },
-        {
-            history: '',
-            omittedCount: 0,
-        },
-    );
+            return keptHistory;
+        }
+        const trimmedText = item.text.trim();
+        if (!trimmedText) {
+            return keptHistory;
+        }
+        const prefix = `[${label}]\n`;
+        const start = Math.max(0, trimmedText.length + prefix.length - maxHandoffCharacters);
+        /** `slice` can leave half a surrogate pair at the start of a clipped message. */
+        const body = trimmedText.slice(
+            (trimmedText.codePointAt(start - 1) ?? 0) > 0xff_ff ? start + 1 : start,
+        );
+        const block = `${prefix}${body}`;
+        const nextHistory = keptHistory ? `${block}${handoffSeparator}${keptHistory}` : block;
+        if (nextHistory.length > maxHandoffCharacters) {
+            omittedCount = 1;
+            return keptHistory;
+        }
+        return nextHistory;
+    }, '');
     if (!history) {
         return text;
     }
