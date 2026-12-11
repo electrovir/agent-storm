@@ -9,7 +9,6 @@ import {
     type ReviewQueuePr,
 } from '@agent-storm/common';
 import {awaitedForEach, extractErrorMessage, log, wait} from '@augment-vir/common';
-import {tryGit} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {readdir} from 'node:fs/promises';
 import {
@@ -202,12 +201,11 @@ function createQueueListener(deps: Readonly<ReviewAutoStartDeps>) {
 }
 
 /**
- * The review's checkout when it was staged from an older head commit than the PR's current one and
- * the reviewer hasn't read any of it yet: no staged files (staging is how a file gets marked read)
- * and no comments stored from the diff pane. Reviews are stored by branch, so a review of an
- * earlier PR on the same branch doesn't count: its checkout is deleted once that PR closes.
+ * The review's checkout when it is in progress on an older head commit than the PR's current one.
+ * Reviews are stored by branch, so a review of an earlier PR on the same branch doesn't count: its
+ * checkout is deleted once that PR closes.
  */
-async function findUnreadOutdatedReviewFolder(pullRequest: Readonly<ReviewQueuePr>) {
+async function findOutdatedReviewFolder(pullRequest: Readonly<ReviewQueuePr>) {
     const review = await readManualReviewEntry(pullRequest);
     if (
         review?.status !== ManualReviewStatus.Started ||
@@ -216,23 +214,18 @@ async function findUnreadOutdatedReviewFolder(pullRequest: Readonly<ReviewQueueP
         !review.headSha ||
         review.headSha === pullRequest.headSha ||
         /** A review started in any other checkout would have `start` switch that checkout's branch. */
-        review.folder !== toReviewFolder(pullRequest) ||
-        review.comments?.length
+        review.folder !== toReviewFolder(pullRequest)
     ) {
         return undefined;
     }
-    /** `--quiet` exits with status 1 when there are staged changes. */
-    const isIndexClean =
-        (await tryGit(review.folder, [
-            'diff',
-            '--cached',
-            '--quiet',
-            '--no-ext-diff',
-        ])) != undefined;
-    return isIndexClean ? review.folder : undefined;
+    return review.folder;
 }
 
-/** Starts an unread review over on the PR's new head commit, once per head commit. */
+/**
+ * Starts an in-progress review over on the PR's new head commit, once per head commit. Plain
+ * `start`, not `reset`: it moves every file read since the last posted review back to unstaged but
+ * keeps that review's commits, and stored comments survive it.
+ */
 async function restartOutdatedReview({
     pullRequest,
     deps,
@@ -251,7 +244,7 @@ async function restartOutdatedReview({
     autoStartState.restartedHeads.add(restartKey);
     let didAttemptSend = false;
     try {
-        const folder = await findUnreadOutdatedReviewFolder(pullRequest);
+        const folder = await findOutdatedReviewFolder(pullRequest);
         if (!folder) {
             return;
         }

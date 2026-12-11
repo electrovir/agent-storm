@@ -15,10 +15,9 @@ import {
     type FolderInfo,
     type ReviewQueuePr,
 } from '@agent-storm/common';
-import {type PluginServerHost} from '@agent-storm/core/server';
+import {type PluginServerHost, type RepoSlug} from '@agent-storm/core/server';
 import {assertWrap, check, waitUntil} from '@augment-vir/assert';
 import {
-    awaitedBlockingMap,
     awaitedFilter,
     ensureError,
     extractErrorMessage,
@@ -34,8 +33,10 @@ import {
     typedObjectFromEntries,
     wait,
     type MaybePromise,
+    type PartialWithUndefined,
 } from '@augment-vir/common';
 import {
+    createNulRecordReader,
     gitTimeout,
     instanceName,
     isFolderTrusted,
@@ -538,7 +539,19 @@ async function applyPostedVerdicts({
     if (!verdictEntries.length) {
         return;
     }
-    const foldersByPrUrl = Map.groupBy(deps.listFolderPrStatuses(), ({prUrl}) => prUrl);
+    const foldersByPrUrl = new Map<
+        string,
+        ReturnType<WatchModeDeps['listFolderPrStatuses']>[number][]
+    >();
+    verdictEntries.forEach(({prUrl}) => {
+        if (!foldersByPrUrl.has(prUrl)) {
+            foldersByPrUrl.set(prUrl, []);
+        }
+    });
+    /** Only the folders on a verdict's PR are collected, so every other folder is skipped ungrouped. */
+    deps.listFolderPrStatuses().forEach((folder) => {
+        foldersByPrUrl.get(folder.prUrl || '')?.push(folder);
+    });
     await Promise.all(
         verdictEntries.flatMap(({owner, repoName, branchName, prUrl, status}) => {
             return (foldersByPrUrl.get(prUrl) || []).map(async ({path, prStatus, prBaseBranch}) => {
@@ -649,11 +662,12 @@ async function readLocalState({
     signal.throwIfAborted();
     const {headSha: checkoutHead, status} = await readCheckoutState({
         folder,
+        signal,
     });
-    const isDirty = assertWrap
-        .isDefined(status, `git status failed in ${folder}.`)
-        .split('\n')
-        .some((line) => !!line && !line.startsWith('# '));
+    signal.throwIfAborted();
+    const isDirty = /(?:^|\n)(?!# )[^\n]/.test(
+        assertWrap.isDefined(status, `git status failed in ${folder}.`),
+    );
     const localHeadSha = headSha
         ? assertWrap.isDefined(checkoutHead, `Couldn't read HEAD in ${folder}.`)
         : checkoutHead || '';
@@ -681,6 +695,7 @@ async function readLocalState({
             'origin',
             branch,
         ]);
+        signal.throwIfAborted();
     }
     const counts = assertWrap
         .isDefined(
@@ -699,18 +714,27 @@ async function readLocalState({
 
 async function readCheckoutState({
     folder,
-    listAllUntrackedFiles,
-}: Readonly<{folder: string; listAllUntrackedFiles?: boolean | undefined}>) {
+    forFingerprint,
+    signal,
+}: Readonly<
+    {
+        folder: string;
+    } & PartialWithUndefined<{
+        forFingerprint: boolean;
+        signal: AbortSignal;
+    }>
+>) {
     const statusArgs = [
         'status',
         '--porcelain=v2',
-        ...(listAllUntrackedFiles ? ['--untracked-files=all'] : []),
+        ...(forFingerprint ? ['--untracked-files=all'] : []),
     ];
     const statusWithBranch = await runGit(folder, [
         ...statusArgs,
         '--branch',
         '--no-ahead-behind',
     ]);
+    signal?.throwIfAborted();
     /**
      * Stored fingerprints omit branch headers, so a change to the upstream doesn't count as an
      * edit.
@@ -727,7 +751,7 @@ async function readCheckoutState({
                   ]),
                   runGit(
                       folder,
-                      listAllUntrackedFiles
+                      forFingerprint
                           ? statusArgs
                           : [
                                 'status',
@@ -737,7 +761,9 @@ async function readCheckoutState({
               ])
             : [
                   /^# branch\.oid ([0-9a-f]+)$/m.exec(statusWithBranch)?.[1],
-                  statusWithBranch.replace(/^# branch\.[^\n]*(?:\n|$)/gm, ''),
+                  forFingerprint
+                      ? statusWithBranch.replace(/^# branch\.[^\n]*(?:\n|$)/gm, '')
+                      : statusWithBranch,
               ];
     return {
         headSha,
@@ -784,14 +810,19 @@ async function readUntrackedState(folder: string, signal?: AbortSignal) {
     if (!paths) {
         return undefined;
     }
-    return JSON.stringify(
-        await awaitedBlockingMap(paths.split('\0').filter(check.isTruthy), async (path) => {
-            return [
-                path,
-                await readUntrackedFileFingerprint(join(folder, path), signal),
-            ];
-        }),
-    );
+    const fingerprints: [
+        path: string,
+        fingerprint: string | undefined,
+    ][] = [];
+    /** The reader hands out one path at a time, so the path list is never split into an array. */
+    const readPath = createNulRecordReader(paths);
+    for (let path = readPath(); path != undefined; path = readPath()) {
+        fingerprints.push([
+            path,
+            await readUntrackedFileFingerprint(join(folder, path), signal),
+        ]);
+    }
+    return JSON.stringify(fingerprints);
 }
 
 /** Fingerprints staged and working changes, including the contents of untracked files. */
@@ -799,7 +830,8 @@ export async function createLocalStateKey(folder: string, signal?: AbortSignal) 
     signal?.throwIfAborted();
     const {headSha, status} = await readCheckoutState({
         folder,
-        listAllUntrackedFiles: true,
+        forFingerprint: true,
+        signal,
     });
     signal?.throwIfAborted();
     const hasTrackedChanges = status == undefined || /(?:^|\n)(?!\? )[^\n]/.test(status);
@@ -829,7 +861,7 @@ export async function createLocalStateKey(folder: string, signal?: AbortSignal) 
         .digest('hex');
 }
 
-async function readDefaultBranch(folder: string) {
+export async function readDefaultBranch(folder: string) {
     const originHead = await runGit(folder, [
         'rev-parse',
         '--abbrev-ref',
@@ -1018,6 +1050,7 @@ async function requestReviewersUntilHeld({
  */
 async function requestReviews({
     folder,
+    slug,
     prCheck,
     logins,
     reason,
@@ -1026,6 +1059,7 @@ async function requestReviews({
     shouldStart,
 }: Readonly<{
     folder: string;
+    slug: Readonly<RepoSlug>;
     prCheck: Readonly<PrCheck>;
     logins: ReadonlyArray<string>;
     reason: string;
@@ -1037,12 +1071,11 @@ async function requestReviews({
     if (!shouldStart()) {
         return;
     }
-    const slug = await readReviewHost().getRepoSlug(folder);
     /** GitHub rejects a review request for the PR's author. */
     const newReviewers = logins.filter((login) => {
         return login !== prCheck.authorLogin && !prCheck.requestedReviewers.includes(login);
     });
-    if (!slug || !newReviewers.length || !shouldStart()) {
+    if (!newReviewers.length) {
         return;
     }
     try {
@@ -1362,27 +1395,42 @@ async function readPassResult({
  * Compacts the Watch thread once a pass ends, since the next pass starts from a fresh PR check and
  * needs none of this one's working detail.
  */
-async function compactWatchThread(folder: string) {
-    const thread = await (
-        await readReviewBuild()
-    ).findPluginThread({
+async function compactWatchThread({
+    folder,
+    isCurrent,
+}: Readonly<{
+    folder: string;
+    isCurrent: () => boolean;
+}>) {
+    const build = await readReviewBuild();
+    if (!isCurrent()) {
+        return;
+    }
+    const thread = await build.findPluginThread({
         cwd: folder,
         origin: ThreadOrigin.Watch,
     });
     /** The next pass pauses on the request too, so there's no need to stop watch mode over it. */
-    if (!thread || thread.status === AiThreadStatus.NeedsApproval) {
+    if (!isCurrent() || !thread || thread.status === AiThreadStatus.NeedsApproval) {
         return;
     }
-    await (await readReviewBuild()).compactThread(thread.id);
+    const currentBuild = await readReviewBuild();
+    if (!isCurrent()) {
+        return;
+    }
+    await currentBuild.compactThread(thread.id);
     try {
         await waitUntil.isTrue(
             async () => {
-                return !busyPaneStatuses[
-                    await readReviewThreadStatus({
-                        folder,
-                        origin: ThreadOrigin.Watch,
-                    })
-                ];
+                return (
+                    !isCurrent() ||
+                    !busyPaneStatuses[
+                        await readReviewThreadStatus({
+                            folder,
+                            origin: ThreadOrigin.Watch,
+                        })
+                    ]
+                );
             },
             {
                 interval: {
@@ -1414,6 +1462,23 @@ function createIdleStateKey(prCheck: Readonly<PrCheck>) {
         prCheck.pendingCount > 0,
         prCheck.humanActivityAt,
     ]);
+}
+
+function findAnsweredAssignees({
+    assignees,
+    changesRequestedBy,
+    unresolvedThreads,
+}: Readonly<Pick<PrCheck, 'assignees' | 'changesRequestedBy' | 'unresolvedThreads'>>) {
+    const requestedAssignees = assignees.filter((login) => changesRequestedBy.includes(login));
+    if (!requestedAssignees.length) {
+        return requestedAssignees;
+    }
+    const openers = new Set(
+        unresolvedThreads
+            .filter(({status}) => status === ThreadStatus.AwaitingHuman)
+            .map(({openedBy}) => openedBy),
+    );
+    return requestedAssignees.filter((login) => openers.has(login));
 }
 
 /** A manual review in one of these holds back the merge until it's done. */
@@ -1490,16 +1555,24 @@ async function checkFolder({
         });
         return;
     }
-    const branch = await readReviewHost().getCurrentBranch(folder);
-    const slug = await readReviewHost().getRepoSlug(folder);
+    const host = readReviewHost();
+    const [
+        branch,
+        slug,
+    ] = await Promise.all([
+        host.getCurrentBranch(folder),
+        host.getRepoSlug(folder),
+    ]);
     if ((!branch || !slug) && !(await canStartGit())) {
         throw new Error(gitCannotStartMessage);
     }
     signal.throwIfAborted();
     if (!branch) {
-        await stopWatching({
+        /** Usually a rebase in progress, which puts the branch back once it finishes. */
+        await pauseWatching({
             folder,
-            message: 'HEAD is detached, so there is no PR to watch.',
+            entry,
+            message: 'Waiting for HEAD to be back on a branch.',
         });
         return;
     } else if (!isSafeBranchName(branch)) {
@@ -1679,11 +1752,8 @@ async function checkFolder({
                     previous: passWork,
                 })));
     const isPassIdle = !!finishedPass && !isNewPush && !isPassExited && !hasNewPassWork;
-    const idleStateKey = isPassIdle
-        ? createIdleStateKey(prCheck)
-        : hasNewPassWork
-          ? ''
-          : entry.idleStateKey;
+    const currentIdleStateKey = isPassIdle ? createIdleStateKey(prCheck) : undefined;
+    const idleStateKey = currentIdleStateKey || (hasNewPassWork ? '' : entry.idleStateKey);
     const idleBaseSha = isPassIdle ? prCheck.baseSha : entry.idleBaseSha;
     const idleAt = isPassIdle ? Date.now() : entry.idleAt;
     await updateEntry(folder, {
@@ -1706,16 +1776,7 @@ async function checkFolder({
      * hands the PR back to them instead.
      */
     const answeredAssignees = finishedPass?.tasks.includes(WatchTask.Comments)
-        ? prCheck.assignees.filter((login) => {
-              return (
-                  prCheck.changesRequestedBy.includes(login) &&
-                  prCheck.unresolvedThreads.some((thread) => {
-                      return (
-                          thread.openedBy === login && thread.status === ThreadStatus.AwaitingHuman
-                      );
-                  })
-              );
-          })
+        ? findAnsweredAssignees(prCheck)
         : [];
     const isCodePush =
         isPassPush &&
@@ -1787,6 +1848,7 @@ async function checkFolder({
     if (isViewerRequestOwed) {
         await requestReviews({
             folder,
+            slug,
             prCheck,
             logins: [viewerLogin],
             reason: viewerReviewOwed?.reason || '',
@@ -1812,6 +1874,7 @@ async function checkFolder({
     if (answeredLogins.length) {
         await requestReviews({
             folder,
+            slug,
             prCheck,
             logins: answeredLogins,
             reason: [
@@ -1834,6 +1897,7 @@ async function checkFolder({
     if (threadedReReviewLogins.length) {
         await requestReviews({
             folder,
+            slug,
             prCheck,
             logins: threadedReReviewLogins,
             reason: 'none of the threads from your changes-requested review is still unresolved, so it is ready for another look.',
@@ -1843,6 +1907,7 @@ async function checkFolder({
     if (prCheck.summaryOnlyReReviewLogins.length) {
         await requestReviews({
             folder,
+            slug,
             prCheck,
             logins: prCheck.summaryOnlyReReviewLogins,
             reason: [
@@ -1920,7 +1985,12 @@ async function checkFolder({
                     milliseconds: true,
                 },
             ).milliseconds;
-    if (needTaskList.length && idleStateKey === createIdleStateKey(prCheck) && !isBaseRetryDue) {
+    if (
+        needTaskList.length &&
+        !isBaseRetryDue &&
+        idleStateKey &&
+        idleStateKey === (currentIdleStateKey || createIdleStateKey(prCheck))
+    ) {
         await updateEntry(folder, {
             status: WatchModeStatus.Watching,
             message: `The last pass found nothing to push for: ${needTaskList.join(', ')}. Waiting for the PR to change. Check the Watch thread.`,
@@ -2155,7 +2225,12 @@ async function runFolder(
             });
             /** A failed thread has nothing to compact, and the next pass restarts it. */
             if (!passResult.isExited && watchState.entries[folder] === entryAfterPass) {
-                await compactWatchThread(folder).catch((error: unknown) => {
+                await compactWatchThread({
+                    folder,
+                    isCurrent() {
+                        return watchState.entries[folder] === entryAfterPass;
+                    },
+                }).catch((error: unknown) => {
                     log.warning(
                         `Failed to compact the Watch thread for ${folder}: ${extractErrorMessage(error)}`,
                     );
@@ -2259,7 +2334,7 @@ async function loadEntries() {
 
 /**
  * Turns watch mode back on for folders it used to stop on its own and now keeps watching: after
- * passes in a row pushed nothing, and when only the user's review was left.
+ * passes in a row pushed nothing, when only the user's review was left, and on a detached HEAD.
  */
 async function resumeIdleStoppedFolders() {
     if (await isAutoWatchModeDisabled()) {
@@ -2277,6 +2352,7 @@ async function resumeIdleStoppedFolders() {
                         [
                             'passes in a row pushed nothing',
                             'Only your review is left',
+                            'HEAD is detached',
                         ].some((message) => entry.message.includes(message))
                     );
                 },

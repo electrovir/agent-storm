@@ -19,7 +19,7 @@ import {
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
-    fromAsyncIterable,
+    filterMap,
     getOrSetFromMap,
     omitObjectKeys,
     typedObjectFromEntries,
@@ -481,8 +481,13 @@ export function classifyThread({
 }>) {
     const comments = thread.comments.nodes;
     const first = comments[0];
+    /** Skips the per-comment login lookups when the PR has no assignees. */
+    const hasAssignees = assignees.length > 0;
     const isAssigneeThread =
-        !!first && !isAiBody(first.body) && assignees.includes(toLogin(first.author));
+        hasAssignees &&
+        !!first &&
+        !isAiBody(first.body) &&
+        assignees.includes(toLogin(first.author));
     /**
      * Walks back from the newest reply and stops at the AI's last reply, with no slice of the
      * comments.
@@ -511,9 +516,10 @@ export function classifyThread({
         hasHumanReply ||= isHumanComment(reply);
     }
     if (
-        comments.some((comment) => {
-            return isHumanComment(comment) && assignees.includes(toLogin(comment.author));
-        }) ||
+        (hasAssignees &&
+            comments.some((comment) => {
+                return isHumanComment(comment) && assignees.includes(toLogin(comment.author));
+            })) ||
         (first &&
             (hasViewerThumbsUp(first) ||
                 (isTrustedComment({
@@ -695,10 +701,15 @@ function groupChecksByWorkflow(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) 
         }
     });
     return {
-        workflows: checksByWorkflow.values(),
+        workflows: checksByWorkflow,
         indexRunningChecks,
     };
 }
+
+const groupedChecksByRollup = new WeakMap<
+    ReadonlyArray<Readonly<RawStatusCheck>>,
+    ReturnType<typeof groupChecksByWorkflow>
+>();
 
 export type PrCheck = ReturnType<typeof classifyPrCheck>;
 
@@ -755,13 +766,17 @@ export function classifyPrCheck({
     checkedAt,
     trustedBotLogins,
 }: Readonly<{
-    pr: Readonly<RawPrView>;
+    pr: Readonly<
+        Omit<RawPrView, 'statusCheckRollup'> & {
+            statusCheckRollup?: Readonly<RawPrView['statusCheckRollup']> | undefined;
+        }
+    >;
     threads: ReadonlyArray<Readonly<RawReviewThread>>;
     viewerLogin: string;
     checkedAt: string;
     trustedBotLogins: ReadonlyArray<string>;
 }>) {
-    const assignees = pr.assignees.map(toLogin).filter(check.isTruthy);
+    const assignees = filterMap(pr.assignees, toLogin, check.isTruthy);
     const authorLogin = toLogin(pr.author);
     const unresolvedThreads = [];
     const actionableThreadIds: string[] = [];
@@ -822,8 +837,11 @@ export function classifyPrCheck({
     let pendingCount = 0;
     let gatingPendingCount = 0;
     let hasGatingFailure = false;
-    const {workflows, indexRunningChecks} = groupChecksByWorkflow(pr.statusCheckRollup || []);
-    for (const {latestByName, runningChecks} of workflows) {
+    const rollup = pr.statusCheckRollup || [];
+    const {workflows, indexRunningChecks} = getOrSetFromMap(groupedChecksByRollup, rollup, () => {
+        return groupChecksByWorkflow(rollup);
+    });
+    for (const {latestByName, runningChecks} of workflows.values()) {
         let hasNewerRunningCheck: ReturnType<typeof indexRunningChecks> | undefined;
         for (const [
             name,
@@ -857,10 +875,20 @@ export function classifyPrCheck({
     const mergeState = pr.mergeStateStatus || RawMergeState.Unknown;
     const mergeable = pr.mergeable || RawMergeable.Unknown;
     const reviewDecision = pr.reviewDecision || 'NONE';
-    const requestedReviewers = pr.reviewRequests
-        .map((request) => request.login || request.name || request.slug || '')
-        .filter(check.isTruthy);
-    const requestedReviewerNames = new Set(requestedReviewers);
+    const requestedReviewers = filterMap(
+        pr.reviewRequests,
+        ({login, name, slug}) => login || name || slug || '',
+        check.isTruthy,
+    );
+    /** The Set is only built once there are two or more requested reviewers. */
+    let requestedReviewerNames: ReadonlySet<string> | undefined;
+    function isReviewRequested(login: string) {
+        if (requestedReviewers.length <= 1) {
+            return requestedReviewers[0] === login;
+        }
+        requestedReviewerNames ??= new Set(requestedReviewers);
+        return requestedReviewerNames.has(login);
+    }
     const collaboratorLogins = new Set<string>();
     let latestReviewAt = '';
     const reviews = pr.latestReviews.map(({author, authorAssociation, state, submittedAt}) => {
@@ -875,60 +903,73 @@ export function classifyPrCheck({
         };
     });
     const changeRequestsByLogin = new Map<string, boolean>();
+    /**
+     * A changes-requested review whose threads are all resolved has been answered, so it belongs
+     * back in the reviewer's queue whether or not a pass pushed anything for it.
+     */
+    let viewerVerdict: RawPrView['reviews'][number] | undefined;
+    /**
+     * A note or thread reply posted from the viewer's account through the AI files as a review by
+     * the viewer, so it is left out here.
+     */
+    let viewerReviewedAt = '';
     pr.reviews.forEach((review) => {
         const login = toLogin(review.author);
         if (login && (supersedesChangeRequest[review.state] || !changeRequestsByLogin.has(login))) {
             changeRequestsByLogin.set(login, review.state === RawReviewState.ChangesRequested);
         }
-    });
-    /**
-     * A changes-requested review whose threads are all resolved has been answered, so it belongs
-     * back in the reviewer's queue whether or not a pass pushed anything for it.
-     */
-    const viewerVerdict = pr.reviews.findLast((review) => {
-        return (
-            toLogin(review.author) === viewerLogin &&
-            (review.state === RawReviewState.Approved ||
-                review.state === RawReviewState.ChangesRequested)
-        );
-    });
-    /**
-     * A note or thread reply posted from the viewer's account through the AI files as a review by
-     * the viewer, so it is left out here.
-     */
-    const viewerReviewedAt = pr.reviews.reduce((latestAt, review) => {
-        return toLogin(review.author) === viewerLogin &&
+        if (login !== viewerLogin) {
+            return;
+        } else if (
+            review.state === RawReviewState.Approved ||
+            review.state === RawReviewState.ChangesRequested
+        ) {
+            viewerVerdict = review;
+        }
+        if (
             review.submittedAt &&
-            review.submittedAt > latestAt &&
+            review.submittedAt > viewerReviewedAt &&
             !isAiBody(review.body || review.comments?.nodes[0]?.body || '')
-            ? review.submittedAt
-            : latestAt;
-    }, '');
+        ) {
+            viewerReviewedAt = review.submittedAt;
+        }
+    });
     const viewerRequestEvent = pr.reviewRequestEvents.findLast((event) => {
         return event.requestedReviewer?.login === viewerLogin;
     });
     /** Logins whose latest approval, change request, or dismissal is a change request. */
-    const changesRequestedBy = [...changeRequestsByLogin.keys()].filter((login) => {
-        return changeRequestsByLogin.get(login);
-    });
+    const changesRequestedBy: string[] = [];
     /**
      * From `reviews` rather than `latestReviews`, where a later comment hides the change request,
      * such as a pass's reply posted from the viewer's account. The viewer is left out: GitHub drops
      * the viewer's request for their own review as soon as a pass posts another reply, so
      * `isViewerReReviewDue` hands that case to watch mode's owed-review requests instead.
      */
-    const reReviewLogins = changesRequestedBy.filter((login) => {
-        return (
+    const reReviewLogins: string[] = [];
+    changeRequestsByLogin.forEach((isChangeRequested, login) => {
+        if (!isChangeRequested) {
+            return;
+        }
+        changesRequestedBy.push(login);
+        if (
             collaboratorLogins.has(login) &&
             !openThreadAuthors.has(login) &&
-            !requestedReviewerNames.has(login) &&
             login !== authorLogin &&
-            login !== viewerLogin
-        );
+            login !== viewerLogin &&
+            !isReviewRequested(login)
+        ) {
+            reReviewLogins.push(login);
+        }
     });
-    const authorsWithThreads = reReviewLogins.length
-        ? new Set(threads.map((thread) => toLogin(thread.comments.nodes[0]?.author)))
-        : undefined;
+    const summaryOnlyReReviewLogins = reReviewLogins.length ? new Set(reReviewLogins) : undefined;
+    if (summaryOnlyReReviewLogins) {
+        for (const thread of threads) {
+            summaryOnlyReReviewLogins.delete(toLogin(thread.comments.nodes[0]?.author));
+            if (!summaryOnlyReReviewLogins.size) {
+                break;
+            }
+        }
+    }
     const isConflicted =
         mergeable === RawMergeable.Conflicting || mergeState === RawMergeState.Dirty;
     const baseNeeds = [
@@ -992,14 +1033,11 @@ export function classifyPrCheck({
         failingChecks,
         reReviewLogins,
         /** The `reReviewLogins` who opened no review thread, so left nothing that can be resolved. */
-        summaryOnlyReReviewLogins: reReviewLogins.filter((login) => {
-            return !authorsWithThreads?.has(login);
-        }),
+        summaryOnlyReReviewLogins: summaryOnlyReReviewLogins ? [...summaryOnlyReReviewLogins] : [],
         needs,
         isReadyToMerge: isNothingOpen && mergeableMergeStates[mergeState],
         isAwaitingRequestedReview,
-        isAwaitingViewerReview:
-            isAwaitingRequestedReview && requestedReviewerNames.has(viewerLogin),
+        isAwaitingViewerReview: isAwaitingRequestedReview && isReviewRequested(viewerLogin),
         /** ISO time of the viewer's latest approval or change request, empty when there is none. */
         viewerVerdictAt: viewerVerdict?.submittedAt || '',
         /** The commit the viewer's latest approval or change request was on. */
@@ -1014,7 +1052,7 @@ export function classifyPrCheck({
         isViewerRequestDropped:
             viewerRequestEvent?.__typename === RawReviewRequestEventType.Requested &&
             viewerRequestEvent.createdAt > viewerReviewedAt &&
-            !requestedReviewerNames.has(viewerLogin),
+            !isReviewRequested(viewerLogin),
         changesRequestedBy,
         /**
          * Every thread from the viewer's change request is resolved, and the head has moved past
@@ -1131,10 +1169,10 @@ const moreCheckContextsQuery = [
 ].join('\n');
 
 /**
- * The rollup's pages from `page` on. A rerun adds entries rather than replacing them, so a busy PR
- * can pass one page, and a check missing from the rollup would read as not failing.
+ * The full rollup starting with `page`. A rerun adds entries rather than replacing them, so a busy
+ * PR can pass one page, and a check missing from the rollup would read as not failing.
  */
-async function* fetchCheckContextPages({
+async function fetchCheckContexts({
     owner,
     repoName,
     sha,
@@ -1146,8 +1184,8 @@ async function* fetchCheckContextPages({
     page: Readonly<typeof rawCheckContextPageShape.runtimeType>;
 }>) {
     const seenCursors = new Set<string>();
+    const checks = page.nodes.map(toStatusCheck);
     let pageInfo = page.pageInfo;
-    yield page.nodes;
     while (pageInfo.hasNextPage) {
         const cursor = pageInfo.endCursor;
         if (!cursor || seenCursors.has(cursor)) {
@@ -1169,8 +1207,11 @@ async function* fetchCheckContextPages({
         }
         seenCursors.add(cursor);
         pageInfo = nextPage.pageInfo;
-        yield nextPage.nodes;
+        nextPage.nodes.forEach((node) => {
+            checks.push(toStatusCheck(node));
+        });
     }
+    return checks;
 }
 
 function toStatusCheck({
@@ -1198,31 +1239,38 @@ function toStatusCheck({
 }
 
 const pendingCheckContextReads = new Map<string, Promise<ReadonlyArray<RawStatusCheck>>>();
+const checkContextPageHashes = new WeakMap<
+    Parameters<typeof fetchCheckContexts>[0]['page'],
+    string
+>();
+const singlePageCheckContexts = new WeakMap<
+    Parameters<typeof fetchCheckContexts>[0]['page'],
+    ReadonlyArray<RawStatusCheck>
+>();
 
 async function readCheckContexts({
     state,
     ...params
-}: Readonly<Parameters<typeof fetchCheckContextPages>[0] & {state: RawCheckResult}>) {
+}: Readonly<Parameters<typeof fetchCheckContexts>[0] & {state: RawCheckResult}>) {
     if (!params.page.pageInfo.hasNextPage) {
-        return params.page.nodes.map(toStatusCheck);
+        return getOrSetFromMap(singlePageCheckContexts, params.page, () => {
+            return params.page.nodes.map(toStatusCheck);
+        });
     }
-    const key = createHash('sha256')
-        .update(
-            JSON.stringify([
-                `${params.owner}/${params.repoName}`.toLowerCase(),
-                params.sha,
-                state,
-                params.page,
-            ]),
-        )
-        .digest('hex');
+    const pageHash = getOrSetFromMap(checkContextPageHashes, params.page, () => {
+        return createHash('sha256').update(JSON.stringify(params.page)).digest('hex');
+    });
+    const key = JSON.stringify([
+        `${params.owner}/${params.repoName}`.toLowerCase(),
+        params.sha,
+        state,
+        pageHash,
+    ]);
     const pending = pendingCheckContextReads.get(key);
     if (pending) {
         return await pending;
     }
-    const fetching = fromAsyncIterable(fetchCheckContextPages(params)).then((pages) => {
-        return pages.flat().map(toStatusCheck);
-    });
+    const fetching = fetchCheckContexts(params);
     pendingCheckContextReads.set(key, fetching);
     try {
         return await fetching;
@@ -1514,18 +1562,20 @@ type RawCheckSuite = {
 
 /** The suites of workflow runs that are queued without any job, as pending checks. */
 export function findQueuedSuiteChecks(suites: ReadonlyArray<Readonly<RawCheckSuite>>) {
-    return suites.flatMap(({status, checkRuns, workflowRun}): RawStatusCheck[] => {
-        return workflowRun && !checkRuns.totalCount && isStatusRunning(status)
-            ? [
-                  {
+    return filterMap(
+        suites,
+        ({status, checkRuns, workflowRun}): RawStatusCheck | undefined => {
+            return workflowRun && !checkRuns.totalCount && isStatusRunning(status)
+                ? {
                       name: workflowRun.workflow.name,
                       workflowName: workflowRun.workflow.name,
                       status,
                       detailsUrl: workflowRun.url,
-                  },
-              ]
-            : [];
-    });
+                  }
+                : undefined;
+        },
+        check.isDefined,
+    );
 }
 
 const pendingWatchedPrReads = new Map<
@@ -1647,6 +1697,18 @@ export async function fetchPrCheck({
         readReviewHost().loadSettings(),
         readReviewHost().loadFolderSettings(folder),
     ]);
+    /**
+     * A rerun can sit queued for days without creating a job, which leaves it out of the rollup, so
+     * it counts as pending here until the stuck-checks pass clears it. Apps other than Actions
+     * leave suites with no run queued forever, so only workflow runs count.
+     */
+    const queuedSuiteChecks = findQueuedSuiteChecks(headCommit?.checkSuites.nodes || []);
+    const statusCheckRollup = queuedSuiteChecks.length
+        ? [
+              ...checkContexts,
+              ...queuedSuiteChecks,
+          ]
+        : checkContexts;
     const prCheck = classifyPrCheck({
         pr: {
             ...pr,
@@ -1665,19 +1727,12 @@ export async function fetchPrCheck({
             latestReviews: pr.latestReviews.nodes,
             reviews: pr.reviews.nodes,
             reviewRequestEvents: pr.reviewRequestEvents.nodes,
-            reviewRequests: pr.reviewRequests.nodes
-                .map((request) => request.requestedReviewer)
-                .filter(check.isTruthy),
-            statusCheckRollup: [
-                ...checkContexts,
-                /**
-                 * A rerun can sit queued for days without creating a job, which leaves it out of
-                 * the rollup, so it counts as pending here until the stuck-checks pass clears it.
-                 * Apps other than Actions leave suites with no run queued forever, so only workflow
-                 * runs count.
-                 */
-                ...findQueuedSuiteChecks(headCommit?.checkSuites.nodes || []),
-            ],
+            reviewRequests: filterMap(
+                pr.reviewRequests.nodes,
+                ({requestedReviewer}) => requestedReviewer,
+                check.isTruthy,
+            ),
+            statusCheckRollup,
         },
         threads: pr.reviewThreads.nodes,
         viewerLogin: viewer.login,
