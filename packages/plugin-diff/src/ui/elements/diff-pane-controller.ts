@@ -8,11 +8,12 @@ import {convertDuration, type AnyDuration} from 'date-vir';
 import {type GitDiffStatus} from '../../diff-api.js';
 import {diffMemory} from '../../util/diff-memory.js';
 import {
-    allSelectValues,
+    collectSelectedFilePaths,
     filterStatusByPath,
     findFileValueAtOffset,
     findSelected,
     findSelectValueForPath,
+    findSelectValueRange,
     nextSideValue,
     reselectValue,
     retainAvailableMarks,
@@ -277,13 +278,17 @@ export function createDiffPaneController({
                 });
                 return;
             }
-            const nextStatus = state.pendingMoves.length
-                ? withFilesMoved(
-                      statusRead.status,
-                      state.pendingMoves.flatMap((move) => {
+            const [firstMove] = state.pendingMoves;
+            const pendingTargets =
+                state.pendingMoves.length > 1
+                    ? state.pendingMoves.flatMap((move) => {
                           return move.folder === folder ? move.targets : [];
-                      }),
-                  )
+                      })
+                    : firstMove?.folder === folder
+                      ? firstMove.targets
+                      : undefined;
+            const nextStatus = pendingTargets?.length
+                ? withFilesMoved(statusRead.status, pendingTargets)
                 : statusRead.status;
             /** Stacked rows use a fresh file object to reread content even when line counts match. */
             const shownStatus =
@@ -332,9 +337,6 @@ export function createDiffPaneController({
         }
 
         async function refreshReviewDetails() {
-            if (!inputs.enableComments) {
-                return;
-            }
             const [
                 reviewComments,
                 fileExplanations,
@@ -361,10 +363,14 @@ export function createDiffPaneController({
             });
         }
 
-        await Promise.all([
-            refreshFiles(),
-            refreshReviewDetails(),
-        ]);
+        if (inputs.enableComments) {
+            await Promise.all([
+                refreshFiles(),
+                refreshReviewDetails(),
+            ]);
+        } else {
+            await refreshFiles();
+        }
     }
 
     /**
@@ -502,27 +508,22 @@ export function createDiffPaneController({
              * Only rows the search left on screen, so a range never marks a file the user can't
              * see.
              */
-            const values = allSelectValues(
-                filterStatusByPath({
+            const markedValues = findSelectValueRange({
+                status: filterStatusByPath({
                     status: state.status,
                     query: state.fileSearch,
                 }),
-            );
-            const clickedIndex = values.indexOf(value);
-            if (clickedIndex < 0) {
+                value,
+                anchorValue: state.selectionAnchor ?? state.selectedValue,
+            });
+            if (!markedValues) {
                 return;
             }
-            const anchorIndex = values.indexOf(state.selectionAnchor ?? state.selectedValue ?? '');
-            /**
-             * Shift dragging out a range leaves the anchor where it was, so widening and narrowing
-             * the range walks from the same end each time.
-             */
-            const from = anchorIndex < 0 ? clickedIndex : Math.min(anchorIndex, clickedIndex);
-            const to = anchorIndex < 0 ? clickedIndex : Math.max(anchorIndex, clickedIndex);
             /** Shift click also extends the document's text selection, across whole rows. */
             window.getSelection()?.removeAllRanges();
+            /** Keep the anchor in place so each resize of the range uses the same starting row. */
             updateState({
-                markedValues: values.slice(from, to + 1),
+                markedValues,
             });
         } else if (isToggle) {
             /** The first cmd click marks the open file too, since that is the set on screen. */
@@ -664,7 +665,7 @@ export function createDiffPaneController({
      * both sides is one discard, not two.
      */
     async function onDiscardFiles(targets: ReadonlyArray<SelectedFile>) {
-        const paths = Array.from(new Set(targets.map((target) => target.file.path)));
+        const paths = [...collectSelectedFilePaths(targets)];
         if (!check.isLengthAtLeast(paths, 1) || !window.confirm(toDiscardFilesPrompt(paths))) {
             return;
         }

@@ -1,4 +1,6 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
+import {filterMap} from '@augment-vir/common';
 import {css, html} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 
@@ -51,18 +53,22 @@ export const VirDiffExplanation = defineAppElement<{
         }
     `,
     render({inputs}) {
-        const paragraphs = (inputs.explanation || '')
-            .split(/\n\s*\n/)
-            .map((paragraph) => paragraph.trim())
-            .filter(Boolean);
+        const paragraphs = filterMap(
+            (inputs.explanation || '').split(/\n\s*\n/),
+            (paragraph) => {
+                const text = paragraph.trim();
+                return text
+                    ? html`
+                          <p>${text}</p>
+                      `
+                    : undefined;
+            },
+            check.isDefined,
+        );
         return html`
             <span class="label">AI explanation</span>
             ${paragraphs.length
-                ? paragraphs.map((paragraph) => {
-                      return html`
-                          <p>${paragraph}</p>
-                      `;
-                  })
+                ? paragraphs
                 : html`
                       <span class="missing">None was written for this file.</span>
                   `}

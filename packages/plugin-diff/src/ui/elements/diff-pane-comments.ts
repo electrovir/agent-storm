@@ -1,4 +1,5 @@
 import {type ReviewComment} from '@agent-storm/common';
+import {check} from '@augment-vir/assert';
 import {extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {type DiffPaneContext} from './diff-pane-controller.js';
@@ -10,8 +11,19 @@ const reviewCommentLookups = new WeakMap<
     (path: string | undefined) => ReadonlyArray<ReviewComment>
 >();
 
+function readEmptyReviewComments() {
+    return emptyReviewComments;
+}
+
 export function getReviewCommentLookup(comments: ReadonlyArray<ReviewComment>) {
+    if (!comments.length) {
+        return readEmptyReviewComments;
+    }
     return getOrSetFromMap(reviewCommentLookups, comments, () => {
+        if (check.isLengthExactly(comments, 1)) {
+            const commentPath = comments[0].path;
+            return (path) => (path === commentPath ? comments : emptyReviewComments);
+        }
         const commentsByPath = Map.groupBy(comments, ({path}) => path);
         return (path) => {
             return (

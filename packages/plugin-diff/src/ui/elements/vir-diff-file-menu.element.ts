@@ -1,7 +1,7 @@
 import {splitFilePath, type GitDiffSide} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {colorCss} from '@electrovir/color';
-import {css, defineElementEvent, html, listen} from 'element-vir';
+import {css, defineElementEvent, guard, html, listen} from 'element-vir';
 import {
     LucideChevronDownIcon,
     ViraIcon,
@@ -126,45 +126,58 @@ export const VirDiffFileMenu = defineAppElement<{
         ${fileRowStyles}
     `,
     render({inputs, state, updateState, dispatch, events}) {
-        const selected = findSelected(inputs.status, inputs.selectedValue);
+        const selected = findSelected(inputs.status, inputs.selectedValue)?.file;
         const groups = state.isMenuOpen ? toMenuGroups(inputs.status) : undefined;
         const hasFiles = groups ? groups.length > 0 : hasDiffFiles(inputs.status);
 
-        const triggerTemplate = html`
-            <button
-                type="button"
-                class="file-trigger"
-                slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
-                ${tooltip(selected?.file.path || 'No changes')}
-                ?disabled=${!hasFiles}
-            >
-                ${selected
-                    ? html`
-                          <img class="file-icon" src=${toFileIconUrl(selected.file.path)} alt="" />
-                          <span class="trigger-name">
-                              ${splitFilePath(selected.file.path).name}
-                          </span>
-                          <span
-                              class="badge"
-                              style=${css`
-                                  color: ${changeBadgeColors[selected.file.change]};
+        const triggerTemplate = guard(
+            [
+                selected?.path,
+                selected?.change,
+                hasFiles,
+            ],
+            () => {
+                return html`
+                    <button
+                        type="button"
+                        class="file-trigger"
+                        slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
+                        ${tooltip(selected?.path || 'No changes')}
+                        ?disabled=${!hasFiles}
+                    >
+                        ${selected
+                            ? html`
+                                  <img
+                                      class="file-icon"
+                                      src=${toFileIconUrl(selected.path)}
+                                      alt=""
+                                  />
+                                  <span class="trigger-name">
+                                      ${splitFilePath(selected.path).name}
+                                  </span>
+                                  <span
+                                      class="badge"
+                                      style=${css`
+                                          color: ${changeBadgeColors[selected.change]};
+                                      `}
+                                  >
+                                      ${changeBadges[selected.change]}
+                                  </span>
+                              `
+                            : html`
+                                  <span class="trigger-name empty">
+                                      ${hasFiles ? 'Select a file' : 'No changes'}
+                                  </span>
                               `}
-                          >
-                              ${changeBadges[selected.file.change]}
-                          </span>
-                      `
-                    : html`
-                          <span class="trigger-name empty">
-                              ${hasFiles ? 'Select a file' : 'No changes'}
-                          </span>
-                      `}
-                <${ViraIcon.assign({
-                    icon: caretIcon,
-                })}
-                    class="trigger-caret"
-                ></${ViraIcon}>
-            </button>
-        `;
+                        <${ViraIcon.assign({
+                            icon: caretIcon,
+                        })}
+                            class="trigger-caret"
+                        ></${ViraIcon}>
+                    </button>
+                `;
+            },
+        );
 
         const groupsTemplate = groups?.map((group) => {
             return html`

@@ -1,6 +1,8 @@
 // cspell:words prec
 
 import {type ReviewComment} from '@agent-storm/common';
+import {check} from '@augment-vir/assert';
+import {filterMap} from '@augment-vir/common';
 import {Prec, StateEffect, StateField} from '@codemirror/state';
 import {
     Decoration,
@@ -250,20 +252,25 @@ export function reviewCommentExtension({
             }
             const doc = transaction.state.doc;
             return Decoration.set(
-                comments
-                    /** A comment left on a line the file no longer reaches has nowhere to go. */
-                    .filter((comment) => comment.line >= 1 && comment.line <= doc.lines)
-                    .map((comment) => {
-                        return Decoration.widget({
-                            widget: new ReviewCommentWidget(
-                                comment,
-                                onEditComment,
-                                onDeleteComment,
-                            ),
-                            block: true,
-                            side: 1,
-                        }).range(doc.line(comment.line).to);
-                    }),
+                filterMap(
+                    comments,
+                    (comment) => {
+                        /** A comment left on a line the file no longer reaches has nowhere to go. */
+                        if (comment.line >= 1 && comment.line <= doc.lines) {
+                            return Decoration.widget({
+                                widget: new ReviewCommentWidget(
+                                    comment,
+                                    onEditComment,
+                                    onDeleteComment,
+                                ),
+                                block: true,
+                                side: 1,
+                            }).range(doc.line(comment.line).to);
+                        }
+                        return undefined;
+                    },
+                    check.isDefined,
+                ),
                 true,
             );
         },

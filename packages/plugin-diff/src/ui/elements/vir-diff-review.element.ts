@@ -1,7 +1,7 @@
 import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {getOrSetFromMap} from '@augment-vir/common';
-import {css, html, keyed, repeat} from 'element-vir';
+import {getObjectTypedKeys, getOrSetFromMap, pickObjectKeys} from '@augment-vir/common';
+import {css, guard, html, keyed, repeat, type HtmlInterpolation} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
@@ -11,6 +11,39 @@ import {probeScrollJumps} from './diff-scroll-probe.js';
 import {VirDiffReviewFile} from './vir-diff-review-file.element.js';
 
 const fileKeys = new WeakMap<Readonly<GitDiffFile>, string>();
+type ReviewFileInputs = Readonly<typeof VirDiffReviewFile.InputsType>;
+type SharedFileInputs = Omit<
+    ReviewFileInputs,
+    'file' | 'reviewComments' | 'commentingLine' | 'explanation'
+>;
+type ReviewFileBinding = Readonly<{
+    inputs: ReviewFileInputs;
+    binding: HtmlInterpolation;
+}>;
+
+const copiedFileInputKeys = getObjectTypedKeys({
+    folder: true,
+    side: true,
+    baseCommit: true,
+    headCommit: true,
+    hideWhitespace: true,
+    unified: true,
+    collapseUnchanged: true,
+    softWrap: true,
+    isDark: true,
+    isMobile: true,
+    enableComments: true,
+    renderCodeView: true,
+} satisfies Record<keyof Omit<SharedFileInputs, 'scrollRoot' | 'isExplanationShown'>, true>);
+
+const sharedFileInputsByHost = new WeakMap<
+    Element,
+    Readonly<{
+        inputs: SharedFileInputs;
+        scope: string;
+        rowsByFile: WeakMap<Readonly<GitDiffFile>, ReviewFileBinding>;
+    }>
+>();
 
 type PendingStageScroll = Readonly<{
     stagedPath: string;
@@ -18,6 +51,23 @@ type PendingStageScroll = Readonly<{
 }>;
 
 const scheduledStageScrolls = new WeakSet<PendingStageScroll>();
+const stagedFilePresenceByScroll = new WeakMap<
+    PendingStageScroll,
+    Readonly<{files: ReadonlyArray<GitDiffFile>; isPresent: boolean}>
+>();
+
+function isStagedFilePresent(scroll: PendingStageScroll, files: ReadonlyArray<GitDiffFile>) {
+    const cached = stagedFilePresenceByScroll.get(scroll);
+    if (cached?.files === files) {
+        return cached.isPresent;
+    }
+    const isPresent = files.some((file) => file.path === scroll.stagedPath);
+    stagedFilePresenceByScroll.set(scroll, {
+        files,
+        isPresent,
+    });
+    return isPresent;
+}
 
 const explanationHeightProperty =
     VirDiffReviewFile.cssVars['vir-diff-review-file-explanation-max-height'].name.cssText;
@@ -129,7 +179,7 @@ export const VirDiffReview = defineAppElement<{
         if (
             pendingScroll &&
             !scheduledStageScrolls.has(pendingScroll) &&
-            !inputs.files.some((file) => file.path === pendingScroll.stagedPath)
+            !isStagedFilePresent(pendingScroll, inputs.files)
         ) {
             scheduledStageScrolls.add(pendingScroll);
             /** After this render commits, so the staged file's editor is already gone. */
@@ -137,24 +187,22 @@ export const VirDiffReview = defineAppElement<{
                 scheduledStageScrolls.delete(pendingScroll);
                 if (
                     state.pendingScroll !== pendingScroll ||
-                    inputs.files.some((file) => file.path === pendingScroll.stagedPath)
+                    isStagedFilePresent(pendingScroll, inputs.files)
                 ) {
                     return;
                 }
                 updateState({
                     pendingScroll: undefined,
                 });
-                const nextFile = [
-                    ...host.shadowRoot.querySelectorAll(VirDiffReviewFile.tagName),
-                ].find((element) => {
-                    return (
+                for (const element of host.shadowRoot.querySelectorAll(VirDiffReviewFile.tagName)) {
+                    if (
                         element instanceof HTMLElement &&
                         element.dataset.path === pendingScroll.nextPath
-                    );
-                });
-                if (nextFile) {
-                    host.scrollTop +=
-                        nextFile.getBoundingClientRect().top - host.getBoundingClientRect().top;
+                    ) {
+                        host.scrollTop +=
+                            element.getBoundingClientRect().top - host.getBoundingClientRect().top;
+                        break;
+                    }
                 }
             });
         }
@@ -164,53 +212,99 @@ export const VirDiffReview = defineAppElement<{
             `;
         }
         const findFileComments = getReviewCommentLookup(inputs.reviewComments);
-        /** A partially staged file can have a different diff for the same path on each side. */
-        const scope = JSON.stringify([
-            inputs.folder,
-            inputs.side,
-            inputs.baseCommit,
-            inputs.headCommit,
-        ]);
-        const rows = repeat(
-            inputs.files,
-            (file) => {
-                return getOrSetFromMap(fileKeys, file, () => {
-                    return JSON.stringify([
-                        file.path,
-                        file.oldPath,
-                    ]);
-                });
-            },
-            (file) => {
-                return html`
-                    <${VirDiffReviewFile.assign({
-                        folder: inputs.folder,
-                        side: inputs.side,
-                        baseCommit: inputs.baseCommit,
-                        headCommit: inputs.headCommit,
-                        file,
-                        scrollRoot: host,
-                        hideWhitespace: inputs.hideWhitespace,
-                        unified: inputs.unified,
-                        collapseUnchanged: inputs.collapseUnchanged,
-                        softWrap: inputs.softWrap,
-                        isDark: inputs.isDark,
-                        isMobile: inputs.isMobile,
-                        enableComments: inputs.enableComments,
-                        reviewComments: findFileComments(file.path),
-                        commentingLine:
-                            inputs.commentingPath === file.path ? inputs.commentingLine : undefined,
-                        renderCodeView: inputs.renderCodeView,
-                        isExplanationShown: !!inputs.fileExplanations,
-                        explanation: inputs.fileExplanations?.[file.path],
-                    })}
-                        data-path=${file.path}
-                    ></${VirDiffReviewFile}>
-                `;
+        const isExplanationShown = !!inputs.fileExplanations;
+        const cachedSharedFileInputs = sharedFileInputsByHost.get(host);
+        const shared =
+            cachedSharedFileInputs &&
+            cachedSharedFileInputs.inputs.isExplanationShown === isExplanationShown &&
+            copiedFileInputKeys.every((key) => {
+                return cachedSharedFileInputs.inputs[key] === inputs[key];
+            })
+                ? cachedSharedFileInputs
+                : {
+                      inputs: {
+                          ...pickObjectKeys(inputs, copiedFileInputKeys),
+                          scrollRoot: host,
+                          isExplanationShown,
+                      },
+                      rowsByFile: new WeakMap<Readonly<GitDiffFile>, ReviewFileBinding>(),
+                      /**
+                       * A partially staged file can have a different diff for the same path on each
+                       * side.
+                       */
+                      scope: JSON.stringify([
+                          inputs.folder,
+                          inputs.side,
+                          inputs.baseCommit,
+                          inputs.headCommit,
+                      ]),
+                  };
+        if (shared !== cachedSharedFileInputs) {
+            sharedFileInputsByHost.set(host, shared);
+        }
+        const rows = guard(
+            [
+                inputs.files,
+                shared,
+                findFileComments,
+                inputs.commentingPath,
+                inputs.commentingLine,
+                inputs.fileExplanations,
+            ],
+            () => {
+                return keyed(
+                    shared.scope,
+                    repeat(
+                        inputs.files,
+                        (file) => {
+                            return getOrSetFromMap(fileKeys, file, () => {
+                                return JSON.stringify([
+                                    file.path,
+                                    file.oldPath,
+                                ]);
+                            });
+                        },
+                        (file) => {
+                            const reviewComments = findFileComments(file.path);
+                            const commentingLine =
+                                inputs.commentingPath === file.path
+                                    ? inputs.commentingLine
+                                    : undefined;
+                            const explanation = inputs.fileExplanations?.[file.path];
+                            const cached = shared.rowsByFile.get(file);
+                            if (
+                                cached?.inputs.reviewComments === reviewComments &&
+                                cached.inputs.commentingLine === commentingLine &&
+                                cached.inputs.explanation === explanation
+                            ) {
+                                return cached.binding;
+                            }
+                            const rowInputs = {
+                                ...shared.inputs,
+                                file,
+                                reviewComments,
+                                commentingLine,
+                                explanation,
+                            };
+                            const binding = guard([rowInputs], () => {
+                                return html`
+                                    <${VirDiffReviewFile.assign(rowInputs)}
+                                        data-path=${file.path}
+                                    ></${VirDiffReviewFile}>
+                                `;
+                            });
+                            shared.rowsByFile.set(file, {
+                                inputs: rowInputs,
+                                binding,
+                            });
+                            return binding;
+                        },
+                    ),
+                );
             },
         );
         return html`
-            ${keyed(scope, rows)}
+            ${rows}
         `;
     },
 });

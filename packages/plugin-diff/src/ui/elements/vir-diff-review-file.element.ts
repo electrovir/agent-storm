@@ -1,9 +1,23 @@
-import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
+import {GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, getOrSetFromMap, pickObjectKeys} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getOrSetFromMap,
+    mapEnumToObject,
+    pickObjectKeys,
+} from '@augment-vir/common';
 import {type Extension, type Text} from '@codemirror/state';
-import {css, defineElementEvent, guard, html, listen, nothing, onDomCreated} from 'element-vir';
+import {
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    listen,
+    nothing,
+    onDomCreated,
+    type HtmlInterpolation,
+} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type GitDiffFile, type GitDiffFileContents} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
@@ -29,6 +43,25 @@ import {
 import {VirFileComments} from './vir-file-comments.element.js';
 import {toSvgImageContent, VirImageDiff} from './vir-image-diff.element.js';
 
+const headerDependenciesBySide = mapEnumToObject(GitDiffSide, () => {
+    return new WeakMap<
+        Readonly<GitDiffFile>,
+        Array<GitDiffFile[(typeof diffFileHeaderFields)[number]] | GitDiffSide>
+    >();
+});
+
+function getHeaderDependencies(file: Readonly<GitDiffFile>, side: GitDiffSide) {
+    const dependencies = headerDependenciesBySide[side];
+    const cached = dependencies.get(file);
+    if (cached) {
+        return cached;
+    }
+    const values = diffFileHeaderFields.map((field) => file[field]);
+    values.push(side);
+    dependencies.set(file, values);
+    return values;
+}
+
 /** Pixel height of one editor line, for sizing a file before its editor exists. */
 const estimatedLineHeight = 14;
 
@@ -40,6 +73,44 @@ const estimatedContextLines = 8;
  * out past where the reader can scroll to before it loads.
  */
 const maxPlaceholderHeight = 4000;
+
+const loadingNotesByHeight = new Map<number, HtmlInterpolation>();
+
+const svgPreviewsByContent = new WeakMap<
+    Readonly<GitDiffFileContents>,
+    Readonly<{path: string; preview: HtmlInterpolation}>
+>();
+
+function renderSvgPreview(path: string, content: Readonly<GitDiffFileContents>) {
+    const cached = svgPreviewsByContent.get(content);
+    if (cached?.path === path) {
+        return cached.preview;
+    }
+    const svgImageContent = toSvgImageContent({
+        path,
+        content,
+    });
+    const preview = svgImageContent
+        ? guard(
+              [
+                  path,
+                  content,
+              ],
+              () => {
+                  return html`
+                      <${VirImageDiff.assign({
+                          content: svgImageContent,
+                      })}></${VirImageDiff}>
+                  `;
+              },
+          )
+        : nothing;
+    svgPreviewsByContent.set(content, {
+        path,
+        preview,
+    });
+    return preview;
+}
 
 const fileObserversByScrollRoot = new WeakMap<
     Element,
@@ -374,7 +445,8 @@ export const VirDiffReviewFile = defineAppElement<{
         }
 
         const commentsShown =
-            state.rendered?.editor &&
+            state.rendered?.enableComments &&
+            state.rendered.editor &&
             syncDiffEditorComments({
                 rendered: state.rendered,
                 commentingLine: inputs.commentingLine,
@@ -394,34 +466,42 @@ export const VirDiffReviewFile = defineAppElement<{
             if (!inputs.enableComments) {
                 return '';
             }
-            return html`
-                <${VirFileComments.assign({
-                    path: inputs.file.path,
-                    comments: inputs.reviewComments,
-                })}
-                    ${listen(VirFileComments.events.addCommentRequested, (event) => {
-                        dispatch(
-                            new events.addCommentRequested({
-                                detail: event.detail,
-                            }),
-                        );
-                    })}
-                    ${listen(VirFileComments.events.editCommentRequested, (event) => {
-                        dispatch(
-                            new events.editCommentRequested({
-                                detail: event.detail,
-                            }),
-                        );
-                    })}
-                    ${listen(VirFileComments.events.deleteCommentRequested, (event) => {
-                        dispatch(
-                            new events.deleteCommentRequested({
-                                detail: event.detail,
-                            }),
-                        );
-                    })}
-                ></${VirFileComments}>
-            `;
+            return guard(
+                [
+                    inputs.file.path,
+                    inputs.reviewComments,
+                ],
+                () => {
+                    return html`
+                        <${VirFileComments.assign({
+                            path: inputs.file.path,
+                            comments: inputs.reviewComments,
+                        })}
+                            ${listen(VirFileComments.events.addCommentRequested, (event) => {
+                                dispatch(
+                                    new events.addCommentRequested({
+                                        detail: event.detail,
+                                    }),
+                                );
+                            })}
+                            ${listen(VirFileComments.events.editCommentRequested, (event) => {
+                                dispatch(
+                                    new events.editCommentRequested({
+                                        detail: event.detail,
+                                    }),
+                                );
+                            })}
+                            ${listen(VirFileComments.events.deleteCommentRequested, (event) => {
+                                dispatch(
+                                    new events.deleteCommentRequested({
+                                        detail: event.detail,
+                                    }),
+                                );
+                            })}
+                        ></${VirFileComments}>
+                    `;
+                },
+            );
         }
 
         const isDrawn = inputs.renderCodeView
@@ -442,24 +522,30 @@ export const VirDiffReviewFile = defineAppElement<{
                     (file.insertions + file.deletions + estimatedContextLines) *
                         estimatedLineHeight,
                 );
-                return guard([height], () => {
-                    return html`
-                        <div
-                            class="note"
-                            style=${css`
-                                min-height: ${height}px;
-                            `}
-                        >
-                            Loading…
-                        </div>
-                    `;
+                return getOrSetFromMap(loadingNotesByHeight, height, () => {
+                    return guard([height], () => {
+                        return html`
+                            <div
+                                class="note"
+                                style=${css`
+                                    min-height: ${height}px;
+                                `}
+                            >
+                                Loading…
+                            </div>
+                        `;
+                    });
                 });
             } else if (content.isImage) {
                 return html`
                     ${renderFileComments()}
-                    <${VirImageDiff.assign({
-                        content,
-                    })}></${VirImageDiff}>
+                    ${guard([content], () => {
+                        return html`
+                            <${VirImageDiff.assign({
+                                content,
+                            })}></${VirImageDiff}>
+                        `;
+                    })}
                 `;
             } else if (content.tooLargeOrBinary) {
                 return html`
@@ -506,28 +592,22 @@ export const VirDiffReviewFile = defineAppElement<{
 
         return html`
             <div class="file-main">
-                ${guard(
-                    [
-                        ...diffFileHeaderFields.map((field) => file[field]),
-                        inputs.side,
-                    ],
-                    () => {
-                        return html`
-                            <${VirDiffFileHeader.assign({
-                                ...pickObjectKeys(file, diffFileHeaderFields),
-                                side: inputs.side,
+                ${guard(getHeaderDependencies(file, inputs.side), () => {
+                    return html`
+                        <${VirDiffFileHeader.assign({
+                            ...pickObjectKeys(file, diffFileHeaderFields),
+                            side: inputs.side,
+                        })}
+                            ${listen(VirDiffFileHeader.events.stageFile, () => {
+                                dispatch(
+                                    new events.stageFile({
+                                        detail: host.instanceInputs.file,
+                                    }),
+                                );
                             })}
-                                ${listen(VirDiffFileHeader.events.stageFile, () => {
-                                    dispatch(
-                                        new events.stageFile({
-                                            detail: host.instanceInputs.file,
-                                        }),
-                                    );
-                                })}
-                            ></${VirDiffFileHeader}>
-                        `;
-                    },
-                )}
+                        ></${VirDiffFileHeader}>
+                    `;
+                })}
                 ${renderExplanation('inline')} ${renderNote()}
                 ${inputs.renderCodeView && content && isText
                     ? inputs.renderCodeView({
@@ -615,28 +695,7 @@ export const VirDiffReviewFile = defineAppElement<{
                               ></div>
                           `;
                       })}
-                ${isText
-                    ? guard(
-                          [
-                              file.path,
-                              content,
-                          ],
-                          () => {
-                              const svgImageContent = toSvgImageContent({
-                                  path: file.path,
-                                  content,
-                              });
-                              if (!svgImageContent) {
-                                  return nothing;
-                              }
-                              return html`
-                                  <${VirImageDiff.assign({
-                                      content: svgImageContent,
-                                  })}></${VirImageDiff}>
-                              `;
-                          },
-                      )
-                    : nothing}
+                ${isText ? renderSvgPreview(file.path, content) : nothing}
             </div>
             ${renderExplanation('beside')}
         `;

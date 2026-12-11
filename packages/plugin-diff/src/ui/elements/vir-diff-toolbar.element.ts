@@ -162,76 +162,97 @@ export const VirDiffToolbar = defineAppElement<{
             );
         }
 
-        const navigationTemplate = html`
-            <div class="toolbar-group">
-                <${ViraButton.assign({
-                    icon: LucideChevronLeftIcon,
-                    buttonSize,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Plain,
-                    isDisabled: !hasFiles,
-                })}
-                    ${tooltip('Previous file')}
-                    ${listen('click', () => {
-                        dispatch(
-                            new events.fileStep({
-                                detail: -1,
-                            }),
-                        );
-                    })}
-                ></${ViraButton}>
-                <${ViraButton.assign({
-                    icon: LucideChevronRightIcon,
-                    buttonSize,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Plain,
-                    isDisabled: !hasFiles,
-                })}
-                    ${tooltip('Next file')}
-                    ${listen('click', () => {
-                        dispatch(
-                            new events.fileStep({
-                                detail: 1,
-                            }),
-                        );
-                    })}
-                ></${ViraButton}>
-            </div>
-            <div class="toolbar-group">
-                <${ViraButton.assign({
-                    icon: LucideChevronUpIcon,
-                    buttonSize,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Plain,
-                    isDisabled: !inputs.hasChunks,
-                })}
-                    ${tooltip('Previous change')}
-                    ${listen('click', () => {
-                        dispatch(
-                            new events.chunkStep({
-                                detail: -1,
-                            }),
-                        );
-                    })}
-                ></${ViraButton}>
-                <${ViraButton.assign({
-                    icon: LucideChevronDownIcon,
-                    buttonSize,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Plain,
-                    isDisabled: !inputs.hasChunks,
-                })}
-                    ${tooltip('Next change')}
-                    ${listen('click', () => {
-                        dispatch(
-                            new events.chunkStep({
-                                detail: 1,
-                            }),
-                        );
-                    })}
-                ></${ViraButton}>
-            </div>
-        `;
+        const navigationTemplate = guard(
+            [
+                buttonSize,
+                hasFiles,
+                inputs.hasChunks,
+            ],
+            () => {
+                return html`
+                    <div class="toolbar-group">
+                        <${ViraButton.assign({
+                            icon: LucideChevronLeftIcon,
+                            buttonSize,
+                            buttonEmphasis: ViraEmphasis.Subtle,
+                            color: ViraColorVariant.Plain,
+                            isDisabled: !hasFiles,
+                        })}
+                            ${tooltip('Previous file')}
+                            ${listen('click', () => {
+                                if (!hasFiles) {
+                                    return;
+                                }
+                                dispatch(
+                                    new events.fileStep({
+                                        detail: -1,
+                                    }),
+                                );
+                            })}
+                        ></${ViraButton}>
+                        <${ViraButton.assign({
+                            icon: LucideChevronRightIcon,
+                            buttonSize,
+                            buttonEmphasis: ViraEmphasis.Subtle,
+                            color: ViraColorVariant.Plain,
+                            isDisabled: !hasFiles,
+                        })}
+                            ${tooltip('Next file')}
+                            ${listen('click', () => {
+                                if (!hasFiles) {
+                                    return;
+                                }
+                                dispatch(
+                                    new events.fileStep({
+                                        detail: 1,
+                                    }),
+                                );
+                            })}
+                        ></${ViraButton}>
+                    </div>
+                    <div class="toolbar-group">
+                        <${ViraButton.assign({
+                            icon: LucideChevronUpIcon,
+                            buttonSize,
+                            buttonEmphasis: ViraEmphasis.Subtle,
+                            color: ViraColorVariant.Plain,
+                            isDisabled: !inputs.hasChunks,
+                        })}
+                            ${tooltip('Previous change')}
+                            ${listen('click', () => {
+                                if (!inputs.hasChunks) {
+                                    return;
+                                }
+                                dispatch(
+                                    new events.chunkStep({
+                                        detail: -1,
+                                    }),
+                                );
+                            })}
+                        ></${ViraButton}>
+                        <${ViraButton.assign({
+                            icon: LucideChevronDownIcon,
+                            buttonSize,
+                            buttonEmphasis: ViraEmphasis.Subtle,
+                            color: ViraColorVariant.Plain,
+                            isDisabled: !inputs.hasChunks,
+                        })}
+                            ${tooltip('Next change')}
+                            ${listen('click', () => {
+                                if (!inputs.hasChunks) {
+                                    return;
+                                }
+                                dispatch(
+                                    new events.chunkStep({
+                                        detail: 1,
+                                    }),
+                                );
+                            })}
+                        ></${ViraButton}>
+                    </div>
+                `;
+            },
+        );
 
         const settingsTemplate = guard(
             [

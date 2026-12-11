@@ -21,12 +21,13 @@ describe(foldWhitespaceOnlyChanges.name, () => {
             'a\nb\nc',
         );
     });
-    it('keeps the old line count when lines are inserted or deleted', () => {
-        const oldContent = 'a\nb\nc\nd';
-        const folded = foldWhitespaceOnlyChanges({
-            oldContent,
-            newContent: 'a\nx\ny\nd\ne',
-        });
-        assert.isLengthExactly(folded.split('\n'), oldContent.split('\n').length);
+    it('folds aligned whitespace after insertions and deletions while keeping the old lines', () => {
+        assert.strictEquals(
+            foldWhitespaceOnlyChanges({
+                oldContent: 'begin\ndelete me\n  keep A\noriginal text\n  keep B\nend',
+                newContent: 'begin\nkeep A\nreplace text\nadded line\nkeep B\nend',
+            }),
+            'begin\ndelete me\nkeep A\noriginal text\nkeep B\nend',
+        );
     });
 });

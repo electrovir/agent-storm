@@ -91,6 +91,28 @@ describe(filterStatusByPath.name, () => {
             status,
         );
     });
+    it('keeps the same lists while their matches stay the same', () => {
+        const broad = filterStatusByPath({
+            status,
+            query: 'i',
+        });
+        const narrower = filterStatusByPath({
+            status,
+            query: 'first',
+        });
+        assert.strictEquals(narrower?.staged, broad?.staged);
+        assert.deepEquals(
+            narrower?.unstaged.map(({path}) => path),
+            ['first.ts'],
+        );
+        assert.strictEquals(
+            filterStatusByPath({
+                status,
+                query: 'first.ts',
+            }),
+            narrower,
+        );
+    });
 });
 
 describe(findSelected.name, () => {

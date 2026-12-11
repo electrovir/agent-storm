@@ -5,7 +5,7 @@ import {getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
 import {bracketMatching, foldGutter} from '@codemirror/language';
 import {Chunk, MergeView, unifiedMergeView} from '@codemirror/merge';
-import {EditorState, Text, type Extension} from '@codemirror/state';
+import {EditorState, Text, type Extension, type Range} from '@codemirror/state';
 import {
     Decoration,
     EditorView,
@@ -36,6 +36,12 @@ import {traceEditorPasses} from './diff-freeze-trail.js';
  * as a new statement at column zero.
  */
 const hangingIndentColumns = 4;
+const baseExtensionsBySettings = new Map<string, ReadonlyArray<Extension>>();
+type ColorThemeBuilder = (isDark: boolean) => Extension;
+const colorThemesByMode = {
+    light: new Map<ColorThemeBuilder, Extension>(),
+    dark: new Map<ColorThemeBuilder, Extension>(),
+};
 
 /**
  * Shared read-only editor extensions. Deliberately minimal: the point of replacing the embedded VS
@@ -106,48 +112,6 @@ function baseExtensions({isDark, softWrap}: Readonly<{isDark: boolean; softWrap:
  */
 const wholeLineChangedClass = 'agent-storm-whole-line-changed';
 
-/** Start offsets of lines whose non-whitespace text is fully covered on the displayed side. */
-function wholeLineChangedStarts({
-    chunk,
-    text,
-    isOldSide,
-}: Readonly<{chunk: Readonly<Chunk>; text: Text; isOldSide: boolean}>) {
-    const from = isOldSide ? 'fromA' : 'fromB';
-    const to = isOldSide ? 'toA' : 'toB';
-    const base = chunk[from];
-    const end = chunk[to];
-    /** The chunk covers no lines on this side: a pure insertion has nothing in A, and vice versa. */
-    if (base >= end) {
-        return [];
-    }
-    /** `toA`/`toB` land one past the last line's break, which already belongs to the next line. */
-    const firstLineNumber = text.lineAt(Math.min(base, text.length)).number;
-    const lastLineNumber = text.lineAt(Math.min(Math.max(base, end - 1), text.length)).number;
-    const changes = chunk.changes.values();
-    let change = changes.next().value;
-    const starts: number[] = [];
-    for (let lineNumber = firstLineNumber; lineNumber <= lastLineNumber && change; lineNumber++) {
-        const line = text.line(lineNumber);
-        const firstCharacter = line.to - line.text.trimStart().length - base;
-        const afterLastCharacter = line.from + line.text.trimEnd().length - base;
-        if (firstCharacter >= afterLastCharacter) {
-            continue;
-        }
-
-        let covered = firstCharacter;
-        /** Changes are ordered. Keep the last covering change in case it spans the next line. */
-        while (change && change[from] <= covered) {
-            covered = Math.max(covered, change[to]);
-            if (covered >= afterLastCharacter) {
-                starts.push(line.from);
-                break;
-            }
-            change = changes.next().value;
-        }
-    }
-    return starts;
-}
-
 /**
  * Read off the chunks rather than off the rendered spans, which is the only version of this that
  * holds: CodeMirror rebuilds a line's DOM whenever the highlighter catches up or the viewport
@@ -162,23 +126,49 @@ function wholeLineChangedExtension({
     text: Text;
     isOldSide: boolean;
 }>) {
+    const from = isOldSide ? 'fromA' : 'fromB';
+    const to = isOldSide ? 'toA' : 'toB';
     const lineDecoration = Decoration.line({
         class: wholeLineChangedClass,
     });
-    return EditorView.decorations.of(
-        Decoration.set(
-            chunks
-                .flatMap((chunk) => {
-                    return wholeLineChangedStarts({
-                        chunk,
-                        text,
-                        isOldSide,
-                    });
-                })
-                .map((from) => lineDecoration.range(from)),
-            true,
-        ),
-    );
+    const ranges: Range<Decoration>[] = [];
+    chunks.forEach((chunk) => {
+        const base = chunk[from];
+        const end = chunk[to];
+        /** A pure insertion has nothing in A, and a pure deletion has nothing in B. */
+        if (base >= end) {
+            return;
+        }
+        /** `toA`/`toB` land one past the last line's break, which already belongs to the next line. */
+        const firstLineNumber = text.lineAt(Math.min(base, text.length)).number;
+        const lastLineNumber = text.lineAt(Math.min(Math.max(base, end - 1), text.length)).number;
+        const changes = chunk.changes.values();
+        let change = changes.next().value;
+        for (
+            let lineNumber = firstLineNumber;
+            lineNumber <= lastLineNumber && change;
+            lineNumber++
+        ) {
+            const line = text.line(lineNumber);
+            const firstCharacter = line.to - line.text.trimStart().length - base;
+            const afterLastCharacter = line.from + line.text.trimEnd().length - base;
+            if (firstCharacter >= afterLastCharacter) {
+                continue;
+            }
+
+            let covered = firstCharacter;
+            /** Changes are ordered. Keep the last covering change in case it spans the next line. */
+            while (change && change[from] <= covered) {
+                covered = Math.max(covered, change[to]);
+                if (covered >= afterLastCharacter) {
+                    ranges.push(lineDecoration.range(line.from));
+                    break;
+                }
+                change = changes.next().value;
+            }
+        }
+    });
+    return EditorView.decorations.of(Decoration.set(ranges, true));
 }
 
 /**
@@ -206,16 +196,18 @@ function deletedLineFlattenExtension() {
                 view.requestMeasure({
                     key: this,
                     read: () => {
-                        return Array.from(
-                            view.contentDOM.querySelectorAll('.cm-deletedChunk > .cm-deletedLine'),
-                        )
-                            .filter((line) => !this.measuredDeletedLines.has(line))
-                            .map((line) => {
-                                return {
+                        const lines: {line: Element; isWhole: boolean}[] = [];
+                        for (const line of view.contentDOM.querySelectorAll(
+                            '.cm-deletedChunk > .cm-deletedLine',
+                        )) {
+                            if (!this.measuredDeletedLines.has(line)) {
+                                lines.push({
                                     line,
                                     isWhole: isFullyDeletedLine(line),
-                                };
-                            });
+                                });
+                            }
+                        }
+                        return lines;
                     },
                     write: (lines) => {
                         lines.forEach(({line, isWhole}) => {
@@ -230,6 +222,7 @@ function deletedLineFlattenExtension() {
 }
 
 function isFullyDeletedLine(line: Element) {
+    let hasDeletion = false;
     const walker = line.ownerDocument.createTreeWalker(
         line,
         NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION,
@@ -237,6 +230,7 @@ function isFullyDeletedLine(line: Element) {
             acceptNode(node) {
                 if (node instanceof Element) {
                     if (node.classList.contains('cm-deletedText')) {
+                        hasDeletion = true;
                         return NodeFilter.FILTER_REJECT;
                     }
                 } else if (node.textContent?.trim()) {
@@ -246,7 +240,7 @@ function isFullyDeletedLine(line: Element) {
             },
         },
     );
-    return line.querySelector('.cm-deletedText') != undefined && !walker.nextNode();
+    return !walker.nextNode() && hasDeletion;
 }
 
 /**
@@ -319,6 +313,8 @@ function unifiedColorTheme(isDark: boolean) {
     });
 }
 
+type DiffGeometryChangeListener = (view: EditorView, chunks: ReadonlyArray<Chunk>) => void;
+
 /**
  * Build the diff editor into `parent`. Side-by-side uses a real {@link MergeView}; the inline layout
  * uses {@link unifiedMergeView}, a single editor with the old lines interleaved, because two
@@ -374,9 +370,20 @@ function mountDiffEditor({
      * Fired whenever the new side's layout changes — a resize, a width drag, anything that re-wraps
      * lines. The ruler's marks are pixel positions, so they go stale exactly when this fires.
      */
-    onGeometryChange?: ((view: EditorView) => void) | undefined;
+    onGeometryChange?: DiffGeometryChangeListener | undefined;
 }>) {
     traceEditorPasses();
+    const sharedExtensions = getOrSetFromMap(
+        baseExtensionsBySettings,
+        `${isDark}:${softWrap}`,
+        () => {
+            return baseExtensions({
+                isDark,
+                softWrap,
+            });
+        },
+    );
+    const colorThemes = colorThemesByMode[isDark ? 'dark' : 'light'];
     const reviewComments = commentHandlers
         ? reviewCommentExtension({
               isDark,
@@ -384,11 +391,13 @@ function mountDiffEditor({
               ...commentHandlers,
           })
         : [];
-    const geometryListener = EditorView.updateListener.of((update) => {
-        if (update.geometryChanged) {
-            onGeometryChange?.(update.view);
-        }
-    });
+    const geometryListener = onGeometryChange
+        ? EditorView.updateListener.of((update) => {
+              if (update.geometryChanged) {
+                  onGeometryChange(update.view, chunks);
+              }
+          })
+        : [];
 
     if (unified) {
         const view = new EditorView({
@@ -396,12 +405,11 @@ function mountDiffEditor({
             root,
             doc: newContent,
             extensions: [
-                ...baseExtensions({
-                    isDark,
-                    softWrap,
-                }),
+                ...sharedExtensions,
                 ...syntaxExtensions,
-                unifiedColorTheme(isDark),
+                getOrSetFromMap(colorThemes, unifiedColorTheme, () => {
+                    return unifiedColorTheme(isDark);
+                }),
                 wholeLineChangedExtension({
                     chunks,
                     text: newText,
@@ -432,12 +440,11 @@ function mountDiffEditor({
         a: {
             doc: oldContent,
             extensions: [
-                ...baseExtensions({
-                    isDark,
-                    softWrap,
-                }),
+                ...sharedExtensions,
                 ...syntaxExtensions,
-                deletionColorTheme(isDark),
+                getOrSetFromMap(colorThemes, deletionColorTheme, () => {
+                    return deletionColorTheme(isDark);
+                }),
                 wholeLineChangedExtension({
                     chunks,
                     text: oldText,
@@ -449,12 +456,11 @@ function mountDiffEditor({
         b: {
             doc: newContent,
             extensions: [
-                ...baseExtensions({
-                    isDark,
-                    softWrap,
-                }),
+                ...sharedExtensions,
                 ...syntaxExtensions,
-                insertionColorTheme(isDark),
+                getOrSetFromMap(colorThemes, insertionColorTheme, () => {
+                    return insertionColorTheme(isDark);
+                }),
                 wholeLineChangedExtension({
                     chunks,
                     text: newText,
@@ -496,6 +502,19 @@ export type DiffEditorDisplay = Readonly<{
     syntaxExtensions: ReadonlyArray<Extension>;
     enableComments: boolean;
 }>;
+
+const diffEditorDisplayKeys = getObjectTypedKeys({
+    fileKey: true,
+    oldContent: true,
+    newContent: true,
+    unified: true,
+    collapseUnchanged: true,
+    softWrap: true,
+    isDark: true,
+    isMobile: true,
+    syntaxExtensions: true,
+    enableComments: true,
+} satisfies Record<keyof DiffEditorDisplay, true>);
 
 /**
  * {@link DiffCommentHandlers} that dispatch the comment events every element hosting a diff editor
@@ -555,9 +574,11 @@ export type RenderedDiff = DiffEditorDisplay &
         newText: Text;
         /** Undefined when `skipEmptyDiff` left a diff with no changes unmounted. */
         editor: ReturnType<typeof mountDiffEditor> | undefined;
-        /** The comments the editor was last handed, serialized, so an unchanged poll is inert. */
-        shownCommentsKey: string | undefined;
+        /** The editor's current comment list, serialized. */
+        shownCommentsKey: string;
     }>;
+
+const emptyReviewCommentsKey = '[]';
 
 /**
  * Mounts the diff editor into `parent` in place of whatever is there, unless `rendered` already
@@ -584,9 +605,9 @@ export function remountChangedDiffEditor({
     /** Called only when mounting an editor with comments enabled. */
     createCommentHandlers: () => DiffCommentHandlers;
     /** The chunks index the text shown by this editor. */
-    onGeometryChange?: ((view: EditorView, chunks: ReadonlyArray<Chunk>) => void) | undefined;
+    onGeometryChange?: DiffGeometryChangeListener | undefined;
 }>) {
-    if (rendered && getObjectTypedKeys(display).every((key) => rendered[key] === display[key])) {
+    if (rendered && diffEditorDisplayKeys.every((key) => rendered[key] === display[key])) {
         return undefined;
     }
     const oldText =
@@ -612,7 +633,7 @@ export function remountChangedDiffEditor({
         chunks,
         oldText,
         newText,
-        shownCommentsKey: undefined,
+        shownCommentsKey: emptyReviewCommentsKey,
         editor:
             skipEmptyDiff && !chunks.length
                 ? undefined
@@ -631,14 +652,25 @@ export function remountChangedDiffEditor({
                       isDark: display.isDark,
                       isMobile: display.isMobile,
                       commentHandlers: display.enableComments ? createCommentHandlers() : undefined,
-                      onGeometryChange(view) {
-                          onGeometryChange?.(view, chunks);
-                      },
+                      onGeometryChange,
                   }),
     };
 }
 
 const commentKeysByList = new WeakMap<ReadonlyArray<ReviewComment>, string>();
+
+function readReviewCommentsKey(comments: ReadonlyArray<ReviewComment>) {
+    if (!comments.length) {
+        return emptyReviewCommentsKey;
+    }
+    const cached = commentKeysByList.get(comments);
+    if (cached != undefined) {
+        return cached;
+    }
+    const key = JSON.stringify(comments);
+    commentKeysByList.set(comments, key);
+    return key;
+}
 
 /**
  * Highlights the line the comment composer is writing about and draws `comments` under their lines,
@@ -664,9 +696,7 @@ export function syncDiffEditorComments({
             effects: setCommentingLineEffect.of(commentingLine),
         });
     }
-    const commentsKey = getOrSetFromMap(commentKeysByList, comments, () => {
-        return JSON.stringify(comments);
-    });
+    const commentsKey = readReviewCommentsKey(comments);
     if (rendered.shownCommentsKey === commentsKey) {
         return undefined;
     }

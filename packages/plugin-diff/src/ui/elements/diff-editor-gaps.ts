@@ -1,7 +1,12 @@
-import {check} from '@augment-vir/assert';
-import {createArray} from '@augment-vir/common';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {getChunks, mergeViewSiblings} from '@codemirror/merge';
-import {StateEffect, StateField, type EditorState} from '@codemirror/state';
+import {
+    RangeSetBuilder,
+    StateEffect,
+    StateField,
+    type EditorState,
+    type Extension,
+} from '@codemirror/state';
 import {Decoration, EditorView, WidgetType, type DecorationSet} from '@codemirror/view';
 import {
     LucideArrowsFromAxisDashedHorizontalIcon,
@@ -9,7 +14,6 @@ import {
     LucideChevronUpIcon,
     ViraColorVariant,
     createSizedIcon,
-    type ViraIconSvg,
 } from 'vira';
 import {editorSurfaceColors} from './diff-editor-colors.js';
 import {buildWidgetButton} from './diff-editor-widgets.js';
@@ -61,32 +65,32 @@ const collapsedGapsField = StateField.define<{
         };
     },
     update(collapsed, transaction) {
-        const requests = transaction.effects.filter((effect) => effect.is(expandGapEffect));
         /**
          * `MergeView` adds its chunks in a configuration step after the editor state is created, so
          * the first build here finds none.
          */
         const chunksChanged =
             getChunks(transaction.state)?.chunks !== getChunks(transaction.startState)?.chunks;
-        if (!requests.length && !chunksChanged) {
+        const expansions = transaction.effects.reduce((latest, effect) => {
+            if (!effect.is(expandGapEffect)) {
+                return latest;
+            }
+            const {value} = effect;
+            const current = latest[value.gapIndex] ?? {
+                below: 0,
+                above: 0,
+            };
+            return {
+                ...latest,
+                [value.gapIndex]: {
+                    ...current,
+                    [value.edge]: current[value.edge] + value.lineCount,
+                },
+            };
+        }, collapsed.expansions);
+        if (expansions === collapsed.expansions && !chunksChanged) {
             return collapsed;
         }
-        const expansions = requests.reduce<Readonly<Record<number, Readonly<GapExpansion>>>>(
-            (latest, {value}) => {
-                const current = latest[value.gapIndex] ?? {
-                    below: 0,
-                    above: 0,
-                };
-                return {
-                    ...latest,
-                    [value.gapIndex]: {
-                        ...current,
-                        [value.edge]: current[value.edge] + value.lineCount,
-                    },
-                };
-            },
-            collapsed.expansions,
-        );
         return {
             expansions,
             decorations: buildCollapsedGaps(transaction.state, expansions),
@@ -108,7 +112,8 @@ function buildCollapsedGaps(
     const isOldSide = merge.side === 'a';
     const doc = state.doc;
     /** Line math matches CodeMirror's own `collapseUnchanged`, so the runs land where its did. */
-    const ranges = createArray(merge.chunks.length + 1, (gapIndex) => {
+    const ranges = new RangeSetBuilder<Decoration>();
+    for (let gapIndex = 0; gapIndex <= merge.chunks.length; gapIndex++) {
         const previous = merge.chunks[gapIndex - 1];
         const next = merge.chunks[gapIndex];
         const firstLine = previous
@@ -119,24 +124,28 @@ function buildCollapsedGaps(
             ? doc.lineAt(isOldSide ? next.fromA : next.fromB).number - 1 - collapseMargin
             : doc.lines;
         if (lastLine - firstLine + 1 < collapseMinLines) {
-            return undefined;
+            continue;
         }
         const from = firstLine + (expansions[gapIndex]?.below ?? 0);
         const to = lastLine - (expansions[gapIndex]?.above ?? 0);
         if (to < from) {
-            return undefined;
+            continue;
         }
-        return Decoration.replace({
-            widget: new CollapsedGapWidget({
-                gapIndex,
-                hiddenLines: to - from + 1,
-                hasPrevious: !!previous,
-                hasNext: !!next,
+        ranges.add(
+            doc.line(from).from,
+            doc.line(to).to,
+            Decoration.replace({
+                widget: new CollapsedGapWidget({
+                    gapIndex,
+                    hiddenLines: to - from + 1,
+                    hasPrevious: !!previous,
+                    hasNext: !!next,
+                }),
+                block: true,
             }),
-            block: true,
-        }).range(doc.line(from).from, doc.line(to).to);
-    });
-    return Decoration.set(ranges.filter(check.isTruthy));
+        );
+    }
+    return ranges.finish();
 }
 
 /** A side-by-side diff expands the same run on both sides, so its rows stay aligned. */
@@ -180,76 +189,66 @@ class CollapsedGapWidget extends WidgetType {
 
     public override toDOM(view: EditorView): HTMLElement {
         const hiddenLines = this.gap.hiddenLines;
-        const buttons: ReadonlyArray<
-            | false
-            | {
-                  icon: ViraIconSvg;
-                  label: string;
-                  edge: keyof GapExpansion;
-                  lineCount: number;
-              }
-        > =
-            hiddenLines <= expandStep
-                ? [
-                      {
-                          icon: expandAllIcon,
-                          label: `Show ${hiddenLines} hidden lines`,
-                          edge: this.gap.hasNext ? 'above' : 'below',
-                          lineCount: hiddenLines,
-                      },
-                  ]
-                : [
-                      this.gap.hasPrevious && {
-                          icon: expandDownIcon,
-                          label: `Show ${expandStep} more lines below`,
-                          edge: 'below',
-                          lineCount: expandStep,
-                      },
-                      this.gap.hasNext && {
-                          icon: expandUpIcon,
-                          label: `Show ${expandStep} more lines above`,
-                          edge: 'above',
-                          lineCount: expandStep,
-                      },
-                  ];
+        const canExpandAll = hiddenLines <= expandStep;
+        const lineCount = canExpandAll ? hiddenLines : expandStep;
         const wrapper = document.createElement('div');
         wrapper.className = 'agent-storm-collapsed-lines';
         const label = document.createElement('span');
         label.textContent = `${hiddenLines} unchanged lines`;
-        wrapper.append(
-            ...buttons.filter(check.isTruthy).map((button) => {
-                return buildWidgetButton({
-                    label: button.label,
-                    icon: button.icon,
-                    color: ViraColorVariant.Plain,
-                    onClick: () => {
-                        expandGap(view, {
-                            gapIndex: this.gap.gapIndex,
-                            edge: button.edge,
-                            lineCount: button.lineCount,
-                        });
-                    },
-                });
-            }),
-            label,
-        );
+
+        const buildButton = (edge: keyof GapExpansion) => {
+            return buildWidgetButton({
+                label: canExpandAll
+                    ? `Show ${lineCount} hidden lines`
+                    : `Show ${lineCount} more lines ${edge}`,
+                icon: canExpandAll
+                    ? expandAllIcon
+                    : edge === 'above'
+                      ? expandUpIcon
+                      : expandDownIcon,
+                color: ViraColorVariant.Plain,
+                onClick: () => {
+                    expandGap(view, {
+                        gapIndex: this.gap.gapIndex,
+                        edge,
+                        lineCount,
+                    });
+                },
+            });
+        };
+        const buttons: HTMLElement[] = [];
+        if (canExpandAll) {
+            buttons.push(buildButton(this.gap.hasNext ? 'above' : 'below'));
+        } else {
+            if (this.gap.hasPrevious) {
+                buttons.push(buildButton('below'));
+            }
+            if (this.gap.hasNext) {
+                buttons.push(buildButton('above'));
+            }
+        }
+        wrapper.append(...buttons, label);
         return wrapper;
     }
 }
 
+const collapsedGapsExtensionsByTheme = new Map<boolean, ReadonlyArray<Extension>>();
+
 export function collapsedGapsExtension(isDark: boolean) {
-    return [
-        collapsedGapsField,
-        EditorView.theme({
-            '.agent-storm-collapsed-lines': {
-                display: 'flex',
-                alignItems: 'center',
-                gap: '2px',
-                padding: '0 8px',
-                background: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.04)',
-                color: editorSurfaceColors(isDark).lineNumber,
-                fontFamily: 'system-ui, sans-serif',
-            },
-        }),
-    ];
+    return getOrSetFromMap(collapsedGapsExtensionsByTheme, isDark, () => {
+        return [
+            collapsedGapsField,
+            EditorView.theme({
+                '.agent-storm-collapsed-lines': {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '2px',
+                    padding: '0 8px',
+                    background: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.04)',
+                    color: editorSurfaceColors(isDark).lineNumber,
+                    fontFamily: 'system-ui, sans-serif',
+                },
+            }),
+        ];
+    });
 }

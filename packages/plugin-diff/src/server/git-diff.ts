@@ -8,12 +8,13 @@ import {
     maxDiffImageBytes,
     type PluginCallRequest,
 } from '@agent-storm/common';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     awaitedForEach,
     ensureError,
     extractErrorMessage,
     extractExtension,
+    filterMap,
     retry,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
@@ -241,62 +242,58 @@ async function readChangedEntries({folder, side}: Readonly<{folder: string; side
     return changedEntries;
 }
 
+type NumstatCountsByPath = Map<
+    GitDiffStatus['staged'][number]['path'],
+    Pick<GitDiffStatus['staged'][number], 'insertions' | 'deletions'>
+>;
+
 /** Renames put the old and new paths after an empty path in the numstat record. */
-function parseNumstatRecord(record: string, readRecord: ReturnType<typeof createNulRecordReader>) {
+function addNumstatRecord(
+    record: string,
+    readRecord: ReturnType<typeof createNulRecordReader>,
+    counts: NumstatCountsByPath,
+) {
     const insertionsEnd = record.indexOf('\t');
     const deletionsEnd = record.indexOf('\t', insertionsEnd + 1);
     if (deletionsEnd < 0) {
-        return undefined;
+        return;
     }
     const pathInRecord = record.slice(deletionsEnd + 1);
     if (!pathInRecord) {
         readRecord();
     }
     const path = pathInRecord || readRecord();
-    return path
-        ? ([
-              path,
-              {
-                  /** A binary file's numstat counts are both `-`. */
-                  insertions: Number(record.slice(0, insertionsEnd)) || 0,
-                  deletions: Number(record.slice(insertionsEnd + 1, deletionsEnd)) || 0,
-              },
-          ] as const)
-        : undefined;
+    if (path) {
+        counts.set(path, {
+            /** A binary file's numstat counts are both `-`. */
+            insertions: Number(record.slice(0, insertionsEnd)) || 0,
+            deletions: Number(record.slice(insertionsEnd + 1, deletionsEnd)) || 0,
+        });
+    }
 }
 
-function* parseNumstat(raw: string) {
+function parseNumstat(raw: string) {
+    const counts: NumstatCountsByPath = new Map();
     const readRecord = createNulRecordReader(raw);
     for (let record = readRecord(); record != undefined; record = readRecord()) {
-        const count = parseNumstatRecord(record, readRecord);
-        if (count) {
-            yield count;
-        }
+        addNumstatRecord(record, readRecord, counts);
     }
+    return counts;
+}
+
+enum StagedNumstatRenameMode {
+    None = '--no-renames',
+    Renames = '--find-renames',
+    Copies = '--find-copies',
 }
 
 async function readStagedNumstat({
     folder,
-    entries,
-}: Readonly<{folder: string; entries: ReadonlyArray<StatusEntry>}>) {
-    let renameMode = '--no-renames';
-    /**
-     * One pass over a possibly huge status that stops at the first copy, with no intermediate
-     * arrays.
-     */
-    for (const entry of entries) {
-        if (entry.oldPath == undefined) {
-            continue;
-        }
-        if (entry.stagedChange === GitFileChange.Added) {
-            renameMode = '--find-copies';
-            break;
-        }
-        renameMode = '--find-renames';
-    }
+    renameMode,
+}: Readonly<{folder: string; renameMode: StagedNumstatRenameMode}>) {
     /** Status can override the rename limit that diff would otherwise use. */
     const renameLimit =
-        renameMode === '--no-renames'
+        renameMode === StagedNumstatRenameMode.None
             ? undefined
             : (
                   await runGitText(folder, [
@@ -323,7 +320,23 @@ async function readStagedNumstat({
 }
 
 export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
-    const entries = [...(await readStatusEntries(folder))];
+    const entries: StatusEntry[] = [];
+    let stagedRenameMode: StagedNumstatRenameMode | undefined;
+    let hasTrackedUnstagedChanges = false;
+    /** One pass over a possibly huge status, with no intermediate array per derived value. */
+    for (const entry of await readStatusEntries(folder)) {
+        entries.push(entry);
+        if (stagedRenameMode !== StagedNumstatRenameMode.Copies && entry.oldPath != undefined) {
+            stagedRenameMode =
+                entry.stagedChange === GitFileChange.Added
+                    ? StagedNumstatRenameMode.Copies
+                    : StagedNumstatRenameMode.Renames;
+        } else if (stagedRenameMode == undefined && entry.stagedChange != undefined) {
+            stagedRenameMode = StagedNumstatRenameMode.None;
+        }
+        hasTrackedUnstagedChanges ||=
+            entry.unstagedChange != undefined && entry.unstagedChange !== GitFileChange.Untracked;
+    }
     if (!entries.length) {
         return {
             staged: [],
@@ -331,36 +344,32 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
             pullRequest: [],
         };
     }
-    const hasStagedFiles = entries.some(({stagedChange}) => stagedChange != undefined);
-
+    /** Git compares against an empty tree before the first commit when no commit is supplied. */
+    const stagedNumstatRead = stagedRenameMode
+        ? readStagedNumstat({
+              folder,
+              renameMode: stagedRenameMode,
+          })
+        : undefined;
+    const unstagedNumstatRead = hasTrackedUnstagedChanges
+        ? runGitText(folder, [
+              'diff',
+              '--numstat',
+              '-z',
+              '--no-renames',
+              '--',
+          ])
+        : undefined;
     const [
         stagedNumstatRaw,
         unstagedNumstatRaw,
     ] = await Promise.all([
-        /** Git compares against an empty tree before the first commit when no commit is supplied. */
-        hasStagedFiles
-            ? readStagedNumstat({
-                  folder,
-                  entries,
-              })
-            : undefined,
-        entries.some(({unstagedChange}) => {
-            return unstagedChange != undefined && unstagedChange !== GitFileChange.Untracked;
-        })
-            ? runGitText(folder, [
-                  'diff',
-                  '--numstat',
-                  '-z',
-                  '--no-renames',
-                  '--',
-              ])
-            : undefined,
+        stagedNumstatRead,
+        unstagedNumstatRead,
     ]);
 
-    const stagedCounts = stagedNumstatRaw ? new Map(parseNumstat(stagedNumstatRaw)) : undefined;
-    const unstagedCounts = unstagedNumstatRaw
-        ? new Map(parseNumstat(unstagedNumstatRaw))
-        : undefined;
+    const stagedCounts = stagedNumstatRaw ? parseNumstat(stagedNumstatRaw) : undefined;
+    const unstagedCounts = unstagedNumstatRaw ? parseNumstat(unstagedNumstatRaw) : undefined;
     const noLineCounts = {
         insertions: 0,
         deletions: 0,
@@ -368,11 +377,10 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
     const staged: GitDiffStatus['staged'] = [];
     const unstaged: GitDiffStatus['unstaged'] = [];
     entries.forEach((entry) => {
-        const stagedChange = hasStagedFiles && entry.stagedChange;
-        if (stagedChange) {
+        if (entry.stagedChange) {
             staged.push({
                 path: entry.path,
-                change: stagedChange,
+                change: entry.stagedChange,
                 oldPath: entry.oldPath,
                 ...(stagedCounts?.get(entry.path) ?? noLineCounts),
             });
@@ -397,13 +405,10 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
 function parsePullRequestDiff(raw: string) {
     const readRecord = createNulRecordReader(raw);
     const files: Omit<GitDiffStatus['pullRequest'][number], 'insertions' | 'deletions'>[] = [];
-    const counts = new Map<string, NonNullable<ReturnType<typeof parseNumstatRecord>>[1]>();
+    const counts: NumstatCountsByPath = new Map();
     for (let record = readRecord(); record != undefined; record = readRecord()) {
         if (/^[0-9-]/.test(record)) {
-            const count = parseNumstatRecord(record, readRecord);
-            if (count) {
-                counts.set(...count);
-            }
+            addNumstatRecord(record, readRecord, counts);
             continue;
         }
         /** A raw header ends with the same letter and score that `--name-status` emits. */
@@ -670,7 +675,9 @@ async function assertUntrackedPath({
 }
 
 function looksBinary(contents: Readonly<Buffer>): boolean {
-    return contents.subarray(0, binarySniffBytes).includes(0);
+    return (
+        contents.byteLength <= binarySniffBytes ? contents : contents.subarray(0, binarySniffBytes)
+    ).includes(0);
 }
 
 class GitBlobReadLimitError extends Error {
@@ -1162,7 +1169,8 @@ async function readBatchRestorePaths({
     folder,
     paths,
 }: Readonly<{folder: string; paths: ReadonlyArray<string>}>) {
-    const remainingPaths = new Set(paths.map((path) => resolve(folder, path)));
+    const resolvedPaths = paths.map((path) => resolve(folder, path));
+    const remainingPaths = new Set(resolvedPaths);
     const restorePathsByPath = new Map<string, string[]>();
     const entries = await readStatusEntries(folder, GitDiffSide.Staged);
     for (const entry of entries) {
@@ -1178,7 +1186,9 @@ async function readBatchRestorePaths({
             break;
         }
     }
-    return paths.flatMap((path) => restorePathsByPath.get(resolve(folder, path)) ?? [path]);
+    return resolvedPaths.flatMap((path, index) => {
+        return restorePathsByPath.get(path) ?? [assertWrap.isDefined(paths[index])];
+    });
 }
 
 async function moveIndexPaths({
@@ -1231,9 +1241,11 @@ export async function setFilesStaged({
     folder,
     targets,
 }: Readonly<PluginCallRequest<typeof diffApi, 'stageFiles'>>) {
-    const batchStarts = targets.flatMap(({side}, index) => {
-        return index === 0 || targets[index - 1]?.side !== side ? [index] : [];
-    });
+    const batchStarts = filterMap(
+        targets,
+        ({side}, index) => (index === 0 || targets[index - 1]?.side !== side ? index : undefined),
+        check.isDefined,
+    );
     await awaitedForEach(batchStarts, async (start, batchIndex) => {
         const target = assertWrap.isDefined(targets[start]);
         const end = batchStarts[batchIndex + 1] ?? targets.length;
@@ -1548,9 +1560,8 @@ function toLines(content: string): {lines: string[]; endsWithNewline: boolean} {
         };
     }
     const endsWithNewline = content.endsWith('\n');
-    const lines = content.split('\n');
     return {
-        lines: endsWithNewline ? lines.slice(0, -1) : lines,
+        lines: (endsWithNewline ? content.slice(0, -1) : content).split('\n'),
         endsWithNewline,
     };
 }

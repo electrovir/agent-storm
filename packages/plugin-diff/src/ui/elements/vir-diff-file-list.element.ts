@@ -1,6 +1,14 @@
 import {GitDiffSide} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
+import {
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    listen,
+    nothing,
+    type HtmlInterpolation,
+} from 'element-vir';
 import {ViraInput, tooltip, viraThemeByKeys} from 'vira';
 import {type GitDiffStatus} from '../../diff-api.js';
 import {diffMemory, diffSidebarWidth} from '../../util/diff-memory.js';
@@ -179,18 +187,33 @@ export const VirDiffFileList = defineAppElement<{
             if (!isSideShown[side]) {
                 return nothing;
             }
-            return html`
-                <${VirDiffFileSection.assign({
-                    side,
-                    status: inputs.status,
-                    selectedValue: inputs.selectedValue,
-                    markedValues: inputs.markedValues,
-                    reviewSide: inputs.reviewSide,
-                    isBusy: inputs.isBusy,
-                    isFileSearchActive: !!inputs.searchQuery,
-                    isCollapsed: inputs.collapsedSides[side],
-                })}></${VirDiffFileSection}>
-            `;
+            const isFileSearchActive = !!inputs.searchQuery;
+            const isCollapsed = inputs.collapsedSides[side];
+            return guard(
+                [
+                    inputs.status,
+                    inputs.selectedValue,
+                    inputs.markedValues,
+                    inputs.reviewSide,
+                    inputs.isBusy,
+                    isFileSearchActive,
+                    isCollapsed,
+                ],
+                () => {
+                    return html`
+                        <${VirDiffFileSection.assign({
+                            side,
+                            status: inputs.status,
+                            selectedValue: inputs.selectedValue,
+                            markedValues: inputs.markedValues,
+                            reviewSide: inputs.reviewSide,
+                            isBusy: inputs.isBusy,
+                            isFileSearchActive,
+                            isCollapsed,
+                        })}></${VirDiffFileSection}>
+                    `;
+                },
+            );
         }
 
         return html`

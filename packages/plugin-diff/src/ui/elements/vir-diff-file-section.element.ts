@@ -23,7 +23,6 @@ import {
     createSizedIcon,
     tooltip,
     viraThemeByKeys,
-    type ViraIconSvg,
 } from 'vira';
 import {type GitDiffStatus} from '../../diff-api.js';
 import {
@@ -43,16 +42,27 @@ import {
 } from './diff-file-row.js';
 import {stageActionLabels} from './vir-diff-file-header.element.js';
 
-const revertIcon = createSizedIcon(LucideUndo2Icon, 14);
-const caretIcon = createSizedIcon(LucideChevronRightIcon, 14);
+const revertIconBinding = ViraIcon.assign({
+    icon: createSizedIcon(LucideUndo2Icon, 14),
+});
+const caretIconBinding = ViraIcon.assign({
+    icon: createSizedIcon(LucideChevronRightIcon, 14),
+});
+const reviewIconBinding = ViraIcon.assign({
+    icon: reviewIcon,
+});
 const markedValueSets = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
 
 /** Direction the row's stage button moves the file, matching {@link stageActionLabels}. */
-const stageActionIcons: Readonly<Record<GitDiffSide, ViraIconSvg | undefined>> = {
-    [GitDiffSide.Staged]: createSizedIcon(LucideMinusIcon, 14),
-    [GitDiffSide.Unstaged]: createSizedIcon(LucidePlusIcon, 14),
+const stageActionIconBindings = {
+    [GitDiffSide.Staged]: ViraIcon.assign({
+        icon: createSizedIcon(LucideMinusIcon, 14),
+    }),
+    [GitDiffSide.Unstaged]: ViraIcon.assign({
+        icon: createSizedIcon(LucidePlusIcon, 14),
+    }),
     [GitDiffSide.PullRequest]: undefined,
-};
+} satisfies Readonly<Record<GitDiffSide, ReturnType<typeof ViraIcon.assign> | undefined>>;
 
 /**
  * One side's collapsible group in the diff pane's file list: the side's bulk buttons in its header,
@@ -279,9 +289,7 @@ export const VirDiffFileSection = defineAppElement<{
                             );
                         })}
                     >
-                        <${ViraIcon.assign({
-                            icon: revertIcon,
-                        })}></${ViraIcon}>
+                        <${revertIconBinding}></${ViraIcon}>
                     </button>
                     <button
                         type="button"
@@ -297,9 +305,7 @@ export const VirDiffFileSection = defineAppElement<{
                             );
                         })}
                     >
-                        <${ViraIcon.assign({
-                            icon: stageActionIcons[GitDiffSide.Unstaged],
-                        })}></${ViraIcon}>
+                        <${stageActionIconBindings[GitDiffSide.Unstaged]}></${ViraIcon}>
                     </button>
                 `;
             },
@@ -319,9 +325,7 @@ export const VirDiffFileSection = defineAppElement<{
                             );
                         })}
                     >
-                        <${ViraIcon.assign({
-                            icon: stageActionIcons[GitDiffSide.Staged],
-                        })}></${ViraIcon}>
+                        <${stageActionIconBindings[GitDiffSide.Staged]}></${ViraIcon}>
                     </button>
                 `;
             },
@@ -340,36 +344,38 @@ export const VirDiffFileSection = defineAppElement<{
                 isDiscardDisabled,
             ],
             () => {
-                const stageIcon = stageActionIcons[inputs.side];
+                const side = inputs.side;
+                const stageIconBinding = stageActionIconBindings[side];
                 const markedValues = getOrSetFromMap(markedValueSets, inputs.markedValues, () => {
                     return new Set(inputs.markedValues);
                 });
-                const markedTargets = stageIcon
+                const markedTargets = stageIconBinding
                     ? findSelectedFiles(inputs.status, inputs.markedValues)
-                    : [];
+                    : undefined;
                 return files.map((file) => {
-                    const value = toSelectValue(inputs.side, file.path);
+                    const value = toSelectValue(side, file.path);
                     const isMarked = markedValues.has(value);
                     const isSelected = value === inputs.selectedValue;
-                    const markedRowTargets = isMarked && stageIcon ? markedTargets : undefined;
+                    const markedRowTargets = isMarked ? markedTargets : undefined;
 
                     function renderRow() {
+                        const markedTargetCount = markedRowTargets?.length ?? 0;
                         /**
                          * Files a row's action button applies to: the whole marked set when that
                          * row is part of it, and otherwise just that row. Clicking a button on an
                          * unmarked row is how the user acts on one file without having to clear the
                          * marks first.
                          */
-                        const rowTargets =
-                            markedRowTargets ??
-                            (stageIcon
-                                ? [
-                                      {
-                                          side: inputs.side,
-                                          file,
-                                      },
-                                  ]
-                                : markedTargets);
+                        function readRowTargets() {
+                            return (
+                                markedRowTargets ?? [
+                                    {
+                                        side,
+                                        file,
+                                    },
+                                ]
+                            );
+                        }
                         /**
                          * The badge sits after the row actions, outside the open button, so it
                          * opens too.
@@ -399,50 +405,46 @@ export const VirDiffFileSection = defineAppElement<{
                                 >
                                     ${fileRowContents(file)}
                                 </button>
-                                ${stageIcon
+                                ${stageIconBinding
                                     ? html`
                                           <div class="row-actions">
                                               <button
                                                   type="button"
                                                   class="row-action"
                                                   ${tooltip(
-                                                      rowTargets.length > 1
-                                                          ? `Discard all changes to the ${rowTargets.length} selected files`
+                                                      markedTargetCount > 1
+                                                          ? `Discard all changes to the ${markedTargetCount} selected files`
                                                           : 'Discard all changes to this file',
                                                   )}
-                                                  ?data-hidden=${!canDiscardSide[inputs.side]}
+                                                  ?data-hidden=${!canDiscardSide[side]}
                                                   ?disabled=${isDiscardDisabled}
                                                   ${listen('click', () => {
                                                       dispatch(
                                                           new events.filesDiscard({
-                                                              detail: rowTargets,
+                                                              detail: readRowTargets(),
                                                           }),
                                                       );
                                                   })}
                                               >
-                                                  <${ViraIcon.assign({
-                                                      icon: revertIcon,
-                                                  })}></${ViraIcon}>
+                                                  <${revertIconBinding}></${ViraIcon}>
                                               </button>
                                               <button
                                                   type="button"
                                                   class="row-action"
                                                   ${tooltip(
-                                                      rowTargets.length > 1
-                                                          ? `${stageActionLabels[inputs.side]} the ${rowTargets.length} selected files`
-                                                          : stageActionLabels[inputs.side],
+                                                      markedTargetCount > 1
+                                                          ? `${stageActionLabels[side]} the ${markedTargetCount} selected files`
+                                                          : stageActionLabels[side],
                                                   )}
                                                   ${listen('click', () => {
                                                       dispatch(
                                                           new events.filesStage({
-                                                              detail: rowTargets,
+                                                              detail: readRowTargets(),
                                                           }),
                                                       );
                                                   })}
                                               >
-                                                  <${ViraIcon.assign({
-                                                      icon: stageIcon,
-                                                  })}></${ViraIcon}>
+                                                  <${stageIconBinding}></${ViraIcon}>
                                               </button>
                                           </div>
                                       `
@@ -457,7 +459,7 @@ export const VirDiffFileSection = defineAppElement<{
                     return guard(
                         [
                             file,
-                            inputs.side,
+                            side,
                             isSelected,
                             isMarked,
                             markedRowTargets,
@@ -489,9 +491,7 @@ export const VirDiffFileSection = defineAppElement<{
                     slot=${ViraCollapsibleWrapper.slotNames['vira-collapsible-wrapper-header']}
                 >
                     <span class="caret ${inputs.isCollapsed ? '' : 'expanded'}">
-                        <${ViraIcon.assign({
-                            icon: caretIcon,
-                        })}></${ViraIcon}>
+                        <${caretIconBinding}></${ViraIcon}>
                     </span>
                     <span class="sidebar-header-label">
                         ${sideLabels[inputs.side]} (${files.length})
@@ -518,9 +518,7 @@ export const VirDiffFileSection = defineAppElement<{
                                 );
                             })}
                         >
-                            <${ViraIcon.assign({
-                                icon: reviewIcon,
-                            })}></${ViraIcon}>
+                            <${reviewIconBinding}></${ViraIcon}>
                         </button>
                         ${sideHeaderActions[inputs.side]()}
                     </div>

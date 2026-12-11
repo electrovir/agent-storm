@@ -48,10 +48,7 @@ export const canDiscardSide: Readonly<Record<GitDiffSide, boolean>> = {
 const selectValueSeparator = '\0';
 
 export function toSelectValue(side: GitDiffSide, path: string) {
-    return [
-        side,
-        path,
-    ].join(selectValueSeparator);
+    return `${side}${selectValueSeparator}${path}`;
 }
 
 /** The reverse of {@link toSelectValue}. `side` is undefined when the value names no known side. */
@@ -130,16 +127,21 @@ function cacheLatestByStatus<Key, Result>(
     };
 }
 
-const findSelectedCached = cacheLatestByStatus((status, value: string) => {
+function findSelectedInStatus(status: Readonly<GitDiffStatus>, value: string) {
     const {side, path} = extractSelectValue(value);
-    const file = side && status[statusFilesKeys[side]].find((entry) => entry.path === path);
+    const file =
+        side &&
+        path != undefined &&
+        status[statusFilesKeys[side]].find((entry) => entry.path === path);
     return side && file
         ? {
               side,
               file,
           }
         : undefined;
-});
+}
+
+const findSelectedCached = cacheLatestByStatus(findSelectedInStatus);
 
 export function findSelected(
     status: Readonly<GitDiffStatus> | undefined,
@@ -149,22 +151,34 @@ export function findSelected(
 }
 
 const findSelectedFilesCached = cacheLatestByStatus((status, values: ReadonlyArray<string>) => {
+    if (check.isLengthExactly(values, 1)) {
+        const [value] = values;
+        const selected = value && findSelectedInStatus(status, value);
+        return selected ? [selected] : [];
+    }
+    const pathsBySide = new Map<GitDiffSide, Set<string>>();
     const selections = filterMap(
         values,
         (value) => {
             const {side, path} = extractSelectValue(value);
-            return side && path != undefined
-                ? {
-                      side,
-                      path,
-                  }
-                : undefined;
+            if (!side || path == undefined) {
+                return undefined;
+            }
+            const paths = pathsBySide.get(side);
+            if (paths) {
+                paths.add(path);
+            } else {
+                pathsBySide.set(side, new Set<string>().add(path));
+            }
+            return {
+                side,
+                path,
+            };
         },
         check.isDefined,
     );
     const filesBySide = new Map<GitDiffSide, ReadonlyMap<string, GitDiffFile>>();
-    Map.groupBy(selections, ({side}) => side).forEach((sideSelections, side) => {
-        const remainingPaths = new Set(sideSelections.map(({path}) => path));
+    pathsBySide.forEach((remainingPaths, side) => {
         const matchedFiles = new Map<string, GitDiffFile>();
         status[statusFilesKeys[side]].some((file) => {
             if (remainingPaths.delete(file.path)) {
@@ -197,6 +211,13 @@ export function findSelectedFiles(
     return status && values.length ? findSelectedFilesCached(status, values) : [];
 }
 
+export function collectSelectedFilePaths(selectedFiles: ReadonlyArray<SelectedFile>) {
+    return selectedFiles.reduce(
+        (paths, {file}) => paths.add(file.path),
+        new Set<GitDiffFile['path']>(),
+    );
+}
+
 function applyMovesToSide({
     files,
     outgoing,
@@ -206,8 +227,8 @@ function applyMovesToSide({
     outgoing: ReadonlyArray<SelectedFile>;
     incoming: ReadonlyArray<SelectedFile>;
 }>) {
-    const outgoingPaths = new Set(outgoing.map(({file}) => file.path));
-    const pathsToAppend = new Set(incoming.map(({file}) => file.path));
+    const outgoingPaths = collectSelectedFilePaths(outgoing);
+    const pathsToAppend = collectSelectedFilePaths(incoming);
     /**
      * Drops moved-out rows and notes which incoming rows are already present in one pass, instead
      * of also building a set of every remaining path.
@@ -260,18 +281,45 @@ export function withFilesMoved(
     };
 }
 
+const lowerPathsByFile = new WeakMap<Readonly<GitDiffFile>, string>();
+
 const filterStatusByLowerQuery = cacheLatestByStatus<string, GitDiffStatus>(
     (status, lowerQuery, previous) => {
         const candidates = previous && lowerQuery.includes(previous.key) ? previous.result : status;
         function isMatch(file: Readonly<GitDiffFile>) {
-            return file.path.toLowerCase().includes(lowerQuery);
+            const cachedPath = lowerPathsByFile.get(file);
+            if (cachedPath != undefined) {
+                return cachedPath.includes(lowerQuery);
+            }
+            const lowerPath = file.path.toLowerCase();
+            lowerPathsByFile.set(file, lowerPath);
+            return lowerPath.includes(lowerQuery);
         }
-        return {
-            ...status,
-            staged: candidates.staged.filter(isMatch),
-            unstaged: candidates.unstaged.filter(isMatch),
-            pullRequest: candidates.pullRequest.filter(isMatch),
-        };
+        function filterFiles(files: ReadonlyArray<GitDiffFile>) {
+            const firstExcluded = files.findIndex((file) => !isMatch(file));
+            if (firstExcluded === -1) {
+                return undefined;
+            }
+            const matches = files.slice(0, firstExcluded);
+            for (let index = firstExcluded + 1; index < files.length; index++) {
+                const file = files[index];
+                if (file && isMatch(file)) {
+                    matches.push(file);
+                }
+            }
+            return matches;
+        }
+        const staged = filterFiles(candidates.staged);
+        const unstaged = filterFiles(candidates.unstaged);
+        const pullRequest = filterFiles(candidates.pullRequest);
+        return staged || unstaged || pullRequest
+            ? {
+                  ...status,
+                  staged: staged ?? candidates.staged,
+                  unstaged: unstaged ?? candidates.unstaged,
+                  pullRequest: pullRequest ?? candidates.pullRequest,
+              }
+            : candidates;
     },
 );
 
@@ -288,12 +336,20 @@ export function filterStatusByPath({
 }
 
 const selectValuesByStatus = new WeakMap<Readonly<GitDiffStatus>, ReadonlyArray<string>>();
+const selectValueSetsByList = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
 
 function readSelectValues(status: Readonly<GitDiffStatus>) {
     return getOrSetFromMap(selectValuesByStatus, status, () => {
-        return toMenuGroups(status).flatMap(({side, files}) => {
-            return files.map((file) => toSelectValue(side, file.path));
-        });
+        const values: string[] = [];
+        for (const [
+            side,
+            filesKey,
+        ] of statusFileEntries) {
+            status[filesKey].forEach(({path}) => {
+                values.push(toSelectValue(side, path));
+            });
+        }
+        return values;
     });
 }
 
@@ -309,10 +365,21 @@ export function retainAvailableMarks({
     if (!markedValues.length || retainedMarksByStatus.get(status) === markedValues) {
         return markedValues;
     }
-    const availableValues = readSelectValues(status);
-    const availableSet = markedValues.length > 1 ? new Set(availableValues) : undefined;
+    const availableValues = markedValues.length > 1 ? readSelectValues(status) : undefined;
+    const availableSet = availableValues
+        ? getOrSetFromMap(selectValueSetsByList, availableValues, () => new Set(availableValues))
+        : undefined;
     function isAvailable(value: string) {
-        return availableSet?.has(value) ?? availableValues.includes(value);
+        if (availableSet) {
+            return availableSet.has(value);
+        }
+        const {side, path} = extractSelectValue(value);
+        return (
+            side != undefined &&
+            path != undefined &&
+            toSelectValue(side, path) === value &&
+            status[statusFilesKeys[side]].some((file) => file.path === path)
+        );
     }
     const retainedMarks = markedValues.every(isAvailable)
         ? markedValues
@@ -324,6 +391,35 @@ export function retainAvailableMarks({
 /** Flat, ordered list of every file across both sides — the order the file-jump buttons walk. */
 export function allSelectValues(status: Readonly<GitDiffStatus> | undefined) {
     return status ? readSelectValues(status).slice() : [];
+}
+
+/** The inclusive range in display order. A missing anchor limits it to the clicked file. */
+export function findSelectValueRange({
+    status,
+    value,
+    anchorValue,
+}: Readonly<{
+    status: Readonly<GitDiffStatus> | undefined;
+    value: string;
+    anchorValue: string | undefined;
+}>) {
+    if (!status) {
+        return undefined;
+    } else if (!anchorValue || anchorValue === value) {
+        const selected = findSelected(status, value);
+        return selected && toSelectValue(selected.side, selected.file.path) === value
+            ? [value]
+            : undefined;
+    }
+    const values = readSelectValues(status);
+    const index = values.indexOf(value);
+    if (index < 0) {
+        return undefined;
+    }
+    const anchorIndex = values.indexOf(anchorValue);
+    return anchorIndex < 0
+        ? [value]
+        : values.slice(Math.min(anchorIndex, index), Math.max(anchorIndex, index) + 1);
 }
 
 export function findFileValueAtOffset({
@@ -343,6 +439,26 @@ export function findFileValueAtOffset({
     return values[Math.min(values.length - 1, Math.max(0, currentIndex + offset))];
 }
 
+function findSelectValueInMenuOrder({
+    status,
+    path,
+    missingSide,
+}: Readonly<{
+    status: Readonly<GitDiffStatus>;
+    path: GitDiffFile['path'];
+    missingSide: GitDiffSide | undefined;
+}>) {
+    for (const [
+        side,
+        filesKey,
+    ] of statusFileEntries) {
+        if (side !== missingSide && status[filesKey].some((file) => file.path === path)) {
+            return toSelectValue(side, path);
+        }
+    }
+    return undefined;
+}
+
 export function findSelectValueForPath({
     status,
     path,
@@ -352,10 +468,22 @@ export function findSelectValueForPath({
     path: GitDiffFile['path'];
     preferredValue: string | undefined;
 }>) {
-    const values = toMenuGroups(status).flatMap(({side, files}) => {
-        return files.some((file) => file.path === path) ? [toSelectValue(side, path)] : [];
+    if (!status) {
+        return undefined;
+    }
+    const side = preferredValue ? extractSelectValue(preferredValue).side : undefined;
+    const preferredSide = side && toSelectValue(side, path) === preferredValue ? side : undefined;
+    if (
+        preferredSide &&
+        status[statusFilesKeys[preferredSide]].some((file) => file.path === path)
+    ) {
+        return preferredValue;
+    }
+    return findSelectValueInMenuOrder({
+        status,
+        path,
+        missingSide: preferredSide,
     });
-    return values.find((value) => value === preferredValue) || values[0];
 }
 
 /**
@@ -374,20 +502,29 @@ export function reselectValue(
         if (selected && toSelectValue(selected.side, selected.file.path) === previousValue) {
             return previousValue;
         }
-        const {path} = extractSelectValue(previousValue);
+        const {side, path} = extractSelectValue(previousValue);
         const movedValue =
             path == undefined
                 ? undefined
-                : findSelectValueForPath({
+                : findSelectValueInMenuOrder({
                       status,
                       path,
-                      preferredValue: undefined,
+                      missingSide: selected ? undefined : side,
                   });
         if (movedValue) {
             return movedValue;
         }
     }
-    return readSelectValues(status)[0];
+    for (const [
+        side,
+        filesKey,
+    ] of statusFileEntries) {
+        const first = status[filesKey][0];
+        if (first) {
+            return toSelectValue(side, first.path);
+        }
+    }
+    return undefined;
 }
 
 /**

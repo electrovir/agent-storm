@@ -1,7 +1,7 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractExtension, getEnumValues, getOrSetFromMap} from '@augment-vir/common';
-import {css, html, listen, nothing} from 'element-vir';
+import {css, guard, html, listen, nothing} from 'element-vir';
 import {ViraDropdown, ViraSlider, viraThemeByKeys} from 'vira';
 import {type GitDiffFileContents} from '../../diff-api.js';
 import {diffMemory, ImageDiffMode} from '../../util/diff-memory.js';
@@ -18,6 +18,23 @@ const needsBothImages: Readonly<Record<ImageDiffMode, boolean>> = {
     [ImageDiffMode.Swipe]: true,
     [ImageDiffMode.OnionSkin]: true,
 };
+
+const afterLayerStyles = {
+    /** The after image covers the stack from the left edge up to the swipe line. */
+    [ImageDiffMode.Swipe](position) {
+        return css`
+            clip-path: inset(0 ${100 - position}% 0 0);
+        `;
+    },
+    [ImageDiffMode.OnionSkin](position) {
+        return css`
+            opacity: ${position / 100};
+        `;
+    },
+} satisfies Record<
+    Exclude<ImageDiffMode, ImageDiffMode.TwoUp>,
+    (position: number) => ReturnType<typeof css>
+>;
 
 const svgImageContents = new WeakMap<Readonly<GitDiffFileContents>, GitDiffFileContents>();
 
@@ -274,29 +291,37 @@ export const VirImageDiff = defineAppElement<{
         const mode =
             hasBothImages || !needsBothImages[state.mode] ? state.mode : ImageDiffMode.TwoUp;
 
-        const modeBarTemplate = html`
-            <div class="mode-bar">
-                <${ViraDropdown.assign({
-                    options: getEnumValues(ImageDiffMode).map((option) => {
-                        return {
-                            value: option,
-                            label: imageDiffModeLabels[option],
-                            disabled: needsBothImages[option] && !hasBothImages,
-                        };
-                    }),
-                    selected: [
-                        mode,
-                    ],
-                })}
-                    ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
-                        const chosen = event.detail[0];
-                        if (check.isEnumValue(chosen, ImageDiffMode)) {
-                            diffMemory.imageDiffMode.write(chosen);
-                        }
-                    })}
-                ></${ViraDropdown}>
-            </div>
-        `;
+        const modeBarTemplate = guard(
+            [
+                mode,
+                hasBothImages,
+            ],
+            () => {
+                return html`
+                    <div class="mode-bar">
+                        <${ViraDropdown.assign({
+                            options: getEnumValues(ImageDiffMode).map((option) => {
+                                return {
+                                    value: option,
+                                    label: imageDiffModeLabels[option],
+                                    disabled: needsBothImages[option] && !hasBothImages,
+                                };
+                            }),
+                            selected: [
+                                mode,
+                            ],
+                        })}
+                            ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                                const chosen = event.detail[0];
+                                if (check.isEnumValue(chosen, ImageDiffMode)) {
+                                    diffMemory.imageDiffMode.write(chosen);
+                                }
+                            })}
+                        ></${ViraDropdown}>
+                    </div>
+                `;
+            },
+        );
 
         if (mode === ImageDiffMode.TwoUp || !oldImage || !newImage) {
             const sides = [
@@ -336,17 +361,6 @@ export const VirImageDiff = defineAppElement<{
             `;
         }
 
-        const afterLayerStyles: Readonly<Record<ImageDiffMode, ReturnType<typeof css>>> = {
-            [ImageDiffMode.TwoUp]: css``,
-            /** The after image covers the stack from the left edge up to the swipe line. */
-            [ImageDiffMode.Swipe]: css`
-                clip-path: inset(0 ${100 - state.position}% 0 0);
-            `,
-            [ImageDiffMode.OnionSkin]: css`
-                opacity: ${state.position / 100};
-            `,
-        };
-
         return html`
             <div class="image-diff">
                 ${modeBarTemplate}
@@ -356,7 +370,7 @@ export const VirImageDiff = defineAppElement<{
                             <div class="layer">
                                 <img src=${oldImage} alt="Before" />
                             </div>
-                            <div class="layer" style=${afterLayerStyles[mode]}>
+                            <div class="layer" style=${afterLayerStyles[mode](state.position)}>
                                 <img src=${newImage} alt="After" />
                             </div>
                             ${mode === ImageDiffMode.Swipe

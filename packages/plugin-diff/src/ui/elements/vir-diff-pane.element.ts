@@ -404,32 +404,32 @@ export const VirDiffPane = defineAppElement<{
               `
             : nothing;
 
-        const wholeFileTemplate =
-            selected && content && (content.tooLargeOrBinary || content.isImage)
-                ? html`
-                      <${VirDiffWholeFile.assign({
-                          path: selected.file.path,
-                          content,
-                          enableComments: !!inputs.enableComments,
-                          comments: getReviewCommentLookup(state.reviewComments)(
-                              selected.file.path,
-                          ),
-                      })}
-                          ${listen(VirDiffWholeFile.events.showAnyway, async () => {
-                              await controller.showLargeDiffAnyway();
-                          })}
-                          ${listen(VirFileComments.events.addCommentRequested, (event) => {
-                              comments.openCommentDraft(event.detail);
-                          })}
-                          ${listen(VirFileComments.events.editCommentRequested, (event) => {
-                              comments.openEditCommentDraft(event.detail);
-                          })}
-                          ${listen(VirFileComments.events.deleteCommentRequested, async (event) => {
-                              await comments.onDeleteComment(event.detail);
-                          })}
-                      ></${VirDiffWholeFile}>
-                  `
-                : nothing;
+        function renderWholeFile(path: string) {
+            if (!content || !(content.tooLargeOrBinary || content.isImage)) {
+                return nothing;
+            }
+            return html`
+                <${VirDiffWholeFile.assign({
+                    path,
+                    content,
+                    enableComments: !!inputs.enableComments,
+                    comments: getReviewCommentLookup(state.reviewComments)(path),
+                })}
+                    ${listen(VirDiffWholeFile.events.showAnyway, async () => {
+                        await controller.showLargeDiffAnyway();
+                    })}
+                    ${listen(VirFileComments.events.addCommentRequested, (event) => {
+                        comments.openCommentDraft(event.detail);
+                    })}
+                    ${listen(VirFileComments.events.editCommentRequested, (event) => {
+                        comments.openEditCommentDraft(event.detail);
+                    })}
+                    ${listen(VirFileComments.events.deleteCommentRequested, async (event) => {
+                        await comments.onDeleteComment(event.detail);
+                    })}
+                ></${VirDiffWholeFile}>
+            `;
+        }
 
         const mainTemplate = state.reviewSide
             ? reviewTemplate
@@ -439,7 +439,7 @@ export const VirDiffPane = defineAppElement<{
                 `
               : hasFiles
                 ? selected
-                    ? wholeFileTemplate
+                    ? renderWholeFile(selected.file.path)
                     : html`
                           <div class="placeholder">Select a file to see its diff.</div>
                       `

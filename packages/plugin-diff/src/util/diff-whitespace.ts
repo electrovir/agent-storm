@@ -25,37 +25,43 @@ export function foldWhitespaceOnlyChanges({
         return line.replace(/\s+/g, '');
     }
     const normalizedOldLines = oldLines.map(normalize);
-    const normalizedNewLines = newLines.map(normalize);
-    if (
-        normalizedOldLines.length === normalizedNewLines.length &&
-        normalizedOldLines.every((line, index) => line === normalizedNewLines[index])
-    ) {
+    let isWhitespaceOnly = oldLines.length === newLines.length;
+    const normalizedNewLines = newLines.map((line, index) => {
+        const normalizedOldLine = normalizedOldLines[index];
+        if (line === oldLines[index] && normalizedOldLine != undefined) {
+            return normalizedOldLine;
+        }
+        const normalizedNewLine = normalize(line);
+        isWhitespaceOnly &&= normalizedNewLine === normalizedOldLine;
+        return normalizedNewLine;
+    });
+    if (isWhitespaceOnly) {
         return newContent;
     }
     const changes = diffLines({
         aLines: normalizedOldLines,
         bLines: normalizedNewLines,
     });
+    let didFoldWhitespace = false;
     /**
      * The diff reports what changed, so the aligned-and-equal runs are the gaps between its
      * changes, plus the tail after the last one.
      */
-    return [
-        ...changes,
-        undefined,
-    ]
-        .flatMap((change, index) => {
-            const previous = changes[index - 1];
-            const fromA = previous?.toA ?? 0;
-            const fromB = previous?.toB ?? 0;
-            const alignedLines = newLines.slice(
-                fromB,
-                fromB + ((change?.fromA ?? oldLines.length) - fromA),
-            );
-            return [
-                ...alignedLines,
-                ...oldLines.slice(fromA + alignedLines.length, change?.toA ?? oldLines.length),
-            ];
-        })
-        .join('\n');
+    for (let changeIndex = 0; changeIndex <= changes.length; changeIndex++) {
+        const previous = changes[changeIndex - 1];
+        const start = previous?.toA ?? 0;
+        const newStart = previous?.toB ?? 0;
+        const end = changes[changeIndex]?.fromA ?? oldLines.length;
+        for (let lineIndex = start; lineIndex < end; lineIndex++) {
+            const newLine = newLines[newStart + (lineIndex - start)];
+            if (newLine == undefined) {
+                break;
+            }
+            if (oldLines[lineIndex] !== newLine) {
+                oldLines[lineIndex] = newLine;
+                didFoldWhitespace = true;
+            }
+        }
+    }
+    return didFoldWhitespace ? oldLines.join('\n') : oldContent;
 }

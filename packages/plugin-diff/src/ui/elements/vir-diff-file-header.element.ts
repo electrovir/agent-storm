@@ -17,7 +17,10 @@ import {
 import {type GitDiffFile} from '../../diff-api.js';
 import {toFileIconUrl} from '../../util/file-icon.js';
 
-const openFileIcon = createSizedIcon(LucideFileIcon, 16);
+const openFileIcon = ViraIcon.assign({
+    icon: createSizedIcon(LucideFileIcon, 16),
+});
+const openFileTooltip = tooltip('Open in Files tab');
 
 export const diffFileHeaderFields = [
     'path',
@@ -178,7 +181,7 @@ export const VirDiffFileHeader = defineAppElement<
                                   <button
                                       type="button"
                                       class="open-file"
-                                      ${tooltip('Open in Files tab')}
+                                      ${openFileTooltip}
                                       ${listen('click', () => {
                                           dispatch(
                                               new events.openFile({
@@ -188,11 +191,7 @@ export const VirDiffFileHeader = defineAppElement<
                                       })}
                                   >
                                       ${fileIconTemplate}
-                                      <${ViraIcon.assign({
-                                          icon: openFileIcon,
-                                      })}
-                                          class="open-file-icon"
-                                      ></${ViraIcon}>
+                                      <${openFileIcon} class="open-file-icon"></${ViraIcon}>
                                   </button>
                               `}
                         <span class="file-path" ?data-deleted=${isDeleted} ${tooltip(inputs.path)}>

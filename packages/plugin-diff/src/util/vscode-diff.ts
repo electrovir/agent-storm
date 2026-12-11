@@ -35,19 +35,10 @@ function computeChanges({
  * Line-level differences between two already-split files, as 0-based half-open ranges.
  *
  * The result is the same shape CodeMirror's own `diff` returns, but over lines instead of
- * characters, which is what a caller comparing whole lines actually wants.
+ * characters. The diff engine receives the caller's scratch line arrays directly.
  */
-export function diffLines({
-    aLines,
-    bLines,
-}: Readonly<{
-    aLines: ReadonlyArray<string>;
-    bLines: ReadonlyArray<string>;
-}>): LineDiffRange[] {
-    return computeChanges({
-        aLines: [...aLines],
-        bLines: [...bLines],
-    }).map((change) => {
+export function diffLines(lines: Readonly<{aLines: string[]; bLines: string[]}>): LineDiffRange[] {
+    return computeChanges(lines).map((change) => {
         return {
             fromA: change.original.startLineNumber - 1,
             toA: change.original.endLineNumberExclusive - 1,
