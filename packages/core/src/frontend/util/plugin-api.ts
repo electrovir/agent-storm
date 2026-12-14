@@ -264,6 +264,11 @@ export type AppContext = Readonly<{
     /** Set inside an Activity tab, which can't hold another and doesn't touch remembered selections. */
     isInActivityTab: boolean;
     /**
+     * Inside an Activity tab, whether its activity's sidebar is hidden and how to change that, for
+     * a toggle in the activity's content. Undefined elsewhere.
+     */
+    activityTabSidebar: ActivityTabSidebar | undefined;
+    /**
      * Renders an Activity tab's activity. `vir-app` supplies it because the activities' elements
      * import the pane groups that hold Activity tabs.
      */
@@ -271,6 +276,7 @@ export type AppContext = Readonly<{
         params: Readonly<{
             paths: ReadonlyArray<string>;
             navigate(paths: ReadonlyArray<string>): void;
+            sidebar: ActivityTabSidebar;
         }>,
     ): HtmlInterpolation;
     paneRestarts: PaneRestartsObservable;
@@ -297,6 +303,12 @@ export type AppContext = Readonly<{
     readShortcuts(
         action: Readonly<Pick<ShortcutAction, 'id' | 'defaults'>>,
     ): ReadonlyArray<KeyboardShortcut>;
+}>;
+
+/** An Activity tab's choice to show or hide its activity's sidebar. */
+export type ActivityTabSidebar = Readonly<{
+    isHidden: boolean;
+    setHidden(isHidden: boolean): void;
 }>;
 
 /** The parts of the context that are the same objects for the app's whole life. */

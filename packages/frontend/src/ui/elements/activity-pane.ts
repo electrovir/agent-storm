@@ -19,9 +19,28 @@ function renderActivity(params: PaneRenderParams<typeof activityTabStateShape>) 
                         activityPaths: [
                             ...paths,
                         ],
+                        /** Another activity may have no sidebar toggle to show its sidebar again. */
+                        ...(paths[0] === params.tabState.activityPaths[0]
+                            ? {}
+                            : {
+                                  isSidebarHidden: false,
+                              }),
                     } satisfies Partial<ActivityTabState>,
                 });
             });
+        },
+        sidebar: {
+            isHidden: params.tabState.isSidebarHidden,
+            setHidden(isSidebarHidden) {
+                params.writeLayout((current) => {
+                    return updateTabState(current, {
+                        tabId: params.tabId,
+                        state: {
+                            isSidebarHidden,
+                        } satisfies Partial<ActivityTabState>,
+                    });
+                });
+            },
         },
     });
 }

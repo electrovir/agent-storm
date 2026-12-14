@@ -93,6 +93,7 @@ export const VirActivityPanel = defineAppElement<{
         const route = inputs.route;
         /** An Activity tab has no room for the mobile menu, so it lays out as on desktop. */
         const isMobile = context.screenSize === ScreenSize.Mobile && !context.isInActivityTab;
+        const isSidebarHidden = isMobile || !!context.activityTabSidebar?.isHidden;
         const content = definition.render({
             context,
             state: activityState,
@@ -112,8 +113,8 @@ export const VirActivityPanel = defineAppElement<{
                 : nothing}
             ${definition.sidebar
                 ? html`
-                      <${assignSidebarLayout(definition.sidebar.widthSetting, isMobile)}>
-                          ${isMobile
+                      <${assignSidebarLayout(definition.sidebar.widthSetting, isSidebarHidden)}>
+                          ${isSidebarHidden
                               ? nothing
                               : html`
                                     <div

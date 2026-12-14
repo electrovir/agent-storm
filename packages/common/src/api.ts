@@ -1815,6 +1815,8 @@ export type FilesTabState = typeof filesTabStateShape.runtimeType;
 export const activityTabStateShape = defineShape({
     /** The tab's own app route: its activity's id, then what that activity selects. */
     activityPaths: [''],
+    /** Whether the tab hides its activity's sidebar, leaving the whole tab to its content. */
+    isSidebarHidden: false,
 });
 
 export type ActivityTabState = typeof activityTabStateShape.runtimeType;

@@ -1,4 +1,4 @@
-import {activityTabStateShape, type ActivityTabState} from '@agent-storm/common';
+import {type ActivityTabState} from '@agent-storm/common';
 import {
     isActivityEnabled,
     PaneMounting,
@@ -8,6 +8,7 @@ import {
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {css, html} from 'element-vir';
+import {defineShape} from 'object-shape-tester';
 import {createSizedIcon, LucideTicketIcon, viraThemeByKeys} from 'vira';
 import {linearPluginId} from '../../linear-api.js';
 import {ensurePullRequestIssue, findLinearState} from '../../util/linear-state.js';
@@ -43,10 +44,19 @@ function findFolderTicketId({context, folder}: Readonly<{context: AppContext; fo
     return linearState.pullRequestIssues.value[folderInfo.prUrl] || undefined;
 }
 
+/**
+ * An Activity tab's state, except that the sidebar starts hidden: a thread's Linear tab opens at
+ * the thread's issue, and the sidebar is only for going elsewhere.
+ */
+const linearTabStateShape = defineShape({
+    activityPaths: [''],
+    isSidebarHidden: true,
+});
+
 /** The Linear activity in a folder's tab, with its own selection, opened at the folder's ticket. */
-export const linearPane: PaneDefinition<typeof activityTabStateShape> = {
+export const linearPane: PaneDefinition<typeof linearTabStateShape> = {
     id: linearPluginId,
-    tabStateShape: activityTabStateShape,
+    tabStateShape: linearTabStateShape,
     label({tabState}) {
         return tabState.activityPaths[2] || 'Linear';
     },
@@ -99,9 +109,31 @@ export const linearPane: PaneDefinition<typeof activityTabStateShape> = {
                             activityPaths: [
                                 ...paths,
                             ],
+                            /**
+                             * Another activity may have no sidebar toggle to show its sidebar
+                             * again.
+                             */
+                            ...(paths[0] === (params.tabState.activityPaths[0] || linearPluginId)
+                                ? {}
+                                : {
+                                      isSidebarHidden: false,
+                                  }),
                         } satisfies Partial<ActivityTabState>,
                     });
                 });
+            },
+            sidebar: {
+                isHidden: params.tabState.isSidebarHidden,
+                setHidden(isSidebarHidden) {
+                    params.writeLayout((current) => {
+                        return updateTabState(current, {
+                            tabId: params.tabId,
+                            state: {
+                                isSidebarHidden,
+                            } satisfies Partial<ActivityTabState>,
+                        });
+                    });
+                },
             },
         });
     },

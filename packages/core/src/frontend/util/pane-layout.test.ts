@@ -1,3 +1,4 @@
+import {activityTabStateShape} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {defineShape} from 'object-shape-tester';
@@ -61,6 +62,24 @@ describe(resolveTabState.name, () => {
                 paths: [
                     'a',
                 ],
+            },
+        );
+    });
+    it('shows the sidebar of an Activity tab saved before it could be hidden', () => {
+        assert.deepEquals(
+            resolveTabState({
+                tabStateShape: activityTabStateShape,
+                tabState: {
+                    activityPaths: [
+                        'linear',
+                    ],
+                },
+            }),
+            {
+                activityPaths: [
+                    'linear',
+                ],
+                isSidebarHidden: false,
             },
         );
     });
