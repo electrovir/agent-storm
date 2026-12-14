@@ -8,11 +8,14 @@ import {
     AiProvider,
     ApprovalDecision,
     type buildApi,
-    RuntimeMode,
     type Thread,
     ThreadItemKind,
 } from '../build-api.js';
-import {readModelDefaults} from '../util/model-default-settings.js';
+import {
+    readModelDefaults,
+    readRuntimeModeDefaults,
+    resolveRuntimeModeDefault,
+} from '../util/model-default-settings.js';
 
 /** What a voice call's tools reach the plugin through. */
 export type VoiceToolContext = Readonly<{
@@ -321,8 +324,10 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
             if (!folder) {
                 throw new Error(`${input.repoPath} isn't a folder in Agent Storm's sidebar.`);
             }
-            const modelDefaults = readModelDefaults(await context.loadSettings());
-            const modelDefault = modelDefaults.folders[folder.parentRepoPath || folder.path] ||
+            const settings = await context.loadSettings();
+            const defaultsFolder = folder.parentRepoPath || folder.path;
+            const modelDefaults = readModelDefaults(settings);
+            const modelDefault = modelDefaults.folders[defaultsFolder] ||
                 modelDefaults.global || {
                     provider: AiProvider.Claude,
                     model: '',
@@ -335,8 +340,11 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
                 model: modelDefault.model,
                 effort: modelDefault.effort,
                 speedTier: undefined,
-                /** New threads from the composer start in this mode too. */
-                runtimeMode: RuntimeMode.FullAccess,
+                /** The same default new threads from the composer start in. */
+                runtimeMode: resolveRuntimeModeDefault({
+                    defaults: readRuntimeModeDefaults(settings),
+                    folder: defaultsFolder,
+                }),
                 text: input.text,
                 title: undefined,
                 isInWorktree: !!input.isInWorktree,
