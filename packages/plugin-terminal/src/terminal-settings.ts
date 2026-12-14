@@ -1,11 +1,11 @@
 import {definePluginSettings, PluginSettingKind} from '@agent-storm/core/frontend';
 
 export const terminalSettings = definePluginSettings({
-    clickableLinks: {
+    requireModifierClickForLinks: {
         kind: PluginSettingKind.Boolean,
-        label: 'Clickable terminal links',
+        label: 'Require Ctrl/Cmd+click to open links',
         description:
-            "When on, URLs that appear in terminal output are auto-detected and clicking them opens the link in a new browser tab. Turn off if accidental link clicks (e.g. from terminal selections or stray taps) are opening pages you didn't intend.",
-        default: true,
+            'When on, a terminal link opens only on Ctrl+click (Cmd+click on macOS), so a stray click does nothing. Touch screens have no such key, so links there stop opening. Only matters while "Clickable links in output" is on. Open terminals pick up a change once reopened.',
+        default: false,
     },
 });

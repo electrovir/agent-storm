@@ -62,6 +62,15 @@ function readTerminalSettings() {
     return terminalSettingsLoad.pending;
 }
 
+/**
+ * Passes the URL to `window.open` up front, unlike `WebLinksAddon`'s default handler, which opens a
+ * blank window and navigates it afterwards. Knowing the URL is what lets an installed PWA send a
+ * site outside its scope to the main browser rather than opening it in an app window.
+ */
+function openLinkOutsideApp(uri: string) {
+    window.open(uri, '_blank', 'noopener');
+}
+
 async function createTerminal({
     element,
     inputs,
@@ -92,13 +101,18 @@ async function createTerminal({
     }
     // optionalShape default is true; treat undefined as on.
     const useWebgl = settings?.useWebgl !== false;
-    const clickableLinks = resolvePluginSettings({
+    const clickableLinks = settings?.clickableLinks === true;
+    const {requireModifierClickForLinks} = resolvePluginSettings({
         plugin: {
             id: terminalPluginId,
             settings: terminalSettings,
         },
         settings,
-    }).clickableLinks;
+    });
+    /** Ctrl on Linux and Windows, Cmd on macOS, when the terminal's setting asks for it. */
+    function isLinkClickAllowed(event: Readonly<MouseEvent>) {
+        return !requireModifierClickForLinks || event.ctrlKey || event.metaKey;
+    }
 
     /**
      * User-controlled cap on how many scrollback lines this pane retains. Read once here (not
@@ -133,17 +147,34 @@ async function createTerminal({
          * together.
          */
         wordSeparator: ' \t\n()[]{}\'",:;/\\<>`=-#*',
+        /**
+         * OSC 8 hyperlinks (Claude Code prints its links this way) open only when `clickableLinks`
+         * is on, and then without the `confirm()` xterm's default handler asks first.
+         */
+        linkHandler: {
+            activate(event, uri) {
+                if (clickableLinks && isLinkClickAllowed(event)) {
+                    openLinkOutsideApp(uri);
+                }
+            },
+        },
     });
     const fitAddon = new FitAddon();
     terminal.loadAddon(fitAddon);
     /**
      * `WebLinksAddon` is what makes URLs in terminal output ctrl-clickable / tappable and opens
-     * them in a new tab. Gated behind `terminalClickableLinks` so users on touch devices (where
-     * accidental taps fire links) or those who never want auto- opening can disable it via the
-     * settings modal.
+     * them in a new tab. Gated behind `clickableLinks` so users on touch devices (where accidental
+     * taps fire links) or those who never want auto- opening can disable it via the settings
+     * modal.
      */
     if (clickableLinks) {
-        terminal.loadAddon(new WebLinksAddon());
+        terminal.loadAddon(
+            new WebLinksAddon((event, uri) => {
+                if (isLinkClickAllowed(event)) {
+                    openLinkOutsideApp(uri);
+                }
+            }),
+        );
     }
     terminal.open(element);
     if (inputs.focusOnMount) {
