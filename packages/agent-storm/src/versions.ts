@@ -4,7 +4,7 @@ import {runCommand, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {createHash} from 'node:crypto';
 import {access, mkdir, rename, rm, writeFile} from 'node:fs/promises';
-import {resolve} from 'node:path';
+import {basename, dirname, resolve} from 'node:path';
 import {defineShape, nullableShape, optionalShape, parseJsonWithShape} from 'object-shape-tester';
 import {buildUrl} from 'url-vir';
 import {
@@ -294,15 +294,21 @@ export async function installVersion({
         recursive: true,
     });
     try {
+        /**
+         * The tarball is named relative to its own folder: GNU tar, which Git Bash puts first on
+         * Windows' `PATH`, reads `C:\...` as a remote host named `C`. `-C` is only a folder, so a
+         * drive letter there is fine.
+         */
         await runCommand(
             'tar',
             [
                 '-xzf',
-                tarballPath,
+                basename(tarballPath),
                 '-C',
                 stagingDir,
             ],
             {
+                cwd: dirname(tarballPath),
                 timeout: {
                     minutes: 2,
                 },
