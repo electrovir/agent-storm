@@ -27,7 +27,7 @@ export enum BotAiRunStatus {
     Waiting = 'waiting',
     Finished = 'finished',
     Failed = 'failed',
-    /** Agent Storm stopped it at the bot's `maxAiRunDuration` limit. */
+    /** Stopped at the bot's `maxAiRunDuration` limit. */
     TimedOut = 'timedOut',
     /** Agent Storm stopped it, or never started it, at the bot's `maxSpendPerDayUsd` limit. */
     OverSpendLimit = 'overSpendLimit',

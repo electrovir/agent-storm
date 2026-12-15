@@ -1,3 +1,4 @@
+// cspell:words wakeup
 import {assert, check} from '@augment-vir/assert';
 import {
     type MaybePromise,
@@ -49,8 +50,9 @@ export type BotExecute = RequireExactlyOne<{
          */
         allowedTools: ReadonlyArray<string>;
         /**
-         * Claude permission rules denied even when an `allowedTools` rule matches. Codex ignores
-         * this too.
+         * Claude permission rules denied even when an `allowedTools` rule matches. Claude runs are
+         * always denied `ScheduleWakeup` too, whose pending wake-up would keep the run going after
+         * its answer. Codex ignores this too.
          */
         disallowedTools: ReadonlyArray<string>;
         /** Directories outside the repo this run may use. */

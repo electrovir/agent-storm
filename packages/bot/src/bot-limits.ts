@@ -14,13 +14,16 @@ export const botLimitsShape = defineShape({
      * none start at all.
      */
     maxSpendPerDayUsd: nullableShape(0),
-    /** Agent Storm stops an AI run that goes on longer than this. */
+    /**
+     * An AI run that goes on longer than this is stopped. Outside Agent Storm it defaults to an
+     * hour, and the AI CLI gets `SIGTERM`, then `SIGKILL` 30 seconds later.
+     */
     maxAiRunDuration: nullableShape(anyDurationShape),
 });
 
 /**
  * Caps on a bot's AI work, which Agent Storm enforces and the Bots tab can override one by one.
- * They don't apply outside Agent Storm.
+ * Outside Agent Storm, only `maxAiRunDuration` applies.
  *
  * @category Main
  */
