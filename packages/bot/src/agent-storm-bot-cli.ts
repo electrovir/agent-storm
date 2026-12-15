@@ -189,6 +189,7 @@ async function runCli(importMeta: ImportMeta) {
         host: createStandaloneHost({
             cwd: process.cwd(),
             policy: resolveStandalonePolicy(bot.standalone, loaded.config.standalone),
+            maxAiRunDuration: bot.limits?.maxAiRunDuration || undefined,
         }),
         aiOverride: {
             provider: cliArgs.provider || undefined,

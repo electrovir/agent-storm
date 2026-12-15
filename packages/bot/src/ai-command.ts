@@ -1,6 +1,6 @@
-// cspell:words dont
+// cspell:words dont wakeup
 import {assert} from '@augment-vir/assert';
-import {getObjectTypedEntries, shellQuote} from '@augment-vir/common';
+import {getObjectTypedEntries} from '@augment-vir/common';
 import {type BotAi, BotAiProvider} from './bot-ai.js';
 import {type BotExecute} from './bot-definition.js';
 
@@ -71,6 +71,16 @@ function toCodexMcpServerConfig({
     return `mcp_servers.${name}={${fields.join(',')}}`;
 }
 
+/**
+ * Tools every Claude bot run is denied. A pending `ScheduleWakeup` keeps `claude --print` running
+ * after its final answer until the wake-up fires, holding the bot's lane the whole time.
+ *
+ * @category Internal
+ */
+export const botDeniedClaudeTools: ReadonlyArray<string> = [
+    'ScheduleWakeup',
+];
+
 const commandBuilders: Readonly<
     Record<
         BotAiProvider,
@@ -117,12 +127,9 @@ const commandBuilders: Readonly<
                       ...execute.allowedTools,
                   ]
                 : []),
-            ...(execute.disallowedTools?.length
-                ? [
-                      '--disallowedTools',
-                      ...execute.disallowedTools,
-                  ]
-                : []),
+            '--disallowedTools',
+            ...botDeniedClaudeTools,
+            ...(execute.disallowedTools || []),
             /** The tool lists are variadic, so without this they swallow the prompt. */
             '--',
             createAiText({
@@ -173,7 +180,8 @@ const commandBuilders: Readonly<
 };
 
 /**
- * The shell command that runs `execute` once through the provider's CLI, without Agent Storm.
+ * The command and its arguments that run `execute` once through the provider's CLI, without Agent
+ * Storm.
  *
  * @category Internal
  */
@@ -183,5 +191,5 @@ export function createAiCommand(
         ai: BotAi;
     }>,
 ) {
-    return commandBuilders[params.ai.provider](params).map(shellQuote).join(' ');
+    return commandBuilders[params.ai.provider](params);
 }

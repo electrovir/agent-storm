@@ -10,9 +10,10 @@ import {
 } from '@augment-vir/common';
 import {askQuestion, runShellCommand} from '@augment-vir/node';
 import {type AnyDuration, convertDuration} from 'date-vir';
+import {spawn} from 'node:child_process';
 import {assertValidShape} from 'object-shape-tester';
 import {buildUrl} from 'url-vir';
-import {createAiCommand, createAiText} from './ai-command.js';
+import {botDeniedClaudeTools, createAiCommand, createAiText} from './ai-command.js';
 import {type BotAi} from './bot-ai.js';
 import {type BotExecute} from './bot-definition.js';
 import {
@@ -328,6 +329,7 @@ export function createConnectedHost({
                         ...(execute.allowedTools || []),
                     ],
                     disallowedTools: [
+                        ...botDeniedClaudeTools,
                         ...(execute.disallowedTools || []),
                     ],
                     additionalDirectories: [
@@ -376,42 +378,125 @@ export function createConnectedHost({
 }
 
 /**
+ * How long an AI run outside Agent Storm may go on when the bot's limits set no `maxAiRunDuration`.
+ *
+ * @category Internal
+ */
+export const defaultStandaloneMaxAiRunDuration: Readonly<AnyDuration> = {
+    hours: 1,
+};
+
+/** The longest delay `setTimeout` accepts, about 24.8 days. */
+const maxTimerMilliseconds = 2 ** 31 - 1;
+
+/**
  * Runs `execute` through the provider's CLI in `execute.cwd`, else `cwd`, with its output in this
- * terminal.
+ * terminal. Past `maxAiRunDuration`, the CLI gets `SIGTERM`, then `SIGKILL` once `killGrace`
+ * passes.
  */
 async function runAiCli({
     execute,
     ai,
     env,
     cwd,
+    maxAiRunDuration,
+    killGrace,
 }: Readonly<{
     execute: BotExecute;
     ai: BotAi;
     env: Readonly<Record<string, string>>;
     cwd: string;
+    maxAiRunDuration: Readonly<AnyDuration>;
+    killGrace: Readonly<AnyDuration>;
 }>) {
-    const command = createAiCommand({
+    const [
+        command = '',
+        ...args
+    ] = createAiCommand({
         execute,
         ai,
     });
     /** Not the command itself, whose MCP server args can hold secrets. */
     log.faint(`Running ${ai.provider} on ${ai.model}.`);
     /**
-     * A failed model run doesn't reject: in a looping bot that would end every later run, and the
-     * next run retries whatever this one left unfinished.
+     * Spawned without a shell, so a kill reaches the CLI itself and not only a shell around it. Its
+     * output goes straight to this terminal, so no pipe outlives it.
      */
-    const result = await runShellCommand(command, {
-        hookUpToConsole: true,
+    const childProcess = spawn(command, args, {
         cwd: execute.cwd || cwd,
         env: {
             ...process.env,
             ...env,
         },
+        stdio: 'inherit',
     });
-    if (result.exitCode) {
-        log.warning(`${ai.provider} exited with code ${result.exitCode}.`);
-    }
-    return result.exitCode ? BotAiRunStatus.Failed : BotAiRunStatus.Finished;
+
+    /**
+     * A failed model run doesn't reject: in a looping bot that would end every later run, and the
+     * next run retries whatever this one left unfinished. It ends on `exit` rather than `close`,
+     * since a subprocess the CLI started can hold inherited output open after the CLI is gone.
+     */
+    return await new Promise<EndedBotAiRunStatus>((resolve) => {
+        const timers: {
+            timeout: ReturnType<typeof setTimeout> | undefined;
+            kill: ReturnType<typeof setTimeout> | undefined;
+        } = {
+            timeout: undefined,
+            kill: undefined,
+        };
+
+        function finish(status: EndedBotAiRunStatus) {
+            clearTimeout(timers.timeout);
+            clearTimeout(timers.kill);
+            resolve(status);
+        }
+
+        timers.timeout = setTimeout(
+            () => {
+                const limitSeconds = convertDuration(maxAiRunDuration, {
+                    seconds: true,
+                }).seconds;
+                log.warning(
+                    `${ai.provider} passed the ${limitSeconds}-second limit on an AI run, so it was stopped.`,
+                );
+                childProcess.kill('SIGTERM');
+                timers.kill = setTimeout(
+                    () => {
+                        childProcess.kill('SIGKILL');
+                        finish(BotAiRunStatus.TimedOut);
+                    },
+                    convertDuration(killGrace, {
+                        milliseconds: true,
+                    }).milliseconds,
+                );
+            },
+            /** Node fires a longer delay after 1 ms instead, which would stop every run at once. */
+            Math.min(
+                convertDuration(maxAiRunDuration, {
+                    milliseconds: true,
+                }).milliseconds,
+                maxTimerMilliseconds,
+            ),
+        );
+
+        childProcess.once('exit', (exitCode, signal) => {
+            if (timers.kill) {
+                finish(BotAiRunStatus.TimedOut);
+            } else if (exitCode || signal) {
+                log.warning(`${ai.provider} exited with ${signal || 'code ' + String(exitCode)}.`);
+                finish(BotAiRunStatus.Failed);
+            } else {
+                finish(BotAiRunStatus.Finished);
+            }
+        });
+        childProcess.once('error', (error) => {
+            log.warning(`${ai.provider} failed: ${extractErrorMessage(error)}`);
+            /** A failed kill also lands here, and the `SIGKILL` timer still ends the run. */
+            if (!timers.kill) {
+                finish(BotAiRunStatus.Failed);
+            }
+        });
+    });
 }
 
 /**
@@ -424,6 +509,10 @@ export function createStandaloneHost({
     cwd,
     policy,
     isTerminal = process.stdin.isTTY,
+    maxAiRunDuration = defaultStandaloneMaxAiRunDuration,
+    aiKillGrace = {
+        seconds: 30,
+    },
 }: Readonly<
     {
         /** The repo root, where the AI and git run. */
@@ -432,6 +521,10 @@ export function createStandaloneHost({
     } & PartialWithUndefined<{
         /** Whether someone can answer a question in this process's terminal. */
         isTerminal: boolean;
+        /** The bot's limit on each AI run, including a headless `startThread`. */
+        maxAiRunDuration: Readonly<AnyDuration>;
+        /** How long a timed-out AI CLI gets to exit after `SIGTERM` before it gets `SIGKILL`. */
+        aiKillGrace: Readonly<AnyDuration>;
     }>
 >): BotHost {
     const questionAnswerers: Readonly<
@@ -491,6 +584,8 @@ export function createStandaloneHost({
                 ai: execute.ai,
                 env: execute.env,
                 cwd,
+                maxAiRunDuration,
+                killGrace: aiKillGrace,
             });
             return {
                 threadId: undefined,
@@ -566,6 +661,8 @@ export function createStandaloneHost({
             return await runAiCli({
                 ...params,
                 cwd,
+                maxAiRunDuration,
+                killGrace: aiKillGrace,
             });
         },
         finishRun() {

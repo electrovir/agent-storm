@@ -1,3 +1,5 @@
+<!-- cspell:words wakeup -->
+
 # @agent-storm/bot
 
 Bots that run on a schedule, do their routine work in plain scripts, and only call an AI model when a step needs judgment. They run inside [Agent Storm](https://github.com/electrovir/agent-storm)'s Bots tab or on their own: from a terminal, a cron job, or a deployed container.
@@ -57,7 +59,7 @@ A setup function can also return an array of AI runs, each with its own `lane`. 
 
 A bot without an `interval` only runs when started: `agent-storm-bot` runs it once, and Agent Storm only through "Run now".
 
-Each follow-up pass gets `run.aiStatus` and `run.aiLane`: how the AI run that just ended ended, and its lane. Besides finishing or failing, Agent Storm may have stopped it at one of the bot's `limits`: `maxAiRunDuration` caps each AI run, and `maxSpendPerDayUsd` caps what the bot's AI runs and the threads it starts cost over any 24 hours (which needs the Usage plugin). The Bots tab can override either. An AI run's `cwd` points it at a folder other than the repo root, and `isUnattended` declines every approval and question it raises instead of waiting on the user.
+Each follow-up pass gets `run.aiStatus` and `run.aiLane`: how the AI run that just ended ended, and its lane. Besides finishing or failing, Agent Storm may have stopped it at one of the bot's `limits`: `maxAiRunDuration` caps each AI run, and `maxSpendPerDayUsd` caps what the bot's AI runs and the threads it starts cost over any 24 hours (which needs the Usage plugin). The Bots tab can override either. Outside Agent Storm, only `maxAiRunDuration` applies, defaulting to an hour: the AI CLI gets `SIGTERM` once it passes the limit, and `SIGKILL` 30 seconds later. An AI run's `cwd` points it at a folder other than the repo root, and `isUnattended` declines every approval and question it raises instead of waiting on the user.
 
 ### Talking to Agent Storm
 
@@ -97,6 +99,6 @@ npx -- agent-storm-bot --once --provider claude --model claude-opus-5-5 triage-a
 -   `--max-failed-runs <count>` ends a looping bot with code 1 after that many failed runs in a row, so its deployment can restart it.
 -   The bot exits with code 1 when its run fails.
 
-Codex has no per-tool allowlist, so a Codex run ignores `allowedTools` and `disallowedTools` and gets whatever its own config allows.
+Codex has no per-tool allowlist, so a Codex run ignores `allowedTools` and `disallowedTools` and gets whatever its own config allows. Claude runs are always denied `ScheduleWakeup`, since a pending wake-up keeps `claude --print` running after its answer.
 
 The model runs through the `claude` or `codex` CLI, which must be installed and logged in (or given `ANTHROPIC_API_KEY` / `CODEX_API_KEY`) wherever the bot runs.
