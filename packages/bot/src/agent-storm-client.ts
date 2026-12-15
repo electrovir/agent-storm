@@ -409,27 +409,36 @@ async function runAiCli({
     maxAiRunDuration: Readonly<AnyDuration>;
     killGrace: Readonly<AnyDuration>;
 }>) {
-    const [
-        command = '',
-        ...args
-    ] = createAiCommand({
+    const commandArgs = createAiCommand({
         execute,
         ai,
     });
+    const [
+        command = '',
+        ...args
+    ] = commandArgs;
     /** Not the command itself, whose MCP server args can hold secrets. */
     log.faint(`Running ${ai.provider} on ${ai.model}.`);
-    /**
-     * Spawned without a shell, so a kill reaches the CLI itself and not only a shell around it. Its
-     * output goes straight to this terminal, so no pipe outlives it.
-     */
-    const childProcess = spawn(command, args, {
+    const spawnOptions = {
         cwd: execute.cwd || cwd,
         env: {
             ...process.env,
             ...env,
         },
         stdio: 'inherit',
-    });
+    } as const;
+    /**
+     * Spawned without a shell, so a kill reaches the CLI itself and not only a shell around it. Its
+     * output goes straight to this terminal, so no pipe outlives it. Windows has no such signals,
+     * and finds npm's `.cmd` shims only through a shell, so there it runs through bash as before.
+     */
+    const childProcess =
+        process.platform === 'win32'
+            ? spawn(commandArgs.map(shellQuote).join(' '), {
+                  ...spawnOptions,
+                  shell: 'bash',
+              })
+            : spawn(command, args, spawnOptions);
 
     /**
      * A failed model run doesn't reject: in a looping bot that would end every later run, and the
