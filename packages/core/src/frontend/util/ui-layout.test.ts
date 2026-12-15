@@ -5,7 +5,7 @@ import {
     uiLayoutEndpoint,
     uiLayoutShape,
 } from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {assert, check, waitUntil} from '@augment-vir/assert';
 import {DeferredPromise, HttpStatus, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {HttpMethod} from '@rest-vir/api';
@@ -156,17 +156,27 @@ describe(createUiLayout.name, () => {
             const readsDuringSave = layoutReads;
 
             saveResponse.resolve(Response.json(savedLayout));
-            await wait({
-                milliseconds: 1,
-            });
-            const newerLayoutLoaded = new DeferredPromise<undefined>();
-            const stopWaiting = layout.listen(false, () => {
-                newerLayoutLoaded.resolve(undefined);
-            });
-            folderData.setValue(folderDataWithLayoutRevision(3));
-            /** Waits on the layout itself: a fixed delay lost the race on a busy machine. */
-            await newerLayoutLoaded.promise;
-            stopWaiting();
+            /**
+             * Polls until the layout loads, as the app does. A single poll after a fixed delay hung
+             * when the save hadn't finished yet: that poll was skipped and none came after it.
+             */
+            await waitUntil.isTrue(
+                () => {
+                    folderData.setValue(folderDataWithLayoutRevision(3));
+                    return check.deepEquals(
+                        layout.value.layout?.mainTabOrder,
+                        newestLayout.mainTabOrder,
+                    );
+                },
+                {
+                    interval: {
+                        milliseconds: 1,
+                    },
+                    timeout: {
+                        seconds: 10,
+                    },
+                },
+            );
 
             assert.deepEquals(
                 {

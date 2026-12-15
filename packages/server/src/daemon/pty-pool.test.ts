@@ -80,9 +80,25 @@ function persistentCommand(label: string): string {
     ].join('; ');
 }
 
-/** The typed command is echoed back, so only a line made of the label alone is the command's output. */
+/**
+ * Terminal escape sequences: OSC (`ESC ]` up to BEL or `ESC \`) and CSI (`ESC [` up to its final
+ * byte).
+ */
+// eslint-disable-next-line no-control-regex, sonarjs/no-control-regex
+const escapeSequencePattern = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g;
+
+/**
+ * The typed command is echoed back, so only a line made of the label alone is the command's output.
+ * A login shell can print escape sequences and carriage returns right before that output, as
+ * systemd 258+'s `/etc/profile.d/80-systemd-osc-context.sh` does, so those are dropped and a
+ * carriage return starts a line.
+ */
 function hasOutputLine(output: ReadonlyArray<string>, label: string): boolean {
-    return output.join('').split(/\r?\n/).includes(label);
+    return output
+        .join('')
+        .replaceAll(escapeSequencePattern, '')
+        .split(/[\r\n]+/)
+        .includes(label);
 }
 
 describe(restartPane.name, () => {

@@ -200,12 +200,15 @@ await runShellCommand('npm install --package-lock-only --ignore-scripts', {
 });
 
 await mkdir(assetDir);
-await runShellCommand(
-    `tar -czf ${JSON.stringify(resolve(assetDir, releaseAssetName))} -C ${JSON.stringify(releaseDir)} .`,
-    {
-        rejectOnError: true,
-    },
-);
+/**
+ * The tarball is named relative to `cwd`: GNU tar, which Git Bash puts first on Windows' `PATH`,
+ * reads `D:\...` as a remote host named `D`. `-C` is only a folder, so a drive letter there is
+ * fine.
+ */
+await runShellCommand(`tar -czf ${releaseAssetName} -C ${JSON.stringify(releaseDir)} .`, {
+    cwd: assetDir,
+    rejectOnError: true,
+});
 
 log.success(
     `Built Agent Storm ${releaseBuild.version} (${releaseBuild.commit}) into ${releaseDir} and ${assetDir}`,
