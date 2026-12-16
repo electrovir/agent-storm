@@ -1,5 +1,5 @@
 import {SidebarGrouping, type Settings} from '@agent-storm/common';
-import {getObjectTypedEntries, groupArrayBy} from '@augment-vir/common';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {findPathName, type ThreadRepoGroup} from './thread-timeline.js';
 
 /** One of the groups "manual" sidebar grouping shows. */
@@ -37,9 +37,21 @@ type FolderGroupingParams = Readonly<{
      * Every sidebar folder, shown or not, so a filter that hides one of a parent's two folders
      * doesn't break up their group.
      */
-    allFolderPaths: ReadonlyArray<string>;
+    allFolders: ReadonlyArray<ThreadRepoGroup>;
     manualGroups: ReadonlyArray<Readonly<ManualFolderGroup>> | undefined;
 }>;
+
+const parentIndexesByFolderList = new WeakMap<
+    FolderGroupingParams['allFolders'],
+    Readonly<{
+        parentsByPath: Map<string, string>;
+        countsByParent: ReadonlyMap<string, number>;
+    }>
+>();
+const manualGroupIndexesByList = new WeakMap<
+    NonNullable<FolderGroupingParams['manualGroups']>,
+    ReadonlyMap<string, number>
+>();
 
 const folderGroupers: Readonly<
     Record<
@@ -50,59 +62,100 @@ const folderGroupers: Readonly<
     [SidebarGrouping.Off]() {
         return undefined;
     },
-    [SidebarGrouping.Parent]({folders, allFolderPaths}) {
-        const pathsByParent = groupArrayBy(allFolderPaths, findParentPath);
-        function isInParentGroup(folder: Readonly<ThreadRepoGroup>) {
-            return (pathsByParent[findParentPath(folder.repo.path)]?.length ?? 0) > 1;
+    [SidebarGrouping.Parent]({folders, allFolders}) {
+        if (!folders.length) {
+            return undefined;
         }
+        const {parentsByPath, countsByParent} = getOrSetFromMap(
+            parentIndexesByFolderList,
+            allFolders,
+            () => {
+                const parentsByPath = new Map<string, string>();
+                const countsByParent = new Map<string, number>();
+                allFolders.forEach(({repo}) => {
+                    const path = repo.path;
+                    const parentPath = getOrSetFromMap(parentsByPath, path, () => {
+                        return findParentPath(path);
+                    });
+                    countsByParent.set(parentPath, (countsByParent.get(parentPath) ?? 0) + 1);
+                });
+                return {
+                    parentsByPath,
+                    countsByParent,
+                };
+            },
+        );
+        const foldersByParent = new Map<string, ThreadRepoGroup[]>();
+        const otherFolders: ThreadRepoGroup[] = [];
+        folders.forEach((folder) => {
+            const path = folder.repo.path;
+            const parentPath = getOrSetFromMap(parentsByPath, path, () => findParentPath(path));
+            const groupFolders =
+                (countsByParent.get(parentPath) ?? 0) > 1
+                    ? getOrSetFromMap(foldersByParent, parentPath, () => [])
+                    : otherFolders;
+            groupFolders.push(folder);
+        });
         return finishGroups({
-            groups: getObjectTypedEntries(
-                groupArrayBy(folders.filter(isInParentGroup), (folder) => {
-                    return findParentPath(folder.repo.path);
-                }),
-            )
-                .map(
-                    ([
-                        parentPath,
-                        parentFolders,
-                    ]) => {
-                        return {
-                            key: `group:parent:${parentPath}`,
-                            name: findPathName(parentPath) || '/',
-                            manualGroup: undefined,
-                            folders: parentFolders,
-                        };
-                    },
-                )
-                .toSorted((first, second) => groupNameCollator.compare(first.name, second.name)),
-            otherFolders: folders.filter((folder) => !isInParentGroup(folder)),
+            groups: Array.from(
+                foldersByParent,
+                ([
+                    parentPath,
+                    parentFolders,
+                ]) => {
+                    return {
+                        key: `group:parent:${parentPath}`,
+                        name: findPathName(parentPath) || '/',
+                        manualGroup: undefined,
+                        folders: parentFolders,
+                    };
+                },
+            ).sort((first, second) => groupNameCollator.compare(first.name, second.name)),
+            otherFolders,
         });
     },
     [SidebarGrouping.Manual]({folders, manualGroups}) {
-        if (!manualGroups?.length) {
+        if (!manualGroups?.length || !folders.length) {
             return undefined;
         }
-        /** A folder saved in more than one group shows in the first. */
-        const groups = manualGroups.map((manualGroup, groupIndex) => {
-            return {
-                key: `group:manual:${manualGroup.id}`,
-                name: manualGroup.name,
-                manualGroup,
-                folders: folders.filter((folder) => {
-                    return (
-                        manualGroup.folders.includes(folder.repo.path) &&
-                        !manualGroups.slice(0, groupIndex).some((earlierGroup) => {
-                            return earlierGroup.folders.includes(folder.repo.path);
-                        })
-                    );
-                }),
-            };
+        const groupIndexByPath = getOrSetFromMap(manualGroupIndexesByList, manualGroups, () => {
+            const groupIndexByPath = new Map<string, number>();
+            manualGroups.forEach((group, index) => {
+                group.folders.forEach((path) => {
+                    /** A folder saved in more than one group shows in the first. */
+                    if (!groupIndexByPath.has(path)) {
+                        groupIndexByPath.set(path, index);
+                    }
+                });
+            });
+            return groupIndexByPath;
+        });
+        const foldersByGroup: (ThreadRepoGroup[] | undefined)[] = [];
+        const otherFolders: ThreadRepoGroup[] = [];
+        folders.forEach((folder) => {
+            const groupIndex = groupIndexByPath.get(folder.repo.path);
+            if (groupIndex == undefined) {
+                otherFolders.push(folder);
+            } else {
+                foldersByGroup[groupIndex] ||= [];
+                foldersByGroup[groupIndex].push(folder);
+            }
+        });
+        const groups: SidebarFolderGroup[] = [];
+        manualGroups.forEach((manualGroup, index) => {
+            const groupFolders = foldersByGroup[index];
+            if (groupFolders) {
+                groups.push({
+                    key: `group:manual:${manualGroup.id}`,
+                    name: manualGroup.name,
+                    manualGroup,
+                    folders: groupFolders,
+                });
+            }
         });
         return finishGroups({
-            groups: groups.filter((group) => group.folders.length),
-            otherFolders: folders.filter((folder) => {
-                return !manualGroups.some((group) => group.folders.includes(folder.repo.path));
-            }),
+            groups,
+            otherFolders,
         });
     },
 };

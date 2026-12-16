@@ -1,5 +1,6 @@
 import {type AppContext, defineAppElement} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
+import {queryThroughShadow} from '@augment-vir/web';
 import {colorCss} from '@electrovir/color';
 import {type AnyDuration} from 'date-vir';
 import {css, html, listen, nothing, onDomCreated} from 'element-vir';
@@ -45,6 +46,12 @@ function holdDrawer({
     panel.style.transform = `translateX(calc(${visibleWidth}px - 100%))`;
     if (!dialog.open) {
         dialog.showModal();
+        const sidebar = panel.querySelector('.sidebar:not([data-hidden])');
+        if (sidebar) {
+            queryThroughShadow(sidebar, '[aria-current="page"]')?.scrollIntoView({
+                block: 'center',
+            });
+        }
     }
 }
 
@@ -74,9 +81,10 @@ function slideDrawer({dialog, isOpen}: Readonly<{dialog: HTMLDialogElement; isOp
 /**
  * Mobile's stand-in for the docked tab strip and sidebar: a hamburger button that opens them in a
  * full-screen drawer, beside a gear button that opens Settings. The drawer also follows a swipe in
- * from the screen's left edge, and a leftward swipe closes it. Picking a folder or pull request, or
- * opening Settings, closes the drawer. While the route selects nothing in an activity with a
- * sidebar, the drawer's contents fill the screen in place of the stage, with no way to close them.
+ * from the screen's left edge, and a leftward swipe closes it. Opening it scrolls the sidebar to
+ * its `aria-current="page"` row. Picking a folder or pull request, or opening Settings, closes the
+ * drawer. While the route selects nothing in an activity with a sidebar, the drawer's contents fill
+ * the screen in place of the stage, with no way to close them.
  */
 export const VirMobileSidebar = defineAppElement<{
     context: AppContext;
@@ -122,15 +130,20 @@ export const VirMobileSidebar = defineAppElement<{
             margin: 0;
             padding: 0;
             border: none;
+            display: flex;
             overflow: hidden;
             background: transparent;
             color: inherit;
             /* Safari focuses the dialog itself when it opens. */
             outline: none;
 
-            &[open],
-            &[data-inline] {
-                display: flex;
+            /*
+             * Hidden rather than the browser's default display: none, which collapses every
+             * ViraCollapsibleWrapper to zero height until it re-measures after opening, too late to
+             * scroll to the current row.
+             */
+            &:not([open], [data-inline]) {
+                visibility: hidden;
             }
 
             /* Closing the drawer leaves its off-screen transform inline on the panel. */

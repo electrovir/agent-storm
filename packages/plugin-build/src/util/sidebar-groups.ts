@@ -6,6 +6,7 @@ import {
     getOrSetFromMap,
     pickObjectKeys,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {type Thread} from '../build-api.js';
@@ -63,7 +64,7 @@ const visibleGroupsByList = new WeakMap<
 
 const sortedGroupsByList = new WeakMap<
     RepoGroupSortParams['groups'],
-    Pick<RepoGroupSortParams, 'groups' | 'sorting' | 'sortFolders'> &
+    SelectFrom<RepoGroupSortParams, {groups: true; sorting: true; sortFolders: true}> &
         Readonly<PartialWithUndefined<RepoGroupSortInputs>> &
         Readonly<{sortedGroups: ReturnType<typeof sortRepoGroups>}>
 >();
@@ -81,6 +82,7 @@ const searchMatchesByList = new WeakMap<
         groups: ReadonlyArray<ThreadRepoGroup>;
     }>
 >();
+const searchNameByRepo = new WeakMap<ThreadRepoGroup['repo'], string>();
 const branchSearchTextByFolder = new WeakMap<Readonly<FolderInfo>, string>();
 const prSearchTextByFolder = new WeakMap<Readonly<FolderInfo>, string>();
 const searchTextByThread = new WeakMap<
@@ -210,6 +212,17 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
     }),
 };
 
+/** Hand-written get and set because this runs for every group on each search keystroke. */
+function readRepoSearchName(repo: ThreadRepoGroup['repo']) {
+    const cached = searchNameByRepo.get(repo);
+    if (cached != undefined) {
+        return cached;
+    }
+    const normalized = repo.name.toLowerCase();
+    searchNameByRepo.set(repo, normalized);
+    return normalized;
+}
+
 /**
  * Keeps whole folders whose name, branch, or PR number matches, and otherwise the threads whose
  * title, branch, or working folder's branch or PR number matches, so an issue id in a branch name
@@ -228,29 +241,34 @@ function filterBySearch(
     }
     const candidates =
         reusableSearch && needle.includes(reusableSearch.needle) ? reusableSearch.groups : groups;
+    /**
+     * Hand-written get and set because this runs for every group and thread on each search
+     * keystroke.
+     */
     const folderMatchesByPath = new Map<string, boolean>();
     function folderMatchesNeedle(path: string) {
-        return getOrSetFromMap(folderMatchesByPath, path, () => {
-            const folder = folderInfo.get(path);
-            if (!folder) {
-                return false;
-            }
-            return (
-                getOrSetFromMap(branchSearchTextByFolder, folder, () => {
-                    return folder.branch?.toLowerCase() || '';
-                }).includes(needle) ||
+        const cachedMatch = folderMatchesByPath.get(path);
+        if (cachedMatch != undefined) {
+            return cachedMatch;
+        }
+        const folder = folderInfo.get(path);
+        const matches =
+            !!folder &&
+            (getOrSetFromMap(branchSearchTextByFolder, folder, () => {
+                return folder.branch?.toLowerCase() || '';
+            }).includes(needle) ||
                 getOrSetFromMap(prSearchTextByFolder, folder, () => {
                     const prNumber = folder.prUrl?.match(/\/pull\/(\d+)/)?.[1];
                     return prNumber ? `#${prNumber}` : '';
-                }).includes(needle)
-            );
-        });
+                }).includes(needle));
+        folderMatchesByPath.set(path, matches);
+        return matches;
     }
     const matches = filterMap(
         candidates,
         (group) => {
             if (
-                group.repo.name.toLowerCase().includes(needle) ||
+                readRepoSearchName(group.repo).includes(needle) ||
                 folderMatchesNeedle(group.repo.path)
             ) {
                 return group;
@@ -259,8 +277,9 @@ function filterBySearch(
              * Runs for every group on each search keystroke, so a group with no match allocates no
              * array.
              */
+            let matchedPrefixLength = 0;
             let threads: Thread[] | undefined;
-            group.threads.forEach((thread) => {
+            group.threads.forEach((thread, index) => {
                 const searchText = getOrSetFromMap(searchTextByThread, thread, () => {
                     return {
                         title: thread.title.toLowerCase(),
@@ -272,18 +291,22 @@ function filterBySearch(
                     searchText.worktreeBranch.includes(needle) ||
                     (thread.cwd !== group.repo.path && folderMatchesNeedle(thread.cwd))
                 ) {
-                    threads ??= [];
-                    threads.push(thread);
+                    if (index === matchedPrefixLength) {
+                        matchedPrefixLength++;
+                    } else {
+                        threads ||= group.threads.slice(0, matchedPrefixLength);
+                        threads.push(thread);
+                    }
                 }
             });
-            if (!threads) {
+            if (!threads && !matchedPrefixLength) {
                 return undefined;
             }
-            return threads.length === group.threads.length
+            return matchedPrefixLength === group.threads.length
                 ? group
                 : {
                       ...group,
-                      threads,
+                      threads: threads || group.threads.slice(0, matchedPrefixLength),
                   };
         },
         check.isDefined,
@@ -384,15 +407,15 @@ export function arrangeRepoGroups({
     showHidden,
     searchQuery,
 }: RepoGroupVisibilityParams &
-    Pick<RepoGroupSortParams, 'folderInfo'> &
+    SelectFrom<RepoGroupSortParams, {folderInfo: true}> &
     Readonly<
         {
             sorting: SidebarSorting | undefined;
             searchQuery: string;
         } & PartialWithUndefined<
-            Pick<
+            SelectFrom<
                 RepoGroupSortParams,
-                'sortFolders' | 'folderOrder' | 'threadOrder' | 'sideChatMessageAt'
+                {sortFolders: true; folderOrder: true; threadOrder: true; sideChatMessageAt: true}
             >
         >
     >) {
@@ -405,7 +428,7 @@ export function arrangeRepoGroups({
               onlyShowRecent,
               showHidden,
           });
-    const requestedSorting = sorting ?? SidebarSorting.Name;
+    const requestedSorting = sorting || SidebarSorting.Name;
     /**
      * When the requested sorting cannot change the order (no folder sorting and no group with
      * several threads to rank), sort as Name so these inputs share its cache entry.

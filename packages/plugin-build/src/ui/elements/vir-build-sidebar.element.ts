@@ -1,5 +1,6 @@
 // cspell:words unarchived
 import {
+    buildPluginId,
     hideRepoEndpoint,
     removeRepoEndpoint,
     settingsEndpoint,
@@ -16,10 +17,13 @@ import {
     defineAppElement,
     fetchApi,
     isAdminLoggedIn,
+    matchesShortcut,
     ScreenSize,
     SettingsSection,
     sidebarContextMenuOffset,
     sidebarFolderMenuStyles,
+    spinAnimationCss,
+    spinKeyframesCss,
     trackPointerDrag,
     VirSidebarOptionsMenu,
     VirSidebarSearch,
@@ -40,6 +44,7 @@ import {classMap, css, guard, html, listen, nothing, repeat} from 'element-vir';
 import {
     createSizedIcon,
     LucideChevronDownIcon,
+    LucideLoaderIcon,
     LucideSquarePenIcon,
     PopoverAnchor,
     PopoverTrigger,
@@ -80,6 +85,10 @@ import {
 } from './thread-display.js';
 import {VirBuildAddFolderModal} from './vir-build-add-folder-modal.element.js';
 import {VirBuildArchivedThreadsModal} from './vir-build-archived-threads-modal.element.js';
+import {
+    quickSearchShortcutAction,
+    VirBuildQuickSearchModal,
+} from './vir-build-quick-search-modal.element.js';
 import {VirBuildSidebarFolderGroup} from './vir-build-sidebar-folder-group.element.js';
 import {VirBuildSidebarHeader} from './vir-build-sidebar-header.element.js';
 import {VirBuildThreadRow} from './vir-build-thread-row.element.js';
@@ -111,6 +120,10 @@ function renderRepoChevron(isCollapsed: boolean) {
 const expandedRepoChevron = renderRepoChevron(false);
 const collapsedRepoChevron = renderRepoChevron(true);
 const dropLineThicknessPx = 2;
+const loadingIcon = ViraIcon.assign({
+    icon: createSizedIcon(LucideLoaderIcon, 14),
+});
+
 const newThreadIcon = ViraIcon.assign({
     icon: createSizedIcon(LucideSquarePenIcon, 12),
 });
@@ -137,8 +150,7 @@ const groupsByRepos = new WeakMap<
 const folderGroupsByList = new WeakMap<
     ReturnType<typeof arrangeRepoGroups>,
     Readonly<
-        Omit<Parameters<typeof groupSidebarFolders>[0], 'folders' | 'allFolderPaths'> & {
-            allGroups: ReadonlyArray<ThreadRepoGroup>;
+        Omit<Parameters<typeof groupSidebarFolders>[0], 'folders'> & {
             folderGroups: ReturnType<typeof groupSidebarFolders>;
         }
     >
@@ -246,6 +258,7 @@ const priorityNamesByThread = new WeakMap<
     Readonly<{
         folderName: FolderInfo['name'] | undefined;
         branch: FolderInfo['branch'] | undefined;
+        prTitle: FolderInfo['prTitle'];
         names: ReadonlyArray<string>;
     }>
 >();
@@ -265,17 +278,22 @@ function findPriorityTooltip({
     }
     const cached = priorityNamesByThread.get(thread);
     const names =
-        cached && cached.folderName === folderInfo?.name && cached.branch === folderInfo?.branch
+        cached &&
+        cached.folderName === folderInfo?.name &&
+        cached.branch === folderInfo?.branch &&
+        cached.prTitle === folderInfo?.prTitle
             ? cached.names
             : [
                   thread.title,
                   folderInfo?.name,
                   folderInfo?.branch,
+                  folderInfo?.prTitle,
               ].filter(check.isTruthy);
     if (names !== cached?.names) {
         priorityNamesByThread.set(thread, {
             folderName: folderInfo?.name,
             branch: folderInfo?.branch,
+            prTitle: folderInfo?.prTitle,
             names,
         });
     }
@@ -321,7 +339,42 @@ export const VirBuildSidebar = defineAppElement<{
             settingsModalFolder: undefined as string | undefined,
             /** The manual folder group a drag just made, whose name opens for editing. */
             newFolderGroupId: undefined as string | undefined,
+            isQuickSearchOpen: false,
+            removeQuickSearchListener: undefined as (() => void) | undefined,
         };
+    },
+    init({host, updateState}) {
+        /**
+         * Capture phase, so the shortcut still opens the search while the composer or a terminal
+         * has focus and a handler there would otherwise consume the key first. The Build activity
+         * stays mounted while another is shown, so a hidden sidebar leaves the key alone.
+         */
+        function toggleQuickSearch(event: KeyboardEvent) {
+            if (
+                event.repeat ||
+                !host.checkVisibility() ||
+                !matchesShortcut({
+                    event,
+                    shortcuts: host.instanceInputs.context.readShortcuts(quickSearchShortcutAction),
+                })
+            ) {
+                return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            updateState({
+                isQuickSearchOpen: !host.instanceState.isQuickSearchOpen,
+            });
+        }
+        globalThis.addEventListener('keydown', toggleQuickSearch, true);
+        updateState({
+            removeQuickSearchListener() {
+                globalThis.removeEventListener('keydown', toggleQuickSearch, true);
+            },
+        });
+    },
+    cleanup({state}) {
+        state.removeQuickSearchListener?.();
     },
     hostClasses: {
         'vir-build-sidebar-mobile'({inputs}) {
@@ -368,6 +421,16 @@ export const VirBuildSidebar = defineAppElement<{
                 font-size: 12px;
                 overflow-wrap: anywhere;
                 color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+
+                &.loading {
+                    display: flex;
+                    align-items: center;
+                    gap: 6px;
+
+                    & .spinner {
+                        ${spinAnimationCss}
+                    }
+                }
 
                 &.error {
                     display: flex;
@@ -525,7 +588,7 @@ export const VirBuildSidebar = defineAppElement<{
             }
 
             @media (pointer: coarse) {
-                & .new-thread-wrapper {
+                .new-thread-wrapper {
                     opacity: 1;
                 }
             }
@@ -597,6 +660,8 @@ export const VirBuildSidebar = defineAppElement<{
                     height: 40px;
                 }
             }
+
+            ${spinKeyframesCss}
         `;
     },
     render({inputs, state, updateState, host}) {
@@ -633,19 +698,22 @@ export const VirBuildSidebar = defineAppElement<{
         const {folderInfo: folderInfoByPath, snapshot} = inputs.context.folderData.value;
         const repos = snapshot?.repos || emptySavedRepos;
         const showHidden = inputs.buildState.showHiddenRepos.value;
-        const groups = arrangeRepoGroups({
-            groups: allGroups,
-            folderInfo: folderInfoByPath,
-            repos,
-            sorting: snapshot?.settings.sidebarSorting,
-            sortFolders: snapshot?.settings.sortSidebarFolders,
-            folderOrder: snapshot?.settings.sidebarFolderOrder,
-            threadOrder: snapshot?.settings.sidebarThreadOrder,
-            sideChatMessageAt: sideChatActivity.messageAtByParentId,
-            onlyShowRecent: snapshot?.settings.onlyShowRecent,
-            showHidden,
-            searchQuery: search.query,
-        });
+        function arrangeGroups(searchQuery: string) {
+            return arrangeRepoGroups({
+                groups: allGroups,
+                folderInfo: folderInfoByPath,
+                repos,
+                sorting: snapshot?.settings.sidebarSorting,
+                sortFolders: snapshot?.settings.sortSidebarFolders,
+                folderOrder: snapshot?.settings.sidebarFolderOrder,
+                threadOrder: snapshot?.settings.sidebarThreadOrder,
+                sideChatMessageAt: sideChatActivity.messageAtByParentId,
+                onlyShowRecent: snapshot?.settings.onlyShowRecent,
+                showHidden,
+                searchQuery,
+            });
+        }
+        const groups = arrangeGroups(search.query);
         if (state.openFolderMenuRepoPaths.length) {
             const shownOpenFolderMenuRepoPaths = state.openFolderMenuRepoPaths.filter(
                 (repoPath) => {
@@ -668,11 +736,11 @@ export const VirBuildSidebar = defineAppElement<{
             cachedFolderGroups &&
             cachedFolderGroups.grouping === grouping &&
             cachedFolderGroups.manualGroups === manualGroups &&
-            cachedFolderGroups.allGroups === allGroups
+            cachedFolderGroups.allFolders === allGroups
                 ? cachedFolderGroups.folderGroups
                 : groupSidebarFolders({
                       folders: groups,
-                      allFolderPaths: allGroups.map(({repo}) => repo.path),
+                      allFolders: allGroups,
                       grouping,
                       manualGroups,
                   });
@@ -680,7 +748,7 @@ export const VirBuildSidebar = defineAppElement<{
             folderGroupsByList.set(groups, {
                 grouping,
                 manualGroups,
-                allGroups,
+                allFolders: allGroups,
                 folderGroups,
             });
         }
@@ -861,7 +929,7 @@ export const VirBuildSidebar = defineAppElement<{
                               sidebarFolderOrder: moveInManualOrder({
                                   order:
                                       inputs.context.folderData.value.snapshot?.settings
-                                          .sidebarFolderOrder ?? [],
+                                          .sidebarFolderOrder || [],
                                   existing: allGroups.map(({repo}) => repo.path),
                                   shown: siblings.map(({repo}) => repo.path),
                                   moved: repoPath,
@@ -938,7 +1006,7 @@ export const VirBuildSidebar = defineAppElement<{
                               }
                               await updateSettings({
                                   sidebarFolderGroups: moveFolderToGroup({
-                                      manualGroups: manualGroups ?? [],
+                                      manualGroups: manualGroups || [],
                                       folder: repoPath,
                                       target: newGroup
                                           ? {
@@ -972,7 +1040,7 @@ export const VirBuildSidebar = defineAppElement<{
                         sidebarThreadOrder: moveInManualOrder({
                             order:
                                 inputs.context.folderData.value.snapshot?.settings
-                                    .sidebarThreadOrder ?? [],
+                                    .sidebarThreadOrder || [],
                             existing: threadList.map(({id}) => id),
                             shown: threads.map(({id}) => id),
                             moved: threadId,
@@ -1084,9 +1152,10 @@ export const VirBuildSidebar = defineAppElement<{
                           );
                       })
                     : undefined;
-            const allThreads = allThreadsByRepo.get(group.repo.path) ?? group.threads;
             /** Counted before search filtering. */
-            const threadCount = allThreads.length;
+            const threadCount = isSearching
+                ? (allThreadsByRepo.get(group.repo.path) || group.threads).length
+                : group.threads.length;
             const isHidden = !!reposByPath?.get(group.repo.path)?.hiddenAtMs;
             const menuItems = state.openFolderMenuRepoPaths.includes(group.repo.path)
                 ? renderMenuItemEntries([
@@ -1158,6 +1227,8 @@ export const VirBuildSidebar = defineAppElement<{
                                 {
                                     content: 'Remove folder',
                                     async onClick() {
+                                        const allThreads =
+                                            allThreadsByRepo.get(group.repo.path) || group.threads;
                                         if (
                                             !globalThis.confirm(
                                                 [
@@ -1498,7 +1569,12 @@ export const VirBuildSidebar = defineAppElement<{
                 ${threads || loadError
                     ? nothing
                     : html`
-                          <div class="message">Loading threads…</div>
+                          <div class="message loading">
+                              <${loadingIcon} class="spinner"></${ViraIcon}>
+                              ${inputs.context.folderData.value.live?.listing.startingPlugins.find(
+                                  (startingPlugin) => startingPlugin.pluginId === buildPluginId,
+                              )?.status || 'Loading threads…'}
+                          </div>
                       `}
                 ${allGroups.length || !threads
                     ? nothing
@@ -1699,6 +1775,32 @@ export const VirBuildSidebar = defineAppElement<{
                               },
                           )}
                       ></${VirBuildArchivedThreadsModal}>
+                  `
+                : nothing}
+            ${state.isQuickSearchOpen
+                ? html`
+                      <${VirBuildQuickSearchModal.assign({
+                          context: inputs.context,
+                          arrangeGroups,
+                      })}
+                          ${listen(VirBuildQuickSearchModal.events.close, () => {
+                              updateState({
+                                  isQuickSearchOpen: false,
+                              });
+                          })}
+                          ${listen(VirBuildQuickSearchModal.events.threadSelect, async (event) => {
+                              updateState({
+                                  isQuickSearchOpen: false,
+                              });
+                              await selectThread(event.detail);
+                          })}
+                          ${listen(VirBuildQuickSearchModal.events.folderSelect, async (event) => {
+                              updateState({
+                                  isQuickSearchOpen: false,
+                              });
+                              await startDraft(event.detail);
+                          })}
+                      ></${VirBuildQuickSearchModal}>
                   `
                 : nothing}
             ${state.settingsModalFolder

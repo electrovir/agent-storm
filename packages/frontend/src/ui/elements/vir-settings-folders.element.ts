@@ -364,6 +364,7 @@ export const VirSettingsFolders = defineAppElement<{
                     <${VirFolderTrust.assign({
                         folder: selected.path,
                         trustedFolder: selected.trustedFolder,
+                        refusedFolder: selected.refusedFolder,
                     })}></${VirFolderTrust}>
                 </div>
                 <span class="card-title">Settings files</span>
