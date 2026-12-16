@@ -1,6 +1,6 @@
 // cspell:word unstarted
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {getEnumValues} from '@augment-vir/common';
+import {getEnumValues, type SelectFrom} from '@augment-vir/common';
 import {css, defineElementEvent, html, type HtmlInterpolation, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -87,7 +87,12 @@ export function applyPick({
 }
 
 export function toIssueFieldValues(
-    issue: Readonly<Pick<LinearIssueRow, 'state' | 'priority' | 'assignee' | 'labels' | 'project'>>,
+    issue: Readonly<
+        SelectFrom<
+            LinearIssueRow,
+            {state: true; priority: true; assignee: true; labels: true; project: true}
+        >
+    >,
 ) {
     return {
         state: issue.state,

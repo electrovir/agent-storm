@@ -1,11 +1,11 @@
 import {type PluginCallRequest} from '@agent-storm/common';
-import {AgentStormMarkIcon, type AppContext, defineAppElement} from '@agent-storm/core/frontend';
+import {AgentStormMarkIcon, defineAppElement, type AppContext} from '@agent-storm/core/frontend';
 import {
     chatMarkdownStyles,
     renderChatMarkdown,
 } from '@agent-storm/plugin-build/src/ui/elements/markdown-styles.js';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, wait} from '@augment-vir/common';
+import {extractErrorMessage, wait, type SelectFrom} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {
     asyncProp,
@@ -327,7 +327,9 @@ export const VirLinearIssue = defineAppElement<{
             row,
         }: Readonly<{
             changes: IssueFieldChanges &
-                Readonly<Pick<PluginCallRequest<typeof linearApi, 'updateIssue'>, 'title'>>;
+                Readonly<
+                    SelectFrom<PluginCallRequest<typeof linearApi, 'updateIssue'>, {title: true}>
+                >;
             row: LinearIssueRow;
         }>) {
             const previousRow = state.editedRow;
