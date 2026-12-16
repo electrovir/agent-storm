@@ -9,6 +9,7 @@ import {
     findSelected,
     findSelectedFiles,
     findSelectValueForPath,
+    findSelectValueRange,
     nextSideValue,
     reselectValue,
     retainAvailableMarks,
@@ -116,6 +117,44 @@ describe(filterStatusByPath.name, () => {
 });
 
 describe(findSelected.name, () => {
+    it('reads later files only when a lookup reaches them', () => {
+        const accesses = {
+            laterPathReads: 0,
+        };
+        const first = createFile('first.ts');
+        const later = {
+            ...createFile('later.ts'),
+            get path() {
+                accesses.laterPathReads++;
+                return 'later.ts';
+            },
+        };
+        const indexedStatus = {
+            ...status,
+            unstaged: [
+                first,
+                later,
+            ],
+        };
+        const firstValue = toSelectValue(GitDiffSide.Unstaged, 'first.ts');
+        const laterValue = toSelectValue(GitDiffSide.Unstaged, 'later.ts');
+        assert.strictEquals(findSelected(indexedStatus, firstValue)?.file, first);
+        const firstLookupReads = accesses.laterPathReads;
+        assert.strictEquals(findSelected(indexedStatus, laterValue)?.file, later);
+        assert.strictEquals(findSelected(indexedStatus, firstValue)?.file, first);
+        assert.strictEquals(findSelected(indexedStatus, laterValue)?.file, later);
+        assert.deepEquals(
+            {
+                firstLookupReads,
+                totalReads: accesses.laterPathReads,
+            },
+            {
+                firstLookupReads: 0,
+                totalReads: 1,
+            },
+        );
+    });
+
     it('reads the file from the list its side names', () => {
         assert.deepEquals(
             [
@@ -226,6 +265,39 @@ describe(findSelectedFiles.name, () => {
 });
 
 describe(findFileValueAtOffset.name, () => {
+    it('uses the first occurrence of a repeated path for navigation and ranges', () => {
+        const repeatedStatus = {
+            ...status,
+            unstaged: [
+                ...status.unstaged,
+                createFile('first.ts'),
+            ],
+        };
+        const first = toSelectValue(GitDiffSide.Unstaged, 'first.ts');
+        const second = toSelectValue(GitDiffSide.Unstaged, 'second.ts');
+        assert.deepEquals(
+            {
+                next: findFileValueAtOffset({
+                    status: repeatedStatus,
+                    currentValue: first,
+                    offset: 1,
+                }),
+                range: findSelectValueRange({
+                    status: repeatedStatus,
+                    anchorValue: first,
+                    value: second,
+                }),
+            },
+            {
+                next: second,
+                range: [
+                    first,
+                    second,
+                ],
+            },
+        );
+    });
+
     it('walks across sides and stops at the ends after a caller edits their own list', () => {
         const stagedValue = toSelectValue(GitDiffSide.Staged, 'staged.ts');
         const lastValue = toSelectValue(GitDiffSide.Unstaged, 'third.ts');
@@ -326,6 +398,39 @@ describe(reselectValue.name, () => {
 });
 
 describe(retainAvailableMarks.name, () => {
+    it('checks multiple marks without reading unmarked sides or later files', () => {
+        const accesses = {
+            unrelatedPathReads: 0,
+        };
+        const unrelated = {
+            ...createFile('unrelated.ts'),
+            get path() {
+                accesses.unrelatedPathReads++;
+                return 'unrelated.ts';
+            },
+        };
+        const markedValues = [
+            toSelectValue(GitDiffSide.Unstaged, 'first.ts'),
+            toSelectValue(GitDiffSide.Unstaged, 'second.ts'),
+        ];
+        assert.strictEquals(
+            retainAvailableMarks({
+                status: {
+                    staged: [unrelated],
+                    unstaged: [
+                        createFile('first.ts'),
+                        createFile('second.ts'),
+                        unrelated,
+                    ],
+                    pullRequest: [unrelated],
+                },
+                markedValues,
+            }),
+            markedValues,
+        );
+        assert.strictEquals(accesses.unrelatedPathReads, 0);
+    });
+
     it('checks new marks and drops a file removed by a later status read', () => {
         const staged = toSelectValue(GitDiffSide.Staged, 'staged.ts');
         const markedValues = [
@@ -365,6 +470,44 @@ describe(retainAvailableMarks.name, () => {
 });
 
 describe(nextSideValue.name, () => {
+    it('uses the file position already found when resolving the selection', () => {
+        const accesses = {
+            earlierPathReads: 0,
+        };
+        const selectedPath = 'selected.ts';
+        const nextPath = 'next.ts';
+        const nextStatus = {
+            ...status,
+            unstaged: [
+                {
+                    ...createFile('earlier.ts'),
+                    get path() {
+                        accesses.earlierPathReads++;
+                        return 'earlier.ts';
+                    },
+                },
+                createFile(selectedPath),
+                createFile(nextPath),
+            ],
+        };
+        const selected = findSelected(
+            nextStatus,
+            toSelectValue(GitDiffSide.Unstaged, selectedPath),
+        );
+        assert.isDefined(selected);
+        const readsAfterSelection = accesses.earlierPathReads;
+        assert.deepEquals(
+            {
+                nextValue: nextSideValue(nextStatus, selected),
+                extraReads: accesses.earlierPathReads - readsAfterSelection,
+            },
+            {
+                nextValue: toSelectValue(GitDiffSide.Unstaged, nextPath),
+                extraReads: 0,
+            },
+        );
+    });
+
     it('opens the neighbor that slides into the moved file’s place', () => {
         assert.deepEquals(
             [

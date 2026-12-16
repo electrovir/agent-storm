@@ -75,6 +75,12 @@ const estimatedContextLines = 8;
 const maxPlaceholderHeight = 4000;
 
 const loadingNotesByHeight = new Map<number, HtmlInterpolation>();
+const noLineChangesNote = html`
+    <div class="note">No line changes.</div>
+`;
+const whitespaceOnlyNote = html`
+    <div class="note">Only whitespace changed.</div>
+`;
 
 const svgPreviewsByContent = new WeakMap<
     Readonly<GitDiffFileContents>,
@@ -346,7 +352,7 @@ export const VirDiffReviewFile = defineAppElement<{
                 .call('readFile', {
                     folder: inputs.folder,
                     path: file.path,
-                    oldPath: file.oldPath ?? undefined,
+                    oldPath: file.oldPath || undefined,
                     side: inputs.side,
                     baseCommit: inputs.baseCommit,
                     headCommit: inputs.headCommit,
@@ -559,13 +565,9 @@ export const VirDiffReviewFile = defineAppElement<{
             } else if (drawnChunkCount) {
                 return '';
             } else {
-                return html`
-                    <div class="note">
-                        ${inputs.hideWhitespace && content.oldContent !== content.newContent
-                            ? 'Only whitespace changed.'
-                            : 'No line changes.'}
-                    </div>
-                `;
+                return inputs.hideWhitespace && content.oldContent !== content.newContent
+                    ? whitespaceOnlyNote
+                    : noLineChangesNote;
             }
         }
 

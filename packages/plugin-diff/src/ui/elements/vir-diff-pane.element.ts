@@ -15,7 +15,9 @@ import {
     spinAnimationCss,
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
+import {VirReviewFolderTrust} from '@agent-storm/plugin-review';
 import {extractErrorMessage, getObjectTypedKeys, pickObjectKeys} from '@augment-vir/common';
+import {colorCss} from '@electrovir/color';
 import {HttpMethod} from '@rest-vir/api';
 import {
     asyncProp,
@@ -73,6 +75,8 @@ export const VirDiffPane = defineAppElement<{
     renderCodeView?: RenderDiffCodeView | undefined;
     /** Shown above the desktop file list. */
     sidebarHeader?: HtmlInterpolation | undefined;
+    /** A warning shown above the whole diff. */
+    banner?: HtmlInterpolation | undefined;
     /** Shown at the end of the toolbar. */
     toolbarTrailing?: HtmlInterpolation | undefined;
     /**
@@ -116,18 +120,24 @@ export const VirDiffPane = defineAppElement<{
                 },
             }),
             /**
-             * The trusted folder that covers `folder`. Staging is refused until there is one, and
-             * review folders aren't in the folder list, so this is read for the folder itself.
+             * The trusted or refused folder that covers `folder`, and whether it's a review copy.
+             * Staging is refused until there is a trusted folder, and review folders aren't in the
+             * folder list, so this is read for the folder itself.
              */
-            trustedFolder: asyncProp({
+            folderTrust: asyncProp({
                 async updateCallback({folder}: Readonly<{folder: string}>) {
-                    return (
+                    return pickObjectKeys(
                         await fetchApi(folderSettingsEndpoint, HttpMethod.Post, {
                             requestData: {
                                 folder,
                             },
-                        })
-                    ).trustedFolder;
+                        }),
+                        [
+                            'trustedFolder',
+                            'refusedFolder',
+                            'reviewPullRequest',
+                        ],
+                    );
                 },
             }),
             /** The untrusted folder whose trust modal the user closed. */
@@ -208,6 +218,16 @@ export const VirDiffPane = defineAppElement<{
         .error {
             color: ${viraThemeByKeys.red.foreground.body.foreground.value};
         }
+
+        .banner {
+            flex-shrink: 0;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 6px 12px;
+            /** The vira palette has no orange. Yellow is its warning slot. */
+            ${colorCss(viraThemeByKeys.yellow['behind-bg'].body)};
+        }
     `,
     init({updateState}) {
         updateState({
@@ -231,7 +251,7 @@ export const VirDiffPane = defineAppElement<{
     render({inputs, state, updateState, dispatch, events}) {
         const isMobile = inputs.screenSize === ScreenSize.Mobile;
         state.diffSettings.update();
-        state.trustedFolder.update({
+        state.folderTrust.update({
             folder: inputs.folder,
         });
         /** Until the settings read lands, and if it fails, the toolbar shows these. */
@@ -348,9 +368,9 @@ export const VirDiffPane = defineAppElement<{
                       enableComments: !!inputs.enableComments,
                       folder: inputs.folder,
                       side: state.reviewSide,
-                      baseCommit: state.status?.pullRequestBase ?? undefined,
-                      headCommit: state.status?.pullRequestHead ?? undefined,
-                      files: state.status?.[statusFilesKeys[state.reviewSide]] ?? [],
+                      baseCommit: state.status?.pullRequestBase || undefined,
+                      headCommit: state.status?.pullRequestHead || undefined,
+                      files: state.status?.[statusFilesKeys[state.reviewSide]] || [],
                       hideWhitespace: diffSettings.hideWhitespace,
                       unified,
                       collapseUnchanged: diffSettings.collapseUnchanged,
@@ -431,21 +451,24 @@ export const VirDiffPane = defineAppElement<{
             `;
         }
 
-        const mainTemplate = state.reviewSide
-            ? reviewTemplate
-            : state.statusError || state.diffError
-              ? html`
-                    <div class="placeholder error">${state.statusError || state.diffError}</div>
-                `
-              : hasFiles
-                ? selected
-                    ? renderWholeFile(selected.file.path)
-                    : html`
-                          <div class="placeholder">Select a file to see its diff.</div>
-                      `
-                : html`
-                      <div class="placeholder">No changes in this folder.</div>
-                  `;
+        const isStatusLoading = !state.status && !state.statusError;
+        const mainTemplate = isStatusLoading
+            ? nothing
+            : state.reviewSide
+              ? reviewTemplate
+              : state.statusError || state.diffError
+                ? html`
+                      <div class="placeholder error">${state.statusError || state.diffError}</div>
+                  `
+                : hasFiles
+                  ? selected
+                      ? renderWholeFile(selected.file.path)
+                      : html`
+                            <div class="placeholder">Select a file to see its diff.</div>
+                        `
+                  : html`
+                        <div class="placeholder">No changes in this folder.</div>
+                    `;
 
         const isCodeViewHidden =
             !!state.reviewSide ||
@@ -685,14 +708,33 @@ export const VirDiffPane = defineAppElement<{
             `;
         }
 
-        /** A refused index write asks again even after the prompt was dismissed. */
+        /** A refused index write asks again even after the prompt was dismissed or refused. */
         const isTrustPromptShown =
             inputs.active &&
             !inputs.pullRequestBaseBranch &&
-            state.trustedFolder.isResolved() &&
-            !state.trustedFolder.value &&
-            (state.dismissedTrustFolder !== inputs.folder ||
+            state.folderTrust.isResolved() &&
+            !state.folderTrust.value.trustedFolder &&
+            ((!state.folderTrust.value.refusedFolder &&
+                state.dismissedTrustFolder !== inputs.folder) ||
                 state.indexWriteError?.folder === inputs.folder);
+
+        function closeTrustPrompt() {
+            updateState({
+                dismissedTrustFolder: inputs.folder,
+                indexWriteError: undefined,
+            });
+        }
+
+        function refreshFolderTrust() {
+            closeTrustPrompt();
+            state.folderTrust.forceUpdate({
+                folder: inputs.folder,
+            });
+        }
+
+        const reviewPullRequest = state.folderTrust.isResolved()
+            ? state.folderTrust.value.reviewPullRequest
+            : undefined;
 
         return html`
             ${toolbarTemplate}
@@ -700,26 +742,45 @@ export const VirDiffPane = defineAppElement<{
                 ? html`
                       <${ViraModal.assign({
                           open: true,
-                          modalTitle: 'Trust this folder?',
-                          modalSubtitle: inputs.folder,
+                          modalTitle: reviewPullRequest ? 'Trust this repo?' : 'Trust this folder?',
+                          modalSubtitle: reviewPullRequest
+                              ? `Review of ${reviewPullRequest.owner}/${reviewPullRequest.repoName} #${reviewPullRequest.number}`
+                              : inputs.folder,
                       })}
-                          ${listen(ViraModal.events.modalClose, () => {
-                              updateState({
-                                  dismissedTrustFolder: inputs.folder,
-                                  indexWriteError: undefined,
-                              });
-                          })}
+                          ${listen(ViraModal.events.modalClose, closeTrustPrompt)}
                       >
-                          <${VirFolderTrust.assign({
-                              folder: inputs.folder,
-                              trustedFolder: undefined,
-                          })}
-                              ${listen(VirFolderTrust.events.trustChange, () => {
-                                  state.trustedFolder.forceUpdate({
-                                      folder: inputs.folder,
-                                  });
-                              })}
-                          ></${VirFolderTrust}>
+                          ${reviewPullRequest
+                              ? html`
+                                    <${VirReviewFolderTrust.assign({
+                                        folder: inputs.folder,
+                                        pullRequest: reviewPullRequest,
+                                    })}
+                                        ${listen(
+                                            VirReviewFolderTrust.events.trustDeclined,
+                                            closeTrustPrompt,
+                                        )}
+                                        ${listen(
+                                            VirReviewFolderTrust.events.trustChange,
+                                            refreshFolderTrust,
+                                        )}
+                                    ></${VirReviewFolderTrust}>
+                                `
+                              : html`
+                                    <${VirFolderTrust.assign({
+                                        folder: inputs.folder,
+                                        trustedFolder: undefined,
+                                        refusedFolder: state.folderTrust.isResolved()
+                                            ? state.folderTrust.value.refusedFolder
+                                            : undefined,
+                                        showCancel: true,
+                                    })}
+                                        ${listen(VirFolderTrust.events.cancel, closeTrustPrompt)}
+                                        ${listen(
+                                            VirFolderTrust.events.trustChange,
+                                            refreshFolderTrust,
+                                        )}
+                                    ></${VirFolderTrust}>
+                                `}
                       </${ViraModal}>
                   `
                 : nothing}
@@ -728,6 +789,11 @@ export const VirDiffPane = defineAppElement<{
                       <div class="index-write-error error" role="alert">
                           ${state.indexWriteError.message}
                       </div>
+                  `
+                : nothing}
+            ${inputs.banner
+                ? html`
+                      <div class="banner" role="alert">${inputs.banner}</div>
                   `
                 : nothing}
             <div class="body">
@@ -762,7 +828,7 @@ export const VirDiffPane = defineAppElement<{
                     ? renderSelectedExplanation('beside')
                     : nothing}
                 ${hunkMenuTemplate} ${commentComposerTemplate}
-                ${selected && !content && !state.diffError && !state.reviewSide
+                ${isStatusLoading || (selected && !content && !state.diffError && !state.reviewSide)
                     ? html`
                           <div class="loading-overlay">
                               <${ViraIcon.assign({

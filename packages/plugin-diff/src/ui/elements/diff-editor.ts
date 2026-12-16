@@ -5,7 +5,7 @@ import {getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
 import {bracketMatching, foldGutter} from '@codemirror/language';
 import {Chunk, MergeView, unifiedMergeView} from '@codemirror/merge';
-import {EditorState, Text, type Extension, type Range} from '@codemirror/state';
+import {EditorState, RangeSetBuilder, Text, type Extension} from '@codemirror/state';
 import {
     Decoration,
     EditorView,
@@ -131,7 +131,7 @@ function wholeLineChangedExtension({
     const lineDecoration = Decoration.line({
         class: wholeLineChangedClass,
     });
-    const ranges: Range<Decoration>[] = [];
+    const ranges = new RangeSetBuilder<Decoration>();
     chunks.forEach((chunk) => {
         const base = chunk[from];
         const end = chunk[to];
@@ -161,14 +161,14 @@ function wholeLineChangedExtension({
             while (change && change[from] <= covered) {
                 covered = Math.max(covered, change[to]);
                 if (covered >= afterLastCharacter) {
-                    ranges.push(lineDecoration.range(line.from));
+                    ranges.add(line.from, line.from, lineDecoration);
                     break;
                 }
                 change = changes.next().value;
             }
         }
     });
-    return EditorView.decorations.of(Decoration.set(ranges, true));
+    return EditorView.decorations.of(ranges.finish());
 }
 
 /**
@@ -373,6 +373,13 @@ function mountDiffEditor({
     onGeometryChange?: DiffGeometryChangeListener | undefined;
 }>) {
     traceEditorPasses();
+    /**
+     * The `Text` objects are split on `\n` only, so a `\r` stays inside its line. CodeMirror also
+     * splits a string document on `\r`, so content with one goes in as a string to keep its line
+     * numbers matching the diff chunks, which are built from the `Text` objects.
+     */
+    const oldDoc = oldContent.includes('\r') ? oldContent : oldText;
+    const newDoc = newContent.includes('\r') ? newContent : newText;
     const sharedExtensions = getOrSetFromMap(
         baseExtensionsBySettings,
         `${isDark}:${softWrap}`,
@@ -403,7 +410,7 @@ function mountDiffEditor({
         const view = new EditorView({
             parent,
             root,
-            doc: newContent,
+            doc: newDoc,
             extensions: [
                 ...sharedExtensions,
                 ...syntaxExtensions,
@@ -419,7 +426,7 @@ function mountDiffEditor({
                 reviewComments,
                 geometryListener,
                 unifiedMergeView({
-                    original: oldContent,
+                    original: oldDoc,
                     /** Read-only pane: there is nothing to revert a chunk into. */
                     mergeControls: false,
                     diffConfig,
@@ -438,7 +445,7 @@ function mountDiffEditor({
         parent,
         root,
         a: {
-            doc: oldContent,
+            doc: oldDoc,
             extensions: [
                 ...sharedExtensions,
                 ...syntaxExtensions,
@@ -454,7 +461,7 @@ function mountDiffEditor({
             ],
         },
         b: {
-            doc: newContent,
+            doc: newDoc,
             extensions: [
                 ...sharedExtensions,
                 ...syntaxExtensions,
@@ -726,7 +733,7 @@ export function blurDiffEditorOnScroll(host: Readonly<HTMLElement>) {
      */
     function blurFocusedEditor() {
         const focused = host.shadowRoot?.activeElement;
-        const editorContent = focused?.shadowRoot?.activeElement ?? focused;
+        const editorContent = focused?.shadowRoot?.activeElement || focused;
         if (
             editorContent instanceof HTMLElement &&
             editorContent.classList.contains('cm-content')

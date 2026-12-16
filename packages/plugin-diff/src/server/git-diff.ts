@@ -16,6 +16,7 @@ import {
     extractExtension,
     filterMap,
     retry,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
 import {
@@ -134,7 +135,7 @@ const gitFileChangesByStatusLetter: Readonly<Record<string, GitFileChange>> = {
  * describes a single tree comparison, so unlike the two-letter code there is nothing to collapse.
  */
 export function changeFromStatusLetter(letter: string): GitFileChange {
-    return gitFileChangesByStatusLetter[letter] ?? GitFileChange.Modified;
+    return gitFileChangesByStatusLetter[letter] || GitFileChange.Modified;
 }
 
 type StatusEntry = {
@@ -244,7 +245,7 @@ async function readChangedEntries({folder, side}: Readonly<{folder: string; side
 
 type NumstatCountsByPath = Map<
     GitDiffStatus['staged'][number]['path'],
-    Pick<GitDiffStatus['staged'][number], 'insertions' | 'deletions'>
+    SelectFrom<GitDiffStatus['staged'][number], {insertions: true; deletions: true}>
 >;
 
 /** Renames put the old and new paths after an empty path in the numstat record. */
@@ -382,7 +383,7 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
                 path: entry.path,
                 change: entry.stagedChange,
                 oldPath: entry.oldPath,
-                ...(stagedCounts?.get(entry.path) ?? noLineCounts),
+                ...(stagedCounts?.get(entry.path) || noLineCounts),
             });
         }
         if (entry.unstagedChange) {
@@ -390,7 +391,7 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
                 path: entry.path,
                 change: entry.unstagedChange,
                 oldPath: undefined,
-                ...(unstagedCounts?.get(entry.path) ?? noLineCounts),
+                ...(unstagedCounts?.get(entry.path) || noLineCounts),
             });
         }
     });
@@ -760,9 +761,9 @@ const specsForSide: Readonly<
         GitDiffSide,
         (
             params: Readonly<
-                Pick<
+                SelectFrom<
                     PluginCallRequest<typeof diffApi, 'readFile'>,
-                    'path' | 'oldPath' | 'baseCommit' | 'headCommit'
+                    {path: true; oldPath: true; baseCommit: true; headCommit: true}
                 >
             >,
         ) => SidePaths
@@ -1187,7 +1188,7 @@ async function readBatchRestorePaths({
         }
     }
     return resolvedPaths.flatMap((path, index) => {
-        return restorePathsByPath.get(path) ?? [assertWrap.isDefined(paths[index])];
+        return restorePathsByPath.get(path) || [assertWrap.isDefined(paths[index])];
     });
 }
 

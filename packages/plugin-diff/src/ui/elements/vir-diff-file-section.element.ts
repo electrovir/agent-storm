@@ -52,6 +52,12 @@ const reviewIconBinding = ViraIcon.assign({
     icon: reviewIcon,
 });
 const markedValueSets = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
+/**
+ * Rows a section renders before asking to show more. A working tree with thousands of untracked
+ * files (a freshly generated asset folder) otherwise puts around twenty elements per file into the
+ * page, which stalls every render of the page around it, not just this list.
+ */
+const rowPageSize = 200;
 
 /** Direction the row's stage button moves the file, matching {@link stageActionLabels}. */
 const stageActionIconBindings = {
@@ -101,6 +107,11 @@ export const VirDiffFileSection = defineAppElement<{
                 isCollapsed: boolean;
             }>
         >(),
+    },
+    state() {
+        return {
+            shownRowCount: rowPageSize,
+        };
     },
     styles: css`
         :host {
@@ -256,6 +267,21 @@ export const VirDiffFileSection = defineAppElement<{
 
         ${fileRowStyles}
 
+        .show-more {
+            padding: 3px 8px;
+            appearance: none;
+            border: none;
+            background: none;
+            cursor: pointer;
+            font: inherit;
+            text-align: left;
+            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+
+            &:hover {
+                ${colorCss(viraThemeByKeys.grey.foreground.body)};
+            }
+        }
+
         .badge-slot {
             display: flex;
             flex-grow: 0;
@@ -263,8 +289,8 @@ export const VirDiffFileSection = defineAppElement<{
             cursor: pointer;
         }
     `,
-    render({inputs, dispatch, events}) {
-        const files = inputs.status?.[statusFilesKeys[inputs.side]] ?? [];
+    render({inputs, state, updateState, dispatch, events}) {
+        const files = inputs.status?.[statusFilesKeys[inputs.side]] || [];
 
         /**
          * Bulk buttons in the header. `stopPropagation` keeps the click from reaching the
@@ -342,9 +368,18 @@ export const VirDiffFileSection = defineAppElement<{
                 inputs.selectedValue,
                 inputs.markedValues,
                 isDiscardDisabled,
+                state.shownRowCount,
             ],
             () => {
                 const side = inputs.side;
+                /** A file opened from elsewhere, such as a review comment, stays in view. */
+                const shownRowCount = Math.max(
+                    state.shownRowCount,
+                    files.findIndex((file) => {
+                        return toSelectValue(side, file.path) === inputs.selectedValue;
+                    }) + 1,
+                );
+                const hiddenRowCount = files.length - shownRowCount;
                 const stageIconBinding = stageActionIconBindings[side];
                 const markedValues = getOrSetFromMap(markedValueSets, inputs.markedValues, () => {
                     return new Set(inputs.markedValues);
@@ -352,7 +387,7 @@ export const VirDiffFileSection = defineAppElement<{
                 const markedTargets = stageIconBinding
                     ? findSelectedFiles(inputs.status, inputs.markedValues)
                     : undefined;
-                return files.map((file) => {
+                const rows = files.slice(0, shownRowCount).map((file) => {
                     const value = toSelectValue(side, file.path);
                     const isMarked = markedValues.has(value);
                     const isSelected = value === inputs.selectedValue;
@@ -368,7 +403,7 @@ export const VirDiffFileSection = defineAppElement<{
                          */
                         function readRowTargets() {
                             return (
-                                markedRowTargets ?? [
+                                markedRowTargets || [
                                     {
                                         side,
                                         file,
@@ -468,6 +503,24 @@ export const VirDiffFileSection = defineAppElement<{
                         renderRow,
                     );
                 });
+                return html`
+                    ${rows}
+                    ${hiddenRowCount > 0
+                        ? html`
+                              <button
+                                  type="button"
+                                  class="show-more"
+                                  ${listen('click', () => {
+                                      updateState({
+                                          shownRowCount: shownRowCount + rowPageSize,
+                                      });
+                                  })}
+                              >
+                                  Show more (${hiddenRowCount} hidden)
+                              </button>
+                          `
+                        : nothing}
+                `;
             },
         );
 
