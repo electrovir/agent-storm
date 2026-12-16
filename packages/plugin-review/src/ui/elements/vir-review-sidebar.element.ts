@@ -215,8 +215,8 @@ export const VirReviewSidebar = defineAppElement<{
                 : undefined;
         /** Enter opens the top row as rendered, so it follows the repo grouping. */
         const firstSearchResult = isSearching
-            ? (pullRequestGroups?.[0]?.pullRequests[0] ??
-              reviewedPullRequestGroups?.[0]?.pullRequests[0])
+            ? pullRequestGroups?.[0]?.pullRequests[0] ||
+              reviewedPullRequestGroups?.[0]?.pullRequests[0]
             : undefined;
 
         const errorMessage = state.actionError || shownQueue?.loadError || shownQueue?.queue?.error;

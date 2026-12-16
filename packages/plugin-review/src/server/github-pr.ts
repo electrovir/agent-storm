@@ -26,6 +26,7 @@ import {
     filterMap,
     getObjectTypedEntries,
     wrapInTry,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {extractCommandStderr, looksRateLimited, normalizePath, runGh} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
@@ -1120,7 +1121,8 @@ export async function shareFolderPrStatus({
 }: Readonly<{
     folder: string;
     slug: Readonly<RepoSlug>;
-    pr: StatusFieldsPr & Pick<Parameters<typeof countAwaitedReviewers>[0], 'reviewRequests'>;
+    pr: StatusFieldsPr &
+        SelectFrom<Parameters<typeof countAwaitedReviewers>[0], {reviewRequests: true}>;
 }>) {
     const status = toFetchedPrStatus(pr);
     const prFields = {

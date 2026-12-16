@@ -286,6 +286,7 @@ export const VirReviewSidebarRow = defineAppElement<{
                     class="row"
                     slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
                     ?data-active=${inputs.isActive}
+                    aria-current=${inputs.isActive ? 'page' : nothing}
                     ?data-draft=${inputs.pr.isDraft}
                     ?data-menu-open=${state.isMenuOpen}
                     ?data-mobile=${inputs.mobileModal}

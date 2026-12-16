@@ -1,4 +1,10 @@
-import {PaneStatus, PrStatus, type ReviewQueue, type ReviewQueuePr} from '@agent-storm/common';
+import {
+    ManualReviewVerdict,
+    PaneStatus,
+    PrStatus,
+    type ReviewQueue,
+    type ReviewQueuePr,
+} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {convertDuration} from 'date-vir';
@@ -11,7 +17,7 @@ import {
     pullRequestRouteKey,
     type PrQueues,
 } from './pr-queues.js';
-import {ReviewVerdict, toRepoKey, type PrReviews} from './pr-reviews.js';
+import {toRepoKey, type PrReviews} from './pr-reviews.js';
 
 function createPr(overrides: Partial<ReviewQueuePr>): ReviewQueuePr {
     return {
@@ -34,7 +40,6 @@ function createPr(overrides: Partial<ReviewQueuePr>): ReviewQueuePr {
         threadStatus: PaneStatus.None,
         author: 'someone',
         authorAvatarUrl: '',
-        isAuthorTrusted: true,
         assignees: [],
         ...overrides,
     };
@@ -104,7 +109,7 @@ describe(countPendingReviewPrs.name, () => {
             ...noVerdicts,
             verdicts: {
                 [reviewedPr.url]: {
-                    verdict: ReviewVerdict.Approve,
+                    verdict: ManualReviewVerdict.Approve,
                     prStatus: PrStatus.Approved,
                     requestedAt,
                 },
@@ -224,7 +229,7 @@ describe(getShownPrQueues.name, () => {
                 reviewPrs: {},
                 verdicts: {
                     [pr.url]: {
-                        verdict: ReviewVerdict.Approve,
+                        verdict: ManualReviewVerdict.Approve,
                         prStatus: PrStatus.Approved,
                         requestedAt:
                             Date.now() -
@@ -264,12 +269,12 @@ describe(getShownPrQueues.name, () => {
             reviewPrs: {},
             verdicts: {
                 [sentPr.url]: {
-                    verdict: ReviewVerdict.Approve,
+                    verdict: ManualReviewVerdict.Approve,
                     prStatus: PrStatus.Approved,
                     requestedAt: Date.now(),
                 },
                 [localPr.url]: {
-                    verdict: ReviewVerdict.RequestChanges,
+                    verdict: ManualReviewVerdict.RequestChanges,
                     prStatus: PrStatus.ChangesRequested,
                     requestedAt: Date.now(),
                 },

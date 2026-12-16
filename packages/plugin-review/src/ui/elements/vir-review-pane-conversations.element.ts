@@ -9,7 +9,7 @@ import {
 } from '@agent-storm/common';
 import {defineAppElement, spinAnimationCss, spinKeyframesCss} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {getOrSetFromMap} from '@augment-vir/common';
+import {getOrSet, getOrSetFromMap, type SelectFrom} from '@augment-vir/common';
 import {css, html, listen, nothing, repeat} from 'element-vir';
 import {createSizedIcon, LucideLoaderIcon, ViraDropdown, ViraIcon} from 'vira';
 import {type PrReviewsObservable} from '../../util/pr-reviews.js';
@@ -90,16 +90,17 @@ function readConversationTimeline(pr: Readonly<ReviewPr>, sortOrder: Conversatio
     const timelines = getOrSetFromMap(conversationTimelinesByPr, pr, () => {
         return {};
     });
-    timelines[ConversationSortOrder.OldestFirst] ??= buildConversationTimeline(pr);
-    timelines[sortOrder] ??= timelines[ConversationSortOrder.OldestFirst].toSorted(
-        (first, second) => {
+    const oldestFirst = getOrSet(timelines, ConversationSortOrder.OldestFirst, () => {
+        return buildConversationTimeline(pr);
+    });
+    return getOrSet(timelines, sortOrder, () => {
+        return oldestFirst.toSorted((first, second) => {
             return (
                 conversationSortDirections[sortOrder] *
                 first.createdAt.localeCompare(second.createdAt)
             );
-        },
-    );
-    return timelines[sortOrder];
+        });
+    });
 }
 
 /**
@@ -107,7 +108,9 @@ function readConversationTimeline(pr: Readonly<ReviewPr>, sortOrder: Conversatio
  * resolve, and reaction sent from it.
  */
 export const VirReviewPaneConversations = defineAppElement<{
-    pullRequest: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number' | 'branchName'>>;
+    pullRequest: Readonly<
+        SelectFrom<ReviewQueuePr, {owner: true; repoName: true; number: true; branchName: true}>
+    >;
     /** Reloaded after each reply, resolve, or reaction. */
     prReviews: PrReviewsObservable;
     /** Undefined until the PR's first fetch lands. */

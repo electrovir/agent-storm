@@ -3,9 +3,8 @@
 import {
     collaboratorAssociations,
     findNearestFolderSetting,
-    ForgeType,
+    finishedPrStatuses,
     GitHubReviewState,
-    isTrustedBot,
     ManualReviewStatus,
     PaneStatus,
     parseInsertedCodeOwners,
@@ -18,7 +17,6 @@ import {
     RawReviewDecision,
     RawReviewState,
     RawThreadSubjectType,
-    ThreadOrigin,
     toOpenPrStatus,
     type GitHubReview,
     type GitHubReviewRequest,
@@ -43,6 +41,7 @@ import {
     wait,
     wrapInTry,
     type MaybePromise,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
 import {isFolderTrusted, manualReviewSkillDir, packGraphqlParts} from 'agent-storm-util';
@@ -78,16 +77,18 @@ import {
     toThread,
 } from './github-pr.js';
 import {
+    isReviewRunning,
     listenToManualReviewState,
     postedVerdictStatuses,
     readManualReviewEntry,
     readManualReviewState,
     readManualReviewStateLookup,
     toReviewFolder,
+    updateManualReviewEntry,
 } from './manual-review-state.js';
+import {isWritingReviewExplanations} from './review-explanations.js';
 import {deleteReviewFolder} from './review-folders.js';
 import {readReviewHost} from './review-host.js';
-import {readReviewThreadStatusLookup} from './review-threads.js';
 import {findReviewedCheckouts} from './reviewed-checkouts.js';
 
 const githubUserFields = {
@@ -109,6 +110,8 @@ const rawReviewPrShape = defineShape({
     bodyText: '',
     createdAt: '',
     isDraft: false,
+    /** Search can still match `is:open` for a while after the PR merges or closes. */
+    state: enumShape(RawPrState),
     /** Null when the base branch requires no reviews. */
     reviewDecision: nullableShape(enumShape(RawReviewDecision)),
     mergeStateStatus: enumShape(RawMergeState),
@@ -207,7 +210,7 @@ const searchPageFields = [
     '    pageInfo { endCursor hasNextPage }',
     '    nodes {',
     '      ... on PullRequest {',
-    '        number url title titleHTML body bodyHTML bodyText createdAt isDraft reviewDecision mergeStateStatus viewerDidAuthor authorAssociation headRefOid',
+    '        number url title titleHTML body bodyHTML bodyText createdAt isDraft state reviewDecision mergeStateStatus viewerDidAuthor authorAssociation headRefOid',
     '        viewerLatestReview { submittedAt }',
     '        viewerLatestReviewRequest { id }',
     /** Only the count: listing the requested reviewers would add a nested list to every PR. */
@@ -447,7 +450,6 @@ function createPrQueue({
         params: Readonly<{
             prs: ReadonlyArray<Readonly<RawReviewPr>>;
             login: string;
-            trustedBotLogins: ReadonlyArray<string>;
         }>,
     ) => ReviewQueuePr[];
     afterUpdate?:
@@ -528,8 +530,6 @@ function createPrQueue({
             const pullRequests = organize({
                 prs: [...prsByUrl.values()],
                 login: cache.viewerLogin,
-                trustedBotLogins: (await readReviewHost().loadSettings()).forges[ForgeType.Github]
-                    .trustedBotLogins,
             });
             await Promise.all(
                 pullRequests
@@ -838,26 +838,13 @@ async function resolvePrQueue({
           }>
         | undefined;
 }>) {
-    const folders = new Set<string>();
-    [
+    const findManualReview = [
         queue,
         reviewer?.reviewed,
         reviewer?.assigned,
-    ].forEach((snapshot) => {
-        snapshot?.pullRequests.forEach((pr) => {
-            folders.add(readQueuedPrFolder(pr));
-        });
-    });
-    const [
-        aiStatusLookup,
-        findManualReview,
-    ] = await Promise.all([
-        readReviewThreadStatusLookup({
-            folders: [...folders],
-            origin: ThreadOrigin.Review,
-        }),
-        folders.size ? readManualReviewStateLookup() : undefined,
-    ]);
+    ].some((snapshot) => snapshot?.pullRequests.length)
+        ? await readManualReviewStateLookup()
+        : undefined;
 
     function withStatuses({
         pullRequests,
@@ -866,31 +853,45 @@ async function resolvePrQueue({
         getRefreshStatus,
     }: Readonly<PrQueueSnapshot>) {
         return {
-            pullRequests: pullRequests.map((pr) => {
-                const manualReview = findManualReview?.(pr);
-                return {
-                    ...pr,
-                    isAwaitingViewerReview:
-                        pr.isAwaitingViewerReview &&
-                        !(
-                            manualReview &&
-                            !manualReview.isPending &&
-                            submittedReviewStatuses[manualReview.status] &&
-                            manualReview.lastUpdatedAt > fetchStartedAt
-                        ),
-                    threadStatus: aiStatusLookup(readQueuedPrFolder(pr)),
-                    prStatus: toManualReviewPrStatus({
-                        prStatus:
-                            readReviewHost().readBranchPrStatus({
-                                owner: pr.owner,
-                                name: pr.repoName,
-                                branchName: pr.branchName,
-                                url: pr.url,
-                            }) || pr.prStatus,
-                        review: manualReview,
-                    }),
-                };
-            }),
+            pullRequests: filterMap(
+                pullRequests,
+                (pr) => {
+                    /** Build's folder lookups can learn that a PR merged before the next search. */
+                    const prStatus =
+                        readReviewHost().readBranchPrStatus({
+                            owner: pr.owner,
+                            name: pr.repoName,
+                            branchName: pr.branchName,
+                            url: pr.url,
+                        }) || pr.prStatus;
+                    if (finishedPrStatuses[prStatus]) {
+                        return undefined;
+                    }
+                    const manualReview = findManualReview?.(pr);
+                    return {
+                        ...pr,
+                        isAwaitingViewerReview:
+                            pr.isAwaitingViewerReview &&
+                            !(
+                                manualReview &&
+                                !manualReview.isPending &&
+                                submittedReviewStatuses[manualReview.status] &&
+                                manualReview.lastUpdatedAt > fetchStartedAt
+                            ),
+                        threadStatus:
+                            isReviewRunning(pr.url) ||
+                            (!!manualReview?.folder &&
+                                isWritingReviewExplanations(manualReview.folder))
+                                ? PaneStatus.Busy
+                                : PaneStatus.None,
+                        prStatus: toManualReviewPrStatus({
+                            prStatus,
+                            review: manualReview,
+                        }),
+                    };
+                },
+                check.isDefined,
+            ),
             updatedAt,
             ...getRefreshStatus(),
         };
@@ -1140,7 +1141,7 @@ const submittedReviewStatuses: Readonly<Record<ManualReviewStatus, boolean>> = {
     [ManualReviewStatus.Started]: false,
 };
 
-/** Statuses that become `ReviewStarted` once the manual-review skill starts on the branch. */
+/** Statuses that become `ReviewStarted` once a manual review starts on the branch. */
 const owedReviewStatuses: Readonly<Record<PrStatus, boolean>> = {
     [PrStatus.None]: false,
     [PrStatus.AwaitingReview]: true,
@@ -1158,8 +1159,8 @@ const owedReviewStatuses: Readonly<Record<PrStatus, boolean>> = {
 };
 
 /**
- * Turns a review the viewer owes into `ReviewStarted` once the manual-review skill has finished
- * setting it up and watch mode is done changing the branch.
+ * Turns a review the viewer owes into `ReviewStarted` once the manual review has finished setting
+ * it up, its AI explanations are written, and watch mode is done changing the branch.
  */
 export async function applyManualReviewStatus({
     prStatus,
@@ -1187,14 +1188,15 @@ function toManualReviewPrStatus({
 }: Readonly<{prStatus: PrStatus; review: Readonly<ManualReviewState> | undefined}>) {
     return owedReviewStatuses[prStatus] &&
         review?.status === ManualReviewStatus.Started &&
-        !review.isPending
+        !review.isPending &&
+        !(review.folder && isWritingReviewExplanations(review.folder))
         ? PrStatus.ReviewStarted
         : prStatus;
 }
 
 /**
- * Closes the editor window the manual-review skill recorded for the branch's review, without
- * waiting for the skill to post the verdict.
+ * Closes the editor window the manual review recorded for the branch's review, without waiting for
+ * it to post the verdict.
  */
 export async function closeReviewWindow(branch: Readonly<PullRequestBranch>) {
     const folder = (await readManualReviewEntry(branch))?.folder;
@@ -1206,7 +1208,7 @@ export async function closeReviewWindow(branch: Readonly<PullRequestBranch>) {
 }
 
 /**
- * Closes the editor window a review was read in once the skill posts its approval or change
+ * Closes the editor window a review was read in once a manual review posts its approval or change
  * request, whether the Review tab's buttons or a terminal asked for it. Verdicts already posted
  * when the server starts are left alone.
  */
@@ -1258,19 +1260,10 @@ export function startPostedVerdictWatch() {
 }
 
 /**
- * Creates the folder a queued PR is reviewed in, if it's missing, and answers with it. Waits for
- * the first fetch when GitHub hasn't been queried yet, so a reloaded review URL still resolves.
+ * The PR from the Review or Assignee queue. Waits for the first fetch when GitHub hasn't been
+ * queried yet, so a reloaded review URL still resolves. Throws when neither queue has it.
  */
-export async function resolveReviewFolder({
-    owner,
-    repoName,
-    number,
-    createFolder,
-}: Readonly<
-    PullRequestRef & {
-        createFolder: boolean;
-    }
->) {
+export async function findQueuedPr({owner, repoName, number}: Readonly<PullRequestRef>) {
     function findRequestedPr() {
         for (const queue of reviewableQueues) {
             const pullRequest = queue.cache.pullRequests.find((pr) => {
@@ -1304,10 +1297,27 @@ export async function resolveReviewFolder({
         return findRequestedPr();
     }
 
-    const pullRequest = findRequestedPr() ?? (await waitForRequestedPr());
+    const pullRequest = findRequestedPr() || (await waitForRequestedPr());
     if (!pullRequest?.branchName) {
         throw new Error(`${owner}/${repoName}#${number} isn't in your Review or Assignee queue.`);
     }
+    return pullRequest;
+}
+
+/**
+ * Creates the folder a queued PR is reviewed in, if it's missing, and answers with it. Records the
+ * PR's author on a review recorded without one, which its review folder's trust needs.
+ */
+export async function resolveReviewFolder({
+    createFolder,
+    ...ref
+}: Readonly<
+    PullRequestRef & {
+        createFolder: boolean;
+    }
+>) {
+    const pullRequest = await findQueuedPr(ref);
+    const {owner, repoName, number} = pullRequest;
     const folder = toReviewFolder(pullRequest);
     if (
         !doesPathContain({
@@ -1322,6 +1332,19 @@ export async function resolveReviewFolder({
     if (createFolder) {
         await mkdir(folder, {
             recursive: true,
+        });
+    }
+    const entry = await readManualReviewEntry(pullRequest);
+    if (entry && !entry.author && pullRequest.author) {
+        await updateManualReviewEntry({
+            repo: `${owner}/${repoName}`,
+            branchName: pullRequest.branchName,
+            update(stored) {
+                return {
+                    ...stored,
+                    author: pullRequest.author,
+                };
+            },
         });
     }
     return {
@@ -1347,6 +1370,47 @@ function assertPrNumber(number: number) {
     if (!Number.isSafeInteger(number) || number < 1) {
         throw new Error(`"${number}" isn't a PR number.`);
     }
+}
+
+const rawPrAuthorShape = defineShape({
+    repository: {
+        pullRequest: {
+            author: nullableShape({
+                ...githubUserFields,
+                __typename: enumShape(RawActorType),
+            }),
+            authorAssociation: enumShape(RawAuthorAssociation),
+        },
+    },
+});
+
+/**
+ * What the trust prompt shows about whoever opened the PR. Undefined when GitHub doesn't say who
+ * that is.
+ */
+export async function fetchPrAuthorProfile({owner, repoName, number}: Readonly<PullRequestRef>) {
+    assertPrNumber(number);
+    const {pullRequest} = assertWrapValidShape(
+        await runGraphql(
+            [
+                'query($owner: String!, $name: String!) {',
+                `  repository(owner: $owner, name: $name) { pullRequest(number: ${number}) { authorAssociation author { __typename ${userFields} } } }`,
+                '}',
+            ].join('\n'),
+            {
+                owner,
+                name: repoName,
+            },
+        ),
+        rawPrAuthorShape,
+    ).repository;
+    return pullRequest.author
+        ? {
+              avatarUrl: pullRequest.author.avatarUrl,
+              isBot: pullRequest.author.__typename === RawActorType.Bot,
+              isCollaborator: collaboratorAssociations[pullRequest.authorAssociation],
+          }
+        : undefined;
 }
 
 function createReviewPrGraphql(number: number) {
@@ -1674,7 +1738,7 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
     function readPushes({
         commits,
         forcePushes,
-    }: Readonly<Pick<NonNullable<typeof pullRequest>, 'commits' | 'forcePushes'>>) {
+    }: Readonly<SelectFrom<NonNullable<typeof pullRequest>, {commits: true; forcePushes: true}>>) {
         const pushes: ReviewPr['pushes'] = [];
         commits.nodes.forEach((item) => {
             pushes.push({
@@ -1909,17 +1973,14 @@ async function fetchSearchPages(searchQuery: string) {
 export function organizeReviewQueue({
     prs,
     login,
-    trustedBotLogins,
 }: Readonly<{
     prs: ReadonlyArray<Readonly<RawReviewPr>>;
     login: string;
-    trustedBotLogins: ReadonlyArray<string>;
 }>) {
     const sortNumbersByPr = new Map<Readonly<RawReviewPr>, number>();
     return organizePrs({
         prs,
         login,
-        trustedBotLogins,
         sortNumber(pr) {
             return getOrSetFromMap(sortNumbersByPr, pr, () => reviewerSortNumber(pr, login));
         },
@@ -1934,16 +1995,13 @@ export function organizeReviewQueue({
 export function organizeAssigneeQueue({
     prs,
     login,
-    trustedBotLogins,
 }: Readonly<{
     prs: ReadonlyArray<Readonly<RawReviewPr>>;
     login: string;
-    trustedBotLogins: ReadonlyArray<string>;
 }>) {
     return organizePrs({
         prs,
         login,
-        trustedBotLogins,
         sortNumber(pr) {
             return pr.isDraft ? 0 : 10_000;
         },
@@ -1956,16 +2014,17 @@ const loggedUnsafeBranchPrUrls = new Set<string>();
 function organizePrs({
     prs,
     login,
-    trustedBotLogins,
     sortNumber,
 }: Readonly<{
     prs: ReadonlyArray<Readonly<RawReviewPr>>;
     login: string;
-    trustedBotLogins: ReadonlyArray<string>;
     sortNumber: (pr: Readonly<RawReviewPr>) => number;
 }>): ReviewQueuePr[] {
     const prsByOwner = new Map<string, Readonly<RawReviewPr>[]>();
     prs.forEach((pr) => {
+        if (pr.state !== RawPrState.Open) {
+            return;
+        }
         const branchName = pr.headRef?.name || '';
         if (branchName && !isSafeBranchName(branchName)) {
             if (!loggedUnsafeBranchPrUrls.has(pr.url)) {
@@ -2004,12 +2063,6 @@ function organizePrs({
                 threadStatus: PaneStatus.None,
                 author: pr.author?.login || '',
                 authorAvatarUrl: pr.author?.avatarUrl || '',
-                isAuthorTrusted:
-                    collaboratorAssociations[pr.authorAssociation] ||
-                    isTrustedBot({
-                        author: pr.author,
-                        trustedBotLogins,
-                    }),
                 assignees: assigneesOf(pr).map((user) => {
                     return {
                         login: user.login,
@@ -2053,7 +2106,7 @@ function reviewerSortNumber(pr: Readonly<RawReviewPr>, login: string) {
         triggerText: 'primary reviewer',
     }).includes(login);
     const isCodeOwner = (
-        parseInsertedCodeOwners(pr.body) ??
+        parseInsertedCodeOwners(pr.body) ||
         parseDescriptionUsers({
             bodyText: pr.bodyText,
             triggerText: 'code owner',
@@ -2173,25 +2226,23 @@ function listChainedPrs({
 }
 
 /**
- * Runs the first review init command found in a PR's review folder: the user's command for the PR's
- * repo, then the nearest folder settings file's, then the user's global one.
+ * Runs the first review init command found for a PR's review folder: the user's command for the
+ * PR's repo, then the nearest folder settings file's, then the user's global one.
  */
-export async function runReviewInitCmd({owner, repoName, number}: Readonly<PullRequestRef>) {
-    const [
-        reviewFolder,
-        settings,
-    ] = await Promise.all([
-        resolveReviewFolder({
-            owner,
-            repoName,
-            number,
-            createFolder: false,
-        }),
-        readReviewHost()
-            .loadSettings()
-            .catch(() => undefined),
-    ]);
-    if (!settings || !(await isFolderTrusted(reviewFolder.folder))) {
+export async function runReviewInitCmd({
+    owner,
+    repoName,
+    folder,
+}: Readonly<
+    SelectFrom<PullRequestRef, {owner: true; repoName: true}> & {
+        /** The PR's review folder. */
+        folder: string;
+    }
+>) {
+    const settings = await readReviewHost()
+        .loadSettings()
+        .catch(() => undefined);
+    if (!settings || !(await isFolderTrusted(folder))) {
         return;
     }
     const command =
@@ -2199,19 +2250,19 @@ export async function runReviewInitCmd({owner, repoName, number}: Readonly<PullR
             return repo.owner === owner && repo.repoName === repoName;
         })?.initCmd ||
         findNearestFolderSetting(
-            await readReviewHost().loadFolderSettings(reviewFolder.folder),
+            await readReviewHost().loadFolderSettings(folder),
             (folderSettings) => folderSettings.review?.initCmd,
         ) ||
         settings.review.initCmd;
     if (
         command &&
         !(await readReviewHost().runInIdleFolderShell({
-            folder: reviewFolder.folder,
+            folder,
             command,
         }))
     ) {
         log.warning(
-            `Not running the review init command in ${reviewFolder.folder}: its shell tab is running something.`,
+            `Not running the review init command in ${folder}: its shell tab is running something.`,
         );
     }
 }

@@ -1,5 +1,5 @@
 import {check} from '@augment-vir/assert';
-import {removeDuplicates, type Overwrite} from '@augment-vir/common';
+import {removeDuplicates, type Overwrite, type SelectFrom} from '@augment-vir/common';
 import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
 import {PrStatus} from './enums.js';
 import {
@@ -14,6 +14,7 @@ import {
 /** One open PR as the server's repo PRs GraphQL query and the review queue's query fetch it. */
 export const openPrNodeShape = defineShape({
     url: '',
+    title: '',
     headRefName: '',
     baseRefName: '',
     headRefOid: '',
@@ -93,7 +94,7 @@ export function parseInsertedCodeOwners(body: string) {
 
 type ReviewedPr = Readonly<
     Overwrite<
-        Pick<OpenPrNode, 'body' | 'author'>,
+        SelectFrom<OpenPrNode, {body: true; author: true}>,
         {
             latestOpinionatedReviews: Readonly<{
                 nodes: ReadonlyArray<OpenPrNode['latestOpinionatedReviews']['nodes'][number]>;
@@ -134,7 +135,7 @@ export function countAwaitedReviewers({
     author,
     latestOpinionatedReviews,
     reviewRequests,
-}: Readonly<ReviewedPr & Pick<OpenPrNode, 'reviewRequests'>>) {
+}: Readonly<ReviewedPr & SelectFrom<OpenPrNode, {reviewRequests: true}>>) {
     return Math.max(
         reviewRequests.totalCount,
         countUnapprovedCodeOwners({
@@ -165,16 +166,18 @@ export function toOpenPrStatus({
     reviewRequests,
 }: Readonly<
     Overwrite<
-        Pick<
+        SelectFrom<
             OpenPrNode,
-            | 'mergeStateStatus'
-            | 'reviewDecision'
-            | 'body'
-            | 'author'
-            | 'headRef'
-            | 'viewerLatestReviewRequest'
-            | 'viewerDidAuthor'
-            | 'reviewRequests'
+            {
+                mergeStateStatus: true;
+                reviewDecision: true;
+                body: true;
+                author: true;
+                headRef: true;
+                viewerLatestReviewRequest: true;
+                viewerDidAuthor: true;
+                reviewRequests: true;
+            }
         >,
         {
             latestOpinionatedReviews: Readonly<{

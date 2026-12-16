@@ -19,6 +19,7 @@ import {
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
+    chunkArray,
     filterMap,
     getOrSetFromMap,
     omitObjectKeys,
@@ -861,7 +862,7 @@ export function classifyPrCheck({
              */
             if (isFailed(statusCheck)) {
                 if (runningChecks.length) {
-                    hasNewerRunningCheck ??= indexRunningChecks(runningChecks);
+                    hasNewerRunningCheck ||= indexRunningChecks(runningChecks);
                     if (hasNewerRunningCheck(statusCheck)) {
                         continue;
                     }
@@ -886,7 +887,7 @@ export function classifyPrCheck({
         if (requestedReviewers.length <= 1) {
             return requestedReviewers[0] === login;
         }
-        requestedReviewerNames ??= new Set(requestedReviewers);
+        requestedReviewerNames ||= new Set(requestedReviewers);
         return requestedReviewerNames.has(login);
     }
     const collaboratorLogins = new Set<string>();
@@ -1350,8 +1351,8 @@ const branchChangeResponseShape = defineShape({
 });
 
 /**
- * One aliased `pullRequests`, `branch<index>`, per branch, so every watched branch of a repo shares
- * one call. `headRef` rather than `commits(last: 1)`, which is a nested list and costs more.
+ * One aliased `pullRequests`, `branch<index>`, per branch, so watched branches of a repo share
+ * calls. `headRef` rather than `commits(last: 1)`, which is a nested list and costs more.
  */
 function buildBranchChangeQuery(branches: ReadonlyArray<string>) {
     return [
@@ -1422,29 +1423,40 @@ async function fetchBranchChangeKeys({
     repoName: string;
     branches: ReadonlyArray<string>;
 }>) {
-    return toBranchChangeKeys({
-        branches,
-        fullRepoName: `${owner}/${repoName}`,
-        repository: assertWrapValidShape(
-            await runGraphql(buildBranchChangeQuery(branches), {
-                owner,
-                repo: repoName,
-                ...typedObjectFromEntries(
-                    branches.map((branch, index) => {
-                        return [
-                            `branch${index}`,
-                            branch,
-                        ];
+    /**
+     * GitHub answers HTTP 502 once a query runs past its ten second limit, which one call for
+     * dozens of branches often does, and each failed call sends every branch to a full check.
+     */
+    const keyChunks = await Promise.all(
+        chunkArray(branches, {
+            chunkSize: 10,
+        }).map(async (chunk) => {
+            return toBranchChangeKeys({
+                branches: chunk,
+                fullRepoName: `${owner}/${repoName}`,
+                repository: assertWrapValidShape(
+                    await runGraphql(buildBranchChangeQuery(chunk), {
+                        owner,
+                        repo: repoName,
+                        ...typedObjectFromEntries(
+                            chunk.map((branch, index) => {
+                                return [
+                                    `branch${index}`,
+                                    branch,
+                                ];
+                            }),
+                        ),
                     }),
-                ),
-            }),
-            branchChangeResponseShape,
-        ).repository,
-    });
+                    branchChangeResponseShape,
+                ).repository,
+            });
+        }),
+    );
+    return keyChunks.flat();
 }
 
 /**
- * The {@link toBranchChangeKeys} key of `branch`, from one call shared with every branch of the same
+ * The {@link toBranchChangeKeys} key of `branch`, from calls shared with every branch of the same
  * repo checked recently. An empty result prompts a full PR check. Rate limits reject so Watch can
  * pause before making another request.
  */
@@ -1601,7 +1613,7 @@ export async function fetchPrCheck({
     const fullRepoName = `${owner}/${repoName}`;
     const branchKey = `${fullRepoName.toLowerCase()}>${branch}`;
     const pending = pendingWatchedPrReads.get(branchKey);
-    const read = pending ?? {
+    const read = pending || {
         checkedAt: toUtcIsoString(getNowInUtcTimezone()),
         response: runGraphql(watchedPrQuery, {
             owner,

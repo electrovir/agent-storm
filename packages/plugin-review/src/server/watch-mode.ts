@@ -25,6 +25,7 @@ import {
     getEnumValues,
     getObjectTypedEntries,
     getObjectTypedKeys,
+    getObjectTypedValues,
     log,
     omitObjectKeys,
     pickObjectKeys,
@@ -34,6 +35,7 @@ import {
     wait,
     type MaybePromise,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {
     createNulRecordReader,
@@ -53,6 +55,7 @@ import {convertDuration, createFullDateInUserTimezone, toLocaleString} from 'dat
 import {createHash} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat, mkdir, open, readFile, readlink, rm, stat, writeFile} from 'node:fs/promises';
+import {availableParallelism} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {
@@ -207,7 +210,10 @@ const watchEntryShape = defineShape({
 
 type WatchEntry = typeof watchEntryShape.runtimeType;
 
-export type WatchModeDeps = Pick<PluginServerHost, 'listFolders' | 'listFolderPrStatuses'>;
+export type WatchModeDeps = SelectFrom<
+    PluginServerHost,
+    {listFolders: true; listFolderPrStatuses: true}
+>;
 
 const watchState: {
     entries: Readonly<Record<string, Readonly<WatchEntry>>>;
@@ -229,6 +235,14 @@ const gitHubPauseReasons: Readonly<Record<GitHubPollingDisableReason, string>> =
 };
 
 const maxPushCount = 10;
+/**
+ * Passes that may run at once across all watched folders, scaled to the CPU's core count. A merge
+ * to a shared base branch can give every watched PR a conflict together, and each pass then rebases
+ * and reinstalls dependencies, which pinned the CPU when they all ran at once.
+ */
+const maxRunningPassCount = Math.max(4, Math.floor(availableParallelism() / 4));
+/** Folders whose pass has passed the running-pass limit check but isn't recorded on its entry yet. */
+const startingPassFolders = new Set<string>();
 const maxPendingPolls = 36;
 
 /**
@@ -699,7 +713,7 @@ async function readLocalState({
     }
     const counts = assertWrap
         .isDefined(
-            localCounts ?? (await runGit(folder, compareArgs)),
+            localCounts || (await runGit(folder, compareArgs)),
             `Couldn't compare ${folder} with the PR's head commit.`,
         )
         .split(/\s+/)
@@ -1297,6 +1311,23 @@ async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
             });
             return;
         }
+        const runningPassCount =
+            getObjectTypedValues(watchState.entries).filter((other) => {
+                return (
+                    other.isEnabled &&
+                    other.status === WatchModeStatus.Working &&
+                    other.pass &&
+                    !other.pass.result
+                );
+            }).length + startingPassFolders.size;
+        if (runningPassCount >= maxRunningPassCount) {
+            await updateEntry(folder, {
+                status: WatchModeStatus.Watching,
+                message: "Waiting for other folders' watch passes to finish.",
+            });
+            return;
+        }
+        startingPassFolders.add(folder);
         const orderedTasks = watchTaskOrder.filter((task) => tasks.includes(task));
         const passFilePath = await writePassFile({
             folder,
@@ -1333,6 +1364,8 @@ async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
         if (isCurrent()) {
             throw error;
         }
+    } finally {
+        startingPassFolders.delete(folder);
     }
 }
 
@@ -1468,7 +1501,9 @@ function findAnsweredAssignees({
     assignees,
     changesRequestedBy,
     unresolvedThreads,
-}: Readonly<Pick<PrCheck, 'assignees' | 'changesRequestedBy' | 'unresolvedThreads'>>) {
+}: Readonly<
+    SelectFrom<PrCheck, {assignees: true; changesRequestedBy: true; unresolvedThreads: true}>
+>) {
     const requestedAssignees = assignees.filter((login) => changesRequestedBy.includes(login));
     if (!requestedAssignees.length) {
         return requestedAssignees;
@@ -1616,7 +1651,6 @@ async function checkFolder({
         prChangeKey &&
         prChangeKey === entry.prChangeKey &&
         !finishedPass &&
-        entry.pendingPolls + 1 < maxPendingPolls &&
         (entry.status === WatchModeStatus.Watching || !!entry.resumeMessage) &&
         Date.now() - entry.fullCheckAt <
             convertDuration(

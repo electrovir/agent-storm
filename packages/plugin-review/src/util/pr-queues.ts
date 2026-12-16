@@ -4,9 +4,11 @@ import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
     filterMap,
+    getObjectTypedKeys,
     getObjectTypedValues,
     getOrSetFromMap,
     mapObjectValues,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
@@ -56,7 +58,7 @@ export function pullRequestRouteKey({
     owner,
     repoName,
     number,
-}: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number'>>) {
+}: Readonly<SelectFrom<ReviewQueuePr, {owner: true; repoName: true; number: true}>>) {
     return `${owner}/${repoName}/${number}`;
 }
 
@@ -112,33 +114,34 @@ function findDisplayQueue({queue, cachedQueue}: Readonly<PrQueues[PrQueueKind]>)
     return queue || cachedQueue;
 }
 
-/** The skill posts the review well after the click. */
+/** The review is posted well after the click. */
 const reviewQueueVerdictWindow = {
     minutes: 15,
 } as const satisfies AnyDuration;
 
 /** Spares each count from refiltering the queue for PRs that have a verdict. */
-const queuedVerdictUrlsByList = new WeakMap<
-    Readonly<ReviewQueue['pullRequests']>,
-    WeakMap<PrReviews['verdicts'], ReadonlyArray<ReviewQueuePr['url']>>
+const queuedVerdictUrlsByVerdicts = new WeakMap<
+    PrReviews['verdicts'],
+    WeakMap<Readonly<ReviewQueue['pullRequests']>, ReadonlyArray<ReviewQueuePr['url']>> | undefined
 >();
 
 function getQueuedVerdictUrls(
     pullRequests: Readonly<ReviewQueue['pullRequests']>,
     verdicts: PrReviews['verdicts'],
 ) {
-    const verdictUrlsBySnapshot = getOrSetFromMap(
-        queuedVerdictUrlsByList,
-        pullRequests,
-        () => new WeakMap(),
-    );
-    return getOrSetFromMap(verdictUrlsBySnapshot, verdicts, () => {
-        return filterMap(
-            pullRequests,
-            ({url}) => (verdicts[url] ? url : undefined),
-            check.isDefined,
-        );
+    const verdictUrlsByQueue = getOrSetFromMap(queuedVerdictUrlsByVerdicts, verdicts, () => {
+        return getObjectTypedKeys(verdicts).length ? new WeakMap() : undefined;
     });
+    return (
+        verdictUrlsByQueue &&
+        getOrSetFromMap(verdictUrlsByQueue, pullRequests, () => {
+            return filterMap(
+                pullRequests,
+                ({url}) => (verdicts[url] ? url : undefined),
+                check.isDefined,
+            );
+        })
+    );
 }
 
 /** Counts the Review queue's PRs still waiting on the user, leaving out the ones they hid. */
@@ -164,21 +167,23 @@ export function countPendingReviewPrs({
     if (!pullRequests) {
         return 0;
     }
-    return getQueuedVerdictUrls(pullRequests, prReviews.verdicts).reduce((count, url) => {
-        return hasRecentVerdict({
-            prReviews,
-            url,
-            within: reviewQueueVerdictWindow,
-        })
-            ? count - 1
-            : count;
-    }, pullRequests.length);
+    return (
+        getQueuedVerdictUrls(pullRequests, prReviews.verdicts)?.reduce((count, url) => {
+            return hasRecentVerdict({
+                prReviews,
+                url,
+                within: reviewQueueVerdictWindow,
+            })
+                ? count - 1
+                : count;
+        }, pullRequests.length) ?? pullRequests.length
+    );
 }
 
 /**
  * Each queue as it should be shown: this page load's copy, else the cached one, with each PR's
  * status replaced by a just-sent verdict's. A Remote list PR with a just-sent verdict moves to its
- * already-reviewed list, since GitHub keeps the review request until the skill posts the review.
+ * already-reviewed list, since GitHub keeps the review request until the review is posted.
  */
 export function getShownPrQueues({
     prQueues,
@@ -191,7 +196,7 @@ export function getShownPrQueues({
         const shownQueue = findDisplayQueue(queueState);
         if (
             !shownQueue ||
-            !getQueuedVerdictUrls(shownQueue.pullRequests, prReviews.verdicts).length
+            !getQueuedVerdictUrls(shownQueue.pullRequests, prReviews.verdicts)?.length
         ) {
             return {
                 queue: shownQueue,
@@ -228,7 +233,7 @@ export function getShownPrQueues({
                     }
                   : pr;
             if (shownPr !== pr) {
-                pullRequests ??= shownQueue.pullRequests.slice(0, index);
+                pullRequests ||= shownQueue.pullRequests.slice(0, index);
             }
             if (shownPr) {
                 pullRequests?.push(shownPr);
