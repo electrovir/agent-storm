@@ -6,7 +6,14 @@ import {
     listenToDarkMode,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {createCuid2, extractErrorMessage, getEnumValues} from '@augment-vir/common';
+import {
+    createCuid2,
+    extractErrorMessage,
+    getEnumValues,
+    getObjectTypedEntries,
+    groupArrayBy,
+    omitObjectKeys,
+} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {css, html, type HtmlInterpolation, listen, nothing, repeat} from 'element-vir';
 import {
@@ -16,17 +23,21 @@ import {
     LucidePencilIcon,
     LucidePlusIcon,
     LucideRefreshCwIcon,
+    LucideTrashIcon,
     LucideXIcon,
     tooltip,
     ViraButton,
     ViraColorVariant,
     ViraDropdown,
     ViraEmphasis,
+    ViraError,
+    ViraLink,
     ViraSize,
     viraThemeByKeys,
 } from 'vira';
 import {
     type ApiKey,
+    type AwsApproval,
     dashboardColumnCount,
     type DataPanel,
     type metricsApi,
@@ -73,7 +84,25 @@ function createMetricsViewState() {
         /** The panel the panel editor edits. Unset to add one. */
         editingPanel: undefined as Readonly<DataPanel> | undefined,
         stopListening: undefined as (() => void) | undefined,
+        /** The latest load error of each data panel whose data won't load, by panel id. */
+        panelErrors: {} satisfies Readonly<Record<string, string>> as Readonly<
+            Record<string, string>
+        >,
+        /** How to approve each AWS sign-in started here, by source id. Undefined while it starts. */
+        awsApprovals: {} satisfies Readonly<Record<string, AwsApproval | undefined>> as Readonly<
+            Record<string, AwsApproval | undefined>
+        >,
     };
+}
+
+function isCloudWatchPanelOf({
+    panel,
+    source,
+}: Readonly<{
+    panel: Readonly<MetricsPanel>;
+    source: Readonly<MetricsSource>;
+}>) {
+    return panel.kind === MetricsPanelKind.CloudWatch && panel.sourceId === source.id;
 }
 
 type UpdateMetricsViewState = (
@@ -173,20 +202,31 @@ function renderBanner({
 }: Readonly<{
     message: string;
     isError: boolean;
-    onDismiss: () => void;
+    /** Unset for a banner that stays until its cause goes away. */
+    onDismiss: (() => void) | undefined;
 }>) {
     return html`
-        <div class=${isError ? 'banner error' : 'banner'}>
-            <span>${message}</span>
-            <${ViraButton.assign({
-                icon: LucideXIcon,
-                buttonSize: ViraSize.Small,
-                buttonEmphasis: ViraEmphasis.Subtle,
-                color: ViraColorVariant.Neutral,
-            })}
-                ${tooltip('Dismiss')}
-                ${listen('click', onDismiss)}
-            ></${ViraButton}>
+        <div class="banner">
+            ${isError
+                ? html`
+                      <${ViraError}>${message}</${ViraError}>
+                  `
+                : html`
+                      <span>${message}</span>
+                  `}
+            ${onDismiss
+                ? html`
+                      <${ViraButton.assign({
+                          icon: LucideXIcon,
+                          buttonSize: ViraSize.Small,
+                          buttonEmphasis: ViraEmphasis.Subtle,
+                          color: ViraColorVariant.Neutral,
+                      })}
+                          ${tooltip('Dismiss')}
+                          ${listen('click', onDismiss)}
+                      ></${ViraButton}>
+                  `
+                : nothing}
         </div>
     `;
 }
@@ -238,17 +278,39 @@ export const VirMetricsView = defineAppElement<{
             display: flex;
             align-items: center;
             gap: 8px;
+            box-sizing: border-box;
+            min-height: 34px;
             padding: 4px 4px 4px 12px;
             border-radius: 8px;
             border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
             font-size: 13px;
 
-            & span {
+            & > :first-child {
                 flex-grow: 1;
             }
 
-            &.error {
-                color: ${viraThemeByKeys.red.foreground.header.foreground.value};
+            & > ${ViraLink} {
+                padding-right: 8px;
+            }
+
+            & .sign-in-code {
+                font-family: monospace;
+                font-weight: bold;
+            }
+
+            &.failed-charts {
+                flex-direction: column;
+                align-items: stretch;
+            }
+
+            & .failed-chart {
+                display: flex;
+                align-items: center;
+                gap: 4px;
+
+                & > span {
+                    flex-grow: 1;
+                }
             }
         }
 
@@ -289,6 +351,11 @@ export const VirMetricsView = defineAppElement<{
             & > * {
                 flex-grow: 1;
             }
+
+            /* Hidden rather than removed, so the panel keeps reloading and reappears once it works. */
+            &.failed {
+                display: none;
+            }
         }
 
         @container (width < 720px) {
@@ -320,6 +387,12 @@ export const VirMetricsView = defineAppElement<{
             metricsClient.listen('dashboardsChanged', async () => {
                 await loadDashboards({
                     updateState,
+                });
+            }),
+            metricsClient.listen('awsSignInEnded', () => {
+                updateState({
+                    awsApprovals: {},
+                    endAt: Date.now(),
                 });
             }),
         ];
@@ -583,7 +656,163 @@ export const VirMetricsView = defineAppElement<{
                             confirmText: `Remove the chart "${panel.title}"?`,
                         });
                     })}
+                    ${listen(VirMetricsPanel.events.loadResult, (event) => {
+                        if (event.detail) {
+                            updateState({
+                                panelErrors: {
+                                    ...state.panelErrors,
+                                    [panel.id]: event.detail,
+                                },
+                            });
+                        } else if (panel.id in state.panelErrors) {
+                            updateState({
+                                panelErrors: omitObjectKeys(state.panelErrors, [
+                                    panel.id,
+                                ]),
+                            });
+                        }
+                    })}
                 ></${VirMetricsPanel}>
+            `;
+        }
+
+        /**
+         * Panels of a signed-out source hide behind its sign-in banner instead of failing one by
+         * one.
+         */
+        function readsSignedOutSource(panel: Readonly<MetricsPanel>) {
+            return state.sources.some((source) => {
+                return (
+                    source.isSignedOut &&
+                    isCloudWatchPanelOf({
+                        panel,
+                        source,
+                    })
+                );
+            });
+        }
+
+        async function signInToSource(source: Readonly<MetricsSource>) {
+            updateState({
+                awsApprovals: {
+                    ...state.awsApprovals,
+                    [source.id]: undefined,
+                },
+            });
+            try {
+                const approval = await metricsClient.call('startAwsSignIn', {
+                    sourceId: source.id,
+                });
+                updateState({
+                    awsApprovals: {
+                        ...state.awsApprovals,
+                        [source.id]: approval,
+                    },
+                });
+            } catch (error) {
+                updateState({
+                    awsApprovals: omitObjectKeys(state.awsApprovals, [
+                        source.id,
+                    ]),
+                    error: extractErrorMessage(error),
+                });
+            }
+        }
+
+        function renderSignInBanner(source: Readonly<MetricsSource>) {
+            const approval = state.awsApprovals[source.id];
+            const isStarting = source.id in state.awsApprovals && !approval;
+            return html`
+                <div class="banner">
+                    <${ViraError}>
+                        AWS profile '${source.awsProfile}' needs you to sign in again.
+                    </${ViraError}>
+                    ${approval
+                        ? html`
+                              <span>
+                                  Code
+                                  <span class="sign-in-code">${approval.code}</span>
+                              </span>
+                              <${ViraLink.assign({
+                                  link: {
+                                      url: approval.url,
+                                      newTab: true,
+                                  },
+                              })}>
+                                  Open AWS sign-in page
+                              </${ViraLink}>
+                          `
+                        : html`
+                              <${ViraButton.assign({
+                                  text: isStarting ? 'Starting…' : 'Sign in',
+                                  buttonSize: ViraSize.Small,
+                                  isDisabled: isStarting,
+                              })}
+                                  ${listen('click', async () => {
+                                      if (!isStarting) {
+                                          await signInToSource(source);
+                                      }
+                                  })}
+                              ></${ViraButton}>
+                          `}
+                </div>
+            `;
+        }
+
+        /** Failed charts are hidden, so this banner is where they're edited or removed. */
+        function renderFailedChartsBanner({
+            message,
+            panels,
+        }: Readonly<{
+            message: string;
+            panels: ReadonlyArray<Readonly<DataPanel>>;
+        }>) {
+            return html`
+                <div class="banner failed-charts">
+                    <${ViraError}>
+                        ${panels.length} ${panels.length === 1 ? 'chart' : 'charts'} couldn't load:
+                        ${message}
+                    </${ViraError}>
+                    ${repeat(
+                        panels,
+                        (panel) => panel.id,
+                        (panel) => {
+                            return html`
+                                <div class="failed-chart">
+                                    <span>${panel.title}</span>
+                                    <${ViraButton.assign({
+                                        icon: LucidePencilIcon,
+                                        buttonSize: ViraSize.Small,
+                                        buttonEmphasis: ViraEmphasis.Subtle,
+                                        color: ViraColorVariant.Neutral,
+                                    })}
+                                        ${tooltip('Edit chart')}
+                                        ${listen('click', () => {
+                                            updateState({
+                                                openModal: MetricsModal.PanelEditor,
+                                                editingPanel: panel,
+                                            });
+                                        })}
+                                    ></${ViraButton}>
+                                    <${ViraButton.assign({
+                                        icon: LucideTrashIcon,
+                                        buttonSize: ViraSize.Small,
+                                        buttonEmphasis: ViraEmphasis.Subtle,
+                                        color: ViraColorVariant.Neutral,
+                                    })}
+                                        ${tooltip('Remove chart')}
+                                        ${listen('click', async () => {
+                                            await removePanel({
+                                                panel,
+                                                confirmText: `Remove the chart "${panel.title}"?`,
+                                            });
+                                        })}
+                                    ></${ViraButton}>
+                                </div>
+                            `;
+                        },
+                    )}
+                </div>
             `;
         }
 
@@ -661,7 +890,10 @@ export const VirMetricsView = defineAppElement<{
                             (panel) => {
                                 return html`
                                     <div
-                                        class="cell"
+                                        class=${panel.id in state.panelErrors ||
+                                        readsSignedOutSource(panel)
+                                            ? 'cell failed'
+                                            : 'cell'}
                                         style=${css`
                                             --column: ${panel.layout.x + 1};
                                             --row: ${panel.layout.y + 1};
@@ -832,6 +1064,41 @@ export const VirMetricsView = defineAppElement<{
                           },
                       })
                     : nothing}
+                ${state.sources
+                    .filter((source) => {
+                        return (
+                            source.isSignedOut &&
+                            dashboard?.panels.some((panel) => {
+                                return isCloudWatchPanelOf({
+                                    panel,
+                                    source,
+                                });
+                            })
+                        );
+                    })
+                    .map(renderSignInBanner)}
+                ${getObjectTypedEntries(
+                    groupArrayBy(
+                        (dashboard?.panels || [])
+                            .filter((panel) => panel.kind !== MetricsPanelKind.Text)
+                            .filter((panel) => {
+                                return (
+                                    panel.id in state.panelErrors && !readsSignedOutSource(panel)
+                                );
+                            }),
+                        (panel) => state.panelErrors[panel.id] || '',
+                    ),
+                ).map(
+                    ([
+                        message,
+                        panels,
+                    ]) => {
+                        return renderFailedChartsBanner({
+                            message,
+                            panels,
+                        });
+                    },
+                )}
                 ${renderDashboard()}
             </div>
             ${state.openModal ? modalRenderers[state.openModal]() : nothing}

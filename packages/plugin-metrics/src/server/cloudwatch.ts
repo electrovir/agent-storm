@@ -1,4 +1,10 @@
-import {getObjectTypedEntries, groupArrayBy} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getObjectTypedEntries,
+    groupArrayBy,
+    PromiseTimeoutError,
+    wrapPromiseInTimeout,
+} from '@augment-vir/common';
 import {
     CloudWatchClient,
     GetMetricDataCommand,
@@ -32,7 +38,70 @@ export function toCloudWatchAccess({
 
 export type CloudWatchAccess = ReturnType<typeof toCloudWatchAccess>;
 
-/** Runs `callback` with a client that is destroyed after, under one deadline for all its calls. */
+/** Thrown when an AWS profile's credentials are missing or expired, so its user must sign in again. */
+export class AwsSignInError extends Error {
+    public override readonly name = 'AwsSignInError';
+
+    constructor(
+        public readonly profile: string,
+        reason: string,
+    ) {
+        super(
+            `AWS profile '${profile}' needs you to sign in again. Run \`aws sso login --profile ${profile}\`, then refresh. (${reason})`,
+        );
+    }
+}
+
+/** What AWS calls a rejected request whose credentials were read but no longer work. */
+const expiredCredentialErrorNames = [
+    'ExpiredToken',
+    'ExpiredTokenException',
+    'InvalidClientTokenId',
+    'UnrecognizedClientException',
+];
+
+/** Turns an expired-credential error from AWS into an {@link AwsSignInError}; passes others through. */
+export function toAwsSignInError({error, profile}: Readonly<{error: unknown; profile: string}>) {
+    return error instanceof Error && expiredCredentialErrorNames.includes(error.name)
+        ? new AwsSignInError(profile, error.message)
+        : error;
+}
+
+/**
+ * Node's codes for a request that never reached its host. AWS's credential providers rebuild their
+ * errors from the original's message and drop its code, so these are matched in the message.
+ */
+const networkFailureCodes = [
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ECONNREFUSED',
+    'ETIMEDOUT',
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+];
+
+/**
+ * Turns a failed credential lookup into an {@link AwsSignInError}, except when AWS couldn't be
+ * reached, which signing in again wouldn't fix.
+ */
+export function toCredentialLookupError({
+    error,
+    profile,
+}: Readonly<{error: unknown; profile: string}>) {
+    const message = extractErrorMessage(error);
+    if (error instanceof PromiseTimeoutError) {
+        return new Error(`Reading AWS profile '${profile}' credentials timed out.`);
+    } else if (networkFailureCodes.some((code) => message.includes(code))) {
+        return new Error(`Couldn't reach AWS to read profile '${profile}' credentials: ${message}`);
+    } else {
+        return new AwsSignInError(profile, message);
+    }
+}
+
+/**
+ * Runs `callback` with a client that is destroyed after, under one deadline for all its calls.
+ * Throws an {@link AwsSignInError} when the profile's credentials need a new sign-in.
+ */
 async function withCloudWatchClient<Result>(
     access: Readonly<CloudWatchAccess>,
     callback: (
@@ -44,6 +113,23 @@ async function withCloudWatchClient<Result>(
 ) {
     const client = new CloudWatchClient(access);
     try {
+        try {
+            /**
+             * The abort signal below doesn't reach the credential lookup before the request, so a
+             * lookup that never settles would hang the call without this.
+             */
+            await wrapPromiseInTimeout(
+                {
+                    seconds: 15,
+                },
+                client.config.credentials(),
+            );
+        } catch (error) {
+            throw toCredentialLookupError({
+                error,
+                profile: access.profile,
+            });
+        }
         return await callback({
             client,
             signal: AbortSignal.timeout(
@@ -56,6 +142,11 @@ async function withCloudWatchClient<Result>(
                     },
                 ).milliseconds,
             ),
+        });
+    } catch (error) {
+        throw toAwsSignInError({
+            error,
+            profile: access.profile,
         });
     } finally {
         client.destroy();

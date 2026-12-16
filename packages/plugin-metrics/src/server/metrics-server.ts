@@ -1,20 +1,25 @@
 import {definePluginServer, type PluginCallHandlers} from '@agent-storm/core/server';
 import {assertWrap} from '@augment-vir/assert';
-import {createCuid2} from '@augment-vir/common';
+import {createCuid2, extractErrorMessage, log} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {
+    type AwsApproval,
     ChartAxis,
     type DataPanel,
     metricsApi,
     MetricsPanelKind,
+    metricsPluginId,
     MetricsSourceKind,
     metricsSourceKinds,
     type PanelData,
 } from '../metrics-api.js';
+import {MetricsNotificationName, metricsNotificationTypes} from '../notification-types.js';
 import {parseCloudWatchDashboard} from '../util/cloudwatch-dashboard.js';
 import {anthropicAdminProvider} from './anthropic-admin.js';
 import {readAwsProfiles} from './aws-profiles.js';
+import {startAwsSignIn} from './aws-sign-in.js';
 import {
+    AwsSignInError,
     readCloudWatchPanelData,
     testCloudWatchConnection,
     toCloudWatchAccess,
@@ -77,6 +82,7 @@ function toPublicSource(
               problem: string | null;
           }>
         | undefined,
+    signedOutProfiles: ReadonlySet<string>,
 ) {
     return {
         id: source.id,
@@ -88,6 +94,7 @@ function toPublicSource(
         syncedAt: syncState?.syncedAt,
         dataRefreshedAt: syncState?.dataRefreshedAt,
         problem: syncState?.problem,
+        isSignedOut: !!source.awsProfile && signedOutProfiles.has(source.awsProfile),
     };
 }
 
@@ -101,10 +108,15 @@ type PanelReader<Panel extends DataPanel> = (
 
 export default definePluginServer({
     api: metricsApi,
-    async start({emit, dataDir}) {
+    async start({emit, dataDir, host}) {
         const prismaClient = await openMetricsDatabase(dataDir);
         const store = createKeyUsageStore(prismaClient);
         const storage = createMetricsStorage(dataDir);
+
+        /** The AWS profiles the user was last told to sign in to again, so each is told once. */
+        const signedOutProfiles = new Set<string>();
+        /** How to approve each running `aws sso login`, by profile, so a second request reuses it. */
+        const awsSignIns = new Map<string, Promise<AwsApproval>>();
 
         async function readSource(sourceId: string) {
             return assertWrap.isDefined(
@@ -120,8 +132,87 @@ export default definePluginServer({
                 return toPublicSource(
                     source,
                     syncStates.find((syncState) => syncState.sourceId === source.id),
+                    signedOutProfiles,
                 );
             });
+        }
+
+        /**
+         * Runs `read` with `profile`'s credentials, notifying the user when the profile stops
+         * working and taking the notification back once it works again.
+         */
+        async function trackAwsSignIn<Result>({
+            profile,
+            read,
+        }: Readonly<{
+            profile: string;
+            read: () => Promise<Result>;
+        }>) {
+            const type = metricsNotificationTypes[MetricsNotificationName.AwsSignIn];
+            const paths = [
+                metricsPluginId,
+            ];
+            try {
+                const result = await read();
+                if (signedOutProfiles.delete(profile)) {
+                    emit('sourcesChanged', {});
+                    host.rescindNotifications({
+                        type,
+                        paths,
+                    }).catch((error: unknown) => {
+                        log.warning(
+                            `Taking back the AWS sign-in notification failed: ${extractErrorMessage(error)}`,
+                        );
+                    });
+                }
+                return result;
+            } catch (error) {
+                if (error instanceof AwsSignInError && !signedOutProfiles.has(profile)) {
+                    signedOutProfiles.add(profile);
+                    emit('sourcesChanged', {});
+                    host.notify({
+                        type,
+                        title: `Sign in to AWS profile '${profile}' again`,
+                        body: "Metrics can't read CloudWatch until you sign in again. Use the Sign in button in Metrics.",
+                        paths,
+                    }).catch((notifyError: unknown) => {
+                        log.warning(
+                            `Sending the AWS sign-in notification failed: ${extractErrorMessage(notifyError)}`,
+                        );
+                    });
+                }
+                throw error;
+            }
+        }
+
+        /**
+         * Checks each CloudWatch source's profile, so an expired one is caught while no panel reads
+         * it.
+         */
+        async function checkAwsSignIns() {
+            const sources = (await storage.readSources()).filter(
+                (source) => source.kind === MetricsSourceKind.CloudWatch,
+            );
+            await Promise.all(
+                sources.map(async (source) => {
+                    try {
+                        const access = toCloudWatchAccess({
+                            source,
+                            region: undefined,
+                        });
+                        await trackAwsSignIn({
+                            profile: access.profile,
+                            async read() {
+                                await testCloudWatchConnection(access);
+                            },
+                        });
+                    } catch (error) {
+                        log.warning(
+                            `Checking metrics source '${source.label}' failed: ${extractErrorMessage(error)}`,
+                        );
+                    }
+                }),
+            );
         }
 
         const sync = createKeyUsageSync({
@@ -178,21 +269,32 @@ export default definePluginServer({
                 };
             },
             async [MetricsPanelKind.CloudWatch]({panel, startAt, endAt}) {
-                return await readCloudWatchPanelData({
-                    access: toCloudWatchAccess({
-                        source: await readSource(panel.sourceId),
-                        region: panel.region,
-                    }),
-                    queries: panel.queries,
-                    isPeriodWholeRange: panel.isPeriodWholeRange,
-                    startAt,
-                    endAt,
+                const access = toCloudWatchAccess({
+                    source: await readSource(panel.sourceId),
+                    region: panel.region,
+                });
+                return await trackAwsSignIn({
+                    profile: access.profile,
+                    async read() {
+                        return await readCloudWatchPanelData({
+                            access,
+                            queries: panel.queries,
+                            isPeriodWholeRange: panel.isPeriodWholeRange,
+                            startAt,
+                            endAt,
+                        });
+                    },
                 });
             },
         };
 
+        function refreshInBackground() {
+            void syncAllSources();
+            void checkAwsSignIns();
+        }
+
         const syncInterval = setInterval(
-            syncAllSources,
+            refreshInBackground,
             convertDuration(
                 {
                     minutes: 15,
@@ -202,7 +304,7 @@ export default definePluginServer({
                 },
             ).milliseconds,
         );
-        void syncAllSources();
+        refreshInBackground();
 
         const calls: PluginCallHandlers<typeof metricsApi> = {
             async readSources() {
@@ -244,7 +346,11 @@ export default definePluginServer({
                     sync.startSync(source.id);
                 }
                 return {
-                    source: toPublicSource(source, await store.readSyncState(source.id)),
+                    source: toPublicSource(
+                        source,
+                        await store.readSyncState(source.id),
+                        signedOutProfiles,
+                    ),
                 };
             },
             async removeSource({sourceId}) {
@@ -257,6 +363,24 @@ export default definePluginServer({
                 emit('keyUsageSynced', {});
                 return {};
             },
+            async startAwsSignIn({sourceId}) {
+                const {profile} = toCloudWatchAccess({
+                    source: await readSource(sourceId),
+                    region: undefined,
+                });
+                const approval =
+                    awsSignIns.get(profile) ||
+                    startAwsSignIn({
+                        profile,
+                        async onExit() {
+                            awsSignIns.delete(profile);
+                            await checkAwsSignIns();
+                            emit('awsSignInEnded', {});
+                        },
+                    });
+                awsSignIns.set(profile, approval);
+                return await approval;
+            },
             async syncSource({sourceId}) {
                 const source = await readSource(sourceId);
                 if (!sourceKindHandlers[source.kind].keyUsageProvider) {
@@ -264,7 +388,11 @@ export default definePluginServer({
                 }
                 await sync.startSync(sourceId).recent;
                 return {
-                    source: toPublicSource(source, await store.readSyncState(sourceId)),
+                    source: toPublicSource(
+                        source,
+                        await store.readSyncState(sourceId),
+                        signedOutProfiles,
+                    ),
                 };
             },
             async readAwsProfiles() {

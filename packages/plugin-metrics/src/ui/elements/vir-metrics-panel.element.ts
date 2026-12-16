@@ -1,5 +1,6 @@
 import {type PluginCallRequest} from '@agent-storm/common';
 import {defineAppElement, type HourCycle} from '@agent-storm/core/frontend';
+import {extractErrorMessage} from '@augment-vir/common';
 import {createFullDateInUserTimezone} from 'date-vir';
 import {
     asyncProp,
@@ -111,7 +112,11 @@ const panelViews: Readonly<
     },
 };
 
-/** A titled panel that reads its data and draws it in the panel's view, filling its grid cell. */
+/**
+ * A titled panel that reads its data and draws it in the panel's view, filling its grid cell. It
+ * doesn't show its own load errors: it reports them through `loadResult` for its dashboard to
+ * show.
+ */
 export const VirMetricsPanel = defineAppElement<{
     panel: Readonly<DataPanel>;
     /** Epoch milliseconds. */
@@ -125,14 +130,31 @@ export const VirMetricsPanel = defineAppElement<{
     events: {
         editClick: defineElementEvent<void>(),
         removeClick: defineElementEvent<void>(),
+        /** Fires after each data load: the error's message, or undefined once a load works. */
+        loadResult: defineElementEvent<string | undefined>(),
     },
-    state() {
+    state({dispatch, events}) {
         return {
             data: asyncProp({
                 async updateCallback(
                     request: PluginCallRequest<typeof metricsApi, 'readPanelData'>,
                 ) {
-                    return await metricsClient.call('readPanelData', request);
+                    try {
+                        const data = await metricsClient.call('readPanelData', request);
+                        dispatch(
+                            new events.loadResult({
+                                detail: undefined,
+                            }),
+                        );
+                        return data;
+                    } catch (error) {
+                        dispatch(
+                            new events.loadResult({
+                                detail: extractErrorMessage(error),
+                            }),
+                        );
+                        throw error;
+                    }
                 },
             }),
         };
@@ -197,13 +219,6 @@ export const VirMetricsPanel = defineAppElement<{
             color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
         }
 
-        .error {
-            margin: 0;
-            font-size: 13px;
-            overflow: auto;
-            color: ${viraThemeByKeys.red.foreground.header.foreground.value};
-        }
-
         .muted {
             font-size: 12px;
             color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
@@ -256,27 +271,21 @@ export const VirMetricsPanel = defineAppElement<{
                     })}
                 ></${ViraButton}>
             </div>
-            ${state.data.isError()
-                ? html`
-                      <p class="error">${state.data.value.message}</p>
-                  `
-                : html`
-                      <div class="chart">
-                          ${panelViews[inputs.panel.display.view]({
-                              data,
-                              display: inputs.panel.display,
-                              startAt: inputs.startAt,
-                              endAt: inputs.endAt,
-                              isDark: inputs.isDark,
-                              hourCycle: inputs.hourCycle,
-                          })}
-                          ${overlayText
-                              ? html`
-                                    <span class="overlay">${overlayText}</span>
-                                `
-                              : nothing}
-                      </div>
-                  `}
+            <div class="chart">
+                ${panelViews[inputs.panel.display.view]({
+                    data,
+                    display: inputs.panel.display,
+                    startAt: inputs.startAt,
+                    endAt: inputs.endAt,
+                    isDark: inputs.isDark,
+                    hourCycle: inputs.hourCycle,
+                })}
+                ${overlayText
+                    ? html`
+                          <span class="overlay">${overlayText}</span>
+                      `
+                    : nothing}
+            </div>
             ${data?.dataRefreshedAt
                 ? html`
                       <span class="muted">

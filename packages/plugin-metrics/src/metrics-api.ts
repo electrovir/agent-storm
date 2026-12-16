@@ -110,6 +110,8 @@ export const metricsSourceShape = defineShape({
     dataRefreshedAt: nullableShape(0),
     /** Why the latest sync failed. */
     problem: nullableShape(''),
+    /** The source's AWS profile stopped working, so the user must sign in to it again. */
+    isSignedOut: false,
 });
 
 export type MetricsSource = typeof metricsSourceShape.runtimeType;
@@ -396,6 +398,16 @@ export const panelDataShape = defineShape({
 
 export type PanelData = typeof panelDataShape.runtimeType;
 
+/** How the user approves an `aws sso login`. */
+export const awsApprovalShape = defineShape({
+    /** The approval page, with the code already filled in. */
+    url: '',
+    /** The code AWS asks the user to check against the one on the approval page. */
+    code: '',
+});
+
+export type AwsApproval = typeof awsApprovalShape.runtimeType;
+
 const sourceIdShape = defineShape({
     sourceId: '',
 });
@@ -451,6 +463,15 @@ export const metricsApi = definePluginApi({
             isAdminOnly: true,
             requestShape: sourceIdShape,
             responseShape: defineShape({}),
+        },
+        /**
+         * Starts `aws sso login` for a CloudWatch source's profile, resolving with how the user
+         * approves it. `awsSignInEnded` fires once they do or the sign-in expires.
+         */
+        startAwsSignIn: {
+            isAdminOnly: true,
+            requestShape: sourceIdShape,
+            responseShape: awsApprovalShape,
         },
         /** Syncs a key-usage source now, resolving once its recent usage is in. */
         syncSource: {
@@ -521,5 +542,7 @@ export const metricsApi = definePluginApi({
         /** New key usage was synced. */
         keyUsageSynced: defineShape({}),
         dashboardsChanged: defineShape({}),
+        /** An `aws sso login` from `startAwsSignIn` finished, signed in or not. */
+        awsSignInEnded: defineShape({}),
     },
 });

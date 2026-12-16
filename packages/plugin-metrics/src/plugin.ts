@@ -1,5 +1,7 @@
 import {definePlugin} from '@agent-storm/core/frontend';
+import {getObjectTypedValues} from '@augment-vir/common';
 import {metricsPluginId} from './metrics-api.js';
+import {metricsNotificationTypes} from './notification-types.js';
 import {metricsActivity} from './ui/elements/metrics-activity.js';
 
 export const metricsPlugin = definePlugin({
@@ -10,4 +12,5 @@ export const metricsPlugin = definePlugin({
     activities: [
         metricsActivity,
     ],
+    notificationTypes: getObjectTypedValues(metricsNotificationTypes),
 });
