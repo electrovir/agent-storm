@@ -1,6 +1,6 @@
 {
     "name": "@agent-storm/bot-memory",
-    "version": "0.11.8",
+    "version": "0.11.9",
     "description": "Long-term memory for Agent Storm bots: Markdown files in any storage, a cached SQLite keyword index, and MCP tools that work with any AI provider.",
     "keywords": [
         "agent-storm",
