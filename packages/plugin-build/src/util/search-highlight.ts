@@ -1,4 +1,5 @@
 import {findSubstringIndexes} from '@augment-vir/common';
+import {html} from 'element-vir';
 
 /** The lowercase words of a search query, which must each match somewhere. */
 export function splitSearchTerms(searchQuery: string) {
@@ -54,4 +55,24 @@ export function splitSearchMatches({
                       },
                   ];
         }, []);
+}
+
+/** Renders `text` with each run matching one of `searchTerms` wrapped in a `<mark>`. */
+export function renderHighlighted({
+    text,
+    searchTerms,
+}: Readonly<{
+    text: string;
+    searchTerms: ReadonlyArray<string>;
+}>) {
+    return splitSearchMatches({
+        text,
+        searchTerms,
+    }).map(({text: runText, isMatch}) => {
+        return isMatch
+            ? html`
+                  <mark>${runText}</mark>
+              `
+            : runText;
+    });
 }
