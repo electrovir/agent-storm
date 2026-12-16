@@ -35,20 +35,6 @@ export const VirUsageApiKeys = defineAppElement<{
         }
 
         ${usageCardStyles}
-
-        .total {
-            display: flex;
-            align-items: baseline;
-            justify-content: space-between;
-            gap: 8px;
-            font-size: 12px;
-
-            & .cost {
-                font-size: 14px;
-                font-weight: bold;
-                font-variant-numeric: tabular-nums;
-            }
-        }
     `,
     render({inputs}) {
         if (!inputs.apiKeys.length) {
@@ -82,7 +68,7 @@ export const VirUsageApiKeys = defineAppElement<{
                         <span>Last ${inputs.days.length} days</span>
                         <span class="cost">
                             ${renderCost(
-                                sumTotals(dailyByAuthMethod.get(apiKey.key) ?? []),
+                                sumTotals(dailyByAuthMethod.get(apiKey.key) || []),
                                 UsageMeasure.RealCost,
                             )}
                         </span>

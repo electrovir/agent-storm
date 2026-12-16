@@ -10,12 +10,16 @@ import {
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
-import {extractErrorMessage, getObjectTypedEntries, getOrSetFromMap} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getObjectTypedEntries,
+    getOrSetFromMap,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {convertDuration, toSimpleDatePartString} from 'date-vir';
 import {css, guard, html, listen, nothing} from 'element-vir';
 import {
     LucideLoaderIcon,
-    LucideRefreshCwIcon,
     ViraButton,
     ViraDropdown,
     ViraEmphasis,
@@ -34,6 +38,7 @@ import {
     usageSpeedSuffixes,
 } from '../../usage-api.js';
 import {
+    countRangeDays,
     findAuthMethodChartColor,
     findFirstRecentDay,
     formatDay,
@@ -51,6 +56,8 @@ import {
     toSpeedDailyValues,
     UsageMeasure,
     usageMeasureReaders,
+    UsageRange,
+    usageRanges,
     type UsageSource,
 } from '../../util/usage-chart.js';
 import {usageClient} from '../../util/usage-client.js';
@@ -58,12 +65,6 @@ import {VirUsageApiKeys} from './vir-usage-api-keys.element.js';
 import {VirUsageBarChart} from './vir-usage-bar-chart.element.js';
 import {renderCost, toGroupBreakdownRow, VirUsageBreakdown} from './vir-usage-breakdown.element.js';
 import {VirUsagePlanLimits} from './vir-usage-plan-limits.element.js';
-
-const dayCountOptions = [
-    7,
-    30,
-    90,
-];
 
 const measureFormatters: Readonly<Record<UsageMeasure, (value: number) => string>> = {
     [UsageMeasure.Cost]: formatUsd,
@@ -206,7 +207,7 @@ function toAuthMethodBreakdownRows({
                 name: authMethod.label,
                 color: authMethod.color || undefined,
                 provider: authMethod.provider,
-                totals: sumTotals(entries ?? []),
+                totals: sumTotals(entries || []),
                 fastTotals:
                     entries &&
                     getOrSetFromMap(fastTotalsByAuthEntries, entries, () => sumFastTotals(entries)),
@@ -225,14 +226,14 @@ type PlanHistory = Readonly<NonNullable<UsageRead['planHistory']>>;
 
 function createUsageViewState() {
     return {
-        dayCount: 30,
+        range: UsageRange.Month,
         chartedCost:
             UsageMeasure.Cost satisfies keyof typeof chartedCostLabels as keyof typeof chartedCostLabels,
         /** Unset until the first load finishes, so each section waits for all of its data. */
         usage: undefined as
             | Readonly<
                   Omit<UsageRead, 'planHistory'> & {
-                      /** The range this was loaded for, which can lag behind `dayCount`. */
+                      /** The range this was loaded for, which can lag behind `range`. */
                       dayCount: number;
                       planHistory: PlanHistory;
                       planHistorySince: number;
@@ -241,7 +242,6 @@ function createUsageViewState() {
             | undefined,
         loadError: undefined as string | undefined,
         authFilterSaveError: undefined as string | undefined,
-        isRefreshing: false,
         /** Usage changed while the tab was hidden, so showing it again reloads. */
         hasMissedChange: false,
         isDark: isDarkMode(),
@@ -253,7 +253,9 @@ function createUsageViewState() {
 type UsageViewState = ReturnType<typeof createUsageViewState>;
 
 type UsageLoad = Readonly<{
-    state: Readonly<Pick<UsageViewState, 'dayCount' | 'usage' | 'usageReadLifecycle'>>;
+    state: Readonly<
+        SelectFrom<UsageViewState, {range: true; usage: true; usageReadLifecycle: true}>
+    >;
     updateState: (newState: Partial<UsageViewState>) => void;
 }>;
 
@@ -296,11 +298,12 @@ async function loadUsage({state, updateState}: UsageLoad) {
     if (signal.aborted) {
         return;
     }
-    const dayCount = state.dayCount;
+    const range = state.range;
+    const dayCount = countRangeDays(range);
     const isLatestRead = startLatestRequest(signal, latestUsageReads);
     /** A range picked while this loaded has its own load, which this mustn't undo. */
     function isCurrent() {
-        return isLatestRead() && state.dayCount === dayCount;
+        return isLatestRead() && state.range === range;
     }
     try {
         const planHistorySince = findRangeStart(dayCount);
@@ -315,7 +318,7 @@ async function loadUsage({state, updateState}: UsageLoad) {
         });
         if (isCurrent()) {
             const planHistory =
-                usage.planHistory ??
+                usage.planHistory ||
                 (cachedUsage && usage.planHistoryRevision === cachedUsage.planHistoryRevision
                     ? trimPlanHistory(cachedUsage.planHistory, planHistorySince)
                     : undefined);
@@ -531,7 +534,7 @@ export const VirUsageView = defineAppElement<{
             });
         }
         const usage = state.usage;
-        const loadedDayCount = usage?.dayCount ?? state.dayCount;
+        const loadedDayCount = usage?.dayCount ?? countRangeDays(state.range);
         const days = usage ? listRecentDays(loadedDayCount) : [];
         const daily = usage?.daily || [];
         const totals = sumTotals(daily);
@@ -704,64 +707,36 @@ export const VirUsageView = defineAppElement<{
         return html`
             <div class="content">
                 <div class="filters">
-                    ${dayCountOptions.map((dayCount) => {
-                        return html`
-                            <${ViraButton.assign({
-                                text: `${dayCount} days`,
-                                buttonSize: ViraSize.Small,
-                                buttonEmphasis:
-                                    dayCount === state.dayCount
-                                        ? ViraEmphasis.Standard
-                                        : ViraEmphasis.Subtle,
-                            })}
-                                ${listen('click', async () => {
-                                    updateState({
-                                        dayCount,
-                                    });
-                                    await loadUsage({
-                                        state,
-                                        updateState,
-                                    });
-                                })}
-                            ></${ViraButton}>
-                        `;
+                    <${ViraDropdown.assign({
+                        options: getObjectTypedEntries(usageRanges).map(
+                            ([
+                                range,
+                                {label},
+                            ]) => {
+                                return {
+                                    value: range,
+                                    label,
+                                };
+                            },
+                        ),
+                        selected: [
+                            state.range,
+                        ],
                     })}
-                    <${ViraButton.assign({
-                        text: 'Check plan limits',
-                        icon: LucideRefreshCwIcon,
-                        buttonSize: ViraSize.Small,
-                        buttonEmphasis: ViraEmphasis.Subtle,
-                        isDisabled: state.isRefreshing,
-                    })}
-                        ${listen('click', async () => {
-                            const signal = state.usageReadLifecycle.signal;
-                            if (state.isRefreshing || signal.aborted) {
+                        ${listen(ViraDropdown.events.selectedValuesChange, async (event) => {
+                            const range = event.detail[0];
+                            if (!check.isEnumValue(range, UsageRange) || range === state.range) {
                                 return;
                             }
                             updateState({
-                                isRefreshing: true,
+                                range,
                             });
-                            try {
-                                await usageClient.call('refreshPlanLimits', {});
-                                await loadUsage({
-                                    state,
-                                    updateState,
-                                });
-                            } catch (error) {
-                                if (!state.usageReadLifecycle.signal.aborted) {
-                                    updateState({
-                                        loadError: extractErrorMessage(error),
-                                    });
-                                }
-                            } finally {
-                                if (!state.usageReadLifecycle.signal.aborted) {
-                                    updateState({
-                                        isRefreshing: false,
-                                    });
-                                }
-                            }
+                            await loadUsage({
+                                state,
+                                updateState,
+                            });
                         })}
-                    ></${ViraButton}>
+                    ></${ViraDropdown}>
                 </div>
                 ${state.loadError
                     ? html`
@@ -783,6 +758,8 @@ export const VirUsageView = defineAppElement<{
                                   <${VirUsagePlanLimits.assign({
                                       planLimits: usage.planLimits,
                                       authMethods,
+                                      daily,
+                                      days,
                                       history: usage.planHistory,
                                       historyStartAt: usage.planHistorySince,
                                       isDark: state.isDark,

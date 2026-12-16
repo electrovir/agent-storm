@@ -1,5 +1,5 @@
 import {
-    applySqliteMigrations,
+    applySqliteMigrationsInWorker,
     createSqliteWorkerAdapter,
     sqliteWorkerFileName,
 } from 'agent-storm-util';
@@ -18,9 +18,10 @@ export async function openUsageDatabase(
     workerPath = resolve(import.meta.dirname, sqliteWorkerFileName),
 ) {
     const databasePath = resolve(dataDir, 'usage.db');
-    await applySqliteMigrations({
+    await applySqliteMigrationsInWorker({
         databasePath,
         migrationsDir,
+        workerPath,
     });
     return new PrismaClient({
         adapter: createSqliteWorkerAdapter({

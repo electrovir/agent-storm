@@ -10,6 +10,7 @@ import {
     mapObjectValues,
     type PartialWithUndefined,
     PromiseQueue,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {type AnyDuration, convertDuration} from 'date-vir';
 import {randomUUID} from 'node:crypto';
@@ -83,7 +84,6 @@ export default definePluginServer({
     async start({emit, dataDir}) {
         const prismaClient = await openUsageDatabase(dataDir);
         const store = createUsageStore(prismaClient);
-        await store.deleteOldPlanLimits();
         await store.ensureStartingAuthMethods(loginReadProviders);
         const latestPlanLimits = await store.readLatestPlanLimits();
         const savedResetCredits = await store.readResetCredits();
@@ -108,9 +108,13 @@ export default definePluginServer({
                     Record<
                         string,
                         Readonly<
-                            Pick<
+                            SelectFrom<
                                 AuthMethodInfo,
-                                'color' | 'customProviderColor' | 'customProviderLogoDataUrl'
+                                {
+                                    color: true;
+                                    customProviderColor: true;
+                                    customProviderLogoDataUrl: true;
+                                }
                             >
                         >
                     >
@@ -179,6 +183,29 @@ export default definePluginServer({
             isStopped: false,
         };
         const savedPlanLimitWrites = new Map<string, PromiseQueue>();
+        const usageReads = new PromiseQueue();
+        /**
+         * Each `sinceDay`'s read that hasn't started yet, which later callers share. Every open
+         * window reloads on each usage event, and while agents run those come faster than a long
+         * range reads, so unshared reads pile up without end.
+         */
+        const waitingUsageReads = new Map<string, ReturnType<typeof store.readUsage>>();
+
+        function readUsage(sinceDay: string) {
+            const waitingRead = waitingUsageReads.get(sinceDay);
+            if (waitingRead) {
+                return waitingRead;
+            }
+            const read = usageReads.add(async () => {
+                waitingUsageReads.delete(sinceDay);
+                return await store.readUsage(sinceDay, state.prices);
+            });
+            /** `add` starts the read right away when nothing else is queued. */
+            if (usageReads.size > 1) {
+                waitingUsageReads.set(sinceDay, read);
+            }
+            return read;
+        }
 
         function emitPlanLimits() {
             if (!state.isStopped) {
@@ -288,7 +315,7 @@ export default definePluginServer({
                     windows,
                     resetCreditCount:
                         resetCreditCount ?? state.planLimits[authMethodKey]?.resetCreditCount,
-                    resetCredits: resetCredits ?? state.planLimits[authMethodKey]?.resetCredits,
+                    resetCredits: resetCredits || state.planLimits[authMethodKey]?.resetCredits,
                     problem: undefined,
                     checkedAt,
                 };
@@ -375,17 +402,13 @@ export default definePluginServer({
         void readAllPlanLimits();
 
         const calls: PluginCallHandlers<typeof usageApi> = {
-            async refreshPlanLimits() {
-                await readAllPlanLimits();
-                return {};
-            },
             async readUsage({sinceDay, planHistorySince, knownPlanHistoryRevision}) {
                 const planHistoryRevision = state.planHistoryRevision;
                 const [
                     usage,
                     planHistory,
                 ] = await Promise.all([
-                    store.readUsage(sinceDay, state.prices),
+                    readUsage(sinceDay),
                     isPlanHistoryStale({
                         knownRevision: knownPlanHistoryRevision,
                         currentRevision: planHistoryRevision,

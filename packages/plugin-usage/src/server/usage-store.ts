@@ -10,9 +10,9 @@ import {
     groupArrayBy,
     mapObjectValues,
     omitObjectKeys,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {
-    convertDuration,
     createFullDateInUserTimezone,
     getNowInUtcTimezone,
     toSimpleDatePartString,
@@ -52,11 +52,6 @@ import {
     type ModelPriceHistory,
     type ModelPrices,
 } from './model-prices.js';
-
-/** How long plan-limit readings are kept. */
-const planLimitHistoryAge = {
-    days: 90,
-} as const;
 
 const latestPlanLimitRowsShape = defineShape([
     intersectShape(
@@ -166,7 +161,7 @@ const loginAuthMethodSuffixes: Readonly<Record<UsageAuthMethod, string>> = {
 };
 
 type KnownAuthMethodEntry = Readonly<
-    Pick<AuthMethodInfo, 'key' | 'provider' | 'authMethod'> & {
+    SelectFrom<AuthMethodInfo, {key: true; provider: true; authMethod: true}> & {
         /** Unset for a provider's own login. */
         name: string | undefined;
     }
@@ -229,7 +224,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     },
                     create: {
                         key: entry.key,
-                        name: entry.name ?? null,
+                        name: entry.name || null,
                         provider: entry.provider,
                         authMethod: entry.authMethod,
                     },
@@ -244,10 +239,8 @@ export function createUsageStore(prismaClient: PrismaClient) {
         return newEntries.length > 0;
     }
 
-    async function readAuthMethods(
-        reader: Readonly<Pick<PrismaClient, 'knownAuthMethod'>> = prismaClient,
-    ) {
-        const rows = await reader.knownAuthMethod.findMany({
+    async function readAuthMethods() {
+        const rows = await prismaClient.knownAuthMethod.findMany({
             orderBy: {
                 createdAt: 'asc',
             },
@@ -277,10 +270,8 @@ export function createUsageStore(prismaClient: PrismaClient) {
     }
 
     /** Each custom provider auth method's base URL, by its key. */
-    async function readCustomProviderBaseUrls(
-        reader: Readonly<Pick<PrismaClient, 'knownAuthMethod'>> = prismaClient,
-    ) {
-        const rows = await reader.knownAuthMethod.findMany({
+    async function readCustomProviderBaseUrls() {
+        const rows = await prismaClient.knownAuthMethod.findMany({
             where: {
                 customProviderBaseUrl: {
                     not: null,
@@ -864,19 +855,6 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 };
             });
         },
-        async deleteOldPlanLimits() {
-            await prismaClient.planLimitSnapshot.deleteMany({
-                where: {
-                    recordedAt: {
-                        lt:
-                            Date.now() -
-                            convertDuration(planLimitHistoryAge, {
-                                milliseconds: true,
-                            }).milliseconds,
-                    },
-                },
-            });
-        },
         /** Every plan's readings since `since`, or only `authMethodKey`'s plan's when it's set. */
         async readPlanLimitHistory(since: number, authMethodKey?: string | undefined) {
             const rows = await prismaClient.planLimitSnapshot.findMany({
@@ -948,49 +926,42 @@ export function createUsageStore(prismaClient: PrismaClient) {
             );
         },
         async readUsage(sinceDay: string, history: Readonly<ModelPriceHistory>) {
-            const {authMethods, customProviderBaseUrls, rows} = await prismaClient.$transaction(
-                async (transaction) => {
-                    const authMethods = await readAuthMethods(transaction);
-                    return {
-                        authMethods,
-                        customProviderBaseUrls: await readCustomProviderBaseUrls(transaction),
-                        /**
-                         * One query for every breakdown, grouped by all of their columns, which the
-                         * covering index answers without reading any rows. Three narrower queries
-                         * would each read every row in range.
-                         */
-                        rows: await transaction.usageRecord.groupBy({
-                            by: [
-                                'day',
-                                'origin',
-                                'provider',
-                                'model',
-                                'speed',
-                                'authMethodKey',
-                                'repoPath',
-                                'folder',
-                                'threadId',
-                                'prUrl',
-                                'isPlanCovered',
-                            ],
-                            where: {
-                                day: {
-                                    gte: sinceDay,
-                                },
-                                authMethodKey: {
-                                    notIn: authMethods
-                                        .filter((authMethod) => authMethod.isHidden)
-                                        .map((authMethod) => authMethod.key),
-                                },
-                            },
-                            _max: {
-                                label: true,
-                            },
-                            ...summedFields,
-                        }),
-                    };
+            const authMethods = await readAuthMethods();
+            const customProviderBaseUrls = await readCustomProviderBaseUrls();
+            /**
+             * One query for every breakdown, grouped by all of their columns, which the covering
+             * index answers without reading any rows. Three narrower queries would each read every
+             * row in range.
+             */
+            const rows = await prismaClient.usageRecord.groupBy({
+                by: [
+                    'day',
+                    'origin',
+                    'provider',
+                    'model',
+                    'speed',
+                    'authMethodKey',
+                    'repoPath',
+                    'folder',
+                    'threadId',
+                    'prUrl',
+                    'isPlanCovered',
+                ],
+                where: {
+                    day: {
+                        gte: sinceDay,
+                    },
+                    authMethodKey: {
+                        notIn: authMethods
+                            .filter((authMethod) => authMethod.isHidden)
+                            .map((authMethod) => authMethod.key),
+                    },
                 },
-            );
+                _max: {
+                    label: true,
+                },
+                ...summedFields,
+            });
             function toGroupKey(row: (typeof rows)[number]) {
                 return {
                     origin: row.origin,

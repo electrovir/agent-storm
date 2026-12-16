@@ -1,11 +1,12 @@
 // cspell:word ultrafast
 
 import {assertWrap} from '@augment-vir/assert';
-import {createArray, getEnumValues, getOrSetFromMap} from '@augment-vir/common';
+import {createArray, getEnumValues, getOrSetFromMap, type SelectFrom} from '@augment-vir/common';
 import {
     assertWrapDayOfMonth,
     assertWrapMonthNumber,
     calculateRelativeDate,
+    diffDates,
     getNowInUserTimezone,
     toLuxonDateTime,
     toSimpleDatePartString,
@@ -184,7 +185,7 @@ const sharedColorShades = {
     ],
 } as const;
 
-type ChartAuthMethod = Readonly<Pick<AuthMethodInfo, 'key' | 'color'>>;
+type ChartAuthMethod = Readonly<SelectFrom<AuthMethodInfo, {key: true; color: true}>>;
 
 /**
  * This and the other `WeakMap`s here are keyed on the identity of the list they were computed from,
@@ -233,6 +234,104 @@ export function findAuthMethodChartColor({
         sharedColorShades[mode][position % sharedColorShades[mode].length],
     );
     return viraColorPalette[`vira-${color}-${shade}`].default;
+}
+
+/** How far back the usage view looks. */
+export enum UsageRange {
+    Week = 'week',
+    Month = 'month',
+    SixMonths = 'six-months',
+    YearToDate = 'year-to-date',
+    Year = 'year',
+    ThreeYears = 'three-years',
+}
+
+/**
+ * Each range's dropdown label and first day. A range ending `today` and spanning a duration starts
+ * the day after `today` minus that duration.
+ */
+export const usageRanges: Readonly<
+    Record<
+        UsageRange,
+        Readonly<{
+            label: string;
+            findFirstDay: (today: Readonly<FullDate>) => FullDate;
+        }>
+    >
+> = {
+    [UsageRange.Week]: {
+        label: '1 week',
+        findFirstDay(today) {
+            return calculateRelativeDate(today, {
+                weeks: -1,
+                days: 1,
+            });
+        },
+    },
+    [UsageRange.Month]: {
+        label: '1 month',
+        findFirstDay(today) {
+            return calculateRelativeDate(today, {
+                months: -1,
+                days: 1,
+            });
+        },
+    },
+    [UsageRange.SixMonths]: {
+        label: '6 months',
+        findFirstDay(today) {
+            return calculateRelativeDate(today, {
+                months: -6,
+                days: 1,
+            });
+        },
+    },
+    [UsageRange.YearToDate]: {
+        label: 'YTD',
+        findFirstDay(today) {
+            return {
+                ...today,
+                month: 1,
+                day: 1,
+            };
+        },
+    },
+    [UsageRange.Year]: {
+        label: '1 year',
+        findFirstDay(today) {
+            return calculateRelativeDate(today, {
+                years: -1,
+                days: 1,
+            });
+        },
+    },
+    [UsageRange.ThreeYears]: {
+        label: '3 years',
+        findFirstDay(today) {
+            return calculateRelativeDate(today, {
+                years: -3,
+                days: 1,
+            });
+        },
+    },
+};
+
+/** How many local days `range` holds when it ends with `today`, today included. */
+export function countRangeDays(
+    range: UsageRange,
+    today: Readonly<FullDate> = getNowInUserTimezone(),
+) {
+    return (
+        diffDates(
+            {
+                start: usageRanges[range].findFirstDay(today),
+                end: today,
+            },
+            {
+                days: true,
+            },
+        ).days + 1
+    );
 }
 
 export function findFirstRecentDay(
@@ -434,7 +533,7 @@ export function toSpeedDailyValues({
                 speed,
                 color,
                 values: sumDailyValues({
-                    daily: dailyBySpeed?.get(speed) ?? [],
+                    daily: dailyBySpeed?.get(speed) || [],
                     days,
                     measure,
                 }),
@@ -485,7 +584,7 @@ export function toAuthMethodDailyValues({
         return {
             authMethodKey,
             values: sumDailyValues({
-                daily: dailyByAuthMethod.get(authMethodKey) ?? [],
+                daily: dailyByAuthMethod.get(authMethodKey) || [],
                 days,
                 measure,
             }),
