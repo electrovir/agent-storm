@@ -29,6 +29,10 @@ export const botStateTags: Readonly<Record<BotState, TagDisplay>> = {
         text: 'Failed',
         color: ViraColorVariant.Danger,
     },
+    [BotState.NeedsSetup]: {
+        text: 'Needs setup',
+        color: ViraColorVariant.Warning,
+    },
 };
 
 export const runStatusTags: Readonly<Record<BotRunStatus, TagDisplay>> = {

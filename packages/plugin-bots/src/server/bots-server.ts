@@ -4,6 +4,7 @@ import {
     BotAiRunStatus,
     botCliCommand,
     BotRunResult,
+    type BotArg,
     type BotList,
     type BotRunFile,
 } from '@agent-storm/bot/src/protocol.js';
@@ -27,6 +28,8 @@ import {
     log,
     omitObjectKeys,
     shellQuote,
+    type Overwrite,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {assertFolderTrusted, isFolderTrusted, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
@@ -47,6 +50,7 @@ import {
 } from '../bots-api.js';
 import {BotsNotificationName, botsNotificationTypes} from '../notification-types.js';
 import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
+import {findMissingBotArgs, toBotArgv} from '../util/bot-args.js';
 import {findLaneThread, pruneAiThreads, splitRunEnv} from './bot-ai-threads.js';
 import {startBotCallServer, type BotCallHandlers} from './bot-call-server.js';
 import {createBotId, createRepoId, listRepoBots, readRepoConfig} from './bot-discovery.js';
@@ -104,7 +108,7 @@ const isThreadTurnGoing: Readonly<Record<ThreadStatus, boolean>> = {
 
 type KnownBot = Readonly<{
     botId: string;
-    entry: Readonly<BotList['bots'][number]>;
+    entry: Readonly<Overwrite<BotList['bots'][number], {args: BotArg[]}>>;
 }>;
 
 type KnownRepo = Readonly<{
@@ -361,6 +365,7 @@ export default definePluginServer({
             if (
                 !settings.isEnabled ||
                 bot.entry.error ||
+                findBotMissingArgs(bot).length ||
                 findActiveRun(bot.botId) ||
                 readApproval(repo) !== BotConfigApproval.Approved
             ) {
@@ -398,13 +403,22 @@ export default definePluginServer({
             return lastRun.startedAt + Math.max(interval, backoff);
         }
 
-        function findBotState(botId: string) {
-            const lastRun = state.runs.get(botId)?.[0];
-            if (state.questions.some((question) => question.botId === botId)) {
+        function findBotMissingArgs(bot: KnownBot) {
+            return findMissingBotArgs({
+                args: bot.entry.args,
+                argValues: readSettings(bot.botId).argValues,
+            });
+        }
+
+        function findBotState(bot: KnownBot) {
+            const lastRun = state.runs.get(bot.botId)?.[0];
+            if (state.questions.some((question) => question.botId === bot.botId)) {
                 return BotState.Waiting;
-            } else if (findActiveRun(botId)) {
+            } else if (findActiveRun(bot.botId)) {
                 return BotState.Running;
-            } else if (!readSettings(botId).isEnabled) {
+            } else if (findBotMissingArgs(bot).length) {
+                return BotState.NeedsSetup;
+            } else if (!readSettings(bot.botId).isEnabled) {
                 return BotState.Off;
             } else if (lastRun && isFailedRunStatus[lastRun.status]) {
                 return BotState.Failed;
@@ -422,9 +436,10 @@ export default definePluginServer({
                 defaultAi: bot.entry.ai || undefined,
                 defaultLimits: bot.entry.limits || undefined,
                 loadError: bot.entry.error || undefined,
+                args: bot.entry.args,
                 settings: readSettings(bot.botId),
                 env: readBotEnv(bot.botId),
-                state: findBotState(bot.botId),
+                state: findBotState(bot),
                 nextRunAt: findNextRunAt({
                     repo,
                     bot,
@@ -517,7 +532,10 @@ export default definePluginServer({
                                     repoPath,
                                     name: entry.name,
                                 }),
-                                entry,
+                                entry: {
+                                    ...entry,
+                                    args: entry.args || [],
+                                },
                             };
                         }) || [],
                 };
@@ -613,7 +631,7 @@ export default definePluginServer({
 
         /** Runs after any discovery in progress, so an older one can't land last. */
         async function queueDiscovery(isForced: boolean) {
-            const discovery = (state.discovery ?? Promise.resolve()).then(async () => {
+            const discovery = (state.discovery || Promise.resolve()).then(async () => {
                 try {
                     await discover(isForced);
                 } catch (error) {
@@ -867,6 +885,7 @@ export default definePluginServer({
                         ai: readSettings(botId).ai,
                         env: readBotEnv(botId),
                         interval: readSettings(botId).interval || bot.entry.interval,
+                        memoryDir: storage.toMemoryPath(botId),
                     } satisfies BotRunFile),
                     mode: 0o600,
                 });
@@ -884,6 +903,10 @@ export default definePluginServer({
                         `--${agentStormRunFlag}`,
                         shellQuote(runFilePath),
                         shellQuote(bot.entry.name),
+                        ...toBotArgv({
+                            args: bot.entry.args,
+                            argValues: readSettings(botId).argValues,
+                        }).map(shellQuote),
                     ].join(' '),
                 });
             } catch (error) {
@@ -925,15 +948,17 @@ export default definePluginServer({
             threadEnv,
             ...params
         }: Readonly<
-            Pick<
+            SelectFrom<
                 Parameters<BuildServerExports['startPluginThread']>[0],
-                | 'origin'
-                | 'text'
-                | 'isInWorktree'
-                | 'title'
-                | 'workingDirectory'
-                | 'isUnattended'
-                | 'tools'
+                {
+                    origin: true;
+                    text: true;
+                    isInWorktree: true;
+                    title: true;
+                    workingDirectory: true;
+                    isUnattended: true;
+                    tools: true;
+                }
             > & {
                 run: Readonly<ActiveRun>;
                 ai: Readonly<BotAi>;
@@ -1168,6 +1193,7 @@ export default definePluginServer({
                 const entry = {
                     ...request,
                     name: run.entry.name,
+                    args: request.args || [],
                     error: undefined,
                 };
                 run.entry = entry;
@@ -1222,6 +1248,11 @@ export default definePluginServer({
                         JSON.stringify({
                             provider: request.ai.provider,
                             cwd: request.cwd || '',
+                            /**
+                             * Left out when unset, so bots that don't use it keep the key, and the
+                             * thread, they already have.
+                             */
+                            threadKey: request.threadKey || undefined,
                             env: getObjectTypedEntries(request.env).toSorted(
                                 ([firstKey], [secondKey]) => firstKey.localeCompare(secondKey),
                             ),
@@ -1591,12 +1622,17 @@ export default definePluginServer({
             },
             async runNow({botId}) {
                 const {repo, bot} = requireBot(botId);
+                const missingArgs = findBotMissingArgs(bot);
                 if (readApproval(repo) !== BotConfigApproval.Approved) {
                     throw new Error(
                         "Turn on Allow Bots in the repo's folder menu in the Build sidebar first.",
                     );
                 } else if (bot.entry.error) {
                     throw new Error(`The bot didn't load: ${bot.entry.error}`);
+                } else if (missingArgs.length) {
+                    throw new Error(
+                        `Set the bot's ${missingArgs.join(', ')} in its settings first.`,
+                    );
                 }
                 await startRun({
                     botId,

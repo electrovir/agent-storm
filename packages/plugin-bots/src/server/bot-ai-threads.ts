@@ -1,10 +1,10 @@
 import {type BotCallRequest} from '@agent-storm/bot/src/protocol.js';
-import {mapObjectValues, omitObjectKeys} from '@augment-vir/common';
+import {mapObjectValues, omitObjectKeys, type SelectFrom} from '@augment-vir/common';
 import {type StoredAiThreads} from './bots-storage.js';
 
 type StoredAiThread = StoredAiThreads['threads'][number];
 
-function toLaneKey({botId, lane}: Readonly<Pick<StoredAiThread, 'botId' | 'lane'>>) {
+function toLaneKey({botId, lane}: Readonly<SelectFrom<StoredAiThread, {botId: true; lane: true}>>) {
     return JSON.stringify([
         botId,
         lane || '',
@@ -61,7 +61,7 @@ export function pruneAiThreads({
 export function splitRunEnv({
     env,
     tools,
-}: Readonly<Pick<BotCallRequest<'startAi'>, 'env' | 'tools'>>) {
+}: Readonly<SelectFrom<BotCallRequest<'startAi'>, {env: true; tools: true}>>) {
     return {
         threadEnv: {
             env,

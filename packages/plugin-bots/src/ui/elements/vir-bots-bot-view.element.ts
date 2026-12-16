@@ -37,6 +37,7 @@ import {
     type BotSettings,
 } from '../../bots-api.js';
 import {botEfforts, botProviders, buildEfforts, buildProviders} from '../../util/bot-ai-build.js';
+import {findMissingBotArgs} from '../../util/bot-args.js';
 import {botsClient} from '../../util/bots-client.js';
 import {createBusyAction} from '../../util/busy-action.js';
 import {botStateTags, renderTag, runStatusTags} from './bots-display.js';
@@ -315,6 +316,18 @@ export const VirBotsBotView = defineAppElement<{
                           <div class="error">${inputs.bot.loadError}</div>
                       `
                     : nothing}
+                ${inputs.bot.state === BotState.NeedsSetup
+                    ? html`
+                          <div class="error">
+                              Set the bot's
+                              ${findMissingBotArgs({
+                                  args: inputs.bot.args,
+                                  argValues: inputs.bot.settings.argValues,
+                              }).join(', ')}
+                              in its settings before it can run.
+                          </div>
+                      `
+                    : nothing}
                 <div class="actions">
                     <${ViraButton.assign({
                         text: 'Run now',
@@ -322,13 +335,15 @@ export const VirBotsBotView = defineAppElement<{
                         isDisabled:
                             state.isBusy ||
                             !!inputs.bot.loadError ||
-                            inputs.bot.state === BotState.Running,
+                            inputs.bot.state === BotState.Running ||
+                            inputs.bot.state === BotState.NeedsSetup,
                     })}
                         ${listen('click', async () => {
                             if (
                                 host.instanceState.isBusy ||
                                 host.instanceInputs.bot.loadError ||
-                                host.instanceInputs.bot.state === BotState.Running
+                                host.instanceInputs.bot.state === BotState.Running ||
+                                host.instanceInputs.bot.state === BotState.NeedsSetup
                             ) {
                                 return;
                             }

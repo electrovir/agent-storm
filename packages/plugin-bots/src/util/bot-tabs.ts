@@ -1,4 +1,4 @@
-import {aiChatPaneId, toPaneGroupKey} from '@agent-storm/common';
+import {aiChatPaneId, aiChatTabLabel, toPaneGroupKey} from '@agent-storm/common';
 import {
     addTab,
     closeTab,
@@ -6,7 +6,7 @@ import {
     findTabGroupId,
     type UiLayoutObservable,
 } from '@agent-storm/core/frontend';
-import {mapObjectValues, type PartialWithUndefined} from '@augment-vir/common';
+import {mapObjectValues, type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 import {botPaneId, toBotScope} from '../bots-api.js';
 
 /** The tab id a bot's thread gets in its bot's pane group. */
@@ -28,7 +28,7 @@ export function addBotThreadTab({
     replacedThreadId,
 }: Readonly<
     {
-        uiLayout: Pick<UiLayoutObservable, 'getTabLayout' | 'updateTabLayout'>;
+        uiLayout: SelectFrom<UiLayoutObservable, {getTabLayout: true; updateTabLayout: true}>;
         repoPath: string;
         botId: string;
         threadId: string;
@@ -60,7 +60,7 @@ export function addBotThreadTab({
                 tab: {
                     id: tabId,
                     kind: aiChatPaneId,
-                    name: 'AI Chat',
+                    name: aiChatTabLabel,
                     state: {
                         threadId,
                     },

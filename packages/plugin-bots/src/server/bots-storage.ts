@@ -136,6 +136,10 @@ export function createBotsStorage(dataDir: string) {
     }
 
     return {
+        /** The folder a bot keeps its memory in, when it enables memory. */
+        toMemoryPath(botId: string) {
+            return join(dataDir, 'memory', botId);
+        },
         async readBots() {
             return (
                 (await readStored({

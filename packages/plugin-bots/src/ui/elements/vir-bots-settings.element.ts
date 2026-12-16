@@ -5,10 +5,12 @@ import {extractErrorMessage, PromiseQueue} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {checkValidShape} from 'object-shape-tester';
 import {ViraDropdown, ViraForm, ViraJsonForm, type ViraJsonSchema} from 'vira';
-import {type BotsState} from '../../bots-api.js';
+import {type BotSettings, type BotsState} from '../../bots-api.js';
+import {setBotArgValue} from '../../util/bot-args.js';
 import {botsClient} from '../../util/bots-client.js';
 import {
     BotSettingsField,
+    createBotArgFields,
     createBotSettingsFields,
     readBotSettingsFields,
     type BotSettingsFields,
@@ -37,6 +39,8 @@ export const VirBotsSettings = defineAppElement<{
             editedFields: undefined as BotSettingsFields | undefined,
             /** The environment variables as the user changed them. */
             editedEnv: undefined as Readonly<Record<string, string>> | undefined,
+            /** The arg values as the user changed them. */
+            editedArgValues: undefined as BotSettings['argValues'],
             error: undefined as string | undefined,
             removers: [] as ReadonlyArray<() => void>,
         };
@@ -81,7 +85,7 @@ export const VirBotsSettings = defineAppElement<{
             padding: 12px 16px;
         }
 
-        .env {
+        .field-group {
             display: flex;
             flex-direction: column;
             gap: 4px;
@@ -102,15 +106,18 @@ export const VirBotsSettings = defineAppElement<{
                 ? {
                       fields: state.editedFields,
                       env: state.editedEnv,
+                      argValues: state.editedArgValues,
                   }
                 : undefined;
         const fields = edits?.fields || (bot ? createBotSettingsFields(bot) : undefined);
+        const argValues = edits?.argValues || bot?.settings.argValues;
 
         /** Saves on every change, like the rest of Settings. */
         async function save(
             change: Readonly<{
                 fields: BotSettingsFields;
                 env: Readonly<Record<string, string>> | undefined;
+                argValues: BotSettings['argValues'];
             }>,
         ) {
             if (!bot) {
@@ -120,16 +127,20 @@ export const VirBotsSettings = defineAppElement<{
                 editedBotId: bot.botId,
                 editedFields: change.fields,
                 editedEnv: change.env,
+                editedArgValues: change.argValues,
                 error: undefined,
             });
             await saveQueue.add(async () => {
                 try {
                     await botsClient.call('updateBotSettings', {
                         botId: bot.botId,
-                        settings: readBotSettingsFields({
-                            fields: change.fields,
-                            bot,
-                        }),
+                        settings: {
+                            ...readBotSettingsFields({
+                                fields: change.fields,
+                                bot,
+                            }),
+                            argValues: change.argValues || bot.settings.argValues,
+                        },
                         env: change.env,
                     });
                 } catch (error) {
@@ -200,10 +211,43 @@ export const VirBotsSettings = defineAppElement<{
                                               [event.detail.key]: event.detail,
                                           },
                                           env: edits?.env,
+                                          argValues: edits?.argValues,
                                       });
                                   })}
                               ></${ViraForm}>
-                              <div class="env">
+                              ${bot.args.length
+                                  ? html`
+                                        <div class="field-group">
+                                            <span>Arguments</span>
+                                            <span class="faint">
+                                                Passed to the bot on every run. A required one left
+                                                unset keeps the bot from running.
+                                            </span>
+                                            <${ViraForm.assign({
+                                                fields: createBotArgFields({
+                                                    bot,
+                                                    argValues,
+                                                }),
+                                            })}
+                                                ${listen(
+                                                    ViraForm.events.valueChange,
+                                                    async (event) => {
+                                                        await save({
+                                                            fields,
+                                                            env: edits?.env,
+                                                            argValues: setBotArgValue({
+                                                                argValues,
+                                                                name: event.detail.key,
+                                                                value: event.detail.value,
+                                                            }),
+                                                        });
+                                                    },
+                                                )}
+                                            ></${ViraForm}>
+                                        </div>
+                                    `
+                                  : nothing}
+                              <div class="field-group">
                                   <span>Environment variables</span>
                                   <span class="faint">
                                       Set on the bot's command and its AI threads. A provider API
@@ -211,7 +255,7 @@ export const VirBotsSettings = defineAppElement<{
                                       provider's own login.
                                   </span>
                                   <${ViraJsonForm.assign({
-                                      value: edits?.env ?? bot.env,
+                                      value: edits?.env || bot.env,
                                       schema: {
                                           type: 'object',
                                           additionalProperties: {
@@ -224,6 +268,7 @@ export const VirBotsSettings = defineAppElement<{
                                               await save({
                                                   fields,
                                                   env: event.detail,
+                                                  argValues: edits?.argValues,
                                               });
                                           }
                                       })}
