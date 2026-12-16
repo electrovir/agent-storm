@@ -1,5 +1,6 @@
 // cspell:words reparented, reparent, pids
 
+import {check} from '@augment-vir/assert';
 import {filterMap, groupArrayBy} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {execFileSync} from 'node:child_process';
@@ -38,7 +39,7 @@ export function createDescendantPidLookup(rows: ReadonlyArray<Readonly<ProcessRo
     const childrenByParent = groupArrayBy(rows, (row) => row.ppid);
 
     function walk(parentPid: number): number[] {
-        return (childrenByParent[parentPid] ?? []).flatMap((row) => {
+        return (childrenByParent[parentPid] || []).flatMap((row) => {
             return [
                 row.pid,
                 ...walk(row.pid),
@@ -116,7 +117,9 @@ export function killProcessTree(
         processTable?: string | undefined;
     }>,
 ): boolean {
-    const rows = parseProcessTable(processTable ?? snapshotProcessTable());
+    const rows = parseProcessTable(
+        check.isDefined(processTable) ? processTable : snapshotProcessTable(),
+    );
     const root = rows.find((row) => row.pid === rootPid);
     if (root?.ppid !== expectedParentPid) {
         return false;

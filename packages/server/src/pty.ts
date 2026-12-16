@@ -1,6 +1,6 @@
 import {PaneKind, PaneStatus, type FolderInfo, type PaneSessionStatus} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {getObjectTypedKeys, getOrSet, getOrSetFromMap, mapEnumToObject} from '@augment-vir/common';
+import {getObjectTypedKeys, getOrSet, mapEnumToObject} from '@augment-vir/common';
 import {type AnyDuration} from 'date-vir';
 import {fetchPaneStatuses} from './daemon/daemon-client.js';
 import {type StatusEntry} from './daemon/protocol.js';
@@ -11,7 +11,11 @@ const cacheTtl = {
 
 const cachedSnapshotReady = Promise.resolve();
 
-const emptyPaneStatuses: FolderInfo['panes'] = mapEnumToObject(PaneKind, () => PaneStatus.None);
+const panesByStatus = mapEnumToObject(PaneStatus, (status) => {
+    return Object.freeze({
+        [PaneKind.Shell]: status,
+    } satisfies FolderInfo['panes']);
+});
 
 /**
  * Precedence used to collapse a folder+kind's sessions into the single status the sidebar renders.
@@ -36,19 +40,16 @@ const isPaneStatusLive: Record<PaneStatus, boolean> = {
 };
 
 export function collectPaneStatuses(entries: ReadonlyArray<Readonly<StatusEntry>>) {
-    const paneStatusesByFolder = new Map<StatusEntry['folder'], FolderInfo['panes']>();
+    const paneStatusesByFolder = new Map<StatusEntry['folder'], Readonly<FolderInfo['panes']>>();
     const sessionStatuses: Record<StatusEntry['folder'], PaneSessionStatus[]> = {};
     const livePaneFolders = new Set<StatusEntry['folder']>();
     entries.forEach(({folder, kind, status, sessionId}) => {
         if (isPaneStatusLive[status]) {
             livePaneFolders.add(folder);
         }
-        const panes = paneStatusesByFolder.get(folder) ?? emptyPaneStatuses;
+        const panes = paneStatusesByFolder.get(folder) || panesByStatus[PaneStatus.None];
         if (statusPriority[status] < statusPriority[panes[kind]]) {
-            paneStatusesByFolder.set(folder, {
-                ...panes,
-                [kind]: status,
-            });
+            paneStatusesByFolder.set(folder, panesByStatus[status]);
         }
         /** Version-1 daemons report pane status without a session id. */
         if (sessionId) {
@@ -97,7 +98,7 @@ async function refreshStatuses(): Promise<void> {
 }
 
 function startRefresh() {
-    cacheState.inFlightRefresh ??= {
+    cacheState.inFlightRefresh ||= {
         result: refreshStatuses().finally(() => {
             cacheState.inFlightRefresh = undefined;
         }),
@@ -122,7 +123,7 @@ async function waitForPaneStatusSnapshot(refresh: Promise<void>) {
 function ensureFresh() {
     if (!cacheState.lastFetchAt) {
         const refresh = startRefresh();
-        refresh.snapshotReady ??= waitForPaneStatusSnapshot(refresh.result);
+        refresh.snapshotReady ||= waitForPaneStatusSnapshot(refresh.result);
         return refresh.snapshotReady;
     }
     if (
@@ -177,12 +178,12 @@ export const getPaneStatusLookup = definePaneStatusLookup({
         return cacheState.snapshot.livePaneFolders.has(folder);
     },
     readPanes(this: void, folder: string) {
-        return {
-            ...(cacheState.snapshot.paneStatusesByFolder.get(folder) ?? emptyPaneStatuses),
-        };
+        return (
+            cacheState.snapshot.paneStatusesByFolder.get(folder) || panesByStatus[PaneStatus.None]
+        );
     },
     readSessions(folder: string) {
-        return cacheState.snapshot.sessionStatuses[folder]?.slice() ?? [];
+        return cacheState.snapshot.sessionStatuses[folder]?.slice() || [];
     },
 });
 
@@ -210,13 +211,18 @@ function readLiveSessionIdsByKind(folder: string) {
     if (!check.isArray(sessions)) {
         return emptyLiveSessionIdsByKind;
     }
-    return getOrSetFromMap(liveSessionIdsByList, sessions, () => {
-        const idsByKind: Record<PaneKind, string[]> = mapEnumToObject(PaneKind, () => []);
-        sessions.forEach(({kind, sessionId}) => {
-            idsByKind[kind].push(sessionId);
-        });
-        return Object.freeze(idsByKind);
+    /** Not `getOrSetFromMap`, to skip a closure allocation per lookup. */
+    const cachedIdsByKind = liveSessionIdsByList.get(sessions);
+    if (cachedIdsByKind) {
+        return cachedIdsByKind;
+    }
+    const idsByKind: Record<PaneKind, string[]> = mapEnumToObject(PaneKind, () => []);
+    sessions.forEach(({kind, sessionId}) => {
+        idsByKind[kind].push(sessionId);
     });
+    const frozenIdsByKind = Object.freeze(idsByKind);
+    liveSessionIdsByList.set(sessions, frozenIdsByKind);
+    return frozenIdsByKind;
 }
 
 /** Session ids the daemon currently holds a PTY for, per folder and kind. */
@@ -236,6 +242,9 @@ export async function getLiveFolderSessionIds(folder: string) {
 export async function getAllLivePaneSessions() {
     await ensureFresh();
     const snapshot = cacheState.snapshot;
+    if (!snapshot.livePaneFolders.size) {
+        return [];
+    }
     /** Pushes into one list, instead of `flatMap` building and copying an array per folder. */
     const liveSessions = [];
     for (const folder of getObjectTypedKeys(snapshot.sessionStatuses)) {

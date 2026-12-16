@@ -110,13 +110,15 @@ export const folderActivityPath = resolve(userDataDir, 'folder-state', 'folder-a
 export const legacyFolderActivityPath = resolve(checkoutStateDir, 'folder-activity.json');
 
 /**
- * Where the server's throwaway files go. `os.tmpdir()` is already private to the user on macOS and
- * Windows, but on Linux it's the shared `/tmp`, where another account could read these files or
- * claim their fixed names first.
+ * Where the server's throwaway files go, including the pty daemon's socket. Not `os.tmpdir()` on
+ * macOS or Linux: it follows `TMPDIR`, so a server started from a shell without it (`/tmp`) and one
+ * started from a shell with it (`/var/folders/...`) each find a different daemon. On Linux it's
+ * also the shared `/tmp`, where another account could read these files or claim their fixed names
+ * first.
  */
 export const userTempDir = (
     {
-        [OperatingSystem.Mac]: tmpdir(),
+        [OperatingSystem.Mac]: resolve(userDataDir, 'tmp'),
         [OperatingSystem.Linux]: resolve(userDataDir, 'tmp'),
         [OperatingSystem.Windows]: tmpdir(),
     } satisfies Record<OperatingSystem, string>
@@ -140,6 +142,18 @@ export const daemonSocket = (
             isFile: false,
         },
     } satisfies Record<OperatingSystem, {path: string; isFile: boolean}>
+)[currentOperatingSystem];
+
+/**
+ * Where a daemon started before {@link userTempDir} moved on macOS listens. Equal to
+ * {@link daemonSocket}'s path everywhere else, where the socket never moved.
+ */
+export const legacyDaemonSocketPath = (
+    {
+        [OperatingSystem.Mac]: resolve(tmpdir(), `agent-storm${instanceSuffix}-pty.sock`),
+        [OperatingSystem.Linux]: daemonSocket.path,
+        [OperatingSystem.Windows]: daemonSocket.path,
+    } satisfies Record<OperatingSystem, string>
 )[currentOperatingSystem];
 
 /** Where the pty daemon's stdout/stderr is redirected (it runs detached from the server). */

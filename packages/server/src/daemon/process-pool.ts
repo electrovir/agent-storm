@@ -14,6 +14,13 @@ const log = createDaemonLog('process');
  * since dropping part of its stdout would corrupt the protocol it speaks.
  */
 const maxDetachedOutputBytes = 64 * 1024 * 1024;
+/**
+ * Longest unterminated JSON-RPC stdout line held for a process before it is killed. Past V8's
+ * string length limit, joining the line's chunks throws on every chunk, which silently drops them
+ * from the middle of the line. Codex resuming a thread full of generated images has written a line
+ * that large.
+ */
+const maxJsonRpcLineLength = 64 * 1024 * 1024;
 const maxStderrTailLength = 4000;
 
 /** Who receives a hosted process's output. At most one client is attached at a time. */
@@ -71,11 +78,27 @@ function readRpcLine(line: string): {idKey: string; hasMethod: boolean} | undefi
 
 /** Splits `data` into complete lines, keeping the unterminated remainder for the next chunk. */
 function splitLines({partial, data}: Readonly<{partial: string; data: string}>) {
-    const lines = (partial + data).split('\n');
-    return {
-        lines: lines.slice(0, -1),
-        partial: lines.at(-1) || '',
-    };
+    /**
+     * Only the new chunk is split. Splitting `partial + data` scans the whole unterminated line
+     * again on every chunk, which is quadratic in its length: one multi-megabyte JSON-RPC line
+     * pinned the daemon's CPU until it stopped answering.
+     */
+    const [
+        first = '',
+        ...rest
+    ] = data.split('\n');
+    return rest.length
+        ? {
+              lines: [
+                  partial + first,
+                  ...rest.slice(0, -1),
+              ],
+              partial: rest.at(-1) || '',
+          }
+        : {
+              lines: [],
+              partial: partial + first,
+          };
 }
 
 function output(processId: string, entry: HostedProcess, data: Buffer): void {
@@ -96,6 +119,9 @@ function handleStdout(processId: string, entry: HostedProcess, chunk: Buffer): v
     if (!entry.isJsonRpc) {
         output(processId, entry, chunk);
         return;
+    } else if (entry.partialStdoutLine.length > maxJsonRpcLineLength) {
+        /** Past the limit, the process is already being killed. */
+        return;
     }
     const {lines, partial} = splitLines({
         partial: entry.partialStdoutLine,
@@ -112,6 +138,17 @@ function handleStdout(processId: string, entry: HostedProcess, chunk: Buffer): v
         }
         output(processId, entry, Buffer.from(`${line}\n`));
     });
+    if (partial.length > maxJsonRpcLineLength) {
+        log(`${processId} killed: stdout line too long`);
+        entry.stderrTail = [
+            entry.stderrTail.trimEnd(),
+            'Wrote a stdout line too long to read.',
+        ]
+            .filter(Boolean)
+            .join('\n')
+            .slice(-maxStderrTailLength);
+        killHostedProcess(processId);
+    }
 }
 
 function startProcess(
