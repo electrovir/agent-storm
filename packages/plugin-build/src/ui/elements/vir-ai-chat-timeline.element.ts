@@ -34,10 +34,12 @@ import {
     type ThreadItem,
 } from '../../build-api.js';
 import {splitComposerCommandMentions} from '../../util/composer-commands.js';
+import {readFileLinkPath} from '../../util/file-link.js';
 import {
     isUploadPath,
     splitMessageAttachments,
     toMessageAttachment,
+    type AttachmentGallery,
     type MessageAttachment,
 } from '../../util/message-attachments.js';
 import {
@@ -58,7 +60,7 @@ import {
 } from './quote-selection.js';
 import {workingIcon, workItemDisplays} from './thread-display.js';
 import {findCommandMentionColor} from './vir-ai-chat-command-menu.element.js';
-import {VirAiChatLocalImage} from './vir-ai-chat-local-image.element.js';
+import {toLocalImageAttachment, VirAiChatLocalImage} from './vir-ai-chat-local-image.element.js';
 import {VirAiChatSentAttachment} from './vir-ai-chat-sent-attachment.element.js';
 
 const timelineDataByItems = new WeakMap<
@@ -72,6 +74,13 @@ const timelineDataByItems = new WeakMap<
 const entryTimingsByItemTimings = new WeakMap<
     ReturnType<typeof findTurnTimings>,
     WeakMap<TimelineEntry, ReadonlyArray<Readonly<TurnTiming>> | undefined> | undefined
+>();
+const timingLabelsByList = new WeakMap<
+    ReadonlyArray<Readonly<TurnTiming>>,
+    Readonly<{
+        hourCycle: HourCycle | undefined;
+        labels: ReadonlyArray<HtmlInterpolation>;
+    }>
 >();
 
 const workSummaryMarkupByItems = new WeakMap<TimelineEntry['items'], HTMLTemplateResult>();
@@ -251,6 +260,22 @@ function renderTurnTiming(timing: Readonly<TurnTiming>, hourCycle: HourCycle | u
     );
 }
 
+function readTurnTimingLabels(
+    timings: ReadonlyArray<Readonly<TurnTiming>>,
+    hourCycle: HourCycle | undefined,
+) {
+    const cached = timingLabelsByList.get(timings);
+    if (cached && cached.hourCycle === hourCycle) {
+        return cached.labels;
+    }
+    const labels = timings.map((timing) => renderTurnTiming(timing, hourCycle));
+    timingLabelsByList.set(timings, {
+        hourCycle,
+        labels,
+    });
+    return labels;
+}
+
 function formatChatTime(epochMilliseconds: number, hourCycle: HourCycle | undefined) {
     return formatLocalTime(epochMilliseconds, {
         month: 'short',
@@ -297,7 +322,9 @@ export const VirAiChatTimeline = defineAppElement<{
     events: {
         /** The selected timeline text. */
         quoteRequested: defineElementEvent<string>(),
-        attachmentOpened: defineElementEvent<Readonly<MessageAttachment>>(),
+        attachmentOpened: defineElementEvent<Readonly<AttachmentGallery>>(),
+        /** The path of a file a link in the timeline points at, as `readFileLinkPath` reads it. */
+        fileLinkOpened: defineElementEvent<string>(),
     },
     state() {
         return {
@@ -722,7 +749,7 @@ export const VirAiChatTimeline = defineAppElement<{
             }
         }
     `,
-    render({inputs, state, updateState, dispatch, events}) {
+    render({host, inputs, state, updateState, dispatch, events}) {
         const {timeline, lastLiveItem} = getOrSetFromMap(timelineDataByItems, inputs.items, () => {
             const timeline = buildTimeline(inputs.items);
             return {
@@ -752,6 +779,20 @@ export const VirAiChatTimeline = defineAppElement<{
          */
         const isLastEntryWorking =
             inputs.isRunning && timeline[lastEntryIndex]?.kind === TimelineEntryKind.Work;
+
+        /** A link to a file would otherwise load its path as a page of this app. */
+        function openFileLink(event: Event) {
+            const link = event.target instanceof Element ? event.target.closest('a') : undefined;
+            const path = readFileLinkPath(link?.getAttribute('href') || '');
+            if (path) {
+                event.preventDefault();
+                dispatch(
+                    new events.fileLinkOpened({
+                        detail: path,
+                    }),
+                );
+            }
+        }
 
         function renderInspector(children: HtmlInterpolation) {
             return html`
@@ -809,10 +850,13 @@ export const VirAiChatTimeline = defineAppElement<{
             const display = workItemDisplays[item.kind];
             const isReasoning = item.kind === ThreadItemKind.Reasoning;
             const isFailed = isFailedStatus(item.status);
-            const trimmedText = item.text.trim();
-            const canExpand = !!trimmedText;
             /** The user ran a shell command to see its output. */
-            const isOpen = canExpand && (state.expandedItems[item.id] ?? display.isOpenByDefault);
+            const wantsExpanded = state.expandedItems[item.id] ?? display.isOpenByDefault;
+            const reasoningPreview =
+                isReasoning && !wantsExpanded ? item.text.trim().split('\n', 1)[0] : undefined;
+            const canExpand =
+                reasoningPreview == undefined ? /\S/.test(item.text) : !!reasoningPreview;
+            const isOpen = canExpand && wantsExpanded;
 
             function toggleItem() {
                 updateState({
@@ -823,17 +867,17 @@ export const VirAiChatTimeline = defineAppElement<{
                 });
             }
 
-            const label =
-                isReasoning && !isOpen
-                    ? trimmedText.split('\n', 1)[0] || display.describe(item)
-                    : display.describe(item);
+            const label = reasoningPreview || display.describe(item);
 
             const body = isOpen
                 ? display.isMarkdown
                     ? html`
                           <div
                               class="markdown-body"
-                              ${listen('click', stopPropagation)}
+                              ${listen('click', (event) => {
+                                  openFileLink(event);
+                                  event.stopPropagation();
+                              })}
                               ${listen('pointerdown', stopPropagation)}
                           >
                               ${renderChatMarkdown({
@@ -901,7 +945,7 @@ export const VirAiChatTimeline = defineAppElement<{
              */
             const isOpen = state.expandedWorkLogs[entry.key] ?? false;
             const firstIcon =
-                workItemDisplays[entry.items[0]?.kind ?? ThreadItemKind.ToolCall].icon;
+                workItemDisplays[entry.items[0]?.kind || ThreadItemKind.ToolCall].icon;
 
             const header = html`
                 <button
@@ -954,9 +998,11 @@ export const VirAiChatTimeline = defineAppElement<{
                 ${guard([entry.items], () => {
                     const imagePaths = entry.items.flatMap((item) => item.imagePaths);
                     return imagePaths.length
-                        ? html`
-                              <div class="work-images">${renderChatImages(imagePaths)}</div>
-                          `
+                        ? guard(imagePaths, () => {
+                              return html`
+                                  <div class="work-images">${renderChatImages(imagePaths)}</div>
+                              `;
+                          })
                         : nothing;
                 })}
                 <div
@@ -998,15 +1044,7 @@ export const VirAiChatTimeline = defineAppElement<{
                               return html`
                                   <${VirAiChatSentAttachment.assign({
                                       attachment,
-                                  })}
-                                      ${listen(VirAiChatSentAttachment.events.opened, () => {
-                                          dispatch(
-                                              new events.attachmentOpened({
-                                                  detail: attachment,
-                                              }),
-                                          );
-                                      })}
-                                  ></${VirAiChatSentAttachment}>
+                                  })}></${VirAiChatSentAttachment}>
                               `;
                           })}
                       </div>
@@ -1143,7 +1181,13 @@ export const VirAiChatTimeline = defineAppElement<{
                             <div class="user-bubble shell-command">!&nbsp;${item.title}</div>
                             ${renderSentTime(item, inputs.hourCycle)}
                         </div>
-                        ${renderWorkItem(item)}
+                        ${guard(
+                            [
+                                item,
+                                state.expandedItems[item.id],
+                            ],
+                            () => renderWorkItem(item),
+                        )}
                     `;
                 });
             },
@@ -1163,7 +1207,7 @@ export const VirAiChatTimeline = defineAppElement<{
                         entry.items.forEach(({id}) => {
                             const timing = timingsByItem[id];
                             if (check.isDefined(timing)) {
-                                timings ??= [];
+                                timings ||= [];
                                 timings.push(timing);
                             }
                         });
@@ -1171,21 +1215,56 @@ export const VirAiChatTimeline = defineAppElement<{
                     });
                 return html`
                     ${entryRenderers[entry.kind](entry, entryIndex === lastEntryIndex)}
-                    ${entryTimings?.map((timing) => renderTurnTiming(timing, inputs.hourCycle))}
+                    ${entryTimings && readTurnTimingLabels(entryTimings, inputs.hourCycle)}
                 `;
             });
+        }
+
+        /**
+         * Steps through every attachment and image the timeline shows, in page order. An image
+         * inside a nested element, such as a question, isn't among them, so it opens alone.
+         */
+        function openAttachment({
+            target,
+            detail,
+        }: Readonly<{
+            target: EventTarget | null;
+            detail: Readonly<MessageAttachment>;
+        }>) {
+            const elements = Array.from(
+                host.shadowRoot.querySelectorAll(
+                    `${VirAiChatSentAttachment.tagName}, ${VirAiChatLocalImage.tagName}`,
+                ),
+            );
+            const index = elements.findIndex((element) => element === target);
+            dispatch(
+                new events.attachmentOpened({
+                    detail:
+                        index < 0
+                            ? {
+                                  attachments: [
+                                      detail,
+                                  ],
+                                  index: 0,
+                              }
+                            : {
+                                  attachments: elements.map((element) => {
+                                      return element instanceof VirAiChatSentAttachment
+                                          ? element.instanceInputs.attachment
+                                          : toLocalImageAttachment(element);
+                                  }),
+                                  index,
+                              },
+                }),
+            );
         }
 
         return html`
             <div
                 class="timeline"
-                ${listen(VirAiChatLocalImage.events.opened, (event) => {
-                    dispatch(
-                        new events.attachmentOpened({
-                            detail: event.detail,
-                        }),
-                    );
-                })}
+                ${listen(VirAiChatSentAttachment.events.opened, openAttachment)}
+                ${listen(VirAiChatLocalImage.events.opened, openAttachment)}
+                ${listen('click', openFileLink)}
             >
                 ${timeline.length || inputs.isRunning
                     ? nothing

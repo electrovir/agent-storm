@@ -161,8 +161,14 @@ describe(groupThreadsByRepo.name, () => {
 });
 
 describe(upsertThread.name, () => {
-    it('replaces a known thread and prepends a new one', () => {
+    it('replaces each occurrence of a known thread and prepends a new one', () => {
         const threads = [
+            createThread({
+                id: 'a',
+            }),
+            createThread({
+                id: 'c',
+            }),
             createThread({
                 id: 'a',
             }),
@@ -183,6 +189,8 @@ describe(upsertThread.name, () => {
             ).map((thread) => thread.id + thread.title),
             [
                 'bThread',
+                'aRenamed',
+                'cThread',
                 'aRenamed',
             ],
         );

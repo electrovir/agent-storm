@@ -111,6 +111,38 @@ describe(listComposerMenuCommands.name, () => {
         );
     });
 
+    it('lets an exact description outrank a long name with the same prefix', () => {
+        const nameMatch = createCommand(
+            'review-inactive-branches-from-local-checkouts',
+            ComposerCommandKind.Skill,
+        );
+        const descriptionMatch = {
+            ...createCommand(
+                'review-local-and-remote-branches-and-summarize-all-open-conversations',
+                ComposerCommandKind.Skill,
+            ),
+            description: 'Review',
+        };
+        assert.deepEquals(
+            listComposerMenuCommands({
+                commands: [
+                    nameMatch,
+                    descriptionMatch,
+                ],
+                trigger: {
+                    kind: ComposerCommandKind.Skill,
+                    query: 'review',
+                    rangeStart: 0,
+                    rangeEnd: 7,
+                },
+            }),
+            [
+                descriptionMatch,
+                nameMatch,
+            ],
+        );
+    });
+
     it('matches command and skill origin labels independently for each query', () => {
         const candidates = [
             ...commands,

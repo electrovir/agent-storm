@@ -22,7 +22,7 @@ function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
 }
 
 describe(buildMinimapTurns.name, () => {
-    it('pairs each user message with its last reply', () => {
+    it('pairs each user message with its last reply with text', () => {
         assert.deepEquals(
             buildMinimapTurns([
                 createItem({
@@ -41,6 +41,10 @@ describe(buildMinimapTurns.name, () => {
                 createItem({
                     kind: ThreadItemKind.AssistantMessage,
                     text: 'The build passes now.',
+                }),
+                createItem({
+                    kind: ThreadItemKind.AssistantMessage,
+                    text: ' \n ',
                 }),
                 createItem({
                     id: 'second',
@@ -167,6 +171,43 @@ function createTurnEntry(turnId: string, top: number) {
 }
 
 describe(getMinimapViewport.name, () => {
+    it('reuses each turn measurement only within the current update', () => {
+        const positions = [
+            0,
+            100,
+            200,
+            300,
+        ];
+        const readsByTurn = new Map<number, number>();
+        const viewport = {
+            entries: positions.map((_top, index) => {
+                return {
+                    dataset: {
+                        turnId: `turn-${index}`,
+                    },
+                    getBoundingClientRect() {
+                        readsByTurn.set(index, (readsByTurn.get(index) ?? 0) + 1);
+                        return {
+                            top: positions[index] ?? 0,
+                        };
+                    },
+                };
+            }),
+            view: {
+                top: 90,
+                bottom: 210,
+            },
+            contentBottom: 400,
+            jumpOffset: 24,
+        };
+        assert.strictEquals(getMinimapViewport(viewport).currentId, 'turn-1');
+        assert.isLengthExactly([...readsByTurn], 3);
+        assert.isTrue([...readsByTurn.values()].every((reads) => reads === 1));
+
+        positions[1] = 140;
+        assert.strictEquals(getMinimapViewport(viewport).currentId, 'turn-0');
+    });
+
     it('highlights a partly visible turn and picks the turn at the jump offset', () => {
         assert.deepEquals(
             getMinimapViewport({

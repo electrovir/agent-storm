@@ -1,5 +1,5 @@
 import {check} from '@augment-vir/assert';
-import {getEnumValues} from '@augment-vir/common';
+import {getEnumValues, type SelectFrom} from '@augment-vir/common';
 import {ReasoningEffort, type ProviderModel} from '../build-api.js';
 
 export const reasoningEffortLabels: Record<ReasoningEffort, string> = {
@@ -29,7 +29,9 @@ export function readEffectiveEffort({
     model,
     effort,
 }: Readonly<{
-    model: Readonly<Pick<ProviderModel, 'supportedEfforts' | 'defaultEffort'>> | undefined;
+    model:
+        | Readonly<SelectFrom<ProviderModel, {supportedEfforts: true; defaultEffort: true}>>
+        | undefined;
     effort: ReasoningEffort | undefined;
 }>) {
     return effort && model?.supportedEfforts.includes(effort)

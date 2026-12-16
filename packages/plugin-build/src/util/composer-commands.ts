@@ -113,6 +113,8 @@ export function measureShellCommandPrefix(text: string) {
     return /^\s*!/.exec(text)?.[0].length || 0;
 }
 
+const matchBoundaryCharacters = '-_/: ';
+
 function createMatchQuery(query: string) {
     const text = query.toLowerCase();
     if (!text) {
@@ -122,7 +124,9 @@ function createMatchQuery(query: string) {
     return {
         text,
         findBoundary(value: string) {
-            boundaryPattern ??= new RegExp(`[-_/: ]${escapeStringForRegExp(text)}`);
+            boundaryPattern ||= new RegExp(
+                `[${matchBoundaryCharacters}]${escapeStringForRegExp(text)}`,
+            );
             return value.search(boundaryPattern);
         },
     };
@@ -130,13 +134,9 @@ function createMatchQuery(query: string) {
 
 type MatchQuery = NonNullable<ReturnType<typeof createMatchQuery>>;
 
-function scoreMatch({
-    value,
-    query: {text: query, findBoundary},
-    tiers,
-}: Readonly<{
-    value: string;
-    query: Readonly<MatchQuery>;
+function scoreMatch(
+    value: string,
+    {text: query, findBoundary}: Readonly<MatchQuery>,
     /** Lower ranks higher. A match type without a tier doesn't match. */
     tiers: Readonly<{
         exact: number;
@@ -144,8 +144,8 @@ function scoreMatch({
         boundary?: number | undefined;
         includes: number;
         fuzzy?: number | undefined;
-    }>;
-}>) {
+    }>,
+) {
     if (value.length <= query.length) {
         return value === query ? tiers.exact : undefined;
     }
@@ -155,7 +155,9 @@ function scoreMatch({
         return tiers.prefix + lengthPenalty;
     } else if (includesIndex > 0) {
         if (tiers.boundary != undefined) {
-            const boundaryIndex = findBoundary(value);
+            const boundaryIndex = matchBoundaryCharacters.includes(value.charAt(includesIndex - 1))
+                ? includesIndex - 1
+                : findBoundary(value);
             if (boundaryIndex !== -1) {
                 return tiers.boundary + (boundaryIndex + 1) * 2 + lengthPenalty;
             }
@@ -214,8 +216,50 @@ const mentionWordPattern = new RegExp(
 /** Skips regrouping the same command list by name on every call that splits a message into words. */
 const commandNameIndexes = new WeakMap<
     ReadonlyArray<Readonly<ComposerCommand>>,
-    ReadonlyMap<string, ReadonlyArray<Readonly<ComposerCommand>>>
+    ReturnType<typeof indexCommandMentions>
 >();
+
+function indexCommandMentions(commands: ReadonlyArray<Readonly<ComposerCommand>>) {
+    const byName = new Map<
+        string,
+        Readonly<{
+            first: Readonly<ComposerCommand>;
+            firstSkill: Readonly<ComposerCommand> | undefined;
+        }>
+    >();
+    commands.forEach((command) => {
+        const previous = byName.get(command.name);
+        const firstSkill =
+            previous?.firstSkill ||
+            (command.kind === ComposerCommandKind.Skill ? command : undefined);
+        if (!previous || previous.firstSkill !== firstSkill) {
+            byName.set(command.name, {
+                first: previous?.first || command,
+                firstSkill,
+            });
+        }
+    });
+    return byName;
+}
+
+const nameMatchTiers = {
+    exact: 0,
+    prefix: 2,
+    boundary: 4,
+    includes: 6,
+    fuzzy: 100,
+} as const;
+const descriptionMatchTiers = {
+    exact: 20,
+    prefix: 22,
+    boundary: 24,
+    includes: 26,
+} as const;
+const originMatchTiers = {
+    exact: 40,
+    prefix: 42,
+    includes: 44,
+} as const;
 
 function createCommandScorer(text: string) {
     const query = createMatchQuery(text);
@@ -224,41 +268,22 @@ function createCommandScorer(text: string) {
     }
     const scoresByOrigin = new Map<string, number>();
     return (command: Readonly<ComposerCommand>) => {
+        const nameScore = scoreMatch(command.name.toLowerCase(), query, nameMatchTiers) ?? Infinity;
+        if (nameScore <= descriptionMatchTiers.exact) {
+            return nameScore;
+        }
+        const textScore = Math.min(
+            nameScore,
+            scoreMatch(command.description.toLowerCase(), query, descriptionMatchTiers) ?? Infinity,
+        );
+        if (textScore <= originMatchTiers.exact) {
+            return textScore;
+        }
         const origin = describeComposerCommandOrigin(command);
         const score = Math.min(
-            scoreMatch({
-                value: command.name.toLowerCase(),
-                query,
-                tiers: {
-                    exact: 0,
-                    prefix: 2,
-                    boundary: 4,
-                    includes: 6,
-                    fuzzy: 100,
-                },
-            }) ?? Infinity,
-            scoreMatch({
-                value: command.description.toLowerCase(),
-                query,
-                tiers: {
-                    exact: 20,
-                    prefix: 22,
-                    boundary: 24,
-                    includes: 26,
-                },
-            }) ?? Infinity,
+            textScore,
             getOrSetFromMap(scoresByOrigin, origin, () => {
-                return (
-                    scoreMatch({
-                        value: origin.toLowerCase(),
-                        query,
-                        tiers: {
-                            exact: 40,
-                            prefix: 42,
-                            includes: 44,
-                        },
-                    }) ?? Infinity
-                );
+                return scoreMatch(origin.toLowerCase(), query, originMatchTiers) ?? Infinity;
             }),
         );
         return score === Infinity ? undefined : score;
@@ -279,6 +304,10 @@ const sourceOrder: Readonly<Record<ComposerCommandSource, number>> = {
     [ComposerCommandSource.BuiltIn]: 6,
 };
 
+export function includesComposerMenuCommands(trigger: ComposerTrigger) {
+    return trigger.kind === ComposerCommandKind.Command && !trigger.rangeStart;
+}
+
 /**
  * The commands `trigger`'s menu lists, best match first. A `$` menu lists only skills. A `/` menu
  * lists skills anywhere but commands only at the start of the message, where Claude Code runs
@@ -292,14 +321,24 @@ export function listComposerMenuCommands({
     trigger: ComposerTrigger;
 }>) {
     const scoreCommand = createCommandScorer(trigger.query);
-    const includesCommands = trigger.kind === ComposerCommandKind.Command && !trigger.rangeStart;
+    const includesCommands = includesComposerMenuCommands(trigger);
+    if (!scoreCommand) {
+        return commands
+            .filter((command) => includesCommands || command.kind === ComposerCommandKind.Skill)
+            .sort((left, right) => {
+                return (
+                    sourceOrder[left.source] - sourceOrder[right.source] ||
+                    left.name.localeCompare(right.name)
+                );
+            });
+    }
     return filterMap(
         commands,
         (command) => {
             if (!includesCommands && command.kind !== ComposerCommandKind.Skill) {
                 return undefined;
             }
-            const score = scoreCommand ? scoreCommand(command) : 0;
+            const score = scoreCommand(command);
             return score == undefined
                 ? undefined
                 : {
@@ -325,6 +364,13 @@ export function formatComposerPathEntry(entry: Readonly<ComposerPathEntry>) {
     return entry.isFolder ? `${entry.name}/` : entry.name;
 }
 
+function comparePathEntries({
+    left,
+    right,
+}: Readonly<{left: Readonly<ComposerPathEntry>; right: Readonly<ComposerPathEntry>}>) {
+    return Number(right.isFolder) - Number(left.isFolder) || left.name.localeCompare(right.name);
+}
+
 /**
  * The entries `trigger`'s menu lists, best match first, then folders before files. Dot files and
  * folders show only once the query starts with a `.`.
@@ -337,26 +383,24 @@ export function listComposerMenuPaths({
     trigger: ComposerPathTrigger;
 }>) {
     const query = createMatchQuery(trigger.query);
-    const showsDotEntries = query?.text.startsWith('.');
+    if (!query) {
+        return entries
+            .filter((entry) => !entry.name.startsWith('.'))
+            .sort((left, right) => {
+                return comparePathEntries({
+                    left,
+                    right,
+                });
+            });
+    }
+    const showsDotEntries = query.text.startsWith('.');
     return filterMap(
         entries,
         (entry) => {
             if (!showsDotEntries && entry.name.startsWith('.')) {
                 return undefined;
             }
-            const score = query
-                ? scoreMatch({
-                      value: entry.name.toLowerCase(),
-                      query,
-                      tiers: {
-                          exact: 0,
-                          prefix: 2,
-                          boundary: 4,
-                          includes: 6,
-                          fuzzy: 100,
-                      },
-                  })
-                : 0;
+            const score = scoreMatch(entry.name.toLowerCase(), query, nameMatchTiers);
             return score == undefined
                 ? undefined
                 : {
@@ -369,8 +413,10 @@ export function listComposerMenuPaths({
         .sort((left, right) => {
             return (
                 left.score - right.score ||
-                Number(right.entry.isFolder) - Number(left.entry.isFolder) ||
-                left.entry.name.localeCompare(right.entry.name)
+                comparePathEntries({
+                    left: left.entry,
+                    right: right.entry,
+                })
             );
         })
         .map(({entry}) => entry);
@@ -404,21 +450,20 @@ function* readComposerMentionParts(
     commands: ReadonlyArray<Readonly<ComposerCommand>>,
 ) {
     let plainTextStart = 0;
+    let commandsByName: ReturnType<typeof commandNameIndexes.get>;
     /** Walks the lazy `matchAll` and yields parts, so no array of every word match is built. */
     for (const {0: word, 1: sign, index} of text.matchAll(mentionWordPattern)) {
         if (!sign) {
             continue;
         }
-        const command = getOrSetFromMap(commandNameIndexes, commands, () => {
-            return Map.groupBy(commands, ({name}) => name);
-        })
-            .get(word.slice(sign.length))
-            ?.find(({kind}) => {
-                return (
-                    kind === ComposerCommandKind.Skill ||
-                    (!index && sign === composerCommandSigns[kind])
-                );
-            });
+        commandsByName ||= getOrSetFromMap(commandNameIndexes, commands, () => {
+            return indexCommandMentions(commands);
+        });
+        const matches = commandsByName.get(word.slice(sign.length));
+        const command =
+            index === 0 && sign === composerCommandSigns[ComposerCommandKind.Command]
+                ? matches?.first
+                : matches?.firstSkill;
         if (!command) {
             continue;
         }

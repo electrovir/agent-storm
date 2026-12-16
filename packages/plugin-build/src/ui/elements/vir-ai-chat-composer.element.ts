@@ -7,7 +7,7 @@ import {
     type HourCycle,
     type KeyboardShortcut,
 } from '@agent-storm/core/frontend';
-import {assertWrap, check} from '@augment-vir/assert';
+import {assertWrap} from '@augment-vir/assert';
 import {extractEventTarget} from '@augment-vir/web';
 import {
     classMap,
@@ -15,6 +15,7 @@ import {
     defineElementEvent,
     guard,
     html,
+    keyed,
     listen,
     nothing,
     onResize,
@@ -46,6 +47,7 @@ import {
 } from 'vira';
 import {
     ComposerCommandKind,
+    findMcpTargetKey,
     type AiProvider,
     type AuthScope,
     type ComposerCommand,
@@ -60,18 +62,17 @@ import {
     detectComposerMenuTrigger,
     findComposerCompletionHint,
     formatComposerPathEntry,
+    includesComposerMenuCommands,
     insertComposerCommand,
     insertComposerPath,
     listComposerMenuCommands,
     listComposerMenuPaths,
     measureShellCommandPrefix,
     splitComposerCommandMentions,
-    type ComposerPathTrigger,
-    type ComposerTrigger,
 } from '../../util/composer-commands.js';
 import {type composerShortcutActions} from '../../util/composer-shortcuts.js';
 import {collectDroppedFiles} from '../../util/file-drop.js';
-import {toMessageAttachment, type MessageAttachment} from '../../util/message-attachments.js';
+import {toMessageAttachment, type AttachmentGallery} from '../../util/message-attachments.js';
 import {attachmentCardStyles, renderAttachmentCardContent} from './attachment-card.js';
 import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
 import {
@@ -96,43 +97,94 @@ const uploadingIcon = createSizedIcon(LucideLoaderCircleIcon, 20);
 const folderIcon = createSizedIcon(LucideFolderIcon, 14);
 const fileIcon = createSizedIcon(LucideFileIcon, 14);
 
-type CachedMenu<Trigger, Item> = Readonly<{
-    trigger: Trigger;
+const caretParsesByComposer = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        text: string;
+        caret: number;
+        canOpen: boolean;
+        shellPrefixLength: number;
+        found: ReturnType<typeof detectComposerMenuTrigger>;
+    }>
+>();
+
+function readComposerCaret({
+    host,
+    text,
+    caret,
+    canOpen,
+}: Readonly<{
+    host: HTMLElement;
+    text: string;
+    caret: number;
+    canOpen: boolean;
+}>) {
+    const cached = caretParsesByComposer.get(host);
+    if (cached?.text === text && cached.caret === caret && cached.canOpen === canOpen) {
+        return cached;
+    }
+    const shellPrefixLength = measureShellCommandPrefix(text);
+    const parsed = {
+        text,
+        caret,
+        canOpen,
+        shellPrefixLength,
+        found:
+            canOpen && !shellPrefixLength
+                ? detectComposerMenuTrigger({
+                      text,
+                      cursor: caret,
+                  })
+                : undefined,
+    };
+    caretParsesByComposer.set(host, parsed);
+    return parsed;
+}
+
+type CachedMenu<Item> = Readonly<{
+    rankingKey: string;
     items: ReadonlyArray<Readonly<Item>>;
     rows: ReadonlyArray<Readonly<ComposerMenuRow>>;
 }>;
 
-/** Skips listing and mapping the menu rows again while the same source list and trigger repeat. */
-function getCachedMenu<Source extends object, Trigger, Item>({
+/** The menu rows depend on ranking inputs. Insertion uses the live trigger range. */
+function getCachedMenu<Source extends object, Item>({
     cache,
     source,
-    trigger,
+    rankingKey,
     list,
     toRow,
 }: Readonly<{
-    cache: WeakMap<Source, CachedMenu<Trigger, Item>>;
+    cache: WeakMap<Source, CachedMenu<Item>>;
     source: Source;
-    trigger: Trigger;
+    rankingKey: string;
     list: (source: Source) => ReadonlyArray<Readonly<Item>>;
     toRow: (item: Readonly<Item>) => ComposerMenuRow;
 }>) {
     const cached = cache.get(source);
-    if (cached && check.deepEquals(cached.trigger, trigger)) {
+    if (cached?.rankingKey === rankingKey) {
         return cached;
     }
     const items = list(source);
-    const menu = {
-        trigger,
-        items,
-        rows: items.map(toRow),
-    };
+    const menu =
+        cached?.items.length === items.length &&
+        items.every((item, index) => item === cached.items[index])
+            ? {
+                  ...cached,
+                  rankingKey,
+              }
+            : {
+                  rankingKey,
+                  items,
+                  rows: items.map(toRow),
+              };
     cache.set(source, menu);
     return menu;
 }
 
 const commandMenusByList = new WeakMap<
     ReadonlyArray<Readonly<ComposerCommand>>,
-    CachedMenu<ComposerTrigger, ComposerCommand>
+    CachedMenu<ComposerCommand>
 >();
 
 function toCommandMenuRow(command: Readonly<ComposerCommand>): ComposerMenuRow {
@@ -148,7 +200,7 @@ function toCommandMenuRow(command: Readonly<ComposerCommand>): ComposerMenuRow {
 
 const pathMenusByList = new WeakMap<
     ReadonlyArray<Readonly<ComposerPathEntry>>,
-    CachedMenu<ComposerPathTrigger, ComposerPathEntry>
+    CachedMenu<ComposerPathEntry>
 >();
 
 function toPathMenuRow(entry: Readonly<ComposerPathEntry>): ComposerMenuRow {
@@ -315,7 +367,7 @@ export const VirAiChatComposer = defineAppElement<{
         /** An uploaded paste's card asked to put its text back in the message box. */
         attachmentExpanded: defineElementEvent<Readonly<{id: string; path: string}>>(),
         /** An uploaded attachment was clicked. */
-        attachmentOpened: defineElementEvent<Readonly<MessageAttachment>>(),
+        attachmentOpened: defineElementEvent<Readonly<AttachmentGallery>>(),
         /** The command menu opened, so `commands` should be read again. */
         commandsRequested: defineElementEvent<void>(),
         /** An `@` word named a folder, as typed, so `pathListing` should list it. */
@@ -638,7 +690,7 @@ export const VirAiChatComposer = defineAppElement<{
                 });
             }
         }
-        const hasContent = !!inputs.text.trim() || !!inputs.attachments.length;
+        const hasContent = !!inputs.attachments.length || /\S/.test(inputs.text);
         const canSend = (inputs.questionAction?.isEnabled ?? hasContent) && !inputs.isBusy;
         const showsStop = !inputs.questionAction && inputs.isRunning && !hasContent;
 
@@ -753,15 +805,13 @@ export const VirAiChatComposer = defineAppElement<{
         }>) {
             /** Up and Down step through history then, which an open menu would take over. */
             const isSteppingHistory = state.historyIndex != undefined;
-            const shellPrefixLength = measureShellCommandPrefix(text);
             /** A shell command's paths would open the menu, and it has no commands to complete. */
-            const canOpen = isFocused && !isSteppingHistory && !shellPrefixLength;
-            const found = canOpen
-                ? detectComposerMenuTrigger({
-                      text,
-                      cursor: caret,
-                  })
-                : undefined;
+            const {shellPrefixLength, found} = readComposerCaret({
+                host,
+                text,
+                caret,
+                canOpen: isFocused && !isSteppingHistory,
+            });
             const foundTrigger = found && ('trigger' in found ? found.trigger : found.pathTrigger);
             return {
                 shellPrefixLength,
@@ -790,7 +840,7 @@ export const VirAiChatComposer = defineAppElement<{
                 ? getCachedMenu({
                       cache: commandMenusByList,
                       source: inputs.commands,
-                      trigger,
+                      rankingKey: `${includesComposerMenuCommands(trigger)}:${trigger.query}`,
                       list(commands) {
                           return listComposerMenuCommands({
                               commands,
@@ -810,7 +860,7 @@ export const VirAiChatComposer = defineAppElement<{
                 ? getCachedMenu({
                       cache: pathMenusByList,
                       source: pathEntries,
-                      trigger: pathTrigger,
+                      rankingKey: pathTrigger.query,
                       list(entries) {
                           return listComposerMenuPaths({
                               entries,
@@ -1082,9 +1132,19 @@ export const VirAiChatComposer = defineAppElement<{
                     ${tooltip(attachment.name)}
                     ${listen('click', () => {
                         if (path) {
+                            const paths = inputs.attachments.flatMap((uploaded) => {
+                                return uploaded.path
+                                    ? [
+                                          uploaded.path,
+                                      ]
+                                    : [];
+                            });
                             dispatch(
                                 new events.attachmentOpened({
-                                    detail: toMessageAttachment(path),
+                                    detail: {
+                                        attachments: paths.map(toMessageAttachment),
+                                        index: paths.indexOf(path),
+                                    },
                                 }),
                             );
                         }
@@ -1153,6 +1213,9 @@ export const VirAiChatComposer = defineAppElement<{
          */
         function renderHighlights(text: string) {
             const commands = inputs.commands;
+            if (!commands?.length) {
+                return text;
+            }
             return guard(
                 [
                     text,
@@ -1161,7 +1224,7 @@ export const VirAiChatComposer = defineAppElement<{
                 () => {
                     return splitComposerCommandMentions({
                         text,
-                        commands: commands || [],
+                        commands,
                     }).map((part) => {
                         if (!part.command) {
                             return part.text;
@@ -1501,18 +1564,21 @@ export const VirAiChatComposer = defineAppElement<{
                             })}
                         ></${VirAiChatPermissions}>
                         ${inputs.mcpTarget
-                            ? html`
-                                  <${VirAiChatMcp.assign({
-                                      target: inputs.mcpTarget,
-                                      isOpen: state.isMcpOpen,
-                                  })}
-                                      ${listen(VirAiChatMcp.events.openChange, (event) => {
-                                          updateState({
-                                              isMcpOpen: event.detail,
-                                          });
+                            ? keyed(
+                                  findMcpTargetKey(inputs.mcpTarget),
+                                  html`
+                                      <${VirAiChatMcp.assign({
+                                          target: inputs.mcpTarget,
+                                          isOpen: state.isMcpOpen,
                                       })}
-                                  ></${VirAiChatMcp}>
-                              `
+                                          ${listen(VirAiChatMcp.events.openChange, (event) => {
+                                              updateState({
+                                                  isMcpOpen: event.detail,
+                                              });
+                                          })}
+                                      ></${VirAiChatMcp}>
+                                  `,
+                              )
                             : nothing}
                         <${VirAiChatModelPicker.assign({
                             provider: inputs.provider,

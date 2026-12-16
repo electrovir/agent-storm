@@ -2,6 +2,7 @@ import {
     findNewThreadOrigin,
     FolderSettingsApproval,
     folderSettingsEndpoint,
+    type Settings,
 } from '@agent-storm/common';
 import {
     defineAppElement,
@@ -10,6 +11,7 @@ import {
     VirFolderTrust,
     type AppContext,
 } from '@agent-storm/core/frontend';
+import {VirReviewFolderTrust} from '@agent-storm/plugin-review';
 import {check} from '@augment-vir/assert';
 import {
     createCuid2,
@@ -20,6 +22,7 @@ import {
     mapObjectValues,
     wait,
     wrapInTry,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {
@@ -27,6 +30,7 @@ import {
     classMap,
     css,
     defineElementEvent,
+    guard,
     html,
     listen,
     nothing,
@@ -74,7 +78,12 @@ import {
     toComposerDraftKey,
     type savedAttachmentShape,
 } from '../../util/build-memory.js';
-import {confirmThreadArchive, findBuildState, type BuildState} from '../../util/build-state.js';
+import {
+    confirmThreadArchive,
+    findBuildState,
+    findListedThread,
+    type BuildState,
+} from '../../util/build-state.js';
 import {buildMinimapTurns} from '../../util/chat-minimap.js';
 import {parseShellCommand} from '../../util/composer-commands.js';
 import {composerShortcutActions} from '../../util/composer-shortcuts.js';
@@ -86,7 +95,7 @@ import {
     pastedTextFilename,
     stripMessageAttachments,
     toAttachmentTag,
-    type MessageAttachment,
+    type AttachmentGallery,
 } from '../../util/message-attachments.js';
 import {
     fillMissingModelDefaults,
@@ -134,14 +143,118 @@ const lastSentMessages = new Map<
         attachments: ReadonlyArray<Readonly<ComposerAttachment>>;
     }>
 >();
+const authDefaultsBySettings = new WeakMap<
+    Readonly<Settings>,
+    ReturnType<typeof readAuthDefaults>
+>();
+type ComposerAuthInputs = Readonly<{
+    settings: Readonly<Settings> | undefined;
+    folder: string;
+    threadAuthMethodId: string | undefined;
+    origin: Thread['origin'] | undefined;
+}>;
+
+const authCandidatesByChat = new WeakMap<
+    HTMLElement,
+    ComposerAuthInputs &
+        Readonly<{
+            candidateIds: Readonly<Record<AiProvider, ReadonlyArray<string | undefined>>>;
+        }>
+>();
+
+function readComposerAuthCandidates({
+    host,
+    settings,
+    folder,
+    threadAuthMethodId,
+    origin,
+}: ComposerAuthInputs & Readonly<{host: HTMLElement}>) {
+    const cached = authCandidatesByChat.get(host);
+    if (
+        cached &&
+        cached.settings === settings &&
+        cached.folder === folder &&
+        cached.threadAuthMethodId === threadAuthMethodId &&
+        cached.origin === origin
+    ) {
+        return cached.candidateIds;
+    }
+
+    const defaults = settings
+        ? getOrSetFromMap(authDefaultsBySettings, settings, () => readAuthDefaults(settings))
+        : readAuthDefaults(undefined);
+    const candidateIds = mapEnumToObject(AiProvider, (provider) => {
+        return listAuthMethodCandidates({
+            defaults,
+            folder,
+            provider,
+            threadAuthMethodId,
+            origin,
+        });
+    });
+    authCandidatesByChat.set(host, {
+        settings,
+        folder,
+        threadAuthMethodId,
+        origin,
+        candidateIds,
+    });
+    return candidateIds;
+}
+
 const composerHistoryByItems = new WeakMap<
     ReadonlyArray<Readonly<ThreadItem>>,
     ReadonlyArray<string>
 >();
+const replyPresenceByItems = new WeakMap<ReadonlyArray<Readonly<ThreadItem>>, boolean>();
 const minimapTurnsByItems = new WeakMap<
     Parameters<typeof buildMinimapTurns>[0],
     ReturnType<typeof buildMinimapTurns>
 >();
+
+const composerShortcutsByContext = new WeakMap<
+    AppContext,
+    Readonly<{
+        settings: Readonly<Settings> | undefined;
+        shortcuts: Readonly<
+            Record<keyof typeof composerShortcutActions, ReturnType<AppContext['readShortcuts']>>
+        >;
+    }>
+>();
+
+function readComposerShortcuts(context: AppContext, settings: Readonly<Settings> | undefined) {
+    const cached = composerShortcutsByContext.get(context);
+    if (cached && cached.settings === settings) {
+        return cached.shortcuts;
+    }
+    const shortcuts = mapObjectValues(composerShortcutActions, (_name, action) => {
+        return context.readShortcuts(action);
+    });
+    composerShortcutsByContext.set(context, {
+        settings,
+        shortcuts,
+    });
+    return shortcuts;
+}
+
+const emptyQuestionDraftsByRequest = new WeakMap<Readonly<ApprovalRequest>, QuestionDraft>();
+
+function readInitialQuestionDraft(
+    request: Readonly<ApprovalRequest>,
+    unsentDraft: QuestionDraft | undefined,
+) {
+    if (unsentDraft) {
+        return createQuestionDraft({
+            request,
+            unsentDraft,
+        });
+    }
+    return getOrSetFromMap(emptyQuestionDraftsByRequest, request, () => {
+        return createQuestionDraft({
+            request,
+        });
+    });
+}
 
 /** A saved attachment back as the composer holds it. */
 function restoreSavedAttachment(
@@ -359,7 +472,7 @@ export const VirAiChat = defineAppElement<{
             attachments: [] as ReadonlyArray<Readonly<ComposerAttachment>>,
             isDraggingFiles: false,
             /** Shown over the whole chat. */
-            openedAttachment: undefined as Readonly<MessageAttachment> | undefined,
+            openedAttachments: undefined as Readonly<AttachmentGallery> | undefined,
             /** The request whose answer is being sent. */
             busyRequestId: undefined as string | undefined,
             /**
@@ -369,17 +482,17 @@ export const VirAiChat = defineAppElement<{
             questionDraft: undefined as QuestionDraft | undefined,
             isMoving: false,
             isSettingsModalOpen: false,
-            /** The untrusted folder whose trust modal the user closed. */
-            dismissedTrustFolder: '',
+            /** The untrusted folder whose trust modal the user last opened or closed. */
+            trustModal: undefined as Readonly<{folder: string; isOpen: boolean}> | undefined,
             /**
              * The Agent Storm settings files that apply to the thread's folder, nearest first, and
              * the trusted folder that covers it.
              */
             folderSettings: asyncProp({
                 /**
-                 * `isAwaitingApproval` and `trustedFolder` come from the folder list, so a decision
-                 * made in another window or the sidebar loads them again. Review folders aren't in
-                 * that list, which is why trust is read here instead of from it.
+                 * `isAwaitingApproval` and the trust fields come from the folder list, so a
+                 * decision made in another window or the sidebar loads them again. Review folders
+                 * aren't in that list, which is why trust is read here instead of from it.
                  */
                 async updateCallback({
                     folder,
@@ -387,6 +500,7 @@ export const VirAiChat = defineAppElement<{
                     folder: string;
                     isAwaitingApproval: boolean;
                     trustedFolder: string | undefined;
+                    refusedFolder: string | undefined;
                 }>) {
                     const response = await fetchApi(folderSettingsEndpoint, HttpMethod.Post, {
                         requestData: {
@@ -406,6 +520,8 @@ export const VirAiChat = defineAppElement<{
                     return {
                         files,
                         trustedFolder: response.trustedFolder,
+                        refusedFolder: response.refusedFolder,
+                        reviewPullRequest: response.reviewPullRequest,
                         button: shownApproval ? settingsFileButtons[shownApproval] : undefined,
                     };
                 },
@@ -537,6 +653,10 @@ export const VirAiChat = defineAppElement<{
                             host.instanceState.items,
                             delta,
                         );
+                        const hasReply = replyPresenceByItems.get(host.instanceState.items);
+                        if (items !== host.instanceState.items && hasReply != undefined) {
+                            replyPresenceByItems.set(items, hasReply);
+                        }
                         if (
                             updatedItemKind != undefined &&
                             updatedItemKind !== ThreadItemKind.UserMessage
@@ -1022,20 +1142,20 @@ export const VirAiChat = defineAppElement<{
         const questionDraft = questionRequest
             ? state.questionDraft?.requestId === questionRequest.id
                 ? state.questionDraft
-                : createQuestionDraft({
-                      request: questionRequest,
-                      unsentDraft: state.questionDraft,
-                  })
+                : readInitialQuestionDraft(questionRequest, state.questionDraft)
             : undefined;
         const activeAnswer = questionDraft?.answers[questionDraft.questionIndex];
         const modelDefaultsFolder = findModelDefaultsFolder({
             context: inputs.context,
             path: state.thread?.repoPath || inputs.repoPath,
         });
-        const modelDefault = resolveModelDefault({
-            context: inputs.context,
-            folder: modelDefaultsFolder,
-        });
+        const modelDefault =
+            state.modelSelection || (!isDraft && state.thread)
+                ? undefined
+                : resolveModelDefault({
+                      context: inputs.context,
+                      folder: modelDefaultsFolder,
+                  });
         const draftSelection: ModelSelection = state.modelSelection || {
             provider: modelDefault?.provider || AiProvider.Claude,
             customProviderId: modelDefault?.customProviderId || undefined,
@@ -1044,21 +1164,17 @@ export const VirAiChat = defineAppElement<{
             speedTier: undefined,
             isUltracodeEnabled: !!modelDefault?.isUltracodeEnabled,
         };
-        const authCandidateIds = mapEnumToObject(AiProvider, (provider) => {
-            return listAuthMethodCandidates({
-                defaults: readAuthDefaults(
-                    (
-                        inputs.context.folderData.value.live ||
-                        inputs.context.folderData.value.snapshot
-                    )?.settings,
-                ),
-                folder: modelDefaultsFolder,
-                provider,
-                threadAuthMethodId: state.thread
-                    ? state.thread.authMethodId || undefined
-                    : state.authMethodId,
-                origin: state.thread?.origin,
-            });
+        const settings = (
+            inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot
+        )?.settings;
+        const authCandidateIds = readComposerAuthCandidates({
+            host,
+            settings,
+            folder: modelDefaultsFolder,
+            threadAuthMethodId: state.thread
+                ? state.thread.authMethodId || undefined
+                : state.authMethodId,
+            origin: state.thread?.origin,
         });
 
         async function runAction(action: () => Promise<void>) {
@@ -1166,13 +1282,15 @@ export const VirAiChat = defineAppElement<{
         function setNewThreadSettings(
             settings: Readonly<
                 Partial<
-                    Pick<
+                    SelectFrom<
                         typeof state,
-                        | 'threadTitle'
-                        | 'modelSelection'
-                        | 'runtimeMode'
-                        | 'isPriority'
-                        | 'authMethodId'
+                        {
+                            threadTitle: true;
+                            modelSelection: true;
+                            runtimeMode: true;
+                            isPriority: true;
+                            authMethodId: true;
+                        }
                     >
                 >
             >,
@@ -1283,7 +1401,7 @@ export const VirAiChat = defineAppElement<{
         ) {
             function replaceIn(attachments: ReadonlyArray<Readonly<ComposerAttachment>>) {
                 return attachments.flatMap((attachment) => {
-                    return attachment.id === id ? (replace?.(attachment) ?? []) : attachment;
+                    return attachment.id === id ? replace?.(attachment) || [] : attachment;
                 });
             }
             if (host.instanceState.attachments.some((attachment) => attachment.id === id)) {
@@ -1838,7 +1956,11 @@ export const VirAiChat = defineAppElement<{
                 isBusy: isSendBusy(),
                 hasReply:
                     !!inputs.threadId &&
-                    state.items.some((item) => item.kind === ThreadItemKind.AssistantMessage),
+                    getOrSetFromMap(replyPresenceByItems, state.items, () => {
+                        return state.items.some(
+                            (item) => item.kind === ThreadItemKind.AssistantMessage,
+                        );
+                    }),
                 canSendInWorktree: isDraft && !inputs.isReviewFolder,
                 attachments: activeAnswer ? activeAnswer.attachments : state.attachments,
                 provider: state.thread?.provider || draftSelection.provider,
@@ -1870,9 +1992,7 @@ export const VirAiChat = defineAppElement<{
                 pathListing:
                     state.composerPathListing?.cwd === cwd ? state.composerPathListing : undefined,
                 isShown: inputs.isShown,
-                shortcuts: mapObjectValues(composerShortcutActions, (_name, action) => {
-                    return inputs.context.readShortcuts(action);
-                }),
+                shortcuts: readComposerShortcuts(inputs.context, settings),
                 questionAction:
                     questionRequest && questionDraft
                         ? {
@@ -2056,7 +2176,7 @@ export const VirAiChat = defineAppElement<{
                 })}
                 ${listen(VirAiChatComposer.events.attachmentOpened, (event) => {
                     updateState({
-                        openedAttachment: event.detail,
+                        openedAttachments: event.detail,
                     });
                 })}
                 ${listen(VirAiChatComposer.events.attachmentExpanded, async (event) => {
@@ -2168,12 +2288,34 @@ export const VirAiChat = defineAppElement<{
             folder: cwd,
             isAwaitingApproval: !!cwdFolderInfo?.hasUnapprovedSettings,
             trustedFolder: cwdFolderInfo?.trustedFolder,
+            refusedFolder: cwdFolderInfo?.refusedFolder,
         };
         state.folderSettings.update(folderSettingsArgs);
         const folderSettings = state.folderSettings.isResolved()
             ? state.folderSettings.value
             : undefined;
         const isCwdUntrusted = !!folderSettings && !folderSettings.trustedFolder;
+        /** A refused folder's modal only opens from its Trust… button. */
+        const isTrustModalOpen =
+            isCwdUntrusted &&
+            (state.trustModal?.folder === cwd
+                ? state.trustModal.isOpen
+                : !folderSettings.refusedFolder);
+
+        function closeTrustModal() {
+            updateState({
+                trustModal: {
+                    folder: cwd,
+                    isOpen: false,
+                },
+            });
+        }
+
+        async function refreshCwdTrust() {
+            closeTrustModal();
+            state.folderSettings.forceUpdate(folderSettingsArgs);
+            await inputs.context.folderData.refresh();
+        }
         const composerOrTrust = isCwdUntrusted
             ? html`
                   <div class="untrusted">
@@ -2184,7 +2326,10 @@ export const VirAiChat = defineAppElement<{
                       })}
                           ${listen('click', () => {
                               updateState({
-                                  dismissedTrustFolder: '',
+                                  trustModal: {
+                                      folder: cwd,
+                                      isOpen: true,
+                                  },
                               });
                           })}
                       ></${ViraButton}>
@@ -2199,9 +2344,7 @@ export const VirAiChat = defineAppElement<{
         const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
 
         const headerTitle =
-            inputs.headerThreads?.value?.find((thread) => {
-                return thread.id === inputs.headerThreadId;
-            })?.title ||
+            findListedThread(inputs.headerThreads?.value, inputs.headerThreadId)?.title ||
             state.thread?.title ||
             'New thread';
 
@@ -2224,37 +2367,40 @@ export const VirAiChat = defineAppElement<{
                                 <span class="crumb">${headerTitle}</span>
                             </h2>
                             ${settingsFileButton
-                                ? html`
-                                      <${ViraButton.assign({
-                                          icon: settingsFileButton.icon,
-                                          rightSideIcon: settingsFileButton.rightSideIcon,
-                                          buttonSize: ViraSize.Small,
-                                          buttonEmphasis: ViraEmphasis.Subtle,
-                                          color: settingsFileButton.color,
-                                      })}
-                                          aria-label="Review Agent Storm settings file"
-                                          ${tooltip(html`
-                                              <div>
-                                                  ${settingsFileButton.summary} Click to review it.
-                                              </div>
-                                              ${folderSettings.files.map((file) => {
-                                                  return html`
-                                                      <div>${file.path}</div>
-                                                      ${file.problem
-                                                          ? html`
-                                                                <div>${file.problem}</div>
-                                                            `
-                                                          : nothing}
-                                                  `;
-                                              })}
-                                          `)}
-                                          ${listen('click', () => {
-                                              updateState({
-                                                  isSettingsModalOpen: true,
-                                              });
+                                ? guard([folderSettings], () => {
+                                      return html`
+                                          <${ViraButton.assign({
+                                              icon: settingsFileButton.icon,
+                                              rightSideIcon: settingsFileButton.rightSideIcon,
+                                              buttonSize: ViraSize.Small,
+                                              buttonEmphasis: ViraEmphasis.Subtle,
+                                              color: settingsFileButton.color,
                                           })}
-                                      ></${ViraButton}>
-                                  `
+                                              aria-label="Review Agent Storm settings file"
+                                              ${tooltip(html`
+                                                  <div>
+                                                      ${settingsFileButton.summary} Click to review
+                                                      it.
+                                                  </div>
+                                                  ${folderSettings.files.map((file) => {
+                                                      return html`
+                                                          <div>${file.path}</div>
+                                                          ${file.problem
+                                                              ? html`
+                                                                    <div>${file.problem}</div>
+                                                                `
+                                                              : nothing}
+                                                      `;
+                                                  })}
+                                              `)}
+                                              ${listen('click', () => {
+                                                  updateState({
+                                                      isSettingsModalOpen: true,
+                                                  });
+                                              })}
+                                          ></${ViraButton}>
+                                      `;
+                                  })
                                 : nothing}
                         </li>
                     </ol>
@@ -2379,94 +2525,113 @@ export const VirAiChat = defineAppElement<{
                   `
                 : nothing;
 
-        const scroller = html`
-            <${VirAiChatMinimap.assign({
-                turns: getOrSetFromMap(minimapTurnsByItems, state.items, () => {
-                    return buildMinimapTurns(state.items);
-                }),
-            })}>
-                <div
-                    class="scroller"
-                    ${onDomCreated((element) => {
-                        if (element instanceof HTMLElement) {
-                            state.stickyScroll?.remove();
-                            updateState({
-                                stickyScroll: stickToBottom(element),
-                            });
-                        }
-                    })}
-                >
-                    <div class="lane">
-                        <div class="lane-content">
-                            ${state.isLoading && !state.items.length
-                                ? html`
-                                      <div class="loading">Loading thread…</div>
-                                  `
-                                : html`
-                                      <${VirAiChatTimeline.assign({
-                                          items: state.items,
-                                          isRunning,
-                                          isTurnOpen:
-                                              !!state.thread &&
-                                              busyThreadStatuses[state.thread.status],
-                                          backgroundTaskCount:
-                                              state.thread?.backgroundTaskCount ?? 0,
-                                          commands,
-                                          hourCycle: inputs.context.hourCycle,
-                                      })}
-                                          ${listen(
-                                              VirAiChatTimeline.events.attachmentOpened,
-                                              (event) => {
-                                                  updateState({
-                                                      openedAttachment: event.detail,
+        function renderContent() {
+            if (isDraft) {
+                return html`
+                    <div class="lane draft">
+                        <div class="lane-content hero-anchor">
+                            <div class="hero">
+                                <h1>${findPathName(inputs.repoPath)}</h1>
+                                ${inputs.parentThreadId
+                                    ? nothing
+                                    : html`
+                                          <${ViraInput.assign({
+                                              value: state.threadTitle,
+                                              placeholder: 'Thread name (optional)',
+                                              showClearButton: true,
+                                          })}
+                                              class="thread-title-input"
+                                              ${listen(ViraInput.events.valueChange, (event) => {
+                                                  setNewThreadSettings({
+                                                      threadTitle: event.detail,
                                                   });
-                                              },
-                                          )}
-                                          ${listen(
-                                              VirAiChatTimeline.events.quoteRequested,
-                                              (event) => {
-                                                  quoteIntoComposer(event.detail);
-                                              },
-                                          )}
-                                      ></${VirAiChatTimeline}>
-                                  `}
-                            ${approval} ${question}
+                                              })}
+                                          ></${ViraInput}>
+                                      `}
+                                ${errorBanner}
+                            </div>
+                            ${composerOrTrust}
                         </div>
                     </div>
-                </div>
-            </${VirAiChatMinimap}>
-            <div class="lane composer-lane">
-                <div class="lane-content">${errorBanner} ${composerOrTrust}</div>
-            </div>
-        `;
+                `;
+            }
 
-        const draftHero = html`
-            <div class="lane draft">
-                <div class="lane-content hero-anchor">
-                    <div class="hero">
-                        <h1>${findPathName(inputs.repoPath)}</h1>
-                        ${inputs.parentThreadId
-                            ? nothing
-                            : html`
-                                  <${ViraInput.assign({
-                                      value: state.threadTitle,
-                                      placeholder: 'Thread name (optional)',
-                                      showClearButton: true,
-                                  })}
-                                      class="thread-title-input"
-                                      ${listen(ViraInput.events.valueChange, (event) => {
-                                          setNewThreadSettings({
-                                              threadTitle: event.detail,
-                                          });
-                                      })}
-                                  ></${ViraInput}>
-                              `}
-                        ${errorBanner}
+            return html`
+                <${VirAiChatMinimap.assign({
+                    turns: getOrSetFromMap(minimapTurnsByItems, state.items, () => {
+                        return buildMinimapTurns(state.items);
+                    }),
+                })}>
+                    <div
+                        class="scroller"
+                        ${onDomCreated((element) => {
+                            if (element instanceof HTMLElement) {
+                                state.stickyScroll?.remove();
+                                updateState({
+                                    stickyScroll: stickToBottom(element),
+                                });
+                            }
+                        })}
+                    >
+                        <div class="lane">
+                            <div class="lane-content">
+                                ${state.isLoading && !state.items.length
+                                    ? html`
+                                          <div class="loading">Loading thread…</div>
+                                      `
+                                    : html`
+                                          <${VirAiChatTimeline.assign({
+                                              items: state.items,
+                                              isRunning,
+                                              isTurnOpen:
+                                                  !!state.thread &&
+                                                  busyThreadStatuses[state.thread.status],
+                                              backgroundTaskCount:
+                                                  state.thread?.backgroundTaskCount ?? 0,
+                                              commands,
+                                              hourCycle: inputs.context.hourCycle,
+                                          })}
+                                              ${listen(
+                                                  VirAiChatTimeline.events.attachmentOpened,
+                                                  (event) => {
+                                                      updateState({
+                                                          openedAttachments: event.detail,
+                                                      });
+                                                  },
+                                              )}
+                                              ${listen(
+                                                  VirAiChatTimeline.events.fileLinkOpened,
+                                                  async (event) => {
+                                                      const threadId = inputs.threadId;
+                                                      if (!threadId) {
+                                                          return;
+                                                      }
+                                                      await runAction(async () => {
+                                                          await buildClient.call('showThreadFile', {
+                                                              threadId,
+                                                              path: event.detail,
+                                                          });
+                                                      });
+                                                  },
+                                              )}
+                                              ${listen(
+                                                  VirAiChatTimeline.events.quoteRequested,
+                                                  (event) => {
+                                                      quoteIntoComposer(event.detail);
+                                                  },
+                                              )}
+                                          ></${VirAiChatTimeline}>
+                                      `}
+                                ${approval} ${question}
+                            </div>
+                        </div>
                     </div>
-                    ${composerOrTrust}
+                </${VirAiChatMinimap}>
+                <div class="lane composer-lane">
+                    <div class="lane-content">${errorBanner} ${composerOrTrust}</div>
                 </div>
-            </div>
-        `;
+            `;
+        }
 
         return html`
             <div
@@ -2495,7 +2660,7 @@ export const VirAiChat = defineAppElement<{
                         }
                     })}
                 >
-                    ${isDraft ? draftHero : scroller}
+                    ${renderContent()}
                     ${state.isDraggingFiles
                         ? html`
                               <div
@@ -2529,41 +2694,72 @@ export const VirAiChat = defineAppElement<{
                           `
                         : nothing}
                 </div>
-                ${state.openedAttachment
+                ${state.openedAttachments
                     ? html`
                           <${VirAiChatAttachmentViewer.assign({
-                              attachment: state.openedAttachment,
+                              gallery: state.openedAttachments,
                           })}
                               ${listen(VirAiChatAttachmentViewer.events.closed, () => {
                                   updateState({
-                                      openedAttachment: undefined,
+                                      openedAttachments: undefined,
                                   });
+                              })}
+                              ${listen(VirAiChatAttachmentViewer.events.navigated, (event) => {
+                                  if (state.openedAttachments) {
+                                      updateState({
+                                          openedAttachments: {
+                                              ...state.openedAttachments,
+                                              index: event.detail,
+                                          },
+                                      });
+                                  }
                               })}
                           ></${VirAiChatAttachmentViewer}>
                       `
                     : nothing}
-                ${isCwdUntrusted && state.dismissedTrustFolder !== cwd
+                ${isTrustModalOpen
                     ? html`
                           <${ViraModal.assign({
                               open: true,
-                              modalTitle: 'Trust this folder?',
-                              modalSubtitle: cwd,
+                              modalTitle: folderSettings.reviewPullRequest
+                                  ? 'Trust this repo?'
+                                  : 'Trust this folder?',
+                              modalSubtitle: folderSettings.reviewPullRequest
+                                  ? `Review of ${folderSettings.reviewPullRequest.owner}/${folderSettings.reviewPullRequest.repoName} #${folderSettings.reviewPullRequest.number}`
+                                  : cwd,
                           })}
-                              ${listen(ViraModal.events.modalClose, () => {
-                                  updateState({
-                                      dismissedTrustFolder: cwd,
-                                  });
-                              })}
+                              ${listen(ViraModal.events.modalClose, closeTrustModal)}
                           >
-                              <${VirFolderTrust.assign({
-                                  folder: cwd,
-                                  trustedFolder: undefined,
-                              })}
-                                  ${listen(VirFolderTrust.events.trustChange, async () => {
-                                      state.folderSettings.forceUpdate(folderSettingsArgs);
-                                      await inputs.context.folderData.refresh();
-                                  })}
-                              ></${VirFolderTrust}>
+                              ${folderSettings.reviewPullRequest
+                                  ? html`
+                                        <${VirReviewFolderTrust.assign({
+                                            folder: cwd,
+                                            pullRequest: folderSettings.reviewPullRequest,
+                                        })}
+                                            ${listen(
+                                                VirReviewFolderTrust.events.trustDeclined,
+                                                closeTrustModal,
+                                            )}
+                                            ${listen(
+                                                VirReviewFolderTrust.events.trustChange,
+                                                refreshCwdTrust,
+                                            )}
+                                        ></${VirReviewFolderTrust}>
+                                    `
+                                  : html`
+                                        <${VirFolderTrust.assign({
+                                            folder: cwd,
+                                            trustedFolder: undefined,
+                                            refusedFolder: folderSettings.refusedFolder,
+                                            showCancel: true,
+                                        })}
+                                            ${listen(VirFolderTrust.events.cancel, closeTrustModal)}
+                                            ${listen(
+                                                VirFolderTrust.events.trustChange,
+                                                refreshCwdTrust,
+                                            )}
+                                        ></${VirFolderTrust}>
+                                    `}
                           </${ViraModal}>
                       `
                     : nothing}

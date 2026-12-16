@@ -124,78 +124,89 @@ export const VirAiChatCommandMenu = defineAppElement<{
             color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
         }
     `,
-    render({inputs, dispatch, events, host}) {
-        if (!inputs.rows?.length) {
+    render({inputs: {rows, activeIndex, emptyText, loadingText, label}, dispatch, events, host}) {
+        if (!rows?.length) {
             return html`
-                <div class="empty">${inputs.rows ? inputs.emptyText : inputs.loadingText}</div>
+                <div class="empty">${rows ? emptyText : loadingText}</div>
             `;
         }
 
-        if (!menusWithPendingScroll.has(host)) {
-            menusWithPendingScroll.add(host);
-            /** This render is what moves `.active`, so the row to scroll to exists only after it. */
-            requestAnimationFrame(() => {
-                menusWithPendingScroll.delete(host);
-                host.shadowRoot.querySelector('.active')?.scrollIntoView({
-                    block: 'nearest',
-                });
-            });
-        }
-
         return html`
-            <div role="listbox" aria-label=${inputs.label}>
-                ${inputs.rows.map((row, index) => {
-                    return html`
-                        <div
-                            class=${classMap({
-                                command: true,
-                                active: index === inputs.activeIndex,
-                            })}
-                            role="option"
-                            aria-selected=${index === inputs.activeIndex}
-                            ${listen('mousemove', () => {
-                                if (index !== inputs.activeIndex) {
-                                    dispatch(
-                                        new events.rowHovered({
-                                            detail: index,
-                                        }),
-                                    );
-                                }
-                            })}
-                            ${listen('click', () => {
-                                dispatch(
-                                    new events.rowPicked({
-                                        detail: index,
-                                    }),
-                                );
-                            })}
-                        >
-                            ${guard([row], () => {
-                                return html`
-                                    ${row.icon
-                                        ? html`
-                                              <${ViraIcon.assign({
-                                                  icon: row.icon,
-                                              })}></${ViraIcon}>
-                                          `
-                                        : nothing}
-                                    <span class="name">${row.label}</span>
-                                    <span class="description">${row.description}</span>
-                                    ${row.tag
-                                        ? html`
-                                              <${ViraTag.assign({
-                                                  text: row.tag.text,
-                                                  size: ViraSize.Small,
-                                                  color: row.tag.color,
-                                                  emphasis: ViraEmphasis.Subtle,
-                                              })}></${ViraTag}>
-                                          `
-                                        : nothing}
-                                `;
-                            })}
-                        </div>
-                    `;
-                })}
+            <div role="listbox" aria-label=${label}>
+                ${guard(
+                    [
+                        rows,
+                        activeIndex,
+                    ],
+                    () => {
+                        if (!menusWithPendingScroll.has(host)) {
+                            menusWithPendingScroll.add(host);
+                            /**
+                             * This render is what moves `.active`, so the row to scroll to exists
+                             * only after it.
+                             */
+                            requestAnimationFrame(() => {
+                                menusWithPendingScroll.delete(host);
+                                host.shadowRoot.querySelector('.active')?.scrollIntoView({
+                                    block: 'nearest',
+                                });
+                            });
+                        }
+
+                        return rows.map((row, index) => {
+                            return html`
+                                <div
+                                    class=${classMap({
+                                        command: true,
+                                        active: index === activeIndex,
+                                    })}
+                                    role="option"
+                                    aria-selected=${index === activeIndex}
+                                    ${listen('mousemove', () => {
+                                        if (index !== host.instanceInputs.activeIndex) {
+                                            dispatch(
+                                                new events.rowHovered({
+                                                    detail: index,
+                                                }),
+                                            );
+                                        }
+                                    })}
+                                    ${listen('click', () => {
+                                        dispatch(
+                                            new events.rowPicked({
+                                                detail: index,
+                                            }),
+                                        );
+                                    })}
+                                >
+                                    ${guard([row], () => {
+                                        return html`
+                                            ${row.icon
+                                                ? html`
+                                                      <${ViraIcon.assign({
+                                                          icon: row.icon,
+                                                      })}></${ViraIcon}>
+                                                  `
+                                                : nothing}
+                                            <span class="name">${row.label}</span>
+                                            <span class="description">${row.description}</span>
+                                            ${row.tag
+                                                ? html`
+                                                      <${ViraTag.assign({
+                                                          text: row.tag.text,
+                                                          size: ViraSize.Small,
+                                                          color: row.tag.color,
+                                                          emphasis: ViraEmphasis.Subtle,
+                                                      })}></${ViraTag}>
+                                                  `
+                                                : nothing}
+                                        `;
+                                    })}
+                                </div>
+                            `;
+                        });
+                    },
+                )}
             </div>
         `;
     },

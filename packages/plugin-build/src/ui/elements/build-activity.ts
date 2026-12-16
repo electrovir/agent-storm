@@ -60,6 +60,24 @@ const approvalCountsByThreadList = new WeakMap<
     number
 >();
 
+/** An AI Chat tab showing the side chat `threadId` in `parentThreadId`'s tabs. */
+function createSideChatTab({
+    threadId,
+    parentThreadId,
+}: Readonly<{
+    threadId: string;
+    parentThreadId: string;
+}>) {
+    return {
+        id: createTabId(aiChatPane.id),
+        kind: aiChatPane.id,
+        state: {
+            threadId,
+            parentThreadId,
+        },
+    };
+}
+
 /**
  * Shows the tab of `kind` in `groupId`, moving it there from another group or adding one when the
  * layout has none.
@@ -418,12 +436,24 @@ export const buildActivity = defineActivity({
                 value: folderPr.prUrl,
             });
         }
-        const chatTab = {
-            kind: aiChatPane.id,
-            state: {
-                threadId: threadId || '',
+        const chatTabs = [
+            {
+                kind: aiChatPane.id,
+                state: {
+                    threadId: threadId || '',
+                },
             },
-        };
+            ...(threadId
+                ? state.sideChats.value
+                      .filter((sideChat) => sideChat.parentThreadId === threadId)
+                      .map((sideChat) => {
+                          return createSideChatTab({
+                              threadId: sideChat.id,
+                              parentThreadId: threadId,
+                          });
+                      })
+                : []),
+        ];
         /** A PR waiting on the viewer opens on its diff, with the Review tab beside it. */
         const defaultTabs = isReviewWanted
             ? [
@@ -431,7 +461,7 @@ export const buildActivity = defineActivity({
                       {
                           kind: diffPaneId,
                       },
-                      chatTab,
+                      ...chatTabs,
                   ],
                   [
                       {
@@ -440,9 +470,7 @@ export const buildActivity = defineActivity({
                   ],
               ]
             : [
-                  [
-                      chatTab,
-                  ],
+                  chatTabs,
               ];
 
         return keyed(
@@ -591,9 +619,9 @@ export const buildActivity = defineActivity({
     findRedirect: findBuildRedirect,
     startWithApp({state, services}) {
         const stopThreadSync = startThreadSync(state);
-        const removeViewerListener = buildClient.listen('showViewerFile', ({threadId, path}) => {
+        function findThreadChatTab(threadId: string) {
             const thread = state.threads.value?.find((each) => each.id === threadId);
-            const chat = findChatTab({
+            return findChatTab({
                 tabLayouts: services.uiLayout.value.layout?.tabLayouts || {},
                 threadId,
                 preferredLayoutKey:
@@ -603,6 +631,9 @@ export const buildActivity = defineActivity({
                         scope: toThreadScope(thread.id),
                     }),
             });
+        }
+        const removeViewerListener = buildClient.listen('showViewerFile', ({threadId, path}) => {
+            const chat = findThreadChatTab(threadId);
             if (chat) {
                 services.uiLayout.updateTabLayout({
                     folder: chat.layoutKey,
@@ -618,9 +649,46 @@ export const buildActivity = defineActivity({
                 });
             }
         });
+        /**
+         * A parent thread with no tabs yet gets its side chats from `defaultTabs` once it's shown
+         * instead.
+         */
+        const removeSideChatListener = buildClient.listen(
+            'showSideChat',
+            ({threadId, parentThreadId}) => {
+                const chat = findThreadChatTab(parentThreadId);
+                if (chat) {
+                    services.uiLayout.updateTabLayout({
+                        folder: chat.layoutKey,
+                        update(current) {
+                            /** Every open window gets this event, and only the first adds the tab. */
+                            if (
+                                !current ||
+                                getObjectTypedValues(current.tabs).some((tab) => {
+                                    return tab.state?.threadId === threadId;
+                                })
+                            ) {
+                                return current;
+                            }
+                            const groupId = findTabGroupId(current, chat.tabId);
+                            const group = groupId && current.groups[groupId];
+                            return addTab(current, {
+                                tab: createSideChatTab({
+                                    threadId,
+                                    parentThreadId,
+                                }),
+                                groupId,
+                                index: group ? group.tabIds.indexOf(chat.tabId) + 1 : undefined,
+                            });
+                        },
+                    });
+                }
+            },
+        );
         return () => {
             stopThreadSync();
             void removeViewerListener();
+            void removeSideChatListener();
         };
     },
 });

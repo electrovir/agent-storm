@@ -1,5 +1,6 @@
+import {type FolderInfo} from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
-import {getOrSetFromMap, typedObjectFromEntries} from '@augment-vir/common';
+import {getOrSetFromMap, typedObjectFromEntries, type SelectFrom} from '@augment-vir/common';
 import {ThreadItemKind, type Thread, type ThreadItem} from '../build-api.js';
 
 /** A checkout the sidebar lists threads under. */
@@ -20,6 +21,20 @@ export type ThreadRepoGroup = {
 /** Epoch milliseconds of the latest activity among `threads`, or 0 when there are none. */
 export function findLatestUpdate(threads: ReadonlyArray<Readonly<Thread>>) {
     return threads.reduce((latest, thread) => Math.max(latest, thread.updatedAt), 0);
+}
+
+/**
+ * The branch a thread's sidebar label shows for its worktree. A worktree made outside Agent Storm,
+ * such as by a worktree skill, has no `worktreeBranch`, so its folder's current branch stands in.
+ */
+export function findWorktreeBranch({
+    thread,
+    folderInfo,
+}: Readonly<{
+    thread: Readonly<SelectFrom<Thread, {worktreeBranch: true}>>;
+    folderInfo: Readonly<SelectFrom<FolderInfo, {branch: true; parentRepoPath: true}>> | undefined;
+}>) {
+    return thread.worktreeBranch || (folderInfo?.parentRepoPath ? folderInfo.branch : undefined);
 }
 
 /** The last segment of `path`, for a repo the app's folder list doesn't name. */
@@ -89,12 +104,24 @@ export function groupThreadsByRepo({
 
 /** Replaces the thread with the same id, or adds it first. */
 export function upsertThread(threads: ReadonlyArray<Readonly<Thread>>, thread: Readonly<Thread>) {
-    return threads.some((existing) => existing.id === thread.id)
-        ? threads.map((existing) => (existing.id === thread.id ? thread : existing))
-        : [
-              thread,
-              ...threads,
-          ];
+    const id = thread.id;
+    const index = threads.findIndex(
+        (existing: Readonly<Thread> | undefined) => existing?.id === id,
+    );
+    if (index === -1) {
+        return [
+            thread,
+            ...threads,
+        ];
+    }
+    const updated = threads.slice();
+    updated[index] = thread;
+    for (let laterIndex = index + 1; laterIndex < updated.length; laterIndex++) {
+        if (updated[laterIndex]?.id === id) {
+            updated[laterIndex] = thread;
+        }
+    }
+    return updated;
 }
 
 function removeItems({
@@ -444,6 +471,10 @@ const workSummaries: Record<ThreadItemKind, ((count: number) => string) | undefi
  * ```
  */
 export function summarizeWork(items: ReadonlyArray<Readonly<ThreadItem>>) {
+    if (items.length < 2) {
+        const item = items[0];
+        return item ? workSummaries[item.kind]?.(1) || '' : '';
+    }
     /** Counting per kind avoids `groupArrayBy` allocating an items array for every kind. */
     const counts = new Map<ThreadItemKind, number>();
     items.forEach(({kind}) => {

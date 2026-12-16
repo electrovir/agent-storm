@@ -2,7 +2,15 @@ import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {clamp, getOrSetFromMap} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
-import {classMap, css, html, listen, nothing} from 'element-vir';
+import {
+    css,
+    guard,
+    html,
+    listen,
+    nothing,
+    onDomCreated,
+    type HTMLTemplateResult,
+} from 'element-vir';
 import {micromark} from 'micromark';
 import {
     createSizedIcon,
@@ -21,10 +29,31 @@ import {VirAiChatTimeline} from './vir-ai-chat-timeline.element.js';
 
 const previousIcon = createSizedIcon(LucideChevronUpIcon, 16);
 const nextIcon = createSizedIcon(LucideChevronDownIcon, 16);
+const minimumRailTurns = 2;
+const inViewSetsByIds = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
+type TickTemplate = Readonly<{
+    isInView: boolean;
+    isActive: boolean;
+    scale: number;
+    template: HTMLTemplateResult;
+}>;
+const tickLayoutsByMinimap = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        turns: ReadonlyArray<Readonly<MinimapTurn>>;
+        inViewIds: ReadonlyArray<string>;
+        activeIndex: number | undefined;
+        currentId: string | undefined;
+        templates: Map<number, TickTemplate>;
+        ticks: ReadonlyArray<HTMLTemplateResult>;
+        currentIndex: number;
+    }>
+>();
 const previewsByTurn = new WeakMap<
     Readonly<MinimapTurn>,
     Readonly<{userText: string; replyText: string | undefined}>
 >();
+const previewTurnsByMinimap = new WeakMap<HTMLElement, Readonly<MinimapTurn>>();
 
 /** Pixels between neighboring ticks while the rail has room for them. */
 const tickSpacing = 8;
@@ -45,6 +74,32 @@ function toPlainText(markdown: string) {
         'text/html',
     );
     return (rendered.body.textContent || '').replace(/\s+/g, ' ').trim();
+}
+
+function readTurnPreview(host: HTMLElement, turn: Readonly<MinimapTurn>) {
+    const previousTurn = previewTurnsByMinimap.get(host);
+    if (previousTurn !== turn) {
+        previewTurnsByMinimap.set(host, turn);
+    }
+    const cached = previewsByTurn.get(turn);
+    if (cached) {
+        return cached;
+    }
+    const previous = previousTurn && previewsByTurn.get(previousTurn);
+    const preview = {
+        userText:
+            previous && previousTurn.userText === turn.userText
+                ? previous.userText
+                : toPlainText(turn.userText),
+        replyText:
+            previous && previousTurn.replyText === turn.replyText
+                ? previous.replyText
+                : turn.replyText
+                  ? toPlainText(turn.replyText)
+                  : undefined,
+    };
+    previewsByTurn.set(turn, preview);
+    return preview;
 }
 
 /**
@@ -210,7 +265,7 @@ export const VirAiChatMinimap = defineAppElement<{
         /** Re-reads which turns are on screen from the layout. */
         function refresh() {
             const scroller = host.instanceState.scroller;
-            if (!scroller) {
+            if (!scroller || host.instanceInputs.turns.length < minimumRailTurns) {
                 return;
             }
             const next = getMinimapViewport({
@@ -313,53 +368,100 @@ export const VirAiChatMinimap = defineAppElement<{
             ></slot>
         `;
 
-        if (inputs.turns.length < 2) {
+        const turnCount = inputs.turns.length;
+        if (turnCount < minimumRailTurns) {
+            tickLayoutsByMinimap.delete(host);
             return slot;
         }
 
-        const inViewIdSet = new Set(state.inViewIds);
-        let currentIndex = -1;
-        const ticks = inputs.turns.map(({id}, index) => {
-            if (currentIndex < 0 && id === state.currentId) {
-                currentIndex = index;
+        function readTickLayout() {
+            const cachedLayout = tickLayoutsByMinimap.get(host);
+            if (
+                cachedLayout?.turns === inputs.turns &&
+                cachedLayout.inViewIds === state.inViewIds &&
+                cachedLayout.activeIndex === state.activeIndex &&
+                cachedLayout.currentId === state.currentId
+            ) {
+                return cachedLayout;
             }
-            const distance =
-                state.activeIndex == undefined
-                    ? tickScales.length - 1
-                    : Math.abs(index - state.activeIndex);
-            return html`
-                <span
-                    class=${classMap({
-                        tick: true,
-                        'in-view': inViewIdSet.has(id),
-                        active: distance === 0,
-                    })}
-                    style=${css`
-                        top: ${toTopPercent(index)}%;
-                        transform: translateY(-50%) scaleX(${tickScales[distance] ?? tickScales[3]});
-                    `}
-                ></span>
-            `;
-        });
+            const inViewIdSet = getOrSetFromMap(
+                inViewSetsByIds,
+                state.inViewIds,
+                () => new Set(state.inViewIds),
+            );
+            const tickTemplates =
+                cachedLayout?.turns.length === turnCount
+                    ? cachedLayout.templates
+                    : new Map<number, TickTemplate>();
+            /** Found in the same pass that builds the ticks, which reruns as the user scrolls. */
+            let currentIndex = -1;
+            const ticks = inputs.turns.map(({id}, index) => {
+                if (currentIndex < 0 && id === state.currentId) {
+                    currentIndex = index;
+                }
+                const distance =
+                    state.activeIndex == undefined
+                        ? tickScales.length - 1
+                        : Math.abs(index - state.activeIndex);
+                const isInView = inViewIdSet.has(id);
+                const isActive = distance === 0;
+                const scale = tickScales[distance] || tickScales[3];
+                const cached = tickTemplates.get(index);
+                if (
+                    cached?.isInView === isInView &&
+                    cached.isActive === isActive &&
+                    cached.scale === scale
+                ) {
+                    return cached.template;
+                }
+                const template = html`
+                    <span
+                        class=${`tick${isInView ? ' in-view' : ''}${isActive ? ' active' : ''}`}
+                        style=${css`
+                            top: ${toTopPercent(index)}%;
+                            transform: translateY(-50%) scaleX(${scale});
+                        `}
+                    ></span>
+                `;
+                tickTemplates.set(index, {
+                    isInView,
+                    isActive,
+                    scale,
+                    template,
+                });
+                return template;
+            });
+            const layout = {
+                turns: inputs.turns,
+                inViewIds: state.inViewIds,
+                activeIndex: state.activeIndex,
+                currentId: state.currentId,
+                templates: tickTemplates,
+                ticks,
+                currentIndex,
+            };
+            tickLayoutsByMinimap.set(host, layout);
+            return layout;
+        }
+
+        const {ticks, currentIndex} = readTickLayout();
         const previousTurn = currentIndex > 0 ? inputs.turns[currentIndex - 1] : undefined;
         const nextTurn =
             currentIndex >= 0 && !state.isAtEnd ? inputs.turns[currentIndex + 1] : undefined;
         const activeTurn =
             state.activeIndex == undefined ? undefined : inputs.turns[state.activeIndex];
-        const preview =
-            activeTurn &&
-            getOrSetFromMap(previewsByTurn, activeTurn, () => {
-                return {
-                    userText: toPlainText(activeTurn.userText),
-                    replyText: activeTurn.replyText ? toPlainText(activeTurn.replyText) : undefined,
-                };
-            });
+        const preview = activeTurn && readTurnPreview(host, activeTurn);
         const activeUserText = preview?.userText || 'User message';
 
         return html`
             ${slot}
             <div
                 class="rail"
+                ${onDomCreated((rail) => {
+                    if (rail.isConnected) {
+                        refresh();
+                    }
+                })}
                 style=${css`
                     height: min(
                         ${Math.max(1, (inputs.turns.length - 1) * tickSpacing)}px,
@@ -462,7 +564,7 @@ export const VirAiChatMinimap = defineAppElement<{
                         }
                     })}
                 >
-                    ${ticks}
+                    ${guard([ticks], () => ticks)}
                 </button>
                 ${preview && state.activeIndex != undefined
                     ? html`
