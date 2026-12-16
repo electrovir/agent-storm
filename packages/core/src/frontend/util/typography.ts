@@ -1,6 +1,6 @@
 // cspell:words hyperlegible meslo menlo
 import {FontRole, type Settings} from '@agent-storm/common';
-import {clamp, getEnumValues, mapObjectValues} from '@augment-vir/common';
+import {clamp, getEnumValues, mapObjectValues, type SelectFrom} from '@augment-vir/common';
 import {unsafeCSS, type CSSResult} from 'element-vir';
 
 /** The sizes, in pixels, that a role's size setting accepts. */
@@ -158,7 +158,9 @@ export function listenToTypography(listener: (fonts: ResolvedFonts) => void): ()
  * Sets the font smoothing and each role's CSS variables on the document, then tells subscribers
  * when the fonts changed.
  */
-export function applyTypography(settings: Readonly<Pick<Settings, 'typography'>> | undefined) {
+export function applyTypography(
+    settings: Readonly<SelectFrom<Settings, {typography: true}>> | undefined,
+) {
     const root = document.documentElement;
     const smoothing = settings?.typography.fontSmoothing;
     setOrRemoveProperty({

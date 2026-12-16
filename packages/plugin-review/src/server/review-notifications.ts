@@ -1,11 +1,11 @@
 import {toReviewPrPaths} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
-import {extractErrorMessage, log} from '@augment-vir/common';
+import {extractErrorMessage, log, type SelectFrom} from '@augment-vir/common';
 import {ReviewNotificationName, reviewNotificationTypes} from '../notification-types.js';
 import {listenToReviewQueue} from './github-review-queue.js';
 
 async function readRepoFolders(
-    host: Readonly<Pick<PluginServerHost, 'listFolders' | 'getRepoSlug'>>,
+    host: Readonly<SelectFrom<PluginServerHost, {listFolders: true; getRepoSlug: true}>>,
 ) {
     const repoFolders = (await host.listFolders()).filter((folder) => !folder.parentRepoPath);
     return await Promise.all(

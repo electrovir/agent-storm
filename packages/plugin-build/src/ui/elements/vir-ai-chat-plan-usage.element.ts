@@ -452,7 +452,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
                               <${VirAiChatPlanResets.assign({
                                   authMethodId: inputs.authMethodId,
                                   resetCreditCount: planLimits.resetCreditCount ?? undefined,
-                                  resetCredits: planLimits.resetCredits ?? undefined,
+                                  resetCredits: planLimits.resetCredits || undefined,
                                   hourCycle: inputs.hourCycle,
                               })}></${VirAiChatPlanResets}>
                           </div>

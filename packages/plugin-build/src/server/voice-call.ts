@@ -5,7 +5,13 @@ import {
     type PluginServerHost,
 } from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
-import {awaitedForEach, extractErrorMessage, log, wrapPromiseInTimeout} from '@augment-vir/common';
+import {
+    awaitedForEach,
+    extractErrorMessage,
+    log,
+    type SelectFrom,
+    wrapPromiseInTimeout,
+} from '@augment-vir/common';
 import {readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {basename, join} from 'node:path';
@@ -114,7 +120,7 @@ export function findStatusUpdate({
     thread,
 }: Readonly<{
     previousStatus: ThreadStatus | undefined;
-    thread: Readonly<Pick<Thread, 'title' | 'status' | 'origin'>>;
+    thread: Readonly<SelectFrom<Thread, {title: true; status: true; origin: true}>>;
 }>) {
     const text = statusUpdateTexts[thread.status];
     const isAnnounced =
@@ -152,8 +158,8 @@ export function createVoiceCalls({
     host,
 }: Readonly<{
     emit: PluginServerContext<typeof buildApi>['emit'];
-    host: Pick<VoiceToolContext, 'listFolders' | 'loadSettings'> &
-        Pick<PluginServerHost, 'findRequestUser' | 'runAsOwner'>;
+    host: SelectFrom<VoiceToolContext, {listFolders: true; loadSettings: true}> &
+        SelectFrom<PluginServerHost, {findRequestUser: true; runAsOwner: true}>;
 }>) {
     const sessions = new Map<string, VoiceSession>();
 

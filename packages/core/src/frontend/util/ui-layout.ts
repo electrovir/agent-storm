@@ -16,6 +16,7 @@ import {
     PromiseQueue,
     removeDuplicates,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {Observable} from 'element-vir';
@@ -39,7 +40,9 @@ export type UiLayoutObservable = ReturnType<typeof createUiLayout>;
  * from any window. Changes apply here right away and save in the background; the server's revision,
  * polled with the folder list, pulls in changes made in other windows.
  */
-export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, 'listen'>>) {
+export function createUiLayout(
+    folderData: Readonly<SelectFrom<FolderDataObservable, {listen: true}>>,
+) {
     const observable = new Observable<{
         /** Undefined until the first load answers. */
         layout: Readonly<UiLayout> | undefined;

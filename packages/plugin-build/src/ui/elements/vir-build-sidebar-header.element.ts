@@ -108,8 +108,8 @@ export const VirBuildSidebarHeader = defineAppElement<{
     },
     render({inputs, dispatch, events}) {
         const buttonSize = inputs.mobileModal ? ViraSize.Large : ViraSize.Small;
-        const selectedSorting = inputs.sidebarSorting ?? SidebarSorting.Name;
-        const selectedGrouping = inputs.sidebarGrouping ?? SidebarGrouping.Off;
+        const selectedSorting = inputs.sidebarSorting || SidebarSorting.Name;
+        const selectedGrouping = inputs.sidebarGrouping || SidebarGrouping.Off;
 
         return html`
             <span class="header-actions">

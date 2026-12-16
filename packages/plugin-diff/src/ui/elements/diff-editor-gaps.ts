@@ -76,7 +76,7 @@ const collapsedGapsField = StateField.define<{
                 return latest;
             }
             const {value} = effect;
-            const current = latest[value.gapIndex] ?? {
+            const current = latest[value.gapIndex] || {
                 below: 0,
                 above: 0,
             };

@@ -1,7 +1,7 @@
 import {uiLayoutShape} from '@agent-storm/common';
 import {defineActivity, type AppContext} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {selectFrom, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {html} from 'element-vir';
 import {listActivityToggles, setActivityEnabled} from './activity-toggles.js';
@@ -51,11 +51,14 @@ function createToggleContext(
         },
     } satisfies {
         plugins: {
-            value: Pick<AppContext['plugins']['value'], 'pendingActivityIds'> & {
-                contributions: Pick<AppContext['plugins']['value']['contributions'], 'activities'>;
+            value: SelectFrom<AppContext['plugins']['value'], {pendingActivityIds: true}> & {
+                contributions: SelectFrom<
+                    AppContext['plugins']['value']['contributions'],
+                    {activities: true}
+                >;
             };
         };
-        uiLayout: Pick<AppContext['uiLayout'], 'value' | 'setActivityBar'>;
+        uiLayout: SelectFrom<AppContext['uiLayout'], {value: true; setActivityBar: true}>;
     } as unknown as AppContext;
 }
 

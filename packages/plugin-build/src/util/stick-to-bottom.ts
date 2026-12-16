@@ -1,10 +1,12 @@
+import {type SelectFrom} from '@augment-vir/common';
+
 /** Recursive, so its return type can't be inferred. */
 function findDeepestElementAt({
     root,
     x,
     y,
 }: Readonly<{
-    root: Readonly<Pick<DocumentOrShadowRoot, 'elementFromPoint'>>;
+    root: Readonly<SelectFrom<DocumentOrShadowRoot, {elementFromPoint: true}>>;
     x: number;
     y: number;
 }>): Element | undefined {

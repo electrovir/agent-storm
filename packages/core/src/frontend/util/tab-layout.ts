@@ -21,6 +21,7 @@ import {
     randomString,
     typedObjectFromEntries,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {
     DefaultTabPosition,
@@ -446,7 +447,9 @@ export function createDefaultTabLayout({
     extensionInputs,
 }: Readonly<{
     sessions: Readonly<FolderSessions>;
-    panes: ReadonlyArray<Readonly<Pick<AnyPaneDefinition, 'id' | 'defaultPlacement'>>>;
+    panes: ReadonlyArray<
+        Readonly<SelectFrom<AnyPaneDefinition, {id: true; defaultPlacement: true}>>
+    >;
     extensionInputs: PaneGroupExtensionInputs;
 }>) {
     const placedTabsByGroup = new Map<PaneKind, Map<DefaultTabPosition, PaneTab[]>>();
@@ -522,7 +525,7 @@ export function addTab(
         [
             groupId,
             layout.activeGroupId,
-        ].find((id) => id != undefined && !!layout.groups[id]) ??
+        ].find((id) => id != undefined && !!layout.groups[id]) ||
         listGroupIds(layout).find((id) => !!layout.groups[id]);
     const group = targetGroupId && layout.groups[targetGroupId];
     if (!targetGroupId || !group) {
@@ -807,7 +810,7 @@ export function syncSessionTabs(
     const incomingIdSet = savedTabs && incomingIds ? new Set(incomingIds) : undefined;
     const closedTabIds = savedTabs?.reduce<Set<string> | undefined>((ids, tab) => {
         return !incomingIdSet?.has(tab.id) && layout.tabs[tab.id]
-            ? (ids ?? new Set<string>()).add(tab.id)
+            ? (ids || new Set<string>()).add(tab.id)
             : ids;
     }, undefined);
     const pruned = closedTabIds
@@ -844,7 +847,7 @@ export function syncSessionTabs(
         const groupIds = listGroupIds(current);
         /** A replacement can reuse the kind's group after its last session closes. */
         const groupId =
-            findKindGroupId(current, kind, groupIds) ??
+            findKindGroupId(current, kind, groupIds) ||
             (current === layout ? undefined : findKindGroupId(layout, kind));
         const placed =
             groupId && current.groups[groupId]

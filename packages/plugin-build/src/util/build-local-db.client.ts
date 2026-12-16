@@ -25,7 +25,7 @@ const buildLocalDbClient = LocalDbClient.createClient(
 )
     .catch(() => undefined)
     .then(async (client) => {
-        const savedPaths = client?.value.collapsedRepoPaths ?? [];
+        const savedPaths = client?.value.collapsedRepoPaths || [];
         const changedPaths = pendingCollapseLoad.changedPaths;
         pendingCollapseLoad.changedPaths = undefined;
         if (changedPaths?.size) {

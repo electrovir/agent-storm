@@ -126,7 +126,7 @@ const appStateRead: {
 };
 
 function readAppStateFile() {
-    const reading = (appStateRead.pending ??= {
+    const reading = (appStateRead.pending ||= {
         contents: readFileOrUndefined(appStatePath).finally(() => {
             if (appStateRead.pending === reading) {
                 appStateRead.pending = undefined;
@@ -156,7 +156,7 @@ export async function loadAppState(): Promise<AppState> {
 /** Reuses the last read-only snapshot when a fresh read finds the same contents. */
 export function loadAppStateSnapshot(): Promise<ReadonlyDeep<AppState>> {
     const reading = readAppStateFile();
-    reading.snapshot ??= reading.contents.then((contents) => {
+    reading.snapshot ||= reading.contents.then((contents) => {
         const cached = appStateRead.lastSnapshot;
         if (cached && cached.contents === contents) {
             return cached.value;

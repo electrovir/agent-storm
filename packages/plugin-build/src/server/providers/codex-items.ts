@@ -2,6 +2,7 @@
 
 import {UsageSpeed} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {
     checkValidShape,
     defineShape,
@@ -14,7 +15,7 @@ import {
 import {ApprovalDecision, ThreadItemKind, ThreadItemStatus} from '../../build-api.js';
 import {type ProviderItem, type ProviderUsage} from './provider-session.js';
 
-type CodexItemDescription = Pick<ProviderItem, 'kind' | 'title' | 'text'>;
+type CodexItemDescription = SelectFrom<ProviderItem, {kind: true; title: true; text: true}>;
 
 const codexItemBaseShape = defineShape({
     id: '',
@@ -229,7 +230,7 @@ export function describeCodexItem({
         ...description,
         providerItemId: item.id,
         status:
-            item.status ?? (isCompleted ? ThreadItemStatus.Completed : ThreadItemStatus.InProgress),
+            item.status || (isCompleted ? ThreadItemStatus.Completed : ThreadItemStatus.InProgress),
     };
 }
 

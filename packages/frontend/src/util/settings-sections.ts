@@ -6,7 +6,7 @@ import {
     type AnySettingsSectionContribution,
     type PluginDefinition,
 } from '@agent-storm/core/frontend';
-import {getEnumValues} from '@augment-vir/common';
+import {getEnumValues, type SelectFrom} from '@augment-vir/common';
 
 /** One of core's own pages of the Settings modal, each of which gets a nav tab. */
 export type CoreSettingsSectionPage = Omit<AnySettingsSectionContribution, 'id' | 'pluginId'> &
@@ -275,7 +275,7 @@ export function groupPluginSettingsSections({
     plugins,
     sections,
 }: Readonly<{
-    plugins: ReadonlyArray<Pick<PluginDefinition, 'id' | 'name'>>;
+    plugins: ReadonlyArray<SelectFrom<PluginDefinition, {id: true; name: true}>>;
     sections: ReadonlyArray<AnySettingsSectionContribution>;
 }>) {
     return plugins

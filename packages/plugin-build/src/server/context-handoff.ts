@@ -1,4 +1,4 @@
-import {getObjectTypedKeys} from '@augment-vir/common';
+import {getObjectTypedKeys, type SelectFrom} from '@augment-vir/common';
 import {ThreadItemKind, type ThreadItem} from '../build-api.js';
 
 /** The most characters of earlier messages a handoff carries. Older messages past it are left out. */
@@ -32,7 +32,7 @@ export function buildContextHandoff({
     items,
     text,
 }: Readonly<{
-    items: ReadonlyArray<Readonly<Pick<ThreadItem, 'kind' | 'text'>>>;
+    items: ReadonlyArray<Readonly<SelectFrom<ThreadItem, {kind: true; text: true}>>>;
     text: string;
 }>) {
     /** Kept outside the reducer so scanning a long history doesn't allocate an accumulator per item. */

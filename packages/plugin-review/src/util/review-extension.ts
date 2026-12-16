@@ -5,6 +5,7 @@ import {
     type PaneGroupExtensionInputs,
     type PaneGroupView,
 } from '@agent-storm/core/frontend';
+import {type SelectFrom} from '@augment-vir/common';
 import {reviewActivityId} from '../review-api.js';
 import {findNextListedPullRequest} from '../ui/elements/review-sidebar-display.js';
 import {createPaneReview, type PaneReviewObservable} from './pane-review.js';
@@ -85,6 +86,6 @@ export function createReviewExtensionInputs(
 }
 
 /** Whether the pane group is a pull request's review folder rather than a Build folder. */
-export function isReviewFolder(view: Readonly<Pick<PaneGroupView, 'extensionInputs'>>) {
+export function isReviewFolder(view: Readonly<SelectFrom<PaneGroupView, {extensionInputs: true}>>) {
     return !!view.extensionInputs[reviewExtension.id];
 }

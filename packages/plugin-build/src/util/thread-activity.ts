@@ -1,8 +1,11 @@
 import {type FolderInfo, PrStatus} from '@agent-storm/common';
+import {type SelectFrom} from '@augment-vir/common';
 import {type Thread, ThreadStatus} from '../build-api.js';
 
 /** Whether the sidebar shows `thread` with a spinner: its AI or its background tasks still work. */
-export function isThreadWorking(thread: Readonly<Pick<Thread, 'status' | 'backgroundTaskCount'>>) {
+export function isThreadWorking(
+    thread: Readonly<SelectFrom<Thread, {status: true; backgroundTaskCount: true}>>,
+) {
     return (
         thread.status === ThreadStatus.Running ||
         (thread.status === ThreadStatus.Idle && !!thread.backgroundTaskCount)
@@ -14,7 +17,7 @@ export function isThreadWorking(thread: Readonly<Pick<Thread, 'status' | 'backgr
  * outlasts the turn that asked it, so the thread's own status says nothing about it.
  */
 export function readShownThreadStatus(
-    thread: Readonly<Pick<Thread, 'status' | 'isAskingQuestion'>>,
+    thread: Readonly<SelectFrom<Thread, {status: true; isAskingQuestion: true}>>,
 ) {
     return thread.isAskingQuestion ? ThreadStatus.NeedsApproval : thread.status;
 }
@@ -44,8 +47,8 @@ export function isReviewTabsWanted({
     thread,
     folder,
 }: Readonly<{
-    thread: Readonly<Pick<Thread, 'userMessageCount'>> | undefined;
-    folder: Readonly<Pick<FolderInfo, 'prUrl' | 'prStatus'>> | undefined;
+    thread: Readonly<SelectFrom<Thread, {userMessageCount: true}>> | undefined;
+    folder: Readonly<SelectFrom<FolderInfo, {prUrl: true; prStatus: true}>> | undefined;
 }>) {
     return (
         !!folder?.prUrl &&

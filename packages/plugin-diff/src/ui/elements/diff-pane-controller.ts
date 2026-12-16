@@ -316,9 +316,9 @@ export function createDiffPaneController({
             const diffRead = await readDiffFile({
                 folder,
                 selected: nextSelected,
-                baseCommit: shownStatus.pullRequestBase ?? undefined,
-                headCommit: shownStatus.pullRequestHead ?? undefined,
-                allowLarge: state.allowLargeValues.includes(selectedValue ?? ''),
+                baseCommit: shownStatus.pullRequestBase || undefined,
+                headCommit: shownStatus.pullRequestHead || undefined,
+                allowLarge: state.allowLargeValues.includes(selectedValue || ''),
                 previousRead: state.diffError == undefined ? state.fileRead : undefined,
             });
             if (isOutdated() || !isSelectionCurrent()) {
@@ -514,7 +514,7 @@ export function createDiffPaneController({
                     query: state.fileSearch,
                 }),
                 value,
-                anchorValue: state.selectionAnchor ?? state.selectedValue,
+                anchorValue: state.selectionAnchor || state.selectedValue,
             });
             if (!markedValues) {
                 return;
@@ -560,7 +560,7 @@ export function createDiffPaneController({
         write: (folder: string) => Promise<void>,
         move?: DiffPaneState['pendingMoves'][number] | undefined,
     ) {
-        const folder = move?.folder ?? inputs.folder;
+        const folder = move?.folder || inputs.folder;
         updateState({
             busy: true,
             indexWriteError: undefined,
@@ -770,10 +770,10 @@ export function createDiffPaneController({
         });
         diffMemory.reviewSideByFolder.writeFolder({
             folder: inputs.folder,
-            value: side ?? false,
+            value: side || false,
         });
         saveSelection({
-            reviewSide: side ?? false,
+            reviewSide: side || false,
         });
     }
 

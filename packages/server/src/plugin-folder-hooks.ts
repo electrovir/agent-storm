@@ -71,14 +71,14 @@ export function applyPluginPrStatusOverrides({
         if (!overridePrStatus) {
             return previousStatus;
         }
-        return (previousStatus ?? Promise.resolve(prStatus)).then((status) => {
+        return (previousStatus || Promise.resolve(prStatus)).then((status) => {
             return overridePrStatus.call(hooks, {
                 ...branch,
                 prStatus: status,
             });
         });
     }, undefined);
-    return statusRead ?? prStatus;
+    return statusRead || prStatus;
 }
 
 /** Whether any running plugin's `isFolderBusy` is true for the folder. */
@@ -95,11 +95,11 @@ export async function isFolderBusyInPlugins(folder: string) {
             if (check.isBoolean(result)) {
                 isBusy ||= result;
             } else if (result != undefined) {
-                pendingChecks ??= [];
+                pendingChecks ||= [];
                 pendingChecks.push(Promise.resolve(result));
             }
         } catch (error) {
-            pendingChecks ??= [];
+            pendingChecks ||= [];
             pendingChecks.push(Promise.reject(ensureError(error)));
         }
     }

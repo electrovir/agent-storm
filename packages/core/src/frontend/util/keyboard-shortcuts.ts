@@ -9,6 +9,7 @@ import {
     mapObjectValues,
     omitObjectKeys,
     typedObjectFromEntries,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {checkValidShape, defineShape, optionalShape} from 'object-shape-tester';
 
@@ -265,8 +266,8 @@ function readStoredShortcuts({
     action,
     settings,
 }: Readonly<{
-    action: Readonly<Pick<ShortcutAction, 'id'>>;
-    settings: Readonly<Pick<Settings, 'keyboardShortcuts'>> | undefined;
+    action: Readonly<SelectFrom<ShortcutAction, {id: true}>>;
+    settings: Readonly<SelectFrom<Settings, {keyboardShortcuts: true}>> | undefined;
 }>) {
     const entry: Readonly<Record<string, unknown>> | undefined =
         settings?.keyboardShortcuts?.[action.id];
@@ -283,8 +284,8 @@ export function resolveShortcuts({
     action,
     settings,
 }: Readonly<{
-    action: Readonly<Pick<ShortcutAction, 'id' | 'defaults'>>;
-    settings: Readonly<Pick<Settings, 'keyboardShortcuts'>> | undefined;
+    action: Readonly<SelectFrom<ShortcutAction, {id: true; defaults: true}>>;
+    settings: Readonly<SelectFrom<Settings, {keyboardShortcuts: true}>> | undefined;
 }>) {
     return (
         readStoredShortcuts({
@@ -304,7 +305,7 @@ export function writeShortcuts({
     settings,
     shortcuts,
 }: Readonly<{
-    action: Readonly<Pick<ShortcutAction, 'id' | 'defaults'>>;
+    action: Readonly<SelectFrom<ShortcutAction, {id: true; defaults: true}>>;
     settings: Readonly<Settings>;
     shortcuts: ReadonlyArray<KeyboardShortcut>;
 }>): Settings {
@@ -332,7 +333,9 @@ export function writeShortcuts({
 }
 
 /** Whether any action has shortcuts of the user's own on this platform. */
-export function areShortcutsModified(settings: Readonly<Pick<Settings, 'keyboardShortcuts'>>) {
+export function areShortcutsModified(
+    settings: Readonly<SelectFrom<Settings, {keyboardShortcuts: true}>>,
+) {
     return getObjectTypedValues(settings.keyboardShortcuts || {}).some((entry) => {
         return check.hasKey(entry, currentKeyboardPlatform);
     });

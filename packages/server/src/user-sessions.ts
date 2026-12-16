@@ -48,7 +48,7 @@ const authClient: BackendAuthClient<PublicUser, PublicUser['id']> = new BackendA
     /** Only names the cookies' `Domain`, which {@link toHostOnlyCookies} removes. */
     serviceOrigin: 'https://localhost',
     getJwtKeys() {
-        jwtKeysState.keys ??= loadOrCreateJwtKeys().catch((error: unknown) => {
+        jwtKeysState.keys ||= loadOrCreateJwtKeys().catch((error: unknown) => {
             jwtKeysState.keys = undefined;
             throw error;
         });
@@ -92,7 +92,7 @@ const authClient: BackendAuthClient<PublicUser, PublicUser['id']> = new BackendA
  * exact host that set it.
  */
 export function toHostOnlyCookies(headers: Readonly<OutgoingHttpHeaders> | undefined) {
-    return ensureArray(headers?.['set-cookie'] ?? [])
+    return ensureArray(headers?.['set-cookie'] || [])
         .filter(check.isString)
         .map((cookie) => cookie.replace(/;\s*Domain=[^;]*/i, ''));
 }

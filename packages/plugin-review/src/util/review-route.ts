@@ -1,8 +1,9 @@
 import {type ReviewQueuePr} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {getReviewablePrsByRouteKey, type PrQueues} from './pr-queues.js';
 
-type PullRequestRef = Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number'>;
+type PullRequestRef = SelectFrom<ReviewQueuePr, {owner: true; repoName: true; number: true}>;
 
 /** The Review activity's segments that select `pullRequest`. */
 export function subPathsForPullRequest(pullRequest: Readonly<PullRequestRef>) {

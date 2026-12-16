@@ -18,6 +18,7 @@ import {
     log,
     mapEnumToObject,
     omitObjectKeys,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {readFileIfExists} from '@augment-vir/node';
 import {
@@ -232,7 +233,7 @@ export async function sendDismissedNotifications(dismissedIds: ReadonlyArray<str
 export async function rescindNotifications({
     type,
     paths,
-}: Readonly<Pick<NotifyParams, 'type' | 'paths'>>) {
+}: Readonly<SelectFrom<NotifyParams, {type: true; paths: true}>>) {
     await sendDismissedNotifications(
         ((await loadAppStateSnapshot()).notifications || [])
             .filter((notification) => {

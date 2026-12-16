@@ -7,6 +7,7 @@ import {
 } from '@agent-storm/common';
 import {type AppContext, createFolderData} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {AiProvider, ReasoningEffort} from '../build-api.js';
 import {type ModelDefault, writeModelDefaults} from './model-default-settings.js';
@@ -25,7 +26,7 @@ const folderDefault: ModelDefault = {
  * returns the settings requests it made.
  */
 async function recordRequests(
-    save: (context: Readonly<Pick<AppContext, 'folderData'>>) => Promise<void>,
+    save: (context: Readonly<SelectFrom<AppContext, {folderData: true}>>) => Promise<void>,
 ) {
     const folderData = createFolderData();
     const originalFetch = globalThis.fetch;

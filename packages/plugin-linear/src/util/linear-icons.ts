@@ -1,4 +1,5 @@
 // cspell:word unstarted
+import {type SelectFrom} from '@augment-vir/common';
 import {css, html, svg, type HtmlInterpolation} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {
@@ -107,7 +108,9 @@ const stateIcons: Readonly<Record<LinearStateType, () => HtmlInterpolation>> = {
 };
 
 /** A workflow state's icon in its color, as Linear draws it. */
-export function renderStateIcon(state: Readonly<Pick<LinearWorkflowState, 'type' | 'color'>>) {
+export function renderStateIcon(
+    state: Readonly<SelectFrom<LinearWorkflowState, {type: true; color: true}>>,
+) {
     return html`
         <svg
             class="linear-icon"
@@ -189,7 +192,9 @@ export function renderPriorityIcon(priority: LinearPriority) {
 }
 
 /** The user's picture, or their initial when they have none. A dashed circle for nobody. */
-export function renderAvatar(user: Readonly<Pick<LinearUser, 'name' | 'avatarUrl'>> | undefined) {
+export function renderAvatar(
+    user: Readonly<SelectFrom<LinearUser, {name: true; avatarUrl: true}>> | undefined,
+) {
     if (!user) {
         return html`
             <span class="linear-avatar unassigned"></span>

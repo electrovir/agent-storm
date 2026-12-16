@@ -7,7 +7,7 @@ import {agentStormConfigBaseName} from '@agent-storm/config';
 import {assert, assertWrap, check} from '@augment-vir/assert';
 import {getObjectTypedKeys, getObjectTypedValues} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
-import {deduceFileType, findConfigFile, rawFileContentParsers} from 'config-vir';
+import {configFileParsers, deduceFileType, findConfigFile} from 'config-vir';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
@@ -57,7 +57,8 @@ export async function readRepoConfig(repoPath: string) {
      * The file also holds folder settings, so it may have no bots. Only a JSON, YAML, or TOML one
      * can be checked here: reading a TS or JS one runs it, which waits for the user's approval.
      */
-    const parseData = rawFileContentParsers[assertWrap.isDefined(deduceFileType(configPath))];
+    const parser = configFileParsers[assertWrap.isDefined(deduceFileType(configPath))];
+    const parseData = 'parseRawContents' in parser ? parser.parseRawContents : undefined;
     const data: unknown = parseData?.({
         rawContents: contents,
     });
@@ -76,7 +77,7 @@ export async function readRepoConfig(repoPath: string) {
             .map(async (botPath) => {
                 const path = resolve(dirname(configPath), botPath);
                 const read =
-                    botFileReads.get(path) ?? readFile(path, 'utf8').catch(() => undefined);
+                    botFileReads.get(path) || readFile(path, 'utf8').catch(() => undefined);
                 botFileReads.set(path, read);
                 return {
                     botPath,

@@ -45,7 +45,7 @@ export function findTicketIds({
             return;
         }
         for (const match of name.matchAll(ticketIdPattern)) {
-            knownTeamKeys ??= getOrSetFromMap(teamKeySets, teamKeys, () => new Set(teamKeys));
+            knownTeamKeys ||= getOrSetFromMap(teamKeySets, teamKeys, () => new Set(teamKeys));
             const teamKey = String(match[1]).toUpperCase();
             if (knownTeamKeys.has(teamKey)) {
                 ticketIds.add(`${teamKey}-${match[2]}`);

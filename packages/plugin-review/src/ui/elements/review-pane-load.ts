@@ -1,4 +1,5 @@
 import {type ReviewQueuePr} from '@agent-storm/common';
+import {type SelectFrom} from '@augment-vir/common';
 import {type PrReviewsObservable} from '../../util/pr-reviews.js';
 
 /**
@@ -11,7 +12,9 @@ export async function loadReviewPanePr({
     forceRefresh,
 }: Readonly<{
     prReviews: PrReviewsObservable;
-    pullRequest: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number' | 'branchName'>>;
+    pullRequest: Readonly<
+        SelectFrom<ReviewQueuePr, {owner: true; repoName: true; number: true; branchName: true}>
+    >;
     forceRefresh: boolean;
 }>) {
     await prReviews.loadReviewPr({

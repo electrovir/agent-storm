@@ -536,7 +536,7 @@ export async function adoptOwnerlessSettings(adminUserId: PublicUser['id']) {
             ...pickObjectKeys(settings, accountSettingKeys),
             accountPluginSettings: {
                 ...settings.accountPluginSettings,
-                ...pickObjectKeys(settings.pluginSettings ?? {}, legacyAccountPluginSettingKeys),
+                ...pickObjectKeys(settings.pluginSettings || {}, legacyAccountPluginSettingKeys),
             },
         },
     });
@@ -557,7 +557,7 @@ export async function adoptOwnerlessSettings(adminUserId: PublicUser['id']) {
             ...current,
             ...accountSettingsDefaults,
             pluginSettings: omitObjectKeys(
-                current.pluginSettings ?? {},
+                current.pluginSettings || {},
                 legacyAccountPluginSettingKeys,
             ),
         };

@@ -27,7 +27,7 @@ export function getReviewCommentLookup(comments: ReadonlyArray<ReviewComment>) {
         const commentsByPath = Map.groupBy(comments, ({path}) => path);
         return (path) => {
             return (
-                (path == undefined ? undefined : commentsByPath.get(path)) ?? emptyReviewComments
+                (path == undefined ? undefined : commentsByPath.get(path)) || emptyReviewComments
             );
         };
     });

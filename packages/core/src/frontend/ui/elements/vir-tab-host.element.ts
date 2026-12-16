@@ -788,7 +788,7 @@ export const VirTabHost = defineAppElement<{
             ];
             let newTabMenuItems: ReturnType<typeof renderMenuItemEntries> | undefined;
             const newTabMenu = guard(newTabMenuKey, () => {
-                newTabMenuItems ??= renderMenuItemEntries(buildNewTabEntries(undefined));
+                newTabMenuItems ||= renderMenuItemEntries(buildNewTabEntries(undefined));
                 return newTabMenuItems;
             });
             /**

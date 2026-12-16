@@ -1,6 +1,6 @@
 import {settingsEndpoint, type Settings} from '@agent-storm/common';
 import {fetchApi, type AppContext} from '@agent-storm/core/frontend';
-import {omitObjectKeys, pickObjectKeys} from '@augment-vir/common';
+import {omitObjectKeys, pickObjectKeys, type SelectFrom} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {usesCustomProvider, type AiProvider} from '../build-api.js';
 import {readAuthDefaults, writeAuthDefaults, type AuthDefaults} from './auth-default-settings.js';
@@ -16,7 +16,7 @@ export function findModelDefaultsFolder({
     context,
     path,
 }: Readonly<{
-    context: Pick<AppContext, 'folderData'>;
+    context: SelectFrom<AppContext, {folderData: true}>;
     path: string;
 }>) {
     return context.folderData.value.folderInfo.get(path)?.parentRepoPath || path;
@@ -27,7 +27,7 @@ export function resolveModelDefault({
     context,
     folder,
 }: Readonly<{
-    context: Pick<AppContext, 'folderData'>;
+    context: SelectFrom<AppContext, {folderData: true}>;
     folder: string;
 }>) {
     const defaults = readModelDefaults(
@@ -64,8 +64,10 @@ async function patchSettingsDefaults<Defaults>({
     write,
     update,
 }: Readonly<{
-    context: Pick<AppContext, 'folderData'>;
-    read: (settings: Readonly<Pick<Settings, 'accountPluginSettings'>> | undefined) => Defaults;
+    context: SelectFrom<AppContext, {folderData: true}>;
+    read: (
+        settings: Readonly<SelectFrom<Settings, {accountPluginSettings: true}>> | undefined,
+    ) => Defaults;
     write: (
         params: Readonly<{
             settings: Readonly<Settings>;
@@ -108,7 +110,7 @@ export async function saveFolderModelDefault({
     folder,
     modelDefault,
 }: Readonly<{
-    context: Pick<AppContext, 'folderData'>;
+    context: SelectFrom<AppContext, {folderData: true}>;
     folder: string;
     modelDefault: Readonly<ModelDefault>;
 }>) {
@@ -156,7 +158,7 @@ export async function fillMissingModelDefaults({
     folder,
     modelDefault,
 }: Readonly<{
-    context: Pick<AppContext, 'folderData'>;
+    context: SelectFrom<AppContext, {folderData: true}>;
     folder: string;
     modelDefault: Readonly<ModelDefault>;
 }>) {
@@ -196,7 +198,7 @@ export async function saveFolderAuthDefault({
     provider,
     authMethodId,
 }: Readonly<{
-    context: Pick<AppContext, 'folderData'>;
+    context: SelectFrom<AppContext, {folderData: true}>;
     folder: string;
     provider: AiProvider;
     authMethodId: string;

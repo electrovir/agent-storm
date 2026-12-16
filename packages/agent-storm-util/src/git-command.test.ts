@@ -118,8 +118,8 @@ describe(readFolderGitEnv.name, () => {
                 ]) => {
                     await git([
                         'config',
-                        key ?? '',
-                        value ?? '',
+                        key || '',
+                        value || '',
                     ]);
                 },
             );

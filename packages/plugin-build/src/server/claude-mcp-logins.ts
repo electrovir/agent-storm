@@ -322,7 +322,7 @@ export function findMcpLoginChanges({
                       (changes, {key, ownLogin, signedOutToken, newest}) => {
                           const current = copy[key];
                           const target =
-                              newest ??
+                              newest ||
                               (signedOutToken && current?.accessToken === signedOutToken
                                   ? ownLogin
                                   : current);

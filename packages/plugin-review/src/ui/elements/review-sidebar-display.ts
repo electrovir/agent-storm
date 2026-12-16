@@ -6,6 +6,7 @@ import {
     getObjectTypedValues,
     getOrSetFromMap,
     groupArrayBy,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {
     getHiddenPullRequestKeys,
@@ -204,7 +205,7 @@ export function findNextListedPullRequest({
     queueKind,
     hiddenPullRequests,
 }: Readonly<{
-    pullRequest: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number'>>;
+    pullRequest: Readonly<SelectFrom<ReviewQueuePr, {owner: true; repoName: true; number: true}>>;
     queues: ReviewSidebarQueues;
     queueKind: PrQueueKind;
     hiddenPullRequests: ReadonlyArray<string>;

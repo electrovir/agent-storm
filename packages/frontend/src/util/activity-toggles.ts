@@ -4,7 +4,7 @@ import {
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {filterMap, getOrSetFromMap} from '@augment-vir/common';
+import {filterMap, getOrSetFromMap, type SelectFrom} from '@augment-vir/common';
 
 const emptyPendingActivityIds: ReadonlySet<string> = new Set();
 const pendingActivityIdsByList = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
@@ -44,7 +44,7 @@ export function listActivityToggles({
     context,
     activities,
 }: Readonly<{
-    context: Pick<AppContext, 'uiLayout' | 'plugins'>;
+    context: SelectFrom<AppContext, {uiLayout: true; plugins: true}>;
     activities: ReadonlyArray<AnyActivityDefinition>;
 }>) {
     const pendingActivityIds = getPendingActivityIdSet(context.plugins.value.pendingActivityIds);
@@ -77,8 +77,8 @@ export function setActivityEnabled({
     activity,
     isEnabled,
 }: Readonly<{
-    context: Pick<AppContext, 'uiLayout' | 'plugins'>;
-    activity: Readonly<Pick<AnyActivityDefinition, 'id'>>;
+    context: SelectFrom<AppContext, {uiLayout: true; plugins: true}>;
+    activity: Readonly<SelectFrom<AnyActivityDefinition, {id: true}>>;
     isEnabled: boolean;
 }>) {
     if (!isEnabled) {

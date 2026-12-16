@@ -12,6 +12,7 @@ import {
     type ShortcutAction,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
+import {type SelectFrom} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -35,7 +36,7 @@ const addIcon = createSizedIcon(LucidePlusIcon, 14);
 export const VirSettingsKeyboardShortcuts = defineAppElement<{
     settings: Readonly<Settings>;
     actions: ReadonlyArray<ShortcutAction>;
-    plugins: ReadonlyArray<Readonly<Pick<PluginDefinition, 'id' | 'name'>>>;
+    plugins: ReadonlyArray<Readonly<SelectFrom<PluginDefinition, {id: true; name: true}>>>;
 }>()({
     tagName: 'vir-settings-keyboard-shortcuts',
     events: {

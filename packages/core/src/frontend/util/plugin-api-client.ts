@@ -153,7 +153,7 @@ function addPluginEventListener({pluginId, event, callback}: PluginEventListener
         callback,
     ]);
     pluginEvents.socket ||= connectPluginEvents();
-    pluginEvents.silenceCheckTimer ??= setInterval(() => {
+    pluginEvents.silenceCheckTimer ||= setInterval(() => {
         void replaceSilentSocket();
     }, pluginEventsHeartbeatInterval.milliseconds);
 }

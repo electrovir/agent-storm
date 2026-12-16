@@ -161,7 +161,7 @@ export function createFolderSessions({
             folderListing?: NonNullable<FolderData['live']>['listing'] | undefined;
         }>) {
             const sessions = folderWide.sessions;
-            const discoverySnapshot = folderListing ?? sessionStatuses;
+            const discoverySnapshot = folderListing || sessionStatuses;
             if (watchSessionId !== folderWide.watchSessionId) {
                 folderWide.watchSessionId = watchSessionId;
                 if (sessions) {
@@ -179,7 +179,7 @@ export function createFolderSessions({
                 return;
             }
             /** Built once and kept on `sessions`, so later renders reuse the id sets. */
-            const idsByKind = (sessions.idsByKind ??= mapEnumToObject(PaneKind, (kind) => {
+            const idsByKind = (sessions.idsByKind ||= mapEnumToObject(PaneKind, (kind) => {
                 /** Adds straight into the set, without an id array built first. */
                 const ids = new Set<string>();
                 sessions.all[kind].forEach(({id}) => {
@@ -202,7 +202,7 @@ export function createFolderSessions({
                         return foundMissingSession;
                     }
                     if (!folderWide.reloadedSessionIds.has(sessionId)) {
-                        unlistedSessionIds ??= [];
+                        unlistedSessionIds ||= [];
                         unlistedSessionIds.push(sessionId);
                     }
                     return true;

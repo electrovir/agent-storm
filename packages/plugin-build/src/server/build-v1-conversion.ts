@@ -350,7 +350,7 @@ export function buildItems(entries: ReadonlyArray<Readonly<SessionStoreEntry>>) 
             });
         },
     };
-    return mainEntries.flatMap((entry) => entryItemReaders[entry.type]?.(entry) ?? []);
+    return mainEntries.flatMap((entry) => entryItemReaders[entry.type]?.(entry) || []);
 }
 
 /** The title Claude Code shows for the session, or `fallback` when it has none. */
@@ -779,7 +779,7 @@ async function convertWorktree({
         origin: ThreadOrigin.User,
     });
     /** The thread resumes its latest session's provider, whatever provider new threads default to. */
-    const provider = latest?.provider ?? modelDefault.provider;
+    const provider = latest?.provider || modelDefault.provider;
     const providerDefault = modelDefault.provider === provider ? modelDefault : undefined;
     const createdAt = sessions
         .map((session) => session.firstTimestamp)
@@ -794,12 +794,12 @@ async function convertWorktree({
             cwd: folder,
             provider,
             model: providerDefault?.model || '',
-            effort: providerDefault?.effort ?? null,
+            effort: providerDefault?.effort || null,
             speedTier: providerDefault?.speedTier || null,
             runtimeMode: RuntimeMode.FullAccess,
             title: latest?.title || basename(folder),
             status: ThreadStatus.Idle,
-            providerSessionId: latest?.sessionId ?? null,
+            providerSessionId: latest?.sessionId || null,
             hasCustomTitle: true,
             origin: ThreadOrigin.User,
             items: {

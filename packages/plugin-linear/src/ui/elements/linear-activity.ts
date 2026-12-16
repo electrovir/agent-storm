@@ -1,4 +1,5 @@
 import {type AppContext, defineActivity} from '@agent-storm/core/frontend';
+import {type SelectFrom} from '@augment-vir/common';
 import {html} from 'element-vir';
 import {LinearListKind, linearPluginId} from '../../linear-api.js';
 import {linearMemory} from '../../util/linear-memory.js';
@@ -13,7 +14,9 @@ import {VirLinearSidebar} from './vir-linear-sidebar.element.js';
 import {VirLinearStage} from './vir-linear-stage.element.js';
 
 /** The last selected list's or inbox's route segment, else My issues'. */
-export function findRestoredListSegment(context: Readonly<Pick<AppContext, 'uiLayout'>>) {
+export function findRestoredListSegment(
+    context: Readonly<SelectFrom<AppContext, {uiLayout: true}>>,
+) {
     return (
         context.uiLayout.readRemembered(linearMemory.selectedPage).find((segment) => {
             return segment === inboxSegment || !!parseListSegment(segment);

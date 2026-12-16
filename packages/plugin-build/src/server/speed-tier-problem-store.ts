@@ -1,4 +1,10 @@
-import {extractErrorMessage, log, PromiseQueue, wrapInTry} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    log,
+    PromiseQueue,
+    wrapInTry,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {readFile} from 'node:fs/promises';
@@ -14,7 +20,9 @@ const storedSpeedTierProblemsShape = defineShape({
 });
 
 function matchesTier(
-    tier: Readonly<Pick<SpeedTierProblem, 'provider' | 'authMethodId' | 'speedTier'>>,
+    tier: Readonly<
+        SelectFrom<SpeedTierProblem, {provider: true; authMethodId: true; speedTier: true}>
+    >,
 ) {
     return (problem: Readonly<SpeedTierProblem>) => {
         return (
@@ -76,7 +84,7 @@ export async function openSpeedTierProblemStore(dataDir: string) {
             check,
             ...tier
         }: Readonly<
-            Pick<SpeedTierProblem, 'provider' | 'authMethodId' | 'speedTier'> & {
+            SelectFrom<SpeedTierProblem, {provider: true; authMethodId: true; speedTier: true}> & {
                 check: SpeedTierCheck;
             }
         >) {

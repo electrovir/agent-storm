@@ -10,7 +10,7 @@ function readChanges({before, after}: Readonly<{before: string; after: string}>)
                 removed: before.slice(change.fromA, change.toA),
                 added: after.slice(change.fromB, change.toB),
             };
-        }) ?? []
+        }) || []
     );
 }
 

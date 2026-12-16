@@ -1,6 +1,11 @@
-import {type PublicUser, UserRole} from '@agent-storm/common';
+import {UserRole, type PublicUser} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
-import {createArray, selectFrom, typedObjectFromEntries} from '@augment-vir/common';
+import {
+    createArray,
+    selectFrom,
+    typedObjectFromEntries,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     applySqliteMigrations,
@@ -1383,7 +1388,7 @@ describe(createThreadStore.name, () => {
     it('shows an account only its own threads, and admins the unowned ones too', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const viewer: {
-                user: Readonly<Pick<PublicUser, 'id' | 'role'>> | undefined;
+                user: Readonly<SelectFrom<PublicUser, {id: true; role: true}>> | undefined;
             } = {
                 user: undefined,
             };

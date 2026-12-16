@@ -454,7 +454,7 @@ describe(attachPane.name, () => {
                 second.detach();
 
                 // eslint-disable-next-line no-control-regex
-                const replayedModes = /^(?:\x1b\[\?\d+[hl])*/.exec(second.scrollback)?.[0] ?? '';
+                const replayedModes = /^(?:\x1b\[\?\d+[hl])*/.exec(second.scrollback)?.[0] || '';
                 assert.isTrue(replayedModes.includes('\x1b[?25l'));
                 assert.isTrue(replayedModes.includes('\x1b[?2004l'));
                 assert.isTrue(replayedModes.includes('\x1b[?1004h'));

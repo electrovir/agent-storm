@@ -5,6 +5,7 @@ import {
     type clientDebugLogRequestShape,
     type PerfTiming,
 } from '@agent-storm/common';
+import {type SelectFrom} from '@augment-vir/common';
 import {
     hasErrorCode,
     setGhCallLogger,
@@ -119,7 +120,7 @@ export async function appendDebugLog({
             if (!hasErrorCode(error, 'ENOENT')) {
                 return;
             }
-            const creatingDirectory = (tracking.creatingDirectory ??= mkdir(debugLogDir, {
+            const creatingDirectory = (tracking.creatingDirectory ||= mkdir(debugLogDir, {
                 recursive: true,
             }).finally(() => {
                 tracking.creatingDirectory = undefined;
@@ -286,7 +287,9 @@ const requestTraces = new WeakMap<FastifyRequest, PerfTrace>();
  * Logs request timing and trace spans while `enableDebugLogs` is on. {@link logPluginCallDebug}
  * names each plugin call in its log entry. Call before the API attaches to cover its routes.
  */
-export function startRequestDebugLog(server: Readonly<Pick<FastifyInstance, 'addHook'>>) {
+export function startRequestDebugLog(
+    server: Readonly<SelectFrom<FastifyInstance, {addHook: true}>>,
+) {
     server.addHook('onRequest', (request, reply, done) => {
         /**
          * A WebSocket's request lasts as long as the socket, which isn't request time. Logging the

@@ -1,3 +1,4 @@
+import {type SelectFrom} from '@augment-vir/common';
 import {defineEndpoint, HttpMethod, HttpStatus} from '@rest-vir/api';
 import {type CsrfHeaderNameOption} from 'auth-vir';
 import {defineShape, enumShape, optionalShape, pickShape, unionShape} from 'object-shape-tester';
@@ -29,7 +30,7 @@ export function isOwnedByUser({
 }: Readonly<{
     /** A string rather than a user id for stores outside the users database, such as a plugin's. */
     ownerUserId: string | undefined;
-    user: Readonly<Pick<PublicUser, 'id' | 'role'>>;
+    user: Readonly<SelectFrom<PublicUser, {id: true; role: true}>>;
 }>) {
     return ownerUserId ? ownerUserId === user.id : user.role === UserRole.Admin;
 }
@@ -50,7 +51,7 @@ export function isInAudience({
     user,
 }: Readonly<{
     audience: OwnerAudience | undefined;
-    user: Readonly<Pick<PublicUser, 'id' | 'role'>>;
+    user: Readonly<SelectFrom<PublicUser, {id: true; role: true}>>;
 }>) {
     return (
         !audience ||

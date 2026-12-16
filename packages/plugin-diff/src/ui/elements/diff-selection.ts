@@ -1,4 +1,5 @@
 import {assertWrap} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import type {Chunk} from '@codemirror/merge';
 import type {Text} from '@codemirror/state';
 import type {EditorView} from '@codemirror/view';
@@ -196,9 +197,9 @@ export function chunkSelectionsAtPointer({
     event,
     oldText,
 }: Readonly<{
-    view: Pick<EditorView, 'state' | 'posAtCoords'>;
+    view: SelectFrom<EditorView, {state: true; posAtCoords: true}>;
     chunks: ReadonlyArray<Chunk>;
-    event: Pick<MouseEvent, 'clientX' | 'clientY'>;
+    event: SelectFrom<MouseEvent, {clientX: true; clientY: true}>;
     oldText: Text;
 }>) {
     const selection = view.state.selection.main;

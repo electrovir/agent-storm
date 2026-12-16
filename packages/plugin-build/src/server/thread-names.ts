@@ -1,4 +1,9 @@
-import {getObjectTypedKeys, randomString, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    getObjectTypedKeys,
+    randomString,
+    type PartialWithUndefined,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {isTabName, ThreadItemKind, type Thread, type ThreadItem} from '../build-api.js';
 
 const maxTitleLength = 60;
@@ -25,7 +30,7 @@ const promptMessageTags: Partial<Record<ThreadItemKind, string>> = {
 
 export const titleMessageKinds = getObjectTypedKeys(promptMessageTags);
 
-type TitleMessage = Readonly<Pick<ThreadItem, 'kind' | 'text'>>;
+type TitleMessage = Readonly<SelectFrom<ThreadItem, {kind: true; text: true}>>;
 
 function hasPromptText(message: TitleMessage | undefined) {
     return !!message && !!promptMessageTags[message.kind] && !!message.text.trim();
@@ -68,7 +73,7 @@ export function createThreadTitlePrompt({
     {
         items: ReadonlyArray<TitleMessage>;
     } & PartialWithUndefined<{
-        thread: Readonly<Pick<Thread, 'title'>>;
+        thread: Readonly<SelectFrom<Thread, {title: true}>>;
         isSideChat: boolean;
     }>
 >) {

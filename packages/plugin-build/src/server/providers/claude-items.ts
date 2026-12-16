@@ -1,5 +1,6 @@
 import {UsageSpeed} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 import {ApprovalKind, ThreadItemKind, ThreadItemStatus} from '../../build-api.js';
 import {agentToolServerName} from '../agent-tool-server.js';
@@ -7,7 +8,7 @@ import {unpromptedAgentToolNames} from '../agent-tools.js';
 import {type ProviderItem, type ProviderUsage} from './provider-session.js';
 
 /** A Claude tool call as a thread item, before its result arrives. */
-export type ClaudeToolDescription = Pick<ProviderItem, 'kind' | 'title' | 'text'>;
+export type ClaudeToolDescription = SelectFrom<ProviderItem, {kind: true; title: true; text: true}>;
 
 /**
  * Claude's tools that only read, which run without asking, and Agent Storm's own tools that are
@@ -141,7 +142,7 @@ export function describeClaudeToolUse({
     input: Readonly<Record<string, unknown>>;
 }>): ClaudeToolDescription {
     return (
-        claudeToolDescribers[name]?.(input) ?? {
+        claudeToolDescribers[name]?.(input) || {
             kind: ThreadItemKind.ToolCall,
             title: name,
             text: formatJson(input),
@@ -186,7 +187,7 @@ export function completeClaudeToolItem({
     output: string;
     isError: boolean;
     isDeclined: boolean;
-}>): ClaudeToolDescription & Pick<ProviderItem, 'status'> {
+}>): ClaudeToolDescription & SelectFrom<ProviderItem, {status: true}> {
     const status = isDeclined
         ? ThreadItemStatus.Declined
         : isError

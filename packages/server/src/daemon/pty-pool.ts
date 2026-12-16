@@ -229,7 +229,7 @@ function trackPrivateModes(entry: PaneEntry, data: string): void {
             });
         },
     );
-    entry.privateModeScanTail = partialPrivateModeRegExp.exec(scanned)?.[0] ?? '';
+    entry.privateModeScanTail = partialPrivateModeRegExp.exec(scanned)?.[0] || '';
 }
 
 function privateModesReplay(entry: PaneEntry): string {
@@ -751,7 +751,7 @@ export function attachPane({
      * Stored before the spawn below so the very first prompt's color queries — which codex fires
      * within milliseconds of starting — already have an answer waiting.
      */
-    entry.colors = parseTerminalColors(colors) ?? entry.colors;
+    entry.colors = parseTerminalColors(colors) || entry.colors;
     const isNew = !entry.pty;
     if (!entry.pty) {
         startPty({
@@ -798,7 +798,7 @@ export function attachPane({
             applyMinSize(entry);
         },
         setColors(updatedColors) {
-            entry.colors = parseTerminalColors(updatedColors) ?? entry.colors;
+            entry.colors = parseTerminalColors(updatedColors) || entry.colors;
         },
         detach() {
             entry.subscribers.delete(subscriber);

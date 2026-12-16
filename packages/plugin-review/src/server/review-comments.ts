@@ -1,6 +1,6 @@
 import {type ReviewComment} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {getObjectTypedValues} from '@augment-vir/common';
+import {getObjectTypedValues, type SelectFrom} from '@augment-vir/common';
 import {
     listManualReviewEntries,
     manualReviewStatePath,
@@ -214,7 +214,7 @@ export async function updateReviewComment({
     id,
     body,
 }: Readonly<
-    Pick<ReviewComment, 'id' | 'body'> & {
+    SelectFrom<ReviewComment, {id: true; body: true}> & {
         folder: string;
         /** Defaults to the skill's own state file. */
         statePath?: string | undefined;

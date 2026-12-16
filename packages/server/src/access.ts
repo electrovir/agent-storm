@@ -1,6 +1,6 @@
 import {type agentStormService, type PublicUser, UserRole} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {type PartialWithUndefined} from '@augment-vir/common';
+import {type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 
 /** Who may call an endpoint or open a WebSocket. */
@@ -108,7 +108,7 @@ export function findRouteAccess({
           : undefined;
 }
 
-type RouteUser = Readonly<Pick<PublicUser, 'role'>>;
+type RouteUser = Readonly<SelectFrom<PublicUser, {role: true}>>;
 
 const accessChecks: Readonly<Record<EndpointAccess, (user: RouteUser | undefined) => boolean>> = {
     [EndpointAccess.Public]() {
