@@ -128,6 +128,16 @@ export async function runBotOnce({
                 },
             });
         },
+        async sendToThread(params) {
+            counts.actions++;
+            await host.sendToThread({
+                ...params,
+                ai: mergeBotAi(bot.ai, aiOverride),
+                env: {
+                    ...bot.env,
+                },
+            });
+        },
         async createWorktree(params) {
             counts.actions++;
             return await host.createWorktree(params);

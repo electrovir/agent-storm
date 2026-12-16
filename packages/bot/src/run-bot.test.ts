@@ -25,6 +25,10 @@ function createStubHost() {
                 threadId: undefined,
             });
         },
+        sendToThread({threadId, text, ai, env}) {
+            calls.push(`send ${threadId} ${ai.model} ${JSON.stringify(env)}: ${text}`);
+            return Promise.resolve();
+        },
         createWorktree() {
             return Promise.resolve({
                 worktreePath: '',
@@ -334,6 +338,43 @@ describe(runBotOnce.name, () => {
                 result: BotRunResult.Succeeded,
                 calls: [
                     'thread override-model {"shared":"thread","botOnly":"bot"}: Pick this up.',
+                    `finish: ${BotRunResult.Succeeded}`,
+                ],
+            },
+        );
+    });
+    it('sends to threads on the resolved model and env, counting them as something done', async () => {
+        const {host, calls} = createStubHost();
+        const result = await runBotOnce({
+            botName: 'sender',
+            bot: {
+                ...baseBot,
+                env: {
+                    botOnly: 'bot',
+                },
+                async execute({agentStorm}) {
+                    await agentStorm.sendToThread({
+                        threadId: 'thread-1',
+                        text: 'One more thing.',
+                    });
+                    return undefined;
+                },
+            },
+            args: {},
+            host,
+            aiOverride: {
+                model: 'override-model',
+            },
+        });
+        assert.deepEquals(
+            {
+                result,
+                calls,
+            },
+            {
+                result: BotRunResult.Succeeded,
+                calls: [
+                    'send thread-1 override-model {"botOnly":"bot"}: One more thing.',
                     `finish: ${BotRunResult.Succeeded}`,
                 ],
             },

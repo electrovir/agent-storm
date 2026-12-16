@@ -1,6 +1,10 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {parsePluginLaunch, serializePluginLaunch} from './plugin-launch.js';
+import {
+    assertPluginLaunchOwner,
+    parsePluginLaunch,
+    serializePluginLaunch,
+} from './plugin-launch.js';
 
 const launch = {
     pluginId: 'bots',
@@ -87,5 +91,40 @@ describe(serializePluginLaunch.name, () => {
             },
         };
         assert.isFalse(serializePluginLaunch(launchWithEnv).includes('secret'));
+    });
+});
+
+describe(assertPluginLaunchOwner.name, () => {
+    const owned = {
+        threadId: 'thread-1',
+        pluginLaunch: launch,
+        pluginId: launch.pluginId,
+        ownerId: launch.ownerId,
+    };
+
+    it('accepts a thread its owner started', () => {
+        assert.doesNotThrow(() => {
+            assertPluginLaunchOwner(owned);
+        });
+    });
+    it('rejects a thread another owner, another plugin, or no plugin started', () => {
+        [
+            {
+                ...owned,
+                ownerId: 'bot-2',
+            },
+            {
+                ...owned,
+                pluginId: 'other',
+            },
+            {
+                ...owned,
+                pluginLaunch: undefined,
+            },
+        ].forEach((params) => {
+            assert.throws(() => {
+                assertPluginLaunchOwner(params);
+            });
+        });
     });
 });

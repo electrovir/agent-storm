@@ -285,6 +285,14 @@ export const botCalls = {
             threadId: nullableShape(''),
         }),
     },
+    /** Sends a message to a thread the bot started, in any of its runs. */
+    sendToThread: {
+        requestShape: defineShape({
+            threadId: '',
+            text: '',
+        }),
+        responseShape: defineShape({}),
+    },
     createWorktree: {
         requestShape: defineShape({
             name: '',

@@ -1457,6 +1457,20 @@ export default definePluginServer({
                     threadId: thread.id,
                 };
             },
+            async sendToThread({run, request}) {
+                const spendBreach = await findSpendLimitBreach(run);
+                if (spendBreach) {
+                    throw new Error(`${spendBreach} The message wasn't sent.`);
+                }
+                await (
+                    await requireBuild()
+                ).sendToOwnedPluginThread({
+                    ...request,
+                    pluginId: botsPluginId,
+                    ownerId: run.botId,
+                });
+                return {};
+            },
             async readLastUserInput() {
                 return {
                     lastUserInputAt: await host.readLastUserInputAt(),

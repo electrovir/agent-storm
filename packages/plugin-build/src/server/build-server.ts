@@ -144,7 +144,7 @@ import {applyMcpChange} from './mcp-control.js';
 import {startMcpHub} from './mcp-hub.js';
 import {createModelListings} from './model-listings.js';
 import {readPathEntries} from './path-entries.js';
-import {type PluginLaunch} from './plugin-launch.js';
+import {assertPluginLaunchOwner, type PluginLaunch} from './plugin-launch.js';
 import {createAntigravityProvider} from './providers/antigravity-provider.js';
 import {createClaudeProvider} from './providers/claude-provider.js';
 import {codexCustomProvider, codexProvider} from './providers/codex-provider.js';
@@ -3174,6 +3174,19 @@ export default definePluginServer({
                     text,
                 });
                 return await store.findThread(threadId);
+            },
+            async sendToOwnedPluginThread({threadId, text, pluginId, ownerId}) {
+                const {pluginLaunch} = await store.findSessionDetails(threadId);
+                assertPluginLaunchOwner({
+                    threadId,
+                    pluginLaunch,
+                    pluginId,
+                    ownerId,
+                });
+                await calls.sendMessage({
+                    threadId,
+                    text,
+                });
             },
             async readPluginThread(threadId) {
                 try {

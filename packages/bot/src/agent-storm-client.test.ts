@@ -23,6 +23,11 @@ const question = {
     ],
 };
 
+const ai = {
+    provider: BotAiProvider.Claude,
+    model: 'claude-haiku-5',
+};
+
 describe(createStandaloneHost.name, () => {
     it('answers questions by its policy', async () => {
         assert.deepEquals(
@@ -42,16 +47,21 @@ describe(createStandaloneHost.name, () => {
             ],
         );
     });
-    it('throws for a question or thread when its policy is Fail', async () => {
+    it('throws for a question, thread, or thread message when its policy is Fail', async () => {
         const host = createHost(StandaloneQuestion.Fail);
         await assert.throws(host.askQuestion(question));
         await assert.throws(
             host.startThread({
                 prompt: 'Do it.',
-                ai: {
-                    provider: BotAiProvider.Claude,
-                    model: 'claude-haiku-5',
-                },
+                ai,
+                env: {},
+            }),
+        );
+        await assert.throws(
+            host.sendToThread({
+                threadId: 'thread-1',
+                text: 'And this.',
+                ai,
                 env: {},
             }),
         );

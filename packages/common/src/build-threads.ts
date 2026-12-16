@@ -306,6 +306,19 @@ export type BuildServerExports = Readonly<{
             }>
         >,
     ): Promise<PluginThread | undefined>;
+    /**
+     * Same as `continuePluginThread` but sends `text` as the `send_to_thread` agent tool does,
+     * leaving the thread's model and settings as they are, which the user may have changed. Throws
+     * for a thread that `pluginId` didn't start for `ownerId`, and for one that never existed.
+     */
+    sendToOwnedPluginThread(
+        params: Readonly<{
+            threadId: string;
+            text: string;
+            pluginId: string;
+            ownerId: string;
+        }>,
+    ): Promise<void>;
     /** Undefined for a thread that is archived or never existed. */
     readPluginThread(threadId: string): Promise<PluginThread | undefined>;
     /** Stops the thread's turn, declining whatever it waits on the user for. */

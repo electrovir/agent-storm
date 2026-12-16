@@ -68,3 +68,20 @@ export function parsePluginLaunch(json: string) {
         ),
     );
 }
+
+/** Throws unless the plugin's `ownerId` started the thread with this `pluginLaunch`. */
+export function assertPluginLaunchOwner({
+    threadId,
+    pluginLaunch,
+    pluginId,
+    ownerId,
+}: Readonly<{
+    threadId: string;
+    pluginLaunch: PluginLaunch | undefined;
+    pluginId: string;
+    ownerId: string;
+}>) {
+    if (pluginLaunch?.pluginId !== pluginId || pluginLaunch.ownerId !== ownerId) {
+        throw new Error(`Thread ${threadId} wasn't started by '${ownerId}'.`);
+    }
+}

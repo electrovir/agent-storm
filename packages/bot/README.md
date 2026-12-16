@@ -63,14 +63,14 @@ A bot with `enableMemory` gives its AI runs long-term memory they can search, ke
 
 ### Talking to Agent Storm
 
-The `agentStorm` client handed to `execute` can ask the user a question, start a sidebar thread for the user to pick up, make a worktree, send a notification, or read when the user last used Agent Storm. `agentStorm.isInAgentStorm` says which world the bot is in.
+The `agentStorm` client handed to `execute` can ask the user a question, start a sidebar thread for the user to pick up, send a later message to a thread it started, make a worktree, send a notification, or read when the user last used Agent Storm. `agentStorm.isInAgentStorm` says which world the bot is in.
 
 Outside Agent Storm there's nobody to answer, so the config's `standalone` policy (or a bot's own, which wins) decides what those calls do instead of letting them crash:
 
-| Call          | Options (`StandaloneQuestion` / `StandaloneThread`)                                                     | Default  |
-| ------------- | ------------------------------------------------------------------------------------------------------- | -------- |
-| `askQuestion` | `Ignore` (answers `undefined`), `FirstOption`, `Terminal` (prompts when a terminal is attached), `Fail` | `Ignore` |
-| `startThread` | `Ignore`, `RunHeadless` (runs the prompt once through the agent CLI and waits), `Fail`                  | `Ignore` |
+| Call                          | Options (`StandaloneQuestion` / `StandaloneThread`)                                                     | Default  |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------- | -------- |
+| `askQuestion`                 | `Ignore` (answers `undefined`), `FirstOption`, `Terminal` (prompts when a terminal is attached), `Fail` | `Ignore` |
+| `startThread`, `sendToThread` | `Ignore`, `RunHeadless` (runs the prompt or message once through the agent CLI and waits), `Fail`       | `Ignore` |
 
 `createWorktree` still makes the worktree, with `git worktree add` beside the checkout, and `notify` just logs.
 
