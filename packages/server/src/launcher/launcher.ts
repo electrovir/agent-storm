@@ -1,13 +1,6 @@
 import {assertWrap, waitUntil} from '@augment-vir/assert';
 import {extractErrorMessage, log} from '@augment-vir/common';
-import {
-    activateVersion,
-    getVersionDir,
-    PortEnvVar,
-    readActiveVersions,
-    rejectVersion,
-    ReleaseDir,
-} from 'agent-storm';
+import {agentStormUpdateConfig, getReleaseDir, PortEnvVar, ReleaseDir} from 'agent-storm';
 import {launcherOriginPath, versionsDir, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {type ChildProcess, spawn} from 'node:child_process';
@@ -19,9 +12,16 @@ import {resolve} from 'node:path';
 import {type Duplex} from 'node:stream';
 import {checkValidShape} from 'object-shape-tester';
 import {
+    activateVersion,
+    readLocalVersionStatus,
+    rejectVersion,
+    type ReleaseVersion,
+} from 'update-vir';
+import {
     launcherOriginEnvVar,
     launcherRestartRequestShape,
     launcherSwitchRequestShape,
+    markReleaseRunning,
 } from '../release-build.js';
 import {readPublicAddress} from './public-address.js';
 import {proxyRequest, proxyUpgrade} from './reverse-proxy.js';
@@ -33,7 +33,7 @@ import {proxyRequest, proxyUpgrade} from './reverse-proxy.js';
  */
 
 type RunningServer = {
-    version: string;
+    version: ReleaseVersion;
     port: number;
     process: ChildProcess;
 };
@@ -102,19 +102,12 @@ async function stopServer(server: Readonly<RunningServer>) {
 }
 
 /** Starts `version`'s server and resolves once it serves the app, which is its smoke test. */
-async function startServer(version: string): Promise<RunningServer> {
+async function startServer(version: ReleaseVersion): Promise<RunningServer> {
     const port = await findFreePort();
     const serverProcess = spawn(
         process.execPath,
         [
-            resolve(
-                getVersionDir({
-                    versionsDir,
-                    version,
-                }),
-                ReleaseDir.Server,
-                'index.js',
-            ),
+            resolve(getReleaseDir(version), ReleaseDir.Server, 'index.js'),
         ],
         {
             /** The IPC channel is how the server asks to switch to a version it installed. */
@@ -190,7 +183,7 @@ async function startServer(version: string): Promise<RunningServer> {
  * Replaces the running server with `version`'s. When the new version fails to start, it's rejected
  * and the replaced version starts again.
  */
-async function switchTo(version: string) {
+async function switchTo(version: ReleaseVersion) {
     const replacedServer = launcherState.server;
     if (launcherState.isSwitching || !replacedServer || replacedServer.version === version) {
         return;
@@ -202,7 +195,7 @@ async function switchTo(version: string) {
         try {
             launcherState.server = await startServer(version);
             await activateVersion({
-                versionsDir,
+                config: agentStormUpdateConfig,
                 version,
             });
             log.success(`Agent Storm switched to ${version}.`);
@@ -216,7 +209,7 @@ async function switchTo(version: string) {
                 await stopServer(failedServer);
             }
             await rejectVersion({
-                versionsDir,
+                config: agentStormUpdateConfig,
                 version,
             });
             launcherState.server = await startServer(replacedServer.version);
@@ -298,6 +291,7 @@ async function restart() {
     }
 }
 
+await markReleaseRunning();
 launcherState.publicServer = await startPublicServer();
 
 (
@@ -316,7 +310,9 @@ launcherState.publicServer = await startPublicServer();
     });
 });
 
-const activeVersions = await readActiveVersions(versionsDir);
+const activeVersions = await readLocalVersionStatus({
+    config: agentStormUpdateConfig,
+});
 if (!activeVersions) {
     throw new Error(`No Agent Storm release is active in ${versionsDir}.`);
 }
@@ -330,7 +326,7 @@ try {
         `Agent Storm ${activeVersions.active} failed to start, so ${activeVersions.previous} is running instead: ${extractErrorMessage(error)}`,
     );
     await rejectVersion({
-        versionsDir,
+        config: agentStormUpdateConfig,
         version: activeVersions.active,
     });
     launcherState.server = await startServer(activeVersions.previous);
