@@ -480,6 +480,59 @@ describe('create_thread', () => {
         ]);
     });
 
+    it("starts a new worktree from the caller's own worktree as a sidebar thread", async () => {
+        const worktreeCaller: Thread = {
+            ...baseThread,
+            cwd: '/repos/example-worktree',
+        };
+        const {context, requests} = createTestContext([
+            worktreeCaller,
+            otherThread,
+        ]);
+        await runTool({
+            name: 'create_thread',
+            input: {
+                text: 'Review the translations.',
+                repoPath: worktreeCaller.cwd,
+                isInWorktree: true,
+            },
+            context: {
+                ...context,
+                listFolders() {
+                    return Promise.resolve([
+                        {
+                            ...folderInfoShape.default,
+                            path: worktreeCaller.cwd,
+                            parentRepoPath: worktreeCaller.repoPath,
+                        },
+                    ]);
+                },
+            },
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'createThread',
+                request: {
+                    repoPath: worktreeCaller.cwd,
+                    provider: baseThread.provider,
+                    customProviderId: baseThread.customProviderId,
+                    model: baseThread.model,
+                    effort: baseThread.effort,
+                    speedTier: null,
+                    isUltracodeEnabled: false,
+                    runtimeMode: baseThread.runtimeMode,
+                    text: 'Review the translations.',
+                    isInWorktree: true,
+                    isOpenWorktreeSkillUsed: false,
+                    branchName: undefined,
+                    isStartAwaited: true,
+                    parentThreadId: undefined,
+                    isSidebarThread: true,
+                },
+            },
+        ]);
+    });
+
     it("starts without ultracode even when the caller's is on", async () => {
         const {context, requests} = createTestContext([
             {
