@@ -524,7 +524,10 @@ export const VirMetricsView = defineAppElement<{
                 return html`
                     <${VirMetricsImportModal.assign({
                         sources: state.sources.filter((source) => {
-                            return metricsSourceKinds[source.kind].usesAwsCredentials;
+                            return (
+                                metricsSourceKinds[source.kind].panelKind ===
+                                MetricsPanelKind.CloudWatch
+                            );
                         }),
                     })}
                         ${listen(VirMetricsImportModal.events.close, closeModal)}
@@ -577,7 +580,7 @@ export const VirMetricsView = defineAppElement<{
                     ${listen(VirMetricsPanel.events.removeClick, async () => {
                         await removePanel({
                             panel,
-                            confirmText: `Remove the panel "${panel.title}"?`,
+                            confirmText: `Remove the chart "${panel.title}"?`,
                         });
                     })}
                 ></${VirMetricsPanel}>
@@ -592,7 +595,7 @@ export const VirMetricsView = defineAppElement<{
                     ${listen(VirMetricsTextPanel.events.removeClick, async () => {
                         await removePanel({
                             panel,
-                            confirmText: 'Remove this text panel?',
+                            confirmText: 'Remove this text?',
                         });
                     })}
                 ></${VirMetricsTextPanel}>
@@ -629,7 +632,8 @@ export const VirMetricsView = defineAppElement<{
                 ? nothing
                 : html`
                       <p class="muted">
-                          Add a Claude, OpenAI, or AWS key under Sources to have something to chart.
+                          Add a Claude or OpenAI key, or an AWS profile, under Sources to have
+                          something to chart.
                       </p>
                   `;
             if (!state.isLoaded) {
@@ -675,7 +679,7 @@ export const VirMetricsView = defineAppElement<{
             } else {
                 return html`
                     <div class="empty">
-                        <p>Add a panel to chart API key usage, or import a CloudWatch dashboard.</p>
+                        <p>Add a chart, or import a CloudWatch dashboard.</p>
                         ${addSourceHint}
                     </div>
                 `;
@@ -734,26 +738,28 @@ export const VirMetricsView = defineAppElement<{
                         ></${ViraButton}>
                     </div>
                     <div class="group">
-                        ${getEnumValues(MetricsTimeRange).map((timeRange) => {
-                            return html`
-                                <${ViraButton.assign({
-                                    text: metricsTimeRanges[timeRange].label,
-                                    buttonSize: ViraSize.Small,
-                                    buttonEmphasis:
-                                        timeRange === state.timeRange
-                                            ? ViraEmphasis.Standard
-                                            : ViraEmphasis.Subtle,
-                                })}
-                                    ${listen('click', () => {
-                                        timeRangeSetting.write(timeRange);
-                                        updateState({
-                                            timeRange,
-                                            endAt: Date.now(),
-                                        });
-                                    })}
-                                ></${ViraButton}>
-                            `;
+                        <${ViraDropdown.assign({
+                            options: getEnumValues(MetricsTimeRange).map((timeRange) => {
+                                return {
+                                    value: timeRange,
+                                    label: metricsTimeRanges[timeRange].label,
+                                };
+                            }),
+                            selected: [
+                                state.timeRange,
+                            ],
                         })}
+                            ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                                const timeRange = event.detail[0];
+                                if (check.isEnumValue(timeRange, MetricsTimeRange)) {
+                                    timeRangeSetting.write(timeRange);
+                                    updateState({
+                                        timeRange,
+                                        endAt: Date.now(),
+                                    });
+                                }
+                            })}
+                        ></${ViraDropdown}>
                         <${ViraButton.assign({
                             icon: LucideRefreshCwIcon,
                             buttonSize: ViraSize.Small,
@@ -770,7 +776,7 @@ export const VirMetricsView = defineAppElement<{
                     </div>
                     <div class="group">
                         <${ViraButton.assign({
-                            text: 'Add panel',
+                            text: 'Add chart',
                             icon: LucideChartLineIcon,
                             buttonSize: ViraSize.Small,
                             isDisabled: !dashboard,

@@ -139,9 +139,7 @@ export const VirMetricsKeyUsageFields = defineAppElement<{
             ${inputs.apiKeys.length
                 ? nothing
                 : html`
-                      <p class="muted">
-                          Add a Claude or OpenAI source under Sources to chart its keys.
-                      </p>
+                      <p class="muted">No API keys yet. They appear once the source has synced.</p>
                   `}
         `;
     },

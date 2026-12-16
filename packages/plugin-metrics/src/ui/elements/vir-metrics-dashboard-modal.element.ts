@@ -104,7 +104,7 @@ export const VirMetricsDashboardModal = defineAppElement<{
                                       ${listen('click', () => {
                                           if (
                                               globalThis.confirm(
-                                                  `Delete the dashboard "${inputs.dashboard?.name || ''}" and its panels?`,
+                                                  `Delete the dashboard "${inputs.dashboard?.name || ''}" and its charts?`,
                                               )
                                           ) {
                                               dispatch(

@@ -3,8 +3,11 @@ import {type AnyDuration, convertDuration} from 'date-vir';
 /** How far back a dashboard charts, ending now. */
 export enum MetricsTimeRange {
     LastHour = 'last-hour',
+    Last3Hours = 'last-3-hours',
     Last6Hours = 'last-6-hours',
+    Last12Hours = 'last-12-hours',
     Last24Hours = 'last-24-hours',
+    Last3Days = 'last-3-days',
     Last7Days = 'last-7-days',
     Last30Days = 'last-30-days',
     Last90Days = 'last-90-days',
@@ -12,37 +15,55 @@ export enum MetricsTimeRange {
 
 export const metricsTimeRanges = {
     [MetricsTimeRange.LastHour]: {
-        label: '1h',
+        label: '1 hour',
         duration: {
             hours: 1,
         },
     },
+    [MetricsTimeRange.Last3Hours]: {
+        label: '3 hours',
+        duration: {
+            hours: 3,
+        },
+    },
     [MetricsTimeRange.Last6Hours]: {
-        label: '6h',
+        label: '6 hours',
         duration: {
             hours: 6,
         },
     },
+    [MetricsTimeRange.Last12Hours]: {
+        label: '12 hours',
+        duration: {
+            hours: 12,
+        },
+    },
     [MetricsTimeRange.Last24Hours]: {
-        label: '24h',
+        label: '1 day',
         duration: {
             hours: 24,
         },
     },
+    [MetricsTimeRange.Last3Days]: {
+        label: '3 days',
+        duration: {
+            days: 3,
+        },
+    },
     [MetricsTimeRange.Last7Days]: {
-        label: '7d',
+        label: '1 week',
         duration: {
             days: 7,
         },
     },
     [MetricsTimeRange.Last30Days]: {
-        label: '30d',
+        label: '1 month',
         duration: {
             days: 30,
         },
     },
     [MetricsTimeRange.Last90Days]: {
-        label: '90d',
+        label: '3 months',
         duration: {
             days: 90,
         },

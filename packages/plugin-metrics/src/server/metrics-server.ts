@@ -11,8 +11,9 @@ import {
     metricsSourceKinds,
     type PanelData,
 } from '../metrics-api.js';
+import {parseCloudWatchDashboard} from '../util/cloudwatch-dashboard.js';
 import {anthropicAdminProvider} from './anthropic-admin.js';
-import {parseCloudWatchDashboard} from './cloudwatch-dashboard.js';
+import {readAwsProfiles} from './aws-profiles.js';
 import {
     readCloudWatchPanelData,
     testCloudWatchConnection,
@@ -82,7 +83,7 @@ function toPublicSource(
         kind: source.kind,
         label: source.label,
         secretHint: source.secret.slice(-4),
-        accessKeyId: source.accessKeyId,
+        awsProfile: source.awsProfile,
         region: source.region,
         syncedAt: syncState?.syncedAt,
         dataRefreshedAt: syncState?.dataRefreshedAt,
@@ -209,7 +210,7 @@ export default definePluginServer({
                     sources: await listSources(),
                 };
             },
-            async saveSource({id, kind, label, secret, accessKeyId, region}) {
+            async saveSource({id, kind, label, secret, awsProfile, region}) {
                 const existing = id ? await readSource(id) : undefined;
                 if (existing && existing.kind !== kind) {
                     throw new Error(`Source '${existing.label}' can't change what kind it is.`);
@@ -218,11 +219,13 @@ export default definePluginServer({
                     id: existing?.id || createCuid2(),
                     kind,
                     label: label.trim() || metricsSourceKinds[kind].label,
-                    secret: assertWrap.isTruthy(
-                        secret?.trim() || existing?.secret,
-                        `A new source needs its ${metricsSourceKinds[kind].secretLabel}.`,
-                    ),
-                    accessKeyId: accessKeyId?.trim() || undefined,
+                    secret: metricsSourceKinds[kind].secretLabel
+                        ? assertWrap.isTruthy(
+                              secret?.trim() || existing?.secret,
+                              `A new source needs its ${metricsSourceKinds[kind].secretLabel}.`,
+                          )
+                        : '',
+                    awsProfile: awsProfile?.trim() || undefined,
                     region: region?.trim() || undefined,
                 };
                 await sourceKindHandlers[kind].testConnection(source);
@@ -262,6 +265,11 @@ export default definePluginServer({
                 await sync.startSync(sourceId).recent;
                 return {
                     source: toPublicSource(source, await store.readSyncState(sourceId)),
+                };
+            },
+            async readAwsProfiles() {
+                return {
+                    awsProfiles: await readAwsProfiles(),
                 };
             },
             async readApiKeys() {

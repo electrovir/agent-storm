@@ -10,7 +10,7 @@ export enum MetricsPanelKind {
     Text = 'text',
 }
 
-/** A service metrics come from, reached with a credential the user pasted in. */
+/** A service metrics come from, reached with a pasted secret or a local AWS profile. */
 export enum MetricsSourceKind {
     AnthropicAdmin = 'anthropic-admin',
     OpenAiAdmin = 'openai-admin',
@@ -23,7 +23,6 @@ export const metricsSourceKinds = {
         secretLabel: 'Admin API key',
         help: 'An Admin API key from the Claude Console, starting with sk-ant-admin. It reads the usage and cost of every API key in the organization.',
         panelKind: MetricsPanelKind.KeyUsage,
-        usesAwsCredentials: false,
         isSynced: true,
     },
     [MetricsSourceKind.OpenAiAdmin]: {
@@ -31,15 +30,13 @@ export const metricsSourceKinds = {
         secretLabel: 'Admin API key',
         help: "An admin key from the OpenAI platform's organization settings. It reads the usage and cost of every API key in the organization.",
         panelKind: MetricsPanelKind.KeyUsage,
-        usesAwsCredentials: false,
         isSynced: true,
     },
     [MetricsSourceKind.CloudWatch]: {
         label: 'AWS CloudWatch',
-        secretLabel: 'Secret access key',
-        help: 'An IAM access key allowed cloudwatch:GetMetricData.',
+        secretLabel: undefined,
+        help: 'A profile from your AWS config whose credentials are allowed cloudwatch:GetMetricData.',
         panelKind: MetricsPanelKind.CloudWatch,
-        usesAwsCredentials: true,
         isSynced: false,
     },
 } as const satisfies Readonly<
@@ -47,13 +44,12 @@ export const metricsSourceKinds = {
         MetricsSourceKind,
         Readonly<{
             label: string;
-            secretLabel: string;
-            /** Where to get the secret, and what it needs to be allowed. */
+            /** Unset for a source that reads an AWS profile and region instead of a secret. */
+            secretLabel: string | undefined;
+            /** Where to get the credential, and what it needs to be allowed. */
             help: string;
             /** The panels that chart this source. */
             panelKind: MetricsPanelKind;
-            /** The source also needs an access key id and a region beside its secret. */
-            usesAwsCredentials: boolean;
             /** Its data is copied in on a schedule instead of read live, so it can be synced now. */
             isSynced: boolean;
         }>
@@ -102,7 +98,8 @@ export const metricsSourceShape = defineShape({
     label: '',
     /** The end of the saved secret, so the user can tell which one is saved. */
     secretHint: '',
-    accessKeyId: nullableShape(''),
+    /** The name of a profile in the server user's AWS config. */
+    awsProfile: nullableShape(''),
     region: nullableShape(''),
     /** Epoch milliseconds of the latest successful sync. Unset for sources that don't sync. */
     syncedAt: nullableShape(0),
@@ -434,10 +431,20 @@ export const metricsApi = definePluginApi({
                 label: '',
                 /** Unset to keep the saved secret. Required for a new source. */
                 secret: nullableShape(''),
-                accessKeyId: nullableShape(''),
+                awsProfile: nullableShape(''),
                 region: nullableShape(''),
             }),
             responseShape: sourceResponseShape,
+        },
+        /** The profile names in the server user's AWS config and credentials files. */
+        readAwsProfiles: {
+            isAdminOnly: true,
+            requestShape: defineShape({}),
+            responseShape: defineShape({
+                awsProfiles: [
+                    '',
+                ],
+            }),
         },
         /** Also deletes everything synced from the source. */
         removeSource: {

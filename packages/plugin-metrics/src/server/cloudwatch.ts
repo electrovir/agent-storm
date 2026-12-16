@@ -7,12 +7,7 @@ import {
     ScanBy,
 } from '@aws-sdk/client-cloudwatch';
 import {convertDuration, createUtcFullDate, toJsDate} from 'date-vir';
-import {
-    type CloudWatchQuery,
-    CloudWatchQueryKind,
-    metricsSourceKinds,
-    MetricValueFormat,
-} from '../metrics-api.js';
+import {type CloudWatchQuery, CloudWatchQueryKind, MetricValueFormat} from '../metrics-api.js';
 import {selectPeriodSeconds} from '../util/metrics-time.js';
 import {type StoredSource} from './metrics-storage.js';
 import {readPages} from './read-pages.js';
@@ -26,19 +21,12 @@ export function toCloudWatchAccess({
     region: string | null | undefined;
 }>) {
     const accessRegion = region || source.region;
-    if (
-        !metricsSourceKinds[source.kind].usesAwsCredentials ||
-        !source.accessKeyId ||
-        !accessRegion
-    ) {
-        throw new Error(`Source '${source.label}' has no AWS access key and region.`);
+    if (!source.awsProfile || !accessRegion) {
+        throw new Error(`Source '${source.label}' has no AWS profile and region.`);
     }
     return {
         region: accessRegion,
-        credentials: {
-            accessKeyId: source.accessKeyId,
-            secretAccessKey: source.secret,
-        },
+        profile: source.awsProfile,
     };
 }
 
@@ -206,7 +194,7 @@ export async function readCloudWatchPanelData({
             .flatMap((query) => {
                 const labelGroups = getObjectTypedEntries(
                     groupArrayBy(
-                        resultsById.get(query.id) ?? [],
+                        resultsById.get(query.id) || [],
                         (result) => result.Label || query.id,
                     ),
                 );

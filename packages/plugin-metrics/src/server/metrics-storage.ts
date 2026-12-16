@@ -16,7 +16,7 @@ const storedSourceShape = defineShape({
     kind: enumShape(MetricsSourceKind),
     label: '',
     secret: '',
-    accessKeyId: nullableShape(''),
+    awsProfile: nullableShape(''),
     region: nullableShape(''),
 });
 

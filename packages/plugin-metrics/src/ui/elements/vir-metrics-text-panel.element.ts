@@ -114,7 +114,7 @@ export const VirMetricsTextPanel = defineAppElement<{
                 buttonEmphasis: ViraEmphasis.Subtle,
                 color: ViraColorVariant.Neutral,
             })}
-                ${tooltip('Remove panel')}
+                ${tooltip('Remove text')}
                 ${listen('click', () => {
                     dispatch(
                         new events.removeClick({

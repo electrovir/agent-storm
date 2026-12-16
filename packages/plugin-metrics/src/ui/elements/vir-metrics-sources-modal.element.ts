@@ -1,9 +1,9 @@
 import {type PluginCallRequest} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
+import {extractErrorMessage, getEnumValues, getObjectTypedEntries} from '@augment-vir/common';
 import {createFullDateInUserTimezone} from 'date-vir';
-import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     LucidePencilIcon,
     LucidePlusIcon,
@@ -27,13 +27,14 @@ import {
     MetricsSourceKind,
     metricsSourceKinds,
 } from '../../metrics-api.js';
+import {awsRegions} from '../../util/aws-regions.js';
 import {metricsClient} from '../../util/metrics-client.js';
 
 enum SourceField {
     Kind = 'kind',
     Label = 'label',
     Secret = 'secret',
-    AccessKeyId = 'access-key-id',
+    AwsProfile = 'aws-profile',
     Region = 'region',
 }
 
@@ -74,7 +75,16 @@ export const VirMetricsSourcesModal = defineAppElement<{
             saveError: undefined as string | undefined,
             syncingIds: [] as ReadonlyArray<string>,
             listError: undefined as string | undefined,
+            awsProfiles: asyncProp({
+                defaultParams: undefined,
+                async updateCallback() {
+                    return (await metricsClient.call('readAwsProfiles', {})).awsProfiles;
+                },
+            }),
         };
+    },
+    init({state}) {
+        state.awsProfiles.forceUpdate();
     },
     styles: css`
         .body {
@@ -139,7 +149,7 @@ export const VirMetricsSourcesModal = defineAppElement<{
                     : html`
                           <p class="muted">
                               Add a Claude or OpenAI admin key to chart each API key's usage, or an
-                              AWS access key to chart CloudWatch metrics.
+                              AWS profile to chart CloudWatch metrics.
                           </p>
                       `}
                 ${inputs.sources.map((source) => {
@@ -149,7 +159,8 @@ export const VirMetricsSourcesModal = defineAppElement<{
                             <div class="source-text">
                                 <span>${source.label}</span>
                                 <span class="muted">
-                                    ${metricsSourceKinds[source.kind].label} · …${source.secretHint}
+                                    ${metricsSourceKinds[source.kind].label} ·
+                                    ${source.awsProfile || `…${source.secretHint}`}
                                 </span>
                                 ${renderSourceStatus(source)}
                             </div>
@@ -207,7 +218,7 @@ export const VirMetricsSourcesModal = defineAppElement<{
                                             kind: source.kind,
                                             label: source.label,
                                             secret: '',
-                                            accessKeyId: source.accessKeyId || '',
+                                            awsProfile: source.awsProfile || '',
                                             region: source.region || '',
                                         },
                                         saveError: undefined,
@@ -268,7 +279,7 @@ export const VirMetricsSourcesModal = defineAppElement<{
                                     label: metricsSourceKinds[MetricsSourceKind.AnthropicAdmin]
                                         .label,
                                     secret: '',
-                                    accessKeyId: '',
+                                    awsProfile: '',
                                     region: '',
                                 },
                                 saveError: undefined,
@@ -289,9 +300,9 @@ export const VirMetricsSourcesModal = defineAppElement<{
             const kindConfig = metricsSourceKinds[draft.kind];
             const isReady =
                 draft.label.trim() !== '' &&
-                (!!draft.id || !!draft.secret?.trim()) &&
-                (!kindConfig.usesAwsCredentials ||
-                    (!!draft.accessKeyId?.trim() && !!draft.region?.trim()));
+                (kindConfig.secretLabel
+                    ? !!draft.id || !!draft.secret?.trim()
+                    : !!draft.awsProfile && !!draft.region?.trim());
 
             function updateDraft(changes: Readonly<Partial<SourceDraft>>) {
                 updateState({
@@ -316,12 +327,12 @@ export const VirMetricsSourcesModal = defineAppElement<{
                         kind: draft.kind,
                         label: draft.label.trim(),
                         secret: draft.secret?.trim() || undefined,
-                        accessKeyId: kindConfig.usesAwsCredentials
-                            ? draft.accessKeyId?.trim() || undefined
-                            : undefined,
-                        region: kindConfig.usesAwsCredentials
-                            ? draft.region?.trim() || undefined
-                            : undefined,
+                        awsProfile: kindConfig.secretLabel
+                            ? undefined
+                            : draft.awsProfile || undefined,
+                        region: kindConfig.secretLabel
+                            ? undefined
+                            : draft.region?.trim() || undefined,
                     });
                     updateState({
                         draft: undefined,
@@ -360,21 +371,56 @@ export const VirMetricsSourcesModal = defineAppElement<{
                     value: draft.secret || '',
                     placeholder: draft.id ? 'Leave empty to keep the saved one' : undefined,
                     isRequired: !draft.id,
+                    isHidden: !kindConfig.secretLabel,
                 },
-                [SourceField.AccessKeyId]: {
-                    type: ViraFormFieldType.Text,
-                    label: 'Access key ID',
-                    value: draft.accessKeyId || '',
+                [SourceField.AwsProfile]: {
+                    type: ViraFormFieldType.Select,
+                    label: 'AWS profile',
+                    value: draft.awsProfile || undefined,
+                    options: (state.awsProfiles.lastResolvedValue || []).map((awsProfile) => {
+                        return {
+                            value: awsProfile,
+                            label: awsProfile,
+                        };
+                    }),
+                    placeholder:
+                        state.awsProfiles.value instanceof Error
+                            ? extractErrorMessage(state.awsProfiles.value)
+                            : state.awsProfiles.lastResolvedValue?.length === 0
+                              ? 'No profiles in your AWS config'
+                              : undefined,
+                    isSearchable: true,
                     isRequired: true,
-                    isHidden: !kindConfig.usesAwsCredentials,
+                    isHidden: !!kindConfig.secretLabel,
                 },
                 [SourceField.Region]: {
-                    type: ViraFormFieldType.Text,
+                    type: ViraFormFieldType.Select,
                     label: 'Region',
-                    value: draft.region || '',
-                    placeholder: 'us-east-1',
+                    value: draft.region || undefined,
+                    options: [
+                        ...(draft.region && !(draft.region in awsRegions)
+                            ? [
+                                  {
+                                      value: draft.region,
+                                      label: draft.region,
+                                  },
+                              ]
+                            : []),
+                        ...getObjectTypedEntries(awsRegions).map(
+                            ([
+                                region,
+                                name,
+                            ]) => {
+                                return {
+                                    value: region,
+                                    label: `${region} · ${name}`,
+                                };
+                            },
+                        ),
+                    ],
+                    isSearchable: true,
                     isRequired: true,
-                    isHidden: !kindConfig.usesAwsCredentials,
+                    isHidden: !!kindConfig.secretLabel,
                 },
             };
             const fieldHandlers: Readonly<
@@ -406,10 +452,10 @@ export const VirMetricsSourcesModal = defineAppElement<{
                         });
                     }
                 },
-                [SourceField.AccessKeyId](value) {
+                [SourceField.AwsProfile](value) {
                     if (check.isString(value)) {
                         updateDraft({
-                            accessKeyId: value,
+                            awsProfile: value,
                         });
                     }
                 },

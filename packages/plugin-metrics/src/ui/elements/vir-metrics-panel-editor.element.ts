@@ -1,7 +1,7 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {createCuid2, getEnumValues} from '@augment-vir/common';
-import {css, defineElementEvent, html, type HtmlInterpolation, listen} from 'element-vir';
+import {css, defineElementEvent, html, type HtmlInterpolation, listen, repeat} from 'element-vir';
 import {
     ViraButton,
     ViraColorVariant,
@@ -10,7 +10,6 @@ import {
     type ViraFormField,
     ViraFormFieldType,
     ViraModal,
-    viraThemeByKeys,
 } from 'vira';
 import {
     type ApiKey,
@@ -20,17 +19,26 @@ import {
     MetricsPanelKind,
     type MetricsSource,
     metricsSourceKinds,
+    type PanelDisplay,
     type PanelLayout,
     PanelView,
     SeriesSummary,
 } from '../../metrics-api.js';
+import {VirMetricsCloudWatchFields} from './vir-metrics-cloudwatch-fields.element.js';
 import {VirMetricsKeyUsageFields} from './vir-metrics-key-usage-fields.element.js';
 
 enum PanelField {
     Title = 'title',
+    Source = 'source',
 }
 
 type PanelKindEditor<Panel extends DataPanel> = Readonly<{
+    createDraft: (
+        params: Readonly<{
+            layout: Readonly<PanelLayout>;
+            sourceId: string;
+        }>,
+    ) => Panel;
     isReady: (draft: Readonly<Panel>) => boolean;
     render: (
         params: Readonly<{
@@ -43,8 +51,30 @@ type PanelKindEditor<Panel extends DataPanel> = Readonly<{
     ) => HtmlInterpolation;
 }>;
 
+const defaultDisplay: PanelDisplay = {
+    view: PanelView.TimeSeries,
+    isStacked: false,
+    legendPosition: LegendPosition.Bottom,
+    leftAxis: {},
+    rightAxis: {},
+    thresholds: [],
+    timeMarkers: [],
+    summaries: getEnumValues(SeriesSummary),
+};
+
 const panelKindEditors = {
     [MetricsPanelKind.KeyUsage]: {
+        createDraft({layout}) {
+            return {
+                kind: MetricsPanelKind.KeyUsage,
+                id: '',
+                title: '',
+                layout,
+                display: defaultDisplay,
+                keys: [],
+                measure: KeyUsageMeasure.Tokens,
+            };
+        },
         isReady(draft) {
             return draft.keys.length > 0;
         },
@@ -63,15 +93,45 @@ const panelKindEditors = {
         },
     },
     [MetricsPanelKind.CloudWatch]: {
-        isReady() {
-            return true;
+        createDraft({layout, sourceId}) {
+            return {
+                kind: MetricsPanelKind.CloudWatch,
+                id: '',
+                title: '',
+                layout,
+                display: defaultDisplay,
+                sourceId,
+                region: undefined,
+                isPeriodWholeRange: false,
+                queries: [],
+            };
         },
-        render() {
-            return html`
-                <p class="muted">
-                    Its metrics come from the CloudWatch dashboard it was imported from.
-                </p>
-            `;
+        isReady(draft) {
+            return draft.queries.length > 0;
+        },
+        render({draft, sources, onChange}) {
+            /**
+             * Keyed by source so a source change remounts the element, dropping its pasted graph
+             * text.
+             */
+            return repeat(
+                [
+                    draft.sourceId,
+                ],
+                (sourceId) => sourceId,
+                () => {
+                    return html`
+                        <${VirMetricsCloudWatchFields.assign({
+                            draft,
+                            sources,
+                        })}
+                            ${listen(VirMetricsCloudWatchFields.events.draftChange, (event) => {
+                                onChange(event.detail);
+                            })}
+                        ></${VirMetricsCloudWatchFields}>
+                    `;
+                },
+            );
         },
     },
 } satisfies {
@@ -90,30 +150,25 @@ function getPanelKindEditor(kind: DataPanel['kind']) {
     return panelKindEditors[kind] satisfies PanelKindEditor<any> as PanelKindEditor<DataPanel>;
 }
 
-function createKeyUsageDraft(layout: Readonly<PanelLayout>): DataPanel {
-    return {
-        kind: MetricsPanelKind.KeyUsage,
-        id: '',
-        title: '',
+function createDraft({
+    source,
+    layout,
+}: Readonly<{
+    /** Undefined while there are no sources. */
+    source: Readonly<MetricsSource> | undefined;
+    layout: Readonly<PanelLayout>;
+}>) {
+    return getPanelKindEditor(
+        source ? metricsSourceKinds[source.kind].panelKind : MetricsPanelKind.KeyUsage,
+    ).createDraft({
         layout,
-        display: {
-            view: PanelView.TimeSeries,
-            isStacked: false,
-            legendPosition: LegendPosition.Bottom,
-            leftAxis: {},
-            rightAxis: {},
-            thresholds: [],
-            timeMarkers: [],
-            summaries: getEnumValues(SeriesSummary),
-        },
-        keys: [],
-        measure: KeyUsageMeasure.Tokens,
-    };
+        sourceId: source?.id || '',
+    });
 }
 
-/** Adds a key-usage panel to a dashboard, or edits a panel. */
+/** Adds a chart of one source to a dashboard, or edits a chart. */
 export const VirMetricsPanelEditor = defineAppElement<{
-    /** Undefined to add a key-usage panel. */
+    /** Undefined to add a chart. */
     panel: Readonly<DataPanel> | undefined;
     /** Where an added panel goes. */
     newPanelLayout: Readonly<PanelLayout>;
@@ -128,7 +183,14 @@ export const VirMetricsPanelEditor = defineAppElement<{
     state({inputs}) {
         return {
             panelTitle: inputs.panel?.title || '',
-            draft: inputs.panel || createKeyUsageDraft(inputs.newPanelLayout),
+            /** The source a chart being added charts. Empty while editing. */
+            sourceId: inputs.panel ? '' : inputs.sources[0]?.id || '',
+            draft:
+                inputs.panel ||
+                createDraft({
+                    source: inputs.sources[0],
+                    layout: inputs.newPanelLayout,
+                }),
         };
     },
     styles: css`
@@ -145,12 +207,6 @@ export const VirMetricsPanelEditor = defineAppElement<{
             display: flex;
             justify-content: flex-end;
             gap: 8px;
-        }
-
-        .muted {
-            margin: 0;
-            font-size: 12px;
-            color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
@@ -186,12 +242,42 @@ export const VirMetricsPanelEditor = defineAppElement<{
                 value: state.panelTitle,
                 isRequired: true,
             },
+            [PanelField.Source]: {
+                type: ViraFormFieldType.Select,
+                label: 'Source',
+                value: state.sourceId,
+                options: inputs.sources.map((source) => {
+                    return {
+                        value: source.id,
+                        label: source.label,
+                    };
+                }),
+                placeholder: 'Add a source under Sources first',
+                isRequired: true,
+                isHidden: !!inputs.panel,
+            },
+        };
+        const fieldHandlers: Readonly<Record<PanelField, (value: string) => void>> = {
+            [PanelField.Title](value) {
+                updateState({
+                    panelTitle: value,
+                });
+            },
+            [PanelField.Source](value) {
+                updateState({
+                    sourceId: value,
+                    draft: createDraft({
+                        source: inputs.sources.find((source) => source.id === value),
+                        layout: inputs.newPanelLayout,
+                    }),
+                });
+            },
         };
 
         return html`
             <${ViraModal.assign({
                 open: true,
-                modalTitle: inputs.panel ? 'Edit panel' : 'Add panel',
+                modalTitle: inputs.panel ? 'Edit chart' : 'Add chart',
             })}
                 ${listen(ViraModal.events.modalClose, close)}
             >
@@ -200,10 +286,11 @@ export const VirMetricsPanelEditor = defineAppElement<{
                         fields,
                     })}
                         ${listen(ViraForm.events.valueChange, (event) => {
-                            if (check.isString(event.detail.value)) {
-                                updateState({
-                                    panelTitle: event.detail.value,
-                                });
+                            if (
+                                check.isEnumValue(event.detail.key, PanelField) &&
+                                check.isString(event.detail.value)
+                            ) {
+                                fieldHandlers[event.detail.key](event.detail.value);
                             }
                         })}
                     ></${ViraForm}>
@@ -212,10 +299,14 @@ export const VirMetricsPanelEditor = defineAppElement<{
                         sources: inputs.sources.filter((source) => {
                             return metricsSourceKinds[source.kind].panelKind === state.draft.kind;
                         }),
-                        apiKeys: inputs.apiKeys,
+                        apiKeys: inputs.apiKeys.filter((apiKey) => {
+                            return !state.sourceId || apiKey.sourceId === state.sourceId;
+                        }),
                         onChange(draft) {
                             updateState({
                                 draft,
+                                /** A pasted CloudWatch graph brings its own title. */
+                                panelTitle: state.panelTitle || draft.title,
                             });
                         },
                     })}

@@ -129,7 +129,7 @@ export const VirMetricsImportModal = defineAppElement<{
                         label: source.label,
                     };
                 }),
-                isHidden: inputs.sources.length < 2,
+                isRequired: true,
             },
             [ImportField.Json]: {
                 type: ViraFormFieldType.TextArea,

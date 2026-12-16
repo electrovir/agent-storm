@@ -231,7 +231,7 @@ export const VirMetricsPanel = defineAppElement<{
                     buttonEmphasis: ViraEmphasis.Subtle,
                     color: ViraColorVariant.Neutral,
                 })}
-                    ${tooltip('Edit panel')}
+                    ${tooltip('Edit chart')}
                     ${listen('click', () => {
                         dispatch(
                             new events.editClick({
@@ -246,7 +246,7 @@ export const VirMetricsPanel = defineAppElement<{
                     buttonEmphasis: ViraEmphasis.Subtle,
                     color: ViraColorVariant.Neutral,
                 })}
-                    ${tooltip('Remove panel')}
+                    ${tooltip('Remove chart')}
                     ${listen('click', () => {
                         dispatch(
                             new events.removeClick({

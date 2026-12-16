@@ -1,4 +1,4 @@
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {omitObjectKeys} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
@@ -13,7 +13,7 @@ import {
     PanelView,
     SeriesSummary,
 } from '../metrics-api.js';
-import {parseCloudWatchDashboard} from './cloudwatch-dashboard.js';
+import {parseCloudWatchDashboard, parseCloudWatchGraph} from './cloudwatch-dashboard.js';
 
 const dashboardBody = {
     widgets: [
@@ -507,6 +507,60 @@ describe(parseCloudWatchDashboard.name, () => {
             },
             {
                 matchMessage: "isn't valid JSON",
+            },
+        );
+    });
+});
+
+describe(parseCloudWatchGraph.name, () => {
+    it('converts a graph the same way a dashboard import converts its widget', () => {
+        const graph = parseCloudWatchGraph({
+            json: JSON.stringify(assertWrap.isDefined(dashboardBody.widgets[0]).properties),
+            layout: {
+                x: 12,
+                y: 0,
+                width: 12,
+                height: 6,
+            },
+            sourceId: 'source-1',
+            sourceRegion: 'us-east-1',
+        });
+        const imported = parseFixture(JSON.stringify(dashboardBody)).dashboard.panels.find(
+            (panel): panel is CloudWatchPanel => {
+                return (
+                    panel.kind === MetricsPanelKind.CloudWatch && panel.title === 'Lambda errors'
+                );
+            },
+        );
+        assert.deepEquals(
+            {
+                ...graph.panel,
+                /** Panel ids are random. */
+                id: '',
+            },
+            {
+                ...assertWrap.isDefined(imported),
+                id: '',
+            },
+        );
+    });
+    it('rejects JSON that is not a metric graph', () => {
+        assert.throws(
+            () => {
+                parseCloudWatchGraph({
+                    json: '{"markdown": "# Notes"}',
+                    layout: {
+                        x: 0,
+                        y: 0,
+                        width: 6,
+                        height: 6,
+                    },
+                    sourceId: 'source-1',
+                    sourceRegion: 'us-east-1',
+                });
+            },
+            {
+                matchMessage: "isn't a metric graph's source",
             },
         );
     });

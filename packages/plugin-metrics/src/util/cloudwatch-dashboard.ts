@@ -27,8 +27,8 @@ import {
     SeriesSummary,
     type TextPanel,
 } from '../metrics-api.js';
-import {getFreeQueryId} from '../util/cloudwatch-query.js';
-import {findOpenLayout} from '../util/dashboard-layout.js';
+import {getFreeQueryId} from './cloudwatch-query.js';
+import {findOpenLayout} from './dashboard-layout.js';
 
 /** What `aws cloudwatch get-dashboard` prints, which holds the dashboard's source as a string. */
 const getDashboardOutputShape = defineShape({
@@ -228,11 +228,11 @@ function toAnnotations({
                           label: start.label || undefined,
                           color: start.color || undefined,
                           shade:
-                              findByCloudWatchName(direction.shadeNames, start.fill) ??
+                              findByCloudWatchName(direction.shadeNames, start.fill) ||
                               AnnotationShade.None,
                       },
                       axis:
-                          findByCloudWatchName(cloudWatchAxisNames, start.yAxis) ?? ChartAxis.Left,
+                          findByCloudWatchName(cloudWatchAxisNames, start.yAxis) || ChartAxis.Left,
                   },
               ];
     });
@@ -258,10 +258,10 @@ function toAxisDisplay(
 function toDisplay(properties: Readonly<MetricWidgetProperties>) {
     return {
         /** CloudWatch's own defaults for a metric widget. */
-        view: findByCloudWatchName(cloudWatchViewNames, properties.view) ?? PanelView.TimeSeries,
+        view: findByCloudWatchName(cloudWatchViewNames, properties.view) || PanelView.TimeSeries,
         isStacked: properties.stacked ?? false,
         legendPosition:
-            findByCloudWatchName(cloudWatchLegendNames, properties.legend?.position) ??
+            findByCloudWatchName(cloudWatchLegendNames, properties.legend?.position) ||
             LegendPosition.Bottom,
         leftAxis: toAxisDisplay(properties.yAxis?.left),
         rightAxis: toAxisDisplay(properties.yAxis?.right),
@@ -353,7 +353,7 @@ function toQuery({
     const base = {
         label: entry.options.label || undefined,
         color: entry.options.color || undefined,
-        axis: findByCloudWatchName(cloudWatchAxisNames, entry.options.yAxis) ?? ChartAxis.Left,
+        axis: findByCloudWatchName(cloudWatchAxisNames, entry.options.yAxis) || ChartAxis.Left,
         isVisible: entry.options.visible !== false,
     };
     if (entry.options.expression) {
@@ -426,7 +426,9 @@ function toCloudWatchPanel({
     layout,
     sourceId,
     sourceRegion,
-}: Parameters<WidgetConverter>[0]): ReturnType<WidgetConverter> {
+}: Parameters<WidgetConverter>[0]): ReturnType<WidgetConverter> & {
+    panel: CloudWatchPanel | undefined;
+} {
     if (!checkValidShape(properties, metricWidgetPropertiesShape)) {
         return {
             panel: undefined,
@@ -575,17 +577,55 @@ function toLayout({
           };
 }
 
-function parseDashboardJson(json: string): unknown {
+function parseJson({
+    json,
+    whereToCopy,
+}: Readonly<{
+    json: string;
+    whereToCopy: string;
+}>): unknown {
     try {
         return JSON.parse(json);
     } catch (error) {
-        throw new Error(
-            "This isn't valid JSON. Copy all of the dashboard's source from Actions, then View/edit source.",
-            {
-                cause: error,
-            },
-        );
+        throw new Error(`This isn't valid JSON. Copy all of ${whereToCopy}.`, {
+            cause: error,
+        });
     }
+}
+
+const dashboardSourceLocation = "the dashboard's source from Actions, then View/edit source";
+
+/**
+ * Converts the source of one CloudWatch metric graph, from the Source tab of the graph's editor in
+ * the CloudWatch console, into a chart.
+ */
+export function parseCloudWatchGraph({
+    json,
+    layout,
+    sourceId,
+    sourceRegion,
+}: Readonly<{
+    json: string;
+    layout: Readonly<PanelLayout>;
+    sourceId: string;
+    sourceRegion: string;
+}>) {
+    const converted = toCloudWatchPanel({
+        properties: parseJson({
+            json,
+            whereToCopy: "the Source tab of the graph's editor",
+        }),
+        layout,
+        sourceId,
+        sourceRegion,
+    });
+    return {
+        panel: assertWrap.isDefined(
+            converted.panel,
+            "This JSON isn't a metric graph's source, which lists the graph's metrics.",
+        ),
+        skippedMetricCount: converted.skippedMetricCount,
+    };
 }
 
 /**
@@ -604,11 +644,19 @@ export function parseCloudWatchDashboard({
     sourceId: string;
     sourceRegion: string;
 }>) {
-    const parsed = parseDashboardJson(json);
+    const parsed = parseJson({
+        json,
+        whereToCopy: dashboardSourceLocation,
+    });
     const getDashboardOutput = checkValidShape(parsed, getDashboardOutputShape)
         ? parsed
         : undefined;
-    const body = getDashboardOutput ? parseDashboardJson(getDashboardOutput.DashboardBody) : parsed;
+    const body = getDashboardOutput
+        ? parseJson({
+              json: getDashboardOutput.DashboardBody,
+              whereToCopy: dashboardSourceLocation,
+          })
+        : parsed;
     if (!checkValidShape(body, dashboardBodyShape)) {
         throw new Error(
             "This JSON isn't a CloudWatch dashboard's source, which lists its widgets.",
