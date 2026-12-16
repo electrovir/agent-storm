@@ -32,6 +32,7 @@ async function loadYaml() {
 const languageLoaders: Readonly<Record<string, () => Promise<LanguageSupport>>> = {
     '.cjs': loadJavaScript,
     '.css': loadCss,
+    '.cts': loadTypeScript,
     '.htm': loadHtml,
     '.html': loadHtml,
     '.js': loadJavaScript,
