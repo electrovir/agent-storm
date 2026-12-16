@@ -9,7 +9,7 @@ import {
     type TabState,
 } from '@agent-storm/common';
 import {assertWrap} from '@augment-vir/assert';
-import {getEnumValues, type PartialWithUndefined} from '@augment-vir/common';
+import {getEnumValues, type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 import {type HtmlInterpolation, type ObservableBase} from 'element-vir';
 import {defineShape, type Shape} from 'object-shape-tester';
 import {type ViraIconSvg, type ViraMenuItemEntry, type ViraThemeClient} from 'vira';
@@ -193,8 +193,8 @@ export function createSettingsTarget<Details>({
  */
 export type PriorityReasonSource = Readonly<{
     /**
-     * Why the thread whose title, folder name, and branch are `names` is a priority, as sentences
-     * for its flag's tooltip. Empty when it isn't one.
+     * Why the thread whose title, folder name, branch, and PR title are `names` is a priority, as
+     * sentences for its flag's tooltip. Empty when it isn't one.
      */
     findReasons(
         params: Readonly<{
@@ -295,14 +295,14 @@ export type AppContext = Readonly<{
      * settings, like `readPluginSettings`.
      */
     readShortcuts(
-        action: Readonly<Pick<ShortcutAction, 'id' | 'defaults'>>,
+        action: Readonly<SelectFrom<ShortcutAction, {id: true; defaults: true}>>,
     ): ReadonlyArray<KeyboardShortcut>;
 }>;
 
 /** The parts of the context that are the same objects for the app's whole life. */
-export type AppServices = Pick<
+export type AppServices = SelectFrom<
     AppContext,
-    'folderData' | 'paneRestarts' | 'uiLayout' | 'themeClient'
+    {folderData: true; paneRestarts: true; uiLayout: true; themeClient: true}
 >;
 
 /** An activity's part of the route: the path segments after its id. */
@@ -419,8 +419,8 @@ export type AnyActivityDefinition = ActivityDefinition<any>;
  * URL redirects.
  */
 export function isActivityEnabled(
-    context: Pick<AppContext, 'uiLayout'>,
-    activity: Pick<AnyActivityDefinition, 'id' | 'isEnabledByDefault'>,
+    context: SelectFrom<AppContext, {uiLayout: true}>,
+    activity: SelectFrom<AnyActivityDefinition, {id: true; isEnabledByDefault: true}>,
 ) {
     return (
         context.uiLayout.value.layout?.enabledActivities[activity.id] ?? activity.isEnabledByDefault
@@ -523,7 +523,7 @@ export type AnyPaneGroupExtension = PaneGroupExtension<any, any>;
 
 /** The pane group's state for `extension`. */
 export function findExtensionRun<Run extends ObservableBase>(
-    {extensionRuns}: Readonly<Pick<PaneGroupView, 'extensionRuns'>>,
+    {extensionRuns}: Readonly<SelectFrom<PaneGroupView, {extensionRuns: true}>>,
     extension: PaneGroupExtension<any, Run>,
 ) {
     return assertWrap.isDefined(extensionRuns[extension.id]) satisfies ObservableBase as Run;
@@ -531,7 +531,7 @@ export function findExtensionRun<Run extends ObservableBase>(
 
 /** What the pane group's parent passed `extension`, if anything. */
 export function findExtensionInputs<Inputs>(
-    {extensionInputs}: Readonly<Pick<PaneGroupView, 'extensionInputs'>>,
+    {extensionInputs}: Readonly<SelectFrom<PaneGroupView, {extensionInputs: true}>>,
     extension: PaneGroupExtension<Inputs, any>,
 ) {
     return extensionInputs[extension.id] satisfies unknown as Inputs | undefined;
@@ -610,7 +610,7 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
          * has none.
          */
         defaultPlacement(
-            params: Readonly<Pick<PaneGroupView, 'extensionInputs'>>,
+            params: Readonly<SelectFrom<PaneGroupView, {extensionInputs: true}>>,
         ): DefaultTabPlacement | undefined;
         /**
          * Replaces the tab's `icon`, such as with the tab's own status. The tab strip doesn't

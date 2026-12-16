@@ -196,11 +196,18 @@ describe(tracePerfPromise.name, () => {
 });
 
 describe(traceSyncPerfSpan.name, () => {
-    it('returns results and records failures synchronously', () => {
+    it('forwards arguments, returns results, and records failures synchronously', () => {
+        const response = {
+            label: 'result',
+        };
+        function readResponse(label: string, input: Readonly<typeof response>) {
+            assert.strictEquals(label, input.label);
+            return input;
+        }
         const trace = startPerfTrace(() => {
             assert.strictEquals(
-                traceSyncPerfSpan('success', () => 'result'),
-                'result',
+                traceSyncPerfSpan('success', readResponse, 'result', response),
+                response,
             );
             assert.throws(
                 () => {

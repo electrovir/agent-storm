@@ -22,15 +22,25 @@ type PerfTimingEntry = {
     hasBeenRead: boolean;
 };
 
+type PerfCategorySnapshot = Readonly<{
+    timings: ReadonlyArray<Readonly<PerfTiming>>;
+    count: number;
+}>;
+
+const emptySnapshot: PerfCategorySnapshot = Object.freeze({
+    timings: Object.freeze([]),
+    count: 0,
+});
+
 function createPerfWindow() {
     const categories = mapEnumToObject(
         PerfCategory,
         (): {
-            entries: Map<string, PerfTimingEntry>;
-            snapshot: ReadonlyArray<Readonly<PerfTiming>> | undefined;
+            entries: Map<string, PerfTimingEntry> | undefined;
+            snapshot: PerfCategorySnapshot | undefined;
         } => {
             return {
-                entries: new Map(),
+                entries: undefined,
                 snapshot: undefined,
             };
         },
@@ -39,10 +49,21 @@ function createPerfWindow() {
         categories,
         readCategory(this: void, category: PerfCategory) {
             const state = categories[category];
-            state.snapshot ??= Array.from(state.entries.values(), (entry) => {
-                entry.hasBeenRead = true;
-                return entry.timing;
-            });
+            if (!state.entries) {
+                return emptySnapshot;
+            }
+            if (!state.snapshot) {
+                let count = 0;
+                const timings = Array.from(state.entries.values(), (entry) => {
+                    entry.hasBeenRead = true;
+                    count += entry.timing.count;
+                    return entry.timing;
+                });
+                state.snapshot = {
+                    timings,
+                    count,
+                };
+            }
             return state.snapshot;
         },
     };
@@ -66,7 +87,8 @@ export function recordPerf(
     milliseconds: number,
 ) {
     const state = currentWindow.categories[category];
-    const entry = state.entries.get(name);
+    const entries = (state.entries ||= new Map<string, PerfTimingEntry>());
+    const entry = entries.get(name);
     const previous = entry?.timing;
     const count = (previous?.count || 0) + 1;
     const totalMilliseconds = (previous?.totalMilliseconds || 0) + milliseconds;
@@ -88,7 +110,7 @@ export function recordPerf(
         entry.timing = timing;
         entry.hasBeenRead = false;
     } else {
-        state.entries.set(name, {
+        entries.set(name, {
             timing,
             hasBeenRead: false,
         });

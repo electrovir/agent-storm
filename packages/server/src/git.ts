@@ -591,6 +591,8 @@ export function isGhAvailable() {
 export const prInfoShape = defineShape({
     url: '',
     /** Missing from PRs cached before it was fetched, until the next refresh. */
+    title: nullableShape(''),
+    /** Missing from PRs cached before it was fetched, until the next refresh. */
     baseBranch: nullableShape(''),
     /**
      * Never {@link PrStatus.None}. Merged and closed PRs only appear within
@@ -799,7 +801,7 @@ export function readRepoSlug(folder: string) {
 export function getRepoSlug(folder: string) {
     try {
         const {key, stored} = readRepoSlugEntry(folder);
-        return stored?.read ?? fetchRepoSlug(key);
+        return stored?.read || fetchRepoSlug(key);
     } catch (error) {
         return Promise.reject(ensureError(error));
     }
@@ -842,7 +844,7 @@ function fetchRepoSlug(key: string) {
                     expiresAtMs: slug ? undefined : Date.now() + missingSlugRecheck.milliseconds,
                 });
             }
-            return slug ?? null;
+            return slug || null;
         } finally {
             if (pendingRepoSlugReads.get(key) === reading) {
                 pendingRepoSlugReads.delete(key);
@@ -883,6 +885,7 @@ const openPrCountByRepo = new Map<string, number>();
 const terminalPrNodeFields = [
     '      nodes {',
     '        url',
+    '        title',
     '        headRefName',
     '        baseRefName',
     '        state',
@@ -893,6 +896,7 @@ const terminalPrNodeFields = [
 const openPrNodeFields = [
     '      nodes {',
     '        url',
+    '        title',
     '        headRefName',
     '        baseRefName',
     '        headRefOid',
@@ -945,6 +949,7 @@ const fullSingleRepoPrsQuery = buildRepoPrsQuery([
 /** One node of {@link terminalPrNodeFields}. */
 const terminalPrNodeShape = defineShape({
     url: '',
+    title: '',
     headRefName: '',
     baseRefName: '',
     state: enumShape(RawPrState),
@@ -1182,6 +1187,7 @@ export function buildPrsByBranch({
         }
         map.set(node.headRefName, {
             url: node.url,
+            title: node.title,
             baseBranch: node.baseRefName,
             status: terminalPrStatuses[node.state] || toOpenPrStatus(node),
             awaitedReviewerCount: countAwaitedReviewers(node),
@@ -1202,6 +1208,7 @@ export function buildPrsByBranch({
         }
         map.set(node.headRefName, {
             url: node.url,
+            title: node.title,
             baseBranch: node.baseRefName,
             status,
         });

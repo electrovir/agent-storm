@@ -5,6 +5,7 @@ import {
     getObjectTypedValues,
     mapObjectValues,
     selectFrom,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {DefaultTabPosition, type PaneGroupView} from './plugin-api.js';
@@ -72,7 +73,9 @@ const secondPaneId = 'second-pane';
 const testPanes = [
     {
         id: firstPaneId,
-        defaultPlacement({extensionInputs}: Readonly<Pick<PaneGroupView, 'extensionInputs'>>) {
+        defaultPlacement({
+            extensionInputs,
+        }: Readonly<SelectFrom<PaneGroupView, {extensionInputs: true}>>) {
             return {
                 group: PaneKind.Shell,
                 position: extensionInputs.isStartPlaced
@@ -83,7 +86,9 @@ const testPanes = [
     },
     {
         id: secondPaneId,
-        defaultPlacement({extensionInputs}: Readonly<Pick<PaneGroupView, 'extensionInputs'>>) {
+        defaultPlacement({
+            extensionInputs,
+        }: Readonly<SelectFrom<PaneGroupView, {extensionInputs: true}>>) {
             return {
                 group: PaneKind.Shell,
                 position: extensionInputs.isStartPlaced

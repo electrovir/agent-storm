@@ -1,7 +1,7 @@
 import {PrStatus} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
-import {filterObject} from '@augment-vir/common';
+import {filterObject, type SelectFrom} from '@augment-vir/common';
 import {type AnyDuration} from 'date-vir';
 import {type PrInfo, type RepoSlug} from './git.js';
 
@@ -91,7 +91,7 @@ export function holdPrStatus({
     }
 }
 
-function readHeldPrStatus({url, status}: Readonly<Pick<PrInfo, 'url' | 'status'>>) {
+function readHeldPrStatus({url, status}: Readonly<SelectFrom<PrInfo, {url: true; status: true}>>) {
     const held = heldPrStatuses.get(url);
     if (!held) {
         return undefined;
@@ -148,7 +148,7 @@ export function recordBranchPr({
         ...(previous && filterObject(prInfo, (_key, value) => value !== undefined)),
     };
     if (previous && check.deepEquals(previous, updated)) {
-        return updated;
+        return previous;
     }
     repoPrCache.set(key, {
         fetchedAt: cached?.fetchedAt || 0,
@@ -177,6 +177,6 @@ export function readBranchPrStatus({
     return prInfo?.url === url &&
         (baseBranch == undefined || prInfo.baseBranch === baseBranch) &&
         (awaitedReviewerCount == undefined || prInfo.awaitedReviewerCount === awaitedReviewerCount)
-        ? (readHeldPrStatus(prInfo) ?? prInfo.status)
+        ? readHeldPrStatus(prInfo) || prInfo.status
         : undefined;
 }

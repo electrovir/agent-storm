@@ -23,6 +23,7 @@ import {
     folderSettingsApprovalEndpoint,
     folderSettingsEndpoint,
     folderSettingsOpenEndpoint,
+    FolderTrustDecision,
     folderTrustEndpoint,
     githubLoginEndpoint,
     hideRepoEndpoint,
@@ -86,10 +87,13 @@ import {
 import {defaultPorts, PortEnvVar, readEnvPort} from 'agent-storm';
 import {
     createPrivateUserDataDir,
-    findTrustingFolder,
+    findFolderRefusal,
+    findFolderTrust,
     manualReviewSkillDir,
     normalizePath,
-    readTrustedFolders,
+    parseReviewFolder,
+    readFolderTrustLists,
+    refuseFolderTrust,
     saveFolderTrust,
 } from 'agent-storm-util';
 import {resolveCsrfHeaderName} from 'auth-vir';
@@ -175,7 +179,7 @@ import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
 import {readPluginWatchMode} from './plugin-folder-hooks.js';
-import {callPluginServer, startPluginServers} from './plugin-servers.js';
+import {callPluginServer, readPluginStartupStatuses, startPluginServers} from './plugin-servers.js';
 import {
     readActivePluginCode,
     readPlugins,
@@ -183,9 +187,10 @@ import {
     savePluginDecision,
 } from './plugins.js';
 import {getLiveFolderSessionIds, invalidatePaneStatuses} from './pty.js';
-import {launcherOriginEnvVar} from './release-build.js';
+import {launcherOriginEnvVar, markReleaseRunning} from './release-build.js';
 import {guardRequests} from './request-guards.js';
 import {runAsUser} from './request-user.js';
+import {serveSandboxedFiles} from './sandboxed-files.js';
 import {serveFrontend} from './serve-frontend.js';
 import {
     createFolderSession,
@@ -225,6 +230,7 @@ await createPrivateUserDataDir();
 await mkdir(userTempDir, {
     recursive: true,
 });
+await markReleaseRunning();
 
 /**
  * Mirror stdout/stderr to `serverLogPath` so the assistant can tail the backend output instead of
@@ -711,13 +717,17 @@ const folderSettingsImplementation = implementor.implementEndpoint(folderSetting
         const folder = normalizePath(requestData.folder);
         const [
             files,
-            trustedFolders,
+            {folders: trustedFolders, refusedFolders},
         ] = await Promise.all([
             readFolderSettingsFiles({
                 folder,
             }),
-            readTrustedFolders(),
+            readFolderTrustLists(),
         ]);
+        const trustedFolder = await findFolderTrust({
+            folder,
+            trustedFolders,
+        });
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -730,10 +740,13 @@ const folderSettingsImplementation = implementor.implementEndpoint(folderSetting
                             problem: file.problem,
                         };
                     }),
-                    trustedFolder: findTrustingFolder({
+                    trustedFolder,
+                    refusedFolder: findFolderRefusal({
                         folder,
-                        trustedFolders,
+                        trustedFolder,
+                        refusedFolders,
                     }),
+                    reviewPullRequest: parseReviewFolder(folder),
                 },
             },
         };
@@ -758,9 +771,25 @@ const folderSettingsApprovalImplementation = implementor.implementEndpoint(
     },
 );
 
+const saveDecision: Readonly<Record<FolderTrustDecision, (folder: string) => Promise<void>>> = {
+    async [FolderTrustDecision.Trust](folder) {
+        await saveFolderTrust({
+            folder,
+            isTrusted: true,
+        });
+    },
+    [FolderTrustDecision.Refuse]: refuseFolderTrust,
+    async [FolderTrustDecision.Forget](folder) {
+        await saveFolderTrust({
+            folder,
+            isTrusted: false,
+        });
+    },
+};
+
 const folderTrustImplementation = implementor.implementEndpoint(folderTrustEndpoint, {
     async [HttpMethod.Put]({requestData}) {
-        await saveFolderTrust(requestData);
+        await saveDecision[requestData.decision](requestData.folder);
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -1054,29 +1083,37 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
             {repos},
             pluginsRevision,
             frontendBuildId,
-            trustedFolders,
+            {folders: trustedFolders, refusedFolders},
         ] = await Promise.all([
             runAsUser(context.user, getCachedFolders).then(readFoldersWithSettingsApproval),
             readSettingsRevisions(context.user?.id),
             loadAppStateSnapshot(),
             readPluginsRevision(),
             readFrontendBuildId(),
-            readTrustedFolders(),
+            readFolderTrustLists(),
         ]);
         return {
             [HttpStatus.Ok]: {
                 responseData: {
-                    folders: folders.map((folder, index) => {
-                        return {
-                            ...folder,
-                            watchMode: readPluginWatchMode(folder.path) ?? folder.watchMode,
-                            hasUnapprovedSettings: unapprovedSettingsByIndex[index],
-                            trustedFolder: findTrustingFolder({
+                    folders: await Promise.all(
+                        folders.map(async (folder, index) => {
+                            const trustedFolder = await findFolderTrust({
                                 folder: folder.path,
                                 trustedFolders,
-                            }),
-                        };
-                    }),
+                            });
+                            return {
+                                ...folder,
+                                watchMode: readPluginWatchMode(folder.path) || folder.watchMode,
+                                hasUnapprovedSettings: unapprovedSettingsByIndex[index],
+                                trustedFolder,
+                                refusedFolder: findFolderRefusal({
+                                    folder: folder.path,
+                                    trustedFolder,
+                                    refusedFolders,
+                                }),
+                            };
+                        }),
+                    ),
                     ...settingsRevisions,
                     repos: addRepoActivity({
                         repos,
@@ -1084,6 +1121,7 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                     }),
                     uiLayoutRevision: readUiLayoutRevision(),
                     pluginsRevision,
+                    startingPlugins: readPluginStartupStatuses(),
                     frontendBuildId,
                 },
             },
@@ -1316,7 +1354,7 @@ const restartPaneImplementation = implementor.implementEndpoint(restartPaneEndpo
                 sessionId: await resolveSessionId({
                     folder,
                     kind: requestData.kind,
-                    sessionId: requestData.sessionId ?? undefined,
+                    sessionId: requestData.sessionId || undefined,
                     requireRequestedSession: true,
                 }),
             });
@@ -1871,6 +1909,7 @@ await attachApi(server, implementation, {
     externalOrigin: launcherOrigin || `https://localhost:${port}`,
 });
 await serveFrontend(server);
+serveSandboxedFiles(server);
 /**
  * Bind to `0.0.0.0` so the app is reachable over LAN, from a phone or another laptop. The login
  * check in `createHostContext` is what actually keeps a LAN attacker out — the bind alone is just a

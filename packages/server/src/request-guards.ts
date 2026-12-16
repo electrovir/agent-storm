@@ -2,6 +2,7 @@
 
 import {HttpStatus} from '@augment-vir/common';
 import {type FastifyInstance} from 'fastify';
+import {sandboxedFilesPath} from './sandboxed-files.js';
 
 /** Sent with every response. */
 export const securityHeaders = {
@@ -37,7 +38,8 @@ export function isSameOrigin({
 
 /**
  * Adds {@link securityHeaders} to every response, and answers 403 to every request that
- * {@link isSameOrigin} rejects, WebSocket upgrades included.
+ * {@link isSameOrigin} rejects, WebSocket upgrades included. Sandboxed files skip the origin check:
+ * the sandboxed pages that load them send `Origin: null`.
  */
 export function guardRequests({
     server,
@@ -49,6 +51,7 @@ export function guardRequests({
     server.addHook('onRequest', async (request, reply) => {
         reply.headers(securityHeaders);
         if (
+            !request.url.startsWith(sandboxedFilesPath) &&
             !isSameOrigin({
                 origin: request.headers.origin,
                 host: request.host,

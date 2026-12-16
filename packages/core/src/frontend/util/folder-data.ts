@@ -7,7 +7,13 @@ import {
     type UpdateStatus,
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getObjectTypedKeys,
+    getOrSet,
+    type PartialWithUndefined,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
@@ -20,10 +26,66 @@ type FolderListing = Awaited<
     ReturnType<typeof fetchApi<typeof foldersEndpoint, typeof HttpMethod.Get>>
 >;
 type FolderSettingsSnapshot = Readonly<
-    Pick<FolderListing, 'settingsRevision' | 'accountSettingsRevision'> & {
+    SelectFrom<FolderListing, {settingsRevision: true; accountSettingsRevision: true}> & {
         value: Settings;
     }
 >;
+
+function areSidebarRowsEqual<Row extends object>({
+    previous,
+    next,
+}: Readonly<{
+    previous: Readonly<Row> | undefined;
+    next: Readonly<Row> | undefined;
+}>) {
+    if (previous === next) {
+        return true;
+    } else if (!previous || !next) {
+        return false;
+    }
+    const previousKeys = getObjectTypedKeys(previous);
+    const nextKeys = getObjectTypedKeys(next);
+    return (
+        previousKeys.length === nextKeys.length &&
+        previousKeys.every((key, index) => {
+            if (key !== nextKeys[index] && !Object.hasOwn(next, key)) {
+                return false;
+            }
+            const previousValue = previous[key];
+            const nextValue = next[key];
+            return (
+                Object.is(previousValue, nextValue) || check.deepEquals(previousValue, nextValue)
+            );
+        })
+    );
+}
+
+function areRepoListsEqual({
+    previous,
+    next,
+}: Readonly<{
+    previous: Readonly<FolderListing['repos']>;
+    next: Readonly<FolderListing['repos']>;
+}>) {
+    if (previous.length !== next.length) {
+        return false;
+    }
+    /**
+     * Runs on every folder listing, so it exits on the first changed row without a callback per
+     * row.
+     */
+    for (const index of next.keys()) {
+        if (
+            !areSidebarRowsEqual({
+                previous: previous[index],
+                next: next[index],
+            })
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
 
 export type FolderData = PartialWithUndefined<{
     /** The server's answers from this page load. */
@@ -78,17 +140,15 @@ export function createFolderData() {
         },
     });
     const destroyObservable = observable.destroy.bind(observable);
-    const ownFrontendBuild: {id: string | undefined} = {
-        id: undefined,
-    };
+    const ownFrontendBuild: {id?: string | undefined} = {};
     const fetched: {
         settings: FolderSettingsSnapshot | undefined;
         updateStatus: UpdateStatus | undefined;
-        updateCheckedAtMs: number;
+        lastUpdateCheck: Readonly<{startedAtMs: number}> | undefined;
     } = {
         settings: undefined,
         updateStatus: undefined,
-        updateCheckedAtMs: 0,
+        lastUpdateCheck: undefined,
     };
     const pendingSettings = new Map<string, Promise<FolderSettingsSnapshot>>();
     let startedRefreshCount = 0;
@@ -96,11 +156,14 @@ export function createFolderData() {
     let isDestroyed = false;
 
     async function refreshUpdateStatus(checkedAtMs: number) {
-        fetched.updateCheckedAtMs = checkedAtMs;
+        const updateCheck = {
+            startedAtMs: checkedAtMs,
+        };
+        fetched.lastUpdateCheck = updateCheck;
         const updateStatus = await fetchApi(updateCheckEndpoint, HttpMethod.Get).catch(
             () => undefined,
         );
-        if (checkedAtMs !== fetched.updateCheckedAtMs || isDestroyed) {
+        if (updateCheck !== fetched.lastUpdateCheck || isDestroyed) {
             return;
         }
         const {live} = observable.value;
@@ -121,7 +184,9 @@ export function createFolderData() {
     function readSettings({
         settingsRevision,
         accountSettingsRevision,
-    }: Readonly<Pick<FolderListing, 'settingsRevision' | 'accountSettingsRevision'>>) {
+    }: Readonly<
+        SelectFrom<FolderListing, {settingsRevision: true; accountSettingsRevision: true}>
+    >) {
         const accountRevision = accountSettingsRevision ?? undefined;
         if (
             fetched.settings?.settingsRevision === settingsRevision &&
@@ -164,7 +229,12 @@ export function createFolderData() {
         try {
             const listingRead = fetchApi(foldersEndpoint, HttpMethod.Get);
             const checkedAtMs = Date.now();
-            if (checkedAtMs - fetched.updateCheckedAtMs >= updateCheckInterval.milliseconds) {
+            const previousCheckAtMs = fetched.lastUpdateCheck?.startedAtMs;
+            if (
+                previousCheckAtMs == undefined ||
+                checkedAtMs < previousCheckAtMs ||
+                checkedAtMs - previousCheckAtMs >= updateCheckInterval.milliseconds
+            ) {
                 void refreshUpdateStatus(checkedAtMs);
             }
             const listing = await listingRead;
@@ -172,7 +242,7 @@ export function createFolderData() {
                 return;
             } else if (
                 listing.frontendBuildId &&
-                listing.frontendBuildId !== (ownFrontendBuild.id ??= readOwnFrontendBuildId())
+                listing.frontendBuildId !== getOrSet(ownFrontendBuild, 'id', readOwnFrontendBuildId)
             ) {
                 lastHandledRefresh = refreshNumber;
                 reloadOnce();
@@ -194,14 +264,20 @@ export function createFolderData() {
             const firstChangedFolderIndex =
                 previousSnapshot?.folders.length === listing.folders.length
                     ? listing.folders.findIndex((folder, index) => {
-                          return !check.deepEquals(previousSnapshot.folders[index], folder);
+                          return !areSidebarRowsEqual({
+                              previous: previousSnapshot.folders[index],
+                              next: folder,
+                          });
                       })
                     : 0;
             const isFolderListUnchanged =
                 check.isDefined(previousSnapshot) && firstChangedFolderIndex === -1;
             const isRepoListUnchanged =
                 check.isDefined(previousSnapshot) &&
-                check.deepEquals(previousSnapshot.repos, listing.repos);
+                areRepoListsEqual({
+                    previous: previousSnapshot.repos,
+                    next: listing.repos,
+                });
             const snapshot =
                 isFolderListUnchanged &&
                 isRepoListUnchanged &&
@@ -218,23 +294,31 @@ export function createFolderData() {
                 snapshot !== previousSnapshot &&
                 (!isFolderListUnchanged ||
                     !isRepoListUnchanged ||
-                    !check.deepEquals(previousSnapshot, snapshot))
+                    !(previous.live
+                        ? check.deepEquals(previousSnapshot.settings, settings)
+                        : check.deepEquals(previousSnapshot, snapshot)))
             ) {
                 localStorageClient.sidebarSnapshot.write(snapshot);
             }
             const hasCompletePreviousFolderInfo =
                 previous.folderInfo.size === previousSnapshot?.folders.length;
+            const previousFoldersByPath = previous.folderInfo.size
+                ? previous.folderInfo
+                : undefined;
             const folderInfo =
                 isFolderListUnchanged && previous.folderInfo.size === listing.folders.length
                     ? previous.folderInfo
                     : listing.folders.reduce((folderInfoByPath, folder, index) => {
-                          const previousFolder = previous.folderInfo.get(folder.path);
+                          const previousFolder = previousFoldersByPath?.get(folder.path);
                           return folderInfoByPath.set(
                               folder.path,
                               previousFolder &&
                                   ((hasCompletePreviousFolderInfo &&
                                       index < firstChangedFolderIndex) ||
-                                      check.deepEquals(previousFolder, folder))
+                                      areSidebarRowsEqual({
+                                          previous: previousFolder,
+                                          next: folder,
+                                      }))
                                   ? previousFolder
                                   : folder,
                           );

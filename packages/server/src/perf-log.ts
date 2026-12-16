@@ -1,5 +1,5 @@
 import {listSlowestEntries, type PerfTiming} from '@agent-storm/common';
-import {PromiseQueue} from '@augment-vir/common';
+import {PromiseQueue, type SelectFrom} from '@augment-vir/common';
 import {convertDuration, getNowInUtcTimezone, toUtcIsoString, type AnyDuration} from 'date-vir';
 import {type FastifyInstance, type FastifyRequest} from 'fastify';
 import {appendFile, rename, stat} from 'node:fs/promises';
@@ -55,7 +55,7 @@ export function appendPerfLog(entry: Readonly<Record<string, unknown>>) {
  * long each route's requests took. Quiet windows are skipped except for a periodic heartbeat with
  * memory use. Call before the server starts listening, so the request hook covers every route.
  */
-export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHook'>>) {
+export function startServerPerfLog(server: Readonly<SelectFrom<FastifyInstance, {addHook: true}>>) {
     const eventLoopDelay = monitorEventLoopDelay({
         resolution: 20,
     });
@@ -65,16 +65,18 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
      * the server being measured.
      */
     const requestTimings = new Map<string, PerfTiming>();
-    const requestNamesByRoute = new WeakMap<
+    const requestTimingsByRoute = new WeakMap<
         FastifyRequest['routeOptions']['config'],
         Readonly<{
             method: string;
             url: string;
-            name: string;
+            windowNumber: number;
+            timing: PerfTiming;
         }>
     >();
     const tracking = {
         windowStartedAt: performance.now(),
+        windowNumber: 0,
         quietWindowCount: 0,
     };
     const slowEventLoopMilliseconds = convertDuration(
@@ -95,19 +97,13 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
         const {config, url} = request.routeOptions;
         const method = request.method;
         /** Fastify returns fresh route options around the same registered config. */
-        const cached = url ? requestNamesByRoute.get(config) : undefined;
-        const name =
-            cached?.method === method && cached.url === url
-                ? cached.name
-                : `${method} ${url || request.url.split('?')[0]}`;
-        if (url && name !== cached?.name) {
-            requestNamesByRoute.set(config, {
-                method,
-                url,
-                name,
-            });
-        }
-        const existing = requestTimings.get(name);
+        const cached = url ? requestTimingsByRoute.get(config) : undefined;
+        const matchingRoute = cached?.method === method && cached.url === url ? cached : undefined;
+        const name = matchingRoute?.timing.name || `${method} ${url || request.url.split('?')[0]}`;
+        const existing =
+            matchingRoute?.windowNumber === tracking.windowNumber
+                ? matchingRoute.timing
+                : requestTimings.get(name);
         const elapsedMilliseconds = reply.elapsedTime;
         const timing = existing || {
             name,
@@ -122,6 +118,14 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
         if (!existing) {
             requestTimings.set(name, timing);
         }
+        if (url && matchingRoute?.timing !== timing) {
+            requestTimingsByRoute.set(config, {
+                method,
+                url,
+                windowNumber: tracking.windowNumber,
+                timing,
+            });
+        }
         done();
     });
 
@@ -129,30 +133,33 @@ export function startServerPerfLog(server: Readonly<Pick<FastifyInstance, 'addHo
         () => {
             const now = performance.now();
             /** The histogram is in nanoseconds. */
-            const eventLoop = {
-                maxMilliseconds: Math.round(eventLoopDelay.max / 1_000_000),
-                p99Milliseconds: Math.round(eventLoopDelay.percentile(99) / 1_000_000),
-                meanMilliseconds: Math.round(eventLoopDelay.mean / 1_000_000),
-            };
-            eventLoopDelay.reset();
+            const maxMilliseconds = Math.round(eventLoopDelay.max / 1_000_000);
             const isSlow =
-                eventLoop.maxMilliseconds >= slowEventLoopMilliseconds ||
+                maxMilliseconds >= slowEventLoopMilliseconds ||
                 hasSlowRequest(requestTimings.values());
             const windowMilliseconds = Math.round(now - tracking.windowStartedAt);
             tracking.windowStartedAt = now;
+            tracking.windowNumber++;
             tracking.quietWindowCount = isSlow ? 0 : tracking.quietWindowCount + 1;
             const shouldLog = isSlow || tracking.quietWindowCount >= heartbeatWindowCount;
-            const requests = shouldLog
-                ? listSlowestEntries(
-                      requestTimings.values(),
-                      ({totalMilliseconds}) => totalMilliseconds,
-                      listedEntryCount,
-                  )
+            const eventLoop = shouldLog
+                ? {
+                      maxMilliseconds,
+                      p99Milliseconds: Math.round(eventLoopDelay.percentile(99) / 1_000_000),
+                      meanMilliseconds: Math.round(eventLoopDelay.mean / 1_000_000),
+                  }
                 : undefined;
-            requestTimings.clear();
-            if (!requests) {
+            eventLoopDelay.reset();
+            if (!eventLoop) {
+                requestTimings.clear();
                 return;
             }
+            const requests = listSlowestEntries(
+                requestTimings.values(),
+                ({totalMilliseconds}) => totalMilliseconds,
+                listedEntryCount,
+            );
+            requestTimings.clear();
             tracking.quietWindowCount = 0;
             const memory = process.memoryUsage();
             void appendPerfLog({

@@ -112,10 +112,26 @@ async function checkLogin() {
  * it's gone.
  */
 export function recheckLogin() {
-    login.pendingCheck ??= checkLogin().finally(() => {
+    login.pendingCheck ||= checkLogin().finally(() => {
         login.pendingCheck = undefined;
     });
     return login.pendingCheck;
+}
+
+function readOrWaitForCsrfToken() {
+    const csrfToken = login.state.user ? readCsrfToken() : undefined;
+    if (csrfToken) {
+        return csrfToken;
+    }
+    /** Waits for the reload that follows logging in. */
+    return new Promise<string>(() => {});
+}
+
+/** Returns the token directly when the current login is ready, or waits for a login check. */
+export function readLoginCsrfToken() {
+    return login.pendingCheck || !login.state.hasUsers
+        ? recheckLogin().then(readOrWaitForCsrfToken)
+        : readOrWaitForCsrfToken();
 }
 
 /**
@@ -123,15 +139,7 @@ export function recheckLogin() {
  * login: logging in or out reloads it, so nothing opened for one account stays open for the next.
  */
 export async function ensureLoggedIn() {
-    if (login.pendingCheck || !login.state.hasUsers) {
-        await recheckLogin();
-    }
-    const csrfToken = login.state.user ? readCsrfToken() : undefined;
-    if (csrfToken) {
-        return csrfToken;
-    }
-    /** Waits for the reload that follows logging in. */
-    return await new Promise<string>(() => {});
+    return readLoginCsrfToken();
 }
 
 /** Reloads the page with the new login, or answers with the error message the server gave. */

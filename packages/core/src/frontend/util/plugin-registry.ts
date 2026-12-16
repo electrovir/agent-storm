@@ -17,6 +17,8 @@ import {
     getObjectTypedValues,
     getOrSetFromMap,
     typedObjectFromEntries,
+    type MaybePromise,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, isObservableBase, listen, Observable} from 'element-vir';
@@ -30,6 +32,7 @@ import {
     ViraSize,
     type ViraIconSvg,
 } from 'vira';
+import * as coreFrontend from '../index.js';
 import {fetchApi} from './api-client.js';
 import {reloadOnce} from './backend-watchdog.js';
 import {
@@ -72,7 +75,7 @@ async function fetchPlugins() {
     return await fetchApi(pluginsEndpoint, HttpMethod.Get);
 }
 
-const sharedModuleImports: Readonly<Record<SharedModuleName, () => Promise<unknown>>> = {
+const sharedModuleImports: Readonly<Record<SharedModuleName, () => MaybePromise<unknown>>> = {
     [SharedModuleName.ElementVir]() {
         return import('element-vir');
     },
@@ -83,7 +86,7 @@ const sharedModuleImports: Readonly<Record<SharedModuleName, () => Promise<unkno
         return import('@agent-storm/common');
     },
     [SharedModuleName.CoreFrontend]() {
-        return import('../index.js');
+        return coreFrontend;
     },
 };
 
@@ -98,7 +101,7 @@ const sharedModulesExposure: {
  * pulls in all of vira, icons included.
  */
 function exposeSharedModules() {
-    sharedModulesExposure.promise ??= Promise.all(
+    sharedModulesExposure.promise ||= Promise.all(
         getObjectTypedValues(SharedModuleName).map(async (name) => {
             return [
                 name,
@@ -122,7 +125,9 @@ function listIds(entries: ReadonlyArray<Readonly<{id: string}>> | undefined) {
 
 /** Takes `isStartedWithApp` so the activities are not first mapped to a copy with that field. */
 function listActivities<
-    const Activity extends Readonly<Pick<PluginActivityContribution, 'id' | 'isEnabledByDefault'>>,
+    const Activity extends Readonly<
+        SelectFrom<PluginActivityContribution, {id: true; isEnabledByDefault: true}>
+    >,
 >(
     activities: ReadonlyArray<Readonly<Activity>> | undefined,
     isStartedWithApp: (activity: Readonly<Activity>) => boolean,
@@ -475,7 +480,9 @@ const isStatusPending: Readonly<Record<PluginStatus, boolean>> = {
 };
 
 /** Whether a plugin waits on the user's approval, so its panes and activities show disabled. */
-export function isPluginPending(plugin: Readonly<Pick<PluginEntry, 'status' | 'manifest'>>) {
+export function isPluginPending(
+    plugin: Readonly<SelectFrom<PluginEntry, {status: true; manifest: true}>>,
+) {
     return !!plugin.manifest && isStatusPending[plugin.status];
 }
 
@@ -577,7 +584,7 @@ export function createPluginRegistry({
     const destroyObservable = observable.destroy.bind(observable);
     const lazyContributionsByPlugin = new WeakMap<
         Readonly<PluginEntry>,
-        Pick<PluginContributions, 'activities' | 'panes'> &
+        SelectFrom<PluginContributions, {activities: true; panes: true}> &
             Readonly<{lazy: ReadonlyArray<AnyActivityDefinition | AnyPaneDefinition>}>
     >();
     const tracking: {
@@ -775,7 +782,7 @@ export function createPluginRegistry({
         const plugins = candidates.filter((plugin) => {
             const collision = isTaken(plugin)
                 ? plugin.id
-                : (plugin.activities?.find(isTaken) ?? plugin.panes?.find(isTaken))?.id;
+                : (plugin.activities?.find(isTaken) || plugin.panes?.find(isTaken))?.id;
             if (collision) {
                 problems.set(plugin.id, `Another plugin already uses the id '${collision}'.`);
                 return false;

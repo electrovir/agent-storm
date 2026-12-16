@@ -3,7 +3,7 @@ import {
     TimedDebugLogEvent,
     type clientDebugLogRequestShape,
 } from '@agent-storm/common';
-import {createArray, randomString, wrapInTry} from '@augment-vir/common';
+import {randomString, wrapInTry} from '@augment-vir/common';
 import {convertDuration, createUtcIsoString, type AnyDuration} from 'date-vir';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 
@@ -109,10 +109,9 @@ function saveFreezeTrail(savedAt: number) {
             freezeTrail.nextEntryIndex && entries.length === freezeTrailEntryCount
                 ? {
                       ...freezeTrail.trail,
-                      entries: [
-                          ...entries.slice(freezeTrail.nextEntryIndex),
-                          ...entries.slice(0, freezeTrail.nextEntryIndex),
-                      ],
+                      entries: entries.map((_entry, index) => {
+                          return entries[(freezeTrail.nextEntryIndex + index) % entries.length];
+                      }),
                   }
                 : freezeTrail.trail;
         globalThis.localStorage.setItem(ownFreezeTrailKey, JSON.stringify(snapshot));
@@ -161,16 +160,19 @@ export function traceFreezeSpan<T>(event: string, run: () => T) {
 
 /** The events of the trail's `start` entries that have no matching `end` entry after them. */
 export function listUnfinishedSpans(entries: ReadonlyArray<Readonly<{event: string}>>) {
-    return entries.reduce<string[]>((open, {event}) => {
+    /** One pass over the trail with a stack mutated in place, so no list is rebuilt per entry. */
+    const open: string[] = [];
+    entries.forEach(({event}) => {
         if (event.startsWith('start ')) {
-            return [
-                ...open,
-                event.slice('start '.length),
-            ];
+            open.push(event.slice('start '.length));
+        } else if (event.startsWith('end ')) {
+            const index = open.lastIndexOf(event.slice('end '.length));
+            if (index >= 0) {
+                open.splice(index, 1);
+            }
         }
-        const index = event.startsWith('end ') ? open.lastIndexOf(event.slice('end '.length)) : -1;
-        return index < 0 ? open : open.toSpliced(index, 1);
-    }, []);
+    });
+    return open;
 }
 
 /** Sends every other visible window's trail that stopped being refreshed, then forgets it. */
@@ -195,52 +197,57 @@ const hiddenFreezeTrailStaleness = {
 
 function readStaleFreezeTrails() {
     const now = Date.now();
-    createArray(globalThis.localStorage.length, (index) => globalThis.localStorage.key(index))
-        .filter((key): key is string => {
-            return (
-                !!key &&
-                key.startsWith(freezeTrailKeyPrefix) &&
-                key !== ownFreezeTrailKey &&
-                !freezeTrail.reportedKeys.has(key)
-            );
-        })
-        .forEach((key) => {
-            const trail: unknown = wrapInTry(
-                () => JSON.parse(globalThis.localStorage.getItem(key) || ''),
-                {
-                    fallbackValue: undefined,
-                },
-            );
-            if (!checkValidShape(trail, freezeTrailShape)) {
-                globalThis.localStorage.removeItem(key);
-                return;
-            }
-            const silentMilliseconds = now - trail.aliveAt;
-            if (!trail.isVisible && silentMilliseconds >= hiddenFreezeTrailStaleness.milliseconds) {
-                globalThis.localStorage.removeItem(key);
-                return;
-            } else if (!trail.isVisible || silentMilliseconds < freezeTrailStaleness.milliseconds) {
-                return;
-            }
-            freezeTrail.reportedKeys.add(key);
+    /** Walks `localStorage` by index so only the trail keys are collected, not every key. */
+    const keys: string[] = [];
+    const storageLength = globalThis.localStorage.length;
+    for (let index = 0; index < storageLength; index++) {
+        const key = globalThis.localStorage.key(index);
+        if (
+            key &&
+            key.startsWith(freezeTrailKeyPrefix) &&
+            key !== ownFreezeTrailKey &&
+            !freezeTrail.reportedKeys.has(key)
+        ) {
+            keys.push(key);
+        }
+    }
+    keys.forEach((key) => {
+        const trail: unknown = wrapInTry(
+            () => JSON.parse(globalThis.localStorage.getItem(key) || ''),
+            {
+                fallbackValue: undefined,
+            },
+        );
+        if (!checkValidShape(trail, freezeTrailShape)) {
             globalThis.localStorage.removeItem(key);
-            const lastAt = trail.entries.at(-1)?.at ?? trail.aliveAt;
-            logDebug('freeze trail', {
-                windowId: key.slice(freezeTrailKeyPrefix.length),
-                silentSeconds: Math.round(
-                    convertDuration(
-                        {
-                            milliseconds: silentMilliseconds,
-                        },
-                        {
-                            seconds: true,
-                        },
-                    ).seconds,
-                ),
-                unfinished: listUnfinishedSpans(trail.entries),
-                entries: trail.entries.map(({at, event}) => `${at - lastAt}ms ${event}`),
-            });
+            return;
+        }
+        const silentMilliseconds = now - trail.aliveAt;
+        if (!trail.isVisible && silentMilliseconds >= hiddenFreezeTrailStaleness.milliseconds) {
+            globalThis.localStorage.removeItem(key);
+            return;
+        } else if (!trail.isVisible || silentMilliseconds < freezeTrailStaleness.milliseconds) {
+            return;
+        }
+        freezeTrail.reportedKeys.add(key);
+        globalThis.localStorage.removeItem(key);
+        const lastAt = trail.entries.at(-1)?.at ?? trail.aliveAt;
+        logDebug('freeze trail', {
+            windowId: key.slice(freezeTrailKeyPrefix.length),
+            silentSeconds: Math.round(
+                convertDuration(
+                    {
+                        milliseconds: silentMilliseconds,
+                    },
+                    {
+                        seconds: true,
+                    },
+                ).seconds,
+            ),
+            unfinished: listUnfinishedSpans(trail.entries),
+            entries: trail.entries.map(({at, event}) => `${at - lastAt}ms ${event}`),
         });
+    });
 }
 
 /** The first few callers in a stack, without the page origin, to say who asked for something. */
@@ -330,9 +337,6 @@ const pageLoadReport = {
  * gets measured.
  */
 function schedulePageLoadReport() {
-    if (pageLoadReport.isScheduled) {
-        return;
-    }
     pageLoadReport.isScheduled = true;
     const debugLogEnabledAtMilliseconds = Math.round(globalThis.performance.now());
     setTimeout(
@@ -400,7 +404,7 @@ export function setDebugLogEnabled(isEnabled: boolean) {
             removeOwnFreezeTrail();
         }
     }
-    if (isEnabled) {
+    if (isEnabled && !pageLoadReport.isScheduled) {
         startFreezeTrail();
         schedulePageLoadReport();
     }
@@ -420,15 +424,17 @@ export function isDebugLogEnabled() {
 export function logRequestTiming({
     name,
     startedAt,
+    respondedAt: recordedResponseAt,
 }: Readonly<{
     name: string;
     /** From `performance.now()`. */
     startedAt: number;
+    respondedAt?: number | undefined;
 }>) {
     if (!pending.isEnabled) {
         return;
     }
-    const respondedAt = globalThis.performance.now();
+    const respondedAt = recordedResponseAt ?? globalThis.performance.now();
     /** A hidden page gets no animation frames until it shows again. */
     if (globalThis.document.hidden) {
         logDebug(TimedDebugLogEvent.ClientRequest, {

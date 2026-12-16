@@ -34,6 +34,25 @@ describe(trackLivePanes.name, () => {
         );
     });
 
+    it('clears the gone time when a pane returns to the same position', () => {
+        const tracked = [
+            {
+                ...trackedPane,
+                goneSinceMs: 1000,
+            },
+        ];
+        assert.deepEquals(
+            trackLivePanes({
+                tracked,
+                live: toRecordedPanes(tracked),
+                nowMs: 2000,
+            }),
+            [
+                trackedPane,
+            ],
+        );
+    });
+
     it('keeps a pane that just went away and forgets it once the grace period passes', () => {
         const afterGone = trackLivePanes({
             tracked: [

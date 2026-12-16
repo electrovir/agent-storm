@@ -88,6 +88,23 @@ describe(recordBranchPr.name, () => {
         });
     });
 
+    it('reuses the recorded PR when a partial update leaves it unchanged', () => {
+        const recorded = recordBranchPr({
+            ...repo,
+            prInfo: createPr({
+                awaitedReviewerCount: 0,
+            }),
+        });
+
+        assert.strictEquals(
+            recordBranchPr({
+                ...repo,
+                prInfo: createPr(),
+            }),
+            recorded,
+        );
+    });
+
     it('drops the recorded fields when the branch now has a different PR', () => {
         recordBranchPr({
             ...repo,

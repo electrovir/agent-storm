@@ -41,6 +41,7 @@ function openPrNodes(nodes: ReadonlyArray<Readonly<Partial<OpenPrNode>>>): OpenP
     return nodes.map((node) => {
         return {
             url: '',
+            title: '',
             headRefName: '',
             baseRefName: '',
             headRefOid: '',
@@ -80,11 +81,13 @@ describe(buildPrsByBranch.name, () => {
                     state: RawPrState.Closed,
                     closedAt: daysAgoIso(1),
                     baseRefName: 'main',
+                    title: '',
                 },
             ],
         });
         assert.deepEquals(prs.get('feature'), {
             url: 'https://github.com/owner/name/pull/2',
+            title: '',
             status: PrStatus.AwaitingReview,
             baseBranch: '',
             awaitedReviewerCount: 0,
@@ -497,6 +500,7 @@ describe(buildPrsByBranch.name, () => {
                     state: RawPrState.Merged,
                     closedAt: daysAgoIso(8),
                     baseRefName: 'main',
+                    title: '',
                 },
                 {
                     url: 'https://github.com/owner/name/pull/3',
@@ -504,6 +508,7 @@ describe(buildPrsByBranch.name, () => {
                     state: RawPrState.Merged,
                     closedAt: daysAgoIso(2),
                     baseRefName: 'main',
+                    title: '',
                 },
             ],
         });
@@ -532,6 +537,7 @@ describe(buildPrsByBranch.name, () => {
                     state: RawPrState.Merged,
                     closedAt: daysAgoIso(1),
                     baseRefName: 'main',
+                    title: '',
                 };
             }),
         });
@@ -558,6 +564,7 @@ describe(parseRepoPrsAnswer.name, () => {
                                 state,
                                 closedAt: daysAgoIso(1),
                                 baseRefName: 'main',
+                                title: 'Fix the feature',
                             },
                         ],
                     },
@@ -571,6 +578,7 @@ describe(parseRepoPrsAnswer.name, () => {
             parseRepoPrsAnswer(graphqlOutput(RawPrState.Merged)).repo0?.prsByBranch.get('feature'),
             {
                 url: 'https://github.com/owner/name/pull/1',
+                title: 'Fix the feature',
                 status: PrStatus.Merged,
                 baseBranch: 'main',
             },

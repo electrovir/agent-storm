@@ -101,7 +101,7 @@ export function placeInLanes({
     /** `indexOf` skips sparse holes. Later keys can fill those holes as `Array.from` visits them. */
     const firstOpenLane = keptLanes.indexOf(undefined);
     const filledLanes = Array.from(keptLanes, (key, index) => {
-        return index === firstOpenLane ? firstKey.value : (key ?? newKeys.next().value);
+        return index === firstOpenLane ? firstKey.value : key || newKeys.next().value;
     });
     if (firstOpenLane === -1) {
         return [

@@ -6,7 +6,7 @@ import {
     type MaybePromise,
     type UnknownObject,
 } from '@augment-vir/common';
-import {applySqliteMigrations, createSqliteWorkerAdapter} from 'agent-storm-util';
+import {applySqliteMigrationsInWorker, createSqliteWorkerAdapter} from 'agent-storm-util';
 import {doesPasswordMatchHash, hashPassword} from 'auth-vir';
 import {getNowInUtcTimezone, toJsDate} from 'date-vir';
 import {mkdir} from 'node:fs/promises';
@@ -61,9 +61,10 @@ export async function openUsersDatabase({
     await mkdir(dirname(databasePath), {
         recursive: true,
     });
-    await applySqliteMigrations({
+    await applySqliteMigrationsInWorker({
         databasePath,
         migrationsDir,
+        workerPath,
     });
     return new PrismaClient({
         adapter: createSqliteWorkerAdapter({
@@ -507,7 +508,7 @@ export function setUserStore(store: Readonly<UserStore>) {
 
 /** The server's own user store, opened on first use. */
 export function getUserStore() {
-    userStoreState.store ??= openUsersDatabase()
+    userStoreState.store ||= openUsersDatabase()
         .then(createUserStore)
         .catch((error: unknown) => {
             /** Lets the next request try again instead of failing forever. */

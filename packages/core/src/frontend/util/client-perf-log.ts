@@ -1,5 +1,4 @@
 import {clientPerfEndpoint, listSlowestEntries, type PerfTiming} from '@agent-storm/common';
-import {getOrSetFromMap} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {fetchApi} from './api-client.js';
@@ -53,6 +52,14 @@ const timingMergesByPreviousWindow = new WeakMap<
     }>
 >();
 
+const combinedTimingsByCurrentRow = new WeakMap<
+    Readonly<PerfTiming>,
+    Readonly<{
+        previous: Readonly<PerfTiming>;
+        combined: Readonly<PerfTiming>;
+    }>
+>();
+
 /** Sums timings with the same name, across the windows they came from. */
 function mergeTimings({
     previous,
@@ -72,7 +79,7 @@ function mergeTimings({
         return cachedMerge.merged;
     }
     const previousByName =
-        cachedMerge?.previousByName ??
+        cachedMerge?.previousByName ||
         previous.reduce((byName, timing) => {
             return byName.set(timing.name, timing);
         }, new Map<string, Readonly<PerfTiming>>());
@@ -81,12 +88,21 @@ function mergeTimings({
         if (!existing) {
             return byName.set(timing.name, timing);
         }
-        return byName.set(timing.name, {
+        const cached = combinedTimingsByCurrentRow.get(timing);
+        if (cached?.previous === existing) {
+            return byName.set(timing.name, cached.combined);
+        }
+        const combined = {
             name: timing.name,
             count: existing.count + timing.count,
             totalMilliseconds: (existing.totalMilliseconds || 0) + timing.totalMilliseconds,
             maxMilliseconds: Math.max(existing.maxMilliseconds || 0, timing.maxMilliseconds),
+        };
+        combinedTimingsByCurrentRow.set(timing, {
+            previous: existing,
+            combined,
         });
+        return byName.set(timing.name, combined);
     }, new Map(previousByName));
     const timings = [
         ...merged.values(),
@@ -107,24 +123,22 @@ function listSlowest(timings: ReadonlyArray<Readonly<PerfTiming>>) {
     if (!timings.length) {
         return emptySlowestTimings;
     }
-    return getOrSetFromMap(slowestByTimings, timings, () => {
-        return listSlowestEntries(
-            timings,
-            ({totalMilliseconds}) => totalMilliseconds,
-            listedEntryCount,
-        ).map(roundTiming);
-    });
-}
-
-const renderCountsByTimings = new WeakMap<ReadonlyArray<Readonly<PerfTiming>>, number>();
-
-function countRenders(timings: ReadonlyArray<Readonly<PerfTiming>>) {
-    if (!timings.length) {
-        return 0;
+    /** Runs for each window's reported timings, so the lookup avoids allocating a callback. */
+    const cached = slowestByTimings.get(timings);
+    if (cached) {
+        return cached;
     }
-    return getOrSetFromMap(renderCountsByTimings, timings, () => {
-        return timings.reduce((sum, render) => sum + render.count, 0);
-    });
+    const slowest = (
+        timings.length === 1
+            ? timings
+            : listSlowestEntries(
+                  timings,
+                  ({totalMilliseconds}) => totalMilliseconds,
+                  listedEntryCount,
+              )
+    ).map(roundTiming);
+    slowestByTimings.set(timings, slowest);
+    return slowest;
 }
 
 /**
@@ -181,6 +195,7 @@ export function installClientPerfLog() {
         quietWindowCount: number;
         /** The last finished window, so a freeze report covers more than the current one. */
         previousRenders: ReadonlyArray<PerfTiming>;
+        previousRenderCount: number;
         previousRequests: ReadonlyArray<PerfTiming>;
     } = {
         lastStallCheckAt: performance.now(),
@@ -188,6 +203,7 @@ export function installClientPerfLog() {
         windowStartedAt: performance.now(),
         quietWindowCount: 0,
         previousRenders: [],
+        previousRenderCount: 0,
         previousRequests: [],
     };
     /**
@@ -200,9 +216,10 @@ export function installClientPerfLog() {
 
     function pingWatchdog() {
         const readCategory = peekPerfWindow();
+        const currentRenders = readCategory(PerfCategory.Render);
         const renders = mergeTimings({
             previous: tracking.previousRenders,
-            current: readCategory(PerfCategory.Render),
+            current: currentRenders.timings,
         });
         watchdog.postMessage({
             isVisible: document.visibilityState === 'visible',
@@ -210,12 +227,12 @@ export function installClientPerfLog() {
             csrfHeaderName,
             csrfToken: readCsrfToken(),
             activity: {
-                totalRenderCount: countRenders(renders),
+                totalRenderCount: tracking.previousRenderCount + currentRenders.count,
                 renders: listSlowest(renders),
                 requests: listSlowest(
                     mergeTimings({
                         previous: tracking.previousRequests,
-                        current: readCategory(PerfCategory.Request),
+                        current: readCategory(PerfCategory.Request).timings,
                     }),
                 ),
                 pageAgeSeconds: Math.round(performance.now() / 1000),
@@ -248,7 +265,7 @@ export function installClientPerfLog() {
             tracking.stallCheckTimer = undefined;
             return;
         }
-        tracking.stallCheckTimer ??= globalThis.setInterval(() => {
+        tracking.stallCheckTimer ||= globalThis.setInterval(() => {
             const now = performance.now();
             const blockedMilliseconds = now - tracking.lastStallCheckAt - stallCheckMilliseconds;
             tracking.lastStallCheckAt = now;
@@ -273,12 +290,12 @@ export function installClientPerfLog() {
         () => {
             const now = performance.now();
             const readCategory = takePerfWindow();
-            const stalls = readCategory(PerfCategory.Stall)[0];
-            const renders = readCategory(PerfCategory.Render);
-            const requests = readCategory(PerfCategory.Request);
+            const stalls = readCategory(PerfCategory.Stall).timings[0];
+            const {timings: renders, count: totalRenderCount} = readCategory(PerfCategory.Render);
+            const requests = readCategory(PerfCategory.Request).timings;
             tracking.previousRenders = renders;
             tracking.previousRequests = requests;
-            const totalRenderCount = countRenders(renders);
+            tracking.previousRenderCount = totalRenderCount;
             const isSlow =
                 !!stalls ||
                 totalRenderCount >= busyRenderCount ||

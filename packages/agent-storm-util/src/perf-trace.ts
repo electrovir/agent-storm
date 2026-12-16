@@ -113,14 +113,19 @@ export function tracePerfPromise<Result>(name: string, promise: Promise<Result>)
 }
 
 /**
- * Synchronous counterpart of {@link tracePerfSpan}. Callback errors propagate immediately.
+ * Synchronous counterpart of {@link tracePerfSpan}. Forwards `args` to the callback and propagates
+ * callback errors immediately.
  *
  * @category Util
  */
-export function traceSyncPerfSpan<Result>(name: string, callback: () => Result) {
+export function traceSyncPerfSpan<Result, Args extends ReadonlyArray<unknown> = []>(
+    name: string,
+    callback: (...args: Args) => Result,
+    ...args: Args
+) {
     const recordSpan = beginPerfSpan(name);
     try {
-        const result = callback();
+        const result = callback(...args);
         recordSpan?.(false);
         return result;
     } catch (error) {

@@ -9,6 +9,7 @@ import {assert} from '@augment-vir/assert';
 import {DeferredPromise, HttpStatus, wait, type MaybePromise} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {HttpMethod} from '@rest-vir/api';
+import {convertDuration} from 'date-vir';
 import {client} from './api-client.js';
 import {createFolderData} from './folder-data.js';
 import {localStorageClient} from './local-storage-client.js';
@@ -359,6 +360,100 @@ describe(createFolderData.name, () => {
             );
         } finally {
             folderData.destroy();
+            client.fetchOverride = originalFetch;
+            localStorageClient.sidebarSnapshot.write(originalSnapshot);
+        }
+    });
+
+    it('checks for updates after the clock moves back and ignores an older reply from the same time', async () => {
+        const originalFetch = client.fetchOverride;
+        const originalSnapshot = localStorageClient.sidebarSnapshot.read();
+        const originalNow = Date.now;
+        const startedAtMs = originalNow();
+        const replies = {
+            initial: new DeferredPromise<Response>(),
+            later: new DeferredPromise<Response>(),
+            current: new DeferredPromise<Response>(),
+        };
+        const pendingReplies = [
+            replies.initial,
+            replies.later,
+            replies.current,
+        ];
+        const updateStatus =
+            updateCheckEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok].responseData
+                .default;
+        let updateReads = 0;
+        client.fetchOverride = (_url, _request, {path}) => {
+            if (path === foldersEndpoint.path) {
+                return Response.json(
+                    createListing({
+                        folderPath: '/fixture',
+                        settingsRevision: 1,
+                    }),
+                );
+            } else if (path === updateCheckEndpoint.path) {
+                const reply = pendingReplies[updateReads++];
+                assert.isDefined(reply);
+                return reply.promise;
+            } else {
+                assert.strictEquals(path, settingsEndpoint.path);
+                return Response.json(settingsShape.default);
+            }
+        };
+
+        Date.now = () => startedAtMs;
+        const folderData = createFolderData();
+        try {
+            await folderData.refresh();
+            Date.now = () => {
+                return (
+                    startedAtMs +
+                    convertDuration(
+                        {
+                            minutes: 5,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds
+                );
+            };
+            await folderData.refresh();
+            Date.now = () => startedAtMs;
+            await folderData.refresh();
+            assert.strictEquals(updateReads, 3);
+
+            replies.current.resolve(
+                Response.json({
+                    ...updateStatus,
+                    currentVersion: 'current',
+                }),
+            );
+            await wait({
+                milliseconds: 1,
+            });
+            assert.strictEquals(folderData.value.live?.updateStatus?.currentVersion, 'current');
+
+            replies.initial.resolve(
+                Response.json({
+                    ...updateStatus,
+                    currentVersion: 'initial',
+                }),
+            );
+            replies.later.resolve(
+                Response.json({
+                    ...updateStatus,
+                    currentVersion: 'later',
+                }),
+            );
+            await wait({
+                milliseconds: 1,
+            });
+            assert.strictEquals(folderData.value.live.updateStatus.currentVersion, 'current');
+        } finally {
+            folderData.destroy();
+            Date.now = originalNow;
             client.fetchOverride = originalFetch;
             localStorageClient.sidebarSnapshot.write(originalSnapshot);
         }

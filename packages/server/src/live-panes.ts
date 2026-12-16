@@ -3,11 +3,11 @@ import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
     filterMap,
-    getObjectTypedKeys,
     log,
     wait,
     wrapInTry,
     type Overwrite,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
@@ -30,7 +30,6 @@ const recordedPaneShape = defineShape({
 const recordedPanesShape = defineShape({
     panes: [recordedPaneShape],
 });
-const recordedPaneKeys = getObjectTypedKeys(recordedPaneShape.default);
 
 export type LivePane = Overwrite<
     typeof recordedPaneShape.runtimeType,
@@ -39,7 +38,7 @@ export type LivePane = Overwrite<
     }
 >;
 
-type PaneId = Pick<LivePane, 'folder' | 'kind' | 'sessionId'>;
+type PaneId = SelectFrom<LivePane, {folder: true; kind: true; sessionId: true}>;
 
 export type TrackedPane = PaneId & {
     /** When the pane was first seen gone. Undefined while it is running. */
@@ -55,12 +54,19 @@ const stoppedGracePeriod = {
     milliseconds: 30_000,
 } as const satisfies AnyDuration;
 
+/**
+ * Compares the fields directly, not by iterating the recorded shape's keys, because it runs on
+ * every pass over the live panes. It must list the same fields as `recordedPaneShape` and
+ * {@link paneKey}.
+ */
 function haveSamePaneOrder({
     first,
     second,
+    requireRunning,
 }: Readonly<{
     first: ReadonlyArray<Readonly<PaneId>>;
-    second: ReadonlyArray<Readonly<PaneId>>;
+    second: ReadonlyArray<Readonly<TrackedPane>>;
+    requireRunning?: boolean | undefined;
 }>) {
     return (
         first.length === second.length &&
@@ -68,7 +74,10 @@ function haveSamePaneOrder({
             const secondPane = second[index];
             return (
                 check.isDefined(secondPane) &&
-                recordedPaneKeys.every((key) => pane[key] === secondPane[key])
+                pane.folder === secondPane.folder &&
+                check.strictEquals(pane.kind, secondPane.kind) &&
+                pane.sessionId === secondPane.sessionId &&
+                (!requireRunning || secondPane.goneSinceMs == undefined)
             );
         })
     );
@@ -99,8 +108,8 @@ export function trackLivePanes({
         haveSamePaneOrder({
             first: live,
             second: tracked,
-        }) &&
-        tracked.every(({goneSinceMs}) => goneSinceMs == undefined)
+            requireRunning: true,
+        })
     ) {
         return tracked;
     }
@@ -117,9 +126,12 @@ export function trackLivePanes({
     const nextTracked = filterMap(
         tracked,
         (pane) => {
-            const key = paneKey(pane);
-            trackedKeys.add(key);
-            const goneSinceMs = liveKeys.has(key) ? undefined : (pane.goneSinceMs ?? nowMs);
+            const key = liveKeys.size ? paneKey(pane) : undefined;
+            if (key != undefined) {
+                trackedKeys.add(key);
+            }
+            const goneSinceMs =
+                key != undefined && liveKeys.has(key) ? undefined : (pane.goneSinceMs ?? nowMs);
             const shouldKeepPane =
                 goneSinceMs == undefined || nowMs - goneSinceMs < stoppedGracePeriod.milliseconds;
             if (!shouldKeepPane) {

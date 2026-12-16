@@ -2,7 +2,13 @@
 
 import {OnboardingStep, type OnboardingStatus, type Settings} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {ensureError, getEnumValues, getOrSetFromMap, omitObjectKeys} from '@augment-vir/common';
+import {
+    ensureError,
+    getEnumValues,
+    getOrSetFromMap,
+    omitObjectKeys,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {PortEnvVar} from 'agent-storm';
 import {InstanceEnvVar, instanceName, launcherLogPath} from 'agent-storm-util';
 import {delimiter, dirname} from 'node:path';
@@ -129,7 +135,10 @@ type OnboardingFacts = {
 /** Whether the user changed any notification setting from its default. */
 export function hasNotificationEdits(
     settings: Readonly<
-        Pick<Settings, 'muteNotifications' | 'notifications' | 'folderNotifications'>
+        SelectFrom<
+            Settings,
+            {muteNotifications: true; notifications: true; folderNotifications: true}
+        >
     >,
 ) {
     return (
@@ -286,7 +295,7 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
             return;
         }
         if (onboardingStepChecks[id].isDone(facts)) {
-            doneSteps ??= [];
+            doneSteps ||= [];
             doneSteps.push(id);
         } else {
             status.pendingSteps.push(id);
@@ -294,7 +303,7 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
     });
     checkedPluginSteps?.stepsToCheck.forEach(({id}, index) => {
         if (checkedPluginSteps.doneFlags[index]) {
-            doneSteps ??= [];
+            doneSteps ||= [];
             doneSteps.push(id);
         } else {
             status.pendingSteps.push(id);
@@ -311,7 +320,7 @@ export async function finishOnboardingSteps(steps: ReadonlyArray<string>) {
         return;
     }
     await updateAppState((state) => {
-        const finishedSteps = state.finishedOnboardingSteps ?? [];
+        const finishedSteps = state.finishedOnboardingSteps || [];
         const finishedStepIds = new Set(finishedSteps);
         /** One shared set keeps this linear, and also drops a step repeated within `steps`. */
         const updatedSteps = steps.reduce<string[] | undefined>((updated, step) => {
@@ -319,7 +328,7 @@ export async function finishOnboardingSteps(steps: ReadonlyArray<string>) {
                 return updated;
             }
             finishedStepIds.add(step);
-            const next = updated ?? [...finishedSteps];
+            const next = updated || [...finishedSteps];
             next.push(step);
             return next;
         }, undefined);
