@@ -176,6 +176,45 @@ export async function readClaudeCommandOrigins({
     };
 }
 
+/**
+ * The repo skills that a same-named personal skill hides: Claude Code runs the personal one for
+ * `/name` and has no other name for the repo's copy. The nearest folder's copy wins.
+ */
+export async function findHiddenRepoSkills({
+    cwd,
+    configDir,
+    home,
+}: Readonly<{
+    cwd: string;
+    configDir: string;
+    home: string;
+}>) {
+    const [
+        personalSkills,
+        repoSkills,
+    ] = await Promise.all([
+        readSkillNames(join(configDir, 'skills')),
+        Promise.all(
+            listRepoFolders({
+                cwd,
+                home,
+            }).map(async (folder) => {
+                const skillsDir = join(folder, '.claude', 'skills');
+                return (await readSkillNames(skillsDir)).map((name) => {
+                    return {
+                        name,
+                        path: join(skillsDir, name, 'SKILL.md'),
+                    };
+                });
+            }),
+        ),
+    ]);
+    return removeDuplicates(
+        repoSkills.flat().filter(({name}) => personalSkills.includes(name)),
+        ({name}) => name,
+    );
+}
+
 /** The folder, inside a `skills` folder, that the account's skills are synced into. */
 export const syncedSkillsFolder = 'synced';
 
@@ -187,28 +226,54 @@ export function findClaudeConfigDir() {
 /**
  * Claude Code marks only its own commands, so the rest are matched by name to the folders they're
  * defined in. Personal beats repo and a skill beats a command, the order Claude Code itself picks
- * between same-named definitions in.
+ * between same-named definitions in. Each repo skill in `hiddenRepoSkillNames` is added as
+ * `repo:name`, since Claude Code lists only the personal one.
  */
 export function classifyClaudeCommands({
     commands,
-    skillNames,
+    skills,
+    hiddenRepoSkillNames,
     origins,
 }: Readonly<{
     commands: ReadonlyArray<Readonly<SlashCommand>>;
     /**
-     * Every skill the session can run, as Claude Code's `reloadSkills` lists them. Its own commands
-     * are marked the same whether they're commands or skills, so this tells them apart.
+     * Every skill the session can run, as Claude Code's `reloadSkills` lists them, including the
+     * hidden ones. Its own commands are marked the same whether they're commands or skills, so this
+     * tells them apart.
      */
-    skillNames: ReadonlyArray<string>;
+    skills: ReadonlyArray<Readonly<SlashCommand>>;
+    hiddenRepoSkillNames: ReadonlyArray<string>;
     origins: ClaudeCommandOrigins;
 }>) {
-    return commands
+    const hiddenRepoSkills = hiddenRepoSkillNames.map((name) => {
+        /**
+         * `commands` carries only the listed copy, so the `reloadSkills` entry whose description
+         * matches none of them is the hidden repo copy. Two copies with the same description leave
+         * it unmatched.
+         */
+        const skill = skills.find((listed) => {
+            return (
+                listed.name === name &&
+                !commands.some((command) => {
+                    return command.name === name && command.description === listed.description;
+                })
+            );
+        });
+        return {
+            name: `${ComposerCommandSource.Repo}:${name}`,
+            description: skill?.description || '',
+            argumentHint: skill?.argumentHint || '',
+            kind: ComposerCommandKind.Skill,
+            source: ComposerCommandSource.Repo,
+        };
+    });
+    const listedCommands = commands
         .filter((command) => !command.name.startsWith('_'))
         .map((command) => {
             const unqualifiedName = command.name.split(':').at(-1) || command.name;
             const origin = command.builtin
                 ? {
-                      kind: skillNames.includes(command.name)
+                      kind: skills.some((skill) => skill.name === command.name)
                           ? ComposerCommandKind.Skill
                           : ComposerCommandKind.Command,
                       source: ComposerCommandSource.BuiltIn,
@@ -229,6 +294,10 @@ export function classifyClaudeCommands({
                 source: origin.source,
             };
         });
+    return [
+        ...listedCommands,
+        ...hiddenRepoSkills,
+    ];
 }
 
 /** Where a command could be defined, in the order a same-named one is matched to them. */
@@ -288,11 +357,55 @@ const claudeCommandOriginOrder: ReadonlyArray<
 ];
 
 /** A currency sign and a name, alone between whitespace. Only known names count as mentions. */
-const skillMentionPattern = /(^|\s)\p{Sc}([\w:-]+)(?=\s|$)/gu;
+export const skillMentionPattern = /(^|\s)\p{Sc}([\w:-]+)(?=\s|$)/gu;
+
+/** A `$repo:name` or `/repo:name` word, which names a repo skill that a personal one hides. */
+const hiddenRepoSkillMentionPattern = new RegExp(
+    String.raw`(^|\s)(?:\p{Sc}|/)${ComposerCommandSource.Repo}:([\w:-]+)(?=\s|$)`,
+    'gu',
+);
+
+/**
+ * Rewrites the mentions of `hiddenRepoSkills` in `text` as directions to read their `SKILL.md`,
+ * since Claude Code can't run them by name. Mentions before `mentionsFrom` stay as typed.
+ */
+export function pointToHiddenRepoSkills({
+    text,
+    hiddenRepoSkills,
+    mentionsFrom,
+}: Readonly<{
+    text: string;
+    hiddenRepoSkills: ReadonlyArray<
+        Readonly<{
+            name: string;
+            path: string;
+        }>
+    >;
+    mentionsFrom: number;
+}>) {
+    return text.replaceAll(
+        hiddenRepoSkillMentionPattern,
+        (match, space: string, name: string, index: number) => {
+            const skill = hiddenRepoSkills.find((hidden) => hidden.name === name);
+            const start = index + space.length;
+            if (!skill || start < mentionsFrom) {
+                return match;
+            }
+            return text.slice(mentionsFrom, start).trim()
+                ? `${space}the repo's \`${name}\` skill (\`${skill.path}\`)`
+                : `${space}Use the repo's \`${name}\` skill: read \`${skill.path}\` and follow it.`;
+        },
+    );
+}
 
 /** Whether `text` has anything shaped like a `$name` mention, known name or not. */
 export function hasSkillMention(text: string) {
     return !text.matchAll(skillMentionPattern).next().done;
+}
+
+/** Whether `text` has a `$name` mention or a `$repo:name` or `/repo:name` word. */
+export function hasSkillOrRepoSkillMention(text: string) {
+    return hasSkillMention(text) || text.search(hiddenRepoSkillMentionPattern) !== -1;
 }
 
 /**

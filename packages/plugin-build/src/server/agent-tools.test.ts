@@ -1,7 +1,7 @@
 import {type FolderInfo, folderInfoShape} from '@agent-storm/common';
 import {type PluginCallHandlers} from '@agent-storm/core/server';
 import {assert, assertWrap} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {selectFrom, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     AiProvider,
@@ -54,7 +54,7 @@ const otherThread: Thread = {
 function createModel({
     id,
     supportsUltracode,
-}: Readonly<Pick<ProviderModel, 'id' | 'supportsUltracode'>>): ProviderModel {
+}: Readonly<SelectFrom<ProviderModel, {id: true; supportsUltracode: true}>>): ProviderModel {
     return {
         id,
         name: id,
@@ -179,6 +179,12 @@ function createTestContext(
         listFolders() {
             return Promise.resolve([]);
         },
+        canCreateWorktree() {
+            return Promise.resolve(true);
+        },
+        findAuthMethodName({authMethodId}) {
+            return Promise.resolve(authMethodId ? 'Work plan' : '');
+        },
         setWatchMode(request) {
             requests.push({
                 call: 'setWatchMode',
@@ -213,6 +219,12 @@ function createTestContext(
                 request,
             });
             return Promise.resolve(request.path);
+        },
+        showSideChat(request) {
+            requests.push({
+                call: 'showSideChat',
+                request,
+            });
         },
         findFolderSkills() {
             return Promise.resolve({
@@ -317,6 +329,7 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
+                    parentThreadId: undefined,
                     isSidebarThread: true,
                 },
             },
@@ -354,7 +367,55 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
+                    parentThreadId: undefined,
                     isSidebarThread: true,
+                },
+            },
+        ]);
+    });
+
+    it("starts a side chat in its parent's folder and opens its tab", async () => {
+        const {context, requests} = createTestContext([
+            baseThread,
+            {
+                ...otherThread,
+                cwd: '/repos/example-worktree',
+            },
+        ]);
+        await runTool({
+            name: 'create_thread',
+            input: {
+                text: 'Rebase onto the hotfix.',
+                parentThreadId: otherThread.id,
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'createThread',
+                request: {
+                    repoPath: '/repos/example-worktree',
+                    provider: baseThread.provider,
+                    customProviderId: baseThread.customProviderId,
+                    model: baseThread.model,
+                    effort: baseThread.effort,
+                    speedTier: null,
+                    isUltracodeEnabled: false,
+                    runtimeMode: baseThread.runtimeMode,
+                    text: 'Rebase onto the hotfix.',
+                    isInWorktree: false,
+                    isOpenWorktreeSkillUsed: false,
+                    branchName: undefined,
+                    isStartAwaited: true,
+                    parentThreadId: otherThread.id,
+                    isSidebarThread: false,
+                },
+            },
+            {
+                call: 'showSideChat',
+                request: {
+                    threadId: 'created',
+                    parentThreadId: otherThread.id,
                 },
             },
         ]);
@@ -507,7 +568,69 @@ describe('configure_thread', () => {
     });
 });
 
+describe('list_threads', () => {
+    it("names each thread's auth method", async () => {
+        const {context} = createTestContext([
+            baseThread,
+            {
+                ...otherThread,
+                authMethodId: 'work-plan',
+            },
+        ]);
+        const result = await runTool({
+            name: 'list_threads',
+            input: {},
+            context,
+        });
+        assert.deepEquals(
+            assertWrap.isArray(assertWrap.hasKey(result, 'threads').threads).map((thread) => {
+                return assertWrap.hasKey(thread, 'authMethodName').authMethodName;
+            }),
+            [
+                '',
+                'Work plan',
+            ],
+        );
+    });
+});
+
 describe('send_to_thread', () => {
+    it('names this thread and adds data as a JSON block', async () => {
+        const {context, requests} = createTestContext([
+            baseThread,
+            {
+                ...otherThread,
+                runtimeMode: baseThread.runtimeMode,
+            },
+        ]);
+        await runTool({
+            name: 'send_to_thread',
+            input: {
+                threadId: otherThread.id,
+                text: 'Review these files.',
+                data: {
+                    files: [
+                        'login.ts',
+                    ],
+                },
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'sendMessage',
+                request: {
+                    threadId: otherThread.id,
+                    text: [
+                        'From thread caller, "Caller", which send_to_thread reaches.',
+                        'Review these files.',
+                        '```json\n{\n    "files": [\n        "login.ts"\n    ]\n}\n```',
+                    ].join('\n\n'),
+                },
+            },
+        ]);
+    });
+
     it('refuses the calling thread', async () => {
         const {context} = createTestContext();
         await assert.throws(
@@ -747,6 +870,36 @@ describe('move_to_worktree', () => {
                 calls: [
                     'createThread',
                 ],
+                afterTurnActionCount: 0,
+            },
+        );
+    });
+
+    it('leaves a thread in a plain checkout that worktrees are off for', async () => {
+        const {context, requests, afterTurnActions} = createTestContext();
+        const result = await runTool({
+            name: 'move_to_worktree',
+            input: {
+                isFreshThread: true,
+                isRequestedByUser: true,
+                continuationPrompt: 'Fix the login page.',
+            },
+            context: {
+                ...context,
+                canCreateWorktree() {
+                    return Promise.resolve(false);
+                },
+            },
+        });
+        assert.deepEquals(
+            {
+                outcome: assertWrap.hasKey(result, 'outcome').outcome,
+                requests,
+                afterTurnActionCount: afterTurnActions.length,
+            },
+            {
+                outcome: MoveToWorktreeOutcome.StaysInCheckout,
+                requests: [],
                 afterTurnActionCount: 0,
             },
         );

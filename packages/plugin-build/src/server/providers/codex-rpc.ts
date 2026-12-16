@@ -1,3 +1,4 @@
+import {type SelectFrom} from '@augment-vir/common';
 import {AuthMethodKind, authMethodKinds} from '../../build-api.js';
 import {startJsonRpcProcess} from './json-rpc-process.js';
 
@@ -53,9 +54,16 @@ export async function startCodexRpc({
     isAuthEphemeral,
     ...params
 }: Readonly<
-    Pick<
+    SelectFrom<
         Parameters<typeof startJsonRpcProcess>[0],
-        'cwd' | 'env' | 'processHost' | 'onNotification' | 'onRequest' | 'onExit'
+        {
+            cwd: true;
+            env: true;
+            processHost: true;
+            onNotification: true;
+            onRequest: true;
+            onExit: true;
+        }
     > & {
         /** Keeps a login made through this connection out of the user's saved credentials. */
         isAuthEphemeral?: boolean | undefined;

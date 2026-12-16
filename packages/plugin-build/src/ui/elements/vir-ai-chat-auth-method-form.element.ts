@@ -153,8 +153,8 @@ export function renderColorDropdown({
 }
 
 /**
- * Adds an auth method, or renames one, recolors it, and replaces its secret. Saves through the
- * server.
+ * Adds an auth method, or renames one, recolors it, and replaces its secret or signs it in again.
+ * Saves through the server.
  */
 export const VirAiChatAuthMethodForm = defineAppElement<{
     /** The kinds a new method can be, the first one picked to start. */
@@ -289,12 +289,11 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
         const isValid =
             !!state.name.trim() &&
             !!state.scopes.length &&
-            (!!inputs.authMethod ||
-                (state.signIn
-                    ? state.signIn.isSignedIn
-                    : !!kindDetails?.secretHint && !!state.secret.trim())) &&
+            (state.signIn
+                ? state.signIn.isSignedIn
+                : !!inputs.authMethod || (!!kindDetails?.secretHint && !!state.secret.trim())) &&
             !!kind;
-        const canSignIn = !inputs.authMethod && !!kindDetails?.signIn;
+        const canSignIn = !!kindDetails?.signIn;
         const isBusy = state.isSaving || !!state.signIn;
         const isOneProvider =
             new Set(inputs.kinds.map((option) => authMethodKinds[option].provider)).size < 2;
@@ -322,10 +321,12 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             });
             try {
                 if (inputs.authMethod) {
+                    const secret = (kindDetails?.secretHint && state.secret.trim()) || undefined;
                     await buildClient.call('updateAuthMethod', {
                         id: inputs.authMethod.id,
                         name: state.name,
-                        secret: (kindDetails?.secretHint && state.secret) || undefined,
+                        secret,
+                        planSignInSessionId: state.signIn?.sessionId,
                         color: state.color,
                         fallbackAuthMethodId,
                         scopes: [
@@ -333,6 +334,11 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                         ],
                         isDisabled: state.isDisabled,
                         allowsRestrictedData: state.allowsRestrictedData,
+                    });
+                    const hasNewLogin = !!state.signIn || !!secret;
+                    /** The server dropped the sign-in once it saved the token. */
+                    updateState({
+                        signIn: undefined,
                     });
                     dispatch(
                         new events.saved({
@@ -346,6 +352,9 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                                 ],
                                 isDisabled: state.isDisabled,
                                 allowsRestrictedData: state.allowsRestrictedData,
+                                isLoginRefused: hasNewLogin
+                                    ? undefined
+                                    : inputs.authMethod.isLoginRefused,
                             },
                         }),
                     );
@@ -402,7 +411,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
         }
 
         async function startSignIn() {
-            if (isBusy || !kind || inputs.authMethod) {
+            if (isBusy || !kind) {
                 return;
             }
             updateState({
@@ -473,7 +482,11 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
 
         const signInSection = state.signIn?.isSignedIn
             ? html`
-                  <span class="hint">Signed in. Name it and press Add to save it.</span>
+                  <span class="hint">
+                      ${inputs.authMethod
+                          ? 'Signed in. Press Save to log in with it from now on.'
+                          : 'Signed in. Name it and press Add to save it.'}
+                  </span>
               `
             : state.signIn
               ? html`

@@ -3,10 +3,12 @@ import {
     type NotifyParams,
     PrStatus,
     sidebarThreadOrigins,
+    threadTabNames,
     toReviewPrPaths,
 } from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
+import {type SelectFrom, setFirstLetterCasing, StringCase} from '@augment-vir/common';
 import {
     buildPluginId,
     busyThreadStatuses,
@@ -19,36 +21,41 @@ import {isThreadWorking, readShownThreadStatus} from '../util/thread-activity.js
 
 /** The parts of a thread its notifications depend on. */
 export type NotifierThread = Readonly<
-    Pick<
+    SelectFrom<
         Thread,
-        | 'id'
-        | 'cwd'
-        | 'title'
-        | 'status'
-        | 'isPriority'
-        | 'isAskingQuestion'
-        | 'backgroundTaskCount'
-        | 'origin'
-        | 'prUrl'
-        | 'parentThreadId'
-        | 'ownerUserId'
+        {
+            id: true;
+            cwd: true;
+            title: true;
+            status: true;
+            isPriority: true;
+            isAskingQuestion: true;
+            backgroundTaskCount: true;
+            origin: true;
+            prUrl: true;
+            parentThreadId: true;
+            ownerUserId: true;
+        }
     >
 >;
 
 /** The parts of a folder its review notification depends on. */
 export type NotifierFolder = ReturnType<PluginServerHost['listFolderPrStatuses']>[number];
 
-/** What a thread entering each status did, for the statuses that need the user. */
+/**
+ * What a thread entering each status did, for the statuses that need the user, as a phrase that
+ * follows the name of the tab that did it.
+ */
 const attentionReasons: Readonly<
     Record<ThreadStatus, ((thread: NotifierThread) => string) | undefined>
 > = {
     [ThreadStatus.Idle]: undefined,
     [ThreadStatus.Running]: undefined,
     [ThreadStatus.NeedsApproval](thread) {
-        return thread.isAskingQuestion ? 'Asked you a question' : 'Waits on your approval';
+        return thread.isAskingQuestion ? 'asked you a question' : 'waits on your approval';
     },
     [ThreadStatus.Failed]() {
-        return 'Failed';
+        return 'failed';
     },
 };
 
@@ -112,7 +119,8 @@ function findFolderThreadPaths({
         if (
             candidate.origin === ThreadOrigin.User &&
             candidate.cwd === thread.cwd &&
-            candidate.ownerUserId === thread.ownerUserId
+            /** Watch mode starts its threads outside any request, so they have no owner. */
+            (!thread.ownerUserId || candidate.ownerUserId === thread.ownerUserId)
         ) {
             return [
                 buildPluginId,
@@ -210,21 +218,34 @@ export function findThreadNotification({
                     : BuildNotificationName.ThreadFinished
             ]
           : undefined;
-    return type
-        ? {
-              type,
-              title: thread.title || 'Untitled thread',
-              reason: attentionReason || 'Finished',
-              paths: threadPathFinders[thread.origin]({
-                  thread,
-                  threads,
-              }),
-              folder: thread.cwd,
-              audience: {
-                  ownerUserId: thread.ownerUserId || undefined,
-              },
-          }
-        : undefined;
+    if (!type) {
+        return undefined;
+    }
+    const paths = threadPathFinders[thread.origin]({
+        thread,
+        threads,
+    });
+    /**
+     * A thread shown in another thread's tabs, such as an AI Watch tab, goes by the title of the
+     * sidebar thread it opens, since its own title never shows in the sidebar, and its tab's name.
+     */
+    const shownThread =
+        paths[0] === buildPluginId && paths[1] !== thread.id
+            ? Array.from(threads).find(({id}) => id === paths[1])
+            : undefined;
+    const action = attentionReason || 'finished';
+    return {
+        type,
+        title: shownThread?.title || thread.title || 'Untitled thread',
+        reason: shownThread
+            ? `${threadTabNames[thread.origin]} ${action}`
+            : setFirstLetterCasing(action, StringCase.Upper),
+        paths,
+        folder: thread.cwd,
+        audience: {
+            ownerUserId: thread.ownerUserId || undefined,
+        },
+    };
 }
 
 /**
@@ -237,7 +258,7 @@ export function createThreadNotifier({
 }: Readonly<{
     notify: (params: NotifyParams) => void;
     /** Takes back the notifications of `type` that open `paths`. */
-    rescind: (params: Readonly<Pick<NotifyParams, 'type' | 'paths'>>) => void;
+    rescind: (params: Readonly<SelectFrom<NotifyParams, {type: true; paths: true}>>) => void;
 }>) {
     const threads = new Map<string, NotifierThread>();
     const folders = new Map<string, NotifierFolder>();
@@ -326,7 +347,7 @@ export function createThreadNotifier({
         }
         waitingFinishes.delete(thread.id);
         const resolvedNotification =
-            notification ??
+            notification ||
             findThreadNotification({
                 previous: workingThread,
                 thread,
@@ -405,7 +426,7 @@ export function createThreadNotifier({
             } else if (hasUnfinishedWork(thread)) {
                 return;
             } else if (thread.origin === ThreadOrigin.User) {
-                userThread ??= thread;
+                userThread ||= thread;
             }
         }
         if (userThread) {

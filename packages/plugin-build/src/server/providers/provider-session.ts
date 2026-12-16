@@ -4,10 +4,11 @@ import {type UsageRecordInput} from '@agent-storm/plugin-usage/src/usage-exports
 import {check} from '@augment-vir/assert';
 import {
     getObjectTypedEntries,
+    typedObjectFromEntries,
     type MaybePromise,
     type Overwrite,
     type PartialWithUndefined,
-    typedObjectFromEntries,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {
     type ApprovalDecision,
@@ -44,7 +45,7 @@ export function filterStringEnv(env: Readonly<Record<string, string | undefined>
 
 /** An item as a provider describes it, before it belongs to a thread and turn. */
 export type ProviderItem = Readonly<
-    Pick<ThreadItem, 'kind' | 'status' | 'title' | 'text'> & {
+    SelectFrom<ThreadItem, {kind: true; status: true; title: true; text: true}> & {
         /** The provider's own id for the item, which later updates to the same item reuse. */
         providerItemId: string;
     }
@@ -52,17 +53,19 @@ export type ProviderItem = Readonly<
 
 /** What one model response spent. A repeated `dedupeKey` replaces the earlier record. */
 export type ProviderUsage = Readonly<
-    Pick<
+    SelectFrom<
         UsageRecordInput,
-        | 'dedupeKey'
-        | 'model'
-        | 'speed'
-        | 'inputTokens'
-        | 'outputTokens'
-        | 'cacheReadTokens'
-        | 'cacheWriteTokens'
-        | 'reasoningTokens'
-        | 'isPlanCovered'
+        {
+            dedupeKey: true;
+            model: true;
+            speed: true;
+            inputTokens: true;
+            outputTokens: true;
+            cacheReadTokens: true;
+            cacheWriteTokens: true;
+            reasoningTokens: true;
+            isPlanCovered: true;
+        }
     >
 >;
 
@@ -95,7 +98,7 @@ export type ProviderSink = Readonly<{
      */
     findItem(
         providerItemId: string,
-    ): Promise<Pick<ProviderItem, 'kind' | 'title' | 'text'> | undefined>;
+    ): Promise<SelectFrom<ProviderItem, {kind: true; title: true; text: true}> | undefined>;
     setStatus(status: ThreadStatus): MaybePromise<void>;
     setBackgroundTaskCount(count: number): MaybePromise<void>;
     /**
@@ -111,14 +114,17 @@ export type ProviderSink = Readonly<{
      */
     requestApproval(
         request: Readonly<
-            Pick<ApprovalRequest, 'kind' | 'title' | 'detail' | 'reason'> & ProviderRequestId
+            SelectFrom<ApprovalRequest, {kind: true; title: true; detail: true; reason: true}> &
+                ProviderRequestId
         >,
         signal?: AbortSignal | undefined,
     ): Promise<ApprovalDecision>;
     /** Shows the user, in red in the chat, why something the provider did failed. */
     addErrorNotice(text: string): MaybePromise<void>;
     /** Logs a model response's tokens in the Usage plugin, when it runs. Never throws. */
-    recordUsage(usage: ProviderUsage & Pick<UsageRecordInput, 'authMethod'>): MaybePromise<void>;
+    recordUsage(
+        usage: ProviderUsage & SelectFrom<UsageRecordInput, {authMethod: true}>,
+    ): MaybePromise<void>;
     /** The provider says its plan's rate limits changed, so Usage reads them again. */
     reportRateLimitsChanged(): void;
     /** The reply that just ended reached the login's plan limit. */
@@ -130,6 +136,11 @@ export type ProviderSink = Readonly<{
             isOnExtraUsage: boolean;
         }>,
     ): void;
+    /**
+     * The reply that just ended either had its login refused or got a reply with it, so the user
+     * can see which auth methods need signing in again.
+     */
+    reportLoginCheck(isLoginRefused: boolean): void;
     /**
      * The reply that just ended said whether the session's faster speed tier worked, which the
      * session reports only while it asks for one.

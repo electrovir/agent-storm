@@ -6,8 +6,6 @@ import {AiProvider, AuthMethodKind, AuthScope} from '../build-api.js';
 import {
     filterUsableAuthMethods,
     findLoginAuthMethod,
-    listAuthMethodCandidates,
-    pickAuthMethodId,
     readAuthDefaults,
     skipSpentPlans,
     writeAuthDefaults,
@@ -52,89 +50,9 @@ describe(readAuthDefaults.name, () => {
     });
 });
 
-describe(pickAuthMethodId.name, () => {
-    const claudeIds = [
-        'work-key',
-        'personal-plan',
-    ];
-
-    it('prefers the thread, then the folder, then the global default', () => {
-        assert.deepEquals(
-            [
-                'personal-plan',
-                undefined,
-            ].map((threadAuthMethodId) => {
-                return pickAuthMethodId({
-                    candidateIds: listAuthMethodCandidates({
-                        defaults,
-                        folder: '/repos/other',
-                        provider: AiProvider.Claude,
-                        threadAuthMethodId,
-                        origin: undefined,
-                    }),
-                    availableIds: claudeIds,
-                });
-            }),
-            [
-                'personal-plan',
-                'work-key',
-            ],
-        );
-        assert.strictEquals(
-            pickAuthMethodId({
-                candidateIds: listAuthMethodCandidates({
-                    defaults,
-                    folder: '/repos/personal',
-                    provider: AiProvider.Claude,
-                    threadAuthMethodId: undefined,
-                    origin: undefined,
-                }),
-                availableIds: claudeIds,
-            }),
-            'personal-plan',
-        );
-    });
-
-    it("prefers the origin's default over the folder's", () => {
-        assert.strictEquals(
-            pickAuthMethodId({
-                candidateIds: listAuthMethodCandidates({
-                    defaults,
-                    folder: '/repos/personal',
-                    provider: AiProvider.Claude,
-                    threadAuthMethodId: undefined,
-                    origin: ThreadOrigin.Review,
-                }),
-                availableIds: [
-                    ...claudeIds,
-                    'review-plan',
-                ],
-            }),
-            'review-plan',
-        );
-    });
-
-    it('skips a deleted method and one saved for the other provider', () => {
-        assert.strictEquals(
-            pickAuthMethodId({
-                candidateIds: [
-                    'deleted',
-                    'openai-key',
-                    'work-key',
-                ],
-                availableIds: claudeIds,
-            }),
-            'work-key',
-        );
-    });
-});
-
 describe(skipSpentPlans.name, () => {
-    function findFallback(spentIds: ReadonlyArray<string>) {
-        const [
-            team,
-            ...others
-        ] = [
+    function findFallback(spentIds: ReadonlyArray<string>, useIndex = false) {
+        const authMethods = [
             {
                 id: 'team',
                 fallbackAuthMethodId: 'backup',
@@ -160,12 +78,18 @@ describe(skipSpentPlans.name, () => {
             };
         });
         return skipSpentPlans({
-            authMethod: assertWrap.isDefined(team),
-            authMethods: [
-                assertWrap.isDefined(team),
-                ...others,
-            ],
-        })?.id;
+            authMethod: assertWrap.isDefined(authMethods[0]),
+            authMethods: useIndex
+                ? new Map(
+                      authMethods.map((authMethod) => {
+                          return [
+                              authMethod.id,
+                              authMethod,
+                          ];
+                      }),
+                  )
+                : authMethods,
+        }).id;
     }
 
     it('follows fallbacks past spent plans', () => {
@@ -183,12 +107,26 @@ describe(skipSpentPlans.name, () => {
         );
     });
 
-    it('gives up when the chain loops back to a spent plan', () => {
-        assert.isUndefined(
+    it('stops before revisiting a spent plan when using the method index', () => {
+        assert.strictEquals(
+            findFallback(
+                [
+                    'team',
+                    'backup',
+                ],
+                true,
+            ),
+            'backup',
+        );
+    });
+
+    it("ends on the chain's last plan when every plan is spent", () => {
+        assert.strictEquals(
             findFallback([
                 'team',
                 'backup',
             ]),
+            'backup',
         );
     });
 });

@@ -18,7 +18,13 @@ import {
     type SessionStore,
 } from '@anthropic-ai/claude-agent-sdk';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, mapObjectValues, wait, wrapInTry} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    mapObjectValues,
+    wait,
+    wrapInTry,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdtemp, rm} from 'node:fs/promises';
@@ -58,7 +64,9 @@ import {
     classifyClaudeCommands,
     dispatchClaudeSkillMentions,
     findClaudeConfigDir,
-    hasSkillMention,
+    findHiddenRepoSkills,
+    hasSkillOrRepoSkillMention,
+    pointToHiddenRepoSkills,
     readClaudeCommandOrigins,
 } from './claude-commands.js';
 import {
@@ -194,7 +202,10 @@ function readClaudeFastModeCheck({
     fast_mode_state: fastModeState,
     fast_mode_disabled_reason: disabledReason,
 }: Readonly<
-    Pick<Extract<SDKMessage, {type: 'result'}>, 'fast_mode_state' | 'fast_mode_disabled_reason'>
+    SelectFrom<
+        Extract<SDKMessage, {type: 'result'}>,
+        {fast_mode_state: true; fast_mode_disabled_reason: true}
+    >
 >) {
     if (fastModeState == undefined || disabledReason === 'pending') {
         return undefined;
@@ -812,6 +823,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     commands,
                     {skills},
                     origins,
+                    hiddenRepoSkills,
                 ] = await Promise.all([
                     claudeQuery.supportedCommands(),
                     claudeQuery.reloadSkills(),
@@ -821,10 +833,16 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         home: homedir(),
                         agentStormSkillsDir,
                     }),
+                    findHiddenRepoSkills({
+                        cwd,
+                        configDir: findClaudeConfigDir(),
+                        home: homedir(),
+                    }),
                 ]);
                 return classifyClaudeCommands({
                     commands,
-                    skillNames: skills.map((skill) => skill.name),
+                    skills,
+                    hiddenRepoSkillNames: hiddenRepoSkills.map(({name}) => name),
                     origins,
                 });
             } finally {
@@ -1435,11 +1453,14 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         state.isPlanLimitReached = false;
                     }
                     if (state.hasAuthFailed) {
+                        sink.reportLoginCheck(true);
                         /**
                          * Claude Code keeps the credentials it started with, so a revoked token
                          * fails every later turn until a new process reads the user's new login.
                          */
                         sink.releaseSession();
+                    } else if (message.subtype === 'success' && !message.is_error) {
+                        sink.reportLoginCheck(false);
                     }
                 }
             }
@@ -1719,15 +1740,31 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     },
                 },
                 async send({text, userTextStart}) {
-                    /** Skips asking Claude Code for its commands when no `$` could start a mention. */
-                    const content = hasSkillMention(text.slice(userTextStart))
-                        ? claudeQuery.supportedCommands().then((commands) => {
-                              return dispatchClaudeSkillMentions({
-                                  text,
-                                  commandNames: commands.map((command) => command.name),
-                                  mentionsFrom: userTextStart,
-                              });
-                          })
+                    /** Skips asking Claude Code for its commands when no word could start a mention. */
+                    const content = hasSkillOrRepoSkillMention(text.slice(userTextStart))
+                        ? Promise.all([
+                              claudeQuery.supportedCommands(),
+                              findHiddenRepoSkills({
+                                  cwd,
+                                  configDir: env?.CLAUDE_CONFIG_DIR || findClaudeConfigDir(),
+                                  home: homedir(),
+                              }),
+                          ]).then(
+                              ([
+                                  commands,
+                                  hiddenRepoSkills,
+                              ]) => {
+                                  return dispatchClaudeSkillMentions({
+                                      text: pointToHiddenRepoSkills({
+                                          text,
+                                          hiddenRepoSkills,
+                                          mentionsFrom: userTextStart,
+                                      }),
+                                      commandNames: commands.map((command) => command.name),
+                                      mentionsFrom: userTextStart,
+                                  });
+                              },
+                          )
                         : text;
                     /**
                      * Looking up the commands takes a moment, so a later message without a mention

@@ -1,3 +1,4 @@
+import {type SelectFrom} from '@augment-vir/common';
 import {type AiProvider, type ProviderModel} from '../build-api.js';
 import {type openListingCache} from './listing-cache.js';
 
@@ -18,7 +19,10 @@ export function createModelListings({
     listingCache,
 }: Readonly<{
     listModels(target: ModelListingTarget): Promise<ProviderModel[]>;
-    listingCache: Pick<Awaited<ReturnType<typeof openListingCache>>, 'readModels' | 'saveModels'>;
+    listingCache: SelectFrom<
+        Awaited<ReturnType<typeof openListingCache>>,
+        {readModels: true; saveModels: true}
+    >;
 }>) {
     const listings = new Map<
         string,

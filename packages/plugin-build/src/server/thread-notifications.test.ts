@@ -1,6 +1,6 @@
 import {type NotifyParams, PrStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {selectFrom, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {buildPluginId, ThreadOrigin, ThreadStatus} from '../build-api.js';
 import {BuildNotificationName, buildNotificationTypes} from '../notification-types.js';
@@ -119,10 +119,11 @@ describe(findThreadNotification.name, () => {
         );
     });
 
-    it("routes a watch thread to its folder's sidebar thread, or to its PR without one", () => {
+    it("routes an ownerless watch thread to its folder's sidebar thread, or to its PR without one", () => {
         const watchThread: NotifierThread = {
             ...runningThread,
             id: 'watch-thread',
+            title: 'PR 12 rebase',
             origin: ThreadOrigin.Watch,
             prUrl: 'https://github.com/example/app/pull/12',
         };
@@ -137,27 +138,47 @@ describe(findThreadNotification.name, () => {
                     previous: watchThread,
                     thread: questionThread,
                     threads: [
-                        userThread,
+                        {
+                            ...userThread,
+                            ownerUserId: 'user-1',
+                        },
                     ],
-                })?.paths,
+                }),
                 findThreadNotification({
                     previous: watchThread,
                     thread: questionThread,
                     threads: [],
-                })?.paths,
-            ],
+                }),
+            ].map((notification) => {
+                return (
+                    notification &&
+                    selectFrom(notification, {
+                        title: true,
+                        reason: true,
+                        paths: true,
+                    })
+                );
+            }),
             [
-                [
-                    buildPluginId,
-                    userThread.id,
-                    watchThread.id,
-                ],
-                [
-                    'review',
-                    'example',
-                    'app',
-                    '12',
-                ],
+                {
+                    title: userThread.title,
+                    reason: 'AI Watch asked you a question',
+                    paths: [
+                        buildPluginId,
+                        userThread.id,
+                        watchThread.id,
+                    ],
+                },
+                {
+                    title: watchThread.title,
+                    reason: 'Asked you a question',
+                    paths: [
+                        'review',
+                        'example',
+                        'app',
+                        '12',
+                    ],
+                },
             ],
         );
     });
@@ -191,7 +212,7 @@ describe(findThreadNotification.name, () => {
 
 describe(createThreadNotifier.name, () => {
     it('takes back the attention notification once the question is answered', () => {
-        const rescinded: Pick<NotifyParams, 'type' | 'paths'>[] = [];
+        const rescinded: SelectFrom<NotifyParams, {type: true; paths: true}>[] = [];
         const notifier = createThreadNotifier({
             notify() {},
             rescind(params) {
@@ -662,7 +683,7 @@ describe(createThreadNotifier.name, () => {
 
     it('notifies a review once its threads stop working, takes it back when the PR stops being ready, and notifies again once it is', () => {
         const sent: NotifyParams[] = [];
-        const rescinded: Pick<NotifyParams, 'type' | 'paths'>[] = [];
+        const rescinded: SelectFrom<NotifyParams, {type: true; paths: true}>[] = [];
         const notifier = createThreadNotifier({
             notify(params) {
                 sent.push(params);

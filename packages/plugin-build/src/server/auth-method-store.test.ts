@@ -56,9 +56,55 @@ describe(openAuthMethodStore.name, () => {
                     planLimitResetsAt: undefined,
                     customProviderId: undefined,
                     allowsRestrictedData: true,
+                    isLoginRefused: undefined,
                 },
             ]);
             assert.strictEquals((await stat(join(dir, 'auth-methods.json'))).mode & 0o777, 0o600);
+        } finally {
+            await rm(dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('flags a refused login until its secret is replaced', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
+        try {
+            const store = openAuthMethodStore(dir);
+            const plan = await store.add({
+                name: 'Personal plan',
+                kind: AuthMethodKind.ClaudePlan,
+                secret: '/plans/old',
+            });
+
+            assert.isFalse(
+                await store.setIsLoginRefused({
+                    authMethod: {
+                        id: plan.id,
+                        secret: '/plans/other',
+                    },
+                    isLoginRefused: true,
+                }),
+            );
+            assert.isTrue(
+                await store.setIsLoginRefused({
+                    authMethod: {
+                        id: plan.id,
+                        secret: '/plans/old',
+                    },
+                    isLoginRefused: true,
+                }),
+            );
+            assert.isTrue((await store.list())[0]?.isLoginRefused);
+
+            await store.update({
+                id: plan.id,
+                name: 'Personal plan',
+                secret: '/plans/new',
+            });
+
+            assert.isUndefined((await store.list())[0]?.isLoginRefused);
         } finally {
             await rm(dir, {
                 recursive: true,

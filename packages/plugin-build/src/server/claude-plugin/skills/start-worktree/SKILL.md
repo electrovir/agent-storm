@@ -31,6 +31,7 @@ Call `move_to_worktree` with `isRequestedByUser: true`, `isFreshThread`, the bra
 -   `staysInWorktree`: this thread is fresh and already in a worktree, so it keeps that worktree and everything already in it. A worktree that was on the default branch is now on the new branch. Continue with Step 4 here, in this same turn. The returned `branch` is the branch from here on.
 -   `movesAfterTurn`: this thread moves into the new worktree once this turn ends, and the continuation prompt carries on there. Give the user the branch name and end the turn.
 -   `startedNewThread`: a new thread does the work in a new worktree. Give the user its `threadId`, `folder`, and branch, say that thread has taken over, and stop.
+-   `staysInCheckout`: this folder can't have worktrees, so there is no branch or worktree. Do the work here, in this same turn, following the "Do the work" section with the user's input as the spec, then give its Report and stop. Skip Step 4 and every later step of the skill that called this one, so nothing is committed or opened as a PR.
 
 If the call fails with an error that says to retry, call it again. If it fails otherwise, stop and surface its error. From here on, nothing touches the checkout the work started from.
 

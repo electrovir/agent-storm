@@ -8,7 +8,7 @@ import {
 } from '@agent-storm/common';
 import {createFolderData, type AppContext} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
-import {getObjectTypedEntries, removeNullishValues} from '@augment-vir/common';
+import {getObjectTypedEntries, removeNullishValues, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {RuntimeMode, ThreadOrigin, threadShape, type buildApi} from '../build-api.js';
 import {buildMemory, toComposerDraftKey} from './build-memory.js';
@@ -165,6 +165,23 @@ describe(findActiveThread.name, () => {
     });
 });
 
+describe(storeThread.name, () => {
+    it('drops a thread that changed after it was archived', () => {
+        const state = createBuildState();
+        const thread = {
+            ...baseThread,
+            id: 'archiving',
+            origin: ThreadOrigin.User,
+        };
+        storeThread(state, thread);
+        storeThread(state, {
+            ...thread,
+            archivedAt: 1,
+        });
+        assert.isUndefined(findStateThread(state, thread.id));
+    });
+});
+
 describe(loadThreads.name, () => {
     it('keeps live updates and archives received during a list request', async () => {
         const thread = {
@@ -295,7 +312,7 @@ describe(openThreadDraft.name, () => {
                     [buildActivityId]: createBuildState(),
                 },
                 navigate() {},
-            } satisfies unknown as Pick<AppContext, 'activityStates' | 'navigate'>,
+            } satisfies unknown as SelectFrom<AppContext, {activityStates: true; navigate: true}>,
             repoPath,
             text,
             title,

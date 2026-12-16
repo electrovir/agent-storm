@@ -18,7 +18,7 @@ import {
     planLimitsShape,
     UsageProvider,
 } from '@agent-storm/plugin-usage/src/usage-api.js';
-import {selectFrom} from '@augment-vir/common';
+import {selectFrom, type SelectFrom} from '@augment-vir/common';
 import {
     defineShape,
     enumShape,
@@ -30,6 +30,7 @@ import {
 
 export {
     aiChatPaneId,
+    aiChatTabLabel,
     AiProvider,
     buildPluginId,
     ReasoningEffort,
@@ -38,12 +39,9 @@ export {
     ThreadStatus,
 } from '@agent-storm/common';
 
-/** An AI Chat tab's label, and a side chat's title until it gets a generated one. */
-export const aiChatTabLabel = 'AI Chat';
-
 /** Whether a side chat's title is short enough to name its tab. */
 export function isTabName(title: string) {
-    return !!title.trim() && title.trim().split(/\s+/).length <= 2;
+    return /^\s*\S+(?:\s+\S+)?\s*$/.test(title);
 }
 
 const threadScopePrefix = 'build:';
@@ -118,7 +116,7 @@ export function selectVisibleCustomProviders({
 }: Readonly<{
     customProviders: ReadonlyArray<CustomProvider>;
     /** Undefined for the server's own calls. */
-    user: Readonly<Pick<PublicUser, 'role'>> | undefined;
+    user: Readonly<SelectFrom<PublicUser, {role: true}>> | undefined;
 }>) {
     return customProviders.map((customProvider) => {
         return user && user.role !== UserRole.Admin
@@ -365,6 +363,11 @@ export const authMethodShape = defineShape({
      * `AGENT_STORM_ALLOWS_RESTRICTED_DATA` tells the agent of a thread logging in with it.
      */
     allowsRestrictedData: nullableShape(false),
+    /**
+     * The provider refused the last login a thread made with it. Unset once a thread logs in with
+     * it again or its secret is replaced.
+     */
+    isLoginRefused: nullableShape(false),
 });
 
 export type AuthMethod = typeof authMethodShape.runtimeType;
@@ -1302,7 +1305,7 @@ export const buildApi = definePluginApi({
         /**
          * Renames an auth method and sets its color, fallback, scopes, whether it's disabled, and
          * whether it allows restricted data, unset for none (every tab for scopes, enabled for
-         * `isDisabled`), and replaces its secret when `secret` is set.
+         * `isDisabled`), and replaces its secret when `secret` or `planSignInSessionId` is set.
          */
         updateAuthMethod: {
             isAdminOnly: true,
@@ -1310,6 +1313,8 @@ export const buildApi = definePluginApi({
                 id: '',
                 name: '',
                 secret: nullableShape(''),
+                /** A finished `startPlanSignIn` of the method's kind, whose login replaces its own. */
+                planSignInSessionId: nullableShape(''),
                 /** As on {@link authMethodShape}. */
                 color: nullableShape(enumShape(AuthMethodColor)),
                 /** As on {@link authMethodShape}. */
@@ -1374,9 +1379,10 @@ export const buildApi = definePluginApi({
             responseShape: okResponseShape,
         },
         /**
-         * Signs in for a new auth method of a kind with `signIn` set. The user signs in at
-         * `signInUrl`, `planSignInDone` says how sign-in ended, and `addPlanSignIn` saves it. The
-         * secret never leaves the server.
+         * Signs in for an auth method of a kind with `signIn` set. The user signs in at
+         * `signInUrl`, `planSignInDone` says how sign-in ended, and `addPlanSignIn` saves it as a
+         * new method or `updateAuthMethod` swaps it in for a saved one's login. The secret never
+         * leaves the server.
          */
         startPlanSignIn: {
             isAdminOnly: true,
@@ -1531,6 +1537,11 @@ export const buildApi = definePluginApi({
                 modifiedAtMs: 0,
                 /** The file's bytes, base64-encoded. Empty unless `status` is `Loaded`. */
                 contentBase64: '',
+                /**
+                 * The URL path a loaded HTML file's frame loads it from, where its relative links
+                 * reach the files in its folder and beneath it. Empty otherwise.
+                 */
+                pageUrl: '',
                 /** What the server machine's file manager is called, such as Finder. */
                 fileManagerName: '',
             }),
@@ -1541,6 +1552,15 @@ export const buildApi = definePluginApi({
                 /** The tab's folder, which a relative `path` resolves against. */
                 folder: '',
                 /** Relative to `folder`, absolute, or starting with `~/`. */
+                path: '',
+            }),
+            responseShape: okResponseShape,
+        },
+        /** Shows a file in a Viewer tab beside a thread's chat, as its agent's `show_file` does. */
+        showThreadFile: {
+            requestShape: defineShape({
+                threadId: '',
+                /** Relative to the thread's folder, absolute, or starting with `~/`. */
                 path: '',
             }),
             responseShape: okResponseShape,
@@ -1631,6 +1651,11 @@ export const buildApi = definePluginApi({
             threadId: '',
             /** Absolute. */
             path: '',
+        }),
+        /** A thread's agent started a side chat, which opens as a tab beside its parent's chat. */
+        showSideChat: defineShape({
+            threadId: '',
+            parentThreadId: '',
         }),
     },
 });

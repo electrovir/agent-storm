@@ -32,6 +32,7 @@ import {
     type PartialWithUndefined,
     removeDuplicates,
     retry,
+    type SelectFrom,
     wrapInTry,
     wrapPromiseInTimeout,
 } from '@augment-vir/common';
@@ -47,8 +48,11 @@ import {
 } from 'agent-storm-util';
 import {
     type AnyDuration,
+    calculateRelativeDate,
     convertDuration,
     createFullDateInUserTimezone,
+    getNowInUtcTimezone,
+    toJsDate,
     toLocaleString,
 } from 'date-vir';
 import {createHash, randomUUID} from 'node:crypto';
@@ -78,6 +82,7 @@ import {
     providerLabels,
     RuntimeMode,
     selectVisibleCustomProviders,
+    type Thread,
     type ThreadItem,
     ThreadItemKind,
     ThreadItemStatus,
@@ -173,6 +178,7 @@ import {
     firstThreadItemOrder,
     interruptedTurnNotice,
 } from './thread-store.js';
+import {trimArchivedThreads} from './trim-archived-threads.js';
 import {addShellCommandContext, runUserShellCommand} from './user-shell.js';
 import {readViewerFile, revealViewerFile} from './viewer-file.js';
 import {createVoiceCalls} from './voice-call.js';
@@ -254,6 +260,25 @@ function assertSecretCanBePasted(kind: AuthMethodKind) {
     }
 }
 
+/** Wraps `task` so a call that starts while a previous call is still running does nothing. */
+function skipWhileRunning(task: () => Promise<void>) {
+    /** Mutated in place. */
+    const state = {
+        isRunning: false,
+    };
+    return async () => {
+        if (state.isRunning) {
+            return;
+        }
+        state.isRunning = true;
+        try {
+            await task();
+        } finally {
+            state.isRunning = false;
+        }
+    };
+}
+
 async function isFolderMissing(folder: string) {
     return await stat(folder).then(
         () => false,
@@ -265,8 +290,13 @@ async function isFolderMissing(folder: string) {
 
 export default definePluginServer({
     api: buildApi,
-    async start({emit, dataDir, tempDir, host, waitForPlugin}) {
-        const prismaClient = await openBuildDatabase(dataDir);
+    async start({emit, dataDir, tempDir, host, waitForPlugin, setStartupStatus}) {
+        const prismaClient = await openBuildDatabase({
+            dataDir,
+            onMigrating() {
+                setStartupStatus('Optimizing database…');
+            },
+        });
         const voiceCalls = createVoiceCalls({
             emit,
             host: {
@@ -308,8 +338,11 @@ export default definePluginServer({
                     ownerUserId: check.isString(threadId) ? threadOwners.get(threadId) : undefined,
                 });
                 if (thread) {
-                    voiceCalls.observeThread(thread);
-                    threadNotifier.observeThread(thread);
+                    /** Stopping a thread after archiving it still changes it. */
+                    if (thread.archivedAt == undefined) {
+                        voiceCalls.observeThread(thread);
+                        threadNotifier.observeThread(thread);
+                    }
                 } else if (
                     event === 'threadArchived' &&
                     checkValidShape(data, threadRequestShape)
@@ -356,12 +389,12 @@ export default definePluginServer({
                 },
             );
             readPrefixedThreadIds({
-                processIds: hostedProcessIds ?? [],
+                processIds: hostedProcessIds || [],
                 prefix: legacyHostedProcessIdPrefix,
             }).forEach((threadId) => legacyProcessThreadIds.add(threadId));
             const liveThreadIds = [
                 ...readPrefixedThreadIds({
-                    processIds: hostedProcessIds ?? [],
+                    processIds: hostedProcessIds || [],
                     prefix: hostedProcessIdPrefix,
                 }),
                 ...legacyProcessThreadIds,
@@ -573,9 +606,14 @@ export default definePluginServer({
             Record<
                 AuthMethodKind,
                 | ((authMethod: Readonly<StoredAuthMethod>) => Promise<
-                      Pick<
+                      SelectFrom<
                           PlanLimits,
-                          'planName' | 'windows' | 'resetCreditCount' | 'resetCredits'
+                          {
+                              planName: true;
+                              windows: true;
+                              resetCreditCount: true;
+                              resetCredits: true;
+                          }
                       > & {
                           /**
                            * What the plan billed beyond its limits this billing period, when it
@@ -645,7 +683,7 @@ export default definePluginServer({
                             provider,
                             authMethodKey: authMethodId,
                             resetCreditCount: reading.resetCreditCount ?? latest?.resetCreditCount,
-                            resetCredits: reading.resetCredits ?? latest?.resetCredits,
+                            resetCredits: reading.resetCredits || latest?.resetCredits,
                             problem: undefined,
                             checkedAt,
                         } satisfies PlanLimits,
@@ -1289,7 +1327,10 @@ export default definePluginServer({
         }: Readonly<{
             threadId: string;
             request: Readonly<
-                Pick<ApprovalRequest, 'kind' | 'title' | 'detail' | 'reason' | 'questions'> &
+                SelectFrom<
+                    ApprovalRequest,
+                    {kind: true; title: true; detail: true; reason: true; questions: true}
+                > &
                     ProviderRequestId
             >;
             signal: AbortSignal | undefined;
@@ -1367,7 +1408,10 @@ export default definePluginServer({
 
             async function openRequest(
                 request: Readonly<
-                    Pick<ApprovalRequest, 'kind' | 'title' | 'detail' | 'reason' | 'questions'> &
+                    SelectFrom<
+                        ApprovalRequest,
+                        {kind: true; title: true; detail: true; reason: true; questions: true}
+                    > &
                         ProviderRequestId
                 >,
                 signal: AbortSignal | undefined,
@@ -1570,6 +1614,28 @@ export default definePluginServer({
                         });
                     }
                 },
+                reportLoginCheck(isLoginRefused) {
+                    /** Not awaited: the session reporting it may be about to stop. */
+                    store
+                        .findAuthDetails(threadId)
+                        .then(resolveAuthMethod)
+                        .then(async (authMethod) => {
+                            if (
+                                authMethod &&
+                                (await authMethodStore.setIsLoginRefused({
+                                    authMethod,
+                                    isLoginRefused,
+                                }))
+                            ) {
+                                await emitAuthMethods();
+                            }
+                        })
+                        .catch((error: unknown) => {
+                            log.warning(
+                                `Saving whether thread ${threadId}'s login was refused failed: ${extractErrorMessage(error)}`,
+                            );
+                        });
+                },
                 async reportSpeedTierCheck({speedTier, ...check}) {
                     try {
                         const authMethod = await resolveAuthMethod(
@@ -1723,7 +1789,18 @@ export default definePluginServer({
             authMethodId,
             origin,
             customProviderId,
-        }: Readonly<Omit<Awaited<ReturnType<typeof store.findAuthDetails>>, 'processAuthKey'>>) {
+        }: Readonly<
+            SelectFrom<
+                Thread,
+                {
+                    provider: true;
+                    repoPath: true;
+                    authMethodId: true;
+                    origin: true;
+                    customProviderId: true;
+                }
+            >
+        >) {
             const [
                 settings,
                 authMethods,
@@ -1789,7 +1866,7 @@ export default definePluginServer({
             return authEnv
                 ? {
                       ...omitObjectKeys<Record<string, string>, string>(
-                          baseEnv || {},
+                          baseEnv || filterStringEnv(process.env),
                           providerAuthEnvNames[provider],
                       ),
                       ...authEnv,
@@ -2211,7 +2288,7 @@ export default definePluginServer({
             emitAuthMethodsAt(spentUntil);
             const fallback = await resolveAuthMethod(details);
             /** Claude's own error message already says the limit was reached. */
-            if (!fallback || isPlanSpent(fallback)) {
+            if (!fallback || fallback.id === spent.id) {
                 return;
             }
             const limitText = [
@@ -2348,7 +2425,7 @@ export default definePluginServer({
             titleDetails,
         }: ThreadTitleRequest) {
             try {
-                const details = titleDetails ?? (await store.findTitleDetails(threadId));
+                const details = titleDetails || (await store.findTitleDetails(threadId));
                 const isSideChat = details.origin === ThreadOrigin.SideChat;
                 /**
                  * A side chat keeps its name once it has a single word, so its tab doesn't change
@@ -2671,7 +2748,9 @@ export default definePluginServer({
             const providerItemId = `shell-${randomUUID()}`;
             /** A command run between turns would otherwise stretch the last turn's time to its end. */
             const turnId = busyThreadStatuses[status] ? readTurnId(threadId) : '';
-            async function putShellItem(update: Readonly<Pick<ThreadItem, 'status' | 'text'>>) {
+            async function putShellItem(
+                update: Readonly<SelectFrom<ThreadItem, {status: true; text: true}>>,
+            ) {
                 await store.putItem({
                     ...update,
                     threadId,
@@ -2776,8 +2855,10 @@ export default definePluginServer({
                 pluginLaunch,
                 ownerUserId: host.findRequestUser()?.id,
             });
+            /** A plain checkout that can't have worktrees starts the thread in place instead. */
+            const isWorktreeMade = isInWorktree && (await host.canCreateWorktree(folder));
             const firstMessage =
-                isInWorktree && isOpenWorktreeSkillUsed
+                isWorktreeMade && isOpenWorktreeSkillUsed
                     ? `${openWorktreeCommands[provider]} ${text}`
                     : text;
             const recordedMessage = shellCommand
@@ -2787,7 +2868,7 @@ export default definePluginServer({
                       text: firstMessage,
                   });
             async function startThread() {
-                if (isInWorktree) {
+                if (isWorktreeMade) {
                     /**
                      * Waits for the generated title so the branch isn't named from raw message
                      * text. Without one, the branch gets a placeholder name that a later title
@@ -3120,6 +3201,34 @@ export default definePluginServer({
             },
         };
 
+        /** Shows a file in a Viewer tab beside a thread's chat, and returns its absolute path. */
+        async function showThreadFile({
+            threadId,
+            path,
+        }: Readonly<{threadId: string; path: string}>) {
+            const thread = await store.findThread(threadId);
+            const file = await readViewerFile({
+                folder: thread.cwd || thread.repoPath,
+                path,
+                knownModifiedAtMs: 0,
+                host,
+            });
+            if (file.status !== ViewerFileStatus.Loaded) {
+                throw new Error(`Can't show ${file.resolvedPath}: ${file.status}.`);
+            }
+            emit(
+                'showViewerFile',
+                {
+                    threadId,
+                    path: file.resolvedPath,
+                },
+                {
+                    ownerUserId: thread.ownerUserId || undefined,
+                },
+            );
+            return file.resolvedPath;
+        }
+
         const callHandlers: PluginCallHandlers<typeof buildApi> = {
             listThreads: store.listActiveThreadGroups,
             async listModels({provider, authMethodId, customProviderId}) {
@@ -3210,7 +3319,7 @@ export default definePluginServer({
                 try {
                     const commands = await entry.listing;
                     return {
-                        commands: listingCache.readCommands(key) ?? commands,
+                        commands: listingCache.readCommands(key) || commands,
                     };
                 } catch (error) {
                     const fallback = listingCache.readCommands(key);
@@ -3503,7 +3612,7 @@ export default definePluginServer({
                         await sessions.get(threadId)?.catch(() => undefined)
                     )?.setModel({
                         model,
-                        effort: effort ?? undefined,
+                        effort: effort || undefined,
                         speedTier: speedTier || undefined,
                         isUltracodeEnabled: !!isUltracodeEnabled,
                     });
@@ -3514,7 +3623,7 @@ export default definePluginServer({
                 const thread = await store.updateThread(threadId, {
                     provider,
                     model,
-                    effort: effort ?? null,
+                    effort: effort || null,
                     speedTier: speedTier || null,
                     isUltracodeEnabled: !!isUltracodeEnabled,
                     customProviderId: customProviderId || null,
@@ -3671,6 +3780,7 @@ export default definePluginServer({
                 id,
                 name,
                 secret,
+                planSignInSessionId,
                 color,
                 fallbackAuthMethodId,
                 scopes,
@@ -3686,21 +3796,42 @@ export default definePluginServer({
                 if (secret?.trim() && kind) {
                     assertSecretCanBePasted(kind);
                 }
+                const signIn = planSignInSessionId
+                    ? planSignInRuns.get(planSignInSessionId)
+                    : undefined;
+                if (planSignInSessionId && !signIn) {
+                    throw new Error('This sign-in already ended. Start it again.');
+                } else if (signIn && signIn.kind !== kind) {
+                    throw new Error(
+                        `That sign-in is for a ${providerLabels[authMethodKinds[signIn.kind].provider]} ${authMethodKinds[signIn.kind].label}, not this auth method.`,
+                    );
+                }
+                const newSecret = signIn ? await signIn.run.secret : secret?.trim();
+                /** Its old login's folder, which nothing uses once the new login replaces it. */
+                const replacedMethod = signIn
+                    ? await authMethodStore.findWithSecret(id)
+                    : undefined;
                 await authMethodStore.update({
                     id,
                     name: name.trim(),
-                    secret: secret?.trim() || undefined,
+                    secret: newSecret || undefined,
                     color: color || undefined,
                     fallbackAuthMethodId: fallbackAuthMethodId || undefined,
                     scopes: scopes || undefined,
                     isDisabled: isDisabled ?? undefined,
                     allowsRestrictedData: allowsRestrictedData ?? undefined,
                 });
-                if (isDisabled || secret?.trim()) {
+                if (planSignInSessionId) {
+                    planSignInRuns.delete(planSignInSessionId);
+                }
+                if (isDisabled || newSecret) {
                     forgetPlanLoginLimits(id);
                 }
-                if (secret?.trim() && (await speedTierProblemStore.forgetAuthMethod(id))) {
+                if (newSecret && (await speedTierProblemStore.forgetAuthMethod(id))) {
                     emitSpeedTierProblems();
+                }
+                if (replacedMethod) {
+                    await planHomeRemovers[replacedMethod.kind]?.(replacedMethod.secret);
                 }
                 await emitAuthMethods();
                 return {
@@ -3995,6 +4126,12 @@ export default definePluginServer({
             },
             async archiveThread({threadId, deleteWorktree}) {
                 const thread = await store.findWorktreeDetails(threadId);
+                /**
+                 * Archived before stopping, so the sidebar drops the thread right away instead of
+                 * after the agent process exits, which can take seconds while the PTY daemon is
+                 * busy.
+                 */
+                await store.archiveThread(threadId);
                 await tracePerfSpan('stop session', () => stopSession(threadId));
                 await tracePerfSpan('kill shells', async () => {
                     try {
@@ -4018,7 +4155,6 @@ export default definePluginServer({
                         );
                     }
                 });
-                await store.archiveThread(threadId);
                 if (deleteWorktree && thread.worktreeBranch) {
                     const isWorktreeShared = await store.hasSidebarThreadInFolder(thread.cwd);
                     /**
@@ -4080,9 +4216,18 @@ export default definePluginServer({
                 voiceCalls.endCall(callId);
                 return ok;
             },
-            readViewerFile,
+            async readViewerFile(request) {
+                return await readViewerFile({
+                    ...request,
+                    host,
+                });
+            },
             async revealViewerFile(request) {
                 await revealViewerFile(request);
+                return ok;
+            },
+            async showThreadFile(request) {
+                await showThreadFile(request);
                 return ok;
             },
         };
@@ -4140,7 +4285,11 @@ export default definePluginServer({
                     return store.setThreadKeywords(params);
                 },
                 listFolders: host.listFolders,
+                canCreateWorktree: host.canCreateWorktree,
                 setWatchMode: host.setWatchMode,
+                async findAuthMethodName(thread) {
+                    return (await resolveAuthMethod(thread))?.name || '';
+                },
                 async requestApproval({threadId, signal, ...request}) {
                     const {decision} = await openThreadRequest({
                         threadId,
@@ -4191,27 +4340,18 @@ export default definePluginServer({
                         imagePaths,
                     });
                 },
-                async showFile({threadId, path}) {
-                    const thread = await store.findThread(threadId);
-                    const file = await readViewerFile({
-                        folder: thread.cwd || thread.repoPath,
-                        path,
-                        knownModifiedAtMs: 0,
-                    });
-                    if (file.status !== ViewerFileStatus.Loaded) {
-                        throw new Error(`Can't show ${file.resolvedPath}: ${file.status}.`);
-                    }
+                showFile: showThreadFile,
+                showSideChat({threadId, parentThreadId}) {
                     emit(
-                        'showViewerFile',
+                        'showSideChat',
                         {
                             threadId,
-                            path: file.resolvedPath,
+                            parentThreadId,
                         },
                         {
-                            ownerUserId: thread.ownerUserId || undefined,
+                            ownerUserId: host.findRequestUser()?.id,
                         },
                     );
-                    return file.resolvedPath;
                 },
                 async readCheckoutState(folder) {
                     async function readGit(args: ReadonlyArray<string>) {
@@ -4527,26 +4667,48 @@ export default definePluginServer({
             ).milliseconds,
         );
 
-        /** Mutated in place. */
-        const deletedWorktreeSweepState = {
-            isRunning: false,
-        };
         const deletedWorktreeSweep = setInterval(
-            async () => {
-                if (deletedWorktreeSweepState.isRunning) {
-                    return;
-                }
-                deletedWorktreeSweepState.isRunning = true;
-                try {
-                    await archiveThreadsWithDeletedFolders();
-                    await createWorktreeThreads();
-                } finally {
-                    deletedWorktreeSweepState.isRunning = false;
-                }
-            },
+            skipWhileRunning(async () => {
+                await archiveThreadsWithDeletedFolders();
+                await createWorktreeThreads();
+            }),
             convertDuration(
                 {
                     minutes: 1,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds,
+        );
+
+        const trimOldArchivedThreads = skipWhileRunning(async () => {
+            try {
+                await trimArchivedThreads({
+                    prismaClient,
+                    archivedBefore: toJsDate(
+                        calculateRelativeDate(getNowInUtcTimezone(), {
+                            days: -3,
+                        }),
+                    ),
+                    isThreadInUse(threadId) {
+                        return sessions.has(threadId);
+                    },
+                });
+            } catch (error) {
+                log.warning(`Trimming archived threads failed: ${extractErrorMessage(error)}`);
+            }
+        });
+
+        /** Not awaited: the first trim of a long history takes a while. */
+        void trimOldArchivedThreads();
+        const archivedThreadTrimSweep = setInterval(
+            () => {
+                void trimOldArchivedThreads();
+            },
+            convertDuration(
+                {
+                    hours: 1,
                 },
                 {
                     milliseconds: true,
@@ -4764,6 +4926,7 @@ export default definePluginServer({
                 authMethodRefreshes.timers.forEach((timer) => clearTimeout(timer));
                 authMethodRefreshes.timers.clear();
                 clearInterval(deletedWorktreeSweep);
+                clearInterval(archivedThreadTrimSweep);
                 clearInterval(idleSessionSweep);
                 stopFolderPrListener();
                 stopFirstAdminListener();

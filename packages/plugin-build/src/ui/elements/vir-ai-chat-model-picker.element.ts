@@ -1,8 +1,14 @@
 import {defineAppElement, isAdminLoggedIn} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    filterMap,
+    getEnumValues,
+    getOrSetFromMap,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
-import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {asyncProp, css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LoaderAnimated24Icon,
@@ -43,6 +49,7 @@ import {
     listenToCustomProviders,
     listenToSpeedTierProblems,
 } from '../../util/build-client.js';
+import {indexFirstById} from '../../util/index-first-by-id.js';
 import {readEffectiveEffort, reasoningEffortLabels} from '../../util/reasoning-effort.js';
 import {VirAiChatCustomProviderForm} from './vir-ai-chat-custom-provider-form.element.js';
 import {providerIcons, railProviderIcons} from './vir-ai-chat-model-picker-icons.js';
@@ -63,7 +70,7 @@ export type ModelSelection = Readonly<{
 }>;
 
 /** A rail entry: a provider, or one of the user's custom providers. */
-type ModelSource = Pick<ModelSelection, 'provider' | 'customProviderId'>;
+type ModelSource = SelectFrom<ModelSelection, {provider: true; customProviderId: true}>;
 
 /** A source, with the auth method its models are listed for. */
 type ModelRead = ModelSource &
@@ -84,19 +91,261 @@ const loaderIcon = createSizedIcon(LoaderAnimated24Icon, 14);
 const pencilIcon = createSizedIcon(LucidePencilIcon, 14);
 const plusIcon = createSizedIcon(LucidePlusIcon, 20);
 /** Providers that list their own models. Custom providers list theirs on the rail one by one. */
-const listingProviders = getEnumValues(AiProvider).filter(
-    (provider) => !usesCustomProvider[provider],
-);
+const builtInModelSources = getEnumValues(AiProvider)
+    .filter((provider) => !usesCustomProvider[provider])
+    .map((provider): ModelSource => {
+        return {
+            provider,
+            customProviderId: undefined,
+        };
+    });
+
+type ListedCustomProvider = CustomProvider | CustomProviderSummary;
+
+const emptyCustomProviders: ReadonlyArray<ListedCustomProvider> = [];
+const modelSourcesBySnapshot = new WeakMap<
+    ReadonlyArray<ListedCustomProvider>,
+    Readonly<{
+        sources: ReadonlyArray<ModelSource>;
+        sourcesByKey: ReadonlyMap<string, ReadonlyArray<ModelSource>>;
+        providersById: ReadonlyMap<string, ListedCustomProvider>;
+    }>
+>();
+
+function readModelSources(customProviders: ReadonlyArray<ListedCustomProvider>) {
+    return getOrSetFromMap(modelSourcesBySnapshot, customProviders, () => {
+        const sources = [
+            ...builtInModelSources,
+            ...customProviders.map((customProvider): ModelSource => {
+                return {
+                    provider: AiProvider.Custom,
+                    customProviderId: customProvider.id,
+                };
+            }),
+        ];
+        return {
+            sources,
+            sourcesByKey: Map.groupBy(sources, toSourceKey),
+            providersById: indexFirstById(customProviders),
+        };
+    });
+}
 
 /** Only admins get a custom provider whole, with the fields its form edits. */
 function isWholeCustomProvider(
-    customProvider: Readonly<CustomProvider | CustomProviderSummary>,
+    customProvider: Readonly<ListedCustomProvider>,
 ): customProvider is CustomProvider {
     return 'baseUrl' in customProvider;
 }
 
 function toSourceKey({customProviderId, provider}: ModelSource) {
     return customProviderId || provider;
+}
+
+function readProviderLabel(
+    provider: AiProvider,
+    customProvider: Readonly<ListedCustomProvider> | undefined,
+) {
+    return customProvider?.name || providerLabels[provider];
+}
+
+async function readModelListing(read: ModelRead) {
+    try {
+        const {models} = await buildClient.call('listModels', read);
+        return {
+            ...read,
+            list: {
+                models,
+            },
+        };
+    } catch (error) {
+        return {
+            ...read,
+            list: {
+                errorMessage: extractErrorMessage(error),
+            },
+        };
+    }
+}
+
+type ModelListing = Awaited<ReturnType<typeof readModelListing>>;
+
+const listingsBySnapshot = new WeakMap<ReadonlyArray<ModelListing>, Map<string, ModelListing[]>>();
+
+function groupModelListings(listings: ReadonlyArray<ModelListing>) {
+    return getOrSetFromMap(listingsBySnapshot, listings, () => {
+        const bySource = new Map<string, ModelListing[]>();
+        listings.forEach((listing) => {
+            getOrSetFromMap(bySource, toSourceKey(listing), () => []).push(listing);
+        });
+        return bySource;
+    });
+}
+
+const selectedModelByList = new WeakMap<
+    ReadonlyArray<Readonly<ProviderModel>>,
+    Readonly<{
+        modelId: string;
+        model: Readonly<ProviderModel> | undefined;
+    }>
+>();
+
+function findListedModel(models: ReadonlyArray<Readonly<ProviderModel>>, modelId: string) {
+    if (!models.length) {
+        return undefined;
+    }
+    const cached = selectedModelByList.get(models);
+    if (cached && cached.modelId === modelId) {
+        return cached.model;
+    }
+    const model = models.find(({id, isDefault}) => (modelId ? id === modelId : isDefault));
+    selectedModelByList.set(models, {
+        modelId,
+        model,
+    });
+    return model;
+}
+
+const searchTextByModel = new WeakMap<
+    Readonly<ProviderModel>,
+    Readonly<
+        SelectFrom<
+            ProviderModel,
+            {
+                name: true;
+                id: true;
+                description: true;
+            }
+        >
+    >
+>();
+
+function cacheModelSearchText(model: Readonly<ProviderModel>) {
+    const searchText = {
+        name: model.name.toLowerCase(),
+        id: model.id.toLowerCase(),
+        description: model.description.toLowerCase(),
+    };
+    searchTextByModel.set(model, searchText);
+    return searchText;
+}
+
+const searchMatchesByList = new WeakMap<
+    ReadonlyArray<Readonly<ProviderModel>>,
+    Readonly<{
+        query: string;
+        source: Readonly<ModelSource>;
+        matches: ReadonlyArray<Readonly<ProviderModel>>;
+        rows: ReadonlyArray<PickerRow>;
+    }>
+>();
+
+function readMatchingRows(
+    models: ReadonlyArray<Readonly<ProviderModel>>,
+    source: Readonly<ModelSource>,
+    query: string,
+) {
+    const previous = searchMatchesByList.get(models);
+    const isSameQuery = previous?.query === query;
+    if (
+        isSameQuery &&
+        previous.source.provider === source.provider &&
+        previous.source.customProviderId === source.customProviderId
+    ) {
+        return previous.rows;
+    }
+    const matches = isSameQuery
+        ? previous.matches
+        : (previous && query.includes(previous.query) ? previous.matches : models).filter(
+              (model) => {
+                  const searchText = searchTextByModel.get(model) || cacheModelSearchText(model);
+                  return (
+                      searchText.name.includes(query) ||
+                      searchText.id.includes(query) ||
+                      searchText.description.includes(query)
+                  );
+              },
+          );
+    const rows = matches.map((model) => toPickerRow(source, model));
+    searchMatchesByList.set(models, {
+        query,
+        source,
+        matches,
+        rows,
+    });
+    return rows;
+}
+
+const pickerRowByModel = new WeakMap<Readonly<ProviderModel>, PickerRow>();
+
+function toPickerRow(source: Readonly<ModelSource>, model: Readonly<ProviderModel>) {
+    const cached = pickerRowByModel.get(model);
+    if (
+        cached?.provider === source.provider &&
+        cached.customProviderId === source.customProviderId
+    ) {
+        return cached;
+    }
+    const row: PickerRow = {
+        provider: source.provider,
+        customProviderId: source.customProviderId,
+        key: `${toSourceKey(source)}/${model.id}`,
+        model,
+    };
+    pickerRowByModel.set(model, row);
+    return row;
+}
+
+const browseRowsByList = new WeakMap<
+    ReadonlyArray<Readonly<ProviderModel>>,
+    Readonly<
+        ModelSource & {
+            showsOlderModels: boolean;
+            rows: ReadonlyArray<PickerRow>;
+            currentRowCount: number;
+        }
+    >
+>();
+
+const emptyBrowseRows = {
+    rows: [],
+    currentRowCount: 0,
+};
+
+function readBrowseRows(
+    models: ReadonlyArray<Readonly<ProviderModel>>,
+    source: Readonly<ModelSource>,
+    showsOlderModels: boolean,
+) {
+    const cached = browseRowsByList.get(models);
+    if (
+        cached?.provider === source.provider &&
+        cached.customProviderId === source.customProviderId &&
+        cached.showsOlderModels === showsOlderModels
+    ) {
+        return cached;
+    }
+    /** Tallies the current models in the same pass that builds the rows, since this runs per render. */
+    let currentRowCount = 0;
+    const rows = filterMap(
+        models,
+        (model) => {
+            if (!model.isLegacy) {
+                currentRowCount++;
+            }
+            return model.isLegacy && !showsOlderModels ? undefined : toPickerRow(source, model);
+        },
+        check.isDefined,
+    );
+    const browseRows = {
+        provider: source.provider,
+        customProviderId: source.customProviderId,
+        showsOlderModels,
+        rows,
+        currentRowCount,
+    };
+    browseRowsByList.set(models, browseRows);
+    return browseRows;
 }
 
 /**
@@ -153,9 +402,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                   }>
                 | undefined,
             /** Undefined until the list loads. */
-            customProviders: undefined as
-                | ReadonlyArray<CustomProvider | CustomProviderSummary>
-                | undefined,
+            customProviders: undefined as ReadonlyArray<ListedCustomProvider> | undefined,
             highlightedIndex: 0,
             showsOlderModels: false,
             /** The effort row the keyboard is on. Undefined while it is on the model rows. */
@@ -182,26 +429,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                     reads: ReadonlyArray<ModelRead>;
                     readCount: number;
                 }>) {
-                    return await Promise.all(
-                        reads.map(async (read) => {
-                            try {
-                                const {models} = await buildClient.call('listModels', read);
-                                return {
-                                    ...read,
-                                    list: {
-                                        models,
-                                    },
-                                };
-                            } catch (error) {
-                                return {
-                                    ...read,
-                                    list: {
-                                        errorMessage: extractErrorMessage(error),
-                                    },
-                                };
-                            }
-                        }),
-                    );
+                    return await Promise.all(reads.map(readModelListing));
                 },
             }),
             /** Goes up to read the models again. */
@@ -608,35 +836,37 @@ export const VirAiChatModelPicker = defineAppElement<{
     },
     render({inputs, state, updateState, dispatch, events, host}) {
         const authMethods = state.authMethods;
-        const sources: ReadonlyArray<ModelSource> = [
-            ...listingProviders.map((provider) => {
-                return {
-                    provider,
-                    customProviderId: undefined,
-                };
-            }),
-            ...(state.customProviders || []).map((customProvider) => {
-                return {
-                    provider: AiProvider.Custom,
-                    customProviderId: customProvider.id,
-                };
-            }),
-        ];
-        function toModelRead(source: ModelSource): ModelRead | undefined {
-            return (
-                authMethods && {
-                    ...source,
-                    authMethodId: findLoginAuthMethod({
-                        candidateIds: inputs.authCandidateIds[source.provider],
-                        authMethods: filterUsableAuthMethods({
-                            authMethods,
-                            provider: source.provider,
-                            customProviderId: source.customProviderId,
-                            scope: inputs.authScope,
-                        }),
-                    })?.id,
-                }
-            );
+        const {sources, sourcesByKey, providersById} = readModelSources(
+            state.customProviders || emptyCustomProviders,
+        );
+        const readsBySource = new Map<string, ModelRead>();
+        function toModelRead({provider, customProviderId}: ModelSource) {
+            if (!authMethods) {
+                return undefined;
+            }
+            const key = toSourceKey({
+                provider,
+                customProviderId,
+            });
+            const cached = readsBySource.get(key);
+            if (cached) {
+                return cached;
+            }
+            const read = {
+                provider,
+                customProviderId,
+                authMethodId: findLoginAuthMethod({
+                    candidateIds: inputs.authCandidateIds[provider],
+                    authMethods: filterUsableAuthMethods({
+                        authMethods,
+                        provider,
+                        customProviderId,
+                        scope: inputs.authScope,
+                    }),
+                })?.id,
+            };
+            readsBySource.set(key, read);
+            return read;
         }
         if (authMethods) {
             state.modelRead.update({
@@ -644,13 +874,10 @@ export const VirAiChatModelPicker = defineAppElement<{
                 readCount: state.modelReadCount,
             });
         }
+        const listings = state.modelRead.lastResolvedValue;
+        const listingsBySource = listings && groupModelListings(listings);
         function findCustomProvider(customProviderId: string | undefined) {
-            return state.customProviders?.find(({id}) => id === customProviderId);
-        }
-        function readSourceLabel(source: ModelSource) {
-            return (
-                findCustomProvider(source.customProviderId)?.name || providerLabels[source.provider]
-            );
+            return customProviderId == undefined ? undefined : providersById.get(customProviderId);
         }
         /** Undefined while the source's models load. */
         function findModelList(source: ModelSource) {
@@ -666,56 +893,57 @@ export const VirAiChatModelPicker = defineAppElement<{
             const sourceRead = toModelRead(source);
             return (
                 sourceRead &&
-                state.modelRead.lastResolvedValue?.find((read) => {
-                    return (
-                        toSourceKey(read) === toSourceKey(sourceRead) &&
-                        read.authMethodId === sourceRead.authMethodId
-                    );
-                })?.list
+                listingsBySource
+                    ?.get(toSourceKey(sourceRead))
+                    ?.find(({authMethodId}) => authMethodId === sourceRead.authMethodId)?.list
             );
         }
-        function rowsFor(source: ModelSource) {
+        function findMatchingRows(source: ModelSource, searchQuery: string) {
             const list = findModelList(source);
-            return list && 'models' in list
-                ? list.models.map((model): PickerRow => {
-                      return {
-                          ...source,
-                          key: `${toSourceKey(source)}/${model.id}`,
-                          model,
-                      };
-                  })
-                : [];
+            if (!list || !('models' in list)) {
+                return [];
+            }
+            return readMatchingRows(list.models, source, searchQuery);
         }
         const activeSource: ModelSource = state.railSource || inputs;
         const query = state.query.trim().toLowerCase();
-        const providerRows = rowsFor(activeSource);
-        const currentRowCount = providerRows.filter((row) => !row.model.isLegacy).length;
+        const showsModelRows = state.isOpen && !state.customProviderForm;
+        const activeList = showsModelRows && !query ? findModelList(activeSource) : undefined;
+        const activeModels = activeList && 'models' in activeList ? activeList.models : undefined;
+        const {rows: browseRows, currentRowCount} = activeModels?.length
+            ? readBrowseRows(activeModels, activeSource, state.showsOlderModels)
+            : emptyBrowseRows;
+        const rows =
+            showsModelRows && query
+                ? sources.flatMap((source) => findMatchingRows(source, query))
+                : browseRows;
         /** Search always includes older models, so the toggle only shows while browsing. */
-        const hasOlderToggle = !query && currentRowCount < providerRows.length;
-        const rows = query
-            ? sources.flatMap(rowsFor).filter((row) => {
-                  return [
-                      row.model.name,
-                      row.model.id,
-                      row.model.description,
-                  ].some((text) => text.toLowerCase().includes(query));
-              })
-            : providerRows.filter((row) => state.showsOlderModels || !row.model.isLegacy);
+        const hasOlderToggle = currentRowCount < (activeModels?.length || 0);
         /** The older-models toggle trails the rows, so it takes the index after the last row. */
         const highlightCount = rows.length + (hasOlderToggle ? 1 : 0);
-        const selectedRow = sources.flatMap(rowsFor).find((row) => {
-            return (
-                toSourceKey(row) === toSourceKey(inputs) &&
-                (inputs.model ? row.model.id === inputs.model : row.model.isDefault)
-            );
-        });
+        function findSelectedRow() {
+            const matchingSources = sourcesByKey.get(toSourceKey(inputs));
+            if (!matchingSources) {
+                return undefined;
+            }
+            for (const source of matchingSources) {
+                const list = findModelList(source);
+                const model =
+                    list && 'models' in list && findListedModel(list.models, inputs.model);
+                if (model) {
+                    return toPickerRow(source, model);
+                }
+            }
+            return undefined;
+        }
+        const selectedRow = findSelectedRow();
         const highlightedRow = rows[state.highlightedIndex];
-        const efforts = selectedRow?.model.supportedEfforts ?? [];
+        const efforts = selectedRow?.model.supportedEfforts || [];
         const selectedEffort = readEffectiveEffort({
             model: selectedRow?.model,
             effort: inputs.effort,
         });
-        const speedTiers = selectedRow?.model.speedTiers ?? [];
+        const speedTiers = selectedRow?.model.speedTiers || [];
         const supportsUltracode = !!selectedRow?.model.supportsUltracode;
         const selectedSpeedTier = speedTiers.find((tier) => tier.id === inputs.speedTier);
         const checkedAuthMethodId = toModelRead(inputs)?.authMethodId;
@@ -743,7 +971,6 @@ export const VirAiChatModelPicker = defineAppElement<{
         const selectedSpeedTierProblem = speedTierProblems.find(
             ({tier}) => tier.id === selectedSpeedTier?.id,
         )?.problem;
-        const activeList = findModelList(activeSource);
         const emptyLabel = query
             ? 'No models found'
             : activeList
@@ -1105,9 +1332,11 @@ export const VirAiChatModelPicker = defineAppElement<{
                                               ?data-highlighted=${index ===
                                                   state.highlightedIndex &&
                                               !check.isNumber(state.effortIndex)}
-                                              ${row.model.description
-                                                  ? tooltip(row.model.description)
-                                                  : nothing}
+                                              ${guard([row.model.description], () => {
+                                                  return row.model.description
+                                                      ? tooltip(row.model.description)
+                                                      : nothing;
+                                              })}
                                               ${listen('click', () => {
                                                   selectModel(row);
                                               })}
@@ -1118,7 +1347,12 @@ export const VirAiChatModelPicker = defineAppElement<{
                                               ${row.model.name}${query
                                                   ? html`
                                                         <span class="option-provider">
-                                                            ${readSourceLabel(row)}
+                                                            ${readProviderLabel(
+                                                                row.provider,
+                                                                findCustomProvider(
+                                                                    row.customProviderId,
+                                                                ),
+                                                            )}
                                                         </span>
                                                     `
                                                   : nothing}
@@ -1279,17 +1513,22 @@ export const VirAiChatModelPicker = defineAppElement<{
                                           const isActive =
                                               !state.customProviderForm &&
                                               toSourceKey(source) === toSourceKey(activeSource);
-                                          const logoDataUrl = findCustomProvider(
+                                          const customProvider = findCustomProvider(
                                               source.customProviderId,
-                                          )?.logoDataUrl;
+                                          );
+                                          const label = readProviderLabel(
+                                              source.provider,
+                                              customProvider,
+                                          );
+                                          const logoDataUrl = customProvider?.logoDataUrl;
                                           return html`
                                               <button
                                                   type="button"
                                                   class=${isActive && !query
                                                       ? 'rail-button active'
                                                       : 'rail-button'}
-                                                  ${tooltip(readSourceLabel(source))}
-                                                  aria-label=${readSourceLabel(source)}
+                                                  ${guard([label], () => tooltip(label))}
+                                                  aria-label=${label}
                                                   aria-pressed=${isActive}
                                                   ${listen('click', () => {
                                                       updateState({

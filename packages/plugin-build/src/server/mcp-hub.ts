@@ -7,6 +7,7 @@ import {
     omitObjectKeys,
     typedObjectFromEntries,
     type MaybePromise,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
@@ -242,7 +243,7 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
         /** By port, listening only while a sign-in redirecting to it waits. */
         callbackServers: Map<number, Server>;
         /** By server name, from the last request the hub sent each server. */
-        statuses: Map<string, Pick<McpServer, 'state' | 'error'>>;
+        statuses: Map<string, SelectFrom<McpServer, {state: true; error: true}>>;
         saving: Promise<void>;
     } = {
         servers: await readHubServers(path),
@@ -280,7 +281,7 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
         update,
     }: Readonly<{
         serverName: string;
-        update: Readonly<Partial<Pick<HubServer, 'login' | 'isDisabled'>>>;
+        update: Readonly<Partial<SelectFrom<HubServer, {login: true; isDisabled: true}>>>;
     }>) {
         await saveServers({
             ...state.servers,
@@ -784,6 +785,13 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
                     : firstResponse;
                 if (!upstream) {
                     response.writeHead(401).end();
+                    return;
+                } else if (abortController.signal.aborted) {
+                    /**
+                     * The caller left while the login refreshed. Piping the body the abort already
+                     * errored rejects on the closed response first, and `Readable.fromWeb` then
+                     * emits the abort as an unhandled `error`, which crashes the server.
+                     */
                     return;
                 }
                 if (isStatusRecorded) {

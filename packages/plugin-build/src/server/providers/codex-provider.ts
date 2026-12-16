@@ -23,7 +23,7 @@ import {
 } from '../../build-api.js';
 import {parseReasoningEffort, parseReasoningEfforts} from '../../util/reasoning-effort.js';
 import {agentStormSkillsDir, claudePluginName} from '../agent-storm-skills.js';
-import {syncedSkillsFolder} from './claude-commands.js';
+import {skillMentionPattern, syncedSkillsFolder} from './claude-commands.js';
 import {codexCliUpdater} from './codex-cli-updater.js';
 import {codexDecisions, describeCodexItem, readCodexTokenUsage} from './codex-items.js';
 import {createCodexMcpConfig, createCodexMcpControl} from './codex-mcp.js';
@@ -121,6 +121,11 @@ const turnIdParamsShape = defineShape({
     turnId: '',
 });
 
+/** The Codex thread a notification is about. */
+const threadIdParamsShape = defineShape({
+    threadId: '',
+});
+
 const approvalRequestShape = defineShape({
     itemId: '',
     command: optionalShape(nullableShape(''), {
@@ -213,6 +218,55 @@ const codexSkillSources: Readonly<Record<string, ComposerCommandSource>> = {
     user: ComposerCommandSource.Personal,
     system: ComposerCommandSource.BuiltIn,
 };
+
+/**
+ * Codex's enabled skills as composer commands, each with the `SKILL.md` it runs. When several share
+ * a name, the personal one keeps it and the others are qualified with their source, such as
+ * `repo:review`, so the composer can tell them apart.
+ */
+async function listCodexSkills({cwd, rpc}: Readonly<{cwd: string; rpc: Readonly<CodexRpc>}>) {
+    const response = await rpc.request('skills/list', {
+        cwds: [
+            cwd,
+        ],
+    });
+    assertValidShape(response, skillListResponseShape);
+    /** Codex lists a skill once per folder it finds a copy in. */
+    const skills = removeDuplicates(
+        response.data.flatMap((entry) => entry.skills),
+        ({path}) => path,
+    ).filter(({enabled}) => enabled);
+    const skillsByName = Map.groupBy(skills, ({name}) => name);
+    return skills.map((skill) => {
+        /**
+         * Codex qualifies Agent Storm's skills with the name in the `plugin.json` beside their
+         * folder, and lists them with the user's.
+         */
+        const source = skill.name.startsWith(`${claudePluginName}:`)
+            ? ComposerCommandSource.AgentStorm
+            : skill.pluginId
+              ? ComposerCommandSource.Plugin
+              : skill.path.includes(`${sep}skills${sep}${syncedSkillsFolder}${sep}`)
+                ? ComposerCommandSource.Synced
+                : codexSkillSources[skill.scope] || ComposerCommandSource.Other;
+        const sameNamed = skillsByName.get(skill.name) || [];
+        const plainNamed =
+            sameNamed.find(({scope}) => {
+                return codexSkillSources[scope] === ComposerCommandSource.Personal;
+            }) || sameNamed[0];
+        return {
+            skillName: skill.name,
+            path: skill.path,
+            command: {
+                name: skill === plainNamed ? skill.name : `${source}:${skill.name}`,
+                description: skill.shortDescription || skill.description,
+                argumentHint: '',
+                kind: ComposerCommandKind.Skill,
+                source,
+            },
+        };
+    });
+}
 
 /** Codex's visible model list, with the model it marks as its default. */
 async function readCodexModels(rpc: Readonly<CodexRpc>) {
@@ -385,37 +439,12 @@ export const codexProvider: ProviderAdapter = {
         });
         try {
             await initializeCodexRpc(rpc);
-            const response = await rpc.request('skills/list', {
-                cwds: [
+            return (
+                await listCodexSkills({
+                    rpc,
                     cwd,
-                ],
-            });
-            assertValidShape(response, skillListResponseShape);
-            /** Codex lists a skill once per folder it finds a copy in. */
-            return removeDuplicates(
-                response.data.flatMap(({skills}) => skills),
-                ({name}) => name,
-            )
-                .filter(({enabled}) => enabled)
-                .map((skill) => {
-                    return {
-                        name: skill.name,
-                        description: skill.shortDescription || skill.description,
-                        argumentHint: '',
-                        kind: ComposerCommandKind.Skill,
-                        /**
-                         * Codex qualifies Agent Storm's skills with the name in the `plugin.json`
-                         * beside their folder, and lists them with the user's.
-                         */
-                        source: skill.name.startsWith(`${claudePluginName}:`)
-                            ? ComposerCommandSource.AgentStorm
-                            : skill.pluginId
-                              ? ComposerCommandSource.Plugin
-                              : skill.path.includes(`${sep}skills${sep}${syncedSkillsFolder}${sep}`)
-                                ? ComposerCommandSource.Synced
-                                : codexSkillSources[skill.scope] || ComposerCommandSource.Other,
-                    };
-                });
+                })
+            ).map(({command}) => command);
         } finally {
             rpc.stop();
         }
@@ -560,6 +589,8 @@ export const codexProvider: ProviderAdapter = {
     }) {
         const state: {
             runtimeMode: RuntimeMode;
+            /** Unset until Codex starts a new thread. */
+            codexThreadId: string | undefined;
             turnId: string | undefined;
             isStopped: boolean;
             /** The latest description of each item, which a file change's approval shows. */
@@ -591,6 +622,7 @@ export const codexProvider: ProviderAdapter = {
                 speedTier,
                 isUltracodeEnabled: false,
             },
+            codexThreadId: providerSessionId || undefined,
             turnId: undefined,
             isStopped: false,
             items: new Map(),
@@ -746,8 +778,23 @@ export const codexProvider: ProviderAdapter = {
             isAuthEphemeral: !!apiKey,
             processHost,
             async onNotification(method, params) {
+                /**
+                 * A subagent is a Codex thread of its own in this process, and its turns start and
+                 * end while this thread's turn is still running.
+                 */
+                const isSubagentNotification =
+                    !!state.codexThreadId &&
+                    checkValidShape(params, threadIdParamsShape) &&
+                    params.threadId !== state.codexThreadId;
+                if (
+                    isSubagentNotification &&
+                    (method === 'turn/started' || method === 'turn/completed')
+                ) {
+                    return;
+                }
                 /** Codex taken over mid-turn only names the turn in what it sends next. */
                 if (
+                    !isSubagentNotification &&
                     !state.turnId &&
                     method !== 'turn/completed' &&
                     checkValidShape(params, turnIdParamsShape)
@@ -838,11 +885,17 @@ export const codexProvider: ProviderAdapter = {
                     ? {
                           ...threadOptions,
                           threadId: providerSessionId,
+                          /**
+                           * Codex otherwise answers with the thread's whole history on one stdout
+                           * line, which a long thread grows past the pty daemon's line limit.
+                           */
+                          excludeTurns: true,
                       }
                     : threadOptions,
             );
             assertValidShape(threadResponse, threadResponseShape);
             state.startedModel = threadResponse.model || '';
+            state.codexThreadId = threadResponse.thread.id;
             await recordEarlyUsage();
             await sink.setProviderSessionId(threadResponse.thread.id);
             return createSession(threadResponse.thread.id);
@@ -925,6 +978,33 @@ export const codexProvider: ProviderAdapter = {
                 }),
                 async send({text}) {
                     const turnModel = await resolveTurnModel();
+                    /**
+                     * Codex runs a `$name` mention only when one skill has that name, so each
+                     * mention also names its skill's file. A qualified name goes back to the
+                     * skill's own name, the only one Codex knows.
+                     */
+                    const mentionedNames = [
+                        ...text.matchAll(skillMentionPattern),
+                    ].map((match) => match[2]);
+                    const mentionedSkills = mentionedNames.length
+                        ? (
+                              await listCodexSkills({
+                                  rpc,
+                                  cwd,
+                              })
+                          ).filter(({command}) => {
+                              return mentionedNames.includes(command.name);
+                          })
+                        : [];
+                    const turnText = text.replaceAll(
+                        skillMentionPattern,
+                        (match, space: string, name: string) => {
+                            const skill = mentionedSkills.find(({command}) => {
+                                return command.name === name;
+                            });
+                            return skill ? `${space}$${skill.skillName}` : match;
+                        },
+                    );
                     const turnResponse = await rpc.request('turn/start', {
                         threadId: codexThreadId,
                         cwd,
@@ -953,9 +1033,16 @@ export const codexProvider: ProviderAdapter = {
                         input: [
                             {
                                 type: 'text',
-                                text,
+                                text: turnText,
                                 text_elements: [],
                             },
+                            ...mentionedSkills.map((skill) => {
+                                return {
+                                    type: 'skill',
+                                    name: skill.skillName,
+                                    path: skill.path,
+                                };
+                            }),
                         ],
                     });
                     assertValidShape(turnResponse, turnResponseShape);

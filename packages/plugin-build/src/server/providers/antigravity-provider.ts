@@ -6,6 +6,7 @@ import {
     extractErrorMessage,
     getObjectTypedEntries,
     wrapPromiseInTimeout,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {randomUUID} from 'node:crypto';
 import {readdir} from 'node:fs/promises';
@@ -229,9 +230,16 @@ async function startAntigravity({
     env,
     ...params
 }: Readonly<
-    Pick<
+    SelectFrom<
         Parameters<typeof startJsonRpcProcess>[0],
-        'cwd' | 'processHost' | 'onNotification' | 'onRequest' | 'onUnmatchedResponse' | 'onExit'
+        {
+            cwd: true;
+            processHost: true;
+            onNotification: true;
+            onRequest: true;
+            onUnmatchedResponse: true;
+            onExit: true;
+        }
     > & {
         login: AntigravityLogin;
         /** Unset inherits the server's. */

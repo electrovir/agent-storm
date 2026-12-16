@@ -66,6 +66,20 @@ const isSidebarOrigin: Readonly<Record<ThreadOrigin, boolean>> = {
     [ThreadOrigin.Bot]: false,
 };
 
+/** An AI Chat tab's label, and a side chat's title until it gets a generated one. */
+export const aiChatTabLabel = 'AI Chat';
+
+/** A thread tab's name, shown instead of the AI Chat pane's label. */
+export const threadTabNames: Readonly<Record<ThreadOrigin, string>> = {
+    [ThreadOrigin.User]: aiChatTabLabel,
+    [ThreadOrigin.Review]: 'AI Review',
+    [ThreadOrigin.Watch]: 'AI Watch',
+    [ThreadOrigin.SideChat]: aiChatTabLabel,
+    [ThreadOrigin.PaneChat]: aiChatTabLabel,
+    [ThreadOrigin.SelfImprove]: aiChatTabLabel,
+    [ThreadOrigin.Bot]: aiChatTabLabel,
+};
+
 /** The origins of the threads the sidebar lists. Any other thread shows only in a tab. */
 export const sidebarThreadOrigins = getEnumValues(ThreadOrigin).filter((origin) => {
     return isSidebarOrigin[origin];

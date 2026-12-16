@@ -7,6 +7,7 @@ import {
     getEnumValues,
     PromiseQueue,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {createSingleFlight, writeFileAtomically} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
@@ -65,6 +66,7 @@ const storedAuthMethodsShape = defineShape({
             planLimitResetsAt: nullableShape(0),
             customProviderId: nullableShape(''),
             allowsRestrictedData: nullableShape(false),
+            isLoginRefused: nullableShape(false),
         },
     ],
 });
@@ -78,7 +80,7 @@ function checkFallback({
     fallbackAuthMethodId,
     authMethods,
 }: Readonly<
-    Pick<StoredAuthMethod, 'id' | 'kind' | 'fallbackAuthMethodId'> & {
+    SelectFrom<StoredAuthMethod, {id: true; kind: true; fallbackAuthMethodId: true}> & {
         authMethods: ReadonlyArray<StoredAuthMethod>;
     }
 >) {
@@ -189,6 +191,7 @@ export function openAuthMethodStore(dataDir: string) {
                         : undefined,
                     customProviderId: authMethod.customProviderId,
                     allowsRestrictedData: authMethod.allowsRestrictedData,
+                    isLoginRefused: authMethod.isLoginRefused,
                 };
             });
         },
@@ -207,7 +210,9 @@ export function openAuthMethodStore(dataDir: string) {
             scopes,
             customProviderId,
             allowsRestrictedData,
-        }: Readonly<Omit<StoredAuthMethod, 'id' | 'isDisabled' | 'planLimitResetsAt'>>) {
+        }: Readonly<
+            Omit<StoredAuthMethod, 'id' | 'isDisabled' | 'planLimitResetsAt' | 'isLoginRefused'>
+        >) {
             const id = createCuid2();
             const storedScopes = toStoredScopes(scopes);
             if (!!customProviderId !== usesCustomProvider[authMethodKinds[kind].provider]) {
@@ -297,9 +302,34 @@ export function openAuthMethodStore(dataDir: string) {
                               allowsRestrictedData: allowsRestrictedData || undefined,
                               /** A new token may be on another plan. */
                               planLimitResetsAt: secret ? undefined : authMethod.planLimitResetsAt,
+                              isLoginRefused: secret ? undefined : authMethod.isLoginRefused,
                           }
                         : authMethod;
                 });
+            });
+        },
+        /**
+         * Does nothing once the saved login no longer matches the one the thread logged in with.
+         * Returns whether that changed anything.
+         */
+        async setIsLoginRefused({
+            authMethod: {id, secret},
+            isLoginRefused,
+        }: Readonly<{
+            authMethod: Readonly<SelectFrom<StoredAuthMethod, {id: true; secret: true}>>;
+            isLoginRefused: boolean;
+        }>) {
+            return await change((authMethods) => {
+                const index = authMethods.findIndex((authMethod) => {
+                    return authMethod.id === id && authMethod.secret === secret;
+                });
+                const authMethod = authMethods[index];
+                return !authMethod || !!authMethod.isLoginRefused === isLoginRefused
+                    ? false
+                    : authMethods.with(index, {
+                          ...authMethod,
+                          isLoginRefused: isLoginRefused || undefined,
+                      });
             });
         },
         /** Returns whether the saved login still matches the one used for the plan request. */
@@ -307,7 +337,7 @@ export function openAuthMethodStore(dataDir: string) {
             authMethod: {id, secret},
             resetsAt,
         }: Readonly<{
-            authMethod: Readonly<Pick<StoredAuthMethod, 'id' | 'secret'>>;
+            authMethod: Readonly<SelectFrom<StoredAuthMethod, {id: true; secret: true}>>;
             resetsAt: number | undefined;
         }>) {
             return await change((authMethods) => {

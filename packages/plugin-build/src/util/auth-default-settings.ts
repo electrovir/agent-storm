@@ -1,5 +1,5 @@
 import {ThreadOrigin, type Settings} from '@agent-storm/common';
-import {getObjectTypedKeys, type PartialWithUndefined} from '@augment-vir/common';
+import {getObjectTypedKeys, type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 import {
     checkValidShape,
     defineShape,
@@ -55,7 +55,7 @@ export type AuthDefaults = typeof authDefaultsShape.runtimeType;
 const authDefaultsKey = `${buildPluginId}:auth-defaults`;
 
 export function readAuthDefaults(
-    settings: Readonly<Pick<Settings, 'accountPluginSettings'>> | undefined,
+    settings: Readonly<SelectFrom<Settings, {accountPluginSettings: true}>> | undefined,
 ): AuthDefaults {
     const stored: unknown = settings?.accountPluginSettings?.[authDefaultsKey];
     return checkValidShape(stored, authDefaultsShape)
@@ -101,7 +101,7 @@ export function isBackgroundAuthPicked({
     settings,
     authMethodIds,
 }: Readonly<{
-    settings: Readonly<Pick<Settings, 'accountPluginSettings'>> | undefined;
+    settings: Readonly<SelectFrom<Settings, {accountPluginSettings: true}>> | undefined;
     authMethodIds: ReadonlyArray<string>;
 }>) {
     const modelDefaults = readModelDefaults(settings);
@@ -120,7 +120,7 @@ export function isBackgroundAuthPicked({
  */
 export function filterUsableAuthMethods<
     const Method extends Readonly<
-        Pick<AuthMethod, 'kind' | 'scopes' | 'isDisabled' | 'customProviderId'>
+        SelectFrom<AuthMethod, {kind: true; scopes: true; isDisabled: true; customProviderId: true}>
     >,
 >({
     authMethods,
@@ -149,12 +149,18 @@ export function filterUsableAuthMethods<
     });
 }
 
-function findAuthCandidate<Match>(
-    candidateIds: ReadonlyArray<string | undefined>,
-    findById: (id: string) => Match | undefined,
-) {
+export function findAuthCandidate<Match>({
+    candidateIds,
+    findById,
+    startIndex = 0,
+}: Readonly<{
+    candidateIds: ReadonlyArray<string | undefined>;
+    findById: (id: string) => Match | undefined;
+    startIndex?: number | undefined;
+}>) {
     /** Stops at the first match, so later candidates are never looked up. */
-    for (const candidateId of candidateIds) {
+    for (let index = startIndex; index < candidateIds.length; index++) {
+        const candidateId = candidateIds[index];
         if (!candidateId) {
             continue;
         }
@@ -166,36 +172,21 @@ function findAuthCandidate<Match>(
     return undefined;
 }
 
-/**
- * The first of `candidateIds` that names a saved method of the thread's provider, skipping ones
- * deleted or saved for the other provider.
- */
-export function pickAuthMethodId({
-    candidateIds,
-    availableIds,
-}: Readonly<{
-    candidateIds: ReadonlyArray<string | undefined>;
-    /** The ids of the provider's saved methods. */
-    availableIds: ReadonlyArray<string>;
-}>) {
-    return findAuthCandidate(candidateIds, (id) => {
-        return availableIds.includes(id) ? id : undefined;
-    });
-}
-
 /** The plan login reached its plan limit, which hasn't reset yet. */
-export function isPlanSpent({planLimitResetsAt}: Readonly<Pick<AuthMethod, 'planLimitResetsAt'>>) {
+export function isPlanSpent({
+    planLimitResetsAt,
+}: Readonly<SelectFrom<AuthMethod, {planLimitResetsAt: true}>>) {
     return (planLimitResetsAt ?? 0) > Date.now();
 }
 
 /**
  * The first method in the fallback chain starting at `authMethod` whose plan isn't spent, which is
- * what a thread picking `authMethod` logs in with. Undefined when every one is. The return type is
- * written out because this recurses.
+ * what a thread picking `authMethod` logs in with. The chain's last method when every one is, since
+ * a spent plan can still bill extra usage. The return type is written out because this recurses.
  */
 export function skipSpentPlans<
     const Method extends Readonly<
-        Pick<AuthMethod, 'id' | 'fallbackAuthMethodId' | 'planLimitResetsAt'>
+        SelectFrom<AuthMethod, {id: true; fallbackAuthMethodId: true; planLimitResetsAt: true}>
     >,
 >({
     authMethod,
@@ -204,15 +195,20 @@ export function skipSpentPlans<
 }: Readonly<
     {
         authMethod: Method;
-        authMethods: ReadonlyArray<Method>;
+        authMethods: ReadonlyArray<Method> | ReadonlyMap<string, Method>;
     } & PartialWithUndefined<{
         visitedIds: ReadonlyArray<string>;
     }>
->): Method | undefined {
-    if (!isPlanSpent(authMethod)) {
+>): Method {
+    const {fallbackAuthMethodId} = authMethod;
+    if (!isPlanSpent(authMethod) || fallbackAuthMethodId == undefined) {
         return authMethod;
     }
-    const fallback = authMethods.find(({id}) => id === authMethod.fallbackAuthMethodId);
+    /** A Map lets the auth picker, which calls this on every render, skip scanning its list. */
+    const fallback =
+        'get' in authMethods
+            ? authMethods.get(fallbackAuthMethodId)
+            : authMethods.find(({id}) => id === fallbackAuthMethodId);
     return fallback && fallback.id !== authMethod.id && !visitedIds.includes(fallback.id)
         ? skipSpentPlans({
               authMethod: fallback,
@@ -222,7 +218,7 @@ export function skipSpentPlans<
                   authMethod.id,
               ],
           })
-        : undefined;
+        : authMethod;
 }
 
 /**
@@ -231,7 +227,7 @@ export function skipSpentPlans<
  */
 export function findLoginAuthMethod<
     const Method extends Readonly<
-        Pick<AuthMethod, 'id' | 'fallbackAuthMethodId' | 'planLimitResetsAt'>
+        SelectFrom<AuthMethod, {id: true; fallbackAuthMethodId: true; planLimitResetsAt: true}>
     >,
 >({
     candidateIds,
@@ -242,14 +238,17 @@ export function findLoginAuthMethod<
     authMethods: ReadonlyArray<Method>;
 }>) {
     const authMethod =
-        findAuthCandidate(candidateIds, (candidateId) => {
-            return authMethods.find(({id}) => id === candidateId);
+        findAuthCandidate({
+            candidateIds,
+            findById(candidateId) {
+                return authMethods.find(({id}) => id === candidateId);
+            },
         }) || authMethods[0];
     return authMethod
         ? skipSpentPlans({
               authMethod,
               authMethods,
-          }) || authMethod
+          })
         : undefined;
 }
 
