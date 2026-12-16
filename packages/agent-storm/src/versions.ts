@@ -4,7 +4,7 @@ import {runCommand, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {createHash} from 'node:crypto';
 import {access, mkdir, rename, rm, writeFile} from 'node:fs/promises';
-import {basename, dirname, resolve} from 'node:path';
+import {relative, resolve, sep} from 'node:path';
 import {defineShape, nullableShape, optionalShape, parseJsonWithShape} from 'object-shape-tester';
 import {buildUrl} from 'url-vir';
 import {
@@ -295,20 +295,18 @@ export async function installVersion({
     });
     try {
         /**
-         * The tarball is named relative to its own folder: GNU tar, which Git Bash puts first on
-         * Windows' `PATH`, reads `C:\...` as a remote host named `C`. `-C` is only a folder, so a
-         * drive letter there is fine.
+         * Extracted from inside the staging folder, with the tarball named relative to it in
+         * forward slashes: GNU tar, which Git Bash puts first on Windows' `PATH`, reads `C:\...` as
+         * a remote host named `C`, and failed to open a Windows path given to `-C`.
          */
         await runCommand(
             'tar',
             [
                 '-xzf',
-                basename(tarballPath),
-                '-C',
-                stagingDir,
+                relative(stagingDir, tarballPath).split(sep).join('/'),
             ],
             {
-                cwd: dirname(tarballPath),
+                cwd: stagingDir,
                 timeout: {
                     minutes: 2,
                 },
