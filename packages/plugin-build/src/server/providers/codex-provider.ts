@@ -641,9 +641,11 @@ export const codexProvider: ProviderAdapter = {
             async 'item/completed'(params) {
                 await putItem(params, true);
             },
-            'turn/started'(params) {
+            async 'turn/started'(params) {
                 if (checkValidShape(params, turnNotificationShape)) {
                     state.turnId = params.turn.id;
+                    /** A goal starts its next turn itself, with no message from Agent Storm. */
+                    await sink.setStatus(ThreadStatus.Running);
                 }
             },
             async 'turn/completed'(params) {
