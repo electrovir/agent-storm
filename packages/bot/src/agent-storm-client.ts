@@ -317,6 +317,7 @@ export function createConnectedHost({
                     provider: ai.provider,
                 }),
                 lane: execute.lane,
+                threadKey: execute.threadKey,
                 ai,
                 env: {
                     ...env,
@@ -465,7 +466,7 @@ export function createStandaloneHost({
                 )
             ).trim();
             const optionIndex = Number(answer) - 1;
-            return options[optionIndex] ?? (answer || undefined);
+            return options[optionIndex] || answer || undefined;
         },
         [StandaloneQuestion.Fail]({question}) {
             throw new Error(`A bot asked a question outside Agent Storm: ${question}`);

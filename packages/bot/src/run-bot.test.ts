@@ -1,11 +1,16 @@
-import {assert} from '@augment-vir/assert';
-import {wait} from '@augment-vir/common';
+import {createFolderMemoryStorage, type MemoryStorage} from '@agent-storm/bot-memory';
+import {assert, assertWrap} from '@augment-vir/assert';
+import {awaitedBlockingMap, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {existsSync} from 'node:fs';
+import {mkdtemp, readdir, readFile, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {type BotHost} from './agent-storm-client.js';
 import {BotAiProvider} from './bot-ai.js';
 import {type AnyBotDefinition} from './bot-definition.js';
-import {BotAiRunStatus, BotRunResult} from './protocol.js';
-import {runBotOnce} from './run-bot.js';
+import {BotAiRunStatus, BotRunResult, type EndedBotAiRunStatus} from './protocol.js';
+import {defaultBotLane, memoryCleanupLane, runBotOnce} from './run-bot.js';
 
 function createStubHost() {
     const calls: string[] = [];
@@ -49,6 +54,27 @@ function createStubHost() {
         host,
         calls,
     };
+}
+
+/** Calls a memory tool the way the model's CLI would, through the run's memory connection file. */
+async function callMemoryTool(execute: Parameters<BotHost['runAi']>[0]['execute']) {
+    const connectionPath = assertWrap.isDefined(
+        Object.values(execute.mcpServers?.['agent-storm-memory']?.env || {})[0],
+    );
+    const connection = JSON.parse(await readFile(connectionPath, 'utf8'));
+    await fetch(connection.url, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${connection.token}`,
+        },
+        body: JSON.stringify({
+            name: 'save_memory',
+            input: {
+                title: 'Test note',
+                body: 'A note the bot saved.',
+            },
+        }),
+    });
 }
 
 const baseBot: AnyBotDefinition = {
@@ -363,6 +389,365 @@ describe(runBotOnce.name, () => {
             {
                 result: BotRunResult.Failed,
                 calls: [
+                    `finish: ${BotRunResult.Failed}`,
+                ],
+            },
+        );
+    });
+    it('gives AI runs memory tools, starting memory only once a run uses AI', async () => {
+        const tempDirPath = await mkdtemp(join(tmpdir(), 'run-bot-memory-test-'));
+        try {
+            const memoryPath = join(tempDirPath, 'memory');
+            const {host, calls} = createStubHost();
+            const runs: {
+                mcpServerNames: string[];
+                allowedTools: ReadonlyArray<string> | undefined;
+                connectionPath: string | undefined;
+            }[] = [];
+            const memoryHost: typeof host = {
+                ...host,
+                runAi({execute}) {
+                    const memoryServer = execute.mcpServers?.['agent-storm-memory'];
+                    const connectionPath = Object.values(memoryServer?.env || {})[0];
+                    runs.push({
+                        mcpServerNames: Object.keys(execute.mcpServers || {}),
+                        allowedTools: execute.allowedTools,
+                        connectionPath,
+                    });
+                    assert.isTrue(!!connectionPath && existsSync(connectionPath));
+                    return Promise.resolve(BotAiRunStatus.Finished);
+                },
+            };
+            const memoryBot: AnyBotDefinition = {
+                ...baseBot,
+                enableMemory: true,
+                execute({run}) {
+                    return run.pass
+                        ? undefined
+                        : {
+                              prompt: 'remember',
+                              mcpServers: {
+                                  other: {
+                                      command: 'other',
+                                      args: [],
+                                  },
+                              },
+                          };
+                },
+            };
+
+            const idleResult = await runBotOnce({
+                botName: 'memory-test-bot',
+                memoryStorage: createFolderMemoryStorage(memoryPath),
+                bot: {
+                    ...memoryBot,
+                    execute() {
+                        return undefined;
+                    },
+                },
+                args: {},
+                host: memoryHost,
+            });
+            assert.isFalse(existsSync(memoryPath));
+
+            await runBotOnce({
+                botName: 'memory-test-bot',
+                memoryStorage: createFolderMemoryStorage(memoryPath),
+                bot: memoryBot,
+                args: {},
+                host: memoryHost,
+            });
+            await runBotOnce({
+                botName: 'memory-test-bot',
+                memoryStorage: createFolderMemoryStorage(memoryPath),
+                bot: {
+                    ...memoryBot,
+                    execute({run}) {
+                        return run.pass
+                            ? undefined
+                            : {
+                                  prompt: 'remember',
+                                  allowedTools: [
+                                      'Read',
+                                  ],
+                              };
+                    },
+                },
+                args: {},
+                host: {
+                    ...memoryHost,
+                    isInAgentStorm: true,
+                },
+            });
+            await runBotOnce({
+                botName: 'memory-test-bot',
+                memoryStorage: createFolderMemoryStorage(memoryPath),
+                bot: memoryBot,
+                args: {},
+                host: {
+                    ...memoryHost,
+                    isInAgentStorm: true,
+                },
+            });
+
+            assert.deepEquals(
+                {
+                    idleResult,
+                    runs: runs.map((run) => {
+                        return {
+                            mcpServerNames: run.mcpServerNames,
+                            allowedTools: run.allowedTools,
+                            isConnectionRemoved: !existsSync(run.connectionPath || ''),
+                        };
+                    }),
+                    memoryFiles: await readdir(memoryPath),
+                    calls,
+                },
+                {
+                    idleResult: BotRunResult.NothingToDo,
+                    runs: [
+                        {
+                            mcpServerNames: [
+                                'other',
+                                'agent-storm-memory',
+                            ],
+                            allowedTools: [
+                                'mcp__agent-storm-memory',
+                            ],
+                            isConnectionRemoved: true,
+                        },
+                        {
+                            mcpServerNames: [
+                                'agent-storm-memory',
+                            ],
+                            allowedTools: [
+                                'Read',
+                                'mcp__agent-storm-memory',
+                            ],
+                            isConnectionRemoved: true,
+                        },
+                        {
+                            mcpServerNames: [
+                                'other',
+                                'agent-storm-memory',
+                            ],
+                            allowedTools: undefined,
+                            isConnectionRemoved: true,
+                        },
+                    ],
+                    memoryFiles: [
+                        'memory-index.sqlite',
+                    ],
+                    calls: [
+                        `finish: ${BotRunResult.NothingToDo}`,
+                        `finish: ${BotRunResult.Succeeded}`,
+                        `finish: ${BotRunResult.Succeeded}`,
+                        `finish: ${BotRunResult.Succeeded}`,
+                    ],
+                },
+            );
+        } finally {
+            await rm(tempDirPath, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+    it('cleans up memory only after a run whose AI called a memory tool', async () => {
+        const tempDirPath = await mkdtemp(join(tmpdir(), 'run-bot-memory-cleanup-test-'));
+        try {
+            const {host, calls} = createStubHost();
+            const toolCallers = [
+                false,
+                true,
+            ];
+            const cleanupHost: BotHost = {
+                ...host,
+                async runAi({execute}) {
+                    calls.push(`ai ${execute.lane || defaultBotLane}`);
+                    if (execute.lane !== memoryCleanupLane && toolCallers.shift()) {
+                        await callMemoryTool(execute);
+                    }
+                    return BotAiRunStatus.Finished;
+                },
+            };
+            await awaitedBlockingMap(
+                [
+                    1,
+                    2,
+                ],
+                async () => {
+                    return await runBotOnce({
+                        botName: 'memory-cleanup-used-test-bot',
+                        memoryStorage: createFolderMemoryStorage(join(tempDirPath, 'memory')),
+                        bot: {
+                            ...baseBot,
+                            enableMemory: true,
+                            memoryCleanupInterval: {
+                                days: 1,
+                            },
+                        },
+                        args: {},
+                        host: cleanupHost,
+                    });
+                },
+            );
+            assert.deepEquals(
+                calls.filter((call) => call.startsWith('ai')),
+                [
+                    `ai ${defaultBotLane}`,
+                    `ai ${defaultBotLane}`,
+                    `ai ${memoryCleanupLane}`,
+                ],
+            );
+        } finally {
+            await rm(tempDirPath, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+    it('cleans up memory after a run that used it, once its interval passes', async () => {
+        const tempDirPath = await mkdtemp(join(tmpdir(), 'run-bot-memory-cleanup-test-'));
+        try {
+            const {host, calls} = createStubHost();
+            const cleanupStatuses: EndedBotAiRunStatus[] = [
+                BotAiRunStatus.Failed,
+                BotAiRunStatus.Finished,
+            ];
+            const cleanupHost: BotHost = {
+                ...host,
+                async runAi({execute}) {
+                    calls.push(`ai ${execute.lane || defaultBotLane}`);
+                    if (execute.lane === memoryCleanupLane) {
+                        return assertWrap.isDefined(cleanupStatuses.shift());
+                    }
+                    await callMemoryTool(execute);
+                    return BotAiRunStatus.Finished;
+                },
+            };
+            const results = await awaitedBlockingMap(
+                [
+                    1,
+                    2,
+                    3,
+                ],
+                async () => {
+                    return await runBotOnce({
+                        botName: 'memory-cleanup-test-bot',
+                        memoryStorage: createFolderMemoryStorage(join(tempDirPath, 'memory')),
+                        bot: {
+                            ...baseBot,
+                            enableMemory: true,
+                            memoryCleanupInterval: {
+                                days: 1,
+                            },
+                        },
+                        args: {},
+                        host: cleanupHost,
+                    });
+                },
+            );
+            assert.deepEquals(
+                {
+                    results,
+                    calls,
+                },
+                {
+                    results: [
+                        BotRunResult.Succeeded,
+                        BotRunResult.Succeeded,
+                        BotRunResult.Succeeded,
+                    ],
+                    calls: [
+                        `ai ${defaultBotLane}`,
+                        `ai ${memoryCleanupLane}`,
+                        `report: The memory cleanup failed: It ended as ${BotAiRunStatus.Failed}.`,
+                        `finish: ${BotRunResult.Succeeded}`,
+                        `ai ${defaultBotLane}`,
+                        `ai ${memoryCleanupLane}`,
+                        `finish: ${BotRunResult.Succeeded}`,
+                        `ai ${defaultBotLane}`,
+                        `finish: ${BotRunResult.Succeeded}`,
+                    ],
+                },
+            );
+        } finally {
+            await rm(tempDirPath, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+    it('fails an AI run whose memory fails to start, and survives a failed memory save', async () => {
+        const {host, calls} = createStubHost();
+        const brokenStorage: MemoryStorage = {
+            list() {
+                return Promise.reject(new Error('Storage is down.'));
+            },
+            read() {
+                return Promise.resolve(undefined);
+            },
+            write() {
+                return Promise.reject(new Error('Storage is read-only.'));
+            },
+            remove() {
+                return Promise.resolve();
+            },
+        };
+        const failedResult = await runBotOnce({
+            botName: 'memory-test-bot',
+            bot: {
+                ...baseBot,
+                enableMemory: true,
+            },
+            args: {},
+            host,
+            memoryStorage: brokenStorage,
+        });
+        const unsavedResult = await runBotOnce({
+            botName: 'memory-test-bot',
+            bot: {
+                ...baseBot,
+                enableMemory: true,
+            },
+            args: {},
+            host,
+            memoryStorage: {
+                ...brokenStorage,
+                list() {
+                    return Promise.resolve([]);
+                },
+            },
+        });
+        const storageMissingResult = await runBotOnce({
+            botName: 'memory-test-bot',
+            bot: {
+                ...baseBot,
+                enableMemory: true,
+            },
+            args: {},
+            host,
+        });
+        assert.deepEquals(
+            {
+                failedResult,
+                unsavedResult,
+                storageMissingResult,
+                calls,
+            },
+            {
+                failedResult: BotRunResult.Failed,
+                unsavedResult: BotRunResult.Succeeded,
+                storageMissingResult: BotRunResult.Failed,
+                calls: [
+                    "report: The AI run couldn't start: Storage is down.",
+                    'report: The AI run failed.',
+                    `finish: ${BotRunResult.Failed}`,
+                    'ai base-model: static',
+                    `finish: ${BotRunResult.Succeeded}`,
+                    "report: The AI run couldn't start: Bot 'memory-test-bot' enables memory, but its runner gave it nowhere to keep it.",
+                    'report: The AI run failed.',
                     `finish: ${BotRunResult.Failed}`,
                 ],
             },

@@ -60,6 +60,16 @@ describe(assertBotDefinition.name, () => {
             });
         });
     });
+    it('rejects a memory cleanup interval without memory', () => {
+        assert.throws(() => {
+            assertBotDefinition({
+                ...baseBot,
+                memoryCleanupInterval: {
+                    days: 1,
+                },
+            });
+        });
+    });
     it('rejects an execute object with neither a prompt nor a skill', () => {
         assert.throws(() => {
             assertBotDefinition({

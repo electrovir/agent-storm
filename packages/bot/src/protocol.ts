@@ -1,3 +1,4 @@
+import {ArgValueType} from 'cli-vir';
 import {anyDurationShape} from 'date-vir';
 import {defineShape, enumShape, nullableShape, recordShape} from 'object-shape-tester';
 import {botAiShape} from './bot-ai.js';
@@ -99,6 +100,11 @@ export const botRunFileShape = defineShape({
      * its AI runs outlast it.
      */
     interval: nullableShape(anyDurationShape),
+    /**
+     * The folder the bot keeps its memory in. Sent here rather than as `--memory-dir`, which an
+     * `agent-storm-bot` older than this field fails on.
+     */
+    memoryDir: nullableShape(''),
 });
 
 /**
@@ -107,6 +113,30 @@ export const botRunFileShape = defineShape({
  * @category Internal
  */
 export type BotRunFile = typeof botRunFileShape.runtimeType;
+
+/**
+ * One of a bot's flag args, which the Bots tab shows as a setting and passes on every run. A flag
+ * that takes no value is a `boolean`.
+ *
+ * @category Internal
+ */
+export const botArgShape = defineShape({
+    name: '',
+    description: '',
+    isRequired: false,
+    type: enumShape(ArgValueType),
+    /** The only values the arg accepts, for one limited to a set. */
+    choices: nullableShape([
+        '',
+    ]),
+});
+
+/**
+ * The contents of a {@link botArgShape}.
+ *
+ * @category Internal
+ */
+export type BotArg = typeof botArgShape.runtimeType;
 
 /**
  * One bot in {@link botListShape}.
@@ -120,6 +150,10 @@ export const botListEntryShape = defineShape({
     interval: nullableShape(anyDurationShape),
     ai: nullableShape(botAiShape),
     limits: nullableShape(botLimitsShape),
+    /** Unset from a bot CLI too old to send them. */
+    args: nullableShape([
+        botArgShape,
+    ]),
     /** Why the bot's definition failed to load. The other fields are then blank. */
     error: nullableShape(''),
 });
@@ -168,6 +202,8 @@ export const botCalls = {
             text: '',
             /** Unset for the bot's default lane. */
             lane: nullableShape(''),
+            /** A value other than the lane's thread started with starts a new thread. */
+            threadKey: nullableShape(''),
             ai: botAiShape,
             env: environmentShape,
             /** The repo root when unset. */

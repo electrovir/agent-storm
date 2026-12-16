@@ -1,0 +1,59 @@
+{
+    "name": "@agent-storm/bot-memory",
+    "version": "0.11.8",
+    "description": "Long-term memory for Agent Storm bots: Markdown files in any storage, a cached SQLite keyword index, and MCP tools that work with any AI provider.",
+    "keywords": [
+        "agent-storm",
+        "ai",
+        "bot",
+        "mcp",
+        "memory"
+    ],
+    "homepage": "https://github.com/electrovir/agent-storm",
+    "bugs": {
+        "url": "https://github.com/electrovir/agent-storm/issues"
+    },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/electrovir/agent-storm.git"
+    },
+    "license": "(MIT OR CC0-1.0)",
+    "author": {
+        "name": "electrovir",
+        "url": "https://github.com/electrovir"
+    },
+    "sideEffects": false,
+    "type": "module",
+    "main": "src/index.ts",
+    "module": "src/index.ts",
+    "types": "src/index.ts",
+    "scripts": {
+        "compile": "virmator compile",
+        "docs": "virmator docs",
+        "test": "virmator test node",
+        "test:docs": "virmator docs check",
+        "test:update": "npm test update"
+    },
+    "dependencies": {
+        "@augment-vir/assert": "^32.8.1",
+        "@augment-vir/common": "^32.8.1",
+        "@modelcontextprotocol/sdk": "^1.32.2",
+        "object-shape-tester": "^6.15.3",
+        "schema-vir": "^0.9.0",
+        "tsx": "^4.23.15"
+    },
+    "devDependencies": {
+        "@augment-vir/test": "^32.8.1",
+        "@types/node": "^26.6.11",
+        "c8": "^12.0.0",
+        "istanbul-smart-text-reporter": "^1.1.5",
+        "markdown-code-example-inserter": "^3.1.2",
+        "typedoc": "^0.28.20"
+    },
+    "engines": {
+        "node": ">=24.6"
+    },
+    "publishConfig": {
+        "access": "public"
+    }
+}

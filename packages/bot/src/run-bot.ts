@@ -1,3 +1,11 @@
+import {
+    memoryCleanupPrompt,
+    memoryMcpServerName,
+    type MemoryStorage,
+    readMemoryCleanedUpAt,
+    saveMemoryCleanedUpAt,
+    startBotMemory,
+} from '@agent-storm/bot-memory';
 import {check} from '@augment-vir/assert';
 import {
     ensureArray,
@@ -24,6 +32,13 @@ const maxAiRunsPerLane = 3;
  * @category Util
  */
 export const defaultBotLane = 'default';
+
+/**
+ * The lane of the AI run that cleans up a bot's memory.
+ *
+ * @category Util
+ */
+export const memoryCleanupLane = 'memory-cleanup';
 
 type EndedLane = Readonly<{
     lane: string;
@@ -65,6 +80,7 @@ export async function runBotOnce({
     host,
     aiOverride,
     interval,
+    memoryStorage,
 }: Readonly<
     {
         botName: string;
@@ -76,6 +92,8 @@ export async function runBotOnce({
         aiOverride: Readonly<PartialWithUndefined<BotAi>>;
         /** How often the setup runs again while AI runs are going. */
         interval: AnyDuration;
+        /** Where the bot keeps its memory, used only when the bot enables memory. */
+        memoryStorage: MemoryStorage;
     }>
 >) {
     const counts = {
@@ -160,24 +178,121 @@ export async function runBotOnce({
         ).filter(check.isDefined);
     }
 
+    /** Started by the run's first AI run, so a run with nothing to do never downloads it. */
+    const memoryHolder: {
+        started: ReturnType<typeof startBotMemory> | undefined;
+    } = {
+        started: undefined,
+    };
+
+    async function closeMemory() {
+        /** A memory that failed to start already failed the AI run that started it. */
+        const memory = await memoryHolder.started?.catch(() => undefined);
+        try {
+            await memory?.close();
+        } catch (error) {
+            log.warning(`Bot '${botName}' couldn't save its memory: ${extractErrorMessage(error)}`);
+        }
+    }
+
+    async function startMemory() {
+        if (!memoryStorage) {
+            throw new Error(
+                `Bot '${botName}' enables memory, but its runner gave it nowhere to keep it.`,
+            );
+        }
+        memoryHolder.started ||= startBotMemory({
+            storage: memoryStorage,
+            botName,
+            async onEmptySearch(query) {
+                await host.report(`A memory search found nothing for '${query}'.`);
+            },
+        });
+        return await memoryHolder.started;
+    }
+
+    /**
+     * Runs the memory cleanup when it's due, only after a run whose AI used memory, so a bot that
+     * hasn't touched its memory never pays for one.
+     */
+    async function cleanUpMemory() {
+        const memory = await memoryHolder.started?.catch(() => undefined);
+        if (!memory?.wasUsed() || !memoryStorage || !bot.memoryCleanupInterval) {
+            return;
+        }
+        const cleanedUpAt = await readMemoryCleanedUpAt(memoryStorage);
+        const isDue =
+            cleanedUpAt == undefined ||
+            Date.now() - cleanedUpAt >=
+                convertDuration(bot.memoryCleanupInterval, {
+                    milliseconds: true,
+                }).milliseconds;
+        if (!isDue) {
+            return;
+        }
+        await closeMemory();
+        memoryHolder.started = startBotMemory({
+            storage: memoryStorage,
+            botName,
+            isCleanupRun: true,
+        });
+        const status = await startAi(memoryCleanupLane, {
+            prompt: memoryCleanupPrompt,
+            allowedTools: [
+                'Read',
+                'Grep',
+                'Glob',
+            ],
+            isUnattended: true,
+        });
+        if (status !== BotAiRunStatus.Finished) {
+            throw new Error(`It ended as ${status}.`);
+        }
+        await saveMemoryCleanedUpAt(memoryStorage);
+    }
+
+    async function startAi(lane: string, execute: BotExecute) {
+        const memory = bot.enableMemory ? await startMemory() : undefined;
+        return await host.runAi({
+            execute: {
+                ...execute,
+                lane: lane === defaultBotLane ? undefined : lane,
+                ...(memory
+                    ? {
+                          mcpServers: {
+                              ...execute.mcpServers,
+                              [memoryMcpServerName]: memory.mcpServer,
+                          },
+                          /**
+                           * A standalone Claude run denies every tool nothing allows, and inside
+                           * Agent Storm an `allowedTools` list denies every tool it leaves out.
+                           */
+                          allowedTools:
+                              execute.allowedTools?.length || !host.isInAgentStorm
+                                  ? [
+                                        ...(execute.allowedTools || []),
+                                        `mcp__${memoryMcpServerName}`,
+                                    ]
+                                  : execute.allowedTools,
+                      }
+                    : {}),
+            },
+            ai: mergeBotAi(execute.ai || bot.ai, aiOverride),
+            env: {
+                ...bot.env,
+                ...execute.env,
+            },
+        });
+    }
+
     async function runLane(lane: string, execute: BotExecute) {
         /** One lane's failure to start must not end the run while other lanes are still going. */
-        const status = await host
-            .runAi({
-                execute: {
-                    ...execute,
-                    lane: lane === defaultBotLane ? undefined : lane,
-                },
-                ai: mergeBotAi(execute.ai || bot.ai, aiOverride),
-                env: {
-                    ...bot.env,
-                    ...execute.env,
-                },
-            })
-            .catch(async (error: unknown): Promise<EndedBotAiRunStatus> => {
+        const status = await startAi(lane, execute).catch(
+            async (error: unknown): Promise<EndedBotAiRunStatus> => {
                 await host.report(`The AI run couldn't start: ${extractErrorMessage(error)}`);
                 return BotAiRunStatus.Failed;
-            });
+            },
+        );
         counts.aiRuns++;
         if (status === BotAiRunStatus.Failed) {
             counts.failedAiRuns++;
@@ -276,6 +391,11 @@ export async function runBotOnce({
 
     try {
         const passError = await runPasses();
+        /** The bot's own work is done, so a failed cleanup doesn't fail its run. */
+        await cleanUpMemory().catch(async (error: unknown) => {
+            await host.report(`The memory cleanup failed: ${extractErrorMessage(error)}`);
+        });
+        await closeMemory();
         if (passError || counts.failedAiRuns) {
             await host.finishRun({
                 result: BotRunResult.Failed,
@@ -296,6 +416,7 @@ export async function runBotOnce({
         log.error(`Bot '${botName}' failed: ${extractErrorMessage(error)}`);
         /** The next run must not start an AI run in a lane this one still has going. */
         await Promise.allSettled(runningLanes.values());
+        await closeMemory();
         await host.finishRun({
             result: BotRunResult.Failed,
             error: extractErrorMessage(error),

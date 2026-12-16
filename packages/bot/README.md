@@ -59,6 +59,8 @@ A bot without an `interval` only runs when started: `agent-storm-bot` runs it on
 
 Each follow-up pass gets `run.aiStatus` and `run.aiLane`: how the AI run that just ended ended, and its lane. Besides finishing or failing, Agent Storm may have stopped it at one of the bot's `limits`: `maxAiRunDuration` caps each AI run, and `maxSpendPerDayUsd` caps what the bot's AI runs and the threads it starts cost over any 24 hours (which needs the Usage plugin). The Bots tab can override either. An AI run's `cwd` points it at a folder other than the repo root, and `isUnattended` declines every approval and question it raises instead of waiting on the user.
 
+A bot with `enableMemory` gives its AI runs long-term memory they can search, kept as Markdown files (see [`@agent-storm/bot-memory`](https://www.npmjs.com/package/@agent-storm/bot-memory)). Agent Storm keeps each bot's memory in its own data folder. On its own, a bot keeps it in `~/.agent-storm/bot-memory`, in a folder per repo and bot. With `memoryCleanupInterval` set too, a run whose AI used memory ends with an extra AI run in the `memory-cleanup` lane once that long has passed since the last cleanup. That run merges duplicate memories and fixes or deletes wrong ones, and may only read the repo.
+
 ### Talking to Agent Storm
 
 The `agentStorm` client handed to `execute` can ask the user a question, start a sidebar thread for the user to pick up, make a worktree, send a notification, or read when the user last used Agent Storm. `agentStorm.isInAgentStorm` says which world the bot is in.
@@ -74,7 +76,7 @@ Outside Agent Storm there's nobody to answer, so the config's `standalone` polic
 
 ### Running in Agent Storm
 
-Right-click the repo's folder in Agent Storm's Build sidebar and turn on Allow Bots. Nothing in a repo runs until you do, and later edits to its config or bot files don't ask again. Its bots then show in the Bots tab, each one off until you turn it on. Each bot gets an on/off switch, an interval, a model override, environment variables for its command and AI threads (such as API keys or `AWS_PROFILE`), a "Run now" button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history.
+Right-click the repo's folder in Agent Storm's Build sidebar and turn on Allow Bots. Nothing in a repo runs until you do, and later edits to its config or bot files don't ask again. Its bots then show in the Bots tab, each one off until you turn it on. Each bot gets an on/off switch, an interval, a model override, a setting for each of its flag `args` (a bot with a required one unset doesn't run), environment variables for its command and AI threads (such as API keys or `AWS_PROFILE`), a "Run now" button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history.
 
 A bot's `isAvailable` can keep it out of the Bots tab. It gets `agentStormCheckoutPath`: the git checkout Agent Storm runs from, or `undefined` when Agent Storm runs from a release.
 
@@ -93,6 +95,7 @@ npx -- agent-storm-bot --once --provider claude --model claude-opus-5-5 triage-a
 -   The `--` keeps npm from claiming the flags.
 -   This command's own flags go before the bot's name. Everything after the name goes to the bot's `args`.
 -   `--provider`, `--model`, and `--effort` override the bot's `ai`.
+-   `--memory-dir <path>` keeps the bot's memory in that folder instead. To keep a deployed bot's memory in S3 or elsewhere, wrap the command: download the folder before it starts, and upload it while it runs and after it exits.
 -   `--list` prints every bot in the config as JSON.
 -   `--max-failed-runs <count>` ends a looping bot with code 1 after that many failed runs in a row, so its deployment can restart it.
 -   The bot exits with code 1 when its run fails.

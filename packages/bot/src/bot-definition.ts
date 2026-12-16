@@ -39,6 +39,13 @@ export type BotExecute = RequireExactlyOne<{
          */
         lane: string;
         /**
+         * Inside Agent Storm, AI runs in a lane keep going to the same thread while this stays the
+         * same, and a new value starts a new thread. Change it when the bot starts a new piece of
+         * work, so one thread doesn't keep growing across all of them. A lane only remembers its
+         * latest thread, so going back to an earlier value starts a new thread too.
+         */
+        threadKey: string;
+        /**
          * Claude permission rules (`Read`, `Bash(git log *)`, `Edit(.not-committed/**)`) for the
          * tools this run may use. Every other tool is denied without a prompt, since nobody is at
          * the terminal to answer one: a standalone Claude run without this can't edit files or run
@@ -163,13 +170,31 @@ export type BotDefinition<Args extends ArgDefinitions = ArgDefinitions> = {
      * Storm only through "Run now".
      */
     interval: AnyDuration;
-    /** Everything the bot accepts after its name on the `agent-storm-bot` command line. */
+    /**
+     * Everything the bot accepts after its name on the `agent-storm-bot` command line. Agent
+     * Storm's Bots tab shows each flag arg as a setting, passes it on every run, and doesn't run
+     * the bot while a required one is unset. Positional args are only for the command line.
+     */
     args: Args;
     /**
      * Extra environment variables for the model, on top of this process's own. Agent Storm keeps
      * them as it keeps a run's `env`, never saving them with the bot's threads.
      */
     env: Readonly<Record<string, string>>;
+    /**
+     * Gives every AI run tools to search, save, and delete long-term memories, with any provider.
+     * Agent Storm keeps them in its data folder, and `agent-storm-bot` in its `--memory-dir`, else
+     * under `~/.agent-storm/bot-memory`. Like any `mcpServers`, memory makes a standalone Claude
+     * run ignore the repo's `.mcp.json`.
+     */
+    enableMemory: boolean;
+    /**
+     * How often to clean up the bot's memory. Once this long has passed since the last cleanup, a
+     * run whose AI used memory ends with one more AI run, in the `memory-cleanup` lane, that merges
+     * duplicate memories and fixes or deletes wrong ones. It may only read the repo. Unset never
+     * cleans up. Needs `enableMemory`.
+     */
+    memoryCleanupInterval: AnyDuration;
     /** Overrides the config's {@link StandalonePolicy} for this bot. */
     standalone: StandalonePolicy;
     limits: BotLimits;
@@ -200,6 +225,9 @@ const botDefinitionShape = defineShape({
         alsoUndefined: true,
     }),
     ai: botAiShape,
+    memoryCleanupInterval: optionalShape(anyDurationShape, {
+        alsoUndefined: true,
+    }),
 });
 
 const executeObjectShape = defineShape({
@@ -242,6 +270,10 @@ export function assertBotDefinition(bot: unknown): asserts bot is AnyBotDefiniti
             "A bot's interval must be longer than zero.",
         );
     }
+    assert.isTrue(
+        !bot.memoryCleanupInterval || (check.hasKey(bot, 'enableMemory') && !!bot.enableMemory),
+        'A bot with a `memoryCleanupInterval` needs `enableMemory`.',
+    );
 }
 
 /**

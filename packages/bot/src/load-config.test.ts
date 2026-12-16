@@ -1,9 +1,12 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
+import {ArgValueType, FlagRequirement} from 'cli-vir';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
-import {listBots, loadAgentStormConfig, loadBot} from './load-config.js';
+import {BotAiProvider} from './bot-ai.js';
+import {defineBot} from './bot-definition.js';
+import {listBots, loadAgentStormConfig, loadBot, toBotListEntry} from './load-config.js';
 
 const botModule = `export default {
     description: 'Says hi.',
@@ -87,6 +90,9 @@ describe(loadAgentStormConfig.name, () => {
     it('loads a TS config with an inline bot', async () => {
         await withRepo(
             {
+                'package.json': JSON.stringify({
+                    type: 'module',
+                }),
                 '.agent-storm/agent-storm.config.ts': `export default {bots: {inline: ${botModule.replace('export default ', '').replace(/;\n$/, '')}}};\n`,
             },
             async (directory) => {
@@ -172,6 +178,102 @@ describe(loadAgentStormConfig.name, () => {
             async (directory) => {
                 await assert.throws(loadAgentStormConfig(directory));
             },
+        );
+    });
+});
+
+describe(toBotListEntry.name, () => {
+    it("lists a bot's flag args and leaves out positional ones", () => {
+        const bot = defineBot({
+            description: 'Answers questions.',
+            ai: {
+                provider: BotAiProvider.Claude,
+                model: 'claude-haiku-5',
+            },
+            args: {
+                folder: {
+                    flag: true,
+                    required: true,
+                    description: 'Where the questions go.',
+                },
+                limit: {
+                    flag: true,
+                    type: ArgValueType.Number,
+                },
+                verbose: {
+                    flag: {
+                        valueRequirement: FlagRequirement.Blocked,
+                    },
+                },
+                strict: {
+                    flag: {
+                        valueRequirement: FlagRequirement.Required,
+                    },
+                    type: ArgValueType.Boolean,
+                },
+                mode: {
+                    flag: true,
+                    type: [
+                        'fast',
+                        'slow',
+                    ],
+                },
+                target: {
+                    position: 0,
+                },
+            },
+            execute: {
+                prompt: 'Answer.',
+            },
+        });
+        assert.deepEquals(
+            toBotListEntry({
+                name: 'questions',
+                bot,
+            }).args,
+            [
+                {
+                    name: 'folder',
+                    description: 'Where the questions go.',
+                    isRequired: true,
+                    type: ArgValueType.String,
+                    choices: undefined,
+                },
+                {
+                    name: 'limit',
+                    description: '',
+                    isRequired: false,
+                    type: ArgValueType.Number,
+                    choices: undefined,
+                },
+                {
+                    name: 'verbose',
+                    description: '',
+                    isRequired: false,
+                    type: ArgValueType.Boolean,
+                    choices: undefined,
+                },
+                {
+                    name: 'strict',
+                    description: '',
+                    isRequired: false,
+                    type: ArgValueType.String,
+                    choices: [
+                        'true',
+                        'false',
+                    ],
+                },
+                {
+                    name: 'mode',
+                    description: '',
+                    isRequired: false,
+                    type: ArgValueType.String,
+                    choices: [
+                        'fast',
+                        'slow',
+                    ],
+                },
+            ],
         );
     });
 });

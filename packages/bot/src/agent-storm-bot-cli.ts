@@ -1,7 +1,11 @@
+import {createFolderMemoryStorage} from '@agent-storm/bot-memory';
 import {extractErrorMessage, log, wait} from '@augment-vir/common';
 import {ArgValueType, FlagRequirement, parseArgs, parseStrippedArgs} from 'cli-vir';
 import {convertDuration, getNowInIsoString, type AnyDuration} from 'date-vir';
+import {createHash} from 'node:crypto';
 import {readFile, rm} from 'node:fs/promises';
+import {homedir} from 'node:os';
+import {basename, join} from 'node:path';
 import {assertValidShape} from 'object-shape-tester';
 import {createConnectedHost, createStandaloneHost} from './agent-storm-client.js';
 import {BotAiEffort, BotAiProvider} from './bot-ai.js';
@@ -24,6 +28,27 @@ async function takeRunFile(path: string) {
     });
     assertValidShape(contents, botRunFileShape);
     return contents;
+}
+
+/** The bot's memory in `memoryDir`, else in a folder of its own for this repo and bot. */
+function createCliMemoryStorage({
+    memoryDir,
+    botName,
+}: Readonly<{
+    memoryDir: string | undefined;
+    botName: string;
+}>) {
+    const cwd = process.cwd();
+    return createFolderMemoryStorage(
+        memoryDir ||
+            join(
+                homedir(),
+                '.agent-storm',
+                'bot-memory',
+                `${basename(cwd)}-${createHash('sha256').update(cwd).digest('hex').slice(0, 8)}`,
+                botName,
+            ),
+    );
 }
 
 async function loadCliBot({
@@ -95,6 +120,13 @@ async function runCli(importMeta: ImportMeta) {
                 type: BotAiEffort,
                 description: "Overrides the bot's AI effort.",
             },
+            memoryDir: {
+                flag: {
+                    valueRequirement: FlagRequirement.Required,
+                },
+                description:
+                    'The folder the bot keeps its memory in, when it enables memory. A wrapper can sync this folder elsewhere, such as to S3.',
+            },
             agentStormRun: {
                 flag: {
                     valueRequirement: FlagRequirement.Required,
@@ -150,6 +182,10 @@ async function runCli(importMeta: ImportMeta) {
                 aiOverride: runFile.ai || undefined,
                 /** An Agent Storm older than this package doesn't send the interval. */
                 interval: runFile.interval || cliBot.bot.interval,
+                memoryStorage: createCliMemoryStorage({
+                    memoryDir: runFile.memoryDir || undefined,
+                    botName: cliBot.botName,
+                }),
             });
         } catch (error) {
             log.error(extractErrorMessage(error));
@@ -189,6 +225,10 @@ async function runCli(importMeta: ImportMeta) {
         host: createStandaloneHost({
             cwd: process.cwd(),
             policy: resolveStandalonePolicy(bot.standalone, loaded.config.standalone),
+        }),
+        memoryStorage: createCliMemoryStorage({
+            memoryDir: cliArgs.memoryDir || undefined,
+            botName,
         }),
         aiOverride: {
             provider: cliArgs.provider || undefined,
