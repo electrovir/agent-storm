@@ -1,8 +1,9 @@
 // cspell:word subkeys
 import {type SessionStore} from '@anthropic-ai/claude-agent-sdk';
 import {createArray} from '@augment-vir/common';
+import {isPathInside} from 'agent-storm-util';
 import {mkdir, realpath, writeFile} from 'node:fs/promises';
-import {dirname, join, relative} from 'node:path';
+import {dirname, join} from 'node:path';
 
 /**
  * The folder name, inside Claude Code's `projects` folder, that holds the transcripts of sessions
@@ -51,7 +52,7 @@ export async function restoreClaudeTranscript({
         sessionStore.listSubkeys?.({
             projectKey,
             sessionId,
-        }) ?? [],
+        }) || [],
     ]);
     if (!entries?.length) {
         return;
@@ -60,16 +61,19 @@ export async function restoreClaudeTranscript({
     const subagentFiles = await Promise.all(
         subpaths.map(async (subpath) => {
             const path = join(subagentDir, `${subpath}.jsonl`);
-            return relative(subagentDir, path).startsWith('..')
-                ? undefined
-                : {
+            return isPathInside({
+                folder: subagentDir,
+                path,
+            })
+                ? {
                       path,
                       entries: await sessionStore.load({
                           projectKey,
                           sessionId,
                           subpath,
                       }),
-                  };
+                  }
+                : undefined;
         }),
     );
     await Promise.all(

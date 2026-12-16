@@ -1,8 +1,9 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {asyncProp, css, defineElementEvent, html, listen, onDomCreated} from 'element-vir';
+import {assertWrap} from '@augment-vir/assert';
+import {asyncProp, css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
 import {createSizedIcon, LucideXIcon, ViraButton, ViraColorVariant, viraThemeByKeys} from 'vira';
 import {buildClient} from '../../util/build-client.js';
-import {type MessageAttachment} from '../../util/message-attachments.js';
+import {type AttachmentGallery, type MessageAttachment} from '../../util/message-attachments.js';
 import {VirAiChatImageZoom} from './vir-ai-chat-image-zoom.element.js';
 
 const closeIcon = createSizedIcon(LucideXIcon, 16);
@@ -31,15 +32,17 @@ async function loadContent({path, isImage}: Readonly<MessageAttachment>) {
 }
 
 /**
- * An attachment at full size, or its full text, filling its nearest positioned ancestor. Escape or
- * the close button (or a click outside an image) emits `closed`.
+ * One of a gallery's attachments at full size, or its full text, filling its nearest positioned
+ * ancestor. The left and right arrow keys emit `navigated` with the previous or next index. Escape
+ * or the close button (or a click outside an image) emits `closed`.
  */
 export const VirAiChatAttachmentViewer = defineAppElement<{
-    attachment: Readonly<MessageAttachment>;
+    gallery: Readonly<AttachmentGallery>;
 }>()({
     tagName: 'vir-ai-chat-attachment-viewer',
     events: {
         closed: defineElementEvent<void>(),
+        navigated: defineElementEvent<number>(),
     },
     state() {
         return {
@@ -109,7 +112,8 @@ export const VirAiChatAttachmentViewer = defineAppElement<{
         }
     `,
     render({inputs, state, dispatch, events}) {
-        state.content.update(inputs.attachment);
+        const attachment = assertWrap.isDefined(inputs.gallery.attachments[inputs.gallery.index]);
+        state.content.update(attachment);
 
         function close() {
             dispatch(
@@ -117,6 +121,16 @@ export const VirAiChatAttachmentViewer = defineAppElement<{
                     detail: undefined,
                 }),
             );
+        }
+
+        function navigate(index: number) {
+            if (index >= 0 && index < inputs.gallery.attachments.length) {
+                dispatch(
+                    new events.navigated({
+                        detail: index,
+                    }),
+                );
+            }
         }
 
         function renderBody() {
@@ -132,7 +146,7 @@ export const VirAiChatAttachmentViewer = defineAppElement<{
                 return html`
                     <${VirAiChatImageZoom.assign({
                         imageUrl: state.content.value.imageUrl,
-                        alt: inputs.attachment.name,
+                        alt: attachment.name,
                     })}
                         ${listen(VirAiChatImageZoom.events.outsideClicked, close)}
                     ></${VirAiChatImageZoom}>
@@ -161,11 +175,24 @@ export const VirAiChatAttachmentViewer = defineAppElement<{
                     if (event.key === 'Escape') {
                         event.preventDefault();
                         close();
+                    } else if (event.key === 'ArrowLeft') {
+                        event.preventDefault();
+                        navigate(inputs.gallery.index - 1);
+                    } else if (event.key === 'ArrowRight') {
+                        event.preventDefault();
+                        navigate(inputs.gallery.index + 1);
                     }
                 })}
             >
                 <header>
-                    <h2>${inputs.attachment.name}</h2>
+                    <h2>${attachment.name}</h2>
+                    ${inputs.gallery.attachments.length > 1
+                        ? html`
+                              <span class="message">
+                                  ${inputs.gallery.index + 1} / ${inputs.gallery.attachments.length}
+                              </span>
+                          `
+                        : nothing}
                     <${ViraButton.assign({
                         icon: closeIcon,
                         color: ViraColorVariant.Neutral,

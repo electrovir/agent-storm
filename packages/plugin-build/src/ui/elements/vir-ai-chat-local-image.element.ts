@@ -49,6 +49,18 @@ function loadImageUrl(path: string) {
     return loading;
 }
 
+/** The attachment a `VirAiChatLocalImage` shows, read from its attributes. */
+export function toLocalImageAttachment(element: Readonly<Element>) {
+    const path = element.getAttribute('path') || '';
+    return {
+        path,
+        name: element.getAttribute('alt') || path.slice(path.lastIndexOf('/') + 1),
+        tag: '',
+        isImage: true,
+        isPastedText: false,
+    };
+}
+
 /**
  * An image file on the server's machine, by the absolute path in its `path` attribute, which the
  * browser can't load from a URL. Placed by tag name inside the HTML string that
@@ -100,16 +112,9 @@ export const VirAiChatLocalImage = defineAppElement()({
         const imageUrl = recentUrl || (state.image.isResolved() ? state.image.value : undefined);
 
         function open() {
-            const name = alt || path.slice(path.lastIndexOf('/') + 1);
             dispatch(
                 new events.opened({
-                    detail: {
-                        path,
-                        name,
-                        tag: '',
-                        isImage: true,
-                        isPastedText: false,
-                    },
+                    detail: toLocalImageAttachment(host),
                 }),
             );
         }

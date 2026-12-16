@@ -46,6 +46,12 @@ export type MessageAttachment = {
     isPastedText: boolean;
 };
 
+/** Attachments the viewer steps through with the arrow keys, and which of them it shows. */
+export type AttachmentGallery = {
+    attachments: ReadonlyArray<Readonly<MessageAttachment>>;
+    index: number;
+};
+
 /** Reads an upload's name and kind back out of its path. */
 export function toMessageAttachment(path: string): MessageAttachment {
     const name = path.replace(uploadPathRegExp, '$1');
