@@ -1,9 +1,20 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {randomUUID} from 'node:crypto';
+import {mkdtempSync, rmSync} from 'node:fs';
 import {mkdir, readdir, rm, utimes, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
+/** The data folder is read when the modules load, so it's set before they're imported. */
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-debug-log-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
 const testInstance = `debug-log-test-${randomUUID()}`;
 const previousInstance = process.env.AGENT_STORM_INSTANCE;
 process.env.AGENT_STORM_INSTANCE = testInstance;
@@ -20,7 +31,10 @@ describe(pruneDebugLogs.name, () => {
         assert.isTrue(debugLogDir.includes(testInstance));
         const expiredLog = join(debugLogDir, 'expired.jsonl');
         const archivedLogs = join(debugLogDir, 'archive');
-        await mkdir(debugLogDir);
+        /** Its parent is created by the server's startup, and the test runs without one. */
+        await mkdir(debugLogDir, {
+            recursive: true,
+        });
         try {
             await Promise.all([
                 writeFile(expiredLog, ''),

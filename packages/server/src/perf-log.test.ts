@@ -2,8 +2,20 @@ import {assert} from '@augment-vir/assert';
 import {createArray} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {randomUUID} from 'node:crypto';
-import {readFile, rm, stat, truncate, writeFile} from 'node:fs/promises';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdir, readFile, rm, stat, truncate, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {dirname, join} from 'node:path';
 
+/** The data folder is read when the modules load, so it's set before they're imported. */
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-perf-log-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
 const testInstance = `perf-log-test-${randomUUID()}`;
 const previousInstance = process.env.AGENT_STORM_INSTANCE;
 process.env.AGENT_STORM_INSTANCE = testInstance;
@@ -27,6 +39,10 @@ describe(appendPerfLog.name, () => {
             };
         });
 
+        /** The server's startup creates this folder, and the test runs without one. */
+        await mkdir(dirname(perfLogPath), {
+            recursive: true,
+        });
         await writeFile(perfLogPath, '', {
             flag: 'wx',
         });
