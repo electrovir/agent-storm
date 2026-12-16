@@ -34,9 +34,9 @@
     "dependencies": {
         "@agent-storm/common": "^0.11.9",
         "@agent-storm/core": "^0.11.9",
-        "@augment-vir/assert": "^32.8.1",
-        "@augment-vir/common": "^32.8.1",
-        "@augment-vir/web": "^32.8.1",
+        "@augment-vir/assert": "^32.9.0",
+        "@augment-vir/common": "^32.9.0",
+        "@augment-vir/web": "^32.9.0",
         "@electrovir/color": "^2.0.0",
         "@rest-vir/api": "^2.5.0",
         "config-vir": "^1.1.2",
@@ -48,7 +48,7 @@
         "vira": "^33.20.0"
     },
     "devDependencies": {
-        "@augment-vir/test": "^32.8.1",
+        "@augment-vir/test": "^32.9.0",
         "@web/dev-server-esbuild": "^2.0.1",
         "@web/test-runner": "^1.0.1",
         "@web/test-runner-playwright": "^1.0.2",

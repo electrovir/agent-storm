@@ -37,17 +37,17 @@
         "test:update": "npm test update"
     },
     "dependencies": {
-        "@augment-vir/assert": "^32.8.1",
-        "@augment-vir/common": "^32.8.1",
-        "@augment-vir/node": "^32.8.1",
+        "@augment-vir/assert": "^32.9.0",
+        "@augment-vir/common": "^32.9.0",
+        "@augment-vir/node": "^32.9.0",
         "agent-storm-util": "^0.11.9",
         "date-vir": "^9.4.1",
         "object-shape-tester": "^6.15.3",
         "update-vir": "^0.2.0"
     },
     "devDependencies": {
-        "@augment-vir/test": "^32.8.1",
-        "@types/node": "^26.6.11",
+        "@augment-vir/test": "^32.9.0",
+        "@types/node": "^26.6.12",
         "c8": "^12.0.0",
         "istanbul-smart-text-reporter": "^1.1.5"
     },

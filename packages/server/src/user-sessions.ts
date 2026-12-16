@@ -69,6 +69,7 @@ const authClient: BackendAuthClient<PublicUser, PublicUser['id']> = new BackendA
                     jwtParams: await authClient.getJwtParams(),
                     csrfHeaderNameOption: authCsrfOption,
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                 });
                 return login?.sessionStartedAt;
             },

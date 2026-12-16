@@ -32,10 +32,10 @@
     "dependencies": {
         "@agent-storm/common": "^0.11.9",
         "@agent-storm/core": "^0.11.9",
-        "@anthropic-ai/claude-agent-sdk": "^0.3.340",
-        "@augment-vir/assert": "^32.8.1",
-        "@augment-vir/common": "^32.8.1",
-        "@augment-vir/web": "^32.8.1",
+        "@anthropic-ai/claude-agent-sdk": "^0.3.345",
+        "@augment-vir/assert": "^32.9.0",
+        "@augment-vir/common": "^32.9.0",
+        "@augment-vir/web": "^32.9.0",
         "@electrovir/color": "^2.0.0",
         "@prisma/client": "7.10.1",
         "agent-storm-util": "^0.11.9",
@@ -47,7 +47,7 @@
         "vira": "^33.20.0"
     },
     "devDependencies": {
-        "@augment-vir/test": "^32.8.1",
+        "@augment-vir/test": "^32.9.0",
         "@types/better-sqlite3": "^9.6.0",
         "istanbul-smart-text-reporter": "^1.1.5",
         "prisma": "7.10.1"
