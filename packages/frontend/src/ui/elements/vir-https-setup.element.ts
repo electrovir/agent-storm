@@ -9,7 +9,7 @@ import {
     RootTrust,
 } from '@agent-storm/common';
 import {applyThemeMode, defineAppElement} from '@agent-storm/core/frontend';
-import {waitUntil} from '@augment-vir/assert';
+import {check, waitUntil} from '@augment-vir/assert';
 import {extractErrorMessage} from '@augment-vir/common';
 import {HttpMethod, RestVirClient} from '@rest-vir/api';
 import {css, html, type HtmlInterpolation, listen, nothing} from 'element-vir';
@@ -142,9 +142,9 @@ export const VirHttpsSetup = defineAppElement()({
                 </div>
             `;
         }
-        const hostsText =
-            state.hostsText ??
-            (status.leafHosts.length ? status.leafHosts : status.suggestedHosts).join(' ');
+        const hostsText = check.isDefined(state.hostsText)
+            ? state.hostsText
+            : (status.leafHosts.length ? status.leafHosts : status.suggestedHosts).join(' ');
 
         async function runStep(
             step: () => Promise<
@@ -160,9 +160,9 @@ export const VirHttpsSetup = defineAppElement()({
             try {
                 const result = await step();
                 updateState({
-                    status: result.Ok?.responseData ?? status,
+                    status: result.Ok?.responseData || status,
                     error:
-                        result.Ok?.responseData.errorMessage ?? 'Agent Storm rejected the request.',
+                        result.Ok?.responseData.errorMessage || 'Agent Storm rejected the request.',
                 });
                 return !!result.Ok && !result.Ok.responseData.errorMessage;
             } catch (error) {

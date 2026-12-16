@@ -21,6 +21,7 @@ import {
     getOrSetFromMap,
     log,
     mapObjectValues,
+    omitObjectKeys,
     typedObjectFromEntries,
     type MaybePromise,
 } from '@augment-vir/common';
@@ -89,11 +90,14 @@ const pluginServers: {
     /** Plugins whose server part stopped, until the sync stopping them starts their new copy. */
     stoppedIds: ReadonlyArray<string>;
     sendEvent: SendPluginEvent | undefined;
+    /** Each starting plugin's last `setStartupStatus`, by plugin id. */
+    startupStatuses: Readonly<Record<string, string>>;
 } = {
     starts: {},
     sync: idlePluginSync,
     stoppedIds: [],
     sendEvent: undefined,
+    startupStatuses: {},
 };
 
 const serverModuleShape = defineShape({
@@ -224,6 +228,14 @@ async function startPluginServer(plugin: ActivePluginServer) {
                     dependencyId: key.pluginId,
                 })) satisfies unknown as typeof key.exportsType;
             },
+            setStartupStatus(status) {
+                if (pluginServers.startupStatuses[plugin.pluginId] !== status) {
+                    pluginServers.startupStatuses = {
+                        ...pluginServers.startupStatuses,
+                        [plugin.pluginId]: status,
+                    };
+                }
+            },
             emit(event, data, audience) {
                 assertValidShape(data, definition.api.events[event]);
                 pluginServers.sendEvent?.({
@@ -251,7 +263,41 @@ async function startPluginServer(plugin: ActivePluginServer) {
         return {
             problem: extractErrorMessage(error),
         };
+    } finally {
+        if (Object.hasOwn(pluginServers.startupStatuses, plugin.pluginId)) {
+            pluginServers.startupStatuses = omitObjectKeys(pluginServers.startupStatuses, [
+                plugin.pluginId,
+            ]);
+        }
     }
+}
+
+const startupStatusRows: {
+    snapshot: typeof pluginServers.startupStatuses;
+    rows: {pluginId: string; status: string}[];
+} = {
+    snapshot: pluginServers.startupStatuses,
+    rows: [],
+};
+
+/** Each starting plugin's last `setStartupStatus`. */
+export function readPluginStartupStatuses() {
+    const snapshot = pluginServers.startupStatuses;
+    if (snapshot !== startupStatusRows.snapshot) {
+        startupStatusRows.rows = getObjectTypedEntries(snapshot).map(
+            ([
+                pluginId,
+                status,
+            ]) => {
+                return {
+                    pluginId,
+                    status,
+                };
+            },
+        );
+        startupStatusRows.snapshot = snapshot;
+    }
+    return startupStatusRows.rows;
 }
 
 function createPluginServerStart(plugin: ActivePluginServer): PluginServerStart {
@@ -518,10 +564,9 @@ export async function callPluginServer({
     user: Readonly<PublicUser> | undefined;
 }>) {
     const startup = readPluginStartup(pluginId);
-    const waitSpanName = 'wait for plugin server';
     const running = check.isPromise(startup)
-        ? await tracePerfPromise(waitSpanName, startup)
-        : traceSyncPerfSpan(waitSpanName, () => startup);
+        ? await tracePerfPromise('wait for plugin server', startup)
+        : startup;
     if (!running?.server) {
         throw new Error(
             [
@@ -546,8 +591,11 @@ export async function callPluginServer({
     }
     assertValidShape(request, callDefinition.requestShape);
     const response = await runAsUser(user, handler, request);
-    traceSyncPerfSpan('check response shape', () => {
-        assertValidShape(response, callDefinition.responseShape);
-    });
+    traceSyncPerfSpan(
+        'check response shape',
+        assertValidShape,
+        response,
+        callDefinition.responseShape,
+    );
     return response;
 }

@@ -37,6 +37,12 @@ export type PluginServerContext<Api extends AnyPluginApiDefinition> = Readonly<{
     waitForPlugin<const Exports>(
         key: PluginServerExportsKey<Exports>,
     ): Promise<Exports | undefined>;
+    /**
+     * Says what a slow `start` is doing, such as `Optimizing database…`, so the plugin's browser
+     * part can show it while its calls wait on `start`. Windows read it from the folder listing's
+     * `startingPlugins` until `start` settles.
+     */
+    setStartupStatus(status: string): void;
 }>;
 
 /** Answers each of `Api`'s calls. Requests and responses are checked against their shapes. */

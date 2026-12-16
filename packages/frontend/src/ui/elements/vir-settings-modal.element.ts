@@ -41,6 +41,7 @@ import {
     pickObjectKeys,
     typedObjectFromEntries,
     type JsonValue,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {HttpMethod} from '@rest-vir/api';
@@ -150,7 +151,7 @@ type SectionDefaults = Readonly<{
 /** Puts a section's schema settings back to their defaults. Undefined for a section with none. */
 function createSchemaDefaults({
     schemaKeys,
-}: Readonly<Pick<SettingsSectionPage, 'schemaKeys'>>): SectionDefaults | undefined {
+}: Readonly<SelectFrom<SettingsSectionPage, {schemaKeys: true}>>): SectionDefaults | undefined {
     return schemaKeys.length
         ? {
               isModified(settings) {
@@ -744,7 +745,9 @@ export const VirSettingsModal = defineAppElement<{
                             })}
                         >
                             <${ViraInput.assign({
-                                value: state.scrollbackDraft ?? String(state.scrollbackLimit),
+                                value: check.isDefined(state.scrollbackDraft)
+                                    ? state.scrollbackDraft
+                                    : String(state.scrollbackLimit),
                                 type: ViraInputType.Number,
                                 hasError: !isScrollbackDraftValid,
                             })}

@@ -12,7 +12,7 @@ import {
 } from '@prisma/driver-adapter-utils';
 import {randomUUID} from 'node:crypto';
 import {Worker} from 'node:worker_threads';
-import {defineShape} from 'object-shape-tester';
+import {defineShape, optionalShape} from 'object-shape-tester';
 import {tracePerfSpan} from './perf-trace.js';
 
 /**
@@ -25,6 +25,13 @@ export const sqliteWorkerFileName = 'sqlite-worker.js';
 /** @category Internal */
 export const sqliteWorkerDataShape = defineShape({
     databasePath: '',
+    /**
+     * Set to apply these migrations, for `applySqliteMigrationsInWorker`, instead of serving
+     * queries.
+     */
+    migrationsDir: optionalShape('', {
+        alsoUndefined: true,
+    }),
 });
 
 /** @category Internal */

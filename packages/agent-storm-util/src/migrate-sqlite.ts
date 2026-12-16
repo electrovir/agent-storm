@@ -3,6 +3,8 @@ import Database from 'better-sqlite3';
 import {getNowInIsoString} from 'date-vir';
 import {mkdir, readdir, readFile, rm, stat} from 'node:fs/promises';
 import {basename, dirname, join} from 'node:path';
+import {Worker} from 'node:worker_threads';
+import {type sqliteWorkerDataShape} from './sqlite-worker-adapter.js';
 
 /** How many pre-migration backups of a database to keep. Older ones are deleted. */
 const keptBackupCount = 3;
@@ -64,7 +66,9 @@ function countTableRows(database: Readonly<Database.Database>) {
  * Before applying any to an existing database, copies it into a `migration-backups` folder beside
  * it, keeping only the newest few copies. A migration that leaves fewer rows in a table that still
  * exists is rolled back and throws, because a schema change never means to delete data. A migration
- * that deletes rows on purpose can't run here.
+ * that deletes rows on purpose can't run here. After applying any, runs `VACUUM`, since a migration
+ * that redefines a table otherwise leaves the file as big as both copies. `onMigrating` runs before
+ * that backup, so a caller can say why it's busy.
  *
  * Unlike `prisma migrate deploy`, this needs neither the Prisma CLI nor its schema engine, so it
  * works from a bundled app.
@@ -74,9 +78,11 @@ function countTableRows(database: Readonly<Database.Database>) {
 export async function applySqliteMigrations({
     databasePath,
     migrationsDir,
+    onMigrating,
 }: Readonly<{
     databasePath: string;
     migrationsDir: string;
+    onMigrating?: (() => void) | undefined;
 }>) {
     const migrations = await Promise.all(
         (
@@ -117,6 +123,7 @@ export async function applySqliteMigrations({
         );
         const pending = migrations.filter((migration) => !appliedNames.includes(migration.name));
         if (isExistingDatabase && pending[0]) {
+            onMigrating?.();
             await backUpDatabase({
                 database,
                 databasePath,
@@ -155,8 +162,61 @@ export async function applySqliteMigrations({
                 recordMigration.run(migration.name, getNowInIsoString());
             })();
         });
+        if (pending.length) {
+            database.exec('VACUUM');
+        }
         return pending.map((migration) => migration.name);
     } finally {
         database.close();
     }
+}
+
+/**
+ * What the worker {@link applySqliteMigrationsInWorker} starts posts back.
+ *
+ * @category Internal
+ */
+export type SqliteMigrationWorkerMessage =
+    | {
+          isMigrating: true;
+      }
+    | {
+          appliedNames: string[];
+      };
+
+/**
+ * Same as {@link applySqliteMigrations}, but run in a thread of the bundled worker
+ * `createSqliteWorkerAdapter` takes. better-sqlite3 blocks while a migration rewrites a table, so
+ * on the main thread a big database freezes the whole server until it's done.
+ *
+ * @category Util
+ */
+export function applySqliteMigrationsInWorker({
+    workerPath,
+    onMigrating,
+    ...workerData
+}: Readonly<{
+    databasePath: string;
+    migrationsDir: string;
+    workerPath: string;
+    onMigrating?: (() => void) | undefined;
+}>) {
+    return new Promise<string[]>((resolve, reject) => {
+        const worker = new Worker(workerPath, {
+            workerData: workerData satisfies typeof sqliteWorkerDataShape.runtimeType,
+        });
+        worker.on('message', (message: SqliteMigrationWorkerMessage) => {
+            if ('appliedNames' in message) {
+                resolve(message.appliedNames);
+            } else {
+                onMigrating?.();
+            }
+        });
+        worker.on('error', reject);
+        worker.on('exit', (exitCode) => {
+            reject(
+                new Error(`SQLite migration worker exited with code ${exitCode} before finishing.`),
+            );
+        });
+    });
 }

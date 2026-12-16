@@ -91,6 +91,7 @@ describe('createWorktree', () => {
             folder,
             isTrusted: true,
         });
+        assert.isFalse(await pluginServerHost.canCreateWorktree(folder));
         await assert.throws(
             pluginServerHost.createWorktree({
                 folder,

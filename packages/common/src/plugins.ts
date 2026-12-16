@@ -199,6 +199,16 @@ export enum FolderSettingsApproval {
     Denied = 'denied',
 }
 
+/** What an admin decides about a folder and every folder beneath it. */
+export enum FolderTrustDecision {
+    /** Lets Agent Storm run the folder's code. */
+    Trust = 'trust',
+    /** Keeps the folder untrusted and stops Agent Storm from asking to trust it. */
+    Refuse = 'refuse',
+    /** Forgets the folder's own trust or refusal, so a parent's decision covers it again. */
+    Forget = 'forget',
+}
+
 /** What the user decides about a folder settings file's text. */
 export enum FolderSettingsDecision {
     Approve = 'approve',

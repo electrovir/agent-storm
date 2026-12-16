@@ -56,6 +56,7 @@ import {isFolderBusyInPlugins, setPluginWatchMode} from './plugin-folder-hooks.j
 import {getLivePaneSessionIds, getPaneSessionStatusLookup} from './pty.js';
 import {releaseBuild} from './release-build.js';
 import {findRequestUser, runAsUser} from './request-user.js';
+import {serveSandboxedPage} from './sandboxed-files.js';
 import {
     createFolderSession,
     findFolderSession,
@@ -68,6 +69,15 @@ import {loadRequestUserSettings, loadSettings} from './settings.js';
 import {deleteFolderState, moveFolderState} from './ui-layout.js';
 import {listenToUserInput, readLastUserInputAt} from './user-input.js';
 import {getUserStore} from './users-database.js';
+
+async function canCreateWorktree(folder: string) {
+    const normalizedFolder = normalizePath(folder);
+    return (
+        !!findParentRepoPath(normalizedFolder) ||
+        (await isWorktreeRoot(normalizedFolder)) ||
+        (await loadSettings()).allowPlainCheckoutWorktrees
+    );
+}
 
 /** What every plugin's server part reaches the app's own state through. */
 export const pluginServerHost: PluginServerHost = {
@@ -131,18 +141,20 @@ export const pluginServerHost: PluginServerHost = {
         return await runAsUser(owner, callback);
     },
     listenToFirstAdmin,
+    serveSandboxedPage,
+    canCreateWorktree,
     async createWorktree({folder, name, scope}) {
         const normalizedFolder = normalizePath(folder);
         /** Checking out the new worktree runs the repo's hooks and filters. */
         await assertFolderTrusted(normalizedFolder);
+        const parentRepoPath = findParentRepoPath(normalizedFolder);
         const isRoot = await isWorktreeRoot(normalizedFolder);
-        const worktreeRootPath = isRoot ? normalizedFolder : findParentRepoPath(normalizedFolder);
-        if (!worktreeRootPath && !(await loadSettings()).allowPlainCheckoutWorktrees) {
+        if (!parentRepoPath && !isRoot && !(await loadSettings()).allowPlainCheckoutWorktrees) {
             throw new Error(
                 `${normalizedFolder} isn't a worktree root or one of its worktrees, and the "Allow worktrees of plain checkouts" setting is off. Work in it directly.`,
             );
         }
-        const repoPath = worktreeRootPath || dirname(normalizedFolder);
+        const repoPath = (isRoot ? normalizedFolder : parentRepoPath) || dirname(normalizedFolder);
         const {worktreePath} = await addWorktree({
             repoPath,
             name,
