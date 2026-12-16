@@ -22,8 +22,14 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {manualReviewSkillDir, manualReviewStatePath, runCommand, saveFolderTrust, saveReviewTrust} =
-    await import('agent-storm-util');
+const {
+    gitTimeout,
+    manualReviewSkillDir,
+    manualReviewStatePath,
+    runCommand,
+    saveFolderTrust,
+    saveReviewTrust,
+} = await import('agent-storm-util');
 await saveFolderTrust({
     folder: dataDir,
     isTrusted: true,
@@ -69,9 +75,7 @@ async function readSettingsFile({
                 ],
                 {
                     cwd: folder,
-                    timeout: {
-                        seconds: 10,
-                    },
+                    timeout: gitTimeout,
                 },
             );
             await runCommand(
@@ -84,9 +88,7 @@ async function readSettingsFile({
                 ],
                 {
                     cwd: folder,
-                    timeout: {
-                        seconds: 10,
-                    },
+                    timeout: gitTimeout,
                 },
             );
         }
@@ -476,9 +478,7 @@ describe(readFolderSettingsFiles.name, () => {
             ],
             {
                 cwd: folder,
-                timeout: {
-                    seconds: 10,
-                },
+                timeout: gitTimeout,
             },
         );
         await runCommand(
@@ -491,9 +491,7 @@ describe(readFolderSettingsFiles.name, () => {
             ],
             {
                 cwd: folder,
-                timeout: {
-                    seconds: 10,
-                },
+                timeout: gitTimeout,
             },
         );
         function readCopy(remoteUrl: string) {
