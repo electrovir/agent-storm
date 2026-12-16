@@ -4,6 +4,7 @@ export * from './review-api.js';
 export * from './ui/elements/review-activity.js';
 export * from './ui/elements/review-pane.js';
 export * from './ui/elements/review-settings-section.js';
+export * from './ui/elements/vir-review-folder-trust.element.js';
 export * from './util/pane-review.js';
 export * from './util/pr-reviews.js';
 export * from './util/review-client.js';

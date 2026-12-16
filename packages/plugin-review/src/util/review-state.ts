@@ -1,5 +1,6 @@
 import {type AppContext} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {reviewActivityId} from '../review-api.js';
 import {createPrQueues, type PrQueueKind} from './pr-queues.js';
@@ -42,6 +43,8 @@ export function createReviewState() {
 export type ReviewState = ReturnType<typeof createReviewState>;
 
 /** The Review activity's state, which the activity creates for the window's whole life. */
-export function findReviewState({activityStates}: Readonly<Pick<AppContext, 'activityStates'>>) {
+export function findReviewState({
+    activityStates,
+}: Readonly<SelectFrom<AppContext, {activityStates: true}>>) {
     return assertWrap.isDefined(activityStates[reviewActivityId]) satisfies unknown as ReviewState;
 }

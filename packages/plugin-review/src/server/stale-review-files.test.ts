@@ -1,0 +1,135 @@
+import {assert} from '@augment-vir/assert';
+import {awaitedForEach, getObjectTypedEntries} from '@augment-vir/common';
+import {describe, it} from '@augment-vir/test';
+import {execFile} from 'node:child_process';
+import {mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {promisify} from 'node:util';
+import {findStaleReviewFiles} from './stale-review-files.js';
+
+const exec = promisify(execFile);
+
+async function git(folder: string, args: ReadonlyArray<string>) {
+    return (
+        await exec('git', [
+            '-C',
+            folder,
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.com',
+            ...args,
+        ])
+    ).stdout.trim();
+}
+
+/** Writes `files` and commits them, returning the new commit's hash. */
+async function commitFiles(folder: string, files: Readonly<Record<string, string>>) {
+    await awaitedForEach(
+        getObjectTypedEntries(files),
+        async ([
+            path,
+            contents,
+        ]) => {
+            await writeFile(join(folder, path), contents);
+        },
+    );
+    await git(folder, [
+        'add',
+        '--all',
+    ]);
+    await git(folder, [
+        'commit',
+        '--quiet',
+        '-m',
+        'Change files',
+    ]);
+    return await git(folder, [
+        'rev-parse',
+        'HEAD',
+    ]);
+}
+
+/**
+ * A repo whose PR branch changes `a.txt` and changes then reverts `c.txt`, with HEAD on a review
+ * branch from the same base that changes all three files. Returns the PR's head commit.
+ */
+async function createReviewRepo(folder: string) {
+    await exec('git', [
+        'init',
+        '--quiet',
+        '--initial-branch=main',
+        folder,
+    ]);
+    await commitFiles(folder, {
+        'a.txt': 'a',
+        'b.txt': 'b',
+        'c.txt': 'c',
+    });
+    await git(folder, [
+        'checkout',
+        '--quiet',
+        '-b',
+        'feature',
+    ]);
+    await commitFiles(folder, {
+        'a.txt': 'a2',
+        'c.txt': 'c2',
+    });
+    const headSha = await commitFiles(folder, {
+        'c.txt': 'c',
+    });
+    await git(folder, [
+        'checkout',
+        '--quiet',
+        '-b',
+        'review__feature',
+        'main',
+    ]);
+    await commitFiles(folder, {
+        'a.txt': 'a2',
+        'b.txt': 'b2',
+        'c.txt': 'c2',
+    });
+    return headSha;
+}
+
+async function withReviewRepo(callback: (folder: string, headSha: string) => Promise<void>) {
+    const folder = await realpath(await mkdtemp(join(tmpdir(), 'stale-review-files-')));
+    try {
+        await callback(folder, await createReviewRepo(folder));
+    } finally {
+        await rm(folder, {
+            recursive: true,
+            force: true,
+        });
+    }
+}
+
+describe(findStaleReviewFiles.name, () => {
+    it('lists reviewed files no PR commit touches, skipping ones the PR reverted', async () => {
+        await withReviewRepo(async (folder, headSha) => {
+            assert.deepEquals(
+                await findStaleReviewFiles({
+                    folder,
+                    headSha,
+                }),
+                [
+                    'b.txt',
+                ],
+            );
+        });
+    });
+    it('is empty when the PR head commit is missing', async () => {
+        await withReviewRepo(async (folder) => {
+            assert.deepEquals(
+                await findStaleReviewFiles({
+                    folder,
+                    headSha: '0000000000000000000000000000000000000000',
+                }),
+                [],
+            );
+        });
+    });
+});

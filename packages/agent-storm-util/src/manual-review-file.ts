@@ -174,6 +174,33 @@ export function listManualReviewEntries<const EntryShape extends Shape>({
     return entries;
 }
 
+/**
+ * The entry for a PR, found by case-insensitive `<owner>/<repo>` and PR number. Same as
+ * {@link listManualReviewEntries} otherwise.
+ *
+ * @category Util
+ */
+export function findManualReviewEntry<const EntryShape extends Shape>({
+    owner,
+    repoName,
+    number,
+    ...listParams
+}: Readonly<{
+    file: Readonly<ManualReviewFile>;
+    entryShape: EntryShape;
+    owner: string;
+    repoName: string;
+    number: number;
+}>) {
+    const repoKey = `${owner}/${repoName}`.toLowerCase();
+    return listManualReviewEntries(listParams).find((listed) => {
+        return (
+            `${listed.owner}/${listed.repoName}`.toLowerCase() === repoKey &&
+            listed.entry.prNumber === number
+        );
+    });
+}
+
 /** As old as the skill's `review-state.ts` lets a lock get before it takes the lock over. */
 const staleLockAge: AnyDuration = {
     seconds: 10,

@@ -1,7 +1,10 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, html, listen} from 'element-vir';
+import {pickObjectKeys} from '@augment-vir/common';
+import {css, html, listen, nothing} from 'element-vir';
+import {ViraModal} from 'vira';
 import {type PaneReviewObservable} from '../../util/pane-review.js';
 import {type PrReviewsObservable} from '../../util/pr-reviews.js';
+import {VirReviewFolderTrust} from './vir-review-folder-trust.element.js';
 import {VirReviewPane} from './vir-review-pane.element.js';
 
 /** A pane group's Review pane: the manual review of the folder's PR, or why there's no PR to review. */
@@ -42,38 +45,52 @@ export const VirPaneReview = defineAppElement<{
         return html`
             <${VirReviewPane.assign({
                 pullRequest,
-                folder: inputs.folder,
-                isPrCheckedOut: !inputs.isReviewFolder,
                 review,
+                isBusy:
+                    inputs.paneReview.value.isActionRunning ||
+                    (inputs.paneReview.value.verdictSentAt != undefined &&
+                        inputs.paneReview.value.verdictSentAt === review?.lastUpdatedAt),
                 prReviews: inputs.prReviews,
             })}
                 ${listen(VirReviewPane.events.manualReviewRequested, async (event) => {
-                    /** Goes through a review start so a fresh start also runs the init command. */
-                    const isSent = inputs.paneReview.sendReviewStart({
-                        reviewStart: {
-                            ...event.detail,
-                            reviewUpdatedAt: review?.lastUpdatedAt ?? 0,
-                            isSent: false,
-                        },
-                        isMobile: inputs.isMobile,
-                    });
-                    if (!isSent) {
-                        await inputs.paneReview.sendPrompt({
-                            prompt: event.detail.prompt,
-                            isMobile: inputs.isMobile,
-                        });
-                    }
+                    await inputs.paneReview.runManualReview(event.detail);
                 })}
-                ${listen(VirReviewPane.events.verdictRequested, (event) => {
-                    return inputs.paneReview.requestVerdict({
-                        verdict: event.detail,
-                        isMobile: inputs.isMobile,
-                    });
+                ${listen(VirReviewPane.events.verdictRequested, async (event) => {
+                    await inputs.paneReview.requestVerdict(event.detail);
                 })}
                 ${listen(VirReviewPane.events.manualReviewStarted, () => {
                     inputs.paneReview.markManualReviewStarted();
                 })}
             ></${VirReviewPane}>
+            ${inputs.paneReview.value.actionAwaitingTrust
+                ? html`
+                      <${ViraModal.assign({
+                          open: true,
+                          modalTitle: 'Trust this repo?',
+                          modalSubtitle: `Review of ${pullRequest.owner}/${pullRequest.repoName} #${pullRequest.number}`,
+                      })}
+                          ${listen(ViraModal.events.modalClose, async () => {
+                              await inputs.paneReview.closeTrustPrompt(false);
+                          })}
+                      >
+                          <${VirReviewFolderTrust.assign({
+                              folder: inputs.folder,
+                              pullRequest: pickObjectKeys(pullRequest, [
+                                  'owner',
+                                  'repoName',
+                                  'number',
+                              ]),
+                          })}
+                              ${listen(VirReviewFolderTrust.events.trustDeclined, async () => {
+                                  await inputs.paneReview.closeTrustPrompt(false);
+                              })}
+                              ${listen(VirReviewFolderTrust.events.trustChange, async () => {
+                                  await inputs.paneReview.closeTrustPrompt(true);
+                              })}
+                          ></${VirReviewFolderTrust}>
+                      </${ViraModal}>
+                  `
+                : nothing}
         `;
     },
 });

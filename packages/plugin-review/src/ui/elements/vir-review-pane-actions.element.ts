@@ -5,7 +5,7 @@ import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {tooltip, ViraButton, ViraColorVariant, ViraEmphasis, ViraSize, viraThemeByKeys} from 'vira';
 import {canPostVerdictByStatus} from '../../util/pane-review.js';
 
-/** A Review pane button that sends the AI a prompt. */
+/** A Review pane button that acts on the manual review. */
 export enum ReviewPaneAction {
     Start = 'start',
     Reset = 'reset',
@@ -34,7 +34,7 @@ const pendingStatusLabels: Record<ManualReviewStatus, string> = {
 
 /** The manual review's status and the buttons that start, reset, abort, or finish it. */
 export const VirReviewPaneActions = defineAppElement<{
-    /** Undefined when the skill has never recorded a review of the PR's branch. */
+    /** Undefined when no review of the PR's branch has been recorded. */
     review: Readonly<ManualReviewState> | undefined;
     /** Disables every button. */
     isLocked: boolean;

@@ -16,13 +16,11 @@ import {
     getObjectTypedKeys,
     getOrSetFromMap,
     log,
-    removeDuplicates,
     typedObjectFromEntries,
     type MaybePromise,
     type ReadonlyDeep,
     type UnknownObject,
 } from '@augment-vir/common';
-import {doesPathContain} from '@augment-vir/node';
 import {
     hasErrorCode,
     listManualReviewEntries,
@@ -30,12 +28,10 @@ import {
     manualReviewStatePath,
     readManualReviewFile,
     readManualReviewFileSnapshot,
-    runCommand,
     withManualReviewStateLock,
     writeFileAtomically,
     type ManualReviewFile,
 } from 'agent-storm-util';
-import {convertDuration, type AnyDuration} from 'date-vir';
 import {lstat} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {
@@ -57,7 +53,7 @@ export function toReviewFolder({owner, repoName, number}: Readonly<PullRequestRe
     return resolve(manualReviewSkillDir, owner, repoName, String(number));
 }
 
-/** The statuses the skill records once it has posted an approval or change request. */
+/** The statuses a manual review records once it has posted an approval or change request. */
 export const postedVerdictStatuses: Readonly<Record<ManualReviewStatus, boolean>> = {
     [ManualReviewStatus.Approved]: true,
     [ManualReviewStatus.RequestedChanges]: true,
@@ -74,8 +70,8 @@ const storedEntryShape = defineShape({
 });
 
 /**
- * One review as the skill records it. Every field is optional because agent-storm stores a
- * diff-pane comment on a branch before the skill has recorded anything for it.
+ * One review as a manual review records it. Every field is optional because agent-storm stores a
+ * diff-pane comment on a branch before a manual review has recorded anything for it.
  */
 export const manualReviewEntryShape = defineShape(
     intersectShape(
@@ -83,6 +79,10 @@ export const manualReviewEntryShape = defineShape(
         partialShape({
             prNumber: 0,
             prUrl: '',
+            /** The login of whoever opened the PR. */
+            author: '',
+            /** The Build folder the review was started from, for a review of its checked-out branch. */
+            originFolder: '',
             /** Only while `status` is `postFailed`: the verdict whose post failed. */
             failedVerdict: enumShape(ManualReviewVerdict),
             comments: [
@@ -120,7 +120,7 @@ function createManualReviewEntryLookup(file: ReadonlyDeep<ManualReviewFile> | un
         if (exactMatch || !file) {
             return exactMatch;
         }
-        repoKeysByLowercase ??= Map.groupBy(getObjectTypedKeys(file), (key) => {
+        repoKeysByLowercase ||= Map.groupBy(getObjectTypedKeys(file), (key) => {
             return key.toLowerCase();
         });
         const matches = filterMap(
@@ -199,155 +199,54 @@ function toEntryKey({owner, repoName, branchName}: Readonly<PullRequestBranch>) 
 }
 
 /**
- * The skill scripts that work on each status while it's pending, how long it must have been pending
- * before none of them running means it's abandoned, and the status it settles back to then.
+ * The PR URL of every review this process is running an action on, shared by every loaded copy of
+ * this plugin's server bundle so a reloaded bundle doesn't settle a review an older one still
+ * runs.
  */
-const pendingStatusCleanups: Readonly<
-    Record<
-        ManualReviewStatus,
-        | Readonly<{
-              scripts: ReadonlyArray<string>;
-              minPendingAge: AnyDuration;
-              settledStatus: ManualReviewStatus;
-          }>
-        | undefined
-    >
-> = {
-    /**
-     * These scripts clear the flag from an exit trap, which a hard kill of the script skips,
-     * leaving the review locked as pending forever.
-     */
-    [ManualReviewStatus.Started]: {
-        scripts: [
-            '/run-review.sh',
-        ],
-        minPendingAge: {
-            milliseconds: 0,
-        },
-        settledStatus: ManualReviewStatus.Aborted,
-    },
-    [ManualReviewStatus.Aborted]: {
-        scripts: [
-            '/abort-review.sh',
-        ],
-        minPendingAge: {
-            milliseconds: 0,
-        },
-        settledStatus: ManualReviewStatus.Aborted,
-    },
-    /**
-     * `post-github-comments.ts --dry-run` marks the verdict pending, and only `commit-review.sh`
-     * after a real post clears it. No script runs between the two while the AI copyedits, so only a
-     * long gap means the AI stopped without posting (such as on finding the PR already approved).
-     * Nothing was posted, so the review goes back to started; a later real post records its verdict
-     * again.
-     */
-    [ManualReviewStatus.Approved]: {
-        scripts: [
-            '/post-github-comments.ts',
-            '/commit-review.sh',
-        ],
-        minPendingAge: {
-            minutes: 5,
-        },
-        settledStatus: ManualReviewStatus.Started,
-    },
-    [ManualReviewStatus.RequestedChanges]: {
-        scripts: [
-            '/post-github-comments.ts',
-            '/commit-review.sh',
-        ],
-        minPendingAge: {
-            minutes: 5,
-        },
-        settledStatus: ManualReviewStatus.Started,
-    },
-    [ManualReviewStatus.Commented]: {
-        scripts: [
-            '/post-github-comments.ts',
-            '/commit-review.sh',
-        ],
-        minPendingAge: {
-            minutes: 5,
-        },
-        settledStatus: ManualReviewStatus.Started,
-    },
-    [ManualReviewStatus.PostFailed]: undefined,
-};
+const runningReviewsKey = Symbol.for('agent-storm-running-manual-reviews');
+const storedRunningReviewUrls: unknown = Reflect.get(globalThis, runningReviewsKey);
+const runningReviewUrls: Set<string> =
+    storedRunningReviewUrls instanceof Set ? storedRunningReviewUrls : new Set<string>();
+Reflect.set(globalThis, runningReviewsKey, runningReviewUrls);
 
-/** Each process's working directory, by pid. A pid whose directory can't be read is left out. */
-async function readProcessFolders(processIds: ReadonlyArray<string>) {
-    if (!processIds.length) {
-        return {};
+/** Whether this process is running an action on the review of the PR at `prUrl`. */
+export function isReviewRunning(prUrl: string) {
+    return runningReviewUrls.has(prUrl);
+}
+
+/** Runs `run` as the only action on the review of the PR at `prUrl` until it settles. */
+export async function trackReviewRun<T>({
+    prUrl,
+    run,
+}: Readonly<{
+    prUrl: string;
+    run: () => Promise<T>;
+}>) {
+    if (runningReviewUrls.has(prUrl)) {
+        throw new Error(`The review of ${prUrl} is already busy. Try again once it finishes.`);
     }
-    /** `lsof` exits 1 when it can't read any one of the processes, even after printing the rest. */
-    const output = await runCommand(
-        'lsof',
-        [
-            '-a',
-            '-d',
-            'cwd',
-            '-Fn',
-            '-p',
-            processIds.join(','),
-        ],
-        {
-            timeout: {
-                seconds: 5,
-            },
-        },
-    ).then(
-        ({stdout}) => stdout,
-        (error: unknown) => {
-            return check.hasKey(error, 'stdout') && check.isString(error.stdout)
-                ? error.stdout
-                : '';
-        },
-    );
-    return parseLsofFolders(output);
+    runningReviewUrls.add(prUrl);
+    try {
+        return await run();
+    } finally {
+        runningReviewUrls.delete(prUrl);
+    }
 }
 
 /**
- * Whether a process working in `cwd` runs inside the review folder `folder`, the folder itself
- * included. `doesPathContain` alone is false for equal paths, and review scripts run from the
- * folder itself.
+ * The status each pending status settles to once nothing runs it anymore, such as after Agent Storm
+ * quit mid-run. A pending verdict is only recorded once its post succeeded, so it settles to that
+ * posted status instead of going back to started, where submitting again would post twice.
  */
-export function isInReviewFolder({folder, cwd}: Readonly<{folder: string; cwd: string}>) {
-    return (
-        cwd === folder ||
-        doesPathContain({
-            potentialParentPath: folder,
-            potentialChildPath: cwd,
-        })
-    );
-}
-
-/** Parses the `p<pid>` and `n<path>` lines of `lsof -Fn` into each pid's path. */
-export function parseLsofFolders(output: string) {
-    return typedObjectFromEntries(
-        output
-            .split(/(?:^|\n)p/)
-            .slice(1)
-            .flatMap((processRecord) => {
-                const [
-                    pid,
-                    ...fields
-                ] = processRecord.split('\n');
-                const pathLine = fields.findLast((line) => line.startsWith('n'));
-                return pid && pathLine
-                    ? [
-                          [
-                              pid,
-                              pathLine.slice(1),
-                          ] satisfies [
-                              string,
-                              string,
-                          ],
-                      ]
-                    : [];
-            }),
-    );
-}
+const settledPendingStatuses: Readonly<Record<ManualReviewStatus, ManualReviewStatus | undefined>> =
+    {
+        [ManualReviewStatus.Started]: ManualReviewStatus.Aborted,
+        [ManualReviewStatus.Aborted]: ManualReviewStatus.Aborted,
+        [ManualReviewStatus.Approved]: ManualReviewStatus.Approved,
+        [ManualReviewStatus.RequestedChanges]: ManualReviewStatus.RequestedChanges,
+        [ManualReviewStatus.Commented]: ManualReviewStatus.Commented,
+        [ManualReviewStatus.PostFailed]: undefined,
+    };
 
 /**
  * Rewrites listed entries in the state file under its lock. `update` returns `undefined` to leave
@@ -424,100 +323,77 @@ async function updateUnchangedEntries({
     });
 }
 
-/** Settles pending entries that no skill script is working on anymore. */
-async function clearOrphanedPendingEntries(entries: ReadonlyArray<ListedManualReviewEntry>) {
-    const nowMs = Date.now();
-    const candidates = entries.filter((listed) => {
-        const cleanup = listed.entry.status && pendingStatusCleanups[listed.entry.status];
-        return (
-            !!listed.entry.isPending &&
-            !!cleanup &&
-            nowMs - (listed.entry.lastUpdatedAt ?? 0) >=
-                convertDuration(cleanup.minPendingAge, {
-                    milliseconds: true,
-                }).milliseconds
-        );
-    });
-    if (!candidates.length) {
-        return;
-    }
-    const candidateStatuses = removeDuplicates(
-        filterMap(candidates, ({entry}) => entry.status, check.isDefined),
-    );
-    const {stdout: processList} = await runCommand(
-        'ps',
-        [
-            '-axo',
-            'pid=,command=',
-        ],
-        {
-            timeout: {
-                seconds: 5,
-            },
-        },
-    );
-    const scriptProcesses = processList.split('\n').flatMap((line) => {
-        const [
-            pid = '',
-            ...command
-        ] = line.trim().split(/\s+/);
-        const commandText = command.join(' ');
-        const statuses = candidateStatuses.filter((status) => {
-            return pendingStatusCleanups[status]?.scripts.some((script) => {
-                return commandText.includes(script);
+/**
+ * Rewrites one review's entry in the state file under its lock. `repo` is `<owner>/<repo>`, matched
+ * case-insensitively against the repos already in the file.
+ */
+export async function updateManualReviewEntry({
+    repo,
+    branchName,
+    update,
+}: Readonly<{
+    repo: string;
+    branchName: string;
+    update: (stored: Readonly<UnknownObject> | undefined) => UnknownObject;
+}>) {
+    await withManualReviewStateLock({
+        statePath: manualReviewStatePath,
+        async callback() {
+            const file = await readManualReviewFile(manualReviewStatePath);
+            const repoKey =
+                getObjectTypedKeys(file).find((key) => {
+                    return key.toLowerCase() === repo.toLowerCase();
+                }) || repo;
+            const stored = file[repoKey]?.[branchName];
+            await writeFileAtomically({
+                path: manualReviewStatePath,
+                contents: `${JSON.stringify(
+                    {
+                        ...file,
+                        [repoKey]: {
+                            ...file[repoKey],
+                            [branchName]: update(
+                                checkValidShape(stored, storedEntryShape) ? stored : undefined,
+                            ),
+                        },
+                    },
+                    undefined,
+                    4,
+                )}\n`,
             });
-        });
-        return statuses.length
-            ? [
-                  {
-                      pid,
-                      statuses,
-                  },
-              ]
-            : [];
+        },
     });
-    const folderByPid = await readProcessFolders(scriptProcesses.map(({pid}) => pid));
-    /**
-     * Several reviews often run at once, so a script only keeps an entry pending while it runs in
-     * that entry's review folder.
-     */
-    const orphaned = candidates.filter((listed) => {
-        const status = listed.entry.status;
-        const folder = listed.entry.folder;
+}
+
+/** Settles pending entries that no action in this process is running anymore. */
+async function settleAbandonedPendingEntries(entries: ReadonlyArray<ListedManualReviewEntry>) {
+    const abandoned = entries.filter(({entry}) => {
         return (
-            !!status &&
-            !scriptProcesses.some(({pid, statuses}) => {
-                const cwd = folderByPid[pid];
-                return (
-                    statuses.includes(status) &&
-                    (!folder ||
-                        !cwd ||
-                        isInReviewFolder({
-                            folder,
-                            cwd,
-                        }))
-                );
-            })
+            !!entry.isPending &&
+            !!entry.status &&
+            !!settledPendingStatuses[entry.status] &&
+            !(entry.prUrl && isReviewRunning(entry.prUrl))
         );
     });
-    if (!orphaned.length) {
+    if (!abandoned.length) {
         return;
     }
     await updateUnchangedEntries({
-        entries: orphaned,
+        entries: abandoned,
         update(stored, listed) {
-            const cleanup = listed.entry.status && pendingStatusCleanups[listed.entry.status];
-            return cleanup && stored.isPending === true
+            const settledStatus =
+                listed.entry.status && settledPendingStatuses[listed.entry.status];
+            return settledStatus && stored.isPending === true
                 ? {
                       ...stored,
-                      status: cleanup.settledStatus,
+                      status: settledStatus,
                       isPending: false,
                   }
                 : undefined;
         },
     });
     log.info(
-        `Settled pending manual reviews that no script is working on: ${orphaned
+        `Settled pending manual reviews that nothing runs anymore: ${abandoned
             .map((listed) => listed.branchName)
             .join(', ')}`,
     );
@@ -559,7 +435,7 @@ async function abortReviewsWithoutFolder(entries: ReadonlyArray<ListedManualRevi
             if (!folder || !status || !folderReviewStatuses[status] || isPending) {
                 return false;
             }
-            const probe = checkoutProbes.get(folder) ?? isCheckout(folder);
+            const probe = checkoutProbes.get(folder) || isCheckout(folder);
             checkoutProbes.set(folder, probe);
             return !(await probe);
         },
@@ -594,8 +470,9 @@ async function pollManualReviewFile(stopPolling: () => void) {
             file: await readManualReviewFile(manualReviewStatePath),
             entryShape: manualReviewEntryShape,
         });
-        /** `ps` is missing on Windows, where the skill's bash scripts don't run either. */
-        await clearOrphanedPendingEntries(entries).catch(() => undefined);
+        await settleAbandonedPendingEntries(entries).catch((error: unknown) => {
+            log.warning(`Failed to settle abandoned manual reviews: ${extractErrorMessage(error)}`);
+        });
         await abortReviewsWithoutFolder(entries).catch((error: unknown) => {
             log.warning(
                 `Failed to abort manual reviews whose folder is gone: ${extractErrorMessage(error)}`,
@@ -648,9 +525,9 @@ async function pollManualReviewFile(stopPolling: () => void) {
 }
 
 /**
- * Calls `listener` whenever the skill records a review's status. What the file held when the first
- * listener was added counts as unchanged. Returns a function that removes the listener, which stops
- * the polling once no listener is left.
+ * Calls `listener` whenever a manual review records a review's status. What the file held when the
+ * first listener was added counts as unchanged. Returns a function that removes the listener, which
+ * stops the polling once no listener is left.
  */
 export function listenToManualReviewState(listener: ManualReviewListener) {
     manualReviewWatch.listeners = [

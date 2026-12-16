@@ -1,16 +1,13 @@
 import {
-    busyPaneStatuses,
-    createFolderReviewPrompt,
-    createManualReviewPrompt,
     finishedPrStatuses,
     ManualReviewStatus,
-    ThreadOrigin,
     type PullRequestRef,
     type ReviewQueuePr,
 } from '@agent-storm/common';
-import {awaitedForEach, extractErrorMessage, log, wait} from '@augment-vir/common';
+import {awaitedFilter, awaitedForEach, extractErrorMessage, log} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
-import {readdir} from 'node:fs/promises';
+import {ManualReviewAction} from '../review-api.js';
+import {fetchFolderPr} from './github-pr.js';
 import {
     listenToAssigneeQueue,
     listenToReviewQueue,
@@ -19,13 +16,18 @@ import {
     resolveReviewFolder,
 } from './github-review-queue.js';
 import {
+    readManualReviewTrust,
+    runManualReview,
+    submitManualReview,
+} from './manual-review-runner.js';
+import {
+    isReviewRunning,
     readManualReviewEntry,
     readManualReviewState,
     toReviewFolder,
 } from './manual-review-state.js';
 import {readReviewHost} from './review-host.js';
-import {readReviewThreadStatus} from './review-threads.js';
-import {findReviewedCheckouts} from './reviewed-checkouts.js';
+import {findStaleReviewFiles} from './stale-review-files.js';
 
 /** An unreadable settings file leaves automatic reviews on, like the setting's default. */
 async function isAutoManualReviewDisabled() {
@@ -36,14 +38,20 @@ async function isAutoManualReviewDisabled() {
     )?.disableAutoManualReview;
 }
 
-export type ReviewAutoStartDeps = {
-    /** Sends `prompt` to the folder's review thread, starting one when it has none. */
-    sendToReviewThread(
-        params: Readonly<{folder: string; prompt: string; prUrl: string}>,
-    ): Promise<unknown>;
-    /** Runs the repo's review init command in the review folder's shell tab. */
-    runReviewInitCmd(pullRequest: Readonly<PullRequestRef>): Promise<void>;
-};
+/**
+ * Starting a review runs the PR's code, so a PR whose source or author isn't trusted is skipped
+ * until the reviewer trusts them.
+ */
+async function isReviewTrusted(
+    params: Readonly<
+        PullRequestRef & {
+            folder: string;
+        }
+    >,
+) {
+    const trust = await readManualReviewTrust(params).catch(() => undefined);
+    return !!trust?.isSourceTrusted && trust.isAuthorTrusted;
+}
 
 const autoStartState: {
     /** PRs already looked at since the server started, so each is only tried once. */
@@ -55,11 +63,6 @@ const autoStartState: {
     restartedHeads: Set<string>;
     /** Each PR's latest launch from the Reviewer or Assignee list, by URL. */
     launches: Map<string, Readonly<{startedAt: number; isLaunching: boolean}>>;
-    /** The latest setup target and deadline for each PR still waiting to run its init command. */
-    reviewInitWaits: Map<
-        string,
-        Readonly<{pullRequest: Readonly<ReviewQueuePr>; deadline: number}>
-    >;
     /** Each PR's resent failed verdicts since the server started, by URL. */
     failedPostRetries: Readonly<Record<string, {count: number; sentAt: number}>>;
     /** How many times each PR's failed review start has been launched again, by URL. */
@@ -68,7 +71,6 @@ const autoStartState: {
     triedUrls: new Set(),
     restartedHeads: new Set(),
     launches: new Map(),
-    reviewInitWaits: new Map(),
     failedPostRetries: {},
     failedStartRetries: {},
 };
@@ -85,8 +87,10 @@ const retryGap = {
 } as const satisfies AnyDuration;
 
 /** A verdict posted since the last launch can start another review before the retry gap. */
-function canLaunchReview(url: string, verdictAt?: number) {
-    const launch = autoStartState.launches.get(url);
+export function canLaunchReview(
+    launch: Readonly<{startedAt: number; isLaunching: boolean}> | undefined,
+    verdictAt?: number,
+) {
     return (
         !launch ||
         (!launch.isLaunching &&
@@ -101,7 +105,7 @@ function canLaunchReview(url: string, verdictAt?: number) {
  * whose review is requested again gets its review restarted. Runs whether or not any frontend is
  * open. Returns a function that stops it.
  */
-export function startReviewAutoStart(deps: Readonly<ReviewAutoStartDeps>) {
+export function startReviewAutoStart() {
     const stopListeners = [
         readReviewHost().listenToNewFolderPrs(({path, branch, prUrl, prStatus}) => {
             if (
@@ -112,16 +116,14 @@ export function startReviewAutoStart(deps: Readonly<ReviewAutoStartDeps>) {
             ) {
                 return;
             }
-            autoStartState.triedUrls.add(prUrl);
             void autoStartBuildReview({
                 folder: path,
                 branchName: branch,
                 prUrl,
-                deps,
             });
         }),
-        listenToReviewQueue(createQueueListener(deps)),
-        listenToAssigneeQueue(createQueueListener(deps)),
+        listenToReviewQueue(createQueueListener()),
+        listenToAssigneeQueue(createQueueListener()),
     ];
     /**
      * The queues only poll GitHub once something reads them. Polling starts before the read's pane
@@ -141,7 +143,7 @@ export function startReviewAutoStart(deps: Readonly<ReviewAutoStartDeps>) {
  * would otherwise restart the review that was just posted. The age check catches a request made
  * again before the list's next update, which never leaves the list.
  */
-function createQueueListener(deps: Readonly<ReviewAutoStartDeps>) {
+function createQueueListener() {
     const queueState: {
         /** Undefined until the list's first update. */
         awaitingUrls: ReadonlySet<string> | undefined;
@@ -153,57 +155,69 @@ function createQueueListener(deps: Readonly<ReviewAutoStartDeps>) {
         queueState.awaitingUrls = new Set(
             pullRequests.filter((pr) => pr.isAwaitingViewerReview).map((pr) => pr.url),
         );
-        /** A PR from outside the repo would put a stranger's code and text in front of the AI. */
-        const reviewablePrs = pullRequests.filter((pr) => {
-            return pr.isAuthorTrusted && !pr.isViewerAuthor && !pr.isDraft;
-        });
-        const candidates = reviewablePrs
-            .map((pr) => {
-                return {
-                    pullRequest: pr,
-                    isReRequested:
-                        !!previousAwaitingUrls &&
-                        pr.isAwaitingViewerReview &&
-                        !previousAwaitingUrls.has(pr.url),
-                };
-            })
-            .filter(({pullRequest, isReRequested}) => {
-                return (
-                    isReRequested ||
-                    pullRequest.isAwaitingViewerReview ||
-                    !autoStartState.triedUrls.has(pullRequest.url) ||
-                    (autoStartState.launches.has(pullRequest.url) &&
-                        canLaunchReview(pullRequest.url))
-                );
-            });
-        candidates.forEach(({pullRequest}) => {
-            autoStartState.triedUrls.add(pullRequest.url);
-        });
-        /** Starting an AI takes a while, and the queue's next update shouldn't wait on it. */
-        void awaitedForEach(candidates, async ({pullRequest, isReRequested}) => {
-            await autoStartReview({
-                pullRequest,
-                isReRequested,
-                deps,
-            });
-        });
-        void awaitedForEach(reviewablePrs, async (pullRequest) => {
-            await restartOutdatedReview({
-                pullRequest,
-                deps,
-            });
-            await retryFailedPost({
-                pullRequest,
-                deps,
-            });
+        /** Reading trust takes a while, and the queue's next update shouldn't wait on it. */
+        void startQueuedReviews({
+            pullRequests,
+            previousAwaitingUrls,
         });
     };
 }
 
+async function startQueuedReviews({
+    pullRequests,
+    previousAwaitingUrls,
+}: Readonly<{
+    pullRequests: ReadonlyArray<Readonly<ReviewQueuePr>>;
+    previousAwaitingUrls: ReadonlySet<string> | undefined;
+}>) {
+    const reviewablePrs = await awaitedFilter(pullRequests, async (pr) => {
+        return (
+            !pr.isViewerAuthor &&
+            !pr.isDraft &&
+            (await isReviewTrusted({
+                ...pr,
+                folder: toReviewFolder(pr),
+            }))
+        );
+    });
+    const candidates = reviewablePrs
+        .map((pr) => {
+            return {
+                pullRequest: pr,
+                isReRequested:
+                    !!previousAwaitingUrls &&
+                    pr.isAwaitingViewerReview &&
+                    !previousAwaitingUrls.has(pr.url),
+            };
+        })
+        .filter(({pullRequest, isReRequested}) => {
+            return (
+                isReRequested ||
+                pullRequest.isAwaitingViewerReview ||
+                !autoStartState.triedUrls.has(pullRequest.url) ||
+                (autoStartState.launches.has(pullRequest.url) &&
+                    canLaunchReview(autoStartState.launches.get(pullRequest.url)))
+            );
+        });
+    candidates.forEach(({pullRequest}) => {
+        autoStartState.triedUrls.add(pullRequest.url);
+    });
+    await awaitedForEach(candidates, async ({pullRequest, isReRequested}) => {
+        await autoStartReview({
+            pullRequest,
+            isReRequested,
+        });
+    });
+    await awaitedForEach(reviewablePrs, async (pullRequest) => {
+        await restartOutdatedReview(pullRequest);
+        await retryFailedPost(pullRequest);
+    });
+}
+
 /**
- * The review's checkout when it is in progress on an older head commit than the PR's current one.
- * Reviews are stored by branch, so a review of an earlier PR on the same branch doesn't count: its
- * checkout is deleted once that PR closes.
+ * The review's copy when it is in progress on an older head commit than the PR's current one, or
+ * shows files the PR doesn't change. Reviews are stored by branch, so a review of an earlier PR on
+ * the same branch doesn't count: its copy is deleted once that PR closes.
  */
 async function findOutdatedReviewFolder(pullRequest: Readonly<ReviewQueuePr>) {
     const review = await readManualReviewEntry(pullRequest);
@@ -212,95 +226,78 @@ async function findOutdatedReviewFolder(pullRequest: Readonly<ReviewQueuePr>) {
         review.prNumber !== pullRequest.number ||
         review.isPending ||
         !review.headSha ||
-        review.headSha === pullRequest.headSha ||
-        /** A review started in any other checkout would have `start` switch that checkout's branch. */
+        !review.folder ||
         review.folder !== toReviewFolder(pullRequest)
     ) {
         return undefined;
     }
-    return review.folder;
+    const isOutdated =
+        review.headSha !== pullRequest.headSha ||
+        !!(
+            await findStaleReviewFiles({
+                folder: review.folder,
+                headSha: review.headSha,
+            })
+        ).length;
+    return isOutdated ? review.folder : undefined;
 }
 
 /**
- * Starts an in-progress review over on the PR's new head commit, once per head commit. Plain
- * `start`, not `reset`: it moves every file read since the last posted review back to unstaged but
- * keeps that review's commits, and stored comments survive it.
+ * Starts an outdated in-progress review over, once per head commit. Plain `start`, not `reset`: it
+ * moves every file read since the last posted review back to unstaged but keeps that review's
+ * commits, and stored comments survive it. A start that leaves stale files resets the review.
  */
-async function restartOutdatedReview({
-    pullRequest,
-    deps,
-}: Readonly<{
-    pullRequest: Readonly<ReviewQueuePr>;
-    deps: Readonly<ReviewAutoStartDeps>;
-}>) {
-    if (await isAutoManualReviewDisabled()) {
-        return;
-    }
+async function restartOutdatedReview(pullRequest: Readonly<ReviewQueuePr>) {
     const restartKey = `${pullRequest.url}@${pullRequest.headSha}`;
-    if (!pullRequest.headSha || autoStartState.restartedHeads.has(restartKey)) {
+    /** Settings are read first so the head is checked and claimed with no await between. */
+    const isDisabled = await isAutoManualReviewDisabled();
+    if (
+        !pullRequest.headSha ||
+        isDisabled ||
+        autoStartState.restartedHeads.has(restartKey) ||
+        isReviewRunning(pullRequest.url)
+    ) {
         return;
     }
-    /** Claimed before the checks, since the Reviewer and Assignee lists can both list the PR. */
     autoStartState.restartedHeads.add(restartKey);
-    let didAttemptSend = false;
+    const folder = await findOutdatedReviewFolder(pullRequest).catch(() => undefined);
+    if (!folder) {
+        autoStartState.restartedHeads.delete(restartKey);
+        return;
+    }
     try {
-        const folder = await findOutdatedReviewFolder(pullRequest);
-        if (!folder) {
-            return;
-        }
-        const [checkout] = await findReviewedCheckouts({
-            deps: readReviewHost(),
-            branches: [
-                pullRequest,
-            ],
+        await runManualReview({
+            owner: pullRequest.owner,
+            repoName: pullRequest.repoName,
+            number: pullRequest.number,
+            folder,
+            action: ManualReviewAction.Start,
         });
-        const request = {
-            /**
-             * Build's sidebar row spins, and the checkout's AI Review tab shows the run, only for
-             * the review thread whose folder is the checkout itself.
-             */
-            folder: checkout || folder,
-            prUrl: pullRequest.url,
-            /**
-             * Names the thread's own folder: an agent told to run in another folder hands the run
-             * to a new sidebar thread there.
-             */
-            prompt: createManualReviewPrompt({
-                pullRequest,
-                folder: checkout || folder,
-                isPrCheckedOut: !!checkout,
-            }),
-        };
-        /** Build can queue the message and then fail to read its thread back. */
-        didAttemptSend = true;
-        await deps.sendToReviewThread(request);
         log.info(
-            `Restarted the manual review of ${pullRequest.url} on its new head ${pullRequest.headSha.slice(0, 7)}.`,
+            `Restarted the outdated manual review of ${pullRequest.url} on head ${pullRequest.headSha.slice(0, 7)}.`,
         );
     } catch (error) {
         log.warning(
             `Failed to restart the outdated manual review of ${pullRequest.url}: ${extractErrorMessage(error)}`,
         );
-    } finally {
-        if (!didAttemptSend) {
-            autoStartState.restartedHeads.delete(restartKey);
-        }
     }
 }
 
-/**
- * Sends a verdict whose post failed again. Until it posts, the skill refuses to start the review
- * over, since starting would discard the comments that failed to post.
- */
-async function retryFailedPost({
-    pullRequest,
-    deps,
-}: Readonly<{
-    pullRequest: Readonly<ReviewQueuePr>;
-    deps: Readonly<ReviewAutoStartDeps>;
-}>) {
+/** Whether a failed post is past its retry gap and has retries left. */
+export function canRetryFailedPost(
+    previousRetry: Readonly<{count: number; sentAt: number}> | undefined,
+) {
+    return (
+        !previousRetry ||
+        (previousRetry.count < maxFailedRetries &&
+            Date.now() - previousRetry.sentAt > retryGap.milliseconds)
+    );
+}
+
+/** Posts a verdict whose post failed again. */
+async function retryFailedPost(pullRequest: Readonly<ReviewQueuePr>) {
     try {
-        if (await isAutoManualReviewDisabled()) {
+        if (isReviewRunning(pullRequest.url) || (await isAutoManualReviewDisabled())) {
             return;
         }
         const review = await readManualReviewEntry(pullRequest);
@@ -309,23 +306,13 @@ async function retryFailedPost({
             review.isPending ||
             review.prNumber !== pullRequest.number ||
             !review.failedVerdict ||
-            !review.folder ||
-            busyPaneStatuses[
-                await readReviewThreadStatus({
-                    folder: review.folder,
-                    origin: ThreadOrigin.Review,
-                })
-            ]
+            !review.folder
         ) {
             return;
         }
         /** Checked and claimed with no await between, since both lists can list the PR. */
         const previousRetry = autoStartState.failedPostRetries[pullRequest.url];
-        if (
-            previousRetry &&
-            (previousRetry.count >= maxFailedRetries ||
-                Date.now() - previousRetry.sentAt <= retryGap.milliseconds)
-        ) {
+        if (!canRetryFailedPost(previousRetry)) {
             return;
         }
         autoStartState.failedPostRetries = {
@@ -335,13 +322,12 @@ async function retryFailedPost({
                 sentAt: Date.now(),
             },
         };
-        await deps.sendToReviewThread({
+        await submitManualReview({
+            owner: pullRequest.owner,
+            repoName: pullRequest.repoName,
+            number: pullRequest.number,
             folder: review.folder,
-            prUrl: pullRequest.url,
-            prompt: createFolderReviewPrompt({
-                command: review.failedVerdict,
-                folder: review.folder,
-            }),
+            verdict: review.failedVerdict,
         });
         log.info(`Retried the failed ${review.failedVerdict} post on ${pullRequest.url}.`);
     } catch (error) {
@@ -361,57 +347,6 @@ const finishedReviewStatuses: Readonly<Record<ManualReviewStatus, boolean>> = {
     [ManualReviewStatus.Started]: false,
 };
 
-const reviewInitTimeout = {
-    milliseconds: 3_600_000,
-} as const satisfies AnyDuration;
-
-/** Runs the repo's init command once the skill has set the review folder up. */
-async function initStartedReview({
-    pullRequest,
-    deps,
-}: Readonly<{
-    pullRequest: Readonly<ReviewQueuePr>;
-    deps: Readonly<ReviewAutoStartDeps>;
-}>) {
-    const previousWait = autoStartState.reviewInitWaits.get(pullRequest.url);
-    autoStartState.reviewInitWaits.set(pullRequest.url, {
-        pullRequest,
-        deadline: Math.max(
-            previousWait?.deadline ?? 0,
-            Date.now() + reviewInitTimeout.milliseconds,
-        ),
-    });
-    if (previousWait) {
-        return;
-    }
-    try {
-        for (;;) {
-            const currentWait = autoStartState.reviewInitWaits.get(pullRequest.url);
-            if (!currentWait || Date.now() >= currentWait.deadline) {
-                throw new Error('Timed out waiting for review setup.');
-            }
-            const startedReview = await readManualReviewState(currentWait.pullRequest);
-            if (
-                autoStartState.reviewInitWaits.get(pullRequest.url) === currentWait &&
-                startedReview?.status === ManualReviewStatus.Started &&
-                !startedReview.isPending
-            ) {
-                await deps.runReviewInitCmd(currentWait.pullRequest);
-                return;
-            }
-            await wait({
-                seconds: 5,
-            });
-        }
-    } catch (error) {
-        log.warning(
-            `Failed to run the review init command for ${pullRequest.url}: ${extractErrorMessage(error)}`,
-        );
-    } finally {
-        autoStartState.reviewInitWaits.delete(pullRequest.url);
-    }
-}
-
 /**
  * How long after a verdict is posted the search can still list the viewer's cleared review request.
  * A request seen on a verdict older than this was made after the verdict.
@@ -423,14 +358,12 @@ const postedVerdictListingLag: AnyDuration = {
 async function autoStartReview({
     pullRequest,
     isReRequested,
-    deps,
 }: Readonly<{
     pullRequest: Readonly<ReviewQueuePr>;
     isReRequested: boolean;
-    deps: Readonly<ReviewAutoStartDeps>;
 }>) {
     try {
-        if (await isAutoManualReviewDisabled()) {
+        if (isReviewRunning(pullRequest.url) || (await isAutoManualReviewDisabled())) {
             return;
         }
         const {folder, review} = await resolveReviewFolder({
@@ -450,27 +383,17 @@ async function autoStartReview({
                             milliseconds: true,
                         }).milliseconds));
         const verdictAt = isRestart ? review.lastUpdatedAt : undefined;
-        if ((!isRestart && review) || !canLaunchReview(pullRequest.url, verdictAt)) {
-            return;
-        }
-        const previousLaunch = autoStartState.launches.get(pullRequest.url);
-        /** A provider can fail before the skill has written anything to the review folder. */
+        /** A start launched here that failed leaves the review aborted, or records none. */
         const isRetry =
-            !isRestart && (!!previousLaunch || !!(await readdir(folder).catch(() => [])).length);
-        const isRestartRetry =
-            verdictAt != undefined && !!previousLaunch && previousLaunch.startedAt >= verdictAt;
-        /** Either queue can claim this PR while the other is reading its folder or thread. */
+            !isRestart &&
+            autoStartState.launches.has(pullRequest.url) &&
+            (!review || (!review.isPending && review.status === ManualReviewStatus.Aborted));
+        /** Either queue can claim this PR while the other is reading its review. */
         if (
+            (review && !isRestart && !isRetry) ||
             (isRetry &&
                 (autoStartState.failedStartRetries[pullRequest.url] || 0) >= maxFailedRetries) ||
-            ((isRetry || isRestartRetry) &&
-                busyPaneStatuses[
-                    await readReviewThreadStatus({
-                        folder,
-                        origin: ThreadOrigin.Review,
-                    })
-                ]) ||
-            !canLaunchReview(pullRequest.url, verdictAt)
+            !canLaunchReview(autoStartState.launches.get(pullRequest.url), verdictAt)
         ) {
             return;
         }
@@ -486,19 +409,12 @@ async function autoStartReview({
             };
         }
         try {
-            await resolveReviewFolder({
+            await runManualReview({
                 owner: pullRequest.owner,
                 repoName: pullRequest.repoName,
                 number: pullRequest.number,
-                createFolder: true,
-            });
-            await deps.sendToReviewThread({
                 folder,
-                prUrl: pullRequest.url,
-                prompt: createManualReviewPrompt({
-                    pullRequest,
-                    folder,
-                }),
+                action: ManualReviewAction.Start,
             });
         } finally {
             autoStartState.launches.set(pullRequest.url, {
@@ -509,11 +425,6 @@ async function autoStartReview({
         log.info(
             `${isRestart ? 'Restarted' : isRetry ? 'Retried' : 'Started'} a manual review of ${pullRequest.url}.`,
         );
-        /** The skill can take a long while to set up, and the next PR's start shouldn't wait on it. */
-        void initStartedReview({
-            pullRequest,
-            deps,
-        });
     } catch (error) {
         log.warning(
             `Failed to auto-start a manual review of ${pullRequest.url}: ${extractErrorMessage(error)}`,
@@ -521,46 +432,45 @@ async function autoStartReview({
     }
 }
 
-/** Reviews in the Build folder itself, so the folder's review thread gets the prompt. */
+/** Reviews the Build folder's PR in a copy made from the folder. */
 async function autoStartBuildReview({
     folder,
     branchName,
     prUrl,
-    deps,
 }: Readonly<{
     folder: string;
     branchName: string;
     prUrl: string;
-    deps: Readonly<ReviewAutoStartDeps>;
 }>) {
     try {
-        const slug = await readReviewHost().getRepoSlug(folder);
+        const pullRequest = await fetchFolderPr({
+            folder,
+        });
         if (
             (await isAutoManualReviewDisabled()) ||
-            !slug ||
+            pullRequest?.url !== prUrl ||
             (await readManualReviewState({
-                owner: slug.owner,
-                repoName: slug.name,
+                owner: pullRequest.owner,
+                repoName: pullRequest.repoName,
                 branchName,
                 url: prUrl,
+            })) ||
+            !(await isReviewTrusted({
+                ...pullRequest,
+                folder,
             }))
         ) {
             return;
         }
-        await deps.sendToReviewThread({
+        autoStartState.triedUrls.add(prUrl);
+        await runManualReview({
+            owner: pullRequest.owner,
+            repoName: pullRequest.repoName,
+            number: pullRequest.number,
             folder,
-            prUrl,
-            prompt: createManualReviewPrompt({
-                pullRequest: {
-                    owner: slug.owner,
-                    repoName: slug.name,
-                    url: prUrl,
-                },
-                folder,
-                isPrCheckedOut: true,
-            }),
+            action: ManualReviewAction.Start,
         });
-        log.info(`Started a manual review of ${prUrl} in ${folder}.`);
+        log.info(`Started a manual review of ${prUrl} from ${folder}.`);
     } catch (error) {
         log.warning(
             `Failed to auto-start a manual review of ${prUrl}: ${extractErrorMessage(error)}`,

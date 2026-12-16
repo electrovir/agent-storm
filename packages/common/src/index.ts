@@ -13,4 +13,3 @@ export * from './notifications.js';
 export * from './perf-timing.js';
 export * from './plugin-api-definition.js';
 export * from './plugins.js';
-export * from './review-prompts.js';

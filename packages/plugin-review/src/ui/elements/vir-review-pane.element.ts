@@ -1,15 +1,11 @@
-import {
-    createFolderReviewPrompt,
-    createManualReviewPrompt,
-    skipEditorInstruction,
-    type ManualReviewState,
-} from '@agent-storm/common';
+import {ManualReviewVerdict, type ManualReviewState} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {convertDuration} from 'date-vir';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {ManualReviewAction} from '../../review-api.js';
 import {renderGitHubHtml} from '../../util/github-markdown.js';
 import {type ReviewPanePr} from '../../util/pane-review.js';
-import {reviewPrKey, ReviewVerdict, type PrReviewsObservable} from '../../util/pr-reviews.js';
+import {reviewPrKey, type PrReviewsObservable, type ReviewVerdict} from '../../util/pr-reviews.js';
 import {loadReviewPanePr} from './review-pane-load.js';
 import {markdownStyles} from './review-pane-styles.js';
 import {withSentVerdict} from './review-sent-verdict.js';
@@ -20,54 +16,34 @@ import {VirReviewPaneReviewers} from './vir-review-pane-reviewers.element.js';
 
 export const VirReviewPane = defineAppElement<{
     pullRequest: Readonly<ReviewPanePr>;
-    folder: string;
-    /**
-     * The folder is the PR's own Build checkout, so Start reviews it in a `/manual-review here`
-     * copy instead of switching that checkout to a review branch.
-     */
-    isPrCheckedOut?: boolean | undefined;
-    /** Undefined when the skill has never recorded a review of the PR's branch. */
+    /** Undefined when no review of the PR's branch has been recorded. */
     review: Readonly<ManualReviewState> | undefined;
-    /** Starts the buttons locked, for a pane mounted after a prompt was already sent. */
-    initialPromptSentAt?: number | undefined;
+    /** Disables every review button, such as while one's action runs. */
+    isBusy: boolean;
     /** Holds the PR's details. */
     prReviews: PrReviewsObservable;
 }>()({
     tagName: 'vir-review-pane',
     events: {
-        /**
-         * Carries the prompt to type into the AI pane. `isStart` is false for Reset, which reuses
-         * the existing checkout.
-         */
-        manualReviewRequested: defineElementEvent<{
-            prompt: string;
-            isStart: boolean;
-        }>(),
+        manualReviewRequested: defineElementEvent<ManualReviewAction>(),
         /** Start Manual Review or Reset was clicked. Follows that click's `manualReviewRequested`. */
         manualReviewStarted: defineElementEvent<void>(),
-        /** Approve or Request Changes was clicked. The parent sends its prompt. */
+        /** Approve or Request Changes was clicked. The parent posts it. */
         verdictRequested: defineElementEvent<ReviewVerdict>(),
     },
     state() {
         return {
-            /**
-             * The review's `lastUpdatedAt` (0 for none) when a prompt was sent. Every button stays
-             * disabled until the skill records something newer, so a prompt the AI hasn't acted on
-             * yet can't be sent twice.
-             */
-            promptSentAt: undefined as number | undefined,
             refreshPollHandle: undefined as ReturnType<typeof setInterval> | undefined,
         };
     },
-    init({inputs, updateState, host}) {
+    init({updateState, host}) {
         updateState({
-            promptSentAt: inputs.initialPromptSentAt,
             refreshPollHandle: setInterval(
                 async () => {
                     /**
                      * The server caches the PR, so without this a comment posted outside this pane
-                     * (on github.com or by the review skill) never shows up. A hidden pane skips
-                     * the poll to spare GitHub's rate limit.
+                     * (on github.com or by a manual review) never shows up. A hidden pane skips the
+                     * poll to spare GitHub's rate limit.
                      */
                     const {pullRequest, prReviews} = host.instanceInputs;
                     if (
@@ -115,9 +91,7 @@ export const VirReviewPane = defineAppElement<{
             align-self: stretch;
         }
     `,
-    render({inputs, state, updateState, dispatch, events}) {
-        const lastUpdatedAt = inputs.review?.lastUpdatedAt ?? 0;
-        const isLocked = state.promptSentAt === lastUpdatedAt || !!inputs.review?.isPending;
+    render({inputs, dispatch, events}) {
         const sharedPr = inputs.prReviews.value.reviewPrs[reviewPrKey(inputs.pullRequest)];
         const loadedPr = sharedPr?.number === inputs.pullRequest.number ? sharedPr : undefined;
 
@@ -138,68 +112,49 @@ export const VirReviewPane = defineAppElement<{
         const isRefreshing = !!loadedPr?.isRefreshing;
         const shownPr = prDetails || inputs.pullRequest;
 
-        const reviewFolder = inputs.review?.folder || inputs.folder;
         const actionHandlers: Record<ReviewPaneAction, () => void> = {
             [ReviewPaneAction.Start]() {
                 dispatch(
-                    new events.manualReviewRequested({
-                        detail: {
-                            prompt: createManualReviewPrompt(inputs),
-                            isStart: true,
-                        },
+                    new events.manualReviewStarted({
+                        detail: undefined,
                     }),
                 );
                 dispatch(
-                    new events.manualReviewStarted({
-                        detail: undefined,
+                    new events.manualReviewRequested({
+                        detail: ManualReviewAction.Start,
                     }),
                 );
             },
             [ReviewPaneAction.Reset]() {
                 dispatch(
-                    new events.manualReviewRequested({
-                        detail: {
-                            prompt: [
-                                createFolderReviewPrompt({
-                                    command: 'reset',
-                                    folder: reviewFolder,
-                                }),
-                                skipEditorInstruction,
-                            ].join(' '),
-                            isStart: false,
-                        },
+                    new events.manualReviewStarted({
+                        detail: undefined,
                     }),
                 );
                 dispatch(
-                    new events.manualReviewStarted({
-                        detail: undefined,
+                    new events.manualReviewRequested({
+                        detail: ManualReviewAction.Reset,
                     }),
                 );
             },
             [ReviewPaneAction.Abort]() {
                 dispatch(
                     new events.manualReviewRequested({
-                        detail: {
-                            prompt: createFolderReviewPrompt({
-                                command: 'abort',
-                                folder: reviewFolder,
-                            }),
-                            isStart: false,
-                        },
+                        detail: ManualReviewAction.Abort,
                     }),
                 );
             },
             [ReviewPaneAction.Approve]() {
                 dispatch(
                     new events.verdictRequested({
-                        detail: ReviewVerdict.Approve,
+                        detail: ManualReviewVerdict.Approve,
                     }),
                 );
             },
             [ReviewPaneAction.RequestChanges]() {
                 dispatch(
                     new events.verdictRequested({
-                        detail: ReviewVerdict.RequestChanges,
+                        detail: ManualReviewVerdict.RequestChanges,
                     }),
                 );
             },
@@ -226,12 +181,9 @@ export const VirReviewPane = defineAppElement<{
             })}></${VirReviewPaneReviewers}>
             <${VirReviewPaneActions.assign({
                 review: inputs.review,
-                isLocked,
+                isLocked: inputs.isBusy || !!inputs.review?.isPending,
             })}
                 ${listen(VirReviewPaneActions.events.actionClicked, (event) => {
-                    updateState({
-                        promptSentAt: lastUpdatedAt,
-                    });
                     actionHandlers[event.detail]();
                 })}
             ></${VirReviewPaneActions}>
