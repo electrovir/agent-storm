@@ -428,6 +428,7 @@ export default defineBot({
                 ? {
                       prompt: wrapUpPrompt,
                       cwd: scratchPath,
+                      threadKey: `${preparedRun.startedAt}`,
                   }
                 : undefined;
         } else if (preparedRun.phase === RunPhase.Halted) {
@@ -440,6 +441,7 @@ export default defineBot({
             return {
                 prompt: preparedRun.nextPrompt,
                 cwd: scratchPath,
+                threadKey: `${preparedRun.startedAt}`,
                 isUnattended: true,
             };
         }

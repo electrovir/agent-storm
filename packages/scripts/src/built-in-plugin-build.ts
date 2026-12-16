@@ -2,7 +2,7 @@
 import {pluginManifestFileName, pluginManifestShape} from '@agent-storm/common';
 import {createPluginEsbuildPlugin} from '@agent-storm/core/build';
 import {monorepoRoot} from '@agent-storm/server/src/file-paths.js';
-import {typedObjectFromEntries} from '@augment-vir/common';
+import {replaceExtension, typedObjectFromEntries} from '@augment-vir/common';
 import {builtInPlugins} from 'agent-storm';
 import {sqliteWorkerFileName} from 'agent-storm-util';
 import {
@@ -182,6 +182,10 @@ async function createBuiltInPluginBuilds({
     const markdownFileNames = (serverFileNames || []).filter((fileName) => {
         return fileName.endsWith('.md');
     });
+    /** Bundled beside the server part, for it to start as worker threads. */
+    const workerFileNames = (serverFileNames || []).filter((fileName) => {
+        return fileName.endsWith('-worker.ts');
+    });
     await Promise.all(
         markdownFileNames.map(async (fileName) => {
             await copyFile(resolve(serverDir, fileName), resolve(outDir, fileName));
@@ -323,6 +327,25 @@ async function createBuiltInPluginBuilds({
                           ],
                       },
                   } satisfies BuiltInPluginBuild,
+                  ...workerFileNames.map((fileName) => {
+                      return {
+                          packageDir,
+                          extraWatchPaths: [],
+                          options: {
+                              ...serverOptions,
+                              entryPoints: [
+                                  resolve(serverDir, fileName),
+                              ],
+                              outfile: resolve(
+                                  outDir,
+                                  replaceExtension({
+                                      path: fileName,
+                                      newExtension: '.js',
+                                  }),
+                              ),
+                          },
+                      } satisfies BuiltInPluginBuild;
+                  }),
                   /** The server part's database runs its queries in this worker. */
                   ...(hasDatabase
                       ? [
