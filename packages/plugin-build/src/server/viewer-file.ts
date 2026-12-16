@@ -1,5 +1,6 @@
 import {ViewerFileStatus, ViewerFileType} from '@agent-storm/common';
-import {convertByteSize, type AnyByteSize} from '@augment-vir/common';
+import {type PluginServerHost} from '@agent-storm/core/server';
+import {convertByteSize, type AnyByteSize, type SelectFrom} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {hasErrorCode, normalizePath, runCommand} from 'agent-storm-util';
 import {type AnyDuration} from 'date-vir';
@@ -77,7 +78,7 @@ const viewerFileKinds: Readonly<
 
 /** The content travels base64-encoded inside one JSON response, so it can't be unbounded. */
 const maxViewerFileSize: AnyByteSize = {
-    megabytes: 10,
+    megabytes: 100,
 };
 
 const fileManagerNames: Readonly<Record<OperatingSystem, string>> = {
@@ -105,7 +106,13 @@ export async function readViewerFile({
     folder,
     path,
     knownModifiedAtMs,
-}: Readonly<{folder: string; path: string; knownModifiedAtMs: number}>) {
+    host,
+}: Readonly<{
+    folder: string;
+    path: string;
+    knownModifiedAtMs: number;
+    host: SelectFrom<PluginServerHost, {serveSandboxedPage: true}>;
+}>) {
     const resolvedPath = resolveViewerPath({
         folder,
         path,
@@ -117,6 +124,7 @@ export async function readViewerFile({
         mimeType: '',
         modifiedAtMs: 0,
         contentBase64: '',
+        pageUrl: '',
         fileManagerName: fileManagerNames[currentOperatingSystem],
     };
 
@@ -176,6 +184,10 @@ export async function readViewerFile({
             ...found,
             status: ViewerFileStatus.Loaded,
             contentBase64: content.toString('base64'),
+            pageUrl:
+                kind.fileType === ViewerFileType.Html
+                    ? await host.serveSandboxedPage(resolvedPath)
+                    : '',
         };
     } catch (error) {
         if (hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR')) {

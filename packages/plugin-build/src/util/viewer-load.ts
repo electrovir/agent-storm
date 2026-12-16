@@ -1,4 +1,5 @@
 import {ViewerFileStatus, ViewerFileType} from '@agent-storm/common';
+import {buildUrl} from 'url-vir';
 import {buildClient} from './build-client.js';
 import {
     buildMarkdownDocument,
@@ -12,8 +13,10 @@ export type ViewerFile = Readonly<{
     fileType: ViewerFileType;
     resolvedPath: string;
     modifiedAtMs: number;
-    /** The HTML document of an HTML, Markdown, CSV, or TSV file. Empty for an image. */
+    /** The HTML document of a Markdown, CSV, or TSV file. Empty otherwise. */
     srcdoc: string;
+    /** Where an HTML file's frame loads it from. Empty otherwise. */
+    pageUrl: string;
     /** An object URL of an image file, which the pane revokes. Empty otherwise. */
     imageUrl: string;
     /** The file's bytes, for the system share sheet. */
@@ -29,9 +32,9 @@ const contentBuilders: Readonly<
         }
     >
 > = {
-    [ViewerFileType.Html]({contentBase64}) {
+    [ViewerFileType.Html]() {
         return {
-            srcdoc: decodeBase64Text(contentBase64),
+            srcdoc: '',
             imageUrl: '',
         };
     },
@@ -110,6 +113,17 @@ export async function loadViewerFile({
                   fileType: response.fileType,
                   resolvedPath: response.resolvedPath,
                   modifiedAtMs: response.modifiedAtMs,
+                  /**
+                   * A new URL each load makes the frame reload, and revalidate the files it links,
+                   * even when the page's own path is unchanged.
+                   */
+                  pageUrl:
+                      response.pageUrl &&
+                      buildUrl(response.pageUrl, {
+                          search: {
+                              loadedAt: Date.now(),
+                          },
+                      }).href,
                   shareFile,
                   ...contentBuilders[response.fileType]({
                       contentBase64: response.contentBase64,

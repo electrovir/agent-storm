@@ -898,7 +898,7 @@ async function refreshFile({
         isEditable(host.instanceState.file) &&
         host.instanceState.editorText !== host.instanceState.file.text;
     const known = isEdited
-        ? (host.instanceState.conflict ?? host.instanceState.file)
+        ? host.instanceState.conflict || host.instanceState.file
         : host.instanceState.file;
     try {
         const result = await filesClient.call('readFile', {
