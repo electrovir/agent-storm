@@ -69,10 +69,7 @@ export function renderHighlighted({
         text,
         searchTerms,
     }).map(({text: runText, isMatch}) => {
-        return isMatch
-            ? html`
-                  <mark>${runText}</mark>
-              `
-            : runText;
+        // prettier-ignore
+        return isMatch ? html`<mark>${runText}</mark>` : runText;
     });
 }
