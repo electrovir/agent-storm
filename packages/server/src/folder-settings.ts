@@ -18,10 +18,11 @@ import {
     omitObjectKeys,
     type MaybePromise,
     type ReadonlyDeep,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {
-    findTrustingFolder,
+    findFolderTrust,
     isReviewFolder,
     normalizePath,
     readTrustedFolders,
@@ -29,12 +30,12 @@ import {
     tryGit,
 } from 'agent-storm-util';
 import {
+    configFileParsers,
     ConfigFileType,
     deduceFileType,
     findConfigFile,
     MultipleConfigFilesError,
     parseConfigContents,
-    rawFileContentParsers,
     type FindConfigFilesUpwardParams,
 } from 'config-vir';
 import {type AnyDuration} from 'date-vir';
@@ -82,7 +83,7 @@ function hashText(text: string) {
 /** Settings file reads still running, shared so concurrent callers read each file once. */
 const folderSettingsTextReads = new Map<
     string,
-    Promise<Pick<FolderSettingsFile, 'text' | 'contentHash'>>
+    Promise<SelectFrom<FolderSettingsFile, {text: true; contentHash: true}>>
 >();
 
 function readFolderSettingsText(path: string) {
@@ -269,9 +270,11 @@ async function readFolderSettingsFile({
                   path,
                   contentHash,
               })
-            : assertWrap.isDefined(rawFileContentParsers[assertWrap.isDefined(fileType)])({
-                  rawContents: text,
-              });
+            : assertWrap
+                  .hasKey(configFileParsers[assertWrap.isDefined(fileType)], 'parseRawContents')
+                  .parseRawContents({
+                      rawContents: text,
+                  });
         assertValidShape(parsed, agentStormConfigShape, {}, 'Invalid Agent Storm config.');
         /** These fields run commands, so they're held back until the user approves the file. */
         const postWorktreeCommandField = parsed.postWorktreeCmd ? 'postWorktreeCmd' : '';
@@ -425,10 +428,10 @@ export async function readFolderSettingsFiles({
     readTrustedPaths?: typeof readTrustedFolders | undefined;
 }>): Promise<FolderSettingsFile[]> {
     if (
-        !findTrustingFolder({
+        !(await findFolderTrust({
             folder,
             trustedFolders: await readTrustedPaths(),
-        })
+        }))
     ) {
         return [];
     } else if (isReviewFolder(folder)) {
@@ -669,15 +672,15 @@ function createFolderSettingsBatchReaders() {
 
     return {
         findPaths(params: Readonly<FindConfigFilesUpwardParams>) {
-            reads.pathsByDirectory ??= new Map();
+            reads.pathsByDirectory ||= new Map();
             return findFolderSettingsPaths(params, reads.pathsByDirectory);
         },
         readDecisions() {
-            reads.decisions ??= loadFolderSettingsDecisions();
+            reads.decisions ||= loadFolderSettingsDecisions();
             return reads.decisions;
         },
         readTrustedPaths() {
-            reads.trustedPaths ??= readTrustedFolders();
+            reads.trustedPaths ||= readTrustedFolders();
             return reads.trustedPaths;
         },
     };
@@ -687,13 +690,14 @@ function createFolderSettingsBatchReaders() {
  * Returns approval flags in the same order as the folders. Shares settings searches for common
  * ancestor directories within one poll.
  */
-export async function readFoldersWithSettingsApproval<Folder extends Pick<FolderInfo, 'path'>>(
-    folders: ReadonlyArray<Readonly<Folder>>,
-) {
+export async function readFoldersWithSettingsApproval<
+    Folder extends SelectFrom<FolderInfo, {path: true}>,
+>(folders: ReadonlyArray<Readonly<Folder>>) {
+    const now = Date.now();
     let readOptions: ReturnType<typeof createFolderSettingsBatchReaders> | undefined;
     const flags = folders.map(({path}) => {
         const entry = folderSettingsCache.get(path);
-        const cached = entry && readCachedFolderSettings(entry, Date.now());
+        const cached = readCachedFolderSettings(entry, now);
         if (cached && check.isNotPromise(cached)) {
             return cached.hasUnapprovedSettings;
         }
@@ -704,9 +708,9 @@ export async function readFoldersWithSettingsApproval<Folder extends Pick<Folder
         }
         if (!cached) {
             /** Created on the first cache miss, so an all-cached poll allocates none. */
-            readOptions ??= createFolderSettingsBatchReaders();
+            readOptions ||= createFolderSettingsBatchReaders();
         }
-        const snapshot = cached ?? loadFolderSettingsSnapshot(normalizedFolder, readOptions);
+        const snapshot = cached || loadFolderSettingsSnapshot(normalizedFolder, readOptions);
         if (!check.isPromise(snapshot)) {
             return snapshot.hasUnapprovedSettings;
         }

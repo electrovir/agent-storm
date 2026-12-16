@@ -22,7 +22,8 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {manualReviewSkillDir, runCommand, saveFolderTrust} = await import('agent-storm-util');
+const {manualReviewSkillDir, manualReviewStatePath, runCommand, saveFolderTrust, saveReviewTrust} =
+    await import('agent-storm-util');
 await saveFolderTrust({
     folder: dataDir,
     isTrusted: true,
@@ -441,6 +442,25 @@ describe(readFolderSettingsFiles.name, () => {
         const folder = join(manualReviewSkillDir, 'owner', 'repo', '1');
         await mkdir(join(folder, '.agent-storm'), {
             recursive: true,
+        });
+        await writeFile(
+            manualReviewStatePath,
+            JSON.stringify({
+                'owner/repo': {
+                    feature: {
+                        prNumber: 1,
+                        author: 'someone',
+                    },
+                },
+            }),
+        );
+        await saveReviewTrust({
+            kind: 'repo',
+            name: 'owner/repo',
+        });
+        await saveReviewTrust({
+            kind: 'author',
+            name: 'someone',
         });
         await writeFile(
             join(folder, '.agent-storm', 'agent-storm.config.json'),

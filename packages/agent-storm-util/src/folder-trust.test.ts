@@ -1,7 +1,7 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdtempSync, rmSync} from 'node:fs';
-import {rm} from 'node:fs/promises';
+import {mkdir, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -16,12 +16,22 @@ process.once('exit', () => {
 });
 const {
     assertFolderTrusted,
+    checkReviewTrust,
+    findFolderRefusal,
+    findFolderTrust,
     findTrustingFolder,
     isFolderTrusted,
+    parseReviewFolder,
+    readFolderTrustLists,
+    readRefusedFolders,
     readTrustedFolders,
+    refuseFolderTrust,
     saveFolderTrust,
+    saveReviewTrust,
     trustedFoldersPath,
+    trustedReviewSourcesPath,
 } = await import('./folder-trust.js');
+const {manualReviewSkillDir, manualReviewStatePath} = await import('./manual-review-file.js');
 
 describe(findTrustingFolder.name, () => {
     const trustedFolders = [
@@ -148,6 +158,59 @@ describe(saveFolderTrust.name, () => {
     });
 });
 
+describe(refuseFolderTrust.name, () => {
+    const folder = join(dataDir, 'refused');
+
+    it('replaces trust with a refusal, and trusting again forgets the refusal', async () => {
+        await rm(trustedFoldersPath, {
+            force: true,
+        });
+        await saveFolderTrust({
+            folder,
+            isTrusted: true,
+        });
+        await refuseFolderTrust(folder);
+        const afterRefusing = await readFolderTrustLists();
+        assert.isTrue(Object.isFrozen(afterRefusing.refusedFolders));
+        await saveFolderTrust({
+            folder,
+            isTrusted: true,
+        });
+        assert.deepEquals(
+            {
+                afterRefusing,
+                afterTrusting: await readFolderTrustLists(),
+            },
+            {
+                afterRefusing: {
+                    folders: [],
+                    refusedFolders: [
+                        folder,
+                    ],
+                },
+                afterTrusting: {
+                    folders: [
+                        folder,
+                    ],
+                    refusedFolders: [],
+                },
+            },
+        );
+    });
+
+    it('reads a file saved without refusals', async () => {
+        await writeFile(
+            trustedFoldersPath,
+            JSON.stringify({
+                folders: [
+                    folder,
+                ],
+            }),
+        );
+        assert.deepEquals(await readRefusedFolders(), []);
+    });
+});
+
 describe(readTrustedFolders.name, () => {
     it('stops trusting folders once the file is deleted', async () => {
         await rm(trustedFoldersPath, {
@@ -177,5 +240,230 @@ describe(assertFolderTrusted.name, () => {
             isTrusted: true,
         });
         await assertFolderTrusted(folder);
+    });
+});
+
+describe(findFolderTrust.name, () => {
+    const reviewCopy = join(manualReviewSkillDir, 'owner', 'repo', '7');
+    const originFolder = join(dataDir, 'work', 'repo');
+
+    async function writeReview(entry: Readonly<Record<string, unknown>>) {
+        await mkdir(manualReviewSkillDir, {
+            recursive: true,
+        });
+        await writeFile(
+            manualReviewStatePath,
+            JSON.stringify({
+                'Owner/Repo': {
+                    feature: {
+                        prNumber: 7,
+                        ...entry,
+                    },
+                },
+            }),
+        );
+    }
+
+    async function forgetAllTrust() {
+        await Promise.all(
+            [
+                trustedFoldersPath,
+                trustedReviewSourcesPath,
+            ].map(async (path) => {
+                await rm(path, {
+                    force: true,
+                });
+            }),
+        );
+    }
+
+    async function findReviewCopyTrust() {
+        return await findFolderTrust({
+            folder: join(reviewCopy, 'src'),
+            trustedFolders: await readTrustedFolders(),
+        });
+    }
+
+    it('trusts a review copy only once its source and its author are trusted', async () => {
+        await forgetAllTrust();
+        await writeReview({
+            author: 'Someone',
+        });
+        await saveFolderTrust({
+            folder: dataDir,
+            isTrusted: true,
+        });
+        const withParentTrusted = await findReviewCopyTrust();
+        await saveReviewTrust({
+            kind: 'repo',
+            name: 'owner/repo',
+        });
+        const withRepoTrusted = await findReviewCopyTrust();
+        await saveReviewTrust({
+            kind: 'author',
+            name: 'someone',
+        });
+        const withAuthorTrusted = await findReviewCopyTrust();
+        assert.deepEquals(
+            [
+                withParentTrusted,
+                withRepoTrusted,
+                withAuthorTrusted,
+            ],
+            [
+                undefined,
+                undefined,
+                reviewCopy,
+            ],
+        );
+    });
+
+    it('trusts a review copy started from a trusted folder by its author alone', async () => {
+        await forgetAllTrust();
+        await writeReview({
+            author: 'someone',
+            originFolder,
+        });
+        await saveReviewTrust({
+            kind: 'author',
+            name: 'someone',
+        });
+        const withOriginUntrusted = await findReviewCopyTrust();
+        await saveFolderTrust({
+            folder: originFolder,
+            isTrusted: true,
+        });
+        assert.deepEquals(
+            [
+                withOriginUntrusted,
+                await findReviewCopyTrust(),
+            ],
+            [
+                undefined,
+                reviewCopy,
+            ],
+        );
+    });
+});
+
+describe(parseReviewFolder.name, () => {
+    it('reads the PR from a folder inside its review copy', () => {
+        assert.deepEquals(
+            parseReviewFolder(join(manualReviewSkillDir, 'owner', 'repo', '7', 'src')),
+            {
+                owner: 'owner',
+                repoName: 'repo',
+                number: 7,
+            },
+        );
+    });
+
+    it('rejects a review root, a non-numeric number, and a folder outside the review root', () => {
+        assert.deepEquals(
+            [
+                manualReviewSkillDir,
+                join(manualReviewSkillDir, 'owner', 'repo', 'local-copy'),
+                join(dataDir, 'owner', 'repo', '7'),
+            ].map(parseReviewFolder),
+            [
+                undefined,
+                undefined,
+                undefined,
+            ],
+        );
+    });
+});
+
+describe(checkReviewTrust.name, () => {
+    const sources = {
+        repo: [],
+        owner: [
+            'owner',
+        ],
+        author: [
+            'someone',
+        ],
+    };
+
+    it('trusts a repo through its owner and an author by case-insensitive name', () => {
+        assert.deepEquals(
+            checkReviewTrust({
+                sources,
+                owner: 'Owner',
+                repoName: 'repo',
+                author: 'Someone',
+            }),
+            {
+                isSourceTrusted: true,
+                isAuthorTrusted: true,
+            },
+        );
+    });
+
+    it('never trusts an empty author', () => {
+        assert.deepEquals(
+            checkReviewTrust({
+                sources: {
+                    ...sources,
+                    author: [
+                        '',
+                    ],
+                },
+                owner: 'other',
+                repoName: 'repo',
+                author: '',
+            }),
+            {
+                isSourceTrusted: false,
+                isAuthorTrusted: false,
+            },
+        );
+    });
+});
+
+describe(findFolderRefusal.name, () => {
+    const refusedFolders = [
+        '/repos/refused',
+    ];
+
+    it('finds the refusal that covers a folder that is not trusted', () => {
+        assert.strictEquals(
+            findFolderRefusal({
+                folder: '/repos/refused/app',
+                trustedFolder: undefined,
+                refusedFolders,
+            }),
+            '/repos/refused',
+        );
+    });
+
+    it('lets a trust win over a refusal', () => {
+        assert.isUndefined(
+            findFolderRefusal({
+                folder: '/repos/refused/app',
+                trustedFolder: '/repos/refused/app',
+                refusedFolders,
+            }),
+        );
+    });
+});
+
+describe('review copy trust saving', () => {
+    it('refuses to trust a review copy by its path', async () => {
+        await assert.throws(
+            saveFolderTrust({
+                folder: join(manualReviewSkillDir, 'owner', 'repo', '7'),
+                isTrusted: true,
+            }),
+        );
+    });
+
+    it('rejects a blank trust name', async () => {
+        await assert.throws(
+            saveReviewTrust({
+                kind: 'repo',
+                name: '  ',
+            }),
+        );
     });
 });

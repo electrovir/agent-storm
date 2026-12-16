@@ -58,6 +58,7 @@ import {definePluginApi} from './plugin-api-definition.js';
 import {
     FolderSettingsApproval,
     FolderSettingsDecision,
+    FolderTrustDecision,
     PluginDecision,
     pluginsResponseShape,
     pluginTurnedOffShape,
@@ -584,7 +585,7 @@ export const settingsJsonSchema = {
             default: false,
             title: 'Hide AI explanations',
             description:
-                "When on, a manual review's Diff pane hides the explanation the manual-review skill wrote beside each file. Toggled by the AI explanations button in the Diff pane toolbar.",
+                "When on, a manual review's Diff pane hides the AI explanation written beside each file. Toggled by the AI explanations button in the Diff pane toolbar.",
         },
         /**
          * When on, the sidebar hides standalone repos that haven't been activated within the last 7
@@ -632,7 +633,7 @@ export const settingsJsonSchema = {
             default: false,
             title: 'Disable automatic watch mode',
             description:
-                'When on, watch mode only runs where you turn it on. Agent Storm stops turning it on for checkouts of PRs assigned to you, for a worktree once its branch gets its first PR, for a checkout once its `/manual-review here` verdict posts, and for folders it paused while they had nothing to do.',
+                'When on, watch mode only runs where you turn it on. Agent Storm stops turning it on for checkouts of PRs assigned to you, for a worktree once its branch gets its first PR, for a checkout once its manual review verdict posts, and for folders it paused while they had nothing to do.',
         },
         /** Intentionally absent from `required` so configs written by older builds still load. */
         disableAutoManualReview: {
@@ -848,6 +849,7 @@ export const folderInfoShape = defineShape({
         notPushed: false,
     },
     prUrl: nullableShape(''),
+    prTitle: nullableShape(''),
     /** The branch the folder's PR merges into. */
     prBaseBranch: nullableShape(''),
     prStatus: enumShape(PrStatus),
@@ -886,6 +888,13 @@ export const folderInfoShape = defineShape({
     trustedFolder: optionalShape('', {
         alsoUndefined: true,
     }),
+    /**
+     * The folder an admin refused to trust that covers this one: itself or a parent. Missing when
+     * the folder is trusted or nobody refused it.
+     */
+    refusedFolder: optionalShape('', {
+        alsoUndefined: true,
+    }),
 });
 
 const foldersResponseShape = defineShape({
@@ -901,6 +910,16 @@ const foldersResponseShape = defineShape({
     uiLayoutRevision: 0,
     /** Changes whenever `/plugins` would answer differently, so a poller only fetches it then. */
     pluginsRevision: '',
+    /**
+     * Each plugin whose server part is still starting and said what it's doing, for its browser
+     * part to show while calls to it wait.
+     */
+    startingPlugins: [
+        {
+            pluginId: '',
+            status: '',
+        },
+    ],
     /**
      * The entry script of the frontend build the server serves, so a page built from an older one
      * reloads. Empty while a build is being written.
@@ -1176,7 +1195,7 @@ export const pullRequestRefShape = defineShape({
     number: 0,
 });
 
-/** Names one PR by its head branch, which is how the manual-review skill records a review. */
+/** Names one PR by its head branch, which is how manual reviews are recorded. */
 export const pullRequestBranchShape = defineShape({
     owner: '',
     repoName: '',
@@ -1219,16 +1238,11 @@ export const reviewQueuePrShape = defineShape({
     isAwaitingViewerReview: false,
     /** The viewer has submitted a review of the PR before. A pending review doesn't count. */
     hasViewerReviewed: false,
-    /** What the AI Chat thread reviewing the PR is doing. */
+    /** Busy while Agent Storm runs a manual review action on the PR. */
     threadStatus: enumShape(PaneStatus),
     /** Empty when the author's account was deleted. */
     author: '',
     authorAvatarUrl: '',
-    /**
-     * GitHub lists the author as the repo's owner, a member of its org, or a collaborator on it, or
-     * the author is a trusted review bot.
-     */
-    isAuthorTrusted: false,
     /** The PR's author stands in when it has no assignees, matching review-vir. */
     assignees: [
         {
@@ -1317,13 +1331,13 @@ export const reviewPrShape = defineShape({
 
 export const manualReviewStateShape = defineShape({
     status: enumShape(ManualReviewStatus),
-    /** True while the skill is still running the operation that set `status`. */
+    /** True while the operation that set `status` is still running. */
     isPending: false,
     /** Unix milliseconds. */
     lastUpdatedAt: 0,
     /**
      * The PR head commit the review's working tree was staged from. Missing for reviews started
-     * before the skill recorded it.
+     * before it was recorded.
      */
     headSha: optionalShape('', {
         alsoUndefined: true,
@@ -1427,6 +1441,20 @@ export const folderSettingsEndpoint = defineEndpoint({
                         trustedFolder: optionalShape('', {
                             alsoUndefined: true,
                         }),
+                        /**
+                         * The folder an admin refused to trust that covers `folder`. Missing when
+                         * `folder` is trusted or nobody refused it.
+                         */
+                        refusedFolder: optionalShape('', {
+                            alsoUndefined: true,
+                        }),
+                        /**
+                         * The PR whose manual review copy holds `folder`. Folder trust never covers
+                         * a review copy: only trusting its PR's source and author does.
+                         */
+                        reviewPullRequest: optionalShape(pullRequestRefShape, {
+                            alsoUndefined: true,
+                        }),
                     }),
                 },
             },
@@ -1460,8 +1488,8 @@ export const folderSettingsApprovalEndpoint = defineEndpoint({
 });
 
 /**
- * Trusts a folder and every folder beneath it, letting Agent Storm run their code, or forgets that
- * trust. Forgetting a folder that a trusted parent covers changes nothing.
+ * Trusts a folder and every folder beneath it, letting Agent Storm run their code, refuses to trust
+ * them, or forgets either. Forgetting a folder that a trusted parent covers changes nothing.
  */
 export const folderTrustEndpoint = defineEndpoint({
     path: '/folders/trust',
@@ -1469,7 +1497,7 @@ export const folderTrustEndpoint = defineEndpoint({
         [HttpMethod.Put]: {
             requestData: defineShape({
                 folder: '',
-                isTrusted: false,
+                decision: enumShape(FolderTrustDecision),
             }),
             responses: {
                 [HttpStatus.Ok]: {
@@ -2611,8 +2639,8 @@ export const removeRepoEndpoint = defineEndpoint({
 });
 
 /**
- * A comment the reviewer wrote on a diff line, stored in the manual-review skill's state file so
- * its verdict commands post it alongside the comments typed into the code.
+ * A comment the reviewer wrote on a diff line, stored in the manual review state file so its
+ * verdict posts it alongside the comments typed into the code.
  */
 export const reviewCommentShape = defineShape({
     id: '',
