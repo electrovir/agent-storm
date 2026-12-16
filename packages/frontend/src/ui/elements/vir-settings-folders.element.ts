@@ -18,7 +18,7 @@ import {check} from '@augment-vir/assert';
 import {extractErrorMessage} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
-import {ViraButton, ViraColorVariant, ViraDropdown, ViraEmphasis, ViraInput, ViraSize} from 'vira';
+import {ViraButton, ViraColorVariant, ViraEmphasis, ViraInput, ViraSize} from 'vira';
 
 const approvalLabels: Readonly<Record<FolderSettingsApproval, string>> = {
     [FolderSettingsApproval.NotNeeded]: '',
@@ -27,7 +27,10 @@ const approvalLabels: Readonly<Record<FolderSettingsApproval, string>> = {
     [FolderSettingsApproval.Denied]: 'Denied.',
 };
 
-function toFolderLabel(folder: Readonly<FolderInfo>, folderInfo: ReadonlyMap<string, FolderInfo>) {
+export function toFolderLabel(
+    folder: Readonly<FolderInfo>,
+    folderInfo: ReadonlyMap<string, FolderInfo>,
+) {
     const parentName = folder.parentRepoPath && folderInfo.get(folder.parentRepoPath)?.name;
     return parentName ? `${parentName} / ${folder.name}` : folder.name;
 }
@@ -41,12 +44,11 @@ export const VirSettingsFolders = defineAppElement<{
     settings: Readonly<Settings>;
     folderInfo: ReadonlyMap<string, FolderInfo>;
     /** The folder being edited. */
-    folder: string | undefined;
+    folder: Readonly<FolderInfo>;
 }>()({
     tagName: 'vir-settings-folders',
     events: {
         settingsChange: defineElementEvent<ValueUpdate<Settings>>(),
-        folderSelect: defineElementEvent<string>(),
     },
     state() {
         return {
@@ -102,7 +104,7 @@ export const VirSettingsFolders = defineAppElement<{
             overflow-wrap: anywhere;
         }
     `,
-    render({inputs, state, dispatch, events, updateState}) {
+    render({inputs: {folder, folderInfo, settings}, state, dispatch, events, updateState}) {
         function changeSettings(update: ValueUpdate<Settings>) {
             dispatch(
                 new events.settingsChange({
@@ -111,20 +113,11 @@ export const VirSettingsFolders = defineAppElement<{
             );
         }
 
-        const folder = inputs.folder ? inputs.folderInfo.get(inputs.folder) : undefined;
-        if (folder) {
+        if (folder.trustedFolder) {
             state.folderFiles.update({
                 folder: folder.path,
             });
         }
-        const folderOptions = [...inputs.folderInfo.values()]
-            .map((info) => {
-                return {
-                    value: info.path,
-                    label: toFolderLabel(info, inputs.folderInfo),
-                };
-            })
-            .toSorted((first, second) => first.label.localeCompare(second.label));
 
         function renderSettingsFiles() {
             const files = state.folderFiles.value;
@@ -140,7 +133,6 @@ export const VirSettingsFolders = defineAppElement<{
                     path: string;
                     contentHash: string;
                     decision: FolderSettingsDecision;
-                    folder: string;
                 }>,
             ) {
                 updateState({
@@ -156,7 +148,7 @@ export const VirSettingsFolders = defineAppElement<{
                         },
                     });
                     state.folderFiles.forceUpdate({
-                        folder: params.folder,
+                        folder: folder.path,
                     });
                     updateState({
                         isSavingApproval: false,
@@ -169,7 +161,6 @@ export const VirSettingsFolders = defineAppElement<{
                 }
             }
 
-            const folder = inputs.folder;
             return files.length
                 ? html`
                       ${state.approvalError
@@ -180,7 +171,6 @@ export const VirSettingsFolders = defineAppElement<{
                       ${files.map((file) => {
                           const isApproved = file.approval === FolderSettingsApproval.Approved;
                           const canApprove =
-                              !!folder &&
                               !!file.contentHash &&
                               file.approval !== FolderSettingsApproval.NotNeeded;
                           return html`
@@ -190,7 +180,7 @@ export const VirSettingsFolders = defineAppElement<{
                                       <span class="card-hint">
                                           ${approvalLabels[file.approval]}
                                       </span>
-                                      ${canApprove && folder
+                                      ${canApprove
                                           ? html`
                                                 <${ViraButton.assign({
                                                     text: isApproved ? 'Revoke' : 'Approve',
@@ -209,7 +199,6 @@ export const VirSettingsFolders = defineAppElement<{
                                                             decision: isApproved
                                                                 ? FolderSettingsDecision.Clear
                                                                 : FolderSettingsDecision.Approve,
-                                                            folder,
                                                         });
                                                     })}
                                                 ></${ViraButton}>
@@ -248,168 +237,132 @@ export const VirSettingsFolders = defineAppElement<{
                   `;
         }
 
-        function renderFolderRows(selected: Readonly<FolderInfo>) {
-            const settings = inputs.settings;
-            const repoPath = selected.parentRepoPath || selected.path;
-            const repoName =
-                repoPath === selected.path
-                    ? undefined
-                    : inputs.folderInfo.get(repoPath)?.name || repoPath;
-            const initCommand =
-                settings.folderPostWorktreeCmds.find((entry) => entry.folder === repoPath)
-                    ?.postWorktreeCmd || '';
+        const repoPath = folder.parentRepoPath || folder.path;
+        const repoName =
+            repoPath === folder.path ? undefined : folderInfo.get(repoPath)?.name || repoPath;
+        const initCommand =
+            settings.folderPostWorktreeCmds.find((entry) => entry.folder === repoPath)
+                ?.postWorktreeCmd || '';
 
-            /** An empty command falls back to the folder's settings files, then the default. */
-            function setInitCommand(postWorktreeCmd: string) {
-                changeSettings((current) => {
-                    return {
-                        ...current,
-                        folderPostWorktreeCmds: [
-                            ...current.folderPostWorktreeCmds.filter(
-                                (entry) => entry.folder !== repoPath,
-                            ),
-                            ...(postWorktreeCmd
-                                ? [
-                                      {
-                                          folder: repoPath,
-                                          postWorktreeCmd,
-                                      },
-                                  ]
-                                : []),
-                        ],
-                    };
-                });
-            }
+        /** An empty command falls back to the folder's settings files, then the default. */
+        function setInitCommand(postWorktreeCmd: string) {
+            changeSettings((current) => {
+                return {
+                    ...current,
+                    folderPostWorktreeCmds: [
+                        ...current.folderPostWorktreeCmds.filter(
+                            (entry) => entry.folder !== repoPath,
+                        ),
+                        ...(postWorktreeCmd
+                            ? [
+                                  {
+                                      folder: repoPath,
+                                      postWorktreeCmd,
+                                  },
+                              ]
+                            : []),
+                    ],
+                };
+            });
+        }
 
-            const reviewSkill =
-                settings.folderReviewSkills.find((entry) => entry.folder === repoPath)
-                    ?.reviewSkill || '';
+        const reviewSkill =
+            settings.folderReviewSkills.find((entry) => entry.folder === repoPath)?.reviewSkill ||
+            '';
 
-            /** An empty skill falls back to the default. */
-            function setReviewSkill(newReviewSkill: string) {
-                changeSettings((current) => {
-                    return {
-                        ...current,
-                        folderReviewSkills: [
-                            ...current.folderReviewSkills.filter(
-                                (entry) => entry.folder !== repoPath,
-                            ),
-                            ...(newReviewSkill
-                                ? [
-                                      {
-                                          folder: repoPath,
-                                          reviewSkill: newReviewSkill,
-                                      },
-                                  ]
-                                : []),
-                        ],
-                    };
-                });
-            }
-
-            return html`
-                <span class="card-title">${toFolderLabel(selected, inputs.folderInfo)}</span>
-                <div class="card">
-                    <${VirSettingsRow.assign({
-                        rowTitle: 'Init command',
-                        description: repoName
-                            ? `Runs in each new worktree of ${repoName}, so every one of its worktrees shares it.`
-                            : 'Runs in each new worktree of this repo.',
-                        isModified: !!initCommand,
-                    })}
-                        ${listen(VirSettingsRow.events.reset, () => {
-                            setInitCommand('');
-                        })}
-                    >
-                        <${ViraInput.assign({
-                            value: initCommand,
-                            placeholder: settings.postWorktreeCmd
-                                ? `Default: ${settings.postWorktreeCmd}`
-                                : 'None',
-                            showClearButton: true,
-                            disableBrowserHelps: true,
-                        })}
-                            ${listen(ViraInput.events.valueChange, (event) => {
-                                setInitCommand(event.detail);
-                            })}
-                        ></${ViraInput}>
-                    </${VirSettingsRow}>
-                    <${VirSettingsRow.assign({
-                        rowTitle: 'Review skill',
-                        description: repoName
-                            ? `The slash command Agent Storm's worktree skills review ${repoName}'s work with before opening a PR. A settings file that sets reviewSkill overrides it.`
-                            : "The slash command Agent Storm's worktree skills review this repo's work with before opening a PR. A settings file that sets reviewSkill overrides it.",
-                        isModified: !!reviewSkill,
-                    })}
-                        ${listen(VirSettingsRow.events.reset, () => {
-                            setReviewSkill('');
-                        })}
-                    >
-                        <${ViraInput.assign({
-                            value: reviewSkill,
-                            placeholder: settings.reviewSkill
-                                ? `Default: ${settings.reviewSkill}`
-                                : 'None',
-                            showClearButton: true,
-                            disableBrowserHelps: true,
-                        })}
-                            ${listen(ViraInput.events.valueChange, (event) => {
-                                setReviewSkill(event.detail);
-                            })}
-                        ></${ViraInput}>
-                    </${VirSettingsRow}>
-                </div>
-                <span class="card-title">Trust</span>
-                <div class="card">
-                    <${VirFolderTrust.assign({
-                        folder: selected.path,
-                        trustedFolder: selected.trustedFolder,
-                        refusedFolder: selected.refusedFolder,
-                    })}></${VirFolderTrust}>
-                </div>
-                <span class="card-title">Settings files</span>
-                <div class="card">
-                    ${selected.trustedFolder
-                        ? renderSettingsFiles()
-                        : html`
-                              <div class="card-hint">
-                                  This folder's settings files apply once it's trusted.
-                              </div>
-                          `}
-                </div>
-            `;
+        /** An empty skill falls back to the default. */
+        function setReviewSkill(newReviewSkill: string) {
+            changeSettings((current) => {
+                return {
+                    ...current,
+                    folderReviewSkills: [
+                        ...current.folderReviewSkills.filter((entry) => entry.folder !== repoPath),
+                        ...(newReviewSkill
+                            ? [
+                                  {
+                                      folder: repoPath,
+                                      reviewSkill: newReviewSkill,
+                                  },
+                              ]
+                            : []),
+                    ],
+                };
+            });
         }
 
         return html`
+            <span class="card-title">
+                New worktrees
+                <small>Everyone using this repo</small>
+            </span>
             <div class="card">
                 <${VirSettingsRow.assign({
-                    rowTitle: 'Folder',
-                    description: 'The folder whose settings to override.',
-                })}>
-                    <${ViraDropdown.assign({
-                        options: folderOptions,
-                        selected: folder
-                            ? [
-                                  folder.path,
-                              ]
-                            : [],
-                        placeholder: 'Pick a folder...',
-                        isSearchable: true,
+                    rowTitle: 'Init command',
+                    description: repoName
+                        ? `Runs in every new worktree of ${repoName}.`
+                        : 'Runs in each new worktree of this repo.',
+                    isModified: !!initCommand,
+                })}
+                    ${listen(VirSettingsRow.events.reset, () => {
+                        setInitCommand('');
                     })}
-                        ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
-                            const path = event.detail[0];
-                            if (path) {
-                                dispatch(
-                                    new events.folderSelect({
-                                        detail: path,
-                                    }),
-                                );
-                            }
+                >
+                    <${ViraInput.assign({
+                        value: initCommand,
+                        placeholder: settings.postWorktreeCmd
+                            ? `Default: ${settings.postWorktreeCmd}`
+                            : 'None',
+                        showClearButton: true,
+                        disableBrowserHelps: true,
+                    })}
+                        ${listen(ViraInput.events.valueChange, (event) => {
+                            setInitCommand(event.detail);
                         })}
-                    ></${ViraDropdown}>
+                    ></${ViraInput}>
+                </${VirSettingsRow}>
+                <${VirSettingsRow.assign({
+                    rowTitle: 'Review skill',
+                    description: repoName
+                        ? `Reviews ${repoName} before opening a PR. A settings file can override this.`
+                        : 'Reviews changes before opening a PR. A settings file can override this.',
+                    isModified: !!reviewSkill,
+                })}
+                    ${listen(VirSettingsRow.events.reset, () => {
+                        setReviewSkill('');
+                    })}
+                >
+                    <${ViraInput.assign({
+                        value: reviewSkill,
+                        placeholder: settings.reviewSkill
+                            ? `Default: ${settings.reviewSkill}`
+                            : 'None',
+                        showClearButton: true,
+                        disableBrowserHelps: true,
+                    })}
+                        ${listen(ViraInput.events.valueChange, (event) => {
+                            setReviewSkill(event.detail);
+                        })}
+                    ></${ViraInput}>
                 </${VirSettingsRow}>
             </div>
-            ${folder ? renderFolderRows(folder) : nothing}
+            <span class="card-title">Folder trust</span>
+            <div class="card">
+                <${VirFolderTrust.assign({
+                    folder: folder.path,
+                    trustedFolder: folder.trustedFolder,
+                    refusedFolder: folder.refusedFolder,
+                })}></${VirFolderTrust}>
+            </div>
+            <span class="card-title">Settings files</span>
+            <div class="card">
+                ${folder.trustedFolder
+                    ? renderSettingsFiles()
+                    : html`
+                          <div class="card-hint">
+                              This folder's settings files apply once it's trusted.
+                          </div>
+                      `}
+            </div>
         `;
     },
 });

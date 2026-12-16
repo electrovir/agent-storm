@@ -19,14 +19,12 @@ import {
     HourCycle,
     isAdminLoggedIn,
     localStorageClient,
-    readLoginState,
     restoreShortcuts,
     ScreenSize,
     scrollbackLimit,
     settingsCardCss,
+    SettingsGroup,
     SettingsSection,
-    staticTabRouter,
-    toStaticTabRoute,
     VirSettingsRow,
     type AppContext,
     type SettingsTarget,
@@ -44,11 +42,13 @@ import {
     type SelectFrom,
 } from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
+import {colorCss} from '@electrovir/color';
 import {HttpMethod} from '@rest-vir/api';
 import {
     asyncProp,
     css,
     html,
+    keyed,
     listen,
     nothing,
     onDomCreated,
@@ -56,34 +56,31 @@ import {
     type Observable,
 } from 'element-vir';
 import {
+    createSizedIcon,
+    LucideArrowLeftIcon,
     LucideSearchIcon,
     ViraButton,
     ViraCheckbox,
     ViraColorVariant,
     ViraDropdown,
     ViraEmphasis,
+    ViraIcon,
     ViraInput,
     ViraInputType,
     ViraModal,
     ViraSize,
-    ViraTabs,
-    ViraTabsBarDirection,
     viraThemeByKeys,
-    ViraThemeColorName,
     ViraThemeSwitcher,
 } from 'vira';
 import {listActivityToggles, setActivityEnabled} from '../../util/activity-toggles.js';
 import {createBatchedWriter} from '../../util/batched-writer.js';
 import {
-    coreSettingsSectionPages,
-    findSettingsSection,
-    groupPluginSettingsSections,
-    listSettingsSections,
-    listVisiblePluginSections,
-    type SettingsSectionPage,
+    findSettingsPage,
+    listSettingsPages,
+    type SettingsPageSection,
 } from '../../util/settings-sections.js';
 import {VirSettingsAccount} from './vir-settings-account.element.js';
-import {VirSettingsFolders} from './vir-settings-folders.element.js';
+import {toFolderLabel, VirSettingsFolders} from './vir-settings-folders.element.js';
 import {VirSettingsKeyboardShortcuts} from './vir-settings-keyboard-shortcuts.element.js';
 import {VirSettingsNotifications} from './vir-settings-notifications.element.js';
 import {VirSettingsPlugins} from './vir-settings-plugins.element.js';
@@ -128,10 +125,13 @@ function setForgeSettings(
     };
 }
 
+/** Titles every card of settings that belong to this browser, so they merge into one card. */
+const thisBrowserCardTitle = 'This browser';
+
 /** One row of settings that search can show outside its section. */
 type SettingsEntry = Readonly<{
     /** The id of the section the row belongs to. */
-    section: string;
+    sectionId: string;
     /** Consecutive entries with the same title share a card, titled when this is set. */
     cardTitle: string | undefined;
     /** The row's title and description, which search matches. */
@@ -150,8 +150,8 @@ type SectionDefaults = Readonly<{
 
 /** Puts a section's schema settings back to their defaults. Undefined for a section with none. */
 function createSchemaDefaults({
-    schemaKeys,
-}: Readonly<SelectFrom<SettingsSectionPage, {schemaKeys: true}>>): SectionDefaults | undefined {
+    schemaKeys = [],
+}: Readonly<SelectFrom<SettingsPageSection, {schemaKeys: true}>>): SectionDefaults | undefined {
     return schemaKeys.length
         ? {
               isModified(settings) {
@@ -176,24 +176,15 @@ function createSchemaDefaults({
 const customSectionDefaults: Readonly<Record<string, SectionDefaults | undefined>> = {
     [SettingsSection.Typography]: {
         isModified(settings) {
-            return (
-                !isDefault({
-                    value: settings.typography,
-                    defaultValue: defaultSettings.typography,
-                }) ||
-                !isDefault({
-                    value: settings.diffSoftWrap,
-                    defaultValue: defaultSettings.diffSoftWrap,
-                })
-            );
+            return !isDefault({
+                value: settings.typography,
+                defaultValue: defaultSettings.typography,
+            });
         },
         restore(settings) {
             return {
                 ...settings,
-                ...pickObjectKeys(defaultSettings, [
-                    'typography',
-                    'diffSoftWrap',
-                ]),
+                typography: defaultSettings.typography,
             };
         },
     },
@@ -275,6 +266,7 @@ export const VirSettingsModal = defineAppElement<{
                   }>
                 | undefined,
             search: '',
+            isIndex: true,
             /** Undefined until the modal first closes. Reopening at the same target resumes it. */
             closedTarget: undefined as SettingsTarget | undefined,
             wasOpen: false,
@@ -304,70 +296,119 @@ export const VirSettingsModal = defineAppElement<{
     styles: css`
         ${settingsCardCss}
 
-        .body {
+        .toolbar {
             display: flex;
-            gap: 24px;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            width: min(875px, calc(100dvw - 134px));
+            padding: 4px;
             box-sizing: border-box;
-            width: min(960px, calc(100dvw - 48px));
-            height: min(664px, calc(100dvh - 116px));
-            padding-left: 20px;
-        }
-
-        .body.mobile {
-            flex-direction: column;
-            gap: 12px;
-            width: 100%;
-            height: auto;
-            padding: 10px 12px;
-
-            & .nav {
-                padding-block: 0;
-            }
-
-            & .content {
-                padding: 0;
-            }
-        }
-
-        .nav {
-            display: flex;
-            flex-direction: column;
-            flex-shrink: 0;
-            gap: 12px;
-            width: 200px;
-            padding-block: 12px;
-            /**
-             * Room for the search input's focus ring, which draws outside the input and which this
-             * scroll would otherwise clip, without moving the nav.
-             */
-            padding-inline: 5px;
-            margin-inline: -5px;
-            overflow-y: auto;
 
             & ${ViraInput} {
+                font-size: 14px;
+                font-weight: normal;
+                min-width: 0;
+                width: 240px;
+            }
+
+            &.mobile {
+                width: calc(100dvw - 74px);
+                font-size: 16px;
+                & ${ViraInput} {
+                    width: 100%;
+                }
+            }
+        }
+        .body {
+            display: flex;
+            box-sizing: border-box;
+            width: min(960px, calc(100dvw - 48px));
+            height: min(664px, calc(100dvh - 164px));
+            border-top: 1px solid ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+        }
+        .nav {
+            flex-shrink: 0;
+            width: 232px;
+            padding-block: 6px 10px;
+            box-sizing: border-box;
+            overflow-y: auto;
+            border-right: 1px solid ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+            background: color-mix(in srgb, currentColor 4%, transparent);
+            & h3 {
+                margin: 0;
+                display: flex;
+                align-items: center;
+                padding: 5px 22px 0;
+                min-height: 23px;
+                font-size: 14px;
+                font-weight: 650;
+            }
+
+            & button {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                border: none;
+                background: transparent;
+                cursor: pointer;
+                font: inherit;
+                font-size: 14px;
+                color: inherit;
+                text-align: left;
+                border-radius: 0;
                 width: 100%;
+                min-height: 29px;
+                padding: 4px 22px;
+                overflow-wrap: anywhere;
+                & ${ViraIcon} {
+                    flex-shrink: 0;
+                }
+                &:hover {
+                    background: color-mix(in srgb, currentColor 7%, transparent);
+                }
+                &[aria-current='page'] {
+                    ${colorCss(viraThemeByKeys.blue['behind-bg'].body)}
+                    font-weight: 600;
+                }
             }
         }
 
-        .mobile .nav {
-            width: 100%;
+        @media (max-height: 815px) {
+            .nav {
+                padding-block: 4px;
+                & h3 {
+                    min-height: 21px;
+                }
+                & button {
+                    min-height: 26px;
+                    padding-block: 2px;
+                }
+            }
         }
 
         .content {
             display: flex;
             flex-direction: column;
             flex-grow: 1;
-            gap: 16px;
+            gap: 12px;
             min-width: 0;
-            /** The modal's own padding is off so this scrollbar sits on the modal's right edge. */
-            padding: 12px 20px 12px 0;
+            padding: 18px 24px;
             overflow-y: auto;
-            /** Without this, the scrollbar can be drawn over the right padding when the page opens. */
             scrollbar-gutter: stable;
+
+            & > ${ViraButton} {
+                align-self: flex-start;
+            }
+
+            & > * {
+                flex-shrink: 0;
+            }
         }
 
         .header {
             display: flex;
+            flex-wrap: wrap;
             align-items: center;
             justify-content: space-between;
             gap: 8px;
@@ -375,10 +416,28 @@ export const VirSettingsModal = defineAppElement<{
 
             & h2 {
                 margin: 0;
-                font-size: 18px;
+                font-size: 21px;
+            }
+            & ${ViraDropdown} {
+                max-width: 100%;
+                min-width: 0;
             }
         }
 
+        .body.mobile {
+            width: 100%;
+            height: calc(100dvh - 90px);
+            & .nav {
+                width: 100%;
+                border: none;
+                & button {
+                    min-height: 44px;
+                }
+            }
+            & .content {
+                padding: 12px 16px;
+            }
+        }
         .error {
             padding: 8px 12px;
             border: 1px solid currentColor;
@@ -412,13 +471,9 @@ export const VirSettingsModal = defineAppElement<{
     `,
     render({inputs, state, updateState, host}) {
         const target = inputs.settingsTarget.value;
-        const role = readLoginState().user?.role;
         const isAdmin = isAdminLoggedIn();
-        const sections = listSettingsSections(inputs.context.settingsSections, role);
-        const pluginGroups = groupPluginSettingsSections({
-            plugins: inputs.context.plugins.value.runningPlugins,
-            sections: listVisiblePluginSections(inputs.context.settingsSections, role),
-        });
+        const pages = listSettingsPages(inputs.context.settingsSections, isAdmin);
+        const sections = pages.flatMap((page) => page.sections);
         const isOpen = inputs.isSettingsOpen.value;
         if (isOpen !== state.wasOpen) {
             updateState({
@@ -437,6 +492,7 @@ export const VirSettingsModal = defineAppElement<{
                 } else {
                     updateState({
                         search: '',
+                        isIndex: target.section === SettingsSection.General,
                     });
                 }
             }
@@ -637,14 +693,14 @@ export const VirSettingsModal = defineAppElement<{
             });
         }
 
-        function openSection(section: string) {
+        function openPage(pageId: string) {
             scrollToTop();
             updateState({
                 search: '',
+                isIndex: false,
             });
             inputs.settingsTarget.setValue({
-                ...target,
-                section,
+                section: pageId,
             });
         }
 
@@ -654,9 +710,9 @@ export const VirSettingsModal = defineAppElement<{
             const isScrollbackDraftValid =
                 state.scrollbackDraft == undefined ||
                 Number(state.scrollbackDraft) === state.scrollbackLimit;
-            const scrollbackDescription = `Lines each terminal keeps, from ${scrollbackLimit.min.toLocaleString()} to ${scrollbackLimit.max.toLocaleString()}. Stored in this browser.`;
+            const scrollbackDescription = `Lines each terminal keeps, from ${scrollbackLimit.min.toLocaleString()} to ${scrollbackLimit.max.toLocaleString()}.`;
             const hourCycleDescription =
-                "How times count hours. The browser's default follows its language and ignores your OS's 24-hour setting. Stored in this browser.";
+                'Browser default follows its language, even if your OS uses a different clock.';
             const restartDescription =
                 'Kills every running terminal session and starts the daemon that holds them again.';
             const startAtLoginDescription =
@@ -664,8 +720,8 @@ export const VirSettingsModal = defineAppElement<{
 
             return [
                 {
-                    section: SettingsSection.General,
-                    cardTitle: undefined,
+                    sectionId: SettingsSection.General,
+                    cardTitle: thisBrowserCardTitle,
                     searchText: [
                         'Theme',
                         'light dark auto',
@@ -673,7 +729,6 @@ export const VirSettingsModal = defineAppElement<{
                     template: html`
                         <${VirSettingsRow.assign({
                             rowTitle: 'Theme',
-                            description: 'Stored in this browser.',
                         })}>
                             <${ViraThemeSwitcher.assign({
                                 themeClient: inputs.context.themeClient,
@@ -682,8 +737,8 @@ export const VirSettingsModal = defineAppElement<{
                     `,
                 },
                 {
-                    section: SettingsSection.General,
-                    cardTitle: undefined,
+                    sectionId: SettingsSection.General,
+                    cardTitle: thisBrowserCardTitle,
                     searchText: [
                         'Clock',
                         hourCycleDescription,
@@ -728,8 +783,8 @@ export const VirSettingsModal = defineAppElement<{
                     `,
                 },
                 {
-                    section: SettingsSection.General,
-                    cardTitle: undefined,
+                    sectionId: SettingsSection.Terminal,
+                    cardTitle: thisBrowserCardTitle,
                     searchText: [
                         'Terminal scrollback limit',
                         scrollbackDescription,
@@ -764,9 +819,8 @@ export const VirSettingsModal = defineAppElement<{
                 }).map(({activity, isEnabled, isLastEnabled}): SettingsEntry => {
                     const rowTitle = activity.label;
                     return {
-                        section: SettingsSection.Activities,
-                        cardTitle:
-                            "Which activities get a tab in the vertical tab bar. Hiding a tab doesn't turn its plugin off.",
+                        sectionId: SettingsSection.Activities,
+                        cardTitle: undefined,
                         searchText: [
                             rowTitle,
                         ],
@@ -802,12 +856,12 @@ export const VirSettingsModal = defineAppElement<{
                     };
                 }),
                 ...sections.flatMap((section) => {
-                    return section.schemaKeys
+                    return (section.schemaKeys || [])
                         .filter((key) => isAdmin || check.isIn(key, accountSettingKeys))
                         .map((key): SettingsEntry => {
                             const schema = settingsJsonSchema.properties[key];
                             return {
-                                section: section.id,
+                                sectionId: section.id,
                                 cardTitle: section.schemaCardTitle,
                                 searchText: [
                                     schema.title,
@@ -846,8 +900,8 @@ export const VirSettingsModal = defineAppElement<{
                             schema,
                         ]): SettingsEntry => {
                             return {
-                                section: SettingsSection.Forges,
-                                cardTitle: card.title,
+                                sectionId: SettingsSection.Forges,
+                                cardTitle: forgeCards.length > 1 ? card.title : undefined,
                                 searchText: [
                                     schema.title,
                                     schema.description,
@@ -881,7 +935,7 @@ export const VirSettingsModal = defineAppElement<{
                 ...(isAdmin && onboardingStatus?.canStartAtLogin
                     ? [
                           {
-                              section: SettingsSection.General,
+                              sectionId: SettingsSection.Maintenance,
                               cardTitle: undefined,
                               searchText: [
                                   'Start at login',
@@ -912,7 +966,7 @@ export const VirSettingsModal = defineAppElement<{
                 ...(isAdmin
                     ? [
                           {
-                              section: SettingsSection.Maintenance,
+                              sectionId: SettingsSection.Maintenance,
                               cardTitle: undefined,
                               searchText: [
                                   'Restart PTY daemon',
@@ -971,23 +1025,41 @@ export const VirSettingsModal = defineAppElement<{
         const sectionContent: Readonly<
             Record<
                 SettingsSection,
-                (
-                    params: Readonly<{
-                        settings: Readonly<Settings>;
-                        entries: ReadonlyArray<SettingsEntry>;
-                        /** The plugin sections that set this page as their `coreSection`. */
-                        hosted: HtmlInterpolation;
-                    }>,
-                ) => HtmlInterpolation
+                | ((
+                      settings: Readonly<Settings>,
+                      schemaRows: HtmlInterpolation,
+                  ) => HtmlInterpolation)
+                | undefined
             >
         > = {
-            [SettingsSection.General]({entries, hosted}) {
+            [SettingsSection.General]: undefined,
+            [SettingsSection.Terminal]: undefined,
+            [SettingsSection.Ai]: undefined,
+            [SettingsSection.Bots]: undefined,
+            [SettingsSection.Folders]: undefined,
+            [SettingsSection.Forges]: undefined,
+            [SettingsSection.Maintenance]: undefined,
+            [SettingsSection.Plugins]() {
                 return html`
-                    ${renderEntries(entries)} ${hosted}
+                    <${VirSettingsPlugins.assign({
+                        context: inputs.context,
+                        pages,
+                        pluginId:
+                            target.plugin &&
+                            inputs.context.plugins.value.response?.plugins.some(
+                                (plugin) => plugin.id === target.plugin,
+                            )
+                                ? target.plugin
+                                : undefined,
+                    })}></${VirSettingsPlugins}>
                 `;
             },
-            [SettingsSection.Typography]({settings, entries, hosted}) {
+            [SettingsSection.Typography](settings) {
                 return html`
+                    <span class="card-title">
+                        Fonts
+                        <small>Just you</small>
+                    </span>
                     <${VirSettingsTypography.assign({
                         settings,
                     })}
@@ -995,15 +1067,9 @@ export const VirSettingsModal = defineAppElement<{
                             changeSettings(event.detail);
                         })}
                     ></${VirSettingsTypography}>
-                    ${renderEntries(entries)} ${hosted}
                 `;
             },
-            [SettingsSection.Terminal]({entries, hosted}) {
-                return html`
-                    ${renderEntries(entries)} ${hosted}
-                `;
-            },
-            [SettingsSection.KeyboardShortcuts]({settings, hosted}) {
+            [SettingsSection.KeyboardShortcuts](settings) {
                 return html`
                     <${VirSettingsKeyboardShortcuts.assign({
                         settings,
@@ -1014,50 +1080,9 @@ export const VirSettingsModal = defineAppElement<{
                             changeSettings(event.detail);
                         })}
                     ></${VirSettingsKeyboardShortcuts}>
-                    ${hosted}
                 `;
             },
-            [SettingsSection.Activities]({entries, hosted}) {
-                return html`
-                    ${renderEntries(entries)} ${hosted}
-                `;
-            },
-            [SettingsSection.Plugins]({hosted, ...params}) {
-                return html`
-                    ${renderPluginsPage(params)} ${hosted}
-                `;
-            },
-            [SettingsSection.Ai]({entries, hosted}) {
-                return html`
-                    ${renderEntries(entries)} ${hosted}
-                `;
-            },
-            [SettingsSection.Folders]({settings, entries, hosted}) {
-                /** Plugins' folder defaults go beside the core ones, above the per-folder overrides. */
-                return html`
-                    ${renderEntries(entries)} ${hosted}
-                    ${isAdmin
-                        ? html`
-                              <${VirSettingsFolders.assign({
-                                  settings,
-                                  folderInfo: inputs.context.folderData.value.folderInfo,
-                                  folder: target.folder,
-                              })}
-                                  ${listen(VirSettingsFolders.events.settingsChange, (event) => {
-                                      changeSettings(event.detail);
-                                  })}
-                                  ${listen(VirSettingsFolders.events.folderSelect, (event) => {
-                                      inputs.settingsTarget.setValue({
-                                          section: SettingsSection.Folders,
-                                          folder: event.detail,
-                                      });
-                                  })}
-                              ></${VirSettingsFolders}>
-                          `
-                        : nothing}
-                `;
-            },
-            [SettingsSection.Notifications]({settings, hosted}) {
+            [SettingsSection.Notifications](settings) {
                 return html`
                     <${VirSettingsNotifications.assign({
                         settings,
@@ -1069,63 +1094,66 @@ export const VirSettingsModal = defineAppElement<{
                             changeSettings(event.detail);
                         })}
                     ></${VirSettingsNotifications}>
-                    ${hosted}
                 `;
             },
-            [SettingsSection.Bots]({hosted}) {
-                return hosted;
-            },
-            [SettingsSection.Forges]({entries, hosted}) {
-                return html`
-                    ${renderEntries(entries)} ${hosted}
-                `;
-            },
-            [SettingsSection.Maintenance]({entries, hosted}) {
-                return html`
-                    ${renderEntries(entries)} ${hosted}
-                `;
-            },
-            [SettingsSection.Account]({hosted}) {
+            [SettingsSection.Account]() {
                 return html`
                     <${VirSettingsAccount}></${VirSettingsAccount}>
-                    ${hosted}
                 `;
             },
-            [SettingsSection.Users]({hosted}) {
+            [SettingsSection.Users]() {
                 return html`
                     <${VirSettingsUsers}></${VirSettingsUsers}>
-                    ${hosted}
+                `;
+            },
+            [SettingsSection.Activities](_settings, schemaRows) {
+                return html`
+                    <span class="muted">Hiding a tab keeps its plugin running.</span>
+                    ${schemaRows}
                 `;
             },
         };
 
-        /**
-         * Each section with a matching setting, holding only those settings. A section whose own
-         * name or search terms match shows all of its settings, or just a way to open it when its
-         * settings live in their own element.
-         */
         function renderSearchResults(entries: ReadonlyArray<SettingsEntry>) {
-            const results = sections
-                .map((section) => {
-                    const isSectionMatch = matchesSearch([
-                        section.label,
-                        ...section.searchTerms,
+            const results = pages
+                .map((page) => {
+                    /**
+                     * Plugin controls can live inside custom elements. Their section terms provide
+                     * a way to open the page even when none of the schema rows match.
+                     */
+                    const matchingSections = page.sections.filter((section) => {
+                        return matchesSearch([
+                            section.label,
+                            ...section.searchTerms,
+                        ]);
+                    });
+                    const matches = entries.filter((entry) => {
+                        return (
+                            page.sections.some((section) => section.id === entry.sectionId) &&
+                            matchesSearch([
+                                entry.cardTitle,
+                                ...entry.searchText,
+                            ])
+                        );
+                    });
+                    const isPageMatch = matchesSearch([
+                        page.label,
+                        ...page.searchTerms,
                     ]);
-                    const sectionEntries = entries.filter((entry) => entry.section === section.id);
+                    const label =
+                        !isPageMatch &&
+                        check.isLengthExactly(matchingSections, 1) &&
+                        matchesSearch([matchingSections[0].label])
+                            ? `${page.label} · ${matchingSections[0].label}`
+                            : page.label;
                     return {
-                        section,
-                        isSectionMatch,
-                        matches: isSectionMatch
-                            ? sectionEntries
-                            : sectionEntries.filter((entry) => {
-                                  return matchesSearch([
-                                      entry.cardTitle,
-                                      ...entry.searchText,
-                                  ]);
-                              }),
+                        page,
+                        label,
+                        isShown: isPageMatch || !!matchingSections.length,
+                        matches,
                     };
                 })
-                .filter(({isSectionMatch, matches}) => isSectionMatch || matches.length);
+                .filter(({isShown, matches}) => isShown || matches.length);
 
             if (!results.length) {
                 return html`
@@ -1133,11 +1161,11 @@ export const VirSettingsModal = defineAppElement<{
                 `;
             }
 
-            return results.map(({section, matches}) => {
+            return results.map(({page, label, matches}) => {
                 return html`
                     <div class="result-section">
                         <div class="result-header">
-                            <h3>${labelSection(section)}</h3>
+                            <h3>${label}</h3>
                             <${ViraButton.assign({
                                 text: 'Open',
                                 buttonSize: ViraSize.Small,
@@ -1145,7 +1173,7 @@ export const VirSettingsModal = defineAppElement<{
                                 color: ViraColorVariant.Neutral,
                             })}
                                 ${listen('click', () => {
-                                    openSection(section.id);
+                                    openPage(page.id);
                                 })}
                             ></${ViraButton}>
                         </div>
@@ -1155,133 +1183,70 @@ export const VirSettingsModal = defineAppElement<{
             });
         }
 
-        /** A plugin's section is titled by its plugin, plus its own label when the plugin has more. */
-        function labelSection(section: SettingsSectionPage) {
-            const group = pluginGroups.find((entry) => entry.plugin.id === section.pluginId);
-            if (!group) {
-                return section.label;
+        function renderSection(
+            section: SettingsPageSection,
+            settings: Readonly<Settings>,
+            entries: ReadonlyArray<SettingsEntry>,
+        ) {
+            const schemaRows = renderEntries(
+                entries.filter((entry) => entry.sectionId === section.id),
+            );
+            if (section.pluginId != undefined) {
+                return section.render
+                    ? section.render({
+                          context: inputs.context,
+                          settings,
+                          details: section.id === target.section ? target.details : undefined,
+                          folder:
+                              section.coreSection === SettingsSection.Folders
+                                  ? target.folder
+                                  : undefined,
+                          schemaRows,
+                          changeSettings,
+                      })
+                    : schemaRows;
             }
-            return group.sections.length > 1
-                ? `${group.plugin.name}: ${section.label}`
-                : group.plugin.name;
+            return sectionContent[section.id]?.(settings, schemaRows) ?? schemaRows;
         }
 
-        function renderPluginPicker() {
+        function renderFolderPicker() {
+            const folders = inputs.context.folderData.value.folderInfo;
+            const options = [...folders.values()]
+                .map((folder) => {
+                    return {
+                        value: folder.path,
+                        label: toFolderLabel(folder, folders),
+                    };
+                })
+                .toSorted((first, second) => first.label.localeCompare(second.label));
             return html`
-                <div class="card">
-                    <${VirSettingsRow.assign({
-                        rowTitle: 'Plugin',
-                        description:
-                            'Pick a plugin to block it or change its settings, or All plugins to see every plugin.',
-                    })}>
-                        <${ViraDropdown.assign({
-                            options: [
-                                {
-                                    value: '',
-                                    label: 'All plugins',
-                                },
-                                ...listedPlugins.map((plugin) => {
-                                    return {
-                                        value: plugin.id,
-                                        label: plugin.name,
-                                    };
-                                }),
-                            ],
-                            selected: [
-                                pickedPluginId || '',
-                            ],
-                        })}
-                            ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
-                                const pluginId = event.detail[0] || '';
-                                const group = pluginGroups.find((entry) => {
-                                    return entry.plugin.id === pluginId;
-                                });
-                                scrollToTop();
-                                inputs.settingsTarget.setValue({
-                                    section: group?.sections[0]?.id || SettingsSection.Plugins,
-                                    plugin: pluginId || undefined,
-                                });
-                            })}
-                        ></${ViraDropdown}>
-                    </${VirSettingsRow}>
-                </div>
-            `;
-        }
-
-        function renderSectionContent({
-            section,
-            settings,
-            entries,
-        }: Readonly<{
-            section: SettingsSectionPage;
-            settings: Readonly<Settings>;
-            entries: ReadonlyArray<SettingsEntry>;
-        }>) {
-            const sectionEntries = entries.filter((entry) => entry.section === section.id);
-            return section.render
-                ? section.render({
-                      context: inputs.context,
-                      settings,
-                      details: section.id === target.section ? target.details : undefined,
-                      changeSettings,
-                  })
-                : check.isEnumValue(section.id, SettingsSection)
-                  ? sectionContent[section.id]({
-                        settings,
-                        entries: sectionEntries,
-                        hosted: inputs.context.settingsSections
-                            .filter((hosted) => hosted.coreSection === section.id)
-                            .map((hosted) => {
-                                return hosted.render
-                                    ? hosted.render({
-                                          context: inputs.context,
-                                          settings,
-                                          details:
-                                              hosted.id === target.section
-                                                  ? target.details
-                                                  : undefined,
-                                          changeSettings,
-                                      })
-                                    : renderEntries(
-                                          entries.filter((entry) => entry.section === hosted.id),
-                                      );
-                            }),
-                    })
-                  : renderEntries(sectionEntries);
-        }
-
-        /** The picker, then every plugin or the picked one, then the picked one's settings. */
-        function renderPluginsPage({
-            settings,
-            entries,
-        }: Readonly<{
-            settings: Readonly<Settings>;
-            entries: ReadonlyArray<SettingsEntry>;
-        }>) {
-            const pluginSections = shownGroup?.sections || [];
-            return html`
-                ${renderPluginPicker()}
-                <${VirSettingsPlugins.assign({
-                    context: inputs.context,
-                    pluginId: pickedPluginId,
-                })}></${VirSettingsPlugins}>
-                ${pluginSections.map((section) => {
-                    const content = renderSectionContent({
-                        section,
-                        settings,
-                        entries,
-                    });
-                    return pluginSections.length > 1
-                        ? html`
-                              <div class="result-section">
-                                  <div class="result-header">
-                                      <h3>${section.label}</h3>
-                                  </div>
-                                  ${content}
-                              </div>
-                          `
-                        : content;
+                <${ViraDropdown.assign({
+                    options: [
+                        {
+                            value: '',
+                            label: 'All folders · Defaults',
+                        },
+                        ...options,
+                        ...(target.folder && !folders.has(target.folder)
+                            ? [
+                                  {
+                                      value: target.folder,
+                                      label: target.folder,
+                                  },
+                              ]
+                            : []),
+                    ],
+                    selected: [target.folder || ''],
+                    isSearchable: true,
                 })}
+                    ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                        scrollToTop();
+                        inputs.settingsTarget.setValue({
+                            section: SettingsSection.Folders,
+                            folder: event.detail[0] || undefined,
+                        });
+                    })}
+                ></${ViraDropdown}>
             `;
         }
 
@@ -1297,174 +1262,196 @@ export const VirSettingsModal = defineAppElement<{
             const entries = buildEntries(settings);
             if (isSearching) {
                 return renderSearchResults(entries);
-            } else if (shownGroup) {
-                return renderPluginsPage({
-                    settings,
-                    entries,
-                });
-            } else {
-                return renderSectionContent({
-                    section: shownSection,
-                    settings,
-                    entries,
-                });
             }
+            const folder =
+                isAdmin && shownPage.id === SettingsSection.Folders ? selectedFolder : undefined;
+            return html`
+                ${!shownPage.navigation ||
+                (shownPage.id === SettingsSection.Plugins && target.plugin)
+                    ? html`
+                          <${ViraButton.assign({
+                              text: 'All plugins',
+                              icon: LucideArrowLeftIcon,
+                              buttonSize: ViraSize.Small,
+                              buttonEmphasis: ViraEmphasis.Subtle,
+                          })}
+                              ${listen('click', () => openPage(SettingsSection.Plugins))}
+                          ></${ViraButton}>
+                      `
+                    : nothing}
+                ${shownSections.map((section) => renderSection(section, settings, entries))}
+                ${folder
+                    ? html`
+                          <${VirSettingsFolders.assign({
+                              settings,
+                              folderInfo: inputs.context.folderData.value.folderInfo,
+                              folder,
+                          })}
+                              ${listen(VirSettingsFolders.events.settingsChange, (event) => {
+                                  changeSettings(event.detail);
+                              })}
+                          ></${VirSettingsFolders}>
+                      `
+                    : nothing}
+            `;
+        }
+
+        function renderNavigation() {
+            return html`
+                <nav class="nav" aria-label="Settings">
+                    ${getEnumValues(SettingsGroup).map((group) => {
+                        const items = pages.filter((page) => page.navigation?.group === group);
+                        return items.length
+                            ? html`
+                                  <section>
+                                      <h3>${group}</h3>
+                                      ${items.map((page) => {
+                                          const active =
+                                              !isSearching &&
+                                              page.id ===
+                                                  (shownPage.navigation
+                                                      ? shownPage.id
+                                                      : SettingsSection.Plugins);
+                                          return html`
+                                              <button
+                                                  type="button"
+                                                  aria-current=${active ? 'page' : 'false'}
+                                                  ${listen('click', () => openPage(page.id))}
+                                              >
+                                                  <${ViraIcon.assign({
+                                                      icon: createSizedIcon(
+                                                          assertWrap.isDefined(page.navigation)
+                                                              .icon,
+                                                          16,
+                                                      ),
+                                                  })}></${ViraIcon}>
+                                                  ${page.label}
+                                              </button>
+                                          `;
+                                      })}
+                                  </section>
+                              `
+                            : nothing;
+                    })}
+                </nav>
+            `;
         }
 
         function renderBody() {
-            const shownSections: ReadonlyArray<SettingsSectionPage> = shownGroup?.sections || [
-                shownSection,
-            ];
-            const sectionDefaults = shownSections
-                .map((section) => {
-                    return (
-                        section.defaults ||
-                        customSectionDefaults[section.id] ||
-                        createSchemaDefaults(section)
-                    );
-                })
-                .filter(check.isTruthy);
-            const defaults: SectionDefaults | undefined =
-                isSearching || !sectionDefaults.length
-                    ? undefined
-                    : {
-                          isModified(settings) {
-                              return sectionDefaults.some((entry) => entry.isModified(settings));
+            const sectionDefaults = shownSections.flatMap((section) => {
+                const defaults =
+                    section.defaults ||
+                    customSectionDefaults[section.id] ||
+                    createSchemaDefaults(section);
+                return defaults
+                    ? [
+                          {
+                              id: section.id,
+                              defaults,
                           },
-                          restore(settings) {
-                              return sectionDefaults.reduce((current, entry) => {
-                                  return entry.restore(current);
-                              }, settings);
-                          },
-                      };
-            const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
+                      ]
+                    : [];
+            });
+            const settings = state.settings;
+            const canReset =
+                !isSearching &&
+                settings &&
+                sectionDefaults.some(({defaults}) => defaults.isModified(settings));
 
             return html`
                 <div class="body ${isMobile ? 'mobile' : ''}">
-                    <div class="nav">
-                        <${ViraInput.assign({
-                            value: state.search,
-                            placeholder: 'Search settings',
-                            icon: LucideSearchIcon,
-                            showClearButton: true,
-                        })}
-                            ${listen(ViraInput.events.valueChange, (event) => {
-                                scrollToTop();
-                                updateState({
-                                    search: event.detail,
-                                });
-                            })}
-                        ></${ViraInput}>
-                        <${ViraTabs.assign({
-                            tabs: coreSettingsSectionPages
-                                .filter((page) => sections.includes(page))
-                                .map((tabSection) => {
-                                    return {
-                                        label: tabSection.label,
-                                        group: tabSection.group,
-                                        paths: {
-                                            path: tabSection.id,
-                                            fullPaths: [
-                                                tabSection.id,
-                                            ],
-                                            PathsType: [
-                                                tabSection.id,
-                                            ],
-                                        },
-                                    };
-                                }),
-                            router: staticTabRouter,
-                            currentRoute: toStaticTabRoute(isSearching ? undefined : navPage.id),
-                            barDirection: isMobile
-                                ? ViraTabsBarDirection.Bottom
-                                : ViraTabsBarDirection.Right,
-                            shouldFillWidth: !isMobile,
-                            color: ViraThemeColorName.blue,
-                        })}
-                            ${listen(ViraTabs.events.tabSelect, (event) => {
-                                const selected = event.detail.paths.fullPaths[0];
-                                if (check.isString(selected)) {
-                                    openSection(selected);
-                                }
-                            })}
-                        ></${ViraTabs}>
-                    </div>
-                    <div
-                        class="content"
-                        ${onDomCreated((element) => {
-                            updateState({
-                                contentElement: assertWrap.instanceOf(element, HTMLElement),
-                            });
-                        })}
-                        ${listen('scrollend', (event) => {
-                            updateState({
-                                contentScrollTop: extractEventTarget(event, HTMLElement).scrollTop,
-                            });
-                        })}
-                    >
-                        <div class="header">
-                            <h2>${isSearching ? 'Search results' : navPage.label}</h2>
-                            ${defaults && state.settings && defaults.isModified(state.settings)
-                                ? html`
-                                      <${ViraButton.assign({
-                                          text: 'Restore defaults',
-                                          buttonSize: ViraSize.Small,
-                                          buttonEmphasis: ViraEmphasis.Subtle,
-                                          color: ViraColorVariant.Neutral,
+                    ${!isMobile || showIndex ? renderNavigation() : nothing}
+                    ${showIndex
+                        ? nothing
+                        : keyed(
+                              shownPage.id,
+                              html`
+                                  <div
+                                      class="content"
+                                      ${onDomCreated((element) => {
+                                          updateState({
+                                              contentScrollTop: 0,
+                                              contentElement: assertWrap.instanceOf(
+                                                  element,
+                                                  HTMLElement,
+                                              ),
+                                          });
                                       })}
-                                          ${listen('click', () => {
-                                              changeSettings(defaults.restore);
+                                      ${listen('scrollend', (event) => {
+                                          updateState({
+                                              contentScrollTop: extractEventTarget(
+                                                  event,
+                                                  HTMLElement,
+                                              ).scrollTop,
+                                          });
+                                      })}
+                                  >
+                                      <div class="header">
+                                          <h2>
+                                              ${isSearching ? 'Search results' : shownPage.label}
+                                          </h2>
+                                          ${!isSearching && shownPage.id === SettingsSection.Folders
+                                              ? renderFolderPicker()
+                                              : nothing}
+                                          ${canReset
+                                              ? html`
+                                                    <${ViraButton.assign({
+                                                        text: sectionDefaults.every(({id}) => {
+                                                            return (
+                                                                id === SettingsSection.Typography
+                                                            );
+                                                        })
+                                                            ? 'Reset fonts'
+                                                            : 'Restore defaults',
+                                                        buttonSize: ViraSize.Small,
+                                                        buttonEmphasis: ViraEmphasis.Subtle,
+                                                        color: ViraColorVariant.Neutral,
+                                                    })}
+                                                        ${listen('click', () => {
+                                                            changeSettings((current) => {
+                                                                return sectionDefaults.reduce(
+                                                                    (value, {defaults}) => {
+                                                                        return defaults.restore(
+                                                                            value,
+                                                                        );
+                                                                    },
+                                                                    current,
+                                                                );
+                                                            });
+                                                        })}
+                                                    ></${ViraButton}>
+                                                `
+                                              : nothing}
+                                      </div>
+                                      ${[
+                                          state.loadError,
+                                          state.saveError,
+                                      ]
+                                          .filter(Boolean)
+                                          .map((message) => {
+                                              return html`
+                                                  <div class="error">${message}</div>
+                                              `;
                                           })}
-                                      ></${ViraButton}>
-                                  `
-                                : nothing}
-                        </div>
-                        ${[
-                            state.loadError,
-                            state.saveError,
-                        ]
-                            .filter(Boolean)
-                            .map((message) => {
-                                return html`
-                                    <div class="error">${message}</div>
-                                `;
-                            })}
-                        ${renderContent()}
-                    </div>
+                                      ${renderContent()}
+                                  </div>
+                              `,
+                          )}
                 </div>
             `;
         }
 
-        const shownSection = assertWrap.isDefined(
-            findSettingsSection({
-                sections,
-                id: target.section,
-            }),
-        );
-        /** Set while a plugin's settings show, inside the Plugins section. */
-        const shownGroup = pluginGroups.find((group) => group.plugin.id === shownSection.pluginId);
-        /** Every plugin, running or not, so a blocked one can be picked and unblocked. */
-        const listedPlugins = (inputs.context.plugins.value.response?.plugins || []).map(
-            (plugin) => {
-                return {
-                    id: plugin.id,
-                    name: plugin.manifest?.name || plugin.folderName,
-                };
-            },
-        );
-        const pickedPluginId =
-            shownSection.pluginId ||
-            (shownSection.id === SettingsSection.Plugins &&
-            listedPlugins.some((plugin) => plugin.id === target.plugin)
-                ? target.plugin
-                : undefined);
-        const navPage = assertWrap.isDefined(
-            coreSettingsSectionPages.find((page) => {
-                return page.id === (shownGroup ? SettingsSection.Plugins : shownSection.id);
-            }),
+        const shownPage = assertWrap.isDefined(findSettingsPage(pages, target.section));
+        const selectedFolder = target.folder
+            ? inputs.context.folderData.value.folderInfo.get(target.folder)
+            : undefined;
+        const shownSections = shownPage.sections.filter(
+            (section) => !(selectedFolder && section.id === SettingsSection.Folders),
         );
         const searchText = state.search.trim().toLowerCase();
         const isSearching = !!searchText;
+        const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
+        const showIndex = isMobile && state.isIndex && !isSearching;
 
         function matchesSearch(texts: ReadonlyArray<string | undefined>) {
             return texts.join('\n').toLowerCase().includes(searchText);
@@ -1473,12 +1460,48 @@ export const VirSettingsModal = defineAppElement<{
         return html`
             <${ViraModal.assign({
                 open: isOpen,
-                modalTitle: 'Settings',
-                isMobileSize: inputs.context.screenSize === ScreenSize.Mobile,
+                isMobileSize: isMobile,
                 noContentPadding: true,
             })}
                 ${listen(ViraModal.events.modalClose, close)}
             >
+                <div
+                    class="toolbar ${isMobile ? 'mobile' : ''}"
+                    slot=${ViraModal.slotNames['vira-modal-modal-title']}
+                >
+                    ${isMobile && !showIndex
+                        ? html`
+                              <${ViraButton.assign({
+                                  text: 'Settings',
+                                  color: ViraColorVariant.Info,
+                                  icon: LucideArrowLeftIcon,
+                                  buttonEmphasis: ViraEmphasis.Subtle,
+                                  buttonSize: ViraSize.Small,
+                              })}
+                                  ${listen('click', () => {
+                                      scrollToTop();
+                                      updateState({
+                                          search: '',
+                                          isIndex: true,
+                                      });
+                                  })}
+                              ></${ViraButton}>
+                          `
+                        : 'Settings'}
+                    <${ViraInput.assign({
+                        value: state.search,
+                        placeholder: 'Search settings',
+                        icon: LucideSearchIcon,
+                        showClearButton: true,
+                    })}
+                        ${listen(ViraInput.events.valueChange, (event) => {
+                            scrollToTop();
+                            updateState({
+                                search: event.detail,
+                            });
+                        })}
+                    ></${ViraInput}>
+                </div>
                 ${isOpen || state.closedTarget ? renderBody() : nothing}
             </${ViraModal}>
         `;

@@ -1,14 +1,18 @@
 import {diffPaneId} from '@agent-storm/common';
-import {defineSettingsSection} from '@agent-storm/core/frontend';
+import {defineSettingsSection, SettingsGroup} from '@agent-storm/core/frontend';
+import {LucideFileDiffIcon} from 'vira';
 
 /** The diff pane's display settings, which render as plain rows. */
 export const diffSettingsSection = defineSettingsSection({
     pluginId: diffPaneId,
     name: 'settings',
+    navigation: {
+        group: SettingsGroup.Workspace,
+        icon: LucideFileDiffIcon,
+    },
     label: 'Diff',
     isPerAccount: true,
     searchTerms: [],
-    schemaCardTitle: undefined,
     schemaKeys: [
         'diffLayout',
         'diffHideWhitespace',

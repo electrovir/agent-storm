@@ -1,50 +1,59 @@
 // cspell:words forgejo, gitea
-
-import {UserRole} from '@agent-storm/common';
 import {
+    SettingsGroup,
     SettingsSection,
     type AnySettingsSectionContribution,
-    type PluginDefinition,
+    type SettingsPlacement,
 } from '@agent-storm/core/frontend';
-import {getEnumValues, type SelectFrom} from '@augment-vir/common';
+import {getObjectTypedEntries} from '@augment-vir/common';
+import {
+    LucideBellIcon,
+    LucideBotIcon,
+    LucideFolderGitIcon,
+    LucideGitBranchIcon,
+    LucideKeyboardIcon,
+    LucideMessagesSquareIcon,
+    LucidePaletteIcon,
+    LucidePanelLeftIcon,
+    LucidePuzzleIcon,
+    LucideServerIcon,
+    LucideTerminalIcon,
+    LucideUserRoundIcon,
+    LucideUsersIcon,
+} from 'vira';
 
-/** One of core's own pages of the Settings modal, each of which gets a nav tab. */
-export type CoreSettingsSectionPage = Omit<AnySettingsSectionContribution, 'id' | 'pluginId'> &
+type CoreSectionDefinition = Omit<
+    AnySettingsSectionContribution,
+    'id' | 'pluginId' | 'render' | keyof SettingsPlacement
+> &
+    SettingsPlacement &
+    Readonly<{
+        requiresPlugin?: boolean | undefined;
+    }>;
+
+type CoreSection = CoreSectionDefinition &
     Readonly<{
         id: SettingsSection;
         pluginId: undefined;
-        /** The heading the page's tab lists under. */
-        group: string;
     }>;
 
-/** A page of the Settings modal, whether core's own or a plugin's. */
-export type SettingsSectionPage = CoreSettingsSectionPage | AnySettingsSectionContribution;
+export type SettingsPageSection = CoreSection | AnySettingsSectionContribution;
 
-/**
- * Core's own sections. Their rows are built from the schema keys listed here, in order, and the
- * dedicated element each section renders is chosen by the modal.
- */
-const coreSettingsSections: Readonly<
-    Record<SettingsSection, Omit<CoreSettingsSectionPage, 'id' | 'pluginId' | 'render'>>
-> = {
+const coreSectionDefinitions: Readonly<Record<SettingsSection, CoreSectionDefinition>> = {
     [SettingsSection.General]: {
-        label: 'General',
-        group: 'App',
+        label: 'Appearance',
+        navigation: {
+            group: SettingsGroup.Preferences,
+            icon: LucidePaletteIcon,
+        },
+        isPerAccount: true,
         searchTerms: [
-            'scrollback',
-            'https',
-            'logs',
-        ],
-        schemaCardTitle: undefined,
-        schemaKeys: [
-            'disableUpdateCheck',
-            'tlsCertPath',
-            'enableDebugLogs',
+            'general',
         ],
     },
     [SettingsSection.Typography]: {
-        label: 'Typography',
-        group: 'App',
+        label: 'Fonts',
+        coreSection: SettingsSection.General,
         isPerAccount: true,
         searchTerms: [
             'font',
@@ -52,41 +61,18 @@ const coreSettingsSections: Readonly<
             'size',
             'monospace',
             'smoothing',
-            'wrap',
+            'typography',
             'code',
             'prompt',
             'interface',
         ],
-        schemaCardTitle: undefined,
-        schemaKeys: [
-            'diffSoftWrap',
-        ],
-    },
-    [SettingsSection.Terminal]: {
-        label: 'Terminal',
-        group: 'App',
-        searchTerms: [],
-        schemaCardTitle: undefined,
-        schemaKeys: [
-            'useWebgl',
-        ],
-    },
-    [SettingsSection.KeyboardShortcuts]: {
-        label: 'Keyboard shortcuts',
-        group: 'App',
-        isPerAccount: true,
-        searchTerms: [
-            'keyboard',
-            'shortcut',
-            'hotkey',
-            'keybinding',
-        ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
     },
     [SettingsSection.Activities]: {
         label: 'Activity tabs',
-        group: 'App',
+        navigation: {
+            group: SettingsGroup.Preferences,
+            icon: LucidePanelLeftIcon,
+        },
         searchTerms: [
             'activities',
             'plugin',
@@ -96,97 +82,40 @@ const coreSettingsSections: Readonly<
             'dashboard',
             'debug',
         ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
     },
-    [SettingsSection.Plugins]: {
-        label: 'Plugins',
-        group: 'App',
+    [SettingsSection.KeyboardShortcuts]: {
+        label: 'Keyboard shortcuts',
+        navigation: {
+            group: SettingsGroup.Preferences,
+            icon: LucideKeyboardIcon,
+        },
+        isPerAccount: true,
         searchTerms: [
-            'extension',
-            'approve',
-            'block',
-            'trust',
-        ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
-    },
-    [SettingsSection.Ai]: {
-        label: 'AI',
-        group: 'Agents',
-        searchTerms: [
-            'model',
-        ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
-    },
-    [SettingsSection.Folders]: {
-        label: 'Folders',
-        schemaCardTitle: 'Defaults',
-        group: 'Agents',
-        searchTerms: [
-            'repo',
-            'worktree',
-            'init command',
-            'review skill',
-            'override',
-        ],
-        schemaKeys: [
-            'postWorktreeCmd',
-            'reviewSkill',
-            'allowPlainCheckoutWorktrees',
+            'keyboard',
+            'shortcut',
+            'hotkey',
+            'keybinding',
         ],
     },
     [SettingsSection.Notifications]: {
         label: 'Notifications',
-        group: 'Agents',
+        navigation: {
+            group: SettingsGroup.Preferences,
+            icon: LucideBellIcon,
+        },
         searchTerms: [
             'notification',
             'push',
             'alert',
             'toast',
         ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
-    },
-    [SettingsSection.Bots]: {
-        label: 'Bots',
-        group: 'Agents',
-        searchTerms: [
-            'bot',
-            'schedule',
-        ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
-    },
-    [SettingsSection.Forges]: {
-        label: 'Git forges',
-        group: 'Git',
-        searchTerms: [
-            'github',
-            'gitea',
-            'forgejo',
-            'gitlab',
-            'bot',
-            'polling',
-        ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
-    },
-    [SettingsSection.Maintenance]: {
-        label: 'Maintenance',
-        group: 'System',
-        searchTerms: [
-            'daemon',
-            'pty',
-            'restart',
-        ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
     },
     [SettingsSection.Account]: {
         label: 'Your account',
-        group: 'Accounts',
+        navigation: {
+            group: SettingsGroup.Preferences,
+            icon: LucideUserRoundIcon,
+        },
         isPerAccount: true,
         searchTerms: [
             'password',
@@ -194,12 +123,102 @@ const coreSettingsSections: Readonly<
             'logout',
             'sign out',
         ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
+    },
+    [SettingsSection.Ai]: {
+        label: 'Chat & models',
+        navigation: {
+            group: SettingsGroup.Automation,
+            icon: LucideMessagesSquareIcon,
+        },
+        requiresPlugin: true,
+        searchTerms: [
+            'model',
+        ],
+    },
+    [SettingsSection.Bots]: {
+        label: 'Bots',
+        navigation: {
+            group: SettingsGroup.Automation,
+            icon: LucideBotIcon,
+        },
+        requiresPlugin: true,
+        searchTerms: [
+            'bot',
+            'schedule',
+        ],
+    },
+    [SettingsSection.Folders]: {
+        label: 'Folders & worktrees',
+        navigation: {
+            group: SettingsGroup.Workspace,
+            icon: LucideFolderGitIcon,
+        },
+        schemaCardTitle: 'Defaults',
+        searchTerms: [
+            'repo',
+            'worktree',
+            'post-worktree',
+            'init command',
+            'review skill',
+            'override',
+            'trust',
+            'settings files',
+        ],
+        schemaKeys: [
+            'postWorktreeCmd',
+            'reviewSkill',
+            'allowPlainCheckoutWorktrees',
+        ],
+    },
+    [SettingsSection.Terminal]: {
+        label: 'Terminal',
+        navigation: {
+            group: SettingsGroup.Workspace,
+            icon: LucideTerminalIcon,
+        },
+        searchTerms: [
+            'scrollback',
+            'shell',
+        ],
+        schemaCardTitle: 'Shared settings',
+        schemaKeys: [
+            'useWebgl',
+        ],
+    },
+    [SettingsSection.Forges]: {
+        label: 'GitHub',
+        navigation: {
+            group: SettingsGroup.Connections,
+            icon: LucideGitBranchIcon,
+        },
+        searchTerms: [
+            'git forges',
+            'gitea',
+            'forgejo',
+            'gitlab',
+            'bot',
+            'polling',
+        ],
+    },
+    [SettingsSection.Plugins]: {
+        label: 'Plugins',
+        navigation: {
+            group: SettingsGroup.System,
+            icon: LucidePuzzleIcon,
+        },
+        searchTerms: [
+            'extension',
+            'approve',
+            'block',
+            'trust',
+        ],
     },
     [SettingsSection.Users]: {
         label: 'Users',
-        group: 'Accounts',
+        navigation: {
+            group: SettingsGroup.System,
+            icon: LucideUsersIcon,
+        },
         searchTerms: [
             'account',
             'login',
@@ -207,101 +226,108 @@ const coreSettingsSections: Readonly<
             'admin',
             'password',
         ],
-        schemaCardTitle: undefined,
-        schemaKeys: [],
+    },
+    [SettingsSection.Maintenance]: {
+        label: 'Server & updates',
+        navigation: {
+            group: SettingsGroup.System,
+            icon: LucideServerIcon,
+        },
+        searchTerms: [
+            'daemon',
+            'pty',
+            'restart',
+            'https',
+            'logs',
+            'maintenance',
+        ],
+        schemaKeys: [
+            'disableUpdateCheck',
+            'tlsCertPath',
+            'enableDebugLogs',
+        ],
     },
 };
 
-/** Core's own pages, in the order of their nav tabs. */
-export const coreSettingsSectionPages: ReadonlyArray<CoreSettingsSectionPage> = getEnumValues(
-    SettingsSection,
-).map((section) => {
-    return {
-        ...coreSettingsSections[section],
-        id: section,
-        pluginId: undefined,
-    };
-});
+const coreSections: ReadonlyArray<CoreSection> = getObjectTypedEntries(coreSectionDefinitions).map(
+    ([
+        id,
+        section,
+    ]) => {
+        return {
+            ...section,
+            id,
+            pluginId: undefined,
+        };
+    },
+);
 
-/** The plugin sections `role` can change something in: all of them for an admin. */
-export function listVisiblePluginSections(
-    pluginSections: ReadonlyArray<AnySettingsSectionContribution>,
-    role: UserRole | undefined,
-) {
-    return role === UserRole.Admin
-        ? pluginSections
-        : pluginSections.filter((section) => section.isPerAccount);
-}
+export type SettingsPage = Readonly<{
+    id: string;
+    label: string;
+    navigation: SettingsPlacement['navigation'];
+    searchTerms: ReadonlyArray<string>;
+    sections: ReadonlyArray<SettingsPageSection>;
+}>;
 
 /**
- * Every section in the order search lists them: core's in their own order, each followed by the
- * plugin sections it shows, with every other plugin section after the Plugins section, in the order
- * the plugins were registered. Only an admin gets the Users section, since only an admin can manage
- * accounts. A member gets only the sections where they can change something: a per-account core
- * section, and a core section that shows a per-account plugin section. The Bots section has nothing
- * of its own, so it's left out until a plugin's section shows in it.
+ * Returns the pages the settings modal shows. A section with a `coreSection` is folded into that
+ * page instead of getting its own, and a page with no visible sections is omitted.
  */
-export function listSettingsSections(
+export function listSettingsPages(
     pluginSections: ReadonlyArray<AnySettingsSectionContribution>,
-    role: UserRole | undefined,
-): ReadonlyArray<SettingsSectionPage> {
-    const isAdmin = role === UserRole.Admin;
-    const visiblePluginSections = listVisiblePluginSections(pluginSections, role);
-    return coreSettingsSectionPages.flatMap((page) => {
-        const hostedSections = visiblePluginSections.filter((section) => {
-            return page.id === SettingsSection.Plugins
-                ? !section.coreSection
-                : section.coreSection === page.id;
+    isAdmin: boolean,
+) {
+    const sections = [
+        ...coreSections,
+        ...pluginSections,
+    ];
+    /** A per-account section with no placement is reachable only through the Plugins page. */
+    const needsDirectory = pluginSections.some((section) => {
+        return section.isPerAccount && !section.coreSection && !section.navigation;
+    });
+    const visible = sections.filter((section) => {
+        return (
+            isAdmin ||
+            section.isPerAccount ||
+            (section.id === SettingsSection.Plugins && needsDirectory)
+        );
+    });
+    return sections.flatMap((page) => {
+        if (page.coreSection || (!isAdmin && page.id === SettingsSection.Users)) {
+            return [];
+        }
+        const content = visible.filter((section) => {
+            if (section === page) {
+                return section.pluginId != undefined || !section.requiresPlugin;
+            }
+            /** A core section hosted by another core section (Typography) belongs to the outer host. */
+            return (
+                section.coreSection &&
+                (coreSectionDefinitions[section.coreSection].coreSection || section.coreSection) ===
+                    page.id
+            );
         });
-        if (
-            (page.id === SettingsSection.Users && !isAdmin) ||
-            (page.id === SettingsSection.Bots && !hostedSections.length) ||
-            (!isAdmin && !page.isPerAccount && !hostedSections.length)
-        ) {
+        if (!content.length) {
             return [];
         }
         return [
-            page,
-            ...hostedSections,
+            {
+                id: page.id,
+                label: page.label,
+                navigation: page.navigation,
+                searchTerms: page.searchTerms,
+                sections: content,
+            },
         ];
     });
 }
 
-/**
- * Each plugin that has a settings section in the Plugins section, with those sections, in the
- * plugins' order.
- */
-export function groupPluginSettingsSections({
-    plugins,
-    sections,
-}: Readonly<{
-    plugins: ReadonlyArray<SelectFrom<PluginDefinition, {id: true; name: true}>>;
-    sections: ReadonlyArray<AnySettingsSectionContribution>;
-}>) {
-    return plugins
-        .map((plugin) => {
-            return {
-                plugin,
-                sections: sections.filter((section) => {
-                    return section.pluginId === plugin.id && !section.coreSection;
-                }),
-            };
-        })
-        .filter((group) => group.sections.length);
-}
-
-/**
- * The section `id` names, or the core page it shows in, or the first section when none does, like a
- * plugin's section from before that plugin was turned off, or General before the login is known.
- */
-export function findSettingsSection({
-    sections,
-    id,
-}: Readonly<{
-    sections: ReadonlyArray<SettingsSectionPage>;
-    id: string;
-}>) {
-    const section = sections.find((entry) => entry.id === id);
-    const pageId = section?.coreSection || section?.id;
-    return sections.find((entry) => entry.id === pageId) || sections[0];
+/** Accepts a page id or any section id. Falls back to the first page when none match. */
+export function findSettingsPage(pages: ReadonlyArray<SettingsPage>, id: string) {
+    return (
+        pages.find(
+            (page) => page.id === id || page.sections.some((section) => section.id === id),
+        ) || pages[0]
+    );
 }

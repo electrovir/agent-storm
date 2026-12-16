@@ -3,6 +3,7 @@ import {
     defineAppElement,
     isAdminLoggedIn,
     settingsCardCss,
+    SettingsSection,
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {extractErrorMessage} from '@augment-vir/common';
@@ -16,6 +17,7 @@ import {
     viraThemeByKeys,
     ViraThemeColorName,
 } from 'vira';
+import {type SettingsPage} from '../../util/settings-sections.js';
 
 const statusLabels: Readonly<Record<PluginStatus, string>> = {
     [PluginStatus.Active]: 'Running',
@@ -41,6 +43,8 @@ export const VirSettingsPlugins = defineAppElement<{
     context: AppContext;
     /** Shows only this plugin. Undefined shows every plugin. */
     pluginId: string | undefined;
+    /** The visible settings pages, which each plugin links to. */
+    pages: ReadonlyArray<SettingsPage>;
 }>()({
     tagName: 'vir-settings-plugins',
     state() {
@@ -99,8 +103,31 @@ export const VirSettingsPlugins = defineAppElement<{
         }
     `,
     render({inputs, state, updateState}) {
+        function renderPageLink(page: SettingsPage) {
+            return html`
+                <${ViraButton.assign({
+                    text: page.label,
+                    color: ViraColorVariant.Info,
+                    buttonSize: ViraSize.Small,
+                    buttonEmphasis: ViraEmphasis.Subtle,
+                })}
+                    ${listen('click', () => {
+                        inputs.context.openSettings({
+                            section: page.id,
+                        });
+                    })}
+                ></${ViraButton}>
+            `;
+        }
+
+        if (!isAdminLoggedIn()) {
+            return html`
+                <div class="buttons">
+                    ${inputs.pages.filter((page) => !page.navigation).map(renderPageLink)}
+                </div>
+            `;
+        }
         const plugins = inputs.context.plugins;
-        const isAdmin = isAdminLoggedIn();
         const response = plugins.value.response;
         const decisions = response?.decisions || [];
         const builtInPlugins = (response?.plugins || []).filter((plugin) => plugin.isBuiltIn);
@@ -285,7 +312,7 @@ export const VirSettingsPlugins = defineAppElement<{
                               <span class="warning">${problem}</span>
                           `
                         : nothing}
-                    ${isAdmin && isWaiting(plugin)
+                    ${isWaiting(plugin)
                         ? html`
                               <span class="warning">
                                   Approving runs this plugin's code in the app with full access to
@@ -293,15 +320,19 @@ export const VirSettingsPlugins = defineAppElement<{
                               </span>
                           `
                         : nothing}
-                    ${isAdmin
-                        ? html`
-                              <div class="buttons">
-                                  ${plugin.isBuiltIn
-                                      ? renderBuiltInButtons(plugin)
-                                      : renderExternalButtons(plugin)}
-                              </div>
-                          `
-                        : nothing}
+                    <div class="buttons">
+                        ${inputs.pages
+                            .filter((page) => {
+                                return (
+                                    page.id !== SettingsSection.Plugins &&
+                                    page.sections.some((section) => section.pluginId === plugin.id)
+                                );
+                            })
+                            .map(renderPageLink)}
+                        ${plugin.isBuiltIn
+                            ? renderBuiltInButtons(plugin)
+                            : renderExternalButtons(plugin)}
+                    </div>
                 </div>
             `;
         }

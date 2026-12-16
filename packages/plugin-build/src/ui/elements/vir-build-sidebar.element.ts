@@ -13,7 +13,6 @@ import {
 } from '@agent-storm/common';
 import {
     countElementsBefore,
-    createSettingsTarget,
     defineAppElement,
     fetchApi,
     isAdminLoggedIn,
@@ -77,7 +76,6 @@ import {
 } from '../../util/sidebar-groups.js';
 import {isThreadWorking} from '../../util/thread-activity.js';
 import {groupThreadsByRepo, type ThreadRepoGroup} from '../../util/thread-timeline.js';
-import {folderSettingsSection} from './build-settings-sections.js';
 import {
     paneThreadSidebarStatus,
     sidebarStatusDisplays,
@@ -1165,19 +1163,19 @@ export const VirBuildSidebar = defineAppElement<{
                               await startDraft(group.repo.path);
                           },
                       },
-                      {
-                          content: 'Settings…',
-                          onClick() {
-                              inputs.context.openSettings(
-                                  createSettingsTarget({
-                                      section: folderSettingsSection,
-                                      details: {
-                                          folder: group.repo.path,
-                                      },
-                                  }),
-                              );
-                          },
-                      },
+                      ...(isAdmin
+                          ? [
+                                {
+                                    content: 'Settings…',
+                                    onClick() {
+                                        inputs.context.openSettings({
+                                            section: SettingsSection.Folders,
+                                            folder: group.repo.path,
+                                        });
+                                    },
+                                },
+                            ]
+                          : []),
                       {
                           content: 'Archived threads…',
                           onClick() {

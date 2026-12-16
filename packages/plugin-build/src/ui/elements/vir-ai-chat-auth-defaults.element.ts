@@ -78,7 +78,10 @@ export const VirAiChatAuthDefaults = defineAppElement<{
         }
 
         return html`
-            <span class="card-title">${folder ? 'Auth' : 'Default auth'}</span>
+            <span class="card-title">
+                ${folder ? 'Sign-in overrides' : 'Default sign-in'}
+                <small>Just you</small>
+            </span>
             <div class="card">
                 ${getEnumValues(AiProvider)
                     /** Each custom provider has only its own auth methods, so none needs a default. */
@@ -93,7 +96,7 @@ export const VirAiChatAuthDefaults = defineAppElement<{
                                 description: value
                                     ? `What ${providerLabels[provider]} threads${folder ? ' here' : ''} log in with when they don't pick their own.`
                                     : folder
-                                      ? `Unset, ${providerLabels[provider]} threads here use the global default.`
+                                      ? 'Inherits your default sign-in.'
                                       : `Unset, ${providerLabels[provider]} threads use the first saved ${providerLabels[provider]} auth method.`,
                                 isModified: !!value,
                             })}
@@ -107,9 +110,12 @@ export const VirAiChatAuthDefaults = defineAppElement<{
                                 <${VirAiChatAuthPicker.assign({
                                     provider,
                                     customProviderId: undefined,
-                                    candidateIds: [
-                                        value,
-                                    ],
+                                    candidateIds: folder
+                                        ? [
+                                              value,
+                                              defaults.global[provider],
+                                          ]
+                                        : [value],
                                     authScope: AuthScope.Build,
                                     isDisabled: false,
                                     unsetLabel: folder ? 'Use default' : undefined,

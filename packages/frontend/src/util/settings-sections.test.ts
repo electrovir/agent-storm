@@ -1,202 +1,146 @@
-import {UserRole} from '@agent-storm/common';
-import {SettingsSection, defineSettingsSection} from '@agent-storm/core/frontend';
+import {
+    createPluginSettingsSection,
+    definePlugin,
+    definePluginSettings,
+    defineSettingsSection,
+    PluginSettingKind,
+    SettingsGroup,
+    SettingsSection,
+} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {
-    findSettingsSection,
-    groupPluginSettingsSections,
-    listSettingsSections,
-} from './settings-sections.js';
+import {LucidePuzzleIcon} from 'vira';
+import {findSettingsPage, listSettingsPages} from './settings-sections.js';
 
-const pluginSection = defineSettingsSection({
+const section = {
     pluginId: 'example',
     name: 'settings',
     label: 'Example',
     searchTerms: [],
-    schemaCardTitle: undefined,
-    schemaKeys: [],
-});
-
-const hostedSection = defineSettingsSection({
-    ...pluginSection,
+};
+const hosted = defineSettingsSection({
+    ...section,
     name: 'hosted',
     coreSection: SettingsSection.Ai,
 });
+const personal = defineSettingsSection({
+    ...section,
+    name: 'personal',
+    coreSection: SettingsSection.Ai,
+    isPerAccount: true,
+});
 
-const sections = listSettingsSections(
-    [
-        pluginSection,
-        hostedSection,
-    ],
-    UserRole.Admin,
-);
-
-describe(listSettingsSections.name, () => {
-    it('lists plugin sections right after the Plugins section or the core page they show in', () => {
+describe(listSettingsPages.name, () => {
+    it('shows only the editable contributions on a shared page', () => {
         assert.deepEquals(
-            sections.map((section) => section.id),
             [
-                SettingsSection.General,
-                SettingsSection.Typography,
-                SettingsSection.Terminal,
-                SettingsSection.KeyboardShortcuts,
-                SettingsSection.Activities,
-                SettingsSection.Plugins,
-                'example:settings',
-                SettingsSection.Ai,
-                'example:hosted',
-                SettingsSection.Folders,
-                SettingsSection.Notifications,
-                SettingsSection.Forges,
-                SettingsSection.Maintenance,
-                SettingsSection.Account,
-                SettingsSection.Users,
-            ],
-        );
-    });
-    it('lists the Bots section only while a plugin section shows in it', () => {
-        const botsSection = defineSettingsSection({
-            ...pluginSection,
-            name: 'bots',
-            coreSection: SettingsSection.Bots,
-        });
-        assert.deepEquals(
-            listSettingsSections(
+                true,
+                false,
+            ].map((isAdmin) => {
+                return listSettingsPages(
+                    [
+                        hosted,
+                        personal,
+                    ],
+                    isAdmin,
+                )
+                    .find((page) => page.id === SettingsSection.Ai)
+                    ?.sections.map((entry) => entry.id);
+            }),
+            [
                 [
-                    botsSection,
+                    hosted.id,
+                    personal.id,
                 ],
-                UserRole.Admin,
-            )
-                .map((section) => section.id)
-                .filter((id) => {
-                    return [
-                        SettingsSection.Notifications,
-                        SettingsSection.Bots,
-                        botsSection.id,
-                        SettingsSection.Forges,
-                    ].includes(id);
-                }),
-            [
-                SettingsSection.Notifications,
-                SettingsSection.Bots,
-                botsSection.id,
-                SettingsSection.Forges,
+                [personal.id],
             ],
         );
     });
-    it('lists only the sections a member can change something in', () => {
-        const perAccountSection = defineSettingsSection({
-            ...hostedSection,
-            name: 'per-account',
+    it('removes empty hosts when their plugin disappears', () => {
+        const ids = listSettingsPages([], true).map((page) => page.id);
+        assert.isFalse(ids.includes(SettingsSection.Bots));
+        assert.isFalse(ids.includes(SettingsSection.Ai));
+    });
+    it('keeps account-only plugin settings reachable without showing privileged pages', () => {
+        const fallback = defineSettingsSection({
+            ...section,
             isPerAccount: true,
         });
+        const pages = listSettingsPages([fallback], false);
         assert.deepEquals(
-            listSettingsSections(
-                [
-                    pluginSection,
-                    hostedSection,
-                    perAccountSection,
-                ],
-                UserRole.Restricted,
-            ).map((section) => section.id),
-            [
-                SettingsSection.Typography,
-                SettingsSection.KeyboardShortcuts,
-                SettingsSection.Ai,
-                'example:per-account',
-                SettingsSection.Account,
-            ],
+            pages
+                .filter((page) => page.navigation?.group === SettingsGroup.System)
+                .map((page) => page.id),
+            [SettingsSection.Plugins],
         );
+        assert.strictEquals(findSettingsPage(pages, fallback.id)?.id, fallback.id);
     });
-});
-
-describe(groupPluginSettingsSections.name, () => {
-    it('groups sections by plugin, skipping plugins without any and sections shown in core pages', () => {
-        const otherSection = defineSettingsSection({
-            ...pluginSection,
-            name: 'other',
+    it('puts a standalone plugin page directly in its group and omits an unused directory', () => {
+        const standalone = defineSettingsSection({
+            ...section,
+            navigation: {
+                group: SettingsGroup.Workspace,
+                icon: LucidePuzzleIcon,
+            },
+            isPerAccount: true,
         });
+        const pages = listSettingsPages([standalone], false);
         assert.deepEquals(
-            groupPluginSettingsSections({
-                plugins: [
-                    {
-                        id: 'empty',
-                        name: 'Empty',
-                    },
-                    {
-                        id: 'example',
-                        name: 'Example',
-                    },
-                ],
-                sections: [
-                    pluginSection,
-                    otherSection,
-                    hostedSection,
-                ],
-            }).map((group) => {
-                return [
-                    group.plugin.id,
-                    group.sections.map((section) => section.id),
-                ];
+            pages
+                .filter((page) => {
+                    return (
+                        page.navigation?.group === SettingsGroup.Workspace ||
+                        page.id === SettingsSection.Plugins
+                    );
+                })
+                .map((page) => page.id),
+            [standalone.id],
+        );
+    });
+    it('places an automatically generated settings form on its host exactly once', () => {
+        const form = createPluginSettingsSection(
+            definePlugin({
+                id: 'shell',
+                name: 'Shell',
+                description: '',
+                settings: {
+                    ...definePluginSettings({
+                        links: {
+                            kind: PluginSettingKind.Boolean,
+                            label: 'Links',
+                            description: '',
+                            default: true,
+                        },
+                    }),
+                    coreSection: SettingsSection.Terminal,
+                },
             }),
-            [
-                [
-                    'example',
-                    [
-                        'example:settings',
-                        'example:other',
-                    ],
-                ],
-            ],
+        );
+        assert.deepEquals(
+            listSettingsPages([form], true)
+                .filter((page) => page.sections.includes(form))
+                .map((page) => page.id),
+            [SettingsSection.Terminal],
         );
     });
 });
 
-describe(findSettingsSection.name, () => {
-    it('finds a plugin section by its id', () => {
-        assert.strictEquals(
-            findSettingsSection({
-                sections,
-                id: 'example:settings',
-            })?.id,
-            'example:settings',
-        );
-    });
-    it('finds the core page a hosted plugin section shows in', () => {
-        assert.strictEquals(
-            findSettingsSection({
-                sections,
-                id: 'example:hosted',
-            })?.id,
-            SettingsSection.Ai,
-        );
-    });
-    it('falls back to General for an id with no section, like the old diff and review ids', () => {
+describe(findSettingsPage.name, () => {
+    it('resolves hosted sections and old font targets to their containing pages', () => {
+        const pages = listSettingsPages([hosted], true);
         assert.deepEquals(
             [
-                'diff',
-                'review',
-                'gone:settings',
-            ].map((id) => {
-                return findSettingsSection({
-                    sections,
-                    id,
-                })?.id;
-            }),
+                hosted.id,
+                SettingsSection.Typography,
+            ].map((id) => findSettingsPage(pages, id)?.id),
             [
-                SettingsSection.General,
-                SettingsSection.General,
+                SettingsSection.Ai,
                 SettingsSection.General,
             ],
         );
     });
-    it('falls back to the first section when General is hidden, like before the login is known', () => {
-        assert.strictEquals(
-            findSettingsSection({
-                sections: listSettingsSections([], undefined),
-                id: SettingsSection.General,
-            })?.id,
-            SettingsSection.Typography,
-        );
+    it('falls back to the first visible destination after a plugin is turned off', () => {
+        const pages = listSettingsPages([], false);
+        assert.strictEquals(findSettingsPage(pages, hosted.id), pages[0]);
     });
 });

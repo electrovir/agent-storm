@@ -31,7 +31,7 @@ import {type UiLayoutObservable} from './ui-layout.js';
 /** Turns the latest stored value into the next one. */
 export type ValueUpdate<Value> = (current: Readonly<Value>) => Value;
 
-/** One of core's own pages of the Settings modal. Its tabs list in this order. */
+/** A built-in destination for settings and deep links. */
 export enum SettingsSection {
     General = 'general',
     Typography = 'typography',
@@ -50,11 +50,31 @@ export enum SettingsSection {
     Users = 'users',
 }
 
-/**
- * A page of the Settings modal that a plugin adds. It shows in the Plugins section once its plugin
- * is picked there, beside the plugin's other pages, unless it sets `coreSection`. `Details` is
- * whatever the page's opener passes through {@link createSettingsTarget}.
- */
+export enum SettingsGroup {
+    Preferences = 'Preferences',
+    Automation = 'AI & automation',
+    Workspace = 'Workspace',
+    Connections = 'Connections',
+    System = 'System',
+}
+
+/** Omit both destinations to keep a section in the Plugins directory. */
+export type SettingsPlacement =
+    | Readonly<{
+          coreSection: SettingsSection;
+          navigation?: undefined;
+      }>
+    | Readonly<{
+          coreSection?: undefined;
+          navigation?:
+              | Readonly<{
+                    group: SettingsGroup;
+                    icon: ViraIconSvg;
+                }>
+              | undefined;
+      }>;
+
+/** Details come from the opener via createSettingsTarget. */
 export type SettingsSectionContribution<Details = undefined> = Readonly<{
     /** Prefixed by the owning plugin's id, so no two plugins' sections can collide. */
     id: string;
@@ -62,22 +82,17 @@ export type SettingsSectionContribution<Details = undefined> = Readonly<{
     label: string;
     /** Matched by the nav search, beside the section's label and its rows' text. */
     searchTerms: ReadonlyArray<string>;
-    /** Titles the card of the section's schema settings, for a section with more cards. */
-    schemaCardTitle: string | undefined;
-    /** The settings shown as rows built from their schemas, in order. */
-    schemaKeys: ReadonlyArray<SchemaSettingKey>;
 }> &
     PartialWithUndefined<{
+        /** Titles the card of the section's schema settings, for a section with more cards. */
+        schemaCardTitle: string;
+        /** The settings shown as rows built from their schemas, in order. */
+        schemaKeys: ReadonlyArray<SchemaSettingKey>;
         /**
          * The section only changes settings each account owns, so a member sees it too. Omitted,
          * only an admin does.
          */
         isPerAccount: boolean;
-        /**
-         * Shows the section below that core page's own settings instead of in the Plugins section.
-         * That page's "Restore defaults" button ignores the section's `defaults`.
-         */
-        coreSection: SettingsSection;
         /**
          * What the page's "Restore defaults" button checks and does. Omitted, it restores
          * `schemaKeys`.
@@ -86,16 +101,23 @@ export type SettingsSectionContribution<Details = undefined> = Readonly<{
             isModified(settings: Readonly<Settings>): boolean;
             restore: ValueUpdate<Settings>;
         }>;
-        /** Replaces the section's schema rows. */
+        /** Custom content can place its schema rows using schemaRows. */
         render(
             params: Readonly<{
                 context: AppContext;
                 settings: Readonly<Settings>;
                 details: Details | undefined;
+                /**
+                 * The folder picked on the Folders page, undefined for defaults. Only set for
+                 * sections placed on the Folders page.
+                 */
+                folder: string | undefined;
+                schemaRows: HtmlInterpolation;
                 changeSettings(update: ValueUpdate<Settings>): void;
             }>,
         ): HtmlInterpolation;
-    }>;
+    }> &
+    SettingsPlacement;
 
 /** Any settings section, as registries hold them. */
 export type AnySettingsSectionContribution = SettingsSectionContribution<any>;
@@ -105,9 +127,10 @@ export function defineSettingsSection<Details = undefined>({
     name,
     ...section
 }: Readonly<
-    Omit<SettingsSectionContribution<Details>, 'id'> & {
-        name: string;
-    }
+    Omit<SettingsSectionContribution<Details>, 'id' | keyof SettingsPlacement> &
+        SettingsPlacement & {
+            name: string;
+        }
 >): SettingsSectionContribution<Details> {
     return {
         ...section,
@@ -158,7 +181,7 @@ export function defineOnboardingStep({
 
 /**
  * Where the Settings modal is open: a core {@link SettingsSection}, or a plugin's section by its id.
- * An id with no section, like one from a plugin since turned off, opens the General section.
+ * An id with no section, like one from a plugin since turned off, opens Appearance.
  */
 export type SettingsTarget = Readonly<{
     section: string;
@@ -702,10 +725,10 @@ export type PluginDefinition<Fields extends PluginSettingFields = PluginSettingF
         /** Entries for the right-click menu of each folder in the Build sidebar. */
         folderMenuSources: ReadonlyArray<FolderMenuSource>;
         /**
-         * Typed settings the Settings modal renders a form for, in a page of the plugin's own. Read
-         * them with the context's `readPluginSettings`.
+         * Typed settings the Settings modal renders a form for. Read them with the context's
+         * `readPluginSettings`.
          */
-        settings: PluginSettingsDefinition<Fields>;
+        settings: PluginSettingsDefinition<Fields> & SettingsPlacement;
     }>;
 
 /**

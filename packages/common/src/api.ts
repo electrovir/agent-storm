@@ -219,7 +219,7 @@ export const settingsJsonSchema = {
         postWorktreeCmd: {
             type: 'string',
             default: '',
-            title: 'Default post-worktree command',
+            title: 'Post-worktree command',
             description:
                 'Shell command run in each new worktree. A folder settings file or a per-folder command overrides it.',
         },
@@ -253,14 +253,14 @@ export const settingsJsonSchema = {
             default: false,
             title: 'Allow worktrees of plain checkouts',
             description:
-                "When on, a folder that isn't a worktree root can get worktrees too, each made in the folder's parent folder, beside it. When off, only worktree roots and their worktrees get new worktrees.",
+                'Create worktrees beside a plain checkout. Otherwise, only worktree roots and their worktrees can create them.',
         },
         reviewSkill: {
             type: 'string',
             default: '',
             title: 'Default review skill',
             description:
-                "Slash command, with any arguments, that Agent Storm's worktree skills review their work with before opening a PR, such as `/review-branch local`. Empty skips the review. A folder settings file or a per-folder skill overrides it.",
+                'Runs before opening a PR, for example `/review-branch local`. Leave blank to skip. Folder settings can override this.',
         },
         /** Per-folder review skills, set from the Settings modal's Folders section. */
         folderReviewSkills: {
@@ -392,7 +392,7 @@ export const settingsJsonSchema = {
             default: true,
             title: 'Use WebGL terminal renderer',
             description:
-                "When on, the in-app terminal uses xterm's WebGL renderer (faster on most machines). Turn off to fall back to the DOM renderer on machines without WebGL2 or with flaky GPU drivers. Reloads the page when changed so existing terminals pick up the new renderer.",
+                'Use GPU acceleration for terminals. Turn this off if rendering glitches. Changing it reloads the page.',
         },
         /**
          * Each plugin's own typed settings, by plugin id and then setting key. The server never
@@ -546,8 +546,7 @@ export const settingsJsonSchema = {
             ],
             default: DiffLayout.Auto,
             title: 'Diff layout',
-            description:
-                'How the Diff pane shows a file. "auto" uses inline on a phone and side-by-side elsewhere. Also set by the layout button in the Diff pane toolbar.',
+            description: 'Auto shows changes inline on phones and side by side elsewhere.',
         },
         /**
          * Sticky companion to `diffLayout`, written by the Diff pane's whitespace button. Lines
@@ -557,16 +556,14 @@ export const settingsJsonSchema = {
             type: 'boolean',
             default: true,
             title: 'Hide whitespace changes',
-            description:
-                'When on, the Diff pane treats lines that differ only in spacing as unchanged. Toggled by the whitespace button in the Diff pane toolbar.',
+            description: 'Treat lines that differ only in spacing as unchanged.',
         },
         /** Sticky companion to `diffLayout`, written by the Diff pane's collapse button. */
         diffCollapseUnchanged: {
             type: 'boolean',
             default: true,
             title: 'Collapse unchanged lines',
-            description:
-                'When on, the Diff pane folds long runs of unchanged lines between changes. Toggled by the collapse button in the Diff pane toolbar.',
+            description: 'Fold long stretches of unchanged code between edits.',
         },
         /**
          * Sticky companion to `diffLayout`, written by the Diff pane's wrap button. Unset wraps
@@ -576,16 +573,14 @@ export const settingsJsonSchema = {
             type: 'boolean',
             default: true,
             title: 'Wrap long lines',
-            description:
-                "When on, the Diff pane wraps long lines. When off, each file's diff scrolls sideways instead. Toggled by the wrap button in the Diff pane toolbar.",
+            description: 'Turn off to scroll horizontally within each file.',
         },
         /** Sticky companion to `diffLayout`, written by the Diff pane's AI explanations button. */
         diffHideAiExplanations: {
             type: 'boolean',
             default: false,
             title: 'Hide AI explanations',
-            description:
-                "When on, a manual review's Diff pane hides the AI explanation written beside each file. Toggled by the AI explanations button in the Diff pane toolbar.",
+            description: 'Hide the explanation beside each file in manual reviews.',
         },
         /**
          * When on, the sidebar hides standalone repos that haven't been activated within the last 7
@@ -632,8 +627,7 @@ export const settingsJsonSchema = {
             type: 'boolean',
             default: false,
             title: 'Disable automatic watch mode',
-            description:
-                'When on, watch mode only runs where you turn it on. Agent Storm stops turning it on for checkouts of PRs assigned to you, for a worktree once its branch gets its first PR, for a checkout once its manual review verdict posts, and for folders it paused while they had nothing to do.',
+            description: 'Start watch mode only when you turn it on for a pull request.',
         },
         /** Intentionally absent from `required` so configs written by older builds still load. */
         disableAutoManualReview: {
@@ -641,7 +635,7 @@ export const settingsJsonSchema = {
             default: false,
             title: 'Disable automatic manual reviews',
             description:
-                "When on, a manual review only starts when you click Start Manual Review. Agent Storm stops starting reviews for PRs waiting on you, restarting them when your review is requested again or the PR gets new commits, and reviewing a Build folder's branch once it gets a PR.",
+                'Start reviews only when you select Start Manual Review, even after new commits or review requests.',
         },
         /**
          * Path to a TLS certificate, paired with the key file of the same name — see
@@ -661,9 +655,9 @@ export const settingsJsonSchema = {
         composerPathRoot: {
             type: 'string',
             default: '',
-            title: 'Highest @ folder',
+            title: 'Highest folder for @ suggestions',
             description:
-                "The highest folder that typing `@` in the message box can list files from, such as `~/repos`. A leading `~` is your home folder. Leave empty to stop at your home folder. A thread's own folder can always be listed.",
+                "The highest folder @ can browse. Leave blank for home (~). The thread's own folder is always available.",
         },
         /** Intentionally absent from `required` so configs written by older builds still load. */
         muteNotifications: {

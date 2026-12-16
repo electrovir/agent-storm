@@ -24,8 +24,6 @@ export const botsSettingsSection = defineSettingsSection<
         'environment',
         'variable',
     ],
-    schemaCardTitle: undefined,
-    schemaKeys: [],
     render({context, details}) {
         return html`
             <${VirBotsSettings.assign({

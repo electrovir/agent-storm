@@ -159,7 +159,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
 
         const errorMessage = state.error || state.loadError;
         return html`
-            <span class="card-title">Auth methods</span>
+            <span class="card-title">Saved sign-in methods</span>
             <div class="card">
                 ${(state.authMethods || []).map((authMethod) => {
                     const kind = authMethodKinds[authMethod.kind];
@@ -251,7 +251,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
                     : isAdmin
                       ? html`
                             <${VirSettingsRow.assign({
-                                rowTitle: 'Add an auth method',
+                                rowTitle: 'Add a sign-in method',
                                 description:
                                     'An API key or plan login that threads, folders, or the defaults above can log in with.',
                             })}>
