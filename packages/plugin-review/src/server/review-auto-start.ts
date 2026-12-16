@@ -25,6 +25,7 @@ import {
     readManualReviewEntry,
     readManualReviewState,
     toReviewFolder,
+    wasStartInterrupted,
 } from './manual-review-state.js';
 import {readReviewHost} from './review-host.js';
 import {findStaleReviewFiles} from './stale-review-files.js';
@@ -85,6 +86,14 @@ const maxFailedRetries = 3;
 const retryGap = {
     milliseconds: 600_000,
 } as const satisfies AnyDuration;
+
+/**
+ * Whether a missing or aborted review of `prUrl` is a start that didn't finish, launched by the
+ * queue or interrupted by a restart, rather than a review the reviewer aborted.
+ */
+function isRetryableStart(prUrl: string) {
+    return autoStartState.launches.has(prUrl) || wasStartInterrupted(prUrl);
+}
 
 /** A verdict posted since the last launch can start another review before the retry gap. */
 export function canLaunchReview(
@@ -195,7 +204,7 @@ async function startQueuedReviews({
                 isReRequested ||
                 pullRequest.isAwaitingViewerReview ||
                 !autoStartState.triedUrls.has(pullRequest.url) ||
-                (autoStartState.launches.has(pullRequest.url) &&
+                (isRetryableStart(pullRequest.url) &&
                     canLaunchReview(autoStartState.launches.get(pullRequest.url)))
             );
         });
@@ -383,10 +392,10 @@ async function autoStartReview({
                             milliseconds: true,
                         }).milliseconds));
         const verdictAt = isRestart ? review.lastUpdatedAt : undefined;
-        /** A start launched here that failed leaves the review aborted, or records none. */
+        /** A start that failed leaves the review aborted, or records none. */
         const isRetry =
             !isRestart &&
-            autoStartState.launches.has(pullRequest.url) &&
+            isRetryableStart(pullRequest.url) &&
             (!review || (!review.isPending && review.status === ManualReviewStatus.Aborted));
         /** Either queue can claim this PR while the other is reading its review. */
         if (

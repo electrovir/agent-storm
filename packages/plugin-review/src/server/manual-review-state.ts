@@ -214,6 +214,17 @@ export function isReviewRunning(prUrl: string) {
     return runningReviewUrls.has(prUrl);
 }
 
+/** The PR URL of every review whose unfinished start was settled to aborted. */
+const interruptedStartUrls = new Set<string>();
+
+/**
+ * Whether the review of the PR at `prUrl` is aborted because its start never finished, such as when
+ * Agent Storm restarted mid-start, rather than because the reviewer aborted it.
+ */
+export function wasStartInterrupted(prUrl: string) {
+    return interruptedStartUrls.has(prUrl);
+}
+
 /** Runs `run` as the only action on the review of the PR at `prUrl` until it settles. */
 export async function trackReviewRun<T>({
     prUrl,
@@ -391,6 +402,11 @@ async function settleAbandonedPendingEntries(entries: ReadonlyArray<ListedManual
                   }
                 : undefined;
         },
+    });
+    abandoned.forEach(({entry}) => {
+        if (entry.prUrl && entry.status === ManualReviewStatus.Started) {
+            interruptedStartUrls.add(entry.prUrl);
+        }
     });
     log.info(
         `Settled pending manual reviews that nothing runs anymore: ${abandoned

@@ -1,10 +1,24 @@
 import {ManualReviewStatus} from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {assert, waitUntil} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
-import {readManualReviewStateLookup} from './manual-review-state.js';
+import {dirname, join} from 'node:path';
+
+/** The data folder is read when the modules load, so it's set before they're imported. */
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-manual-review-state-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
+const {manualReviewStatePath} = await import('agent-storm-util');
+const {listenToManualReviewState, readManualReviewStateLookup, wasStartInterrupted} = await import(
+    './manual-review-state.js'
+);
 
 describe(readManualReviewStateLookup.name, () => {
     it('ignores reviews of a different PR on the same branch', async () => {
@@ -182,6 +196,57 @@ describe(readManualReviewStateLookup.name, () => {
                 recursive: true,
                 force: true,
             });
+        }
+    });
+});
+
+describe(wasStartInterrupted.name, () => {
+    it('only marks a start that never finished, not a review the reviewer aborted', async () => {
+        const startedUrl = 'https://github.com/owner/repo/pull/1';
+        const abortedUrl = 'https://github.com/owner/repo/pull/2';
+        const pendingEntry = {
+            isPending: true,
+            lastUpdatedAt: 123,
+            headSha: 'head',
+            folder: dataDir,
+        };
+        mkdirSync(dirname(manualReviewStatePath), {
+            recursive: true,
+        });
+        writeFileSync(
+            manualReviewStatePath,
+            JSON.stringify({
+                'owner/repo': {
+                    started: {
+                        ...pendingEntry,
+                        status: ManualReviewStatus.Started,
+                        prNumber: 1,
+                        prUrl: startedUrl,
+                    },
+                    aborted: {
+                        ...pendingEntry,
+                        status: ManualReviewStatus.Aborted,
+                        prNumber: 2,
+                        prUrl: abortedUrl,
+                    },
+                },
+            }),
+        );
+        const stopListening = listenToManualReviewState(() => {});
+        try {
+            await waitUntil.isTrue(() => wasStartInterrupted(startedUrl));
+            assert.deepEquals(
+                [
+                    wasStartInterrupted(startedUrl),
+                    wasStartInterrupted(abortedUrl),
+                ],
+                [
+                    true,
+                    false,
+                ],
+            );
+        } finally {
+            stopListening();
         }
     });
 });
