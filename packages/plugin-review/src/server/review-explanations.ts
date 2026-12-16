@@ -91,7 +91,7 @@ export function isWritingReviewExplanations(folder: string) {
 }
 
 /**
- * Has the folder's AI Review thread replace the explanation of each file the PR changes, and
+ * Has the folder's AI Review thread replace the explanation of each file left for review, and
  * resolves once it's done. Never throws: a review without explanations is still usable.
  */
 export async function writeReviewExplanations({
@@ -124,10 +124,12 @@ export async function writeReviewExplanations({
             origin: ThreadOrigin.Review,
             prUrl,
             text: [
-                `Explain each file ${prUrl} changes, for a reviewer about to read it in this checkout.`,
-                `List the changed files with \`gh pr diff ${prUrl} --name-only\`, and read the diff and the code around it.`,
-                'For each file, say in plain words what the change does there and why the PR needs it, and point out anything a reviewer should look at closely.',
-                'Keep each explanation short plain text, no Markdown. Separate paragraphs with a blank line.',
+                `Explain each file of ${prUrl} left for review in this checkout, for a reviewer about to read it.`,
+                `First read the PR's title and description with \`gh pr view ${prUrl} --json title,body\`: every explanation is written in that context.`,
+                "The files left for review are this checkout's uncommitted changes. List them with `git status --porcelain --untracked-files=all`, and read each one's change (`git diff HEAD -- <path>`, or the whole file when it is untracked) and enough of the code around it to say what it does.",
+                "Each explanation is exactly three lines separated by blank lines, `Why: `, `What: `, and `Context: `, each a single terse clause of at most 12 words: why this file changed, what the change is, and which part of the PR's goal it serves.",
+                'Write like a commit title, not prose: no lists of every edit, no restating names the diff shows, no "this file", nothing true of every file in the PR. Plain text, no Markdown.',
+                "Explain, never judge: no bugs, risks, or suggestions, since finding those is the reviewer's job.",
                 `Write them to ${explanationsPath} as one JSON object, keyed by each file's repo-relative path (the new path for a renamed file), with the explanation as each value.`,
                 'Change nothing else: no code edits, commits, or GitHub comments.',
             ].join(' '),
