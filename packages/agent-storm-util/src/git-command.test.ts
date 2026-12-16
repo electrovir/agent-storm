@@ -5,7 +5,7 @@ import {awaitedForEach} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, sep} from 'node:path';
 import {
     gitTimeout,
     packGraphqlParts,
@@ -15,6 +15,10 @@ import {
     readOnlyGitEnv,
 } from './git-command.js';
 import {runCommand} from './run-command.js';
+
+function toGitPath(path: string) {
+    return path.split(sep).join('/');
+}
 
 describe(readGitWorktrees.name, () => {
     it('preserves linked checkout paths and their initialization status', async () => {
@@ -43,9 +47,16 @@ describe(readGitWorktrees.name, () => {
                 writeFile(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n'),
                 writeFile(join(linkedGitDir, 'HEAD'), 'ref: refs/heads/feature\n'),
                 writeFile(join(linkedGitDir, 'commondir'), '../..\n'),
-                writeFile(join(linkedGitDir, 'gitdir'), join(linkedCheckout, '.git') + '\n'),
+                /** Git writes these with forward slashes on Windows too. */
+                writeFile(
+                    join(linkedGitDir, 'gitdir'),
+                    toGitPath(join(linkedCheckout, '.git')) + '\n',
+                ),
                 writeFile(join(linkedGitDir, 'locked'), 'initializing\n'),
-                writeFile(join(linkedCheckout, '.git'), 'gitdir: ' + linkedGitDir + '\n'),
+                writeFile(
+                    join(linkedCheckout, '.git'),
+                    'gitdir: ' + toGitPath(linkedGitDir) + '\n',
+                ),
             ]);
             assert.deepEquals(await readGitWorktrees(mainCheckout), [
                 {

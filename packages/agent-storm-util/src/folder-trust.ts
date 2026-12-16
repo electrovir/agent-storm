@@ -68,11 +68,14 @@ export function findTrustingFolder({
         if (nearest != undefined && trustedFolder.length <= nearest.length) {
             return nearest;
         }
-        return trustedFolder === normalizedFolder ||
-            doesPathContain({
-                potentialParentPath: trustedFolder,
-                potentialChildPath: normalizedFolder,
-            })
+        /** Compares the way the OS does: case-insensitively on Windows, with either separator. */
+        return doesPathContain({
+            potentialParentPath: trustedFolder,
+            potentialChildPath: normalizedFolder,
+            options: {
+                allowSelf: true,
+            },
+        })
             ? trustedFolder
             : nearest;
     }, undefined);
