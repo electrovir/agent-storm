@@ -29,7 +29,7 @@ import {
 import {type buildApi, type Thread} from '../../build-api.js';
 import {labelArchiveDay} from '../../util/archive-day-label.js';
 import {buildClient} from '../../util/build-client.js';
-import {splitSearchMatches, splitSearchTerms} from '../../util/search-highlight.js';
+import {renderHighlighted, splitSearchTerms} from '../../util/search-highlight.js';
 import {findPathName} from '../../util/thread-timeline.js';
 import {VirAiChatTimeline} from './vir-ai-chat-timeline.element.js';
 
@@ -41,19 +41,6 @@ type ArchivedThreadEntry = PluginCallResponse<
 const searchDelay = {
     milliseconds: 250,
 } as const satisfies AnyDuration;
-
-function renderHighlighted(text: string, searchTerms: ReadonlyArray<string>) {
-    return splitSearchMatches({
-        text,
-        searchTerms,
-    }).map(({text: runText, isMatch}) => {
-        return isMatch
-            ? html`
-                  <mark>${runText}</mark>
-              `
-            : runText;
-    });
-}
 
 /**
  * The Build sidebar's archived threads, most recently archived first, with a search over their
@@ -466,10 +453,10 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
                                             })}
                                         >
                                             <span class="title">
-                                                ${renderHighlighted(
-                                                    entry.thread.title || 'New thread',
+                                                ${renderHighlighted({
+                                                    text: entry.thread.title || 'New thread',
                                                     searchTerms,
-                                                )}
+                                                })}
                                             </span>
                                             <span class="details">
                                                 <span>
