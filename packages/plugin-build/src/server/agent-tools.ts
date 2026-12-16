@@ -461,7 +461,7 @@ const ultracodeSchema = {
 /** What both providers show their agent about Agent Storm's tools as a whole. */
 export const agentToolInstructions = [
     'Agent Storm is the app running this chat. These tools act on its chat threads, this one included, and on the folders in its sidebar.',
-    "Before changing files, find this thread's folder with list_folders. In a plain checkout (isWorktreeRoot false and no parentRepoPath), change files right there, and use move_to_worktree only when the user asks for a worktree, which makes none unless Agent Storm's settings allow worktrees of plain checkouts. In a worktree root (isWorktreeRoot true), call move_to_worktree first. To start work in a new worktree from any folder, call move_to_worktree once and follow what it returns: a fresh thread, one whose first message asked for this work, moves out of a checkout or worktree root, or stays in the worktree it is already in along with everything it changed there, while a thread that talked about or did anything else first stays put and a new thread does the work in a new worktree. A thread in a worktree never leaves it: work for an existing worktree goes to an AI Chat tab in the thread that works there, from create_thread with parentThreadId set to that thread, or to a new thread from create_thread with repoPath set to that worktree's folder when no thread works there. Separate work goes to a new thread from create_thread, which follows the same rule as this thread: from a plain checkout, leave isInWorktree unset so the new thread works in that checkout, unless the user asks for a worktree and Agent Storm's settings allow worktrees of plain checkouts; from a worktree root or one of its worktrees, set isInWorktree. Make worktrees only with move_to_worktree or create_thread, never with `git worktree add`, and change files only inside this thread's folder: the user finds a thread's changes through its folder.",
+    "Before changing files, find this thread's folder with list_folders. In a plain checkout (isWorktreeRoot false and no parentRepoPath), change files right there, and use move_to_worktree only when the user asks for a worktree, which makes none unless Agent Storm's settings allow worktrees of plain checkouts. In a worktree root (isWorktreeRoot true), call move_to_worktree first. To start work in a new worktree from any folder, call move_to_worktree once and follow what it returns: a fresh thread, one whose first message asked for this work, moves out of a checkout or worktree root, or stays in the worktree it is already in along with everything it changed there, while a thread that talked about or did anything else first stays put and a new thread does the work in a new worktree. Do a helper task for this thread's own work, such as reading or reviewing part of it, in your own subagents, never in a new thread, and in an AI Chat tab from create_thread with parentThreadId set to this thread only when you have no subagents. A thread in a worktree never leaves it: work for an existing worktree goes to an AI Chat tab in the thread that works there, from create_thread with parentThreadId set to that thread, or to a new thread from create_thread with repoPath set to that worktree's folder when no thread works there. Separate work goes to a new thread from create_thread, which follows the same rule as this thread: from a plain checkout, leave isInWorktree unset so the new thread works in that checkout, unless the user asks for a worktree and Agent Storm's settings allow worktrees of plain checkouts; from a worktree root or one of its worktrees, set isInWorktree. Make worktrees only with move_to_worktree or create_thread, never with `git worktree add`, and change files only inside this thread's folder: the user finds a thread's changes through its folder.",
     "A failed call to one of these tools doesn't mean they're unavailable: an error that says to retry, such as a hook error after Agent Storm reconnects, means call the same tool again. If a call keeps failing, tell the user and stop rather than doing its job some other way.",
     "Once this thread's main task is clear, and again if it changes, call set_thread_keywords with words the user might search for to find this thread after it's archived: the product areas, components, tickets, and problems the work is about, beyond the words already in its title.",
     "When this thread's first message refers to work described elsewhere instead of stating it, such as in a linked Slack thread, ticket, or document, call rename_thread with a 1 to 4 word title for the whole task as soon as you have read that description.",
@@ -1058,7 +1058,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 repoPath: {
                     type: 'string',
                     description:
-                        "The folder the thread works in, from list_folders: a checkout or one of its worktrees. Defaults to this thread's checkout.",
+                        "The folder the thread works in, from list_folders: a checkout or one of its worktrees. Defaults to this thread's checkout. This thread's own worktree starts the thread as an AI Chat tab in this thread's tabs, the same as parentThreadId set to this thread.",
                 },
                 parentThreadId: {
                     type: 'string',
@@ -1116,9 +1116,21 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     ...modelSettings,
                 });
             }
-            const parent = input.parentThreadId
+            /**
+             * A model that wants a helper for its own worktree's work tends to pass that worktree
+             * as `repoPath`, which would add a sidebar thread the user can't place. A thread there
+             * goes in this thread's tabs instead.
+             */
+            const parentThreadId =
+                input.parentThreadId ||
+                (!input.isInWorktree &&
+                caller.cwd !== caller.repoPath &&
+                input.repoPath === caller.cwd
+                    ? caller.id
+                    : undefined);
+            const parent = parentThreadId
                 ? await findSideChatParent({
-                      threadId: input.parentThreadId,
+                      threadId: parentThreadId,
                       context,
                   })
                 : undefined;
