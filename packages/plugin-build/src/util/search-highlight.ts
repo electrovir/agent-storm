@@ -1,10 +1,21 @@
-import {findSubstringIndexes} from '@augment-vir/common';
+import {escapeStringForRegExp, getOrSetFromMap} from '@augment-vir/common';
 import {html} from 'element-vir';
 
+const searchTermPattern = /\S+/g;
+
 /** The lowercase words of a search query, which must each match somewhere. */
-export function splitSearchTerms(searchQuery: string) {
-    return searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
+export function splitSearchTerms(searchQuery: string): string[] {
+    return searchQuery.toLowerCase().match(searchTermPattern) || [];
 }
+
+/**
+ * Reuses compiled RegExps across calls with the same term list, and the match loop below builds
+ * runs in one pass, so a long text isn't re-scanned or re-split per character.
+ */
+const patternsByTermList = new WeakMap<
+    ReadonlyArray<string>,
+    Readonly<{term: string; pattern: RegExp}>[]
+>();
 
 /**
  * Splits `text` into consecutive runs that are or aren't part of a match for one of `searchTerms`,
@@ -24,37 +35,77 @@ export function splitSearchMatches({
     text: string;
     searchTerms: ReadonlyArray<string>;
 }>) {
-    const matches = searchTerms.flatMap((term) => {
-        return findSubstringIndexes({
-            searchIn: text,
-            searchFor: term,
-            caseSensitive: false,
-            includeLength: true,
-        });
-    });
-    return text
-        .split('')
-        .reduce<Array<{text: string; isMatch: boolean}>>((runs, character, characterIndex) => {
-            const isMatch = matches.some(({index, length}) => {
-                return characterIndex >= index && characterIndex < index + length;
+    const runs: {
+        text: string;
+        isMatch: boolean;
+    }[] = [];
+    let runStart = 0;
+    let matchEnd = 0;
+
+    function appendRun(end: number, isMatch: boolean) {
+        if (runStart < end) {
+            runs.push({
+                text: text.slice(runStart, end),
+                isMatch,
             });
-            const lastRun = runs.at(-1);
-            return lastRun?.isMatch === isMatch
-                ? [
-                      ...runs.slice(0, -1),
-                      {
-                          text: lastRun.text + character,
-                          isMatch,
-                      },
-                  ]
-                : [
-                      ...runs,
-                      {
-                          text: character,
-                          isMatch,
-                      },
-                  ];
-        }, []);
+            runStart = end;
+        }
+    }
+
+    function appendGap(index: number) {
+        if (index > matchEnd) {
+            appendRun(matchEnd, true);
+            appendRun(index, false);
+        }
+    }
+
+    const matches: {index: number; length: number}[] | undefined =
+        searchTerms.length > 1 ? [] : undefined;
+    if (searchTerms.length && text) {
+        const patterns = getOrSetFromMap(patternsByTermList, searchTerms, () => []);
+        patterns.length = searchTerms.length;
+        searchTerms.forEach((term, termIndex) => {
+            if (!term) {
+                return;
+            }
+            const cached = patterns[termIndex];
+            const pattern =
+                cached?.term === term
+                    ? cached.pattern
+                    : new RegExp(escapeStringForRegExp(term), 'gi');
+            if (pattern !== cached?.pattern) {
+                patterns[termIndex] = {
+                    term,
+                    pattern,
+                };
+            }
+            pattern.lastIndex = 0;
+            for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+                if (matches) {
+                    matches.push({
+                        index: match.index,
+                        length: match[0].length,
+                    });
+                } else {
+                    appendGap(match.index);
+                    matchEnd = match.index + match[0].length;
+                }
+            }
+        });
+    }
+
+    if (matches) {
+        if (matches.length > 1) {
+            matches.sort((first, second) => first.index - second.index);
+        }
+        matches.forEach(({index, length}) => {
+            appendGap(index);
+            matchEnd = Math.max(matchEnd, index + length);
+        });
+    }
+    appendRun(matchEnd, true);
+    appendRun(text.length, false);
+    return runs;
 }
 
 /** Renders `text` with each run matching one of `searchTerms` wrapped in a `<mark>`. */
@@ -65,6 +116,9 @@ export function renderHighlighted({
     text: string;
     searchTerms: ReadonlyArray<string>;
 }>) {
+    if (!text || !searchTerms.length) {
+        return text;
+    }
     return splitSearchMatches({
         text,
         searchTerms,

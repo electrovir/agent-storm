@@ -5,8 +5,18 @@ import {
     KeyboardPlatform,
     type AppContext,
 } from '@agent-storm/core/frontend';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
-import {classMap, css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
+import {
+    classMap,
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    listen,
+    nothing,
+    onDomCreated,
+} from 'element-vir';
 import {ViraInput, ViraModal, viraThemeByKeys} from 'vira';
 import {type Thread} from '../../build-api.js';
 import {renderHighlighted, splitSearchTerms} from '../../util/search-highlight.js';
@@ -43,6 +53,11 @@ type QuickSearchHit = Readonly<{
     repo: ThreadRepo;
     thread: Readonly<Thread> | undefined;
 }>;
+
+const hitsByGroupList = new WeakMap<
+    ReadonlyArray<ThreadRepoGroup>,
+    ReadonlyArray<QuickSearchHit>
+>();
 
 /**
  * A search popup over the Build sidebar's folders and threads, opened by
@@ -144,19 +159,22 @@ export const VirBuildQuickSearchModal = defineAppElement<{
     render({inputs, state, updateState, dispatch, events, host}) {
         const searchTerms = splitSearchTerms(state.query);
         const folderInfo = inputs.context.folderData.value.folderInfo;
-        const hits = inputs.arrangeGroups(state.query).flatMap((group) => {
-            return [
-                {
-                    repo: group.repo,
-                    thread: undefined,
-                },
-                ...group.threads.map((thread) => {
-                    return {
-                        repo: group.repo,
-                        thread,
-                    };
-                }),
-            ];
+        const groups = inputs.arrangeGroups(state.query);
+        const hits = getOrSetFromMap(hitsByGroupList, groups, () => {
+            return groups.flatMap(({repo, threads}): QuickSearchHit[] => {
+                return [
+                    {
+                        repo,
+                        thread: undefined,
+                    },
+                    ...threads.map((thread) => {
+                        return {
+                            repo,
+                            thread,
+                        };
+                    }),
+                ];
+            });
         });
         const selectedIndex = Math.min(state.selectedIndex, hits.length - 1);
 
@@ -252,6 +270,12 @@ export const VirBuildQuickSearchModal = defineAppElement<{
                     ></${ViraInput}>
                     <ul class="results">
                         ${hits.map((hit, index) => {
+                            const title = hit.thread
+                                ? hit.thread.title || 'New thread'
+                                : hit.repo.name;
+                            const details = hit.thread
+                                ? describeThread(hit.thread, hit.repo)
+                                : hit.repo.path;
                             return html`
                                 <li>
                                     <button
@@ -274,22 +298,29 @@ export const VirBuildQuickSearchModal = defineAppElement<{
                                             open(hit);
                                         })}
                                     >
-                                        <span class="title">
-                                            ${renderHighlighted({
-                                                text: hit.thread
-                                                    ? hit.thread.title || 'New thread'
-                                                    : hit.repo.name,
-                                                searchTerms,
-                                            })}
-                                        </span>
-                                        <span class="details">
-                                            ${renderHighlighted({
-                                                text: hit.thread
-                                                    ? describeThread(hit.thread, hit.repo)
-                                                    : hit.repo.path,
-                                                searchTerms,
-                                            })}
-                                        </span>
+                                        ${guard(
+                                            [
+                                                state.query,
+                                                title,
+                                                details,
+                                            ],
+                                            () => {
+                                                return html`
+                                                    <span class="title">
+                                                        ${renderHighlighted({
+                                                            text: title,
+                                                            searchTerms,
+                                                        })}
+                                                    </span>
+                                                    <span class="details">
+                                                        ${renderHighlighted({
+                                                            text: details,
+                                                            searchTerms,
+                                                        })}
+                                                    </span>
+                                                `;
+                                            },
+                                        )}
                                     </button>
                                 </li>
                             `;

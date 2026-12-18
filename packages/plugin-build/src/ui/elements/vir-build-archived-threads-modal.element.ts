@@ -3,12 +3,13 @@ import {type PluginCallResponse} from '@agent-storm/common';
 import {defineAppElement, type AppContext} from '@agent-storm/core/frontend';
 import {extractErrorMessage} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
-import {createFullDateInUserTimezone, getNowInUserTimezone, type AnyDuration} from 'date-vir';
+import {getNowInUserTimezone, type AnyDuration} from 'date-vir';
 import {
     asyncProp,
     classMap,
     css,
     defineElementEvent,
+    guard,
     html,
     listen,
     nothing,
@@ -27,7 +28,7 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {type buildApi, type Thread} from '../../build-api.js';
-import {labelArchiveDay} from '../../util/archive-day-label.js';
+import {createArchiveDateFormatter} from '../../util/archive-day-label.js';
 import {buildClient} from '../../util/build-client.js';
 import {renderHighlighted, splitSearchTerms} from '../../util/search-highlight.js';
 import {findPathName} from '../../util/thread-timeline.js';
@@ -300,14 +301,9 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
     `,
     render({inputs, state, updateState, dispatch, events}) {
         const searchTerms = splitSearchTerms(state.searchQuery);
-        const now = getNowInUserTimezone();
-        const dayLabels = state.entries.map((entry) => {
-            return entry.thread.archivedAt == undefined
-                ? undefined
-                : labelArchiveDay({
-                      archivedAt: entry.thread.archivedAt,
-                      now,
-                  });
+        const formatArchiveDate = createArchiveDateFormatter(getNowInUserTimezone());
+        const archiveDates = state.entries.map(({thread: {archivedAt}}) => {
+            return archivedAt == undefined ? undefined : formatArchiveDate(archivedAt);
         });
         const folderInfo = inputs.context.folderData.value.folderInfo;
         const previewEntry = state.previewEntry;
@@ -432,9 +428,11 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
                         </div>
                         <ul class="results">
                             ${state.entries.map((entry, index) => {
-                                const dayLabel = dayLabels[index];
+                                const archiveDate = archiveDates[index];
+                                const dayLabel = archiveDate?.dayLabel;
+                                const title = entry.thread.title || 'New thread';
                                 return html`
-                                    ${dayLabel && dayLabel !== dayLabels[index - 1]
+                                    ${dayLabel && dayLabel !== archiveDates[index - 1]?.dayLabel
                                         ? html`
                                               <li class="day-divider">
                                                   <span>${dayLabel}</span>
@@ -453,27 +451,33 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
                                             })}
                                         >
                                             <span class="title">
-                                                ${renderHighlighted({
-                                                    text: entry.thread.title || 'New thread',
-                                                    searchTerms,
-                                                })}
+                                                ${guard(
+                                                    [
+                                                        state.searchQuery,
+                                                        title,
+                                                    ],
+                                                    () => {
+                                                        return renderHighlighted({
+                                                            text: title,
+                                                            searchTerms,
+                                                        });
+                                                    },
+                                                )}
                                             </span>
                                             <span class="details">
                                                 <span>
                                                     ${findFolderName(entry.thread.repoPath)}
                                                 </span>
-                                                ${entry.thread.archivedAt == undefined
-                                                    ? nothing
-                                                    : html`
+                                                ${archiveDate
+                                                    ? html`
                                                           <span>
                                                               archived
                                                               <${ViraRelativeTime.assign({
-                                                                  time: createFullDateInUserTimezone(
-                                                                      entry.thread.archivedAt,
-                                                                  ),
+                                                                  time: archiveDate.date,
                                                               })}></${ViraRelativeTime}>
                                                           </span>
-                                                      `}
+                                                      `
+                                                    : nothing}
                                                 ${entry.matchedKeywords.map((keyword) => {
                                                     return html`
                                                         <${ViraTag.assign({
