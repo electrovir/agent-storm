@@ -351,8 +351,8 @@ async function runTrustedReview<T>({
 /**
  * Starts, resets, or aborts the manual review of a PR, once its source and author are trusted.
  * `folder` is the PR's review folder, or the Build folder that has the PR checked out, whose review
- * runs in a copy so the folder itself is left alone. A started review runs the review init command
- * in its copy, then has an AI write the explanation of each file it changes.
+ * runs in a copy so the folder itself is left alone. Start runs the review init command in its
+ * copy. Both start and reset regenerate AI explanations for the files left to review.
  */
 export async function runManualReview({
     action,
@@ -367,7 +367,7 @@ export async function runManualReview({
         ...params,
         async run({runInWorker, entry, originFolder, prUrl}) {
             const reviewFolder = entry?.folder || toReviewFolder(params);
-            const actions: Readonly<Record<ManualReviewAction, () => Promise<unknown>>> = {
+            const actions = {
                 async [ManualReviewAction.Start]() {
                     const copyPath = await runInWorker({
                         /** Without a checkout of the PR's repo, the review copy comes from a clone. */
@@ -401,11 +401,7 @@ export async function runManualReview({
                         repoName: params.repoName,
                         folder: copyFolder,
                     });
-                    /** Runs past the start, so the review's other actions aren't held up by it. */
-                    void writeReviewExplanations({
-                        folder: copyFolder,
-                        prUrl,
-                    });
+                    return copyFolder;
                 },
                 async [ManualReviewAction.Reset]() {
                     await runInWorker({
@@ -414,6 +410,7 @@ export async function runManualReview({
                             method: ManualReviewWorkerMethod.Reset,
                         },
                     });
+                    return reviewFolder;
                 },
                 async [ManualReviewAction.Abort]() {
                     await runInWorker({
@@ -422,9 +419,17 @@ export async function runManualReview({
                             method: ManualReviewWorkerMethod.Abort,
                         },
                     });
+                    return undefined;
                 },
-            };
-            await actions[action]();
+            } satisfies Record<ManualReviewAction, () => Promise<string | undefined>>;
+            const folder = await actions[action]();
+            if (folder) {
+                /** Run in the background so the review's other actions aren't held up. */
+                void writeReviewExplanations({
+                    folder,
+                    prUrl,
+                });
+            }
         },
     });
 }
