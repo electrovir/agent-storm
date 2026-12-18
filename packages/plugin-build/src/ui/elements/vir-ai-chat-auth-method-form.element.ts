@@ -15,7 +15,6 @@ import {
     type ViraThemeColorName,
 } from 'vira';
 import {
-    AuthBilling,
     authMethodKinds,
     AuthScope,
     authScopeLabels,
@@ -24,6 +23,7 @@ import {
     type AuthMethod,
     type AuthMethodKind,
 } from '../../build-api.js';
+import {canFallBackTo} from '../../util/auth-default-settings.js';
 import {buildClient} from '../../util/build-client.js';
 
 /** How each auth method color shows. */
@@ -163,14 +163,14 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
     customProviderId: string | undefined;
     /** Set to edit this method instead of adding one. */
     authMethod: Readonly<AuthMethod> | undefined;
-    /** Every saved method, for picking a plan login's fallback. */
+    /** Every saved method, for picking a fallback. */
     authMethods: ReadonlyArray<AuthMethod>;
     /** Shows Cancel, which fires `cancel`. A running sign-in has its own Cancel either way. */
     isCancelable: boolean;
 }>()({
     tagName: 'vir-ai-chat-auth-method-form',
     events: {
-        saved: defineElementEvent<AuthMethod>(),
+        saved: defineElementEvent<string>(),
         cancel: defineElementEvent<void>(),
     },
     state() {
@@ -297,16 +297,20 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
         const isBusy = state.isSaving || !!state.signIn;
         const isOneProvider =
             new Set(inputs.kinds.map((option) => authMethodKinds[option].provider)).size < 2;
-        const fallbackOptions =
-            kindDetails?.billing === AuthBilling.ClaudePlan
-                ? inputs.authMethods.filter((authMethod) => {
-                      return (
-                          authMethodKinds[authMethod.kind].provider === kindDetails.provider &&
-                          authMethod.id !== inputs.authMethod?.id
-                      );
-                  })
-                : [];
-        /** A fallback deleted since is no fallback. */
+        const fallbackOptions = kind
+            ? inputs.authMethods.filter((fallback) => {
+                  return canFallBackTo({
+                      authMethod: {
+                          id: inputs.authMethod?.id,
+                          kind,
+                          customProviderId:
+                              inputs.authMethod?.customProviderId || inputs.customProviderId,
+                          allowsRestrictedData: state.allowsRestrictedData,
+                      },
+                      fallback,
+                  });
+              })
+            : [];
         const fallbackAuthMethodId = fallbackOptions.find(
             ({id}) => id === state.fallbackAuthMethodId,
         )?.id;
@@ -335,27 +339,12 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                         isDisabled: state.isDisabled,
                         allowsRestrictedData: state.allowsRestrictedData,
                     });
-                    const hasNewLogin = !!state.signIn || !!secret;
-                    /** The server dropped the sign-in once it saved the token. */
                     updateState({
                         signIn: undefined,
                     });
                     dispatch(
                         new events.saved({
-                            detail: {
-                                ...inputs.authMethod,
-                                name: state.name.trim(),
-                                color: state.color,
-                                fallbackAuthMethodId,
-                                scopes: [
-                                    ...state.scopes,
-                                ],
-                                isDisabled: state.isDisabled,
-                                allowsRestrictedData: state.allowsRestrictedData,
-                                isLoginRefused: hasNewLogin
-                                    ? undefined
-                                    : inputs.authMethod.isLoginRefused,
-                            },
+                            detail: inputs.authMethod.id,
                         }),
                     );
                 } else {
@@ -388,7 +377,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                     });
                     dispatch(
                         new events.saved({
-                            detail: authMethod,
+                            detail: authMethod.id,
                         }),
                     );
                 }
@@ -664,7 +653,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             ${fallbackOptions.length
                 ? html`
                       <${ViraDropdown.assign({
-                          label: 'When this plan hits its limit, switch to',
+                          label: 'When this method hits its limit, switch to',
                           options: [
                               {
                                   value: '',

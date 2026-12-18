@@ -172,6 +172,45 @@ export function findAuthCandidate<Match>({
     return undefined;
 }
 
+type FallbackMethod = SelectFrom<
+    AuthMethod,
+    {
+        id: true;
+        kind: true;
+        customProviderId: true;
+        allowsRestrictedData: true;
+    }
+>;
+
+/**
+ * Whether `fallback` can stand in for `authMethod`: a different method of the same provider and
+ * custom provider, and never a method that disallows restricted data in place of one that allows
+ * it. `authMethod.id` is `undefined` for a method that isn't saved yet.
+ */
+export function canFallBackTo({
+    authMethod,
+    fallback,
+}: Readonly<{
+    authMethod: Readonly<Omit<FallbackMethod, 'id'> & {id: string | undefined}>;
+    fallback: Readonly<FallbackMethod>;
+}>) {
+    return (
+        authMethod.id !== fallback.id &&
+        authMethodKinds[authMethod.kind].provider === authMethodKinds[fallback.kind].provider &&
+        (authMethod.customProviderId || undefined) === (fallback.customProviderId || undefined) &&
+        (!authMethod.allowsRestrictedData || !!fallback.allowsRestrictedData)
+    );
+}
+
+type LoginMethod = FallbackMethod &
+    SelectFrom<
+        AuthMethod,
+        {
+            fallbackAuthMethodId: true;
+            planLimitResetsAt: true;
+        }
+    >;
+
 /** The plan login reached its plan limit, which hasn't reset yet. */
 export function isPlanSpent({
     planLimitResetsAt,
@@ -184,11 +223,7 @@ export function isPlanSpent({
  * what a thread picking `authMethod` logs in with. The chain's last method when every one is, since
  * a spent plan can still bill extra usage. The return type is written out because this recurses.
  */
-export function skipSpentPlans<
-    const Method extends Readonly<
-        SelectFrom<AuthMethod, {id: true; fallbackAuthMethodId: true; planLimitResetsAt: true}>
-    >,
->({
+export function skipSpentPlans<const Method extends Readonly<LoginMethod>>({
     authMethod,
     authMethods,
     visitedIds = [],
@@ -209,7 +244,12 @@ export function skipSpentPlans<
         'get' in authMethods
             ? authMethods.get(fallbackAuthMethodId)
             : authMethods.find(({id}) => id === fallbackAuthMethodId);
-    return fallback && fallback.id !== authMethod.id && !visitedIds.includes(fallback.id)
+    return fallback &&
+        canFallBackTo({
+            authMethod,
+            fallback,
+        }) &&
+        !visitedIds.includes(fallback.id)
         ? skipSpentPlans({
               authMethod: fallback,
               authMethods,
@@ -225,11 +265,7 @@ export function skipSpentPlans<
  * The saved method a thread with `candidateIds` logs in with, past any spent plans. The first saved
  * method when no candidate matches, and undefined only when the provider has none.
  */
-export function findLoginAuthMethod<
-    const Method extends Readonly<
-        SelectFrom<AuthMethod, {id: true; fallbackAuthMethodId: true; planLimitResetsAt: true}>
-    >,
->({
+export function findLoginAuthMethod<const Method extends Readonly<LoginMethod>>({
     candidateIds,
     authMethods,
 }: Readonly<{

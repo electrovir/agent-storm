@@ -64,6 +64,7 @@ describe(skipSpentPlans.name, () => {
         ].map((authMethod) => {
             return {
                 ...authMethod,
+                kind: AuthMethodKind.ClaudePlan,
                 planLimitResetsAt: spentIds.includes(authMethod.id)
                     ? Date.now() +
                       convertDuration(
@@ -234,6 +235,7 @@ describe(findLoginAuthMethod.name, () => {
     const authMethods = [
         {
             id: 'team',
+            kind: AuthMethodKind.CodexPlan,
             fallbackAuthMethodId: 'backup',
             planLimitResetsAt:
                 Date.now() +
@@ -248,6 +250,7 @@ describe(findLoginAuthMethod.name, () => {
         },
         {
             id: 'backup',
+            kind: AuthMethodKind.CodexApiKey,
             fallbackAuthMethodId: undefined,
             planLimitResetsAt: undefined,
         },
@@ -284,6 +287,34 @@ describe(findLoginAuthMethod.name, () => {
             ],
         );
     });
+    it('stops at a restricted method even if an older saved chain points outside it', () => {
+        const restricted = {
+            id: 'restricted',
+            kind: AuthMethodKind.CodexPlan,
+            allowsRestrictedData: true,
+            fallbackAuthMethodId: 'backup',
+            planLimitResetsAt: Number.MAX_SAFE_INTEGER,
+        };
+        assert.strictEquals(
+            findLoginAuthMethod({
+                candidateIds: [
+                    'first',
+                ],
+                authMethods: [
+                    {
+                        ...restricted,
+                        id: 'first',
+                        allowsRestrictedData: false,
+                        fallbackAuthMethodId: restricted.id,
+                    },
+                    restricted,
+                    ...authMethods,
+                ],
+            })?.id,
+            restricted.id,
+        );
+    });
+
     it('stays on a spent plan whose fallback is disabled', () => {
         assert.strictEquals(
             findLoginAuthMethod({

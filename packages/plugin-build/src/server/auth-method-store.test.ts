@@ -1,10 +1,11 @@
 import {assert} from '@augment-vir/assert';
-import {describe, it} from '@augment-vir/test';
+import {assertWrapTestContext, describe, it, TestEnv} from '@augment-vir/test';
 import {convertDuration} from 'date-vir';
 import {mkdtemp, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AuthMethodKind, AuthScope} from '../build-api.js';
+import {findLoginAuthMethod} from '../util/auth-default-settings.js';
 import {openAuthMethodStore} from './auth-method-store.js';
 
 describe(openAuthMethodStore.name, () => {
@@ -154,7 +155,88 @@ describe(openAuthMethodStore.name, () => {
         }
     });
 
-    it('falls back only to another Claude login and forgets a deleted fallback', async () => {
+    it('keeps fallbacks within the provider and removes them when permission is revoked', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
+        try {
+            const store = openAuthMethodStore(dir);
+            const key = await store.add({
+                name: 'Backup',
+                kind: AuthMethodKind.CodexApiKey,
+                secret: 'backup',
+                allowsRestrictedData: true,
+            });
+            const plan = {
+                name: 'Team',
+                kind: AuthMethodKind.CodexPlan,
+                secret: 'team',
+                allowsRestrictedData: true,
+                fallbackAuthMethodId: key.id,
+            };
+            const saved = await store.add(plan);
+            await store.update({
+                id: key.id,
+                name: 'Work',
+                secret: undefined,
+                allowsRestrictedData: false,
+            });
+            assert.isUndefined((await store.findWithSecret(saved.id))?.fallbackAuthMethodId);
+            await assert.throws(store.add(plan), {
+                matchMessage: 'Pick a different',
+            });
+            await assert.throws(
+                store.update({
+                    ...plan,
+                    id: saved.id,
+                }),
+                {
+                    matchMessage: 'Pick a different',
+                },
+            );
+            await store.update({
+                ...plan,
+                id: saved.id,
+                allowsRestrictedData: false,
+                name: 'Zebra',
+            });
+            assert.deepEquals(
+                (await store.list()).map(({id}) => id),
+                [
+                    key.id,
+                    saved.id,
+                ],
+            );
+            const custom = {
+                kind: AuthMethodKind.CustomApiKey,
+                customProviderId: 'first',
+                name: 'Custom',
+                secret: 'custom',
+            };
+            const fallback = await store.add(custom);
+            await store.add({
+                ...custom,
+                name: 'Other',
+                secret: 'other',
+                fallbackAuthMethodId: fallback.id,
+            });
+            await assert.throws(
+                store.add({
+                    ...custom,
+                    customProviderId: 'second',
+                    fallbackAuthMethodId: fallback.id,
+                }),
+                {
+                    matchMessage: 'Pick a different',
+                },
+            );
+        } finally {
+            await rm(dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('rejects a different provider and forgets a deleted fallback', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
         try {
             const store = openAuthMethodStore(dir);
@@ -294,6 +376,72 @@ describe(openAuthMethodStore.name, () => {
                         undefined,
                         undefined,
                     ],
+                ],
+            );
+        } finally {
+            await rm(dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('keeps chats on the fallback until the reported reset even after a restart', async (context) => {
+        const {mock} = assertWrapTestContext(context, TestEnv.Node);
+        mock.timers.enable({
+            apis: [
+                'Date',
+            ],
+            now: Date.UTC(2026, 11, 18, 7),
+        });
+        const dir = await mkdtemp(join(tmpdir(), 'auth-method-store-test-'));
+        try {
+            const store = openAuthMethodStore(dir);
+            const backup = await store.add({
+                name: 'Backup',
+                kind: AuthMethodKind.CodexPlan,
+                secret: 'fixture-backup-plan',
+            });
+            const secret = 'fixture-main-plan';
+            const {id} = await store.add({
+                name: 'Main',
+                kind: AuthMethodKind.CodexPlan,
+                secret,
+                fallbackAuthMethodId: backup.id,
+            });
+            const authMethod = {
+                id,
+                secret,
+            };
+            const resetsAt = Date.UTC(2026, 11, 22, 10, 35, 33);
+            await store.setPlanLimitResetsAt({
+                authMethod,
+                resetsAt,
+            });
+            await store.setPlanLimitResetsAt({
+                authMethod,
+                resetsAt: Date.UTC(2026, 11, 18, 8),
+                isEstimate: true,
+            });
+
+            const authMethods = await openAuthMethodStore(dir).listWithSecrets();
+            function loginAt(time: number) {
+                mock.timers.setTime(time);
+                return findLoginAuthMethod({
+                    candidateIds: [
+                        id,
+                    ],
+                    authMethods,
+                })?.id;
+            }
+            assert.deepEquals(
+                [
+                    loginAt(resetsAt - 1),
+                    loginAt(resetsAt),
+                ],
+                [
+                    backup.id,
+                    id,
                 ],
             );
         } finally {
