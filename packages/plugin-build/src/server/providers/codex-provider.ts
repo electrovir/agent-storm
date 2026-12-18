@@ -1,6 +1,13 @@
 // cspell:word cwds
-import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
-import {awaitedForEach, removeDuplicates, wrapInTry} from '@augment-vir/common';
+import {parseCodexRateLimits} from '@agent-storm/plugin-usage/src/server/codex-plan-limits.js';
+import {UsageAuthMethod, type PlanLimitWindow} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {check} from '@augment-vir/assert';
+import {
+    awaitedForEach,
+    getObjectTypedValues,
+    removeDuplicates,
+    wrapInTry,
+} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {sep} from 'node:path';
 import {
@@ -9,6 +16,7 @@ import {
     defineShape,
     nullableShape,
     optionalShape,
+    recordShape,
     unknownShape,
 } from 'object-shape-tester';
 import {
@@ -85,6 +93,9 @@ const turnNotificationShape = defineShape({
             nullableShape(
                 defineShape({
                     message: '',
+                    codexErrorInfo: optionalShape(unknownShape(), {
+                        alsoUndefined: true,
+                    }),
                 }),
             ),
             {
@@ -103,18 +114,40 @@ const accountResponseShape = defineShape({
     ),
 });
 
-const rateLimitWindowShape = nullableShape(
-    defineShape({
-        usedPercent: 0,
-    }),
-);
-
-const rateLimitsNotificationShape = defineShape({
-    rateLimits: {
-        primary: rateLimitWindowShape,
-        secondary: rateLimitWindowShape,
+const codexHttpErrorShape = recordShape({
+    keys: '',
+    values: {
+        httpStatusCode: nullableShape(0),
     },
 });
+
+const codexLimitErrorNames = [
+    'usageLimitExceeded',
+    'rateLimitExceeded',
+    'apiKeySpendLimitExceeded',
+    'projectSpendLimitExceeded',
+    'organizationSpendLimitExceeded',
+];
+
+export function isCodexLimitError(info: unknown) {
+    return (
+        check.isIn(info, codexLimitErrorNames) ||
+        (checkValidShape(info, codexHttpErrorShape) &&
+            getObjectTypedValues(info).some((detail) => detail.httpStatusCode === 429))
+    );
+}
+
+export function findSpentCodexWindow(windows: ReadonlyArray<PlanLimitWindow>) {
+    return windows
+        .filter(({usedPercent}) => usedPercent >= 100)
+        .toSorted((first, second) => (second.resetsAt ?? 0) - (first.resetsAt ?? 0))[0];
+}
+
+export function readSpentCodexWindow(params: unknown) {
+    return wrapInTry(() => findSpentCodexWindow(parseCodexRateLimits(params).windows), {
+        fallbackValue: undefined,
+    });
+}
 
 /** The turn an item or delta notification belongs to. */
 const turnIdParamsShape = defineShape({
@@ -608,7 +641,7 @@ export const codexProvider: ProviderAdapter = {
             /** Codex is signed in with a ChatGPT plan, which pays for its tokens. */
             isPlanLogin: boolean;
             /** One of the plan's windows is used up, so what Codex still spends isn't covered. */
-            isPlanLimitReached: boolean;
+            spentWindow: ReturnType<typeof readSpentCodexWindow>;
             /**
              * Token usage Codex sent while the session was still reading its model and login,
              * recorded once it has them.
@@ -629,7 +662,7 @@ export const codexProvider: ProviderAdapter = {
             startedModel: '',
             turnModel: '',
             isPlanLogin: false,
-            isPlanLimitReached: false,
+            spentWindow: undefined,
             earlyUsageParams: [],
         };
         const notificationHandlers: Readonly<
@@ -661,6 +694,21 @@ export const codexProvider: ProviderAdapter = {
                 } else {
                     await sink.setStatus(ThreadStatus.Idle);
                 }
+                const didFinishReply = params.turn.status === 'completed';
+                const resetsAt = state.spentWindow?.resetsAt;
+                if (
+                    (params.turn.status === 'failed' &&
+                        isCodexLimitError(params.turn.error?.codexErrorInfo)) ||
+                    (didFinishReply &&
+                        state.isPlanLogin &&
+                        state.spentWindow &&
+                        (resetsAt == undefined || resetsAt > Date.now()))
+                ) {
+                    sink.reportPlanLimitReached({
+                        resetsAt: resetsAt && resetsAt > Date.now() ? resetsAt : undefined,
+                        didFinishReply,
+                    });
+                }
             },
             async 'thread/tokenUsage/updated'(params) {
                 /**
@@ -678,12 +726,7 @@ export const codexProvider: ProviderAdapter = {
                 await recordTokenUsage(params);
             },
             'account/rateLimits/updated'(params) {
-                if (checkValidShape(params, rateLimitsNotificationShape)) {
-                    state.isPlanLimitReached = [
-                        params.rateLimits.primary,
-                        params.rateLimits.secondary,
-                    ].some((window) => (window?.usedPercent ?? 0) >= 100);
-                }
+                state.spentWindow = readSpentCodexWindow(params);
                 sink.reportRateLimitsChanged();
             },
             'item/agentMessage/delta': appendDelta,
@@ -916,7 +959,7 @@ export const codexProvider: ProviderAdapter = {
             if (usage) {
                 await sink.recordUsage({
                     ...usage,
-                    isPlanCovered: state.isPlanLogin && !state.isPlanLimitReached,
+                    isPlanCovered: state.isPlanLogin && !state.spentWindow,
                     authMethod: state.isPlanLogin ? UsageAuthMethod.Plan : UsageAuthMethod.ApiKey,
                 });
             }

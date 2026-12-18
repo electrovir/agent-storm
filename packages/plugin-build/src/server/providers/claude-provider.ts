@@ -823,7 +823,6 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     commands,
                     {skills},
                     origins,
-                    hiddenRepoSkills,
                 ] = await Promise.all([
                     claudeQuery.supportedCommands(),
                     claudeQuery.reloadSkills(),
@@ -833,16 +832,10 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         home: homedir(),
                         agentStormSkillsDir,
                     }),
-                    findHiddenRepoSkills({
-                        cwd,
-                        configDir: findClaudeConfigDir(),
-                        home: homedir(),
-                    }),
                 ]);
                 return classifyClaudeCommands({
                     commands,
                     skills,
-                    hiddenRepoSkillNames: hiddenRepoSkills.map(({name}) => name),
                     origins,
                 });
             } finally {
@@ -1397,7 +1390,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 } else if (message.type === 'assistant') {
                     if (message.error === 'authentication_failed') {
                         state.hasAuthFailed = true;
-                    } else if (message.error === 'rate_limit' && state.isPlanLogin) {
+                    } else if (message.error === 'rate_limit') {
                         state.isPlanLimitReached = true;
                     }
                     /** Claude Code sends a failed request's error as an assistant message. */
@@ -1448,7 +1441,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                                 state.planLimitResetsAt == undefined
                                     ? undefined
                                     : state.planLimitResetsAt * 1000,
-                            isOnExtraUsage: !state.isPlanLimitReached,
+                            didFinishReply: !state.isPlanLimitReached,
                         });
                         state.isPlanLimitReached = false;
                     }

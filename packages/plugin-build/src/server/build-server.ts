@@ -94,6 +94,7 @@ import {
     usageProviders,
 } from '../build-api.js';
 import {
+    canFallBackTo,
     filterUsableAuthMethods,
     findLoginAuthMethod,
     isBackgroundAuthPicked,
@@ -147,7 +148,11 @@ import {readPathEntries} from './path-entries.js';
 import {assertPluginLaunchOwner, type PluginLaunch} from './plugin-launch.js';
 import {createAntigravityProvider} from './providers/antigravity-provider.js';
 import {createClaudeProvider} from './providers/claude-provider.js';
-import {codexCustomProvider, codexProvider} from './providers/codex-provider.js';
+import {
+    codexCustomProvider,
+    codexProvider,
+    findSpentCodexWindow,
+} from './providers/codex-provider.js';
 import {customProviderUrlEnvName} from './providers/codex-rpc.js';
 import {
     filterStringEnv,
@@ -351,9 +356,12 @@ export default definePluginServer({
                 }
             },
         });
-        (await store.listThreadOwners()).forEach((ownerUserId, threadId) => {
-            threadOwners.set(threadId, ownerUserId);
-        });
+        async function refreshThreadOwners() {
+            (await store.listThreadOwners()).forEach(({id, ownerUserId}) => {
+                threadOwners.set(id, ownerUserId || undefined);
+            });
+        }
+        await refreshThreadOwners();
         store.removePluginLaunchEnv().catch((error: unknown) => {
             log.warning(
                 `Removing plugin variables saved with threads failed: ${extractErrorMessage(error)}`,
@@ -362,11 +370,7 @@ export default definePluginServer({
         const stopFirstAdminListener = host.listenToFirstAdmin((adminUserId) => {
             store
                 .adoptOwnerlessThreads(adminUserId)
-                .then(async () => {
-                    (await store.listThreadOwners()).forEach((ownerUserId, threadId) => {
-                        threadOwners.set(threadId, ownerUserId);
-                    });
-                })
+                .then(refreshThreadOwners)
                 .catch((error: unknown) => {
                     log.warning(
                         `Giving the admin the threads from before accounts existed failed: ${extractErrorMessage(error)}`,
@@ -665,6 +669,33 @@ export default definePluginServer({
          */
         const planLoginReadTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+        async function savePlanLimit(
+            authMethod: Readonly<StoredAuthMethod>,
+            resetsAt: number | undefined,
+        ) {
+            const spentUntil =
+                resetsAt ??
+                Date.now() +
+                    convertDuration(
+                        {
+                            hours: 1,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds;
+            const isCurrentLogin = await authMethodStore.setPlanLimitResetsAt({
+                authMethod,
+                resetsAt: spentUntil,
+                isEstimate: resetsAt == undefined,
+            });
+            if (isCurrentLogin) {
+                await emitAuthMethods();
+                emitAuthMethodsAt(spentUntil);
+            }
+            return isCurrentLogin;
+        }
+
         async function readPlanLoginLimitsNow(authMethodId: string) {
             const readId = ++planLoginReadIds.lastStarted;
             const checkedAt = Date.now();
@@ -740,6 +771,16 @@ export default definePluginServer({
                         `Giving the Usage plugin a plan login's limits failed: ${extractErrorMessage(error)}`,
                     );
                 });
+            if (authMethod.kind === AuthMethodKind.CodexPlan && !planLimits.problem) {
+                const resetsAt = findSpentCodexWindow(planLimits.windows)?.resetsAt;
+                if (
+                    resetsAt &&
+                    resetsAt > Date.now() &&
+                    resetsAt !== authMethod.planLimitResetsAt
+                ) {
+                    await savePlanLimit(authMethod, resetsAt);
+                }
+            }
             return planLimits;
         }
 
@@ -1550,7 +1591,7 @@ export default definePluginServer({
                             return;
                         }
                         const thread = await store.findUsageDetails(threadId);
-                        const authMethod = await resolveAuthMethod(thread);
+                        const authMethod = await findProcessAuthMethod(thread);
                         await usageExports.recordUsage({
                             ...usage,
                             savedAuthMethodId: authMethod?.id,
@@ -1571,7 +1612,7 @@ export default definePluginServer({
                 reportRateLimitsChanged() {
                     store
                         .findAuthDetails(threadId)
-                        .then(resolveAuthMethod)
+                        .then(findProcessAuthMethod)
                         .then((authMethod) => {
                             if (authMethod && savedPlanLimitReaders[authMethod.kind]) {
                                 schedulePlanLoginRead(authMethod.id);
@@ -1879,6 +1920,22 @@ export default definePluginServer({
             return createHash('sha256')
                 .update(JSON.stringify(authEnv || {}))
                 .digest('hex');
+        }
+
+        /** The running process can still be on the plan other chats have started skipping. */
+        async function findProcessAuthMethod({
+            provider,
+            processAuthKey,
+        }: Readonly<{
+            provider: AiProvider;
+            processAuthKey: string | null;
+        }>) {
+            return (await authMethodStore.listWithSecrets()).find((authMethod) => {
+                return (
+                    authMethodKinds[authMethod.kind].provider === provider &&
+                    toProcessAuthKey(toAuthEnv(authMethod)) === processAuthKey
+                );
+            });
         }
 
         /**
@@ -2237,62 +2294,42 @@ export default definePluginServer({
         }
 
         /**
+         * The plan limit each thread last got a "next message switches" notice for, by thread id.
+         * Mutated in place.
+         */
+        const switchNoticeLimits = new Map<string, string>();
+        /**
          * Marks the plan login the thread's process logs in with spent until `resetsAt`. When the
          * thread's fallback chain has a plan that isn't spent, a reply that failed at the limit
-         * restarts on that plan and continues, and one that finished on extra usage switches at the
-         * thread's next message.
+         * restarts on that plan and continues, and one that finished switches at the thread's next
+         * message.
          */
         async function fallBackFromSpentPlan({
             threadId,
             resetsAt,
-            isOnExtraUsage,
+            didFinishReply,
         }: Readonly<
             {
                 threadId: string;
             } & Parameters<ProviderSink['reportPlanLimitReached']>[0]
         >) {
             const details = await store.findAuthDetails(threadId);
-            /**
-             * Found from the process's own login, since once a plan is marked spent, resolving the
-             * thread's auth method already gives its fallback.
-             */
-            const spent = (await authMethodStore.listWithSecrets()).find((authMethod) => {
-                return (
-                    authMethodKinds[authMethod.kind].provider === details.provider &&
-                    toProcessAuthKey(toAuthEnv(authMethod)) === details.processAuthKey
-                );
-            });
-            if (!spent) {
+            const spent = await findProcessAuthMethod(details);
+            if (!spent || !(await savePlanLimit(spent, resetsAt))) {
                 return;
             }
-            const wasSpent = isPlanSpent(spent);
-            const spentUntil =
-                resetsAt ??
-                Date.now() +
-                    convertDuration(
-                        {
-                            hours: 1,
-                        },
-                        {
-                            milliseconds: true,
-                        },
-                    ).milliseconds;
-            const isCurrentLogin = await authMethodStore.setPlanLimitResetsAt({
-                authMethod: spent,
-                resetsAt: spentUntil,
-            });
-            if (!isCurrentLogin) {
-                return;
-            }
-            await emitAuthMethods();
-            emitAuthMethodsAt(spentUntil);
             const fallback = await resolveAuthMethod(details);
-            /** Claude's own error message already says the limit was reached. */
-            if (!fallback || fallback.id === spent.id) {
+            if (
+                !fallback ||
+                !canFallBackTo({
+                    authMethod: spent,
+                    fallback,
+                })
+            ) {
                 return;
             }
             const limitText = [
-                `${spent.name} hit its plan limit`,
+                `${spent.name} hit its limit`,
                 resetsAt
                     ? ` until ${toLocaleString(createFullDateInUserTimezone(resetsAt), {
                           weekday: 'short',
@@ -2301,12 +2338,17 @@ export default definePluginServer({
                       })}`
                     : '',
             ].join('');
-            if (isOnExtraUsage) {
-                /** Each reply on extra usage reports it again until the next message switches. */
-                if (!wasSpent) {
+            if (didFinishReply) {
+                /**
+                 * The provider can report the same limit again before the next message switches,
+                 * and a plan usage read can save the limit before the provider reports it.
+                 */
+                const limitKey = `${spent.id}:${resetsAt ?? ''}`;
+                if (switchNoticeLimits.get(threadId) !== limitKey) {
+                    switchNoticeLimits.set(threadId, limitKey);
                     await addNotice({
                         threadId,
-                        text: `${limitText} and is billing extra usage, so this thread's next message switches to ${fallback.name}.`,
+                        text: `${limitText}, so this thread's next message switches to ${fallback.name}.`,
                     });
                 }
                 return;
@@ -2318,7 +2360,7 @@ export default definePluginServer({
             });
             await sendMessage({
                 threadId,
-                text: 'Your plan hit its usage limit, so Agent Storm restarted you on another plan. Pick up where you left off.',
+                text: 'Your auth method hit its usage limit, so Agent Storm switched to a fallback. Pick up where you left off.',
             });
         }
 
@@ -2959,11 +3001,18 @@ export default definePluginServer({
             };
         }
 
-        async function findPluginThreads({folders, origin}: PluginThreadsTarget) {
-            return await store.findNewestThreads({
-                folders: folders.map(normalizePath),
-                origin,
-            });
+        async function findPluginThreads({folders, origin, cwd, origins}: PluginThreadsTarget) {
+            return await store.findNewestThreads(
+                folders
+                    ? {
+                          folders: folders.map(normalizePath),
+                          origin,
+                      }
+                    : {
+                          cwd: normalizePath(cwd),
+                          origins,
+                      },
+            );
         }
 
         async function findPluginThread({cwd, origin}: PluginThreadTarget) {
@@ -3437,8 +3486,11 @@ export default definePluginServer({
                     prUrl: undefined,
                 });
             },
-            async readThread({threadId}) {
-                return await store.readThread(threadId);
+            async readThread({threadId, ...page}) {
+                return await store.readThread(threadId, page);
+            },
+            async readThreadItems(request) {
+                return await store.readThreadItems(request);
             },
             async uploadFile(request) {
                 return {
@@ -3448,10 +3500,10 @@ export default definePluginServer({
                     }),
                 };
             },
-            async readUpload({path}) {
+            async readUpload(request) {
                 return {
                     dataBase64: await readUpload({
-                        path,
+                        ...request,
                         uploadsDir: tempDir,
                     }),
                 };

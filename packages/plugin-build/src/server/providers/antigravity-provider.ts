@@ -55,6 +55,13 @@ import {
     type SessionModelSettings,
 } from './provider-session.js';
 
+/**
+ * `agy` reports quota exhaustion only as error message text, such as its `RESOURCE_EXHAUSTED`
+ * status.
+ */
+const quotaErrorPattern =
+    /RESOURCE_EXHAUSTED|exhausted your quota|quota (?:exceeded|exhausted)|(?:usage|rate) limit (?:reached|exceeded)/i;
+
 /** One of a session's settings, such as its model or thinking level, with the values it takes. */
 const acpConfigOptionShape = defineShape({
     id: '',
@@ -725,8 +732,15 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
                 state.isTurnActive = false;
                 await finishStreamingText();
                 if (!state.isStopped) {
-                    await sink.addErrorNotice(extractErrorMessage(error));
+                    const message = extractErrorMessage(error);
+                    await sink.addErrorNotice(message);
                     await sink.setStatus(ThreadStatus.Failed);
+                    if (quotaErrorPattern.test(message)) {
+                        sink.reportPlanLimitReached({
+                            resetsAt: undefined,
+                            didFinishReply: false,
+                        });
+                    }
                 }
             }
 
