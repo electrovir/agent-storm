@@ -4,18 +4,10 @@ import {check} from '@augment-vir/assert';
 import {getEnumValues, mapEnumToObject} from '@augment-vir/common';
 import {type AnyDuration, createFullDateInUserTimezone} from 'date-vir';
 import {asyncProp, css, html, listen, nothing} from 'element-vir';
-import {
-    PopoverAnchor,
-    PopoverTrigger,
-    tooltip,
-    viraColorPalette,
-    ViraPopoverTrigger,
-    ViraRelativeTime,
-    viraShadows,
-    viraThemeByKeys,
-} from 'vira';
+import {tooltip, viraColorPalette, ViraRelativeTime, viraShadows, viraThemeByKeys} from 'vira';
 import {AiProvider} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
+import {VirAiChatChipMenu} from './vir-ai-chat-chip-menu.element.js';
 import {VirAiChatPlanResets} from './vir-ai-chat-plan-resets.element.js';
 import {VirAiChatPlanUsageChart} from './vir-ai-chat-plan-usage-chart.element.js';
 
@@ -75,6 +67,8 @@ export const VirAiChatPlanUsage = defineAppElement<{
     /** A saved plan login's id. */
     authMethodId: string;
     hourCycle: HourCycle | undefined;
+    /** Opens the details in a modal instead of a popover. */
+    isMobile: boolean;
 }>()({
     tagName: 'vir-ai-chat-plan-usage',
     state() {
@@ -310,6 +304,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
         const history =
             historyReading?.authMethodId === inputs.authMethodId ? historyReading.points : [];
         const now = Date.now();
+        const planTitle = planLimits.planName ? `${planLimits.planName} plan` : 'Plan usage';
 
         const details = html`
             <div class="details">
@@ -342,15 +337,11 @@ export const VirAiChatPlanUsage = defineAppElement<{
         `;
 
         return html`
-            <${ViraPopoverTrigger.assign({
-                trigger: PopoverTrigger.Click,
-                popoverAnchor: PopoverAnchor.Left,
-                keepOpenAfterInteraction: true,
-                popoverOffset: {
-                    vertical: 4,
-                },
+            <${VirAiChatChipMenu.assign({
+                isMobile: inputs.isMobile,
+                menuTitle: planTitle,
             })}
-                ${listen(ViraPopoverTrigger.events.openChange, (event) => {
+                ${listen(VirAiChatChipMenu.events.openChange, (event) => {
                     updateState({
                         isOpen: event.detail,
                     });
@@ -358,7 +349,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
             >
                 <span
                     class="donut"
-                    slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
+                    slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
                     role="button"
                     aria-label=${rings
                         .map(({window, usedPercent}) => {
@@ -408,14 +399,12 @@ export const VirAiChatPlanUsage = defineAppElement<{
                     ? html`
                           <div
                               class="popover"
-                              slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-popover']}
+                              slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-menu']}
                               role="dialog"
                               aria-label="Plan usage"
                           >
                               <div class="popover-heading">
-                                  ${planLimits.planName
-                                      ? `${planLimits.planName} plan`
-                                      : 'Plan usage'}
+                                  ${inputs.isMobile ? nothing : planTitle}
                                   ${planLimits.checkedAt
                                       ? html`
                                             <span class="muted">
@@ -458,7 +447,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
                           </div>
                       `
                     : nothing}
-            </${ViraPopoverTrigger}>
+            </${VirAiChatChipMenu}>
         `;
     },
 });

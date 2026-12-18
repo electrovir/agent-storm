@@ -6,8 +6,6 @@ import {
     LucideKeyRoundIcon,
     LucidePencilIcon,
     LucideTriangleExclamationPointIcon,
-    PopoverAnchor,
-    PopoverTrigger,
     tooltip,
     ViraButton,
     ViraColorVariant,
@@ -16,11 +14,9 @@ import {
     ViraIcon,
     ViraMenuItem,
     ViraModal,
-    ViraPopoverTrigger,
     viraShadows,
     ViraSize,
     viraThemeByKeys,
-    type PopoverManager,
 } from 'vira';
 import {
     authMethodKinds,
@@ -40,30 +36,20 @@ import {
     getAuthMethodColor,
     VirAiChatAuthMethodForm,
 } from './vir-ai-chat-auth-method-form.element.js';
+import {VirAiChatChipMenu, type ChipMenuControls} from './vir-ai-chat-chip-menu.element.js';
 import {VirAiChatPlanUsage} from './vir-ai-chat-plan-usage.element.js';
 
 const keyIcon = createSizedIcon(LucideKeyRoundIcon, 14);
 
-/** `savedMethod` replaces the method with its id, or is added when none has it. */
-function mergeAuthMethod(
-    authMethods: ReadonlyArray<AuthMethod> | undefined,
-    savedMethod: AuthMethod,
-) {
-    return [
-        ...(authMethods || []).filter(({id}) => id !== savedMethod.id),
-        savedMethod,
-    ];
-}
-
 type AuthMethodLists = Readonly<{
     shownMethods: ReadonlyArray<AuthMethod>;
-    providerMethods: ReadonlyArray<AuthMethod>;
+    firstEnabledMethod: AuthMethod | undefined;
     enabledMethodsById: ReadonlyMap<string, AuthMethod>;
 }>;
 
 const emptyAuthMethodLists: AuthMethodLists = {
     shownMethods: [],
-    providerMethods: [],
+    firstEnabledMethod: undefined,
     enabledMethodsById: new Map(),
 };
 /**
@@ -109,11 +95,11 @@ function readAuthMethodLists({
         scope,
         includesDisabled: true,
     });
-    const providerMethods = shownMethods.filter((authMethod) => !authMethod.isDisabled);
+    const enabledMethodsById = indexFirstById(shownMethods.filter(({isDisabled}) => !isDisabled));
     const methodLists = {
         shownMethods,
-        providerMethods,
-        enabledMethodsById: indexFirstById(providerMethods),
+        firstEnabledMethod: enabledMethodsById.values().next().value,
+        enabledMethodsById,
     };
     listsByFilter.set(key, methodLists);
     return methodLists;
@@ -162,6 +148,8 @@ export const VirAiChatAuthPicker = defineAppElement<
          * no candidate matches. Picking it fires `authMethodUnset`.
          */
         unsetLabel: string;
+        /** Opens the menu in a modal instead of a popover. */
+        isMobile: boolean;
     }>
 >()({
     tagName: 'vir-ai-chat-auth-picker',
@@ -179,7 +167,7 @@ export const VirAiChatAuthPicker = defineAppElement<
             editing: undefined as string | true | undefined,
             /** The saved method whose refused login the modal is signing in again. */
             reauthId: undefined as string | undefined,
-            popoverManager: undefined as PopoverManager | undefined,
+            menuControls: undefined as ChipMenuControls | undefined,
             removers: [] as ReadonlyArray<() => void | Promise<void>>,
         };
     },
@@ -272,7 +260,6 @@ export const VirAiChatAuthPicker = defineAppElement<
                 flex-direction: column;
                 width: 288px;
                 max-width: calc(100vw - 32px);
-                max-height: 400px;
                 overflow-x: hidden;
                 overflow-y: auto;
                 box-sizing: border-box;
@@ -280,6 +267,10 @@ export const VirAiChatAuthPicker = defineAppElement<
                 border: 1px solid ${borderColor};
                 background-color: ${viraThemeByKeys.grey['behind-bg'].body.foreground.value};
                 ${viraShadows.menuShadow}
+
+                &[role='menu'] {
+                    max-height: 400px;
+                }
             }
 
             .heading {
@@ -382,7 +373,7 @@ export const VirAiChatAuthPicker = defineAppElement<
     },
     render({inputs, state, updateState, dispatch, events}) {
         const isAdmin = isAdminLoggedIn();
-        const {shownMethods, providerMethods, enabledMethodsById} = readAuthMethodLists({
+        const {shownMethods, firstEnabledMethod, enabledMethodsById} = readAuthMethodLists({
             authMethods: state.authMethods,
             provider: inputs.provider,
             customProviderId: inputs.customProviderId,
@@ -390,7 +381,7 @@ export const VirAiChatAuthPicker = defineAppElement<
         });
         /** A lone candidate with `unsetLabel` follows defaults this can't see. */
         const firstMethod =
-            !inputs.unsetLabel || inputs.candidateIds.length > 1 ? providerMethods[0] : undefined;
+            !inputs.unsetLabel || inputs.candidateIds.length > 1 ? firstEnabledMethod : undefined;
         const pickedMethod =
             findAuthCandidate({
                 candidateIds: inputs.candidateIds,
@@ -416,7 +407,7 @@ export const VirAiChatAuthPicker = defineAppElement<
         /** What the picked plan login falls back to while its plan limit is reached. */
         const fallbackMethod = loginMethod === pickedMethod ? undefined : loginMethod;
         const authText = fallbackMethod
-            ? `Auth: ${fallbackMethod.name}, since ${pickedName} hit its plan limit`
+            ? `Auth: ${fallbackMethod.name}, since ${pickedName} hit its limit`
             : `Auth: ${pickedName}`;
         const authTooltipText = inputs.isDisabled
             ? 'Wait for the reply to finish before switching auth'
@@ -428,8 +419,8 @@ export const VirAiChatAuthPicker = defineAppElement<
 
         /** Undefined picks `unsetLabel`'s option. */
         function pick(authMethodId: string | undefined) {
-            /** `hide` does nothing while the add form forces the popover open. */
-            state.popoverManager?.close();
+            /** `hide` does nothing while the add form forces the menu open. */
+            state.menuControls?.close();
             if (authMethodId === pickedId) {
                 return;
             }
@@ -450,6 +441,11 @@ export const VirAiChatAuthPicker = defineAppElement<
                 ? undefined
                 : findShownAuthMethod(shownMethods, editing);
         const isFormShown = editing === true || !!editedMethod;
+        const menuTitle = isFormShown
+            ? editedMethod
+                ? `Edit ${editedMethod.name}`
+                : `Add a ${providerLabels[inputs.provider]} auth method`
+            : 'Auth';
         /** What `unsetLabel`'s option follows. */
         const defaultMethod =
             state.isOpen && !isFormShown && inputs.unsetLabel
@@ -489,7 +485,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                         if (!isAdmin) {
                             return;
                         }
-                        state.popoverManager?.close();
+                        state.menuControls?.close();
                         updateState({
                             reauthId: authMethod.id,
                         });
@@ -574,31 +570,24 @@ export const VirAiChatAuthPicker = defineAppElement<
         }
 
         return html`
-            <${ViraPopoverTrigger.assign({
+            <${VirAiChatChipMenu.assign({
+                isMobile: !!inputs.isMobile,
+                menuTitle,
                 /**
                  * The popover closes when this page loses focus, such as when sign-in opens the
                  * browser or the user goes to copy a key, which would throw away the half-done
                  * form.
                  */
-                trigger: isFormShown ? true : PopoverTrigger.Click,
-                popoverAnchor: PopoverAnchor.Left,
-                keepOpenAfterInteraction: true,
+                isForcedOpen: isFormShown,
                 useInsideFocus: true,
                 isDisabled: inputs.isDisabled,
-                popoverOffset: {
-                    vertical: 4,
-                },
             })}
-                ${listen(ViraPopoverTrigger.events.init, (event) => {
+                ${listen(VirAiChatChipMenu.events.init, (event) => {
                     updateState({
-                        popoverManager: event.detail.popoverManager,
+                        menuControls: event.detail,
                     });
                 })}
-                ${listen(ViraPopoverTrigger.events.openChange, (event) => {
-                    /** The form's dropdowns open their own popovers, which fire this too. */
-                    if (event.target !== event.currentTarget) {
-                        return;
-                    }
+                ${listen(VirAiChatChipMenu.events.openChange, (event) => {
                     updateState({
                         isOpen: event.detail,
                         editing: undefined,
@@ -612,7 +601,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                               color: ${getAuthMethodColor(pickedMethod.color)};
                           `
                         : nothing}
-                    slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
+                    slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
                     aria-label=${authText}
                     ${guard([authTooltipText], () => tooltip(authTooltipText))}
                 >
@@ -643,17 +632,17 @@ export const VirAiChatAuthPicker = defineAppElement<
                     ? html`
                           <div
                               class="popover"
-                              slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-popover']}
+                              slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-menu']}
                               role=${isFormShown ? 'dialog' : 'menu'}
                               aria-label="Auth"
                           >
+                              ${inputs.isMobile
+                                  ? nothing
+                                  : html`
+                                        <div class="heading">${menuTitle}</div>
+                                    `}
                               ${isFormShown
                                   ? html`
-                                        <div class="heading">
-                                            ${editedMethod
-                                                ? `Edit ${editedMethod.name}`
-                                                : `Add a ${providerLabels[inputs.provider]} auth method`}
-                                        </div>
                                         <${VirAiChatAuthMethodForm.assign({
                                             kinds: providerKinds,
                                             customProviderId: inputs.customProviderId,
@@ -665,14 +654,10 @@ export const VirAiChatAuthPicker = defineAppElement<
                                                 VirAiChatAuthMethodForm.events.saved,
                                                 (event) => {
                                                     updateState({
-                                                        authMethods: mergeAuthMethod(
-                                                            state.authMethods,
-                                                            event.detail,
-                                                        ),
                                                         editing: undefined,
                                                     });
                                                     if (!editedMethod) {
-                                                        pick(event.detail.id);
+                                                        pick(event.detail);
                                                     }
                                                 },
                                             )}
@@ -684,7 +669,6 @@ export const VirAiChatAuthPicker = defineAppElement<
                                         ></${VirAiChatAuthMethodForm}>
                                     `
                                   : html`
-                                        <div class="heading">Auth</div>
                                         ${inputs.unsetLabel ? renderAuthOption(undefined) : nothing}
                                         ${shownMethods.map(renderAuthOption)}
                                         ${state.loadError
@@ -714,7 +698,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                           </div>
                       `
                     : nothing}
-            </${ViraPopoverTrigger}>
+            </${VirAiChatChipMenu}>
             ${loginMethod?.isLoginRefused ? renderLoginRefusedButton(loginMethod) : nothing}
             ${isPlanUsageShown && loggedInId
                 ? html`
@@ -722,6 +706,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                           provider: inputs.provider,
                           authMethodId: fallbackMethod?.id || loggedInId,
                           hourCycle: inputs.hourCycle,
+                          isMobile: !!inputs.isMobile,
                       })}></${VirAiChatPlanUsage}>
                   `
                 : nothing}
@@ -750,12 +735,8 @@ export const VirAiChatAuthPicker = defineAppElement<
                                   authMethods: state.authMethods || [],
                                   isCancelable: true,
                               })}
-                                  ${listen(VirAiChatAuthMethodForm.events.saved, (event) => {
+                                  ${listen(VirAiChatAuthMethodForm.events.saved, () => {
                                       updateState({
-                                          authMethods: mergeAuthMethod(
-                                              state.authMethods,
-                                              event.detail,
-                                          ),
                                           reauthId: undefined,
                                       });
                                   })}

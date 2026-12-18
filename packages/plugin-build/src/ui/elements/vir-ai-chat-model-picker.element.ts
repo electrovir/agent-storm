@@ -5,6 +5,7 @@ import {
     filterMap,
     getEnumValues,
     getOrSetFromMap,
+    type PartialWithUndefined,
     type SelectFrom,
 } from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
@@ -17,16 +18,12 @@ import {
     LucidePlusIcon,
     LucideSearchIcon,
     LucideZapIcon,
-    PopoverAnchor,
-    PopoverTrigger,
     tooltip,
     viraFormCssVars,
     ViraIcon,
     ViraMenuItem,
-    ViraPopoverTrigger,
     viraShadows,
     viraThemeByKeys,
-    type PopoverManager,
 } from 'vira';
 import {
     AiProvider,
@@ -51,6 +48,7 @@ import {
 } from '../../util/build-client.js';
 import {indexFirstById} from '../../util/index-first-by-id.js';
 import {readEffectiveEffort, reasoningEffortLabels} from '../../util/reasoning-effort.js';
+import {VirAiChatChipMenu, type ChipMenuControls} from './vir-ai-chat-chip-menu.element.js';
 import {VirAiChatCustomProviderForm} from './vir-ai-chat-custom-provider-form.element.js';
 import {providerIcons, railProviderIcons} from './vir-ai-chat-model-picker-icons.js';
 
@@ -90,6 +88,16 @@ const downloadIcon = createSizedIcon(LucideDownloadIcon, 14);
 const loaderIcon = createSizedIcon(LoaderAnimated24Icon, 14);
 const pencilIcon = createSizedIcon(LucidePencilIcon, 14);
 const plusIcon = createSizedIcon(LucidePlusIcon, 20);
+
+const selectedMenuItem = ViraMenuItem.assign({
+    selected: true,
+    keepOpenAfterInteraction: true,
+});
+const unselectedMenuItem = ViraMenuItem.assign({
+    selected: false,
+    keepOpenAfterInteraction: true,
+});
+
 /** Providers that list their own models. Custom providers list theirs on the rail one by one. */
 const builtInModelSources = getEnumValues(AiProvider)
     .filter((provider) => !usesCustomProvider[provider])
@@ -103,6 +111,10 @@ const builtInModelSources = getEnumValues(AiProvider)
 type ListedCustomProvider = CustomProvider | CustomProviderSummary;
 
 const emptyCustomProviders: ReadonlyArray<ListedCustomProvider> = [];
+const speedTierProblemsByAuthMethod = new WeakMap<
+    ReadonlyArray<SpeedTierProblem>,
+    ReadonlyMap<SpeedTierProblem['authMethodId'], ReadonlyArray<SpeedTierProblem>>
+>();
 const modelSourcesBySnapshot = new WeakMap<
     ReadonlyArray<ListedCustomProvider>,
     Readonly<{
@@ -276,6 +288,30 @@ function readMatchingRows(
     return rows;
 }
 
+const joinedSearchRowsByPicker = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        rowsBySource: ReadonlyArray<ReadonlyArray<PickerRow>>;
+        rows: ReadonlyArray<PickerRow>;
+    }>
+>();
+
+function joinSearchRows(host: HTMLElement, rowsBySource: ReadonlyArray<ReadonlyArray<PickerRow>>) {
+    const cached = joinedSearchRowsByPicker.get(host);
+    if (
+        cached?.rowsBySource.length === rowsBySource.length &&
+        rowsBySource.every((rows, index) => rows === cached.rowsBySource[index])
+    ) {
+        return cached.rows;
+    }
+    const rows = rowsBySource.flat();
+    joinedSearchRowsByPicker.set(host, {
+        rowsBySource,
+        rows,
+    });
+    return rows;
+}
+
 const pickerRowByModel = new WeakMap<Readonly<ProviderModel>, PickerRow>();
 
 function toPickerRow(source: Readonly<ModelSource>, model: Readonly<ProviderModel>) {
@@ -360,30 +396,35 @@ function readBrowseRows(
  * Down move through the models, Arrow Right moves into the efforts, Arrow Left moves back, and
  * Enter picks.
  */
-export const VirAiChatModelPicker = defineAppElement<{
-    provider: AiProvider;
-    /** As on {@link ModelSelection}. */
-    customProviderId: string | undefined;
-    /** Empty for the provider's default model. */
-    model: string;
-    /** Unset for the model's default effort. */
-    effort: ReasoningEffort | undefined;
-    /** Unset for standard speed. */
-    speedTier: string | undefined;
-    isUltracodeEnabled: boolean;
-    /**
-     * The auth method ids the thread tries on each provider, as `listAuthMethodCandidates` lists
-     * them.
-     */
-    authCandidateIds: Readonly<Record<AiProvider, ReadonlyArray<string | undefined>>>;
-    /** As the auth picker's. */
-    authScope: AuthScope | undefined;
-    /** Off for a default that no thread runs on yet. */
-    checksSpeedTier: boolean;
-    /** The thread whose chat history shows why a speed tier check refused or failed. */
-    threadId: string | undefined;
-    isDisabled: boolean;
-}>()({
+export const VirAiChatModelPicker = defineAppElement<
+    {
+        provider: AiProvider;
+        /** As on {@link ModelSelection}. */
+        customProviderId: string | undefined;
+        /** Empty for the provider's default model. */
+        model: string;
+        /** Unset for the model's default effort. */
+        effort: ReasoningEffort | undefined;
+        /** Unset for standard speed. */
+        speedTier: string | undefined;
+        isUltracodeEnabled: boolean;
+        /**
+         * The auth method ids the thread tries on each provider, as `listAuthMethodCandidates`
+         * lists them.
+         */
+        authCandidateIds: Readonly<Record<AiProvider, ReadonlyArray<string | undefined>>>;
+        /** As the auth picker's. */
+        authScope: AuthScope | undefined;
+        /** Off for a default that no thread runs on yet. */
+        checksSpeedTier: boolean;
+        /** The thread whose chat history shows why a speed tier check refused or failed. */
+        threadId: string | undefined;
+        isDisabled: boolean;
+    } & PartialWithUndefined<{
+        /** Opens the picker in a modal instead of a popover. */
+        isMobile: boolean;
+    }>
+>()({
     tagName: 'vir-ai-chat-model-picker',
     events: {
         modelChange: defineElementEvent<ModelSelection>(),
@@ -407,7 +448,7 @@ export const VirAiChatModelPicker = defineAppElement<{
             showsOlderModels: false,
             /** The effort row the keyboard is on. Undefined while it is on the model rows. */
             effortIndex: undefined as number | undefined,
-            popoverManager: undefined as PopoverManager | undefined,
+            menuControls: undefined as ChipMenuControls | undefined,
             /** Undefined until the list loads. */
             authMethods: undefined as ReadonlyArray<AuthMethod> | undefined,
             speedTierProblems: [] as ReadonlyArray<SpeedTierProblem>,
@@ -901,7 +942,7 @@ export const VirAiChatModelPicker = defineAppElement<{
         function findMatchingRows(source: ModelSource, searchQuery: string) {
             const list = findModelList(source);
             if (!list || !('models' in list)) {
-                return [];
+                return emptyBrowseRows.rows;
             }
             return readMatchingRows(list.models, source, searchQuery);
         }
@@ -915,7 +956,10 @@ export const VirAiChatModelPicker = defineAppElement<{
             : emptyBrowseRows;
         const rows =
             showsModelRows && query
-                ? sources.flatMap((source) => findMatchingRows(source, query))
+                ? joinSearchRows(
+                      host,
+                      sources.map((source) => findMatchingRows(source, query)),
+                  )
                 : browseRows;
         /** Search always includes older models, so the toggle only shows while browsing. */
         const hasOlderToggle = currentRowCount < (activeModels?.length || 0);
@@ -948,12 +992,17 @@ export const VirAiChatModelPicker = defineAppElement<{
         const selectedSpeedTier = speedTiers.find((tier) => tier.id === inputs.speedTier);
         const checkedAuthMethodId = toModelRead(inputs)?.authMethodId;
         const isSpeedTierCheckPending = inputs.checksSpeedTier && !authMethods;
+        const authMethodProblems =
+            speedTiers.length && checkedAuthMethodId != undefined && state.speedTierProblems.length
+                ? getOrSetFromMap(speedTierProblemsByAuthMethod, state.speedTierProblems, () => {
+                      return Map.groupBy(state.speedTierProblems, ({authMethodId}) => authMethodId);
+                  }).get(checkedAuthMethodId)
+                : undefined;
         const speedTierProblems = speedTiers.flatMap((tier) => {
             const problem =
-                state.speedTierProblems.find((saved) => {
+                authMethodProblems?.find((saved) => {
                     return (
                         saved.provider === inputs.provider &&
-                        saved.authMethodId === checkedAuthMethodId &&
                         saved.speedTier === tier.id &&
                         saved.expiresAt > Date.now()
                     );
@@ -1113,7 +1162,7 @@ export const VirAiChatModelPicker = defineAppElement<{
             row,
             effort,
         }: Readonly<{row: PickerRow; effort: ReasoningEffort | undefined}>) {
-            state.popoverManager?.hide();
+            state.menuControls?.hide();
             emitModelChange({
                 row,
                 effort,
@@ -1325,10 +1374,9 @@ export const VirAiChatModelPicker = defineAppElement<{
                               <div class="list" role="listbox">
                                   ${rows.map((row, index) => {
                                       return html`
-                                          <${ViraMenuItem.assign({
-                                              selected: row.key === selectedRow?.key,
-                                              keepOpenAfterInteraction: true,
-                                          })}
+                                          <${row.key === selectedRow?.key
+                                              ? selectedMenuItem
+                                              : unselectedMenuItem}
                                               ?data-highlighted=${index ===
                                                   state.highlightedIndex &&
                                               !check.isNumber(state.effortIndex)}
@@ -1361,10 +1409,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                                   })}
                                   ${hasOlderToggle
                                       ? html`
-                                            <${ViraMenuItem.assign({
-                                                selected: false,
-                                                keepOpenAfterInteraction: true,
-                                            })}
+                                            <${unselectedMenuItem}
                                                 class="older-toggle"
                                                 aria-expanded=${state.showsOlderModels}
                                                 ?data-highlighted=${state.highlightedIndex ===
@@ -1397,10 +1442,9 @@ export const VirAiChatModelPicker = defineAppElement<{
                               <div class="list" role="listbox">
                                   ${efforts.map((effort, index) => {
                                       return html`
-                                          <${ViraMenuItem.assign({
-                                              selected: effort === selectedEffort,
-                                              keepOpenAfterInteraction: true,
-                                          })}
+                                          <${effort === selectedEffort
+                                              ? selectedMenuItem
+                                              : unselectedMenuItem}
                                               ?data-highlighted=${index === state.effortIndex}
                                               ${listen('click', () => {
                                                   pick({
@@ -1421,31 +1465,24 @@ export const VirAiChatModelPicker = defineAppElement<{
         }
 
         return html`
-            <${ViraPopoverTrigger.assign({
+            <${VirAiChatChipMenu.assign({
+                isMobile: !!inputs.isMobile,
+                menuTitle: 'Model',
                 /**
                  * Forced open while the custom provider form shows, so a click outside, Escape, or
                  * switching apps to copy an API key doesn't throw away what was typed. Its buttons
                  * and the rail leave it.
                  */
-                trigger: state.customProviderForm ? true : PopoverTrigger.Click,
-                popoverAnchor: PopoverAnchor.Left,
-                keepOpenAfterInteraction: true,
+                isForcedOpen: !!state.customProviderForm,
                 useInsideFocus: true,
                 isDisabled: inputs.isDisabled,
-                popoverOffset: {
-                    vertical: 4,
-                },
             })}
-                ${listen(ViraPopoverTrigger.events.init, (event) => {
+                ${listen(VirAiChatChipMenu.events.init, (event) => {
                     updateState({
-                        popoverManager: event.detail.popoverManager,
+                        menuControls: event.detail,
                     });
                 })}
-                ${listen(ViraPopoverTrigger.events.openChange, (event) => {
-                    /** The custom provider form's Color dropdown is a popover trigger too. */
-                    if (event.target !== event.currentTarget) {
-                        return;
-                    }
+                ${listen(VirAiChatChipMenu.events.openChange, (event) => {
                     updateState({
                         isOpen: event.detail,
                         query: '',
@@ -1463,7 +1500,7 @@ export const VirAiChatModelPicker = defineAppElement<{
             >
                 <span
                     class="model-button ${state.isOpen ? 'open' : ''}"
-                    slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
+                    slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
                     aria-label=${[
                         modelName,
                         selectedEffort && reasoningEffortLabels[selectedEffort],
@@ -1503,7 +1540,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                     ? html`
                           <div
                               class="popover"
-                              slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-popover']}
+                              slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-menu']}
                               role="dialog"
                               ${listen('keydown', handleKeydown)}
                           >
@@ -1789,7 +1826,7 @@ export const VirAiChatModelPicker = defineAppElement<{
                           </div>
                       `
                     : nothing}
-            </${ViraPopoverTrigger}>
+            </${VirAiChatChipMenu}>
         `;
     },
 });

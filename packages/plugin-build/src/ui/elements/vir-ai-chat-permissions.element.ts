@@ -7,17 +7,14 @@ import {
     LucidePenLineIcon,
     LucideShieldCheckIcon,
     LucideShieldOffIcon,
-    PopoverAnchor,
-    PopoverTrigger,
     tooltip,
     ViraIcon,
-    ViraPopoverTrigger,
     viraShadows,
     viraThemeByKeys,
-    type PopoverManager,
     type ViraIconSvg,
 } from 'vira';
 import {RuntimeMode} from '../../build-api.js';
+import {VirAiChatChipMenu, type ChipMenuControls} from './vir-ai-chat-chip-menu.element.js';
 
 const runtimeModeDisplays: Readonly<
     Record<
@@ -52,6 +49,8 @@ const runtimeModeDisplays: Readonly<
     },
 };
 
+const permissionsTitle = 'Permissions';
+
 /**
  * The composer chip that shows and picks a thread's runtime mode. Its menu is one row of mode
  * buttons, with the hovered or focused mode's name and description below. Arrow Left and Right move
@@ -59,6 +58,8 @@ const runtimeModeDisplays: Readonly<
  */
 export const VirAiChatPermissions = defineAppElement<{
     runtimeMode: RuntimeMode;
+    /** Opens the menu in a modal instead of a popover. */
+    isMobile: boolean;
 }>()({
     tagName: 'vir-ai-chat-permissions',
     events: {
@@ -69,7 +70,7 @@ export const VirAiChatPermissions = defineAppElement<{
             isOpen: false,
             /** The mode the menu describes while it is hovered or focused, before a pick. */
             previewMode: undefined as RuntimeMode | undefined,
-            popoverManager: undefined as PopoverManager | undefined,
+            menuControls: undefined as ChipMenuControls | undefined,
         };
     },
     styles() {
@@ -204,7 +205,7 @@ export const VirAiChatPermissions = defineAppElement<{
         const modes = Object.values(RuntimeMode);
 
         function pick(runtimeMode: RuntimeMode) {
-            state.popoverManager?.hide();
+            state.menuControls?.hide();
             if (runtimeMode !== inputs.runtimeMode) {
                 dispatch(
                     new events.runtimeModeChange({
@@ -223,21 +224,17 @@ export const VirAiChatPermissions = defineAppElement<{
         }
 
         return html`
-            <${ViraPopoverTrigger.assign({
-                trigger: PopoverTrigger.Click,
-                popoverAnchor: PopoverAnchor.Left,
-                keepOpenAfterInteraction: true,
+            <${VirAiChatChipMenu.assign({
+                isMobile: inputs.isMobile,
+                menuTitle: permissionsTitle,
                 useInsideFocus: true,
-                popoverOffset: {
-                    vertical: 4,
-                },
             })}
-                ${listen(ViraPopoverTrigger.events.init, (event) => {
+                ${listen(VirAiChatChipMenu.events.init, (event) => {
                     updateState({
-                        popoverManager: event.detail.popoverManager,
+                        menuControls: event.detail,
                     });
                 })}
-                ${listen(ViraPopoverTrigger.events.openChange, (event) => {
+                ${listen(VirAiChatChipMenu.events.openChange, (event) => {
                     updateState({
                         isOpen: event.detail,
                         previewMode: undefined,
@@ -249,7 +246,7 @@ export const VirAiChatPermissions = defineAppElement<{
             >
                 <span
                     class="chip ${state.isOpen ? 'open' : ''}"
-                    slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
+                    slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
                     aria-label=${`Permissions: ${shown.label}`}
                     ${tooltip(`Permissions: ${shown.label}`)}
                 >
@@ -261,9 +258,9 @@ export const VirAiChatPermissions = defineAppElement<{
                     ? html`
                           <div
                               class="popover"
-                              slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-popover']}
+                              slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-menu']}
                               role="menu"
-                              aria-label="Permissions"
+                              aria-label=${permissionsTitle}
                               ${listen('keydown', (event) => {
                                   const direction =
                                       event.key === 'ArrowRight'
@@ -281,7 +278,11 @@ export const VirAiChatPermissions = defineAppElement<{
                                   }
                               })}
                           >
-                              <div class="heading">Permissions</div>
+                              ${inputs.isMobile
+                                  ? nothing
+                                  : html`
+                                        <div class="heading">${permissionsTitle}</div>
+                                    `}
                               <div class="modes" role="group">
                                   ${modes.map((runtimeMode) => {
                                       const display = runtimeModeDisplays[runtimeMode];
@@ -331,7 +332,7 @@ export const VirAiChatPermissions = defineAppElement<{
                           </div>
                       `
                     : nothing}
-            </${ViraPopoverTrigger}>
+            </${VirAiChatChipMenu}>
         `;
     },
 });

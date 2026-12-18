@@ -8,6 +8,7 @@ import {
     type KeyboardShortcut,
 } from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {
     classMap,
@@ -96,6 +97,11 @@ const removeIcon = createSizedIcon(LucideXIcon, 12);
 const uploadingIcon = createSizedIcon(LucideLoaderCircleIcon, 20);
 const folderIcon = createSizedIcon(LucideFolderIcon, 14);
 const fileIcon = createSizedIcon(LucideFileIcon, 14);
+
+const mentionMarksByCommand = new WeakMap<
+    Readonly<ComposerCommand>,
+    Map<string, ReturnType<typeof html>>
+>();
 
 const caretParsesByComposer = new WeakMap<
     HTMLElement,
@@ -334,6 +340,8 @@ export const VirAiChatComposer = defineAppElement<{
         | undefined;
     /** Focuses the message box each time this turns on. */
     isShown: boolean;
+    /** Opens the chips' menus in modals instead of popovers. */
+    isMobile: boolean;
     shortcuts: Readonly<
         Record<keyof typeof composerShortcutActions, ReadonlyArray<KeyboardShortcut>>
     >;
@@ -1131,23 +1139,31 @@ export const VirAiChatComposer = defineAppElement<{
                     })}
                     ${tooltip(attachment.name)}
                     ${listen('click', () => {
-                        if (path) {
-                            const paths = inputs.attachments.flatMap((uploaded) => {
-                                return uploaded.path
-                                    ? [
-                                          uploaded.path,
-                                      ]
-                                    : [];
-                            });
-                            dispatch(
-                                new events.attachmentOpened({
-                                    detail: {
-                                        attachments: paths.map(toMessageAttachment),
-                                        index: paths.indexOf(path),
-                                    },
-                                }),
-                            );
+                        if (!path) {
+                            return;
                         }
+                        /**
+                         * This card is wrapped in `guard([attachment])`, so it can outlive the
+                         * render that created it. Read the live `host.instanceInputs`, not the
+                         * render's `inputs`, to see the current attachments.
+                         */
+                        const paths = host.instanceInputs.attachments.flatMap(
+                            ({path: uploadedPath}) => {
+                                return uploadedPath ? [uploadedPath] : [];
+                            },
+                        );
+                        const index = paths.indexOf(path);
+                        if (index < 0) {
+                            return;
+                        }
+                        dispatch(
+                            new events.attachmentOpened({
+                                detail: {
+                                    attachments: paths.map(toMessageAttachment),
+                                    index,
+                                },
+                            }),
+                        );
                     })}
                 >
                     ${renderAttachmentCardContent(attachment)}
@@ -1225,17 +1241,22 @@ export const VirAiChatComposer = defineAppElement<{
                     return splitComposerCommandMentions({
                         text,
                         commands,
-                    }).map((part) => {
-                        if (!part.command) {
-                            return part.text;
+                    }).map(({command, text: mention}) => {
+                        if (!command) {
+                            return mention;
                         }
-                        const color = findCommandMentionColor(part.command);
-                        const style = css`
-                            background-color: ${color};
-                            box-shadow: 0 0 0 2px ${color};
-                        `;
-                        // prettier-ignore
-                        return html`<mark style=${style}>${part.text}</mark>`;
+                        const marks = getOrSetFromMap(mentionMarksByCommand, command, () => {
+                            return new Map();
+                        });
+                        return getOrSetFromMap(marks, mention, () => {
+                            const color = findCommandMentionColor(command);
+                            const style = css`
+                                background-color: ${color};
+                                box-shadow: 0 0 0 2px ${color};
+                            `;
+                            // prettier-ignore
+                            return html`<mark style=${style}>${mention}</mark>`;
+                        });
                     });
                 },
             );
@@ -1244,30 +1265,25 @@ export const VirAiChatComposer = defineAppElement<{
         /**
          * A message box can't color part of its text, so while the hint or a shell command's `!`
          * shows, the box's text turns transparent and the highlights draw it instead, with the hint
-         * replacing the typed word.
+         * replacing the typed word. The template's trailing space gives a final newline its own
+         * line, as the box does.
          */
-        const highlights = [
-            ...(shellPrefixLength
-                ? [
-                      inputs.text.slice(0, shellPrefixLength - 1),
-                      // prettier-ignore
-                      html`<span class="shell-marker">!</span>`,
-                      inputs.text.slice(shellPrefixLength),
-                  ]
-                : completionHint && menuTrigger
-                  ? [
-                        renderHighlights(inputs.text.slice(0, menuTrigger.rangeStart)),
-                        completionHint.kept,
-                        // prettier-ignore
-                        html`<span class="completion-hint">${completionHint.completion}</span>`,
-                        renderHighlights(inputs.text.slice(menuTrigger.rangeEnd)),
-                    ]
-                  : [
-                        renderHighlights(inputs.text),
-                    ]),
-            /** Gives a trailing newline its own line, as the message box does. */
-            ' ',
-        ];
+        const highlights = shellPrefixLength
+            ? [
+                  inputs.text.slice(0, shellPrefixLength - 1),
+                  // prettier-ignore
+                  html`<span class="shell-marker">!</span>`,
+                  inputs.text.slice(shellPrefixLength),
+              ]
+            : completionHint && menuTrigger
+              ? [
+                    renderHighlights(inputs.text.slice(0, menuTrigger.rangeStart)),
+                    completionHint.kept,
+                    // prettier-ignore
+                    html`<span class="completion-hint">${completionHint.completion}</span>`,
+                    renderHighlights(inputs.text.slice(menuTrigger.rangeEnd)),
+                ]
+              : renderHighlights(inputs.text);
 
         /**
          * Renders can repeat before the next frame, and the fit reads layout, so it runs once per
@@ -1359,7 +1375,11 @@ export const VirAiChatComposer = defineAppElement<{
                     ? guard([inputs.attachments], () => {
                           return html`
                               <div class="attachments">
-                                  ${inputs.attachments.map(renderAttachmentCard)}
+                                  ${inputs.attachments.map((attachment) => {
+                                      return guard([attachment], () => {
+                                          return renderAttachmentCard(attachment);
+                                      });
+                                  })}
                               </div>
                           `;
                       })
@@ -1372,7 +1392,7 @@ export const VirAiChatComposer = defineAppElement<{
                         shell: !!shellPrefixLength,
                     })}
                 >
-                    <div class="highlights" aria-hidden="true">${highlights}</div>
+                    <div class="highlights" aria-hidden="true">${highlights}&#32;</div>
                     <textarea
                         rows="2"
                         data-testid="composer-editor"
@@ -1554,6 +1574,7 @@ export const VirAiChatComposer = defineAppElement<{
                         ></${ViraButton}>
                         <${VirAiChatPermissions.assign({
                             runtimeMode: inputs.runtimeMode,
+                            isMobile: inputs.isMobile,
                         })}
                             ${listen(VirAiChatPermissions.events.runtimeModeChange, (event) => {
                                 dispatch(
@@ -1570,6 +1591,7 @@ export const VirAiChatComposer = defineAppElement<{
                                       <${VirAiChatMcp.assign({
                                           target: inputs.mcpTarget,
                                           isOpen: state.isMcpOpen,
+                                          isMobile: inputs.isMobile,
                                       })}
                                           ${listen(VirAiChatMcp.events.openChange, (event) => {
                                               updateState({
@@ -1592,6 +1614,7 @@ export const VirAiChatComposer = defineAppElement<{
                             checksSpeedTier: true,
                             threadId: inputs.threadId,
                             isDisabled: inputs.isBusy,
+                            isMobile: inputs.isMobile,
                         })}
                             ${listen(VirAiChatModelPicker.events.modelChange, (event) => {
                                 dispatch(
@@ -1610,6 +1633,7 @@ export const VirAiChatComposer = defineAppElement<{
                             showsPlanUsage: true,
                             hourCycle: inputs.hourCycle,
                             unsetLabel: 'Use default',
+                            isMobile: inputs.isMobile,
                         })}
                             ${listen(VirAiChatAuthPicker.events.authMethodChange, (event) => {
                                 dispatch(

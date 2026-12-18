@@ -1,4 +1,5 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
 import {extractErrorMessage, wait} from '@augment-vir/common';
 import {css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
@@ -9,8 +10,6 @@ import {
     LucideRotateCcwKeyIcon,
     LucideRotateCwIcon,
     LucideTrashIcon,
-    PopoverAnchor,
-    PopoverTrigger,
     tooltip,
     ViraButton,
     ViraCheckbox,
@@ -19,16 +18,15 @@ import {
     ViraIcon,
     ViraInput,
     ViraLink,
-    ViraPopoverTrigger,
     viraShadows,
     ViraSize,
     ViraTag,
     viraThemeByKeys,
-    type PopoverManager,
     type ViraThemeColorName,
 } from 'vira';
 import {findMcpTargetKey, McpServerState, type McpServer, type McpTarget} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
+import {VirAiChatChipMenu, type ChipMenuControls} from './vir-ai-chat-chip-menu.element.js';
 
 /** Unset where the row's checkbox already says it all. */
 const mcpStateDisplays: Readonly<
@@ -86,37 +84,65 @@ function renderStatusTag(serverState: McpServerState, isChanging: boolean) {
     return tag;
 }
 
-const triggerLabelsByServerList = new WeakMap<ReadonlyArray<Readonly<McpServer>>, string>();
-const defaultTriggerLabel = 'MCP servers';
+const mcpServersTitle = 'MCP servers';
 
-function readTriggerLabel(servers: ReadonlyArray<Readonly<McpServer>> | undefined) {
+const emptyServerListSummary = {
+    triggerLabel: mcpServersTitle,
+    hasPendingServer: false,
+};
+const serverListSummaries = new WeakMap<
+    ReadonlyArray<Readonly<McpServer>>,
+    Readonly<typeof emptyServerListSummary>
+>();
+const signInChecksByServerList = new WeakMap<
+    ReadonlyArray<Readonly<McpServer>>,
+    Readonly<{serverName: string; isAwaiting: boolean}>
+>();
+
+function readServerListSummary(servers: ReadonlyArray<Readonly<McpServer>> | undefined) {
     if (!servers?.length) {
-        return defaultTriggerLabel;
+        return emptyServerListSummary;
     }
-    const cached = triggerLabelsByServerList.get(servers);
+    const cached = serverListSummaries.get(servers);
     if (cached) {
         return cached;
     }
-    const connectedCount = servers.reduce((count, server) => {
-        return count + (server.state === McpServerState.Connected ? 1 : 0);
-    }, 0);
-    const label =
-        connectedCount < servers.length
-            ? `MCP servers: ${connectedCount} of ${servers.length} connected`
-            : defaultTriggerLabel;
-    triggerLabelsByServerList.set(servers, label);
-    return label;
+    const connectedCount = servers.filter(({state}) => state === McpServerState.Connected).length;
+    const hasPendingServer = servers.some(({state}) => state === McpServerState.Pending);
+    const summary = {
+        triggerLabel:
+            connectedCount < servers.length
+                ? `${mcpServersTitle}: ${connectedCount} of ${servers.length} connected`
+                : emptyServerListSummary.triggerLabel,
+        hasPendingServer,
+    };
+    serverListSummaries.set(servers, summary);
+    return summary;
 }
 
-const mcpPopoverTrigger = ViraPopoverTrigger.assign({
-    trigger: PopoverTrigger.Click,
-    popoverAnchor: PopoverAnchor.Left,
-    keepOpenAfterInteraction: true,
-    useInsideFocus: true,
-    popoverOffset: {
-        vertical: 4,
-    },
-});
+function reuseUnchangedServers({
+    previous,
+    next,
+}: Readonly<{
+    previous: ReadonlyArray<Readonly<McpServer>> | undefined;
+    next: ReadonlyArray<Readonly<McpServer>>;
+}>) {
+    if (!previous || previous === next) {
+        return next;
+    }
+    let updated: Readonly<McpServer>[] | undefined;
+    next.forEach((server, index) => {
+        const previousServer = previous[index];
+        if (previousServer && check.deepEquals(previousServer, server)) {
+            updated?.push(previousServer);
+        } else {
+            updated ||= previous.slice(0, index);
+            updated.push(server);
+        }
+    });
+    return updated || (previous.length === next.length ? previous : previous.slice(0, next.length));
+}
+
 const plugIconBinding = ViraIcon.assign({
     icon: createSizedIcon(LucidePlugIcon, 14),
 });
@@ -136,6 +162,8 @@ const removeIcon = createSizedIcon(LucideTrashIcon, 14);
 export const VirAiChatMcp = defineAppElement<{
     target: McpTarget;
     isOpen: boolean;
+    /** Opens the list in a modal instead of a popover. */
+    isMobile: boolean;
 }>()({
     tagName: 'vir-ai-chat-mcp',
     events: {
@@ -145,7 +173,7 @@ export const VirAiChatMcp = defineAppElement<{
         return {
             wasOpen: false,
             /** Unset until the first list arrives. */
-            servers: undefined as McpServer[] | undefined,
+            servers: undefined as ReadonlyArray<Readonly<McpServer>> | undefined,
             error: '',
             /** The server whose change is in flight. Empty for none. */
             busyServerName: '',
@@ -167,8 +195,8 @@ export const VirAiChatMcp = defineAppElement<{
             isAddFormOpen: false,
             newServerName: '',
             newServerUrl: '',
-            /** Opens and closes the popover, once the popover trigger has started. */
-            popoverManager: undefined as PopoverManager | undefined,
+            /** Opens and closes the menu, once it has started. */
+            menuControls: undefined as ChipMenuControls | undefined,
         };
     },
     styles() {
@@ -336,21 +364,31 @@ export const VirAiChatMcp = defineAppElement<{
 
         /** Whether the user started signing in to one of `servers` that still needs it. */
         function isAwaitingSignIn(servers: ReadonlyArray<Readonly<McpServer>>) {
-            return (
-                state.signIn?.targetKey === findMcpTargetKey(inputs.target) &&
-                servers.some((server) => {
-                    return (
-                        server.name === state.signIn?.serverName &&
-                        /**
-                         * Claude Code marks a server it can't find in the folder's config, such as
-                         * a plugin's, as failed instead of needing sign-in once its saved sign-in
-                         * is forgotten.
-                         */
-                        (server.state === McpServerState.NeedsAuth ||
-                            server.state === McpServerState.Failed)
-                    );
-                })
-            );
+            const signIn = state.signIn;
+            if (!signIn || signIn.targetKey !== findMcpTargetKey(inputs.target)) {
+                return false;
+            }
+            const cached = signInChecksByServerList.get(servers);
+            if (cached?.serverName === signIn.serverName) {
+                return cached.isAwaiting;
+            }
+            const isAwaiting = servers.some((server) => {
+                return (
+                    server.name === signIn.serverName &&
+                    /**
+                     * Claude Code marks a server it can't find in the folder's config, such as a
+                     * plugin's, as failed instead of needing sign-in once its saved sign-in is
+                     * forgotten.
+                     */
+                    (server.state === McpServerState.NeedsAuth ||
+                        server.state === McpServerState.Failed)
+                );
+            });
+            signInChecksByServerList.set(servers, {
+                serverName: signIn.serverName,
+                isAwaiting,
+            });
+            return isAwaiting;
         }
 
         async function showReply(
@@ -367,17 +405,30 @@ export const VirAiChatMcp = defineAppElement<{
                 if (!isCurrentTarget() || !canShowReply()) {
                     return undefined;
                 }
-                updateState({
-                    servers: reply.servers,
-                    error: reply.error,
+                const previousServers = state.servers;
+                const servers = reuseUnchangedServers({
+                    previous: previousServers,
+                    next: reply.servers,
                 });
-                if (!isAwaitingSignIn(reply.servers)) {
+                const shouldClearSignIn =
+                    (state.signIn || state.callbackUrl) && !isAwaitingSignIn(servers);
+                if (
+                    servers !== previousServers ||
+                    reply.error !== state.error ||
+                    shouldClearSignIn
+                ) {
                     updateState({
-                        signIn: undefined,
-                        callbackUrl: '',
+                        servers,
+                        error: reply.error,
+                        ...(shouldClearSignIn
+                            ? {
+                                  signIn: undefined,
+                                  callbackUrl: '',
+                              }
+                            : {}),
                     });
                 }
-                return reply.servers;
+                return servers;
             } catch (error) {
                 if (isCurrentTarget() && canShowReply()) {
                     updateState({
@@ -420,10 +471,7 @@ export const VirAiChatMcp = defineAppElement<{
                 !isCurrentTarget() ||
                 state.isPolling ||
                 !servers ||
-                !(
-                    servers.some((server) => server.state === McpServerState.Pending) ||
-                    isAwaitingSignIn(servers)
-                )
+                !(readServerListSummary(servers).hasPendingServer || isAwaitingSignIn(servers))
             ) {
                 return;
             }
@@ -433,7 +481,12 @@ export const VirAiChatMcp = defineAppElement<{
             await wait({
                 seconds: 2,
             });
-            const next = isCurrentTarget() && inputs.isOpen ? await readServers(false) : undefined;
+            const next =
+                isCurrentTarget() && inputs.isOpen
+                    ? state.busyServerName
+                        ? state.servers
+                        : await readServers(false)
+                    : undefined;
             if (mountSignal.aborted) {
                 return;
             }
@@ -543,14 +596,37 @@ export const VirAiChatMcp = defineAppElement<{
         }
 
         function renderServerRow(server: Readonly<McpServer>) {
-            const isBusy = !!state.busyServerName;
-            const isEnabled = server.state !== McpServerState.Disabled;
-            const isConnected = server.state === McpServerState.Connected;
-            const scopeLabel = isConnected && server.scope ? `${server.scope} · ` : server.scope;
             const signIn =
                 state.signIn?.targetKey === targetKey && state.signIn.serverName === server.name
                     ? state.signIn
                     : undefined;
+            return guard(
+                [
+                    server,
+                    targetKey,
+                    mountSignal,
+                    !!state.busyServerName,
+                    state.busyServerName === server.name,
+                    signIn,
+                    signIn?.isCallbackExpected ? state.callbackUrl : undefined,
+                ],
+                () => {
+                    return renderServerRowContents({
+                        server,
+                        signIn,
+                    });
+                },
+            );
+        }
+
+        function renderServerRowContents({
+            server,
+            signIn,
+        }: Readonly<{server: Readonly<McpServer>; signIn: typeof state.signIn}>) {
+            const isBusy = !!state.busyServerName;
+            const isEnabled = server.state !== McpServerState.Disabled;
+            const isConnected = server.state === McpServerState.Connected;
+            const scopeLabel = isConnected && server.scope ? `${server.scope} · ` : server.scope;
             const isSignInForced = server.state !== McpServerState.NeedsAuth;
             const signInLabel = isSignInForced
                 ? `Sign in to ${server.name} again`
@@ -839,29 +915,33 @@ export const VirAiChatMcp = defineAppElement<{
         }
 
         const servers = state.servers;
-        const triggerLabel = readTriggerLabel(servers);
+        const {triggerLabel} = readServerListSummary(servers);
 
-        /** Opens or closes the popover when the chat changes `isOpen`, such as for `/mcp`. */
-        const popoverManager = state.popoverManager;
-        if (popoverManager && popoverManager.isOpen() !== inputs.isOpen) {
+        /** Opens or closes the menu when the chat changes `isOpen`, such as for `/mcp`. */
+        const menuControls = state.menuControls;
+        if (menuControls && menuControls.isOpen() !== inputs.isOpen) {
             /** Waits for the trigger to render, since a popover that isn't in the page can't open. */
             queueMicrotask(() => {
                 if (inputs.isOpen) {
-                    popoverManager.show();
+                    menuControls.show();
                 } else {
-                    popoverManager.hide();
+                    menuControls.hide();
                 }
             });
         }
 
         return html`
-            <${mcpPopoverTrigger}
-                ${listen(ViraPopoverTrigger.events.init, (event) => {
+            <${VirAiChatChipMenu.assign({
+                isMobile: inputs.isMobile,
+                menuTitle: mcpServersTitle,
+                useInsideFocus: true,
+            })}
+                ${listen(VirAiChatChipMenu.events.init, (event) => {
                     updateState({
-                        popoverManager: event.detail.popoverManager,
+                        menuControls: event.detail,
                     });
                 })}
-                ${listen(ViraPopoverTrigger.events.openChange, (event) => {
+                ${listen(VirAiChatChipMenu.events.openChange, (event) => {
                     dispatch(
                         new events.openChange({
                             detail: event.detail,
@@ -871,7 +951,7 @@ export const VirAiChatMcp = defineAppElement<{
             >
                 <span
                     class="chip ${inputs.isOpen ? 'open' : ''}"
-                    slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
+                    slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
                     aria-label=${triggerLabel}
                     ${guard([triggerLabel], () => tooltip(triggerLabel))}
                 >
@@ -881,11 +961,15 @@ export const VirAiChatMcp = defineAppElement<{
                     ? html`
                           <div
                               class="popover"
-                              slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-popover']}
+                              slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-menu']}
                               role="dialog"
-                              aria-label="MCP servers"
+                              aria-label=${mcpServersTitle}
                           >
-                              <div class="heading">MCP servers</div>
+                              ${inputs.isMobile
+                                  ? nothing
+                                  : html`
+                                        <div class="heading">${mcpServersTitle}</div>
+                                    `}
                               ${state.error
                                   ? html`
                                         <span class="error">${state.error}</span>
@@ -925,7 +1009,7 @@ export const VirAiChatMcp = defineAppElement<{
                           </div>
                       `
                     : nothing}
-            </${ViraPopoverTrigger}>
+            </${VirAiChatChipMenu}>
         `;
     },
 });
