@@ -375,22 +375,30 @@ export function createUiLayout(
             if (!current) {
                 return;
             }
-            const next = {
-                ...current,
-                mainTabOrder: [
-                    ...(order || current.mainTabOrder),
-                ],
-                enabledActivities: {
-                    ...(enabledActivities || current.enabledActivities),
-                },
-            };
+            const mainTabOrder =
+                order && !check.deepEquals(order, current.mainTabOrder)
+                    ? [...order]
+                    : current.mainTabOrder;
+            const nextEnabledActivities =
+                enabledActivities && !check.deepEquals(current.enabledActivities, enabledActivities)
+                    ? {
+                          ...enabledActivities,
+                      }
+                    : current.enabledActivities;
             if (
-                check.deepEquals(next.mainTabOrder, current.mainTabOrder) &&
-                check.deepEquals(next.enabledActivities, current.enabledActivities)
+                mainTabOrder === current.mainTabOrder &&
+                nextEnabledActivities === current.enabledActivities
             ) {
                 return;
             }
-            setLayout(next, 'setActivityBar');
+            setLayout(
+                {
+                    ...current,
+                    mainTabOrder,
+                    enabledActivities: nextEnabledActivities,
+                },
+                'setActivityBar',
+            );
             void save(() => {
                 return fetchApi(activityBarSaveEndpoint, HttpMethod.Put, {
                     requestData: {

@@ -1,13 +1,15 @@
 import {
+    createLogTimestampFormatter,
     listSlowestEntries,
     TimedDebugLogEvent,
     type clientDebugLogRequestShape,
 } from '@agent-storm/common';
 import {randomString, wrapInTry} from '@augment-vir/common';
-import {convertDuration, createUtcIsoString, type AnyDuration} from 'date-vir';
+import {convertDuration, type AnyDuration} from 'date-vir';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 
 const windowId = randomString(8);
+const formatDebugLogTime = createLogTimestampFormatter();
 
 /** Mutated in place: entries collect here between sends. */
 const pending: {
@@ -23,8 +25,6 @@ const pending: {
             respondedAt: number;
         }>
     >;
-    /** Reused by entries logged in the same millisecond, so the ISO string is built once. */
-    lastLogTime: Readonly<{atMs: number; isoString: string}> | undefined;
     isSendScheduled: boolean;
     /** Follows the `enableDebugLogs` setting. */
     isEnabled: boolean;
@@ -35,7 +35,6 @@ const pending: {
 } = {
     entries: [],
     requestTimings: [],
-    lastLogTime: undefined,
     isSendScheduled: false,
     isEnabled: false,
     send: undefined,
@@ -482,15 +481,8 @@ export function logDebug(event: string, details: unknown) {
     if (!pending.isEnabled) {
         return;
     }
-    const loggedAt = Date.now();
-    if (pending.lastLogTime?.atMs !== loggedAt) {
-        pending.lastLogTime = {
-            atMs: loggedAt,
-            isoString: createUtcIsoString(loggedAt),
-        };
-    }
     pending.entries.push({
-        at: pending.lastLogTime.isoString,
+        at: formatDebugLogTime(Date.now()),
         event,
         details,
     });

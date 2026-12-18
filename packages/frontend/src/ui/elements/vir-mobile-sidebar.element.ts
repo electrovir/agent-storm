@@ -99,7 +99,7 @@ export const VirMobileSidebar = defineAppElement<{
             dialogElement: undefined as HTMLDialogElement | undefined,
             removeSwipeListeners: undefined as (() => void) | undefined,
             /** Activities shown so far, so each sidebar only loads once it's needed. */
-            shownActivityIds: [] as ReadonlyArray<string>,
+            shownActivityIds: new Set<string>(),
         };
     },
     cleanup({state}) {
@@ -211,12 +211,9 @@ export const VirMobileSidebar = defineAppElement<{
     `,
     render({inputs, state, updateState}) {
         const activityId = inputs.activityId;
-        if (!state.shownActivityIds.includes(activityId)) {
+        if (!state.shownActivityIds.has(activityId)) {
             updateState({
-                shownActivityIds: [
-                    ...state.shownActivityIds,
-                    activityId,
-                ],
+                shownActivityIds: new Set(state.shownActivityIds).add(activityId),
             });
         }
         const currentActivity = findActivityById(inputs.context.activities, activityId);
@@ -353,7 +350,7 @@ export const VirMobileSidebar = defineAppElement<{
                         const isCurrent = activity.id === activityId;
                         if (
                             !activity.sidebar ||
-                            !(isCurrent || state.shownActivityIds.includes(activity.id))
+                            !(isCurrent || state.shownActivityIds.has(activity.id))
                         ) {
                             return nothing;
                         }

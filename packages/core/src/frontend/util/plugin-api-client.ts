@@ -23,11 +23,16 @@ type PluginEventListener = Readonly<{
     callback(data: unknown): void;
 }>;
 
+type PluginEventSubscribers = {
+    callbacks: Set<PluginEventListener['callback']>;
+    snapshot: ReadonlyArray<PluginEventListener['callback']> | undefined;
+};
+
 type PluginEventsSocket = ClientWebSocket<typeof pluginEventsWebSocket>;
 
 /** The one events socket every plugin's listeners share, open only while any listener is. */
 const pluginEvents: {
-    listenersByPlugin: Map<string, Map<string, ReadonlyArray<PluginEventListener['callback']>>>;
+    listenersByPlugin: Map<string, Map<string, PluginEventSubscribers>>;
     socket: Promise<PluginEventsSocket | undefined> | undefined;
     /** Run each time the socket opens again after having been closed. */
     reconnectListeners: ReadonlyArray<() => void>;
@@ -77,10 +82,16 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
                         return;
                     }
                     pluginEvents.lastMessageAt = Date.now();
-                    pluginEvents.listenersByPlugin
+                    const subscribers = pluginEvents.listenersByPlugin
                         .get(message.pluginId)
-                        ?.get(message.event)
-                        ?.forEach((callback) => callback(message.data));
+                        ?.get(message.event);
+                    if (subscribers) {
+                        /** Listeners can change the subscriptions during delivery. */
+                        subscribers.snapshot ||= [...subscribers.callbacks];
+                        subscribers.snapshot.forEach((callback) => {
+                            callback(message.data);
+                        });
+                    }
                 },
                 async close() {
                     if (!isCurrent()) {
@@ -148,10 +159,14 @@ function addPluginEventListener({pluginId, event, callback}: PluginEventListener
         pluginId,
         () => new Map(),
     );
-    listenersByEvent.set(event, [
-        ...(listenersByEvent.get(event) || []),
-        callback,
-    ]);
+    const subscribers = getOrSetFromMap(listenersByEvent, event, () => {
+        return {
+            callbacks: new Set<PluginEventListener['callback']>(),
+            snapshot: undefined,
+        };
+    });
+    subscribers.callbacks.add(callback);
+    subscribers.snapshot = undefined;
     pluginEvents.socket ||= connectPluginEvents();
     pluginEvents.silenceCheckTimer ||= setInterval(() => {
         void replaceSilentSocket();
@@ -161,13 +176,14 @@ function addPluginEventListener({pluginId, event, callback}: PluginEventListener
 async function removePluginEventListener({pluginId, event, callback}: PluginEventListener) {
     const listenersByEvent = pluginEvents.listenersByPlugin.get(pluginId);
     if (listenersByEvent) {
-        const remaining = listenersByEvent.get(event)?.filter((entry) => entry !== callback);
-        if (remaining?.length) {
-            listenersByEvent.set(event, remaining);
-        } else {
-            listenersByEvent.delete(event);
-            if (!listenersByEvent.size) {
-                pluginEvents.listenersByPlugin.delete(pluginId);
+        const subscribers = listenersByEvent.get(event);
+        if (subscribers?.callbacks.delete(callback)) {
+            subscribers.snapshot = undefined;
+            if (!subscribers.callbacks.size) {
+                listenersByEvent.delete(event);
+                if (!listenersByEvent.size) {
+                    pluginEvents.listenersByPlugin.delete(pluginId);
+                }
             }
         }
     }

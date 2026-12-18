@@ -452,6 +452,20 @@ describe(splitTab.name, () => {
 });
 
 describe(resizeSplit.name, () => {
+    it('keeps the layout when the split already has the requested proportions', () => {
+        const layout = createTwoGroups();
+        assert.strictEquals(
+            resizeSplit(layout, {
+                splitId: layout.rootId,
+                sizes: [
+                    4,
+                    4,
+                ],
+            }),
+            layout,
+        );
+    });
+
     it('normalizes sizes', () => {
         const start = createTwoGroups();
         const layout = resizeSplit(start, {
@@ -1037,6 +1051,43 @@ describe(isTabLayoutConsistent.name, () => {
 });
 
 describe(joinTabLayout.name, () => {
+    it('reuses groups whose selections stay the same', () => {
+        const start = createTwoGroups();
+        const {shared, selection} = splitTabLayout(selectTab(start, 'b'));
+        const original = joinTabLayout(shared, []);
+        const joined = joinTabLayout(shared, [
+            selection,
+        ]);
+        const unchangedGroupId = assertWrap.isDefined(listGroupIds(shared)[1]);
+
+        assert.strictEquals(joined.groups[unchangedGroupId], original.groups[unchangedGroupId]);
+        assert.deepEquals(
+            [
+                findActiveTabId(original),
+                findActiveTabId(joined),
+            ],
+            [
+                'a',
+                'b',
+            ],
+        );
+    });
+
+    it('shares tab order across selections and reads it again after a tab closes', () => {
+        const start = createTwoGroups();
+        const {shared, selection} = splitTabLayout(selectTab(start, 'c'));
+        const originalOrder = listTabIds(joinTabLayout(shared, []));
+        const joined = joinTabLayout(shared, [
+            selection,
+        ]);
+
+        assert.strictEquals(listTabIds(joined), originalOrder);
+        assert.deepEquals(listTabIds(closeTab(joined, 'b')), [
+            'a',
+            'c',
+        ]);
+    });
+
     it('restores the selection that was split off', () => {
         const start = selectTab(createTwoGroups(), 'b');
         const {shared, selection} = splitTabLayout(start);

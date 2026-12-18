@@ -31,6 +31,8 @@ type FolderSettingsSnapshot = Readonly<
     }
 >;
 
+const sidebarKeysByRow = new WeakMap<object, ReadonlyArray<PropertyKey>>();
+
 function areSidebarRowsEqual<Row extends object>({
     previous,
     next,
@@ -43,18 +45,27 @@ function areSidebarRowsEqual<Row extends object>({
     } else if (!previous || !next) {
         return false;
     }
-    const previousKeys = getObjectTypedKeys(previous);
+    const cachedKeys = sidebarKeysByRow.get(previous);
+    const previousKeys = cachedKeys || getObjectTypedKeys(previous);
+    if (!cachedKeys) {
+        sidebarKeysByRow.set(previous, previousKeys);
+    }
     const nextKeys = getObjectTypedKeys(next);
     return (
         previousKeys.length === nextKeys.length &&
-        previousKeys.every((key, index) => {
-            if (key !== nextKeys[index] && !Object.hasOwn(next, key)) {
+        nextKeys.every((key, index) => {
+            if (key !== previousKeys[index] && !Object.hasOwn(previous, key)) {
                 return false;
             }
-            const previousValue = previous[key];
-            const nextValue = next[key];
+            const previousValue: unknown = previous[key];
+            const nextValue: unknown = next[key];
             return (
-                Object.is(previousValue, nextValue) || check.deepEquals(previousValue, nextValue)
+                Object.is(previousValue, nextValue) ||
+                (check.isArray(previousValue) &&
+                    !previousValue.length &&
+                    check.isArray(nextValue) &&
+                    !nextValue.length) ||
+                check.deepEquals(previousValue, nextValue)
             );
         })
     );

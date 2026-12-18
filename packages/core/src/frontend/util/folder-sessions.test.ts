@@ -25,6 +25,181 @@ describe(createFolderSessions.name, () => {
         ],
     };
 
+    it('shares a startup read across pane scopes and reads again after dispatch', async () => {
+        const scopedSession = {
+            id: 'review',
+            name: 'Review tab',
+            scope: 'review',
+        };
+        const sessions = {
+            [PaneKind.Shell]: [
+                ...initialSessions[PaneKind.Shell],
+                scopedSession,
+            ],
+        };
+        const originalFetch = client.fetchOverride;
+        const startupResponse = new DeferredPromise<Response>();
+        let reads = 0;
+        client.fetchOverride = (_url, _request, {path}) => {
+            assert.strictEquals(path, sessionListEndpoint.path);
+            return ++reads === 1 ? startupResponse.promise : Response.json(initialSessions);
+        };
+        const unscoped = createFolderSessions({
+            folder: '/repo',
+        });
+        const scoped = createFolderSessions({
+            folder: '/repo',
+            scope: scopedSession.scope,
+        });
+        const peer = createFolderSessions({
+            folder: '/repo',
+            scope: scopedSession.scope,
+        });
+        try {
+            await waitUntil(() => !!reads);
+            const readsBeforeLaterMount = reads;
+            const later = createFolderSessions({
+                folder: '/repo',
+            });
+            try {
+                await waitUntil(() => !!later.value.sessions);
+                startupResponse.resolve(Response.json(sessions));
+                await waitUntil(() => {
+                    return (
+                        !!unscoped.value.sessions &&
+                        !!scoped.value.sessions &&
+                        !!peer.value.sessions
+                    );
+                });
+
+                assert.deepEquals(peer.value.sessions, scoped.value.sessions);
+                assert.notStrictEquals(
+                    peer.value.sessions?.[PaneKind.Shell],
+                    scoped.value.sessions?.[PaneKind.Shell],
+                );
+
+                assert.deepEquals(
+                    {
+                        reads,
+                        readsBeforeLaterMount,
+                        unscoped: unscoped.value.sessions,
+                        scoped: scoped.value.sessions,
+                        later: later.value.sessions,
+                    },
+                    {
+                        reads: 2,
+                        readsBeforeLaterMount: 1,
+                        unscoped: initialSessions,
+                        scoped: {
+                            [PaneKind.Shell]: [
+                                scopedSession,
+                            ],
+                        },
+                        later: initialSessions,
+                    },
+                );
+            } finally {
+                later.destroy();
+            }
+        } finally {
+            unscoped.destroy();
+            scoped.destroy();
+            peer.destroy();
+            client.fetchOverride = originalFetch;
+        }
+    });
+
+    it('shares queued discovery reads across scopes and reads again after dispatch', async () => {
+        const watchSession = {
+            id: 'watch',
+            name: 'Watch tab',
+            scope: 'watch',
+        };
+        const discoveredSessions = {
+            [PaneKind.Shell]: [
+                ...initialSessions[PaneKind.Shell],
+                watchSession,
+            ],
+        };
+        const originalFetch = client.fetchOverride;
+        client.fetchOverride = () => Response.json(initialSessions);
+        const unscoped = createFolderSessions({
+            folder: '/repo',
+        });
+        const watching = createFolderSessions({
+            folder: '/repo',
+            scope: 'watch',
+        });
+        const later = createFolderSessions({
+            folder: '/repo',
+        });
+
+        try {
+            await waitUntil(() => {
+                return (
+                    !!unscoped.value.sessions && !!watching.value.sessions && !!later.value.sessions
+                );
+            });
+            const firstRead = new DeferredPromise<Response>();
+            let reads = 0;
+            client.fetchOverride = (_url, _request, {path}) => {
+                assert.strictEquals(path, sessionListEndpoint.path);
+                return ++reads === 1 ? firstRead.promise : Response.json(discoveredSessions);
+            };
+            const syncInput = {
+                sessionStatuses: [
+                    {
+                        kind: PaneKind.Shell,
+                        sessionId: watchSession.id,
+                        status: PaneStatus.Idle,
+                    },
+                ],
+                watchSessionId: watchSession.id,
+            };
+            unscoped.sync(syncInput);
+            watching.sync(syncInput);
+            await waitUntil(() => reads > 0);
+            const readsBeforeLaterSync = reads;
+            later.sync(syncInput);
+            await waitUntil(() => {
+                return later.value.sessions?.[PaneKind.Shell].some(
+                    ({id}) => id === watchSession.id,
+                );
+            });
+            firstRead.resolve(Response.json(discoveredSessions));
+            await waitUntil(() => {
+                return (
+                    unscoped.value.sessions?.[PaneKind.Shell].some(
+                        ({id}) => id === watchSession.id,
+                    ) && !!watching.value.sessions?.[PaneKind.Shell].length
+                );
+            });
+            assert.deepEquals(
+                {
+                    readsBeforeLaterSync,
+                    reads,
+                    unscoped: unscoped.value.sessions,
+                    watching: watching.value.sessions,
+                },
+                {
+                    readsBeforeLaterSync: 1,
+                    reads: 2,
+                    unscoped: discoveredSessions,
+                    watching: {
+                        [PaneKind.Shell]: [
+                            watchSession,
+                        ],
+                    },
+                },
+            );
+        } finally {
+            unscoped.destroy();
+            watching.destroy();
+            later.destroy();
+            client.fetchOverride = originalFetch;
+        }
+    });
+
     it('keeps a tab closed when a create response is delayed', async () => {
         const newSession = {
             id: 'created',
@@ -250,9 +425,13 @@ describe(createFolderSessions.name, () => {
                 newSession,
             ],
         };
+        let liveStatusReads = 0;
         const liveStatus = {
             kind: PaneKind.Shell,
-            sessionId: newSession.id,
+            get sessionId() {
+                liveStatusReads++;
+                return newSession.id;
+            },
             status: PaneStatus.Idle,
         };
         const sessionStatuses = [
@@ -307,6 +486,8 @@ describe(createFolderSessions.name, () => {
             });
             folderSessions.sync(syncInput);
             folderSessions.sync(syncInput);
+            folderSessions.sync(newPoll);
+            assert.strictEquals(liveStatusReads, 1);
             await publishedFailure.promise;
             assert.strictEquals(discoveryReads, 2);
             await waitUntil(() => !folderSessions.value.error);

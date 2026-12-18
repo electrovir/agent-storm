@@ -146,9 +146,12 @@ describe(createUiLayout.name, () => {
             await layoutLoaded.promise;
             stopListening();
 
+            const initialVisibility = layout.value.layout?.enabledActivities;
+            assert.isDefined(initialVisibility);
             layout.setActivityBar({
                 order: savedLayout.mainTabOrder,
             });
+            assert.strictEquals(layout.value.layout?.enabledActivities, initialVisibility);
             folderData.setValue(folderDataWithLayoutRevision(3));
             await wait({
                 milliseconds: 1,
@@ -172,7 +175,7 @@ describe(createUiLayout.name, () => {
                 {
                     layoutReads,
                     readsDuringSave,
-                    order: layout.value.layout?.mainTabOrder,
+                    order: layout.value.layout.mainTabOrder,
                 },
                 {
                     layoutReads: 2,

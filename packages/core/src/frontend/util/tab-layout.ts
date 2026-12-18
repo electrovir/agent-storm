@@ -156,6 +156,7 @@ export function listGroupIds(layout: Readonly<SharedTabLayout>) {
 }
 
 const groupOrderByLayout = new WeakMap<Readonly<SharedTabLayout>, ReadonlyArray<string>>();
+const tabOrderByGroupOrder = new WeakMap<ReadonlyArray<string>, ReadonlyArray<string>>();
 
 function readGroupOrder(layout: Readonly<SharedTabLayout>) {
     return getOrSetFromMap(groupOrderByLayout, layout, () => listGroupIds(layout));
@@ -163,13 +164,19 @@ function readGroupOrder(layout: Readonly<SharedTabLayout>) {
 
 /** Every tab in the layout, group by group. This is the order mobile's single tab strip shows. */
 export function listTabIds(layout: Readonly<SharedTabLayout>) {
-    return readGroupOrder(layout).flatMap((groupId) => layout.groups[groupId]?.tabIds || []);
+    const groupOrder = readGroupOrder(layout);
+    return getOrSetFromMap(tabOrderByGroupOrder, groupOrder, () => {
+        return groupOrder.flatMap((groupId) => layout.groups[groupId]?.tabIds || []);
+    });
 }
 
+const groupIdsByTable = new WeakMap<Readonly<TabLayout['groups']>, ReadonlyArray<string>>();
+
 export function findTabGroupId(layout: Readonly<TabLayout>, tabId: string) {
-    return getObjectTypedKeys(layout.groups).find((groupId) => {
-        return layout.groups[groupId]?.tabIds.includes(tabId);
+    const groupIds = getOrSetFromMap(groupIdsByTable, layout.groups, () => {
+        return getObjectTypedKeys(layout.groups);
     });
+    return groupIds.find((groupId) => layout.groups[groupId]?.tabIds.includes(tabId));
 }
 
 /** The tab showing in the active group. */
@@ -277,8 +284,13 @@ function removeGroup(layout: Readonly<TabLayout>, groupId: string): TabLayout {
  * Takes a tab out of its group without forgetting the tab. The group shows the tab that slid into
  * its place, or the one before it, and closes if it's left empty, unless it's the last group.
  */
-function detachTab(layout: Readonly<TabLayout>, tabId: string): TabLayout {
-    const groupId = findTabGroupId(layout, tabId);
+function detachTab(
+    layout: Readonly<TabLayout>,
+    {
+        tabId,
+        groupId = findTabGroupId(layout, tabId),
+    }: Readonly<{tabId: string; groupId?: string | undefined}>,
+): TabLayout {
     const group = groupId && layout.groups[groupId];
     if (!groupId || !group) {
         return layout;
@@ -613,7 +625,9 @@ export function closeTab(layout: Readonly<TabLayout>, tabId: string): TabLayout 
         return layout;
     }
     return {
-        ...detachTab(layout, tabId),
+        ...detachTab(layout, {
+            tabId,
+        }),
         tabs: omitObjectKeys(layout.tabs, [
             tabId,
         ]),
@@ -653,7 +667,10 @@ export function moveTab(
                       },
                   },
               }
-            : detachTab(layout, tabId);
+            : detachTab(layout, {
+                  tabId,
+                  groupId: sourceGroupId,
+              });
     const target = detached.groups[groupId];
     if (!target) {
         return layout;
@@ -697,7 +714,10 @@ export function splitTab(
     if (!sourceGroupId || !target || (sourceGroupId === groupId && target.tabIds.length === 1)) {
         return layout;
     }
-    const detached = detachTab(layout, tabId);
+    const detached = detachTab(layout, {
+        tabId,
+        groupId: sourceGroupId,
+    });
     const newGroupId = `n${detached.nextNodeId}`;
     return insertBeside(
         {
@@ -738,13 +758,17 @@ export function resizeSplit(
     if (!split || sizes.length !== split.childIds.length || total <= 0) {
         return layout;
     }
+    const normalizedSizes = sizes.map((size) => size / total);
+    if (check.deepEquals(split.sizes, normalizedSizes)) {
+        return layout;
+    }
     return {
         ...layout,
         splits: {
             ...layout.splits,
             [splitId]: {
                 ...split,
-                sizes: sizes.map((size) => size / total),
+                sizes: normalizedSizes,
             },
         },
     };
@@ -815,7 +839,11 @@ export function syncSessionTabs(
     }, undefined);
     const pruned = closedTabIds
         ? {
-              ...[...closedTabIds].reduce(detachTab, layout),
+              ...[...closedTabIds].reduce((current, tabId) => {
+                  return detachTab(current, {
+                      tabId,
+                  });
+              }, layout),
               tabs: typedObjectFromEntries(
                   filterMap(
                       getObjectTypedKeys(layout.tabs),
@@ -1084,6 +1112,11 @@ function findValidSelectionId(
     return undefined;
 }
 
+const joinedGroupsBySharedGroup = new WeakMap<
+    Readonly<SharedTabLayout['groups'][string]>,
+    Readonly<TabLayout['groups'][string]>
+>();
+
 /**
  * Joins a shared layout with the first of `selections` that's valid for each group, so a selection
  * whose tab or group another window closed falls back to the next one. Past the last, each group
@@ -1097,15 +1130,22 @@ export function joinTabLayout(
     const joined = {
         ...shared,
         groups: mapObjectValues(shared.groups, (groupId, group) => {
-            return {
+            const activeTabId =
+                findValidSelectionId(selections, group.tabIds, (selection) => {
+                    return selection.activeTabIdByGroup[groupId];
+                }) ||
+                group.tabIds[0] ||
+                '';
+            const cached = joinedGroupsBySharedGroup.get(group);
+            if (cached?.activeTabId === activeTabId) {
+                return cached;
+            }
+            const joinedGroup = {
                 ...group,
-                activeTabId:
-                    findValidSelectionId(selections, group.tabIds, (selection) => {
-                        return selection.activeTabIdByGroup[groupId];
-                    }) ||
-                    group.tabIds[0] ||
-                    '',
+                activeTabId,
             };
+            joinedGroupsBySharedGroup.set(group, joinedGroup);
+            return joinedGroup;
         }),
         activeGroupId:
             findValidSelectionId(selections, groupIds, (selection) => selection.activeGroupId) ||
@@ -1123,16 +1163,27 @@ export function extractTabSelection(layout: Readonly<TabLayout>) {
     } satisfies TabSelection;
 }
 
+const sharedGroupsByTabIds = new WeakMap<
+    ReadonlyArray<string>,
+    SharedTabLayout['groups'][string]
+>();
+
 /** The reverse of {@link joinTabLayout}. */
 export function splitTabLayout(layout: Readonly<TabLayout>) {
     const shared: SharedTabLayout = {
         ...omitObjectKeys(layout, [
             'activeGroupId',
         ]),
-        groups: mapObjectValues(layout.groups, (groupId, group) => {
-            return {
-                tabIds: group.tabIds,
+        groups: mapObjectValues(layout.groups, (_groupId, {tabIds}) => {
+            const cached = sharedGroupsByTabIds.get(tabIds);
+            if (cached) {
+                return cached;
+            }
+            const sharedGroup = {
+                tabIds,
             };
+            sharedGroupsByTabIds.set(tabIds, sharedGroup);
+            return sharedGroup;
         }),
     };
     return {

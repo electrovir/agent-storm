@@ -92,10 +92,13 @@ export type PluginServerHost = Readonly<{
     loadFolderSettings(folder: string): Promise<AgentStormConfig[]>;
     /** The sidebar's folders. */
     listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
-    /** Cached PR states for the sidebar's discovered folders. */
+    /** Cached branches and PR states for the sidebar's discovered folders. */
     listFolderPrStatuses(): ReadonlyArray<
         Readonly<
-            SelectFrom<FolderInfo, {path: true; prUrl: true; prStatus: true; prBaseBranch: true}>
+            SelectFrom<
+                FolderInfo,
+                {path: true; branch: true; prUrl: true; prStatus: true; prBaseBranch: true}
+            >
         >
     >;
     /** The repo a discovered folder belongs to. Undefined for an unlisted folder. */

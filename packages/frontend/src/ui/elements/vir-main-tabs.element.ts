@@ -21,7 +21,6 @@ import {
     filterMap,
     getObjectTypedKeys,
     getObjectTypedValues,
-    getOrSet,
     getOrSetFromMap,
     type PartialWithUndefined,
 } from '@augment-vir/common';
@@ -239,9 +238,13 @@ function createPaneAttentionGroupReader(panes: AppContext['panes']) {
         Readonly<SavedPaneTabs[string]>,
         ReturnType<typeof createTabAttentionSource> | undefined
     >();
-    const sourcesByTabs = new WeakMap<
+    const groupsByTabs = new WeakMap<
         SavedPaneTabs,
-        ReturnType<typeof collectTabAttentionSources>
+        Readonly<{
+            key: string;
+            scope: ReturnType<typeof parsePaneGroupKey>['scope'];
+            sources: ReturnType<typeof collectTabAttentionSources>;
+        }>
     >();
     let panesById: ReadonlyMap<AnyPaneDefinition['id'], AnyPaneDefinition> | undefined;
 
@@ -267,14 +270,21 @@ function createPaneAttentionGroupReader(panes: AppContext['panes']) {
             if (!tabs) {
                 continue;
             }
-            const sources = getOrSetFromMap(sourcesByTabs, tabs, () => {
-                return collectTabAttentionSources(tabs);
-            });
+            const cached = groupsByTabs.get(tabs);
+            const sources = cached?.sources || collectTabAttentionSources(tabs);
+            const group =
+                cached?.key === key
+                    ? cached
+                    : {
+                          key,
+                          scope: sources.length ? parsePaneGroupKey(key).scope : undefined,
+                          sources,
+                      };
+            if (group !== cached) {
+                groupsByTabs.set(tabs, group);
+            }
             if (sources.length) {
-                groups.push({
-                    scope: parsePaneGroupKey(key).scope,
-                    sources,
-                });
+                groups.push(group);
             }
         }
         return groups;
@@ -306,9 +316,7 @@ function groupPaneAttentionScopes(context: AppContext) {
     }
     const groups = readGroups(tabLayouts);
     /** Stays undefined while no pane reports attention, so most renders allocate no sets. */
-    let scopesByAttention:
-        | Partial<Record<PaneAttention, Set<(typeof groups)[number]['scope']>>>
-        | undefined;
+    let scopesByAttention: Map<PaneAttention, Set<(typeof groups)[number]['scope']>> | undefined;
     for (const {scope, sources} of groups) {
         for (const {pane, tabState} of sources) {
             const attention = pane.findAttention?.({
@@ -316,8 +324,18 @@ function groupPaneAttentionScopes(context: AppContext) {
                 context,
             });
             if (attention) {
-                scopesByAttention ||= {};
-                getOrSet(scopesByAttention, attention, () => new Set()).add(scope);
+                scopesByAttention ||= new Map();
+                const scopes = scopesByAttention.get(attention);
+                if (scopes) {
+                    scopes.add(scope);
+                } else {
+                    scopesByAttention.set(
+                        attention,
+                        new Set([
+                            scope,
+                        ]),
+                    );
+                }
             }
         }
     }
@@ -327,7 +345,7 @@ function groupPaneAttentionScopes(context: AppContext) {
     return filterMap(
         paneAttentionOrder,
         ({attention, laterAttentions}) => {
-            const scopes = scopesByAttention[attention];
+            const scopes = scopesByAttention.get(attention);
             return (
                 scopes && {
                     attention,
@@ -335,7 +353,7 @@ function groupPaneAttentionScopes(context: AppContext) {
                     laterScopes: laterAttentions.length
                         ? filterMap(
                               laterAttentions,
-                              (laterAttention) => scopesByAttention[laterAttention],
+                              (laterAttention) => scopesByAttention.get(laterAttention),
                               check.isDefined,
                           )
                         : undefined,

@@ -191,6 +191,9 @@ function readPluginModule({
 }
 
 const pluginCodeCacheName = 'agent-storm-plugin-code';
+const pluginCodeCache: {opening: Promise<Cache | undefined> | undefined} = {
+    opening: undefined,
+};
 
 function createPluginCodeCacheKey({
     pluginId,
@@ -246,7 +249,10 @@ async function storePluginCode({
  * every load. The server only lists a hash it serves as approved, so cached code is that code.
  */
 async function readPluginCode(plugin: Readonly<PluginEntry>) {
-    const cache = await openPluginCodeCache();
+    pluginCodeCache.opening ||= openPluginCodeCache().finally(() => {
+        pluginCodeCache.opening = undefined;
+    });
+    const cache = await pluginCodeCache.opening;
     const cachedResponse = await cache
         ?.match(
             createPluginCodeCacheKey({
@@ -447,12 +453,19 @@ export function indexContributionsById<const Entry extends Readonly<{id: string}
     entries: ReadonlyArray<Entry>,
 ) {
     const byId = new Map<Entry['id'], Entry>();
-    entries.forEach((entry) => {
+    addContributionsToIndex(byId, entries);
+    return byId;
+}
+
+function addContributionsToIndex<const Entry extends Readonly<{id: string}>>(
+    byId: Map<Entry['id'], Entry>,
+    entries: ReadonlyArray<Entry> | undefined,
+) {
+    entries?.forEach((entry) => {
         if (!byId.has(entry.id)) {
             byId.set(entry.id, entry);
         }
     });
-    return byId;
 }
 
 function reuseContributionList<Contribution>({
@@ -584,9 +597,9 @@ export function createPluginRegistry({
     const destroyObservable = observable.destroy.bind(observable);
     const lazyContributionsByPlugin = new WeakMap<
         Readonly<PluginEntry>,
-        SelectFrom<PluginContributions, {activities: true; panes: true}> &
-            Readonly<{lazy: ReadonlyArray<AnyActivityDefinition | AnyPaneDefinition>}>
+        SelectFrom<PluginContributions, {activities: true; panes: true}>
     >();
+    const pluginLoads = new Map<PluginEntry['id'], PluginLoad>();
     const tracking: {
         lastLoadRequest:
             | Readonly<{
@@ -598,9 +611,8 @@ export function createPluginRegistry({
         response: Readonly<PluginsResponse> | undefined;
         /** Drops a response a newer one overtook while its plugins loaded. Undefined after cleanup. */
         applyCount: number | undefined;
-        requestedPluginIds: ReadonlyArray<string>;
+        requestedPluginIds: ReadonlySet<string>;
         isAllRequested: boolean;
-        loads: Readonly<Record<string, PluginLoad>>;
         /** Each running plugin's `startWithApp` removers, by plugin id. */
         stops: Readonly<Record<string, ReadonlyArray<() => void>>>;
         /** Created once per window, so blocking and unblocking a plugin keeps its state. */
@@ -610,9 +622,8 @@ export function createPluginRegistry({
         lastLoadRequest: undefined,
         response: undefined,
         applyCount: 0,
-        requestedPluginIds: [],
+        requestedPluginIds: new Set(),
         isAllRequested: false,
-        loads: {},
         stops: {},
         activityStates: {},
         stateListenerRemovers: [],
@@ -631,7 +642,7 @@ export function createPluginRegistry({
         activePluginsById: ReadonlyMap<PluginEntry['id'], ReadonlyArray<PluginEntry>>;
         dependents: ReadonlyArray<string>;
     }>): PluginLoad {
-        const existing = tracking.loads[plugin.id];
+        const existing = pluginLoads.get(plugin.id);
         /** A failed load is retried with the new code. A loaded one keeps running its old code. */
         const isRetry = existing && existing.contentHash !== plugin.contentHash;
         if (existing && !isRetry) {
@@ -682,10 +693,7 @@ export function createPluginRegistry({
                 }
             }),
         };
-        tracking.loads = {
-            ...tracking.loads,
-            [plugin.id]: load,
-        };
+        pluginLoads.set(plugin.id, load);
         return load;
     }
 
@@ -890,17 +898,18 @@ export function createPluginRegistry({
             ),
         );
         const runningPluginsById = indexContributionsById(runningPlugins);
-        const byPlugin = activePlugins.map((plugin) => {
+        const activitiesById = new Map<AnyActivityDefinition['id'], AnyActivityDefinition>();
+        const panesById = new Map<AnyPaneDefinition['id'], AnyPaneDefinition>();
+        const lazyDefinitions = new Set<AnyActivityDefinition | AnyPaneDefinition>();
+        activePlugins.forEach((plugin) => {
             const lazyManifest = requestedIds.has(plugin.id) ? undefined : plugin.manifest;
             if (!lazyManifest) {
                 const running = runningPluginsById.get(plugin.id);
-                return {
-                    activities: running?.activities || [],
-                    panes: running?.panes || [],
-                    lazy: [],
-                };
+                addContributionsToIndex(activitiesById, running?.activities);
+                addContributionsToIndex(panesById, running?.panes);
+                return;
             }
-            return getOrSetFromMap(lazyContributionsByPlugin, plugin, () => {
+            const lazy = getOrSetFromMap(lazyContributionsByPlugin, plugin, () => {
                 function load() {
                     requestPlugins([
                         plugin.id,
@@ -922,23 +931,14 @@ export function createPluginRegistry({
                 return {
                     activities,
                     panes,
-                    lazy: [
-                        ...activities,
-                        ...panes,
-                    ],
                 };
             });
+            addContributionsToIndex(activitiesById, lazy.activities);
+            addContributionsToIndex(panesById, lazy.panes);
+            lazy.activities.forEach((activity) => lazyDefinitions.add(activity));
+            lazy.panes.forEach((pane) => lazyDefinitions.add(pane));
         });
-        const lazyDefinitions = new Set<AnyActivityDefinition | AnyPaneDefinition>(
-            byPlugin.flatMap((entry) => entry.lazy),
-        );
-        const activitiesById = indexContributionsById(
-            byPlugin.flatMap((entry) => entry.activities),
-        );
-        const panesById = indexContributionsById([
-            ...byPlugin.flatMap((entry) => entry.panes),
-            ...hostPanes,
-        ]);
+        addContributionsToIndex(panesById, hostPanes);
         const activities = [...activitiesById.values()];
         const pendingActivityIds: string[] = [];
         const pendingPanes: PluginPaneContribution[] = [];
@@ -1042,16 +1042,17 @@ export function createPluginRegistry({
 
     /** Loads each plugin of `pluginIds` that isn't loaded yet, once it's active. */
     function requestPlugins(pluginIds: ReadonlyArray<string>) {
-        const newIds = pluginIds.filter((pluginId) => {
-            return !tracking.requestedPluginIds.includes(pluginId);
+        let nextRequestedPluginIds: Set<string> | undefined;
+        pluginIds.forEach((pluginId) => {
+            if (!tracking.requestedPluginIds.has(pluginId)) {
+                nextRequestedPluginIds ||= new Set(tracking.requestedPluginIds);
+                nextRequestedPluginIds.add(pluginId);
+            }
         });
-        if (!newIds.length) {
+        if (!nextRequestedPluginIds) {
             return;
         }
-        tracking.requestedPluginIds = [
-            ...tracking.requestedPluginIds,
-            ...newIds,
-        ];
+        tracking.requestedPluginIds = nextRequestedPluginIds;
         applyRequests();
     }
 

@@ -15,7 +15,7 @@ import {
     filterMap,
     getObjectTypedValues,
     getOrSetFromMap,
-    typedObjectFromEntries,
+    setOwnValue,
     type SelectFrom,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
@@ -1100,18 +1100,16 @@ export const VirPaneGroup = defineAppElement<{
             });
         }
 
+        const tabDisplays: Record<PaneTab['id'], TabHostTab> = {};
+        tabs.forEach((tab) => {
+            setOwnValue(tabDisplays, tab.id, describeTab(tab));
+        });
+
         return html`
             ${errorLine}
             <${VirTabHost.assign({
                 layout,
-                tabs: typedObjectFromEntries(
-                    tabs.map((tab) => {
-                        return [
-                            tab.id,
-                            describeTab(tab),
-                        ];
-                    }),
-                ),
+                tabs: tabDisplays,
                 newTabOptions: shownNewTabOptions,
                 isMobile,
             })}

@@ -5,12 +5,20 @@ import {
     ScreenSize,
 } from '@agent-storm/core/frontend';
 import {html} from 'element-vir';
-import {botsPluginId, isBotsScope} from '../../bots-api.js';
+import {botsPluginId, isBotsScope, type BotRepo} from '../../bots-api.js';
 import {botsMemory} from '../../util/bots-memory.js';
 import {createBotsState, startBotsState} from '../../util/bots-state.js';
 import {findSelectedBotsTarget} from '../../util/bots-targets.js';
 import {VirBotsSidebar} from './vir-bots-sidebar.element.js';
 import {VirBotsStage} from './vir-bots-stage.element.js';
+
+const restoredPathsByRepos = new WeakMap<
+    ReadonlyArray<Readonly<BotRepo>>,
+    Readonly<{
+        rememberedIds: ReadonlyArray<string>;
+        subPaths: ReadonlyArray<string> | undefined;
+    }>
+>();
 
 /** The bots each repo lists in its `.agent-storm/agent-storm.config` file. */
 export const botsActivity = defineActivity({
@@ -51,20 +59,34 @@ export const botsActivity = defineActivity({
         return state.snapshot.value.state?.questions.length || undefined;
     },
     findRestoredSubPaths({context, state}) {
-        const repos = state.snapshot.value.state?.repos || [];
-        const rememberedId = context.uiLayout
-            .readRemembered(botsMemory.selectedTarget)
-            .find((selectedId) => {
-                return findSelectedBotsTarget({
-                    repos,
-                    selectedId,
-                });
+        const repos = state.snapshot.value.state?.repos;
+        if (!repos?.length) {
+            return undefined;
+        }
+        const rememberedIds = context.uiLayout.readRemembered(botsMemory.selectedTarget);
+        const cached = restoredPathsByRepos.get(repos);
+        if (
+            cached?.rememberedIds.length === rememberedIds.length &&
+            rememberedIds.every((id, index) => id === cached.rememberedIds[index])
+        ) {
+            return cached.subPaths;
+        }
+        const rememberedId = rememberedIds.find((selectedId) => {
+            return findSelectedBotsTarget({
+                repos,
+                selectedId,
             });
-        return rememberedId
-            ? [
+        });
+        const subPaths = rememberedId
+            ? Object.freeze([
                   rememberedId,
-              ]
+              ])
             : undefined;
+        restoredPathsByRepos.set(repos, {
+            rememberedIds,
+            subPaths,
+        });
+        return subPaths;
     },
     startWithApp({state, services}) {
         return startBotsState({
