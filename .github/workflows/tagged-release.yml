@@ -30,6 +30,7 @@ jobs:
                   npm ci
                   npm run init
                   npm run build:release
+                  npm run test:release
             - uses: actions/upload-artifact@v4
               with:
                   name: release-asset
