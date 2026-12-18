@@ -84,7 +84,7 @@ import {
     findListedThread,
     type BuildState,
 } from '../../util/build-state.js';
-import {buildMinimapTurns} from '../../util/chat-minimap.js';
+import {buildMinimapTurns, updateLastMinimapReply} from '../../util/chat-minimap.js';
 import {parseShellCommand} from '../../util/composer-commands.js';
 import {composerShortcutActions} from '../../util/composer-shortcuts.js';
 import {collectDroppedFiles, fileToBase64, toImageThumbnailUrl} from '../../util/file-drop.js';
@@ -131,6 +131,9 @@ import {
  * them, so reading one waits for its creation first.
  */
 const pendingThreadCreations = new Map<string, Promise<unknown>>();
+
+/** How many items a chat reads at a time, newest first, so a long thread opens quickly. */
+const threadPageItemLimit = 300;
 /**
  * What the composer held for each thread's last sent message, so withdrawing that message puts its
  * attachments back as cards rather than as path lines in the text.
@@ -206,10 +209,25 @@ const composerHistoryByItems = new WeakMap<
     ReadonlyArray<Readonly<ThreadItem>>,
     ReadonlyArray<string>
 >();
+const composerHistoryTextByItem = new WeakMap<Readonly<ThreadItem>, string>();
+
+function readComposerHistoryItem(item: Readonly<ThreadItem>) {
+    if (item.kind !== ThreadItemKind.UserMessage) {
+        return item.kind === ThreadItemKind.ShellCommand ? `!${item.title}` : undefined;
+    }
+    const cached = composerHistoryTextByItem.get(item);
+    if (cached != undefined) {
+        return cached;
+    }
+    const text = stripMessageAttachments(item.text);
+    composerHistoryTextByItem.set(item, text);
+    return text;
+}
+
 const replyPresenceByItems = new WeakMap<ReadonlyArray<Readonly<ThreadItem>>, boolean>();
 const minimapTurnsByItems = new WeakMap<
     Parameters<typeof buildMinimapTurns>[0],
-    ReturnType<typeof buildMinimapTurns>
+    Readonly<ReturnType<typeof buildMinimapTurns>>
 >();
 
 const composerShortcutsByContext = new WeakMap<
@@ -273,14 +291,10 @@ function toCommandListKey({provider, cwd}: Readonly<{provider: AiProvider; cwd: 
 
 type ComposerCommandList = ReadonlyArray<Readonly<ComposerCommand>>;
 
+const pendingComposerCommands = new Map<string, Promise<ComposerCommandList>>();
+
 type ComposerCommandsState = {
-    composerCommands: ReadonlyMap<
-        string,
-        Readonly<{
-            commands: ComposerCommandList | undefined;
-            reading: Promise<ComposerCommandList> | undefined;
-        }>
-    >;
+    composerCommands: ReadonlyMap<string, ComposerCommandList>;
 };
 
 /** Reads the commands and skills for the composer's menu and the timeline's highlights. */
@@ -299,32 +313,31 @@ async function loadComposerCommands({
         provider,
         cwd,
     });
-    const reading = wrapInTry(
-        async () => {
-            return (
-                await buildClient.call('listCommands', {
-                    provider,
-                    cwd,
-                })
-            ).commands;
-        },
-        {
-            fallbackValue: [],
-        },
-    );
-    updateState({
-        composerCommands: new Map(host.instanceState.composerCommands).set(listKey, {
-            commands: host.instanceState.composerCommands.get(listKey)?.commands,
-            reading,
-        }),
-    });
+    const pending = pendingComposerCommands.get(listKey);
+    const reading =
+        pending ||
+        wrapInTry(
+            async () => {
+                return (
+                    await buildClient.call('listCommands', {
+                        provider,
+                        cwd,
+                    })
+                ).commands;
+            },
+            {
+                fallbackValue: [],
+            },
+        ).finally(() => {
+            pendingComposerCommands.delete(listKey);
+        });
+    if (!pending) {
+        pendingComposerCommands.set(listKey, reading);
+    }
     const commands = await reading;
-    if (host.instanceState.composerCommands.get(listKey)?.reading === reading) {
+    if (host.instanceState.composerCommands.get(listKey) !== commands) {
         updateState({
-            composerCommands: new Map(host.instanceState.composerCommands).set(listKey, {
-                commands,
-                reading: undefined,
-            }),
+            composerCommands: new Map(host.instanceState.composerCommands).set(listKey, commands),
         });
     }
 }
@@ -435,6 +448,14 @@ export const VirAiChat = defineAppElement<{
         return {
             thread: undefined as Readonly<Thread> | undefined,
             items: [] as ReadonlyArray<Readonly<ThreadItem>>,
+            /** Whether the thread has items before `items`, which load as the user scrolls up. */
+            hasEarlierItems: false,
+            isLoadingEarlierItems: false,
+            /**
+             * Reads the pages of items before `items` while the earliest loaded ones are within a
+             * screen of the top. Unset until a thread opens.
+             */
+            loadEarlierItemsNearTop: undefined as (() => void) | undefined,
             requests: [] as ReadonlyArray<Readonly<ApprovalRequest>>,
             threadReadError: undefined as string | undefined,
             isLoading: false,
@@ -602,6 +623,7 @@ export const VirAiChat = defineAppElement<{
         if (!threadId) {
             return;
         }
+        const pendingReadMarks = new WeakSet<Readonly<Thread>>();
         const pendingRead: {removedItemIds: Set<ThreadItem['id']> | undefined} = {
             removedItemIds: undefined,
         };
@@ -613,8 +635,9 @@ export const VirAiChat = defineAppElement<{
                         updateState({
                             thread,
                         });
-                        markReadIfSeen(thread.id);
+                        return markReadIfSeen(thread.id);
                     }
+                    return undefined;
                 }),
                 buildClient.listen('itemsChanged', ({threadId: changedId, items}) => {
                     if (changedId === threadId) {
@@ -624,12 +647,22 @@ export const VirAiChat = defineAppElement<{
                                 removedItemIds.delete(id);
                             });
                         }
-                        updateState({
-                            items: upsertItems({
-                                items: host.instanceState.items,
-                                changedItems: items,
-                            }),
-                        });
+                        const firstOrder = host.instanceState.hasEarlierItems
+                            ? host.instanceState.items[0]?.order
+                            : undefined;
+                        /** Items before the loaded ones arrive with their page instead. */
+                        const changedItems =
+                            firstOrder == undefined
+                                ? items
+                                : items.filter(({order}) => order >= firstOrder);
+                        if (changedItems.length) {
+                            updateState({
+                                items: upsertItems({
+                                    items: host.instanceState.items,
+                                    changedItems,
+                                }),
+                            });
+                        }
                     }
                 }),
                 buildClient.listen('itemsRemoved', ({threadId: changedId, itemIds}) => {
@@ -640,37 +673,47 @@ export const VirAiChat = defineAppElement<{
                                 removedItemIds.add(id);
                             });
                         }
-                        updateState({
-                            items: host.instanceState.items.filter(
-                                (item) => !itemIds.includes(item.id),
-                            ),
-                        });
+                        const items = host.instanceState.items.filter(
+                            (item) => !itemIds.includes(item.id),
+                        );
+                        if (items.length !== host.instanceState.items.length) {
+                            updateState({
+                                items,
+                            });
+                        }
                     }
                 }),
                 buildClient.listen('itemDelta', (delta) => {
                     if (delta.threadId === threadId) {
-                        const {items, updatedItemKind} = applyItemDelta(
-                            host.instanceState.items,
-                            delta,
-                        );
-                        const hasReply = replyPresenceByItems.get(host.instanceState.items);
-                        if (items !== host.instanceState.items && hasReply != undefined) {
+                        const previousItems = host.instanceState.items;
+                        const {items, updatedItemKind} = applyItemDelta(previousItems, delta);
+                        const hasReply = replyPresenceByItems.get(previousItems);
+                        if (items !== previousItems && hasReply != undefined) {
                             replyPresenceByItems.set(items, hasReply);
                         }
                         if (
                             updatedItemKind != undefined &&
                             updatedItemKind !== ThreadItemKind.UserMessage
                         ) {
-                            const history = composerHistoryByItems.get(host.instanceState.items);
+                            const history = composerHistoryByItems.get(previousItems);
                             if (history) {
                                 composerHistoryByItems.set(items, history);
                             }
-                            const turns =
-                                updatedItemKind === ThreadItemKind.AssistantMessage
-                                    ? undefined
-                                    : minimapTurnsByItems.get(host.instanceState.items);
-                            if (turns) {
-                                minimapTurnsByItems.set(items, turns);
+                            const previousTurns = minimapTurnsByItems.get(previousItems);
+                            if (previousTurns) {
+                                const lastItem = items.at(-1);
+                                const turns =
+                                    updatedItemKind === ThreadItemKind.AssistantMessage
+                                        ? lastItem && lastItem !== previousItems.at(-1)
+                                            ? updateLastMinimapReply({
+                                                  turns: previousTurns,
+                                                  text: lastItem.text,
+                                              })
+                                            : undefined
+                                        : previousTurns;
+                                if (turns) {
+                                    minimapTurnsByItems.set(items, turns);
+                                }
                             }
                         }
                         updateState({
@@ -697,6 +740,7 @@ export const VirAiChat = defineAppElement<{
                 const itemsBeforeRead = host.instanceState.items;
                 const loaded = await buildClient.call('readThread', {
                     threadId,
+                    itemLimit: threadPageItemLimit,
                 });
                 if (pendingRead.removedItemIds !== removedItemIds) {
                     return;
@@ -704,6 +748,16 @@ export const VirAiChat = defineAppElement<{
                 const loadedItems = removedItemIds.size
                     ? loaded.items.filter(({id}) => !removedItemIds.has(id))
                     : loaded.items;
+                const pageStart = loadedItems[0]?.order;
+                /**
+                 * Pages the user scrolled up to before a reconnect stay loaded, unless more than a
+                 * page arrived while disconnected: keeping them then would leave a gap that loading
+                 * earlier items can't fill.
+                 */
+                const earlierItems =
+                    pageStart != undefined && itemsBeforeRead.some(({order}) => order >= pageStart)
+                        ? itemsBeforeRead.filter(({order}) => order < pageStart)
+                        : [];
                 const thread =
                     host.instanceState.thread && host.instanceState.thread !== threadBeforeRead
                         ? host.instanceState.thread
@@ -714,15 +768,24 @@ export const VirAiChat = defineAppElement<{
                         : new Set(itemsBeforeRead);
                 updateState({
                     thread,
-                    /** Items an event delivered while the read was in flight are newer. */
-                    items: previousItems
-                        ? upsertItems({
-                              items: loadedItems,
-                              changedItems: host.instanceState.items.filter(
-                                  (item) => !previousItems.has(item),
-                              ),
-                          })
-                        : loadedItems,
+                    items: [
+                        ...earlierItems,
+                        /** Items an event delivered while the read was in flight are newer. */
+                        ...(previousItems
+                            ? upsertItems({
+                                  items: loadedItems,
+                                  changedItems: host.instanceState.items.filter((item) => {
+                                      return (
+                                          !previousItems.has(item) &&
+                                          (pageStart == undefined || item.order >= pageStart)
+                                      );
+                                  }),
+                              })
+                            : loadedItems),
+                    ],
+                    hasEarlierItems: earlierItems.length
+                        ? host.instanceState.hasEarlierItems
+                        : loaded.hasEarlierItems,
                     requests:
                         host.instanceState.requests === requestsBeforeRead
                             ? loaded.requests
@@ -730,7 +793,8 @@ export const VirAiChat = defineAppElement<{
                     threadReadError: undefined,
                     isLoading: false,
                 });
-                markReadIfSeen(threadId);
+                loadEarlierItemsNearTop(threadId);
+                void markReadIfSeen(threadId);
                 /** The timeline highlights the commands its messages mention. */
                 await loadComposerCommands({
                     provider: thread.provider,
@@ -756,21 +820,30 @@ export const VirAiChat = defineAppElement<{
          * and so not visible.
          */
         function markReadIfSeen(threadId: string) {
+            const thread = host.instanceState.thread;
             if (
-                host.instanceState.thread?.hasUnreadReply &&
+                thread?.hasUnreadReply &&
+                !pendingReadMarks.has(thread) &&
                 findBuildState(inputs.context)?.markedUnreadThreadId.value !== threadId &&
                 document.visibilityState === 'visible' &&
                 host.checkVisibility()
             ) {
-                buildClient
-                    .call('markThreadRead', {
-                        threadId,
-                    })
-                    .catch((error: unknown) => {
-                        updateState({
-                            error: extractErrorMessage(error),
-                        });
-                    });
+                return markUnreadSnapshotRead(thread, threadId);
+            }
+            return undefined;
+        }
+        async function markUnreadSnapshotRead(thread: Readonly<Thread>, threadId: string) {
+            pendingReadMarks.add(thread);
+            try {
+                await buildClient.call('markThreadRead', {
+                    threadId,
+                });
+            } catch (error) {
+                updateState({
+                    error: extractErrorMessage(error),
+                });
+            } finally {
+                pendingReadMarks.delete(thread);
             }
         }
         function releaseMarkedUnread(threadId: string) {
@@ -779,17 +852,65 @@ export const VirAiChat = defineAppElement<{
                 buildState.markedUnreadThreadId.setValue(undefined);
             }
         }
+        async function loadEarlierItems(threadId: string) {
+            const firstItem = host.instanceState.items[0];
+            if (
+                !firstItem ||
+                !host.instanceState.hasEarlierItems ||
+                host.instanceState.isLoadingEarlierItems
+            ) {
+                return;
+            }
+            updateState({
+                isLoadingEarlierItems: true,
+            });
+            try {
+                const loaded = await buildClient.call('readThreadItems', {
+                    threadId,
+                    itemLimit: threadPageItemLimit,
+                    beforeOrder: firstItem.order,
+                });
+                /** A reconnect's read can replace the items while this one is in flight. */
+                if (host.instanceState.items[0]?.order === firstItem.order) {
+                    updateState({
+                        items: [
+                            ...loaded.items,
+                            ...host.instanceState.items,
+                        ],
+                        hasEarlierItems: loaded.hasEarlierItems,
+                    });
+                }
+                loadEarlierItemsNearTop(threadId);
+            } catch (error) {
+                updateState({
+                    error: extractErrorMessage(error),
+                });
+            } finally {
+                updateState({
+                    isLoadingEarlierItems: false,
+                });
+            }
+        }
+        function loadEarlierItemsNearTop(threadId: string) {
+            requestAnimationFrame(async () => {
+                const scroller = host.shadowRoot.querySelector('.scroller');
+                if (scroller && scroller.scrollTop < scroller.clientHeight) {
+                    await loadEarlierItems(threadId);
+                }
+            });
+        }
         void readThread(threadId);
         const visibilityObserver = new IntersectionObserver((entries) => {
             if (!entries.at(-1)?.isIntersecting) {
                 releaseMarkedUnread(threadId);
             }
-            markReadIfSeen(threadId);
+            return markReadIfSeen(threadId);
         });
         visibilityObserver.observe(host);
         const handleVisibilityChange = markReadIfSeen.bind(undefined, threadId);
         document.addEventListener('visibilitychange', handleVisibilityChange);
         updateState({
+            loadEarlierItemsNearTop: loadEarlierItemsNearTop.bind(undefined, threadId),
             removeReconnectListener: buildClient.listenToReconnect(async () => {
                 await readThread(threadId);
             }),
@@ -1131,11 +1252,21 @@ export const VirAiChat = defineAppElement<{
         const cwd = state.thread?.cwd || inputs.repoPath;
         const cwdFolderInfo = inputs.context.folderData.value.folderInfo.get(cwd);
         const branch = state.thread?.worktreeBranch || cwdFolderInfo?.branch;
+        const settings = (
+            inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot
+        )?.settings;
+        const canCreateWorktree =
+            !inputs.isReviewFolder &&
+            !!(
+                cwdFolderInfo?.isWorktreeRoot ||
+                cwdFolderInfo?.parentRepoPath ||
+                settings?.allowPlainCheckoutWorktrees
+            );
         const canMoveToWorktree =
+            canCreateWorktree &&
             !!state.thread &&
             !state.thread.worktreeBranch &&
-            !cwdFolderInfo?.parentRepoPath &&
-            !inputs.isReviewFolder;
+            !cwdFolderInfo?.parentRepoPath;
         const request = state.requests[0];
         const isResolvingRequest = !!request && state.busyRequestId === request.id;
         const questionRequest = request?.kind === ApprovalKind.Question ? request : undefined;
@@ -1164,9 +1295,6 @@ export const VirAiChat = defineAppElement<{
             speedTier: undefined,
             isUltracodeEnabled: !!modelDefault?.isUltracodeEnabled,
         };
-        const settings = (
-            inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot
-        )?.settings;
         const authCandidateIds = readComposerAuthCandidates({
             host,
             settings,
@@ -1689,14 +1817,16 @@ export const VirAiChat = defineAppElement<{
                 });
             }
             try {
-                const dataBase64 = await fileToBase64(file);
-                const imageUrl = file.type.startsWith('image/')
-                    ? await toImageThumbnailUrl({
+                const encoding = fileToBase64(file);
+                const thumbnail = file.type.startsWith('image/')
+                    ? toImageThumbnailUrl({
                           file,
                           size: attachmentThumbnailSize,
-                      }).catch(() => {
-                          return `data:${file.type};base64,${dataBase64}`;
-                      })
+                      }).catch(() => undefined)
+                    : undefined;
+                const dataBase64 = await encoding;
+                const imageUrl = thumbnail
+                    ? (await thumbnail) || `data:${file.type};base64,${dataBase64}`
                     : undefined;
                 if (!isStillAttached()) {
                     return;
@@ -1927,25 +2057,14 @@ export const VirAiChat = defineAppElement<{
             cwd,
         });
         /** A list for another provider or folder stays out, and the menu shows it loading. */
-        const commands = state.composerCommands.get(commandListKey)?.commands;
+        const commands = state.composerCommands.get(commandListKey);
 
         const composer = html`
             <${VirAiChatComposer.assign({
                 hourCycle: inputs.context.hourCycle,
                 text: activeAnswer ? activeAnswer.customAnswer : state.composerText,
                 history: getOrSetFromMap(composerHistoryByItems, state.items, () => {
-                    return filterMap(
-                        state.items,
-                        (item) => {
-                            if (item.kind === ThreadItemKind.ShellCommand) {
-                                return `!${item.title}`;
-                            }
-                            return item.kind === ThreadItemKind.UserMessage
-                                ? stripMessageAttachments(item.text)
-                                : undefined;
-                        },
-                        check.isTruthy,
-                    );
+                    return filterMap(state.items, readComposerHistoryItem, check.isTruthy);
                 }),
                 placeholder: activeAnswer
                     ? 'Type your own answer, or leave this blank to use the selected option'
@@ -1961,7 +2080,7 @@ export const VirAiChat = defineAppElement<{
                             (item) => item.kind === ThreadItemKind.AssistantMessage,
                         );
                     }),
-                canSendInWorktree: isDraft && !inputs.isReviewFolder,
+                canSendInWorktree: isDraft && canCreateWorktree,
                 attachments: activeAnswer ? activeAnswer.attachments : state.attachments,
                 provider: state.thread?.provider || draftSelection.provider,
                 customProviderId: state.thread
@@ -1992,6 +2111,7 @@ export const VirAiChat = defineAppElement<{
                 pathListing:
                     state.composerPathListing?.cwd === cwd ? state.composerPathListing : undefined,
                 isShown: inputs.isShown,
+                isMobile: inputs.context.screenSize === ScreenSize.Mobile,
                 shortcuts: readComposerShortcuts(inputs.context, settings),
                 questionAction:
                     questionRequest && questionDraft
@@ -2021,6 +2141,14 @@ export const VirAiChat = defineAppElement<{
                     });
                 })}
                 ${listen(VirAiChatComposer.events.pathsRequested, async (event) => {
+                    const pending = host.instanceState.composerPathListing;
+                    if (
+                        pending?.cwd === cwd &&
+                        pending.folder === event.detail &&
+                        pending.entries == undefined
+                    ) {
+                        return;
+                    }
                     const listing = {
                         cwd,
                         folder: event.detail,
@@ -2564,6 +2692,9 @@ export const VirAiChat = defineAppElement<{
                 })}>
                     <div
                         class="scroller"
+                        ${listen('scroll', () => {
+                            state.loadEarlierItemsNearTop?.();
+                        })}
                         ${onDomCreated((element) => {
                             if (element instanceof HTMLElement) {
                                 state.stickyScroll?.remove();
@@ -2575,6 +2706,11 @@ export const VirAiChat = defineAppElement<{
                     >
                         <div class="lane">
                             <div class="lane-content">
+                                ${state.hasEarlierItems
+                                    ? html`
+                                          <div class="loading">Loading earlier messages…</div>
+                                      `
+                                    : nothing}
                                 ${state.isLoading && !state.items.length
                                     ? html`
                                           <div class="loading">Loading thread…</div>

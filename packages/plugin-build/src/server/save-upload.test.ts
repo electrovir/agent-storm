@@ -3,6 +3,7 @@ import {describe, it} from '@augment-vir/test';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {attachmentPreviewLength, pastedTextFilename} from '../util/message-attachments.js';
 import {readUpload, saveUpload} from './save-upload.js';
 
 async function withUploadsDir(callback: (root: string) => Promise<void>) {
@@ -27,6 +28,40 @@ describe(readUpload.name, () => {
                 dataBase64,
                 uploadsDir,
             });
+            assert.strictEquals(
+                await readUpload({
+                    path,
+                    uploadsDir,
+                }),
+                dataBase64,
+            );
+        });
+    });
+
+    it('reads a bounded text preview with the same Unicode prefix as the full upload', async () => {
+        await withUploadsDir(async (uploadsDir) => {
+            const text = `\uFEFF${'漢'.repeat(attachmentPreviewLength - 1)}🙂${'é'.repeat(10_000)}`;
+            const bytes = Buffer.from(text);
+            const dataBase64 = bytes.toString('base64');
+            const path = await saveUpload({
+                filename: pastedTextFilename,
+                dataBase64,
+                uploadsDir,
+            });
+            const preview = Buffer.from(
+                await readUpload({
+                    path,
+                    uploadsDir,
+                    isTextPreview: true,
+                }),
+                'base64',
+            );
+
+            assert.isBelow(preview.byteLength, bytes.byteLength / 2);
+            assert.strictEquals(
+                new TextDecoder().decode(preview).slice(0, attachmentPreviewLength),
+                text.slice(1, attachmentPreviewLength + 1),
+            );
             assert.strictEquals(
                 await readUpload({
                     path,

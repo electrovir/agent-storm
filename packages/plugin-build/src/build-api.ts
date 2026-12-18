@@ -334,10 +334,7 @@ export const authMethodShape = defineShape({
     kind: enumShape(AuthMethodKind),
     /** Unset shows it in the usual text color. */
     color: nullableShape(enumShape(AuthMethodColor)),
-    /**
-     * Another Claude plan login's id, which a thread logging in with this one switches to when this
-     * plan's limit is reached, until the limit resets.
-     */
+    /** The method on the same provider to use while this one's limit is reached. */
     fallbackAuthMethodId: nullableShape(''),
     /**
      * The tabs whose threads may log in with it. Unset for every tab. Elsewhere, it isn't offered,
@@ -749,6 +746,30 @@ const threadResponseShape = defineShape({
     thread: threadShape,
 });
 
+const threadPageRequestShape = defineShape({
+    threadId: '',
+    /**
+     * Sends only the latest items: at least this many, back to the user message that starts their
+     * turn. Unset sends all of them.
+     */
+    itemLimit: nullableShape(0),
+    /** Leaves out the item at this `order` and every later one. */
+    beforeOrder: nullableShape(0),
+});
+
+const readThreadResponseShape = defineShape({
+    thread: threadShape,
+    /** In ascending timeline order. */
+    items: [
+        threadItemShape,
+    ],
+    requests: [
+        approvalRequestShape,
+    ],
+    /** Whether the thread has items before the sent ones, which `itemLimit` left out. */
+    hasEarlierItems: false,
+});
+
 const authMethodsResponseShape = defineShape({
     authMethods: [
         authMethodShape,
@@ -1048,16 +1069,14 @@ export const buildApi = definePluginApi({
             responseShape: threadResponseShape,
         },
         readThread: {
-            requestShape: threadRequestShape,
-            responseShape: defineShape({
-                thread: threadShape,
-                /** In ascending timeline order. */
-                items: [
-                    threadItemShape,
-                ],
-                requests: [
-                    approvalRequestShape,
-                ],
+            requestShape: threadPageRequestShape,
+            responseShape: readThreadResponseShape,
+        },
+        readThreadItems: {
+            requestShape: threadPageRequestShape,
+            responseShape: pickShape(readThreadResponseShape, {
+                items: true,
+                hasEarlierItems: true,
             }),
         },
         /** Saves a file dropped onto a chat, so a message can name its path for the agent to read. */
@@ -1074,6 +1093,9 @@ export const buildApi = definePluginApi({
         readUpload: {
             requestShape: defineShape({
                 path: '',
+                isTextPreview: optionalShape(false, {
+                    alsoUndefined: true,
+                }),
             }),
             responseShape: defineShape({
                 dataBase64: '',
