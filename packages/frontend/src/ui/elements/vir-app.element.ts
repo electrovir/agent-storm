@@ -360,11 +360,13 @@ export const VirApp = defineAppElement()({
             activityStates: state.plugins.value.activityStates,
             plugins: state.plugins,
             isInActivityTab: false,
-            renderActivityTab({paths, navigate}) {
+            activityTabSidebar: undefined,
+            renderActivityTab({paths, navigate, sidebar}) {
                 const tabContext: AppContext = {
                     ...context,
                     navigate,
                     isInActivityTab: true,
+                    activityTabSidebar: sidebar,
                 };
                 const tabResolved = resolveActivityRoute({
                     paths,

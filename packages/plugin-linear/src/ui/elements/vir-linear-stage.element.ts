@@ -1,7 +1,14 @@
 import {type AppContext, defineAppElement} from '@agent-storm/core/frontend';
 import {extractErrorMessage} from '@augment-vir/common';
 import {asyncProp, css, html, listen, nothing} from 'element-vir';
-import {LucideArrowLeftIcon, LucidePlusIcon, LucideRefreshCwIcon, viraThemeByKeys} from 'vira';
+import {
+    LucideArrowLeftIcon,
+    LucidePanelLeftCloseIcon,
+    LucidePanelLeftOpenIcon,
+    LucidePlusIcon,
+    LucideRefreshCwIcon,
+    viraThemeByKeys,
+} from 'vira';
 import {LinearListKind, type LinearWorkspace} from '../../linear-api.js';
 import {linearClient} from '../../util/linear-client.js';
 import {linearMemory} from '../../util/linear-memory.js';
@@ -79,6 +86,32 @@ function findNewIssueDefaults({
         : undefined;
 }
 
+/** The button that hides or shows the sidebar of the Activity tab the stage is in, if any. */
+function renderSidebarToggle(context: Readonly<Pick<AppContext, 'activityTabSidebar'>>) {
+    const sidebar = context.activityTabSidebar;
+    return sidebar
+        ? renderIconButton({
+              icon: sidebar.isHidden ? LucidePanelLeftOpenIcon : LucidePanelLeftCloseIcon,
+              label: sidebar.isHidden ? 'Show the sidebar' : 'Hide the sidebar',
+              onClick() {
+                  sidebar.setHidden(!sidebar.isHidden);
+              },
+          })
+        : nothing;
+}
+
+/**
+ * A header holding only the sidebar toggle, so a page without its own header can bring the sidebar
+ * back.
+ */
+function renderToggleOnlyHeader(context: Readonly<Pick<AppContext, 'activityTabSidebar'>>) {
+    return context.activityTabSidebar?.isHidden
+        ? html`
+              <div class="header">${renderSidebarToggle(context)}</div>
+          `
+        : nothing;
+}
+
 /**
  * The Linear tab's content, by its route: the inbox or a list of issues, and optionally one issue
  * opened from either.
@@ -146,6 +179,7 @@ export const VirLinearStage = defineAppElement<{
             `;
         } else if (!isLinearConnected(connection)) {
             return html`
+                ${renderToggleOnlyHeader(inputs.context)}
                 <${VirLinearConnectPrompt.assign({
                     context: inputs.context,
                     errorMessage: connection.errorMessage,
@@ -159,6 +193,7 @@ export const VirLinearStage = defineAppElement<{
         const source = parseListSegment(segment);
         if (!source && segment !== inboxSegment) {
             return html`
+                ${renderToggleOnlyHeader(inputs.context)}
                 <span class="empty">Pick a list.</span>
             `;
         }
@@ -195,6 +230,7 @@ export const VirLinearStage = defineAppElement<{
         if (identifier) {
             return html`
                 <div class="header">
+                    ${renderSidebarToggle(inputs.context)}
                     ${renderIconButton({
                         icon: LucideArrowLeftIcon,
                         label: `Back to ${pageName}`,
@@ -220,6 +256,7 @@ export const VirLinearStage = defineAppElement<{
         } else if (!source) {
             return html`
                 <div class="header">
+                    ${renderSidebarToggle(inputs.context)}
                     <span class="title">Inbox</span>
                 </div>
                 <${VirLinearInbox.assign({
@@ -279,6 +316,7 @@ export const VirLinearStage = defineAppElement<{
 
         return html`
             <div class="header">
+                ${renderSidebarToggle(inputs.context)}
                 <span class="title">${pageName}</span>
                 ${list
                     ? html`
