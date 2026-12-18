@@ -1,4 +1,4 @@
-import {folderInfoShape} from '@agent-storm/common';
+import {PrStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {execFile} from 'node:child_process';
@@ -40,14 +40,15 @@ describe(findReviewedCheckouts.name, () => {
             assert.deepEquals(
                 await findReviewedCheckouts({
                     deps: {
-                        async listFolders() {
-                            return Promise.resolve([
+                        listFolderPrStatuses() {
+                            return [
                                 {
-                                    ...folderInfoShape.default,
                                     path: folder,
                                     branch: localBranch,
+                                    prUrl: null,
+                                    prStatus: PrStatus.None,
                                 },
-                            ]);
+                            ];
                         },
                     },
                     branches: [

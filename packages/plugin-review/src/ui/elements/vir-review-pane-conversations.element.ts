@@ -35,50 +35,60 @@ const conversationSortDirections: Record<ConversationSortOrder, number> = {
 };
 
 function buildConversationTimeline({threads, reviews, reviewRequests, pushes}: Readonly<ReviewPr>) {
+    const oldestFirst: ({id: string; createdAt: string} & (
+        | {thread: ReviewPr['threads'][number]}
+        | {review: ReviewPr['reviews'][number]}
+        | {request: ReviewPr['reviewRequests'][number]}
+        | {push: ReviewPr['pushes'][number]}
+    ))[] = [];
+    threads.forEach((thread) => {
+        oldestFirst.push({
+            id: thread.id,
+            createdAt: thread.comments[0]?.createdAt || '',
+            thread,
+        });
+    });
+    reviews.forEach((review) => {
+        oldestFirst.push({
+            id: review.id,
+            createdAt: review.createdAt,
+            review,
+        });
+    });
+    reviewRequests.forEach((request) => {
+        oldestFirst.push({
+            id: request.id,
+            createdAt: request.createdAt,
+            request,
+        });
+    });
+    pushes.forEach((push) => {
+        oldestFirst.push({
+            id: push.id,
+            createdAt: push.createdAt,
+            push,
+        });
+    });
     /** GitHub's UTC ISO 8601 timestamps sort chronologically as plain strings. */
-    const oldestFirst = [
-        ...threads.map((thread) => {
-            return {
-                id: thread.id,
-                createdAt: thread.comments[0]?.createdAt || '',
-                thread,
-            };
-        }),
-        ...reviews.map((review) => {
-            return {
-                id: review.id,
-                createdAt: review.createdAt,
-                review,
-            };
-        }),
-        ...reviewRequests.map((request) => {
-            return {
-                id: request.id,
-                createdAt: request.createdAt,
-                request,
-            };
-        }),
-        ...pushes.map((push) => {
-            return {
-                id: push.id,
-                createdAt: push.createdAt,
-                push,
-            };
-        }),
-    ].toSorted((first, second) => first.createdAt.localeCompare(second.createdAt));
+    oldestFirst.sort((first, second) => first.createdAt.localeCompare(second.createdAt));
+    if (pushes.length < 2) {
+        return oldestFirst;
+    }
     /**
      * A run of pushes from one author reads as a single push, shown as the run's latest push (its
-     * time and whether it was forced).
+     * time and whether it was forced). `collapsed` stays undefined until a run is found, so the
+     * sorted array is returned as is when nothing collapses.
      */
-    return oldestFirst.filter((entry, index) => {
+    let collapsed: typeof oldestFirst | undefined;
+    oldestFirst.forEach((entry, index) => {
         const next = oldestFirst[index + 1];
-        return !(
-            'push' in entry &&
-            next &&
-            'push' in next &&
-            next.push.pusher === entry.push.pusher
-        );
+        if ('push' in entry && next && 'push' in next && next.push.pusher === entry.push.pusher) {
+            collapsed ||= oldestFirst.slice(0, index);
+        } else {
+            collapsed?.push(entry);
+        }
     });
+    return collapsed || oldestFirst;
 }
 
 const conversationTimelinesByPr = new WeakMap<

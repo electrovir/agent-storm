@@ -178,6 +178,10 @@ export const VirReviewPaneComment = defineAppElement<{
                           ></${ViraButton}>
                       </div>
                   `;
+        const displayedReactions = getDisplayedReactions({
+            comment: inputs.comment,
+            pending: inputs.pendingReactions,
+        });
 
         return html`
             <div class="comment-header">
@@ -198,25 +202,24 @@ export const VirReviewPaneComment = defineAppElement<{
             </div>
             ${bodyTemplate}
             <div class="reactions">
-                ${getDisplayedReactions({
-                    comment: inputs.comment,
-                    pending: inputs.pendingReactions,
-                }).map((group) => {
-                    return html`
-                        <${ViraButton.assign({
-                            text: `${reactionEmoji[group.reaction]} ${group.count}`,
-                            buttonSize: ViraSize.Small,
-                            buttonEmphasis: ViraEmphasis.Subtle,
-                            color: group.viewerHasReacted
-                                ? ViraThemeColorName.blue
-                                : ViraColorVariant.Neutral,
-                        })}
-                            ${tooltip(describeReactors(group))}
-                            ${listen('click', () => {
-                                toggleReaction(group.reaction);
+                ${guard([displayedReactions], () => {
+                    return displayedReactions.map((group) => {
+                        return html`
+                            <${ViraButton.assign({
+                                text: `${reactionEmoji[group.reaction]} ${group.count}`,
+                                buttonSize: ViraSize.Small,
+                                buttonEmphasis: ViraEmphasis.Subtle,
+                                color: group.viewerHasReacted
+                                    ? ViraThemeColorName.blue
+                                    : ViraColorVariant.Neutral,
                             })}
-                        ></${ViraButton}>
-                    `;
+                                ${tooltip(describeReactors(group))}
+                                ${listen('click', () => {
+                                    toggleReaction(group.reaction);
+                                })}
+                            ></${ViraButton}>
+                        `;
+                    });
                 })}
                 <${ViraMenuTrigger}>
                     <${ViraButton.assign({

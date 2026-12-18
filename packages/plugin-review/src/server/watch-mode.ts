@@ -25,7 +25,7 @@ import {
     getEnumValues,
     getObjectTypedEntries,
     getObjectTypedKeys,
-    getObjectTypedValues,
+    getOrSetFromMap,
     log,
     omitObjectKeys,
     pickObjectKeys,
@@ -210,10 +210,7 @@ const watchEntryShape = defineShape({
 
 type WatchEntry = typeof watchEntryShape.runtimeType;
 
-export type WatchModeDeps = SelectFrom<
-    PluginServerHost,
-    {listFolders: true; listFolderPrStatuses: true}
->;
+export type WatchModeDeps = SelectFrom<PluginServerHost, {listFolderPrStatuses: true}>;
 
 const watchState: {
     entries: Readonly<Record<string, Readonly<WatchEntry>>>;
@@ -379,37 +376,75 @@ async function stopWatching({
     });
 }
 
+const watchFoldersByEntries = new WeakMap<
+    typeof watchState.entries,
+    Readonly<{
+        enabledFolders: ReadonlyArray<string>;
+        stoppedEntriesByFolder: ReadonlyMap<string, Readonly<WatchEntry>>;
+    }>
+>();
+
+function readWatchFolders() {
+    return getOrSetFromMap(watchFoldersByEntries, watchState.entries, () => {
+        const enabledFolders: string[] = [];
+        const stoppedEntriesByFolder = new Map<string, Readonly<WatchEntry>>();
+        getObjectTypedEntries(watchState.entries).forEach(
+            ([
+                folder,
+                entry,
+            ]) => {
+                if (entry.isEnabled) {
+                    enabledFolders.push(folder);
+                } else if (entry.closedPrNumber) {
+                    stoppedEntriesByFolder.set(folder, entry);
+                }
+            },
+        );
+        return {
+            enabledFolders,
+            stoppedEntriesByFolder,
+        };
+    });
+}
+
+/**
+ * Status rows already known to have a normalized path, so repeated passes over the same cached rows
+ * skip `normalizePath`.
+ */
+const canonicalPrStatusRows = new WeakSet<
+    ReturnType<WatchModeDeps['listFolderPrStatuses']>[number]
+>();
+
 /**
  * Turns watch mode back on in each folder it stopped in because the PR closed or merged, once the
  * folder list finds a different open PR on the branch.
  */
 async function resumeFoldersWithNewPr(deps: Readonly<WatchModeDeps>) {
-    const stoppedEntries = getObjectTypedEntries(watchState.entries).filter(
-        ([
-            ,
-            entry,
-        ]) => !entry.isEnabled && !!entry.closedPrNumber,
-    );
-    if (!stoppedEntries.length) {
+    const {stoppedEntriesByFolder} = readWatchFolders();
+    if (!stoppedEntriesByFolder.size) {
         return;
     }
-    const remainingPaths = new Set(stoppedEntries.map(([folder]) => folder));
     const foldersByPath = new Map<
         string,
         ReturnType<WatchModeDeps['listFolderPrStatuses']>[number]
     >();
     /** Stops scanning the folder list as soon as every stopped folder has its status. */
     for (const info of deps.listFolderPrStatuses()) {
-        const path = normalizePath(info.path);
-        if (remainingPaths.delete(path)) {
+        const isCanonical = canonicalPrStatusRows.has(info);
+        const path = isCanonical ? info.path : normalizePath(info.path);
+        if (!isCanonical && path === info.path) {
+            canonicalPrStatusRows.add(info);
+        }
+        if (stoppedEntriesByFolder.has(path) && !foldersByPath.has(path)) {
             foldersByPath.set(path, info);
-            if (!remainingPaths.size) {
+            if (foldersByPath.size === stoppedEntriesByFolder.size) {
                 break;
             }
         }
     }
     await Promise.all(
-        stoppedEntries.map(
+        Array.from(
+            stoppedEntriesByFolder,
             async ([
                 folder,
                 entry,
@@ -863,16 +898,16 @@ export async function createLocalStateKey(folder: string, signal?: AbortSignal) 
         hasUntrackedFiles ? readUntrackedState(folder, signal) : undefined,
     ]);
     signal?.throwIfAborted();
-    return createHash('sha256')
-        .update(
-            [
-                headSha,
-                status,
-                trackedDiff,
-                ...(untrackedState ? [untrackedState] : []),
-            ].join('\n'),
-        )
-        .digest('hex');
+    const digest = createHash('sha256')
+        .update(headSha || '')
+        .update('\n')
+        .update(status || '')
+        .update('\n')
+        .update(trackedDiff || '');
+    if (untrackedState) {
+        digest.update('\n').update(untrackedState);
+    }
+    return digest.digest('hex');
 }
 
 export async function readDefaultBranch(folder: string) {
@@ -1283,6 +1318,31 @@ async function writePassFile({folder, tasks, prCheck, branch}: WatchPassRequest)
     return passFilePath;
 }
 
+function hasWatchPassCapacity() {
+    let remainingPasses = maxRunningPassCount - startingPassFolders.size;
+    if (remainingPasses <= 0) {
+        return false;
+    }
+    for (const folder in watchState.entries) {
+        if (!Object.hasOwn(watchState.entries, folder)) {
+            continue;
+        }
+        const entry = watchState.entries[folder];
+        if (
+            entry?.isEnabled &&
+            entry.status === WatchModeStatus.Working &&
+            entry.pass &&
+            !entry.pass.result
+        ) {
+            remainingPasses--;
+            if (!remainingPasses) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
     const entry = watchState.entries[folder];
     if (!entry?.isEnabled) {
@@ -1311,16 +1371,7 @@ async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
             });
             return;
         }
-        const runningPassCount =
-            getObjectTypedValues(watchState.entries).filter((other) => {
-                return (
-                    other.isEnabled &&
-                    other.status === WatchModeStatus.Working &&
-                    other.pass &&
-                    !other.pass.result
-                );
-            }).length + startingPassFolders.size;
-        if (runningPassCount >= maxRunningPassCount) {
+        if (!hasWatchPassCapacity()) {
             await updateEntry(folder, {
                 status: WatchModeStatus.Watching,
                 message: "Waiting for other folders' watch passes to finish.",
@@ -2462,16 +2513,9 @@ export async function startWatchMode(deps: Readonly<WatchModeDeps>) {
     ];
     const interval = setInterval(
         () => {
-            getObjectTypedEntries(watchState.entries)
-                .filter(
-                    ([
-                        ,
-                        entry,
-                    ]) => entry.isEnabled,
-                )
-                .forEach(([folder]) => {
-                    void runFolder(folder);
-                });
+            readWatchFolders().enabledFolders.forEach((folder) => {
+                void runFolder(folder);
+            });
             void resumeFoldersWithNewPr(deps).catch((error: unknown) => {
                 log.warning(
                     `Failed to resume watch mode for new PRs: ${extractErrorMessage(error)}`,

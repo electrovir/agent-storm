@@ -85,6 +85,32 @@ describe(findNextListedPullRequest.name, () => {
         },
     };
 
+    it('takes the next row in the same repository before moving to another repository', () => {
+        assert.strictEquals(
+            findNextListedPullRequest({
+                pullRequest: firstPr,
+                queues,
+                queueKind: PrQueueKind.Review,
+                hiddenPullRequests: [],
+            }),
+            hiddenPr,
+        );
+    });
+
+    it('ignores the same PR number in another repository when the current PR is unlisted', () => {
+        assert.isUndefined(
+            findNextListedPullRequest({
+                pullRequest: {
+                    ...otherRepoPr,
+                    number: firstPr.number,
+                },
+                queues,
+                queueKind: PrQueueKind.Review,
+                hiddenPullRequests: [],
+            }),
+        );
+    });
+
     it('follows the sidebar order, skipping hidden rows', () => {
         assert.deepEquals(
             [

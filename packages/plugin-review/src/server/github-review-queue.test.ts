@@ -206,6 +206,46 @@ describe(organizeReviewQueue.name, () => {
         );
     });
 
+    it('ranks exact logins and gives the inserted code owner block precedence', () => {
+        assert.deepEquals(
+            listedNumbers([
+                createPr({
+                    number: 1,
+                    body: '<!-- code owners start --><!-- code owners end -->',
+                    bodyText: `Code owners: @${login}`,
+                }),
+                createPr({
+                    number: 2,
+                    bodyText: `Primary reviewers: @${login}-team`,
+                }),
+                createPr({
+                    number: 3,
+                    bodyText: `Code Owners: @other, @${login}`,
+                }),
+                createPr({
+                    number: 4,
+                    bodyText: `PRIMARY REVIEWERS: @other, @${login}`,
+                }),
+                createPr({
+                    number: 5,
+                    body: `<!-- code owners start -->@${login}<!-- code owners end -->`,
+                }),
+                createPr({
+                    number: 6,
+                    bodyText: 'Primary reviewer: @Reviewer',
+                }),
+            ]),
+            [
+                4,
+                3,
+                5,
+                1,
+                2,
+                6,
+            ],
+        );
+    });
+
     it('nests each stacked PR one level under its parent', () => {
         assert.deepEquals(
             organizeReviewQueue({

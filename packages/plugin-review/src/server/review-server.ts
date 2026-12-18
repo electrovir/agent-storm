@@ -207,18 +207,13 @@ export default definePluginServer({
                 },
                 async readReviewThreads({folder}) {
                     const build = await readReviewBuild();
-                    const cwd = normalizePath(folder);
-                    const threads = await Promise.all(
-                        [
+                    const threads = await build.findPluginThreads({
+                        cwd: folder,
+                        origins: [
                             ThreadOrigin.Review,
                             ThreadOrigin.Watch,
-                        ].map((origin) => {
-                            return build.findPluginThread({
-                                cwd,
-                                origin,
-                            });
-                        }),
-                    );
+                        ],
+                    });
                     return {
                         threads: threads.filter(check.isDefined).map((thread) => {
                             return {
@@ -281,8 +276,8 @@ export default definePluginServer({
                 },
             },
             folderHooks: {
-                async overridePrStatus({folder, ...params}) {
-                    return await applyManualReviewStatus({
+                overridePrStatus({folder, ...params}) {
+                    return applyManualReviewStatus({
                         ...params,
                         isWatchModeBusy: isWatchModeBusy(folder),
                     });

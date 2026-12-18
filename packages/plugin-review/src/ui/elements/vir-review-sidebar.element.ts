@@ -276,9 +276,14 @@ export const VirReviewSidebar = defineAppElement<{
                         shownBranchNamesByPullRequests,
                         group.pullRequests,
                         () => {
-                            return group.pullRequests.some(({chainDepth}) => chainDepth)
-                                ? new Set(group.pullRequests.map(({branchName}) => branchName))
-                                : undefined;
+                            if (!group.pullRequests.some(({chainDepth}) => chainDepth)) {
+                                return undefined;
+                            }
+                            const branchNames = new Set<ReviewQueuePr['branchName']>();
+                            group.pullRequests.forEach(({branchName}) => {
+                                branchNames.add(branchName);
+                            });
+                            return branchNames;
                         },
                     );
                     return html`

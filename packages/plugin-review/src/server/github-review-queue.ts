@@ -857,38 +857,48 @@ async function resolvePrQueue({
                 pullRequests,
                 (pr) => {
                     /** Build's folder lookups can learn that a PR merged before the next search. */
-                    const prStatus =
+                    const branchStatus =
                         readReviewHost().readBranchPrStatus({
                             owner: pr.owner,
                             name: pr.repoName,
                             branchName: pr.branchName,
                             url: pr.url,
                         }) || pr.prStatus;
-                    if (finishedPrStatuses[prStatus]) {
+                    if (finishedPrStatuses[branchStatus]) {
                         return undefined;
                     }
                     const manualReview = findManualReview?.(pr);
-                    return {
-                        ...pr,
-                        isAwaitingViewerReview:
-                            pr.isAwaitingViewerReview &&
-                            !(
-                                manualReview &&
-                                !manualReview.isPending &&
-                                submittedReviewStatuses[manualReview.status] &&
-                                manualReview.lastUpdatedAt > fetchStartedAt
-                            ),
-                        threadStatus:
-                            isReviewRunning(pr.url) ||
-                            (!!manualReview?.folder &&
-                                isWritingReviewExplanations(manualReview.folder))
-                                ? PaneStatus.Busy
-                                : PaneStatus.None,
-                        prStatus: toManualReviewPrStatus({
-                            prStatus,
-                            review: manualReview,
-                        }),
-                    };
+                    const isAwaitingViewerReview =
+                        pr.isAwaitingViewerReview &&
+                        !(
+                            manualReview &&
+                            !manualReview.isPending &&
+                            submittedReviewStatuses[manualReview.status] &&
+                            manualReview.lastUpdatedAt > fetchStartedAt
+                        );
+                    const threadStatus =
+                        isReviewRunning(pr.url) ||
+                        (!!manualReview?.folder && isWritingReviewExplanations(manualReview.folder))
+                            ? PaneStatus.Busy
+                            : PaneStatus.None;
+                    const prStatus = toManualReviewPrStatus({
+                        prStatus: branchStatus,
+                        review: manualReview,
+                    });
+                    /**
+                     * Unchanged PRs keep their object identity so caches keyed on it, like
+                     * `reviewFoldersByPr`, stay warm.
+                     */
+                    return isAwaitingViewerReview === pr.isAwaitingViewerReview &&
+                        threadStatus === pr.threadStatus &&
+                        prStatus === pr.prStatus
+                        ? pr
+                        : {
+                              ...pr,
+                              isAwaitingViewerReview,
+                              threadStatus,
+                              prStatus,
+                          };
                 },
                 check.isDefined,
             ),
@@ -1162,7 +1172,7 @@ const owedReviewStatuses: Readonly<Record<PrStatus, boolean>> = {
  * Turns a review the viewer owes into `ReviewStarted` once the manual review has finished setting
  * it up, its AI explanations are written, and watch mode is done changing the branch.
  */
-export async function applyManualReviewStatus({
+export function applyManualReviewStatus({
     prStatus,
     isWatchModeBusy,
     ...branch
@@ -1176,9 +1186,11 @@ export async function applyManualReviewStatus({
     if (!owedReviewStatuses[prStatus] || isWatchModeBusy) {
         return prStatus;
     }
-    return toManualReviewPrStatus({
-        prStatus,
-        review: await readManualReviewState(branch),
+    return readManualReviewState(branch).then((review) => {
+        return toManualReviewPrStatus({
+            prStatus,
+            review,
+        });
     });
 }
 
@@ -2085,33 +2097,51 @@ function assigneesOf(pr: Readonly<RawReviewPr>) {
           : [];
 }
 
-/** Review-vir's `parseDescriptionUsers`, which reads `bodyText`, not the markdown body. */
-function parseDescriptionUsers({
+function createDescriptionUserPattern(label: string) {
+    return new RegExp(String.raw`${label}s?\W+((?:@[^@]+)+)(?:\n\n|$|\n#)`, 'i');
+}
+
+const primaryReviewerPattern = createDescriptionUserPattern('primary reviewer');
+const codeOwnerPattern = createDescriptionUserPattern('code owner');
+
+/** Uses Review-vir's `parseDescriptionUsers` rules on GitHub's `bodyText`. */
+function hasDescriptionUser({
     bodyText,
-    triggerText,
+    pattern,
+    login,
 }: Readonly<{
     bodyText: string;
-    triggerText: string;
+    pattern: RegExp;
+    login: string;
 }>) {
-    const match = new RegExp(String.raw`${triggerText}s?\W+((?:@[^@]+)+)(?:\n\n|$|\n#)`, 'i').exec(
-        bodyText,
-    )?.[1];
+    const match = pattern.exec(bodyText)?.[1];
     const restrictedMatch = match ? /((?:@[\w-]+[^\w@]*)+)/.exec(match)?.[1] : undefined;
-    return Array.from(restrictedMatch?.matchAll(/@[\w-]+/g) || []).map((tag) => tag[0].slice(1));
+    if (!restrictedMatch) {
+        return false;
+    }
+    return Array.from(restrictedMatch.matchAll(/@([\w-]+)/g)).some(
+        ([
+            ,
+            candidate,
+        ]) => {
+            return candidate === login;
+        },
+    );
 }
 
 function reviewerSortNumber(pr: Readonly<RawReviewPr>, login: string) {
-    const isPrimaryReviewer = parseDescriptionUsers({
+    const isPrimaryReviewer = hasDescriptionUser({
         bodyText: pr.bodyText,
-        triggerText: 'primary reviewer',
-    }).includes(login);
-    const isCodeOwner = (
-        parseInsertedCodeOwners(pr.body) ||
-        parseDescriptionUsers({
+        pattern: primaryReviewerPattern,
+        login,
+    });
+    const isCodeOwner =
+        parseInsertedCodeOwners(pr.body)?.includes(login) ??
+        hasDescriptionUser({
             bodyText: pr.bodyText,
-            triggerText: 'code owner',
-        })
-    ).includes(login);
+            pattern: codeOwnerPattern,
+            login,
+        });
 
     return (isPrimaryReviewer ? 100 : 0) + (isCodeOwner ? 10 : 0);
 }

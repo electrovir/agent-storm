@@ -1,6 +1,7 @@
-import {type FolderInfo, type PullRequestBranch} from '@agent-storm/common';
+import {type PullRequestBranch} from '@agent-storm/common';
+import {type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
-import {filterMap} from '@augment-vir/common';
+import {filterMap, type SelectFrom} from '@augment-vir/common';
 import {isReviewFolder} from 'agent-storm-util';
 import {readReviewHost} from './review-host.js';
 
@@ -16,16 +17,16 @@ export async function findReviewedCheckouts({
     deps,
     branches,
 }: Readonly<{
-    deps: Readonly<{
-        listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
-    }>;
+    deps: SelectFrom<PluginServerHost, {listFolderPrStatuses: true}>;
     branches: ReadonlyArray<Readonly<PullRequestBranch>>;
 }>) {
     if (!branches.length) {
         return [];
     }
     const branchNames = new Set(branches.map((branch) => branch.branchName));
-    async function readCheckoutSlug(folder: Readonly<FolderInfo>) {
+    async function readCheckoutSlug(
+        folder: ReturnType<PluginServerHost['listFolderPrStatuses']>[number],
+    ) {
         return {
             folder,
             slug: await readReviewHost().getRepoSlug(folder.path),
@@ -34,7 +35,7 @@ export async function findReviewedCheckouts({
 
     const candidates = await Promise.all(
         filterMap(
-            await deps.listFolders(),
+            deps.listFolderPrStatuses(),
             (folder) => {
                 return folder.branch != undefined &&
                     branchNames.has(folder.branch) &&
@@ -47,7 +48,7 @@ export async function findReviewedCheckouts({
     );
     const branchKeys = branches.map(toReviewedCheckoutKey);
     const remainingKeys = new Set(branchKeys);
-    const checkoutsByBranch = new Map<string, Readonly<FolderInfo>>();
+    const checkoutsByBranch = new Map<string, string>();
     /** Stops scanning once every branch has its checkout; the first folder for a branch wins. */
     for (const {folder, slug} of candidates) {
         if (!slug || folder.branch == undefined) {
@@ -59,11 +60,11 @@ export async function findReviewedCheckouts({
             branchName: folder.branch,
         });
         if (remainingKeys.delete(key)) {
-            checkoutsByBranch.set(key, folder);
+            checkoutsByBranch.set(key, folder.path);
             if (!remainingKeys.size) {
                 break;
             }
         }
     }
-    return branchKeys.map((key) => checkoutsByBranch.get(key)?.path);
+    return branchKeys.map((key) => checkoutsByBranch.get(key));
 }
