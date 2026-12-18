@@ -67,14 +67,48 @@ function isVisibleToRequestUser(
     );
 }
 
+const sessionIndexesByList = new WeakMap<
+    ReadonlyArray<Readonly<SessionMeta>>,
+    ReadonlyMap<SessionMeta['id'], Readonly<SessionMeta>>
+>();
+
+function readStoredSessionIndex(sessions: ReadonlyArray<Readonly<SessionMeta>>) {
+    return getOrSetFromMap(sessionIndexesByList, sessions, () => {
+        const byId = new Map<SessionMeta['id'], Readonly<SessionMeta>>();
+        sessions.forEach((session) => {
+            if (!byId.has(session.id)) {
+                byId.set(session.id, session);
+            }
+        });
+        return byId;
+    });
+}
+
+function findStoredSession(
+    sessions: ReadonlyArray<Readonly<SessionMeta>> | undefined,
+    sessionId: string,
+) {
+    const first = sessions?.[0];
+    return first?.id === sessionId
+        ? first
+        : sessions && readStoredSessionIndex(sessions).get(sessionId);
+}
+
 function findVisibleSession(
     sessions: ReadonlyArray<Readonly<SessionMeta>> | undefined,
     sessionId: string,
 ) {
+    const session = findStoredSession(sessions, sessionId);
+    if (!session) {
+        return undefined;
+    }
     const user = findRequestUser();
-    return sessions?.find(
-        (session) => session.id === sessionId && isVisibleToRequestUser(session, user),
-    );
+    /** Saved lists can contain the same id under different owners. */
+    return isVisibleToRequestUser(session, user)
+        ? session
+        : sessions?.find(
+              (candidate) => candidate.id === sessionId && isVisibleToRequestUser(candidate, user),
+          );
 }
 
 function filterForRequestUser(sessions: Readonly<FolderSessions>): FolderSessions {
@@ -219,7 +253,7 @@ export async function assertSessionVisible({
     await loadStore();
     const id = sessionId || defaultSessionId;
     const session =
-        storeState.sessions[normalizePath(folder)]?.[kind].find((session) => session.id === id) ||
+        findStoredSession(storeState.sessions[normalizePath(folder)]?.[kind], id) ||
         createSessionMeta(id);
     if (!isVisibleToRequestUser(session, findRequestUser())) {
         throw new Error('That tab belongs to another account.');
@@ -478,11 +512,6 @@ export async function renameSessionScopes(renameScope: (scope: string) => string
     }
 }
 
-const knownSessionIdsByList = new WeakMap<
-    ReadonlyArray<Readonly<SessionMeta>>,
-    ReadonlySet<SessionMeta['id']>
->();
-
 /**
  * Merge live daemon sessions into the stored list so a running PTY can never be missing a tab. The
  * store is authoritative for order and names, but if the two ever diverge — a store write that
@@ -512,12 +541,10 @@ export async function reconcileFolderSessions({
             if (!liveIds.length) {
                 return current;
             }
-            const knownIds = getOrSetFromMap(knownSessionIdsByList, stored[kind], () => {
-                return new Set(stored[kind].map(({id}) => id));
-            });
+            const storedSessions = readStoredSessionIndex(stored[kind]);
             const addedSessions = filterMap(
                 liveIds,
-                (id) => (knownIds.has(id) ? undefined : createSessionMeta(id)),
+                (id) => (storedSessions.has(id) ? undefined : createSessionMeta(id)),
                 check.isDefined,
             );
             return addedSessions.length

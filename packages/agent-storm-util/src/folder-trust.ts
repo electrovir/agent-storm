@@ -167,9 +167,10 @@ const reviewTrustEntryShape = defineShape({
  * @category Util
  */
 export function parseReviewFolder(folder: string) {
-    if (!isReviewFolder(folder)) {
-        return undefined;
-    }
+    return isReviewFolder(folder) ? parseContainedReviewFolder(folder) : undefined;
+}
+
+function parseContainedReviewFolder(folder: string) {
     const pathParts = relative(manualReviewSkillDir, normalizePath(folder)).split(sep);
     if (!check.isLengthAtLeast(pathParts, 3) || !/^\d+$/.test(pathParts[2])) {
         return undefined;
@@ -193,9 +194,13 @@ export function parseReviewFolder(folder: string) {
 export async function findFolderTrust({
     folder,
     trustedFolders,
+    readReviewFile = readManualReviewFileSnapshot,
+    readReviewSources,
 }: Readonly<{
     folder: string;
     trustedFolders: ReadonlyArray<string>;
+    readReviewFile?: typeof readManualReviewFileSnapshot | undefined;
+    readReviewSources?: typeof readTrustedReviewSources | undefined;
 }>) {
     if (!isReviewFolder(folder)) {
         return findTrustingFolder({
@@ -203,13 +208,13 @@ export async function findFolderTrust({
             trustedFolders,
         });
     }
-    const pullRequest = parseReviewFolder(folder);
+    const pullRequest = parseContainedReviewFolder(folder);
     if (!pullRequest) {
         return undefined;
     }
     const review = findManualReviewEntry({
         ...pullRequest,
-        file: await readManualReviewFileSnapshot(manualReviewStatePath),
+        file: await readReviewFile(manualReviewStatePath),
         entryShape: reviewTrustEntryShape,
     });
     if (!review) {
@@ -221,6 +226,7 @@ export async function findFolderTrust({
         author: review.entry.author || '',
         originFolder: review.entry.originFolder,
         trustedFolders,
+        readReviewSources,
     });
     return trust.isSourceTrusted && trust.isAuthorTrusted
         ? join(
@@ -430,13 +436,16 @@ export function checkReviewTrust({
     author: string;
 }>) {
     function isTrusted(kind: ReviewTrustKey) {
-        return sources[kind].includes(
-            toReviewTrustName({
-                kind,
-                owner,
-                repoName,
-                author,
-            }),
+        return (
+            !!sources[kind].length &&
+            sources[kind].includes(
+                toReviewTrustName({
+                    kind,
+                    owner,
+                    repoName,
+                    author,
+                }),
+            )
         );
     }
     return {
@@ -457,6 +466,7 @@ export async function readReviewTrust({
     author,
     originFolder,
     trustedFolders,
+    readReviewSources = readTrustedReviewSources,
 }: Readonly<{
     owner: string;
     repoName: string;
@@ -464,9 +474,10 @@ export async function readReviewTrust({
     originFolder?: string | undefined;
     /** Read from disk when missing. */
     trustedFolders?: ReadonlyArray<string> | undefined;
+    readReviewSources?: typeof readTrustedReviewSources | undefined;
 }>) {
     const trust = checkReviewTrust({
-        sources: await readTrustedReviewSources(),
+        sources: await readReviewSources(),
         owner,
         repoName,
         author,

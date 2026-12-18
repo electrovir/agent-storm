@@ -284,6 +284,18 @@ describe(findFolderTrust.name, () => {
         });
     }
 
+    it('keeps a local review copy untrusted under a trusted parent', async () => {
+        assert.isUndefined(
+            await findFolderTrust({
+                folder: join(manualReviewSkillDir, 'repo', 'local-copy'),
+                trustedFolders: [dataDir],
+                readReviewFile() {
+                    throw new Error('A local review copy has no PR state to read.');
+                },
+            }),
+        );
+    });
+
     it('trusts a review copy only once its source and its author are trusted', async () => {
         await forgetAllTrust();
         await writeReview({

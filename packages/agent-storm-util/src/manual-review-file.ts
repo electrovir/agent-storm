@@ -77,11 +77,14 @@ function parseManualReviewContents(contents: string | undefined) {
 
 const manualReviewSnapshot: {
     last:
-        | Readonly<{
-              statePath: string;
-              contents: string | undefined;
-              file: ReadonlyDeep<ManualReviewFile>;
-          }>
+        | {
+              readonly statePath: string;
+              readonly contents: string | undefined;
+              readonly file: ReadonlyDeep<ManualReviewFile>;
+              repoEntriesByLowercase?:
+                  | Map<string, ReturnType<typeof getObjectTypedEntries<ManualReviewFile>>>
+                  | undefined;
+          }
         | undefined;
 } = {
     last: undefined,
@@ -145,11 +148,11 @@ export function listManualReviewEntries<const EntryShape extends Shape>({
             repoKey,
             branches,
         ]) => {
+            if (branchName != undefined && !Object.hasOwn(branches, branchName)) {
+                return;
+            }
             const repoParts = repoKey.split('/');
-            if (
-                !check.isLengthExactly(repoParts, 2) ||
-                (branchName != undefined && !Object.hasOwn(branches, branchName))
-            ) {
+            if (!check.isLengthExactly(repoParts, 2)) {
                 return;
             }
             const branchNames =
@@ -181,10 +184,11 @@ export function listManualReviewEntries<const EntryShape extends Shape>({
  * @category Util
  */
 export function findManualReviewEntry<const EntryShape extends Shape>({
+    file,
+    entryShape,
     owner,
     repoName,
     number,
-    ...listParams
 }: Readonly<{
     file: Readonly<ManualReviewFile>;
     entryShape: EntryShape;
@@ -192,13 +196,41 @@ export function findManualReviewEntry<const EntryShape extends Shape>({
     repoName: string;
     number: number;
 }>) {
-    const repoKey = `${owner}/${repoName}`.toLowerCase();
-    return listManualReviewEntries(listParams).find((listed) => {
-        return (
-            `${listed.owner}/${listed.repoName}`.toLowerCase() === repoKey &&
-            listed.entry.prNumber === number
-        );
-    });
+    const targetRepoKey = `${owner}/${repoName}`.toLowerCase();
+    const snapshot =
+        manualReviewSnapshot.last?.file === file ? manualReviewSnapshot.last : undefined;
+    if (snapshot) {
+        snapshot.repoEntriesByLowercase ||= Map.groupBy(getObjectTypedEntries(file), ([key]) => {
+            return key.toLowerCase();
+        });
+    }
+    const repoEntriesByLowercase = snapshot?.repoEntriesByLowercase;
+    for (const [
+        repoKey,
+        branches,
+    ] of repoEntriesByLowercase
+        ? repoEntriesByLowercase.get(targetRepoKey) || []
+        : getObjectTypedEntries(file)) {
+        if (!repoEntriesByLowercase && repoKey.toLowerCase() !== targetRepoKey) {
+            continue;
+        }
+        const repoParts = repoKey.split('/');
+        if (!check.isLengthExactly(repoParts, 2)) {
+            continue;
+        }
+        for (const branchName of getObjectTypedKeys(branches)) {
+            const entry = branches[branchName];
+            if (checkValidShape(entry, entryShape) && entry.prNumber === number) {
+                return {
+                    owner: repoParts[0],
+                    repoName: repoParts[1],
+                    branchName,
+                    entry,
+                };
+            }
+        }
+    }
+    return undefined;
 }
 
 /** As old as the skill's `review-state.ts` lets a lock get before it takes the lock over. */

@@ -9,6 +9,7 @@ import {
 } from '@agent-storm/common';
 import {type PaneGroupState} from '@agent-storm/core/server';
 import {
+    awaitedFilter,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
@@ -222,11 +223,16 @@ async function readUiLayout(userId: PublicUser['id']) {
     };
 }
 
-async function changeUiLayout(change: () => Promise<void>) {
+/**
+ * Runs `change` after the queued writes before it. Returning `false` from `change` means it wrote
+ * nothing, so the layout revision is not bumped.
+ */
+async function changeUiLayout(change: () => Promise<void | false>) {
     await uiLayoutWriteQueue.add(async () => {
         pendingUiLayoutReads.clear();
-        await change();
-        revision.value++;
+        if ((await change()) !== false) {
+            revision.value++;
+        }
     });
 }
 
@@ -363,26 +369,16 @@ export async function deleteFolderState(folder: string) {
     await changeUiLayout(async () => {
         await Promise.all(
             (await listFolderStatesDirs()).map(async (statesDir) => {
-                const scopedStates = (await readFolderStates(statesDir)).filter((state) => {
-                    return state.folder === folder;
-                });
                 await Promise.all(
-                    [
-                        {
-                            folder,
-                        },
-                        ...scopedStates,
-                    ].map(async (state) => {
-                        await rm(
-                            toFolderStateDir({
-                                ...state,
-                                statesDir,
-                            }),
-                            {
-                                recursive: true,
-                                force: true,
-                            },
-                        );
+                    listFolderStateDirsToRemove({
+                        statesDir,
+                        states: await readFolderStates(statesDir),
+                        folders: new Set([folder]),
+                    }).map(async (dir) => {
+                        await rm(dir, {
+                            recursive: true,
+                            force: true,
+                        });
                     }),
                 );
             }),
@@ -390,20 +386,84 @@ export async function deleteFolderState(folder: string) {
     });
 }
 
+/** The folders' own state directories in `statesDir`, plus those of every scoped group in them. */
+function listFolderStateDirsToRemove({
+    statesDir,
+    states,
+    folders,
+}: Readonly<{
+    statesDir: string;
+    states: ReadonlyArray<Readonly<{folder: string; scope?: string | undefined}>>;
+    folders: ReadonlySet<string>;
+}>) {
+    return removeDuplicates([
+        ...Array.from(folders, (folder) => {
+            return toFolderStateDir({
+                statesDir,
+                folder,
+            });
+        }),
+        ...states.flatMap(({folder, scope}) => {
+            return scope && folders.has(folder)
+                ? [
+                      toFolderStateDir({
+                          statesDir,
+                          folder,
+                          scope,
+                      }),
+                  ]
+                : [];
+        }),
+    ]);
+}
+
 /** Deletes the state of folders that are gone, such as ones deleted while the server was down. */
 export async function pruneFolderStates() {
-    const statesDirs = await listFolderStatesDirs();
-    const states = removeDuplicates(
-        (await Promise.all(statesDirs.map(readFolderStates))).flat(),
-        ({folder}) => folder,
-    );
-    await Promise.all(
-        states.map(async ({folder}) => {
-            if (!(await doesPathExist(folder))) {
-                await deleteFolderState(folder);
+    const failures: unknown[] = [];
+    await changeUiLayout(async () => {
+        const snapshots = await Promise.all(
+            (await listFolderStatesDirs()).map(async (statesDir) => {
+                return {
+                    statesDir,
+                    states: await readFolderStates(statesDir),
+                };
+            }),
+        );
+        const folders = removeDuplicates(
+            snapshots.flatMap(({states}) => states.map(({folder}) => folder)),
+        );
+        const missingFolders = new Set(
+            await awaitedFilter(folders, async (folder) => !(await doesPathExist(folder))),
+        );
+        if (!missingFolders.size) {
+            return false;
+        }
+
+        const dirsToRemove = snapshots.flatMap(({statesDir, states}) => {
+            return listFolderStateDirsToRemove({
+                statesDir,
+                states,
+                folders: missingFolders,
+            });
+        });
+        const results = await Promise.allSettled(
+            dirsToRemove.map((dir) => {
+                return rm(dir, {
+                    recursive: true,
+                    force: true,
+                });
+            }),
+        );
+        results.forEach((result) => {
+            if (result.status === 'rejected') {
+                failures.push(result.reason);
             }
-        }),
-    );
+        });
+        return results.length === failures.length ? false : undefined;
+    });
+    if (failures.length) {
+        throw new AggregateError(failures, 'Could not prune every missing folder’s layout.');
+    }
 }
 
 /**

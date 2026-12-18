@@ -87,12 +87,16 @@ import {
 import {defaultPorts, PortEnvVar, readEnvPort} from 'agent-storm';
 import {
     createPrivateUserDataDir,
+    createSingleFlight,
     findFolderRefusal,
     findFolderTrust,
     manualReviewSkillDir,
+    manualReviewStatePath,
     normalizePath,
     parseReviewFolder,
     readFolderTrustLists,
+    readManualReviewFileSnapshot,
+    readTrustedReviewSources,
     refuseFolderTrust,
     saveFolderTrust,
 } from 'agent-storm-util';
@@ -1092,6 +1096,12 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
             readFrontendBuildId(),
             readFolderTrustLists(),
         ]);
+        const reviewFileRead = createSingleFlight(() => {
+            return readManualReviewFileSnapshot(manualReviewStatePath);
+        });
+        const readReviewFile = reviewFileRead.run.bind(reviewFileRead);
+        const reviewSourcesRead = createSingleFlight(readTrustedReviewSources);
+        const readReviewSources = reviewSourcesRead.run.bind(reviewSourcesRead);
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -1100,6 +1110,8 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                             const trustedFolder = await findFolderTrust({
                                 folder: folder.path,
                                 trustedFolders,
+                                readReviewFile,
+                                readReviewSources,
                             });
                             return {
                                 ...folder,

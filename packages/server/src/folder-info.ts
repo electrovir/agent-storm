@@ -647,6 +647,15 @@ const publishedFolderInfoRequestIdByPath = new Map<string, number>();
  */
 const refreshState: {
     layout: ReturnType<typeof createFolderLayout>;
+    serializedFolderCache:
+        | Readonly<{targets: ReadonlyArray<RefreshTarget>; contents: string}>
+        | undefined;
+    prStatusSnapshot:
+        | Readonly<{
+              targets: ReadonlyArray<RefreshTarget>;
+              rows: ReturnType<PluginServerHost['listFolderPrStatuses']>;
+          }>
+        | undefined;
     prunedCacheTargets: ReadonlyMap<string, RefreshTarget> | undefined;
     cachedPathsByBranch: ReadonlyMap<FolderInfo['branch'], ReadonlyArray<string>> | undefined;
     latestLayoutRequestId: number;
@@ -659,6 +668,8 @@ const refreshState: {
     sweepingFolder: string | undefined;
 } = {
     layout: createFolderLayout([]),
+    serializedFolderCache: undefined,
+    prStatusSnapshot: undefined,
     prunedCacheTargets: undefined,
     cachedPathsByBranch: undefined,
     latestLayoutRequestId: 0,
@@ -672,9 +683,15 @@ const refreshState: {
 /** When each folder's git state was last read, which is what spaces out refreshes of idle folders. */
 const lastRefreshedAtMsByFolder = new Map<string, number>();
 
+function clearDerivedFolderViews() {
+    refreshState.serializedFolderCache = undefined;
+    refreshState.prStatusSnapshot = undefined;
+}
+
 function setCachedFolderInfo(path: string, info: Readonly<FolderInfo>) {
     const previous = cache.get(path);
     cache.set(path, info);
+    clearDerivedFolderViews();
     if (!previous) {
         refreshState.prunedCacheTargets = undefined;
     }
@@ -759,7 +776,12 @@ const prRowsByFolder = new WeakMap<
 >();
 
 export function listFolderPrStatuses() {
-    return refreshState.layout.targets.map((target) => {
+    const {targets} = refreshState.layout;
+    const snapshot = refreshState.prStatusSnapshot;
+    if (snapshot?.targets === targets) {
+        return snapshot.rows;
+    }
+    const rows = targets.map((target) => {
         const info = cache.get(target.folder);
         const source = info || target;
         const cached = prRowsByFolder.get(source);
@@ -775,6 +797,7 @@ export function listFolderPrStatuses() {
             info
                 ? {
                       path: info.path,
+                      branch: info.branch,
                       prUrl: info.prUrl,
                       ...(Object.hasOwn(info, 'prBaseBranch')
                           ? {
@@ -785,6 +808,7 @@ export function listFolderPrStatuses() {
                   }
                 : {
                       path: target.folder,
+                      branch: null,
                       prUrl: null,
                       prStatus: PrStatus.None,
                   },
@@ -792,6 +816,11 @@ export function listFolderPrStatuses() {
         prRowsByFolder.set(source, row);
         return row;
     });
+    refreshState.prStatusSnapshot = {
+        targets,
+        rows: Object.freeze(rows),
+    };
+    return refreshState.prStatusSnapshot.rows;
 }
 
 const placeholderBaseByTarget = new WeakMap<
@@ -873,8 +902,7 @@ const persistedGithubCacheShape = defineShape({
 const persistQueue = new PromiseQueue();
 const lastSavedContentsByPath = new Map<string, string>();
 
-function persistJson(path: string, snapshot: unknown): void {
-    const contents = JSON.stringify(snapshot);
+function persistCacheContents({path, contents}: Readonly<{path: string; contents: string}>) {
     if (!persistQueue.size && lastSavedContentsByPath.get(path) === contents) {
         return;
     }
@@ -896,10 +924,20 @@ function persistJson(path: string, snapshot: unknown): void {
 }
 
 function persistCache(): void {
-    persistJson(folderInfoCachePath, {
-        targets: refreshState.layout.targets,
-        entries: Array.from(cache.entries()),
-    } satisfies ReadonlyDeep<typeof persistedCacheShape.runtimeType>);
+    const {targets} = refreshState.layout;
+    if (refreshState.serializedFolderCache?.targets !== targets) {
+        refreshState.serializedFolderCache = {
+            targets,
+            contents: JSON.stringify({
+                targets,
+                entries: Array.from(cache.entries()),
+            } satisfies ReadonlyDeep<typeof persistedCacheShape.runtimeType>),
+        };
+    }
+    persistCacheContents({
+        path: folderInfoCachePath,
+        contents: refreshState.serializedFolderCache.contents,
+    });
 }
 
 /** Reads a cache file, or undefined when it's missing or no longer matches `shape`. */
@@ -957,7 +995,7 @@ const savedPrListsByBranchMap = new WeakMap<
 >();
 
 function persistGithubCache(): void {
-    persistJson(githubCachePath, {
+    const snapshot = {
         repos: Array.from(
             repoPrCache.entries(),
             ([
@@ -976,7 +1014,11 @@ function persistGithubCache(): void {
             },
         ),
         everHadPr: Array.from(everHadPrRepoPaths),
-    } satisfies typeof persistedGithubCacheShape.runtimeType);
+    } satisfies typeof persistedGithubCacheShape.runtimeType;
+    persistCacheContents({
+        path: githubCachePath,
+        contents: JSON.stringify(snapshot),
+    });
 }
 
 async function loadPersistedGithubCache(): Promise<void> {
@@ -1315,7 +1357,10 @@ function repoActivityKey(target: RefreshTarget): string {
 
 const sweepRepoGroupsByTargets = new WeakMap<
     ReadonlyArray<RefreshTarget>,
-    ReadonlyMap<string, ReadonlyArray<RefreshTarget>>
+    Readonly<{
+        targetsByRepo: ReadonlyMap<string, ReadonlyArray<RefreshTarget>>;
+        reposWithWorktrees: ReadonlySet<string>;
+    }>
 >();
 
 /**
@@ -1360,9 +1405,24 @@ export function computeRepoPrRefreshTtlByRepo({
     nowMs: number;
 }>) {
     const ttlByRepo = new Map<string, RepoPrRefreshTtl | undefined>();
-    const targetsByRepo = getOrSetFromMap(sweepRepoGroupsByTargets, targets, () => {
-        return Map.groupBy(targets, repoActivityKey);
-    });
+    const {targetsByRepo, reposWithWorktrees} = getOrSetFromMap(
+        sweepRepoGroupsByTargets,
+        targets,
+        () => {
+            const reposWithWorktrees = new Set<string>();
+            const targetsByRepo = Map.groupBy(targets, (target) => {
+                const key = repoActivityKey(target);
+                if (target.isWorktreeRoot || target.parentRepoPath) {
+                    reposWithWorktrees.add(key);
+                }
+                return key;
+            });
+            return {
+                targetsByRepo,
+                reposWithWorktrees,
+            };
+        },
+    );
     function scheduleRepo(groupTargets: ReadonlyArray<RefreshTarget>, key: string) {
         if (groupTargets.some(({folder}) => hasLivePane(folder))) {
             ttlByRepo.set(key, hotRepoPrTtl);
@@ -1374,7 +1434,7 @@ export function computeRepoPrRefreshTtlByRepo({
             !onlyShowRecent || msSinceInteraction < sidebarRecencyWindow.milliseconds;
         const shouldRefresh =
             (isVisibleWithoutWorktrees && (isActive || everHadPrPaths.has(key))) ||
-            groupTargets.some((target) => target.isWorktreeRoot || !!target.parentRepoPath);
+            reposWithWorktrees.has(key);
         if (!shouldRefresh) {
             ttlByRepo.set(key, undefined);
             return;
@@ -1490,16 +1550,24 @@ async function refreshSweepFolders({
         return readFolderActivity(folder);
     }
     const nowMs = Date.now();
-    const dueTargets = targets.filter((target) => {
-        return isFolderRefreshDue({
-            target,
-            hasLivePane,
-            repoActivityLookup,
-            folderActivityLookup,
-            lastRefreshedAtMs: lastRefreshedAtMsByFolder.get(target.folder),
-            nowMs,
-        });
+    let filteredTargets: RefreshTarget[] | undefined;
+    targets.forEach((target, index) => {
+        if (
+            isFolderRefreshDue({
+                target,
+                hasLivePane,
+                repoActivityLookup,
+                folderActivityLookup,
+                lastRefreshedAtMs: lastRefreshedAtMsByFolder.get(target.folder),
+                nowMs,
+            })
+        ) {
+            filteredTargets?.push(target);
+        } else {
+            filteredTargets ||= targets.slice(0, index);
+        }
     });
+    const dueTargets = filteredTargets || targets;
     /**
      * Snapshot each repo's PR refresh interval at sweep start. Whatever is already cached is served
      * regardless; this only decides which repos spend a GraphQL call this time around.
@@ -1560,6 +1628,7 @@ function pruneAndPersistFolderCache() {
                 return;
             }
             cache.delete(path);
+            clearDerivedFolderViews();
             refreshState.cachedPathsByBranch = undefined;
             publishedFolderInfoRequestIdByPath.delete(path);
             lastRefreshedAtMsByFolder.delete(path);

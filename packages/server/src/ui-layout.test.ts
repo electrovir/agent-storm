@@ -1,7 +1,8 @@
-import {type PublicUser} from '@agent-storm/common';
+import {PaneKind, toPaneGroupKey, type PublicUser} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdir, mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -14,7 +15,14 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {adoptOwnerlessUiLayout, changeAppLayout, loadUiLayout} = await import('./ui-layout.js');
+const {
+    adoptOwnerlessUiLayout,
+    changeAppLayout,
+    loadUiLayout,
+    pruneFolderStates,
+    readUiLayoutRevision,
+    saveTabLayout,
+} = await import('./ui-layout.js');
 
 const adminId = 'admin-1' satisfies string as PublicUser['id'];
 const laterAdminId = 'admin-2' satisfies string as PublicUser['id'];
@@ -75,5 +83,137 @@ describe(loadUiLayout.name, () => {
                 ],
             },
         );
+    });
+});
+
+describe(pruneFolderStates.name, () => {
+    it('prunes missing checkouts across accounts in one revision and keeps live groups', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'agent-storm-ui-checkouts-'));
+        try {
+            const liveFolder = join(root, 'live');
+            const missingFolder = join(root, 'missing');
+            const otherMissingFolder = join(root, 'other-missing');
+            await Promise.all(
+                [
+                    liveFolder,
+                    missingFolder,
+                    otherMissingFolder,
+                ].map((folder) => mkdir(folder)),
+            );
+            const layout = {
+                rootId: 'main',
+                nextNodeId: 1,
+                tabs: {
+                    visible: {
+                        id: 'visible',
+                        kind: PaneKind.Shell,
+                    },
+                },
+                groups: {
+                    main: {
+                        tabIds: [
+                            'visible',
+                        ],
+                    },
+                },
+                splits: {},
+            };
+            const selection = {
+                activeGroupId: 'main',
+                activeTabIdByGroup: {
+                    main: 'visible',
+                },
+            };
+            const scope = 'review';
+            await Promise.all(
+                [
+                    {
+                        userId: adminId,
+                        folder: liveFolder,
+                    },
+                    {
+                        userId: memberId,
+                        folder: liveFolder,
+                        scope,
+                    },
+                    {
+                        userId: adminId,
+                        folder: missingFolder,
+                        scope,
+                    },
+                    {
+                        userId: memberId,
+                        folder: missingFolder,
+                    },
+                    {
+                        userId: memberId,
+                        folder: otherMissingFolder,
+                        scope,
+                    },
+                ].map((target) => {
+                    return saveTabLayout({
+                        ...target,
+                        layout,
+                        selection,
+                    });
+                }),
+            );
+            await Promise.all(
+                [
+                    missingFolder,
+                    otherMissingFolder,
+                ].map((folder) => {
+                    return rm(folder, {
+                        recursive: true,
+                    });
+                }),
+            );
+            const originalRevision = readUiLayoutRevision();
+            await pruneFolderStates();
+            const prunedRevision = readUiLayoutRevision();
+            await pruneFolderStates();
+            const [
+                adminLayout,
+                memberLayout,
+            ] = await Promise.all([
+                loadUiLayout(adminId),
+                loadUiLayout(memberId),
+            ]);
+            const scopedLiveKey = toPaneGroupKey({
+                folder: liveFolder,
+                scope,
+            });
+            assert.deepEquals(
+                {
+                    adminLayouts: adminLayout.tabLayouts,
+                    adminSelections: adminLayout.tabSelections,
+                    memberLayouts: memberLayout.tabLayouts,
+                    memberSelections: memberLayout.tabSelections,
+                    revisionDelta: prunedRevision - originalRevision,
+                    repeatRevisionDelta: readUiLayoutRevision() - prunedRevision,
+                },
+                {
+                    adminLayouts: {
+                        [liveFolder]: layout,
+                    },
+                    adminSelections: {
+                        [liveFolder]: selection,
+                    },
+                    memberLayouts: {
+                        [scopedLiveKey]: layout,
+                    },
+                    memberSelections: {
+                        [scopedLiveKey]: selection,
+                    },
+                    revisionDelta: 1,
+                    repeatRevisionDelta: 0,
+                },
+            );
+        } finally {
+            await rm(root, {
+                recursive: true,
+                force: true,
+            });
+        }
     });
 });

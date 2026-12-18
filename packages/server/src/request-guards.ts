@@ -48,7 +48,7 @@ export function guardRequests({
     server: FastifyInstance;
     isHttps: boolean;
 }>) {
-    server.addHook('onRequest', async (request, reply) => {
+    server.addHook('onRequest', (request, reply, done) => {
         reply.headers(securityHeaders);
         if (
             !request.url.startsWith(sandboxedFilesPath) &&
@@ -58,8 +58,9 @@ export function guardRequests({
                 isHttps,
             })
         ) {
-            return await reply.code(HttpStatus.Forbidden).send();
+            reply.code(HttpStatus.Forbidden).send();
+            return;
         }
-        return undefined;
+        done();
     });
 }
