@@ -1,6 +1,6 @@
 // cspell:words numstat unstages
 import {definePluginApi, diffPaneId, GitDiffSide, GitFileChange} from '@agent-storm/common';
-import {defineShape, enumShape, nullableShape} from 'object-shape-tester';
+import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
 
 const folderRequestShape = defineShape({
     folder: '',
@@ -74,6 +74,10 @@ const gitDiffFileResponseShape = defineShape({
     oldContent: '',
     /** Contents in the index (staged), the working tree (unstaged), or the PR's head commit. */
     newContent: '',
+    /** Whether Git returned the old blob in a pinned PR diff, including a zero-byte blob. */
+    hasOldBlob: optionalShape(false),
+    /** Whether Git returned the new blob in a pinned PR diff, including a zero-byte blob. */
+    hasNewBlob: optionalShape(false),
     /**
      * True for a file in one of the raster image formats the pane renders as a picture instead of
      * as text. Both content fields are empty and the image fields carry the two sides. SVG is not

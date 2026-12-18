@@ -59,13 +59,14 @@ export function toSelectValue(side: GitDiffSide, path: string) {
 
 /** The reverse of {@link toSelectValue}. `side` is undefined when the value names no known side. */
 function extractSelectValue(value: string) {
-    const [
-        side,
-        path,
-    ] = value.split(selectValueSeparator);
+    const sideEnd = value.indexOf(selectValueSeparator);
+    const side = sideEnd < 0 ? value : value.slice(0, sideEnd);
+    const pathStart = sideEnd + 1;
+    const pathEnd = sideEnd < 0 ? -1 : value.indexOf(selectValueSeparator, pathStart);
     return {
         side: check.isEnumValue(side, GitDiffSide) ? side : undefined,
-        path,
+        path:
+            sideEnd < 0 ? undefined : value.slice(pathStart, pathEnd < 0 ? value.length : pathEnd),
     };
 }
 
@@ -77,9 +78,8 @@ export type SelectedFile = {
 export type DiffFileRequest = PluginCallRequest<typeof diffApi, 'readFile'>;
 
 /**
- * A failed Git blob read can come back as an empty side. Retry when an expected side is empty. Only
- * a pull request read with both commits can be complete, so it is the only kind a caller may treat
- * as final.
+ * A failed Git blob read can come back as an empty side. Retry unless every expected blob was read.
+ * Only a pull request read with both commits can be treated as final.
  */
 export function hasCompleteCommittedDiff(
     {
@@ -96,8 +96,9 @@ export function hasCompleteCommittedDiff(
         !!headCommit &&
         !!content &&
         ((change === GitFileChange.Added && !oldPath) ||
-            !!(content.oldContent || content.oldImage)) &&
-        (change === GitFileChange.Deleted || !!(content.newContent || content.newImage))
+            (content.hasOldBlob ?? !!(content.oldContent || content.oldImage))) &&
+        (change === GitFileChange.Deleted ||
+            (content.hasNewBlob ?? !!(content.newContent || content.newImage)))
     );
 }
 
@@ -176,6 +177,21 @@ function findFileIndexByPath(files: ReadonlyArray<GitDiffFile>, path: GitDiffFil
     return undefined;
 }
 
+export function findFileIndexBySelectValue({
+    files,
+    side,
+    value,
+}: Readonly<{
+    files: ReadonlyArray<GitDiffFile>;
+    side: GitDiffSide;
+    value: string | undefined;
+}>) {
+    const prefix = toSelectValue(side, '');
+    return value?.startsWith(prefix)
+        ? findFileIndexByPath(files, value.slice(prefix.length))
+        : undefined;
+}
+
 function findSelectedInStatus(status: Readonly<GitDiffStatus>, value: string) {
     const {side, path} = extractSelectValue(value);
     if (!side || path == undefined) {
@@ -224,7 +240,7 @@ function applyMovesToSide({
     outgoing,
     incoming,
 }: Readonly<{
-    files: ReadonlyArray<GitDiffFile>;
+    files: GitDiffFile[];
     outgoing: ReadonlyArray<SelectedFile>;
     incoming: ReadonlyArray<SelectedFile>;
 }>) {
@@ -234,22 +250,26 @@ function applyMovesToSide({
      * Drops moved-out rows and notes which incoming rows are already present in one pass, instead
      * of also building a set of every remaining path.
      */
-    const remaining = files.filter(({path}) => {
-        if (outgoingPaths.has(path)) {
-            return false;
+    let remaining: GitDiffFile[] | undefined;
+    for (const index of files.keys()) {
+        const file = files[index];
+        if (!file || outgoingPaths.has(file.path)) {
+            remaining ||= files.slice(0, index);
+        } else {
+            pathsToAppend.delete(file.path);
+            remaining?.push(file);
         }
-        pathsToAppend.delete(path);
-        return true;
+    }
+    if (!pathsToAppend.size) {
+        return remaining || files;
+    }
+    const updated = remaining || files.slice();
+    incoming.forEach(({file}) => {
+        if (pathsToAppend.has(file.path)) {
+            updated.push(file);
+        }
     });
-    return pathsToAppend.size
-        ? remaining.concat(
-              filterMap(
-                  incoming,
-                  ({file}) => (pathsToAppend.has(file.path) ? file : undefined),
-                  check.isDefined,
-              ),
-          )
-        : remaining;
+    return updated;
 }
 
 /**
@@ -267,19 +287,23 @@ export function withFilesMoved(
     const movesBySide = groupArrayBy(moves, ({side}) => side);
     const stagedMoves = movesBySide[GitDiffSide.Staged] || [];
     const unstagedMoves = movesBySide[GitDiffSide.Unstaged] || [];
-    return {
-        ...status,
-        staged: applyMovesToSide({
-            files: status.staged,
-            outgoing: stagedMoves,
-            incoming: unstagedMoves,
-        }),
-        unstaged: applyMovesToSide({
-            files: status.unstaged,
-            outgoing: unstagedMoves,
-            incoming: stagedMoves,
-        }),
-    };
+    const staged = applyMovesToSide({
+        files: status.staged,
+        outgoing: stagedMoves,
+        incoming: unstagedMoves,
+    });
+    const unstaged = applyMovesToSide({
+        files: status.unstaged,
+        outgoing: unstagedMoves,
+        incoming: stagedMoves,
+    });
+    return staged === status.staged && unstaged === status.unstaged
+        ? status
+        : {
+              ...status,
+              staged,
+              unstaged,
+          };
 }
 
 const lowerPathsByFile = new WeakMap<Readonly<GitDiffFile>, string>();
@@ -459,7 +483,20 @@ export function findFileValueAtOffset({
     if (!status) {
         return undefined;
     }
-    const values = readSelectValues(status);
+    const cachedValues = selectValuesByStatus.get(status);
+    /** Stepping one file when no select values are cached avoids building and indexing every side. */
+    if (!cachedValues && currentValue && (offset === -1 || offset === 1)) {
+        const {side, path} = extractSelectValue(currentValue);
+        if (side && path != undefined && toSelectValue(side, path) === currentValue) {
+            const files = status[statusFilesKeys[side]];
+            const index = findFileIndexByPath(files, path);
+            const neighbor = index == undefined ? undefined : files[index + offset];
+            if (neighbor) {
+                return toSelectValue(side, neighbor.path);
+            }
+        }
+    }
+    const values = cachedValues || readSelectValues(status);
     const currentIndex = currentValue ? (readSelectIndexes(values).get(currentValue) ?? -1) : -1;
     return values[Math.min(values.length - 1, Math.max(0, currentIndex + offset))];
 }

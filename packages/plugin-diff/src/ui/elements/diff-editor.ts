@@ -5,7 +5,13 @@ import {getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
 import {bracketMatching, foldGutter} from '@codemirror/language';
 import {Chunk, MergeView, unifiedMergeView} from '@codemirror/merge';
-import {EditorState, RangeSetBuilder, Text, type Extension} from '@codemirror/state';
+import {
+    EditorState,
+    RangeSetBuilder,
+    Text,
+    type Extension,
+    type StateEffect,
+} from '@codemirror/state';
 import {
     Decoration,
     EditorView,
@@ -698,22 +704,28 @@ export function syncDiffEditorComments({
     if (!rendered?.enableComments || !view) {
         return undefined;
     }
-    if (view.state.field(commentingLineField, false) !== commentingLine) {
-        view.dispatch({
-            effects: setCommentingLineEffect.of(commentingLine),
-        });
-    }
+    const lineChanged = view.state.field(commentingLineField, false) !== commentingLine;
     const commentsKey = readReviewCommentsKey(comments);
-    if (rendered.shownCommentsKey === commentsKey) {
+    const commentsChanged = rendered.shownCommentsKey !== commentsKey;
+    if (!lineChanged && !commentsChanged) {
         return undefined;
     }
+    const effects: StateEffect<unknown>[] = [];
+    if (lineChanged) {
+        effects.push(setCommentingLineEffect.of(commentingLine));
+    }
+    if (commentsChanged) {
+        effects.push(setReviewCommentsEffect.of(comments));
+    }
     view.dispatch({
-        effects: setReviewCommentsEffect.of(comments),
+        effects,
     });
-    return {
-        ...rendered,
-        shownCommentsKey: commentsKey,
-    };
+    return commentsChanged
+        ? {
+              ...rendered,
+              shownCommentsKey: commentsKey,
+          }
+        : undefined;
 }
 
 /**

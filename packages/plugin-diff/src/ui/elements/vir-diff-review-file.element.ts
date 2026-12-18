@@ -132,6 +132,12 @@ function createReviewFileObserver(scrollRoot: Element) {
         } else if (check.isLengthExactly(entries, 1)) {
             listeners.get(entries[0].target)?.(entries[0].isIntersecting);
             return;
+        } else if (check.isLengthExactly(entries, 2)) {
+            if (entries[0].target !== entries[1].target) {
+                listeners.get(entries[0].target)?.(entries[0].isIntersecting);
+            }
+            listeners.get(entries[1].target)?.(entries[1].isIntersecting);
+            return;
         }
         const latestByTarget = new Map<Element, boolean>();
         entries.forEach(({target, isIntersecting}) => {
@@ -386,18 +392,22 @@ export const VirDiffReviewFile = defineAppElement<{
             !state.syntaxLoading
         ) {
             const path = inputs.file.path;
-            updateState({
-                syntaxLoading: true,
-            });
-            void loadSyntaxExtensions(path)
-                .catch(() => [])
-                .then((syntaxExtensions) => {
-                    updateState({
-                        syntaxExtensions,
-                        syntaxPath: path,
-                        syntaxLoading: false,
-                    });
+            const syntax = loadSyntaxExtensions(path);
+            function showSyntax(syntaxExtensions: ReadonlyArray<Extension>) {
+                updateState({
+                    syntaxExtensions,
+                    syntaxPath: path,
+                    syntaxLoading: false,
                 });
+            }
+            if (check.isPromise(syntax)) {
+                updateState({
+                    syntaxLoading: true,
+                });
+                void syntax.then(showSyntax);
+            } else {
+                showSyntax(syntax);
+            }
         }
 
         const isText = !!content && !content.isImage && !content.tooLargeOrBinary;

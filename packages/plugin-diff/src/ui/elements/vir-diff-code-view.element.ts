@@ -16,7 +16,7 @@ import {
 } from 'element-vir';
 import {tooltip, viraThemeByKeys} from 'vira';
 import {type GitDiffFileContents} from '../../diff-api.js';
-import {loadSyntaxExtensions} from '../../util/diff-syntax.js';
+import {loadSyntaxExtensionsForAsyncProp} from '../../util/diff-syntax.js';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {
     blurDiffEditorOnScroll,
@@ -119,9 +119,8 @@ export const VirDiffCodeView = defineAppElement<{
              * open.
              */
             syntax: asyncProp({
-                async updateCallback({path}: Readonly<{path: string}>) {
-                    return await loadSyntaxExtensions(path).catch(() => []);
-                },
+                equalityCheck: Object.is,
+                updateCallback: loadSyntaxExtensionsForAsyncProp,
             }),
             /** The `chunkScroll` request already scrolled to. */
             handledChunkScroll: undefined as number | undefined,
@@ -191,9 +190,7 @@ export const VirDiffCodeView = defineAppElement<{
     render({inputs, state, updateState, host, dispatch, events}) {
         const content = inputs.content;
         if (inputs.path) {
-            state.syntax.update({
-                path: inputs.path,
-            });
+            state.syntax.update(inputs.path);
         }
 
         /**

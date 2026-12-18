@@ -5,6 +5,7 @@ import {type GitDiffFile} from '../diff-api.js';
 import {
     allSelectValues,
     filterStatusByPath,
+    findFileIndexBySelectValue,
     findFileValueAtOffset,
     findSelected,
     findSelectedFiles,
@@ -112,6 +113,53 @@ describe(filterStatusByPath.name, () => {
                 query: 'first.ts',
             }),
             narrower,
+        );
+    });
+});
+
+describe(findFileIndexBySelectValue.name, () => {
+    it('skips other sides and reuses the first index of a repeated path', () => {
+        const reads = {
+            path: 0,
+        };
+        const files = [
+            {
+                ...createFile('first.ts'),
+                get path() {
+                    reads.path++;
+                    return 'first.ts';
+                },
+            },
+            createFile('second.ts'),
+            createFile('first.ts'),
+        ];
+        function lookup(value: string | undefined) {
+            return findFileIndexBySelectValue({
+                files,
+                side: GitDiffSide.Unstaged,
+                value,
+            });
+        }
+
+        assert.deepEquals(
+            [
+                lookup(undefined),
+                lookup(toSelectValue(GitDiffSide.Staged, 'first.ts')),
+                reads.path,
+                lookup(toSelectValue(GitDiffSide.Unstaged, 'second.ts')),
+                lookup(toSelectValue(GitDiffSide.Unstaged, 'first.ts')),
+                lookup(toSelectValue(GitDiffSide.Unstaged, 'first.ts\0other')),
+                reads.path,
+            ],
+            [
+                undefined,
+                undefined,
+                0,
+                1,
+                0,
+                undefined,
+                1,
+            ],
         );
     });
 });
@@ -265,6 +313,40 @@ describe(findSelectedFiles.name, () => {
 });
 
 describe(findFileValueAtOffset.name, () => {
+    it('steps to a neighbor without indexing the other sides', () => {
+        const staged = createFile('untouched.ts');
+        const reads = {
+            stagedPath: 0,
+        };
+        const freshStatus = {
+            ...status,
+            staged: [
+                {
+                    ...staged,
+                    get path() {
+                        reads.stagedPath++;
+                        return staged.path;
+                    },
+                },
+            ],
+        };
+        const next = findFileValueAtOffset({
+            status: freshStatus,
+            currentValue: toSelectValue(GitDiffSide.Unstaged, 'first.ts'),
+            offset: 1,
+        });
+        assert.deepEquals(
+            {
+                next,
+                stagedPathReads: reads.stagedPath,
+            },
+            {
+                next: toSelectValue(GitDiffSide.Unstaged, 'second.ts'),
+                stagedPathReads: 0,
+            },
+        );
+    });
+
     it('uses the first occurrence of a repeated path for navigation and ranges', () => {
         const repeatedStatus = {
             ...status,

@@ -16,6 +16,7 @@ import {
     extractExtension,
     filterMap,
     retry,
+    type MaybePromise,
     type SelectFrom,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
@@ -441,7 +442,7 @@ const pullRequestStatuses = new Map<
     Readonly<{
         headCommit: string;
         baseCommit: string;
-        comparison: ReturnType<typeof diffCommits>;
+        comparison: MaybePromise<Awaited<ReturnType<typeof diffCommits>>>;
     }>
 >();
 
@@ -496,7 +497,8 @@ export async function getPullRequestStatus({
     const key = `${folder}\0${baseBranch}`;
     const cached = pullRequestStatuses.get(key);
     if (cached?.headCommit === headCommit && cached.baseCommit === baseCommit) {
-        return (await cached.comparison).status;
+        return (check.isPromise(cached.comparison) ? await cached.comparison : cached.comparison)
+            .status;
     }
     const entry = {
         headCommit,
@@ -514,9 +516,14 @@ export async function getPullRequestStatus({
             pullRequestStatuses.delete(key);
         }
     }
-    void entry.comparison.then(({hasLineCounts}) => {
-        if (!hasLineCounts) {
+    void entry.comparison.then((comparison) => {
+        if (!comparison.hasLineCounts) {
             discardEntry();
+        } else if (pullRequestStatuses.get(key) === entry) {
+            pullRequestStatuses.set(key, {
+                ...entry,
+                comparison,
+            });
         }
     }, discardEntry);
     return (await entry.comparison).status;
@@ -1046,6 +1053,13 @@ export async function getDiffFileContents(
             canShowAnyway: false,
         };
     }
+    const pinnedBlobPresence =
+        params.side === GitDiffSide.PullRequest && params.headCommit
+            ? {
+                  hasOldBlob: buffers.oldBuffer != undefined,
+                  hasNewBlob: buffers.newBuffer != undefined,
+              }
+            : {};
     const {oldBuffer = Buffer.alloc(0), newBuffer = Buffer.alloc(0)} = buffers;
     if (
         imageMimeType &&
@@ -1053,6 +1067,7 @@ export async function getDiffFileContents(
         newBuffer.byteLength <= maxDiffImageBytes
     ) {
         return {
+            ...pinnedBlobPresence,
             oldContent: '',
             newContent: '',
             isImage: true,
@@ -1080,6 +1095,7 @@ export async function getDiffFileContents(
                 exceedsLineLimit(newBuffer)));
 
     return {
+        ...pinnedBlobPresence,
         oldContent: withheld ? '' : oldBuffer.toString('utf8'),
         newContent: withheld ? '' : newBuffer.toString('utf8'),
         isImage: false,

@@ -3,7 +3,7 @@
 import {GitDiffSide, type DiffSelection, type ReviewComment} from '@agent-storm/common';
 import {isDarkMode} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, PromiseQueue} from '@augment-vir/common';
+import {extractErrorMessage, getOrSetFromMap, PromiseQueue} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {type GitDiffStatus} from '../../diff-api.js';
 import {diffMemory} from '../../util/diff-memory.js';
@@ -163,6 +163,24 @@ export function createDiffPaneState() {
 
 export type DiffPaneState = ReturnType<typeof createDiffPaneState>;
 
+const targetsByPendingMoves = new WeakMap<
+    DiffPaneState['pendingMoves'],
+    Map<string, ReadonlyArray<SelectedFile>>
+>();
+
+function readPendingTargets(pendingMoves: DiffPaneState['pendingMoves'], folder: string) {
+    if (pendingMoves.length <= 1) {
+        const [firstMove] = pendingMoves;
+        return firstMove?.folder === folder ? firstMove.targets : undefined;
+    }
+    const targetsByFolder = getOrSetFromMap(targetsByPendingMoves, pendingMoves, () => new Map());
+    return getOrSetFromMap(targetsByFolder, folder, () => {
+        return pendingMoves.flatMap((move) => {
+            return move.folder === folder ? move.targets : [];
+        });
+    });
+}
+
 /** What the diff pane's controllers read and write: the element's own inputs, state, and updater. */
 export type DiffPaneContext = Readonly<{
     inputs: Readonly<{
@@ -278,15 +296,7 @@ export function createDiffPaneController({
                 });
                 return;
             }
-            const [firstMove] = state.pendingMoves;
-            const pendingTargets =
-                state.pendingMoves.length > 1
-                    ? state.pendingMoves.flatMap((move) => {
-                          return move.folder === folder ? move.targets : [];
-                      })
-                    : firstMove?.folder === folder
-                      ? firstMove.targets
-                      : undefined;
+            const pendingTargets = readPendingTargets(state.pendingMoves, folder);
             const nextStatus = pendingTargets?.length
                 ? withFilesMoved(statusRead.status, pendingTargets)
                 : statusRead.status;

@@ -1,6 +1,6 @@
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {Change, type DiffConfig} from '@codemirror/merge';
-import {linesDiffComputers} from 'vscode-diff';
+import {linesDiffComputers, type RangeMapping} from 'vscode-diff';
 
 /**
  * Ceiling on the algorithm's own search, after which it returns an approximate result rather than
@@ -124,60 +124,63 @@ function toCodeMirrorChanges(a: string, b: string): readonly Change[] {
     const bLines = b.split('\n');
     const originalLineIndex = indexLineStarts(aLines);
     const modifiedLineIndex = indexLineStarts(bLines);
+
+    function convertInnerChange({originalRange, modifiedRange}: Readonly<RangeMapping>) {
+        return new Change(
+            toOffset({
+                lineIndex: originalLineIndex,
+                lineNumber: originalRange.startLineNumber,
+                column: originalRange.startColumn,
+            }),
+            toOffset({
+                lineIndex: originalLineIndex,
+                lineNumber: originalRange.endLineNumber,
+                column: originalRange.endColumn,
+            }),
+            toOffset({
+                lineIndex: modifiedLineIndex,
+                lineNumber: modifiedRange.startLineNumber,
+                column: modifiedRange.startColumn,
+            }),
+            toOffset({
+                lineIndex: modifiedLineIndex,
+                lineNumber: modifiedRange.endLineNumber,
+                column: modifiedRange.endColumn,
+            }),
+        );
+    }
+
     const changes = computeChanges({
         aLines,
         bLines,
-    }).flatMap((change) => {
-        if (change.innerChanges?.length) {
-            return change.innerChanges.map((inner) => {
-                return new Change(
-                    toOffset({
-                        lineIndex: originalLineIndex,
-                        lineNumber: inner.originalRange.startLineNumber,
-                        column: inner.originalRange.startColumn,
-                    }),
-                    toOffset({
-                        lineIndex: originalLineIndex,
-                        lineNumber: inner.originalRange.endLineNumber,
-                        column: inner.originalRange.endColumn,
-                    }),
-                    toOffset({
-                        lineIndex: modifiedLineIndex,
-                        lineNumber: inner.modifiedRange.startLineNumber,
-                        column: inner.modifiedRange.startColumn,
-                    }),
-                    toOffset({
-                        lineIndex: modifiedLineIndex,
-                        lineNumber: inner.modifiedRange.endLineNumber,
-                        column: inner.modifiedRange.endColumn,
-                    }),
-                );
-            });
+    }).flatMap(({innerChanges, original, modified}) => {
+        if (innerChanges?.length) {
+            return check.isLengthExactly(innerChanges, 1)
+                ? convertInnerChange(innerChanges[0])
+                : innerChanges.map(convertInnerChange);
         }
-        return [
-            new Change(
-                toOffset({
-                    lineIndex: originalLineIndex,
-                    lineNumber: change.original.startLineNumber,
-                    column: 1,
-                }),
-                toOffset({
-                    lineIndex: originalLineIndex,
-                    lineNumber: change.original.endLineNumberExclusive,
-                    column: 1,
-                }),
-                toOffset({
-                    lineIndex: modifiedLineIndex,
-                    lineNumber: change.modified.startLineNumber,
-                    column: 1,
-                }),
-                toOffset({
-                    lineIndex: modifiedLineIndex,
-                    lineNumber: change.modified.endLineNumberExclusive,
-                    column: 1,
-                }),
-            ),
-        ];
+        return new Change(
+            toOffset({
+                lineIndex: originalLineIndex,
+                lineNumber: original.startLineNumber,
+                column: 1,
+            }),
+            toOffset({
+                lineIndex: originalLineIndex,
+                lineNumber: original.endLineNumberExclusive,
+                column: 1,
+            }),
+            toOffset({
+                lineIndex: modifiedLineIndex,
+                lineNumber: modified.startLineNumber,
+                column: 1,
+            }),
+            toOffset({
+                lineIndex: modifiedLineIndex,
+                lineNumber: modified.endLineNumberExclusive,
+                column: 1,
+            }),
+        );
     });
     lastDiff.current = {
         a,

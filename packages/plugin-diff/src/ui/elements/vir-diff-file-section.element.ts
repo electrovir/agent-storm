@@ -27,6 +27,7 @@ import {
 import {type GitDiffStatus} from '../../diff-api.js';
 import {
     canDiscardSide,
+    findFileIndexBySelectValue,
     findSelectedFiles,
     statusFilesKeys,
     toSelectValue,
@@ -372,13 +373,13 @@ export const VirDiffFileSection = defineAppElement<{
             ],
             () => {
                 const side = inputs.side;
+                const selectedIndex = findFileIndexBySelectValue({
+                    files,
+                    side,
+                    value: inputs.selectedValue,
+                });
                 /** A file opened from elsewhere, such as a review comment, stays in view. */
-                const shownRowCount = Math.max(
-                    state.shownRowCount,
-                    files.findIndex((file) => {
-                        return toSelectValue(side, file.path) === inputs.selectedValue;
-                    }) + 1,
-                );
+                const shownRowCount = Math.max(state.shownRowCount, (selectedIndex ?? -1) + 1);
                 const hiddenRowCount = files.length - shownRowCount;
                 const stageIconBinding = stageActionIconBindings[side];
                 const markedValues = getOrSetFromMap(markedValueSets, inputs.markedValues, () => {

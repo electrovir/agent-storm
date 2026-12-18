@@ -30,4 +30,13 @@ describe(foldWhitespaceOnlyChanges.name, () => {
             'begin\ndelete me\nkeep A\noriginal text\nkeep B\nend',
         );
     });
+    it('folds whitespace immediately before an unchanged tail shifted by a deletion', () => {
+        assert.strictEquals(
+            foldWhitespaceOnlyChanges({
+                oldContent: 'delete me\n  keep\nstable\n',
+                newContent: 'keep\nstable\n',
+            }),
+            'delete me\nkeep\nstable\n',
+        );
+    });
 });

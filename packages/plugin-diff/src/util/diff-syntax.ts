@@ -1,4 +1,5 @@
-import {extractExtension} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {extractExtension, type MaybePromise} from '@augment-vir/common';
 import {HighlightStyle, syntaxHighlighting, type LanguageSupport} from '@codemirror/language';
 import {type Extension} from '@codemirror/state';
 import {tags} from '@lezer/highlight';
@@ -236,21 +237,19 @@ const plainSyntaxExtensions: ReadonlyArray<Extension> = [
         fallback: true,
     }),
 ];
-const plainSyntax = Promise.resolve(plainSyntaxExtensions);
 const syntaxByLoader = new WeakMap<
     (typeof languageLoaders)[string],
-    Promise<ReadonlyArray<Extension>>
+    MaybePromise<ReadonlyArray<Extension>>
 >();
 
 /**
- * Editor extensions that color one file's contents. An unrecognized extension still gets the
- * highlight style, which is harmless — with no grammar to produce tokens it simply colors nothing,
- * and the file renders as plain text rather than as an error.
+ * Editor extensions that color one file's contents. Only the first load of a grammar waits for its
+ * import. An unrecognized extension gets the highlight style so the file renders as plain text.
  */
 export function loadSyntaxExtensions(path: string) {
     const loadLanguage = languageLoaders[extractExtension(path).extension.toLowerCase()];
     if (!loadLanguage) {
-        return plainSyntax;
+        return plainSyntaxExtensions;
     }
     const cached = syntaxByLoader.get(loadLanguage);
     if (cached) {
@@ -258,10 +257,12 @@ export function loadSyntaxExtensions(path: string) {
     }
     const loading = loadLanguage().then(
         (support) => {
-            return [
+            const extensions = [
                 ...plainSyntaxExtensions,
                 support,
             ];
+            syntaxByLoader.set(loadLanguage, extensions);
+            return extensions;
         },
         () => {
             syntaxByLoader.delete(loadLanguage);
@@ -270,4 +271,10 @@ export function loadSyntaxExtensions(path: string) {
     );
     syntaxByLoader.set(loadLanguage, loading);
     return loading;
+}
+
+/** Gives each pending async prop update its own promise so switching away and back still settles it. */
+export function loadSyntaxExtensionsForAsyncProp(path: string) {
+    const syntax = loadSyntaxExtensions(path);
+    return check.isPromise(syntax) ? syntax.catch(() => plainSyntaxExtensions) : syntax;
 }

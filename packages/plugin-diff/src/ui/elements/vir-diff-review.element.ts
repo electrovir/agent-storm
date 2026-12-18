@@ -256,15 +256,12 @@ export const VirDiffReview = defineAppElement<{
                 updateState({
                     pendingScroll: undefined,
                 });
-                for (const element of host.shadowRoot.querySelectorAll(VirDiffReviewFile.tagName)) {
-                    if (
-                        element instanceof HTMLElement &&
-                        element.dataset.path === pendingScroll.nextPath
-                    ) {
-                        host.scrollTop +=
-                            element.getBoundingClientRect().top - host.getBoundingClientRect().top;
-                        break;
-                    }
+                const element = host.shadowRoot.querySelector(
+                    `${VirDiffReviewFile.tagName}[data-path="${CSS.escape(pendingScroll.nextPath)}"]`,
+                );
+                if (element instanceof HTMLElement) {
+                    host.scrollTop +=
+                        element.getBoundingClientRect().top - host.getBoundingClientRect().top;
                 }
             });
         }
