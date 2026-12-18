@@ -589,25 +589,15 @@ function answerColorQueries(entry: PaneEntry, data: string) {
     if (!colors || !pty) {
         return;
     }
-    const replies = [
-        {
-            code: 10,
-            hex: colors.foreground,
-        },
-        {
-            code: 11,
-            hex: colors.background,
-        },
-    ]
-        .filter((query) => {
-            return data.includes(`]${query.code};?`);
-        })
-        .map((query) => {
-            /** `ESC ]` opens the OSC string and `ESC \` (ST) terminates it. */
-            return `\u001B]${query.code};${toOscColor(query.hex)}\u001B\\`;
-        });
-    if (replies.length) {
-        pty.write(replies.join(''));
+    /** `ESC ]` opens the OSC string and `ESC \` (ST) terminates it. */
+    const foregroundReply = data.includes(']10;?')
+        ? `\u001B]10;${toOscColor(colors.foreground)}\u001B\\`
+        : '';
+    const backgroundReply = data.includes(']11;?')
+        ? `\u001B]11;${toOscColor(colors.background)}\u001B\\`
+        : '';
+    if (foregroundReply || backgroundReply) {
+        pty.write(foregroundReply + backgroundReply);
     }
 }
 

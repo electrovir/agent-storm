@@ -1,19 +1,22 @@
 import {
     clientDebugLogEndpoint,
+    createLogTimestampFormatter,
     listSlowestEntries,
     TimedDebugLogEvent,
     type clientDebugLogRequestShape,
     type PerfTiming,
 } from '@agent-storm/common';
+import {check} from '@augment-vir/assert';
 import {type SelectFrom} from '@augment-vir/common';
 import {
     hasErrorCode,
     setGhCallLogger,
     startPerfTrace,
     takePerfTrace,
+    type PerfSpan,
     type PerfTrace,
 } from 'agent-storm-util';
-import {convertDuration, createUtcIsoString, type AnyDuration} from 'date-vir';
+import {convertDuration, type AnyDuration} from 'date-vir';
 import {type FastifyInstance, type FastifyRequest} from 'fastify';
 import {appendFile, mkdir, readdir, rm, stat} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -28,29 +31,19 @@ const pruneInterval = {
     milliseconds: 60 * 60_000,
 } as const satisfies AnyDuration;
 
+const formatDebugLogTime = createLogTimestampFormatter();
+
 const tracking: {
     lastPrunedAt: number;
-    lastLogTime: Readonly<{atMs: number; isoString: string}> | undefined;
     logFile: Readonly<{hour: number; path: string}> | undefined;
     creatingDirectory: Promise<string | undefined> | undefined;
 } = {
     lastPrunedAt: 0,
-    lastLogTime: undefined,
     logFile: undefined,
     creatingDirectory: undefined,
 };
 /** Spans listed per entry, the ones that took the most time. */
 const listedSpanCount = 12;
-
-function formatDebugLogTime(atMs: number) {
-    if (tracking.lastLogTime?.atMs !== atMs) {
-        tracking.lastLogTime = {
-            atMs,
-            isoString: createUtcIsoString(atMs),
-        };
-    }
-    return tracking.lastLogTime.isoString;
-}
 
 /** Deletes debug log files older than a day. Runs at most once an hour; later calls return early. */
 export function pruneDebugLogs() {
@@ -234,6 +227,28 @@ function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
     };
 }
 
+function sumSpanTiming(span: Readonly<PerfSpan>, existing?: Readonly<PerfTiming>) {
+    return {
+        name: span.name,
+        count: (existing?.count || 0) + 1,
+        totalMilliseconds: (existing?.totalMilliseconds || 0) + span.milliseconds,
+        maxMilliseconds: Math.max(existing?.maxMilliseconds || 0, span.milliseconds),
+    };
+}
+
+function formatLoggedSpan(span: Readonly<PerfSpan>) {
+    return {
+        name: span.name,
+        startMilliseconds: Math.round(span.startMilliseconds),
+        milliseconds: Math.round(span.milliseconds),
+        ...(span.isFailed
+            ? {
+                  isFailed: true,
+              }
+            : {}),
+    };
+}
+
 /**
  * What a request's time went to: each span name's summed time, and the slowest spans with when they
  * started. Spans that ran at once overlap, so the totals can add up past the request's time.
@@ -242,17 +257,25 @@ function summarizePerfTrace(trace: Readonly<PerfTrace> | undefined) {
     if (!trace?.spans.length) {
         return {};
     }
+    const spanCount = trace.spans.length + trace.droppedSpanCount;
+    /** Fast path for the common single-span request. It must return what the general path would. */
+    if (check.isLengthExactly(trace.spans, 1)) {
+        const [span] = trace.spans;
+        return {
+            spanCount,
+            spanTotals: [
+                roundTiming(sumSpanTiming(span)),
+            ],
+            slowestSpans: [
+                formatLoggedSpan(span),
+            ],
+        };
+    }
     const totals = trace.spans.reduce((summed, span) => {
-        const existing = summed.get(span.name);
-        return summed.set(span.name, {
-            name: span.name,
-            count: (existing?.count || 0) + 1,
-            totalMilliseconds: (existing?.totalMilliseconds || 0) + span.milliseconds,
-            maxMilliseconds: Math.max(existing?.maxMilliseconds || 0, span.milliseconds),
-        });
+        return summed.set(span.name, sumSpanTiming(span, summed.get(span.name)));
     }, new Map<string, PerfTiming>());
     return {
-        spanCount: trace.spans.length + trace.droppedSpanCount,
+        spanCount,
         spanTotals: listSlowestEntries(
             totals.values(),
             (total) => total.totalMilliseconds,
@@ -262,18 +285,7 @@ function summarizePerfTrace(trace: Readonly<PerfTrace> | undefined) {
             trace.spans,
             (span) => span.milliseconds,
             listedSpanCount,
-        ).map((span) => {
-            return {
-                name: span.name,
-                startMilliseconds: Math.round(span.startMilliseconds),
-                milliseconds: Math.round(span.milliseconds),
-                ...(span.isFailed
-                    ? {
-                          isFailed: true,
-                      }
-                    : {}),
-            };
-        }),
+        ).map(formatLoggedSpan),
     };
 }
 

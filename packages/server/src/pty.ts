@@ -44,12 +44,13 @@ export function collectPaneStatuses(entries: ReadonlyArray<Readonly<StatusEntry>
     const sessionStatuses: Record<StatusEntry['folder'], PaneSessionStatus[]> = {};
     const livePaneFolders = new Set<StatusEntry['folder']>();
     entries.forEach(({folder, kind, status, sessionId}) => {
-        if (isPaneStatusLive[status]) {
-            livePaneFolders.add(folder);
-        }
         const panes = paneStatusesByFolder.get(folder) || panesByStatus[PaneStatus.None];
-        if (statusPriority[status] < statusPriority[panes[kind]]) {
+        const previousStatus = panes[kind];
+        if (statusPriority[status] < statusPriority[previousStatus]) {
             paneStatusesByFolder.set(folder, panesByStatus[status]);
+            if (isPaneStatusLive[status] && !isPaneStatusLive[previousStatus]) {
+                livePaneFolders.add(folder);
+            }
         }
         /** Version-1 daemons report pane status without a session id. */
         if (sessionId) {

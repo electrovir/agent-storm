@@ -109,7 +109,20 @@ export function tracePerfSpan<Result>(
  */
 export function tracePerfPromise<Result>(name: string, promise: Promise<Result>) {
     const recordSpan = beginPerfSpan(name);
-    return recordSpan ? runTracedSpan(recordSpan, () => promise) : Promise.resolve(promise);
+    const pending = Promise.resolve(promise);
+    if (!recordSpan) {
+        return pending;
+    }
+    return pending.then(
+        (result) => {
+            recordSpan(false);
+            return result;
+        },
+        (error: unknown) => {
+            recordSpan(true);
+            throw error;
+        },
+    );
 }
 
 /**
