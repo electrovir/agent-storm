@@ -23,12 +23,19 @@ const groupNameCollator = new Intl.Collator(undefined, {
 
 /** Frontend code has no `node:path`, and every saved folder path is absolute. */
 function findParentPath(folderPath: string) {
-    return folderPath
-        .split('/')
-        .filter(Boolean)
-        .slice(0, -1)
-        .map((segment) => `/${segment}`)
-        .join('');
+    let nameEnd = folderPath.length;
+    while (nameEnd > 0 && folderPath.charAt(nameEnd - 1) === '/') {
+        nameEnd--;
+    }
+    let parentEnd = folderPath.lastIndexOf('/', nameEnd - 1);
+    while (parentEnd > 0 && folderPath.charAt(parentEnd - 1) === '/') {
+        parentEnd--;
+    }
+    if (parentEnd <= 0) {
+        return '';
+    }
+    const parent = folderPath.slice(0, parentEnd).replace(/\/{2,}/g, '/');
+    return parent.startsWith('/') ? parent : `/${parent}`;
 }
 
 type FolderGroupingParams = Readonly<{

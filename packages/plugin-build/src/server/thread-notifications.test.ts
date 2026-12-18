@@ -39,7 +39,7 @@ const reviewFolder: NotifierFolder = {
 function findTypeId(params: Readonly<{previous: NotifierThread; thread: NotifierThread}>) {
     return findThreadNotification({
         ...params,
-        threads: [],
+        threads: new Map(),
     })?.type.id;
 }
 
@@ -90,12 +90,12 @@ describe(findThreadNotification.name, () => {
                 findThreadNotification({
                     previous: reviewThread,
                     thread: questionThread,
-                    threads: [],
+                    threads: new Map(),
                 }),
                 findThreadNotification({
                     previous: questionThread,
                     thread: questionThread,
-                    threads: [],
+                    threads: new Map(),
                 }),
             ],
             [
@@ -137,17 +137,30 @@ describe(findThreadNotification.name, () => {
                 findThreadNotification({
                     previous: watchThread,
                     thread: questionThread,
-                    threads: [
-                        {
-                            ...userThread,
-                            ownerUserId: 'user-1',
-                        },
-                    ],
+                    threads: new Map([
+                        [
+                            userThread.id,
+                            userThread,
+                        ],
+                    ]),
                 }),
                 findThreadNotification({
                     previous: watchThread,
                     thread: questionThread,
-                    threads: [],
+                    threads: new Map([
+                        [
+                            userThread.id,
+                            {
+                                ...userThread,
+                                ownerUserId: 'user-1',
+                            },
+                        ],
+                    ]),
+                }),
+                findThreadNotification({
+                    previous: watchThread,
+                    thread: questionThread,
+                    threads: new Map(),
                 }),
             ].map((notification) => {
                 return (
@@ -163,6 +176,15 @@ describe(findThreadNotification.name, () => {
                 {
                     title: userThread.title,
                     reason: 'AI Watch asked you a question',
+                    paths: [
+                        buildPluginId,
+                        userThread.id,
+                        watchThread.id,
+                    ],
+                },
+                {
+                    title: watchThread.title,
+                    reason: 'Asked you a question',
                     paths: [
                         buildPluginId,
                         userThread.id,
@@ -211,6 +233,55 @@ describe(findThreadNotification.name, () => {
 });
 
 describe(createThreadNotifier.name, () => {
+    it('names the sidebar chat when its Watch tab asks a question', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
+        const watchThread: NotifierThread = {
+            ...runningThread,
+            id: 'watch-thread',
+            title: 'Refresh PR checks',
+            origin: ThreadOrigin.Watch,
+        };
+        notifier.seed({
+            threads: [
+                userThread,
+                watchThread,
+            ],
+            folders: [],
+        });
+        notifier.observeThread({
+            ...watchThread,
+            status: ThreadStatus.NeedsApproval,
+            isAskingQuestion: true,
+        });
+
+        assert.deepEquals(
+            sent.map((notification) => {
+                return selectFrom(notification, {
+                    paths: true,
+                    reason: true,
+                    title: true,
+                });
+            }),
+            [
+                {
+                    paths: [
+                        buildPluginId,
+                        userThread.id,
+                        watchThread.id,
+                    ],
+                    reason: 'AI Watch asked you a question',
+                    title: userThread.title,
+                },
+            ],
+        );
+    });
+
     it('takes back the attention notification once the question is answered', () => {
         const rescinded: SelectFrom<NotifyParams, {type: true; paths: true}>[] = [];
         const notifier = createThreadNotifier({
@@ -525,6 +596,57 @@ describe(createThreadNotifier.name, () => {
             {
                 whileHeld: 0,
                 types: [
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
+                ],
+            },
+        );
+    });
+
+    it('tracks holds on idle companions both before and after seeding', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
+        const watchThread: NotifierThread = {
+            ...userThread,
+            id: 'watch-thread',
+            origin: ThreadOrigin.Watch,
+        };
+        const releaseSeededHold = notifier.holdFinish(watchThread.id);
+        notifier.seed({
+            threads: [
+                runningThread,
+                watchThread,
+            ],
+            folders: [],
+        });
+        notifier.observeThread(userThread);
+        const whileSeededHold = sent.length;
+        releaseSeededHold();
+        const afterSeededHold = sent.length;
+
+        const releaseIdleHold = notifier.holdFinish(watchThread.id);
+        notifier.observeThread(runningThread);
+        notifier.observeThread(userThread);
+        const whileIdleHold = sent.length;
+        notifier.forgetThread(watchThread.id);
+        releaseIdleHold();
+        assert.deepEquals(
+            {
+                whileSeededHold,
+                afterSeededHold,
+                whileIdleHold,
+                types: sent.map(({type}) => type.id),
+            },
+            {
+                whileSeededHold: 0,
+                afterSeededHold: 1,
+                whileIdleHold: 1,
+                types: [
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
                     buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
                 ],
             },

@@ -67,6 +67,28 @@ describe(groupSidebarFolders.name, () => {
             ],
         );
     });
+    it('groups alternate spellings of the same parent path', () => {
+        const alternateFolders = [
+            '/repos//work///api///',
+            'repos/work/web',
+        ].map(createFolder);
+        assert.deepEquals(
+            groupSidebarFolders({
+                folders: alternateFolders,
+                allFolders: alternateFolders,
+                grouping: SidebarGrouping.Parent,
+                manualGroups: undefined,
+            }),
+            [
+                {
+                    key: 'group:parent:/repos/work',
+                    name: 'work',
+                    manualGroup: undefined,
+                    folders: alternateFolders,
+                },
+            ],
+        );
+    });
     it('keeps a parent group whose other folder is filtered out', () => {
         assert.deepEquals(
             summarize(

@@ -358,7 +358,7 @@ function filterByVisibility({
     }
     const reposByPath = getSavedReposByPath(repos);
     let nextExpiryCutoffMs = Infinity;
-    const filteredGroups = groups.filter((group) => {
+    function isVisible(group: Readonly<ThreadRepoGroup>) {
         const repo = reposByPath.get(group.repo.path);
         if (repo?.hiddenAtMs) {
             return showHidden;
@@ -372,13 +372,26 @@ function filterByVisibility({
             nextExpiryCutoffMs = Math.min(nextExpiryCutoffMs, activityMs);
         }
         return isShown;
+    }
+    const previousGroups = cachedVisibility?.groups || groups;
+    let filteredGroups: ThreadRepoGroup[] | undefined;
+    let shownCount = 0;
+    groups.forEach((group) => {
+        if (!isVisible(group)) {
+            return;
+        }
+        if (!filteredGroups && group !== previousGroups[shownCount]) {
+            filteredGroups = previousGroups.slice(0, shownCount);
+        }
+        filteredGroups?.push(group);
+        shownCount++;
     });
-    const previousGroups = cachedVisibility?.groups;
+    /** Returns the cached array itself when the shown groups are an unchanged prefix of it. */
     const shownGroups =
-        previousGroups?.length === filteredGroups.length &&
-        filteredGroups.every((group, index) => group === previousGroups[index])
+        filteredGroups ||
+        (previousGroups.length === shownCount
             ? previousGroups
-            : filteredGroups;
+            : previousGroups.slice(0, shownCount));
     visibleGroupsByList.set(groups, {
         groups: shownGroups,
         repos,

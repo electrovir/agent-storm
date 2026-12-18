@@ -107,15 +107,17 @@ function findOwnThreadPaths({thread}: Readonly<{thread: NotifierThread}>) {
     ];
 }
 
+type ThreadRouteParams = Readonly<{
+    thread: NotifierThread;
+    threads: ReadonlyMap<NotifierThread['id'], NotifierThread>;
+}>;
+
 /**
  * The route of the sidebar thread whose tabs show `thread`, the user's own thread in its folder,
  * followed by `thread`'s id so the Build activity shows its tab.
  */
-function findFolderThreadPaths({
-    thread,
-    threads,
-}: Readonly<{thread: NotifierThread; threads: Iterable<NotifierThread>}>) {
-    for (const candidate of threads) {
+function findFolderThreadPaths({thread, threads}: ThreadRouteParams) {
+    for (const candidate of threads.values()) {
         if (
             candidate.origin === ThreadOrigin.User &&
             candidate.cwd === thread.cwd &&
@@ -133,9 +135,7 @@ function findFolderThreadPaths({
 }
 
 /** A Build folder's AI Review and AI Watch tabs show there, and a review folder's in Review. */
-function findPrThreadPaths(
-    params: Readonly<{thread: NotifierThread; threads: Iterable<NotifierThread>}>,
-) {
+function findPrThreadPaths(params: ThreadRouteParams) {
     return (
         findFolderThreadPaths(params) ||
         findReviewPaths(params.thread.prUrl) || [
@@ -145,17 +145,7 @@ function findPrThreadPaths(
 }
 
 /** The route that shows each origin's thread. */
-const threadPathFinders: Readonly<
-    Record<
-        ThreadOrigin,
-        (
-            params: Readonly<{
-                thread: NotifierThread;
-                threads: Iterable<NotifierThread>;
-            }>,
-        ) => string[]
-    >
-> = {
+const threadPathFinders: Readonly<Record<ThreadOrigin, (params: ThreadRouteParams) => string[]>> = {
     [ThreadOrigin.User]: findOwnThreadPaths,
     [ThreadOrigin.SelfImprove]: findOwnThreadPaths,
     [ThreadOrigin.Bot]() {
@@ -193,11 +183,7 @@ export function findThreadNotification({
     previous,
     thread,
     threads,
-}: Readonly<{
-    previous: NotifierThread | undefined;
-    thread: NotifierThread;
-    threads: Iterable<NotifierThread>;
-}>) {
+}: Readonly<ThreadRouteParams & {previous: NotifierThread | undefined}>) {
     const status = readShownThreadStatus(thread);
     const attentionReason =
         previous && readShownThreadStatus(previous) === status
@@ -229,9 +215,13 @@ export function findThreadNotification({
      * A thread shown in another thread's tabs, such as an AI Watch tab, goes by the title of the
      * sidebar thread it opens, since its own title never shows in the sidebar, and its tab's name.
      */
+    const parentThread =
+        paths[0] === buildPluginId && paths[1] != undefined && paths[1] !== thread.id
+            ? threads.get(paths[1])
+            : undefined;
     const shownThread =
-        paths[0] === buildPluginId && paths[1] !== thread.id
-            ? Array.from(threads).find(({id}) => id === paths[1])
+        (parentThread?.ownerUserId || undefined) === (thread.ownerUserId || undefined)
+            ? parentThread
             : undefined;
     const action = attentionReason || 'finished';
     return {
@@ -261,6 +251,7 @@ export function createThreadNotifier({
     rescind: (params: Readonly<SelectFrom<NotifyParams, {type: true; paths: true}>>) => void;
 }>) {
     const threads = new Map<string, NotifierThread>();
+    const unfinishedThreads = new Map<string, NotifierThread>();
     const folders = new Map<string, NotifierFolder>();
     /**
      * The review each folder already notified of and the route that notification opens, so a review
@@ -305,12 +296,21 @@ export function createThreadNotifier({
         );
     }
 
-    function hasUnfinishedWork(thread: NotifierThread) {
-        return (
+    function refreshUnfinishedThread(thread: NotifierThread) {
+        if (
             busyThreadStatuses[thread.status] ||
             isThreadWorking(thread) ||
             heldThreads.has(thread.id)
-        );
+        ) {
+            unfinishedThreads.set(thread.id, thread);
+        } else {
+            unfinishedThreads.delete(thread.id);
+        }
+    }
+
+    function rememberThread(thread: NotifierThread) {
+        threads.set(thread.id, thread);
+        refreshUnfinishedThread(thread);
     }
 
     /** A companion can report idle while after-turn actions or session recovery still run. */
@@ -318,13 +318,12 @@ export function createThreadNotifier({
         if (!sidebarThreadOrigins.includes(thread.origin)) {
             return false;
         }
-        for (const other of threads.values()) {
+        for (const other of unfinishedThreads.values()) {
             if (
                 isThreadCompanion({
                     thread,
                     companion: other,
-                }) &&
-                hasUnfinishedWork(other)
+                })
             ) {
                 return true;
             }
@@ -351,7 +350,7 @@ export function createThreadNotifier({
             findThreadNotification({
                 previous: workingThread,
                 thread,
-                threads: threads.values(),
+                threads,
             });
         if (resolvedNotification) {
             notify(resolvedNotification);
@@ -423,7 +422,7 @@ export function createThreadNotifier({
         for (const thread of folderThreads) {
             if (!threadsByFolder && thread.cwd !== path) {
                 continue;
-            } else if (hasUnfinishedWork(thread)) {
+            } else if (unfinishedThreads.has(thread.id)) {
                 return;
             } else if (thread.origin === ThreadOrigin.User) {
                 userThread ||= thread;
@@ -463,7 +462,7 @@ export function createThreadNotifier({
         }>) {
             notifierState.shouldRecheckAllFinishes ||=
                 !!seedThreads.length && !!waitingFinishes.size;
-            seedThreads.forEach((thread) => threads.set(thread.id, thread));
+            seedThreads.forEach(rememberThread);
             /** A folder's PR can change while the startup thread list is still loading. */
             seedFolders.forEach((folder) => {
                 if (!folders.has(folder.path)) {
@@ -482,14 +481,14 @@ export function createThreadNotifier({
         },
         observeThread(thread: NotifierThread) {
             const previous = threads.get(thread.id);
-            threads.set(thread.id, thread);
+            rememberThread(thread);
             if (!notifierState.isSeeded) {
                 return;
             }
             const notification = findThreadNotification({
                 previous,
                 thread,
-                threads: threads.values(),
+                threads,
             });
             /** A question answered or a failure retried anywhere no longer needs the user. */
             if (
@@ -501,7 +500,7 @@ export function createThreadNotifier({
                     type: buildNotificationTypes[BuildNotificationName.NeedsAttention],
                     paths: threadPathFinders[thread.origin]({
                         thread,
-                        threads: threads.values(),
+                        threads,
                     }),
                 });
             }
@@ -562,6 +561,7 @@ export function createThreadNotifier({
                 if (!thread) {
                     return;
                 }
+                refreshUnfinishedThread(thread);
                 if (hold.workingThread && thread.status === ThreadStatus.Idle) {
                     sendFinish({
                         workingThread: hold.workingThread,
@@ -582,11 +582,16 @@ export function createThreadNotifier({
                     release,
                 ],
             });
+            const thread = threads.get(threadId);
+            if (thread) {
+                refreshUnfinishedThread(thread);
+            }
             return release;
         },
         forgetThread(threadId: string) {
             const previous = threads.get(threadId);
             threads.delete(threadId);
+            unfinishedThreads.delete(threadId);
             heldThreads.delete(threadId);
             waitingFinishes.delete(threadId);
             sendWaitingFinishes({

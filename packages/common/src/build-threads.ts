@@ -155,12 +155,21 @@ export type PluginThreadTarget = Readonly<{
     origin: ThreadOrigin;
 }>;
 
-/** Same as {@link PluginThreadTarget} for several folders at once. */
-export type PluginThreadsTarget = Readonly<{
-    folders: ReadonlyArray<string>;
-    /** Never `ThreadOrigin.User`: those threads are the user's. */
-    origin: ThreadOrigin;
-}>;
+/** Several folders of one origin or several plugin origins in one folder. */
+export type PluginThreadsTarget = Readonly<
+    | {
+          folders: ReadonlyArray<string>;
+          origin: PluginThreadTarget['origin'];
+          cwd?: undefined;
+          origins?: undefined;
+      }
+    | {
+          cwd: string;
+          origins: ReadonlyArray<PluginThreadTarget['origin']>;
+          folders?: undefined;
+          origin?: undefined;
+      }
+>;
 
 /** The part of a Build thread the plugins that run threads get to see. */
 export type PluginThread = Readonly<{
@@ -210,9 +219,8 @@ export type PluginThreadTools = typeof pluginThreadToolsShape.runtimeType;
 export type BuildServerExports = Readonly<{
     findPluginThread(target: PluginThreadTarget): Promise<PluginThread | undefined>;
     /**
-     * Same as `findPluginThread` for each of `folders`, in their order, with one database query.
-     * Use it for anything polled across many folders: every query waits in one line with the
-     * queries that open a thread.
+     * Same as `findPluginThread` for each requested folder or origin, in request order, with one
+     * database query.
      */
     findPluginThreads(target: PluginThreadsTarget): Promise<(PluginThread | undefined)[]>;
     /**

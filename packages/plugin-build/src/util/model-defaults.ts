@@ -1,6 +1,11 @@
 import {settingsEndpoint, type Settings} from '@agent-storm/common';
 import {fetchApi, type AppContext} from '@agent-storm/core/frontend';
-import {omitObjectKeys, pickObjectKeys, type SelectFrom} from '@augment-vir/common';
+import {
+    getOrSetFromMap,
+    omitObjectKeys,
+    pickObjectKeys,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {usesCustomProvider, type AiProvider} from '../build-api.js';
 import {readAuthDefaults, writeAuthDefaults, type AuthDefaults} from './auth-default-settings.js';
@@ -22,6 +27,8 @@ export function findModelDefaultsFolder({
     return context.folderData.value.folderInfo.get(path)?.parentRepoPath || path;
 }
 
+const modelDefaultsBySettings = new WeakMap<Readonly<Settings>, ModelDefaults>();
+
 /** The folder's default, else the global one. */
 export function resolveModelDefault({
     context,
@@ -30,9 +37,13 @@ export function resolveModelDefault({
     context: SelectFrom<AppContext, {folderData: true}>;
     folder: string;
 }>) {
-    const defaults = readModelDefaults(
-        (context.folderData.value.live || context.folderData.value.snapshot)?.settings,
-    );
+    const settings = (context.folderData.value.live || context.folderData.value.snapshot)?.settings;
+    if (!settings) {
+        return undefined;
+    }
+    const defaults = getOrSetFromMap(modelDefaultsBySettings, settings, () => {
+        return readModelDefaults(settings);
+    });
     return defaults.folders[folder] || defaults.global || undefined;
 }
 
