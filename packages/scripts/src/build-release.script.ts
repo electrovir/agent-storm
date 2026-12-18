@@ -133,6 +133,7 @@ await build({
         resolve(serverSourceDir, 'index.ts'),
         resolve(serverSourceDir, 'launcher', 'launcher.ts'),
         daemonScriptPath,
+        resolve(serverSourceDir, 'settings-file-worker.ts'),
         /** The users database runs its queries in this worker. */
         sqliteWorkerSourcePath,
     ],

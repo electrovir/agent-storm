@@ -35,7 +35,6 @@ import {
     deduceFileType,
     findConfigFile,
     MultipleConfigFilesError,
-    parseConfigContents,
     type FindConfigFilesUpwardParams,
 } from 'config-vir';
 import {type AnyDuration} from 'date-vir';
@@ -43,6 +42,7 @@ import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {dirname, extname, isAbsolute, join, resolve} from 'node:path';
+import {Worker} from 'node:worker_threads';
 import {assertValidShape, assertWrapValidShape} from 'object-shape-tester';
 import {loadAppStateSnapshot, updateAppState} from './app-state.js';
 
@@ -91,30 +91,25 @@ function readFolderSettingsText(path: string) {
     if (pending) {
         return pending;
     }
-    const read = readFile(path, 'utf8')
-        .catch(() => '')
-        .then((text) => {
-            return {
-                text,
-                contentHash: text ? hashText(text) : '',
-            };
-        })
-        .finally(() => {
-            if (folderSettingsTextReads.get(path) === read) {
-                folderSettingsTextReads.delete(path);
-            }
-        });
+    const read = readFile(path, 'utf8').then(finishRead, () => finishRead(''));
     folderSettingsTextReads.set(path, read);
     return read;
+
+    function finishRead(text: string) {
+        if (folderSettingsTextReads.get(path) === read) {
+            folderSettingsTextReads.delete(path);
+        }
+        return {
+            text,
+            contentHash: text ? hashText(text) : '',
+        };
+    }
 }
 
 /**
  * Each TS or JS settings file is run once per text, so a change to a file it imports isn't seen
  * until its own text changes. A failed run is cached too, so it sticks until the file's text
- * changes. `parseConfigContents` runs them with tsx's `tsImport`, which leaves its module hooks
- * installed after every call. Rerun on each folder sweep, the nested `require` hooks overflow the
- * stack of every later `require.resolve` in the server, which the Claude Agent SDK reports as its
- * binary not being installed.
+ * changes.
  */
 const executableSettingsCache = new Map<
     string,
@@ -135,14 +130,35 @@ function parseExecutableSettingsFile({
     if (cached?.contentHash === contentHash) {
         return cached.parsed;
     }
-    const parsed = parseConfigContents({
-        configPath: path,
-    });
+    const parsed = runSettingsFileInWorker(path);
     executableSettingsCache.set(path, {
         contentHash,
         parsed,
     });
     return parsed;
+}
+
+/**
+ * Runs a TS or JS settings file in a worker thread rather than the server's own. `tsx watch`
+ * restarts the dev server whenever a file the server imported changes, and a settings file imports
+ * files from its repo, so running one in the server restarted it on every edit in a watched repo.
+ */
+function runSettingsFileInWorker(path: string) {
+    return new Promise<unknown>((resolvePromise, reject) => {
+        const worker = new Worker(resolve(import.meta.dirname, 'settings-file-worker.js'), {
+            workerData: path,
+        });
+        worker.once('message', async (parsed: unknown) => {
+            resolvePromise(parsed);
+            await worker.terminate();
+        });
+        worker.once('error', reject);
+        worker.once('exit', (exitCode) => {
+            reject(
+                new Error(`The settings file worker exited with code ${exitCode} before posting.`),
+            );
+        });
+    });
 }
 
 const pendingFolderRemoteUrls = new Map<string, Promise<string>>();
