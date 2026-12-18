@@ -1,8 +1,13 @@
+const fenceMarkerPattern = /```|~~~/;
+
 /** A fenced code block and the newline before it, captured so `split` keeps it as its own part. */
 const fencedCodeBlockPattern = /((?:^|\n)(?:```|~~~)[\s\S]*?(?:\n(?:```|~~~)|$))/g;
 
 /** Applies `transform` to the parts of `text` outside fenced code blocks. */
 export function mapOutsideCodeBlocks(text: string, transform: (part: string) => string) {
+    if (!fenceMarkerPattern.test(text)) {
+        return transform(text);
+    }
     return text
         .split(fencedCodeBlockPattern)
         .map((part, index) => (index % 2 === 1 ? part : transform(part)))
@@ -54,6 +59,9 @@ function isClosingFence({line, fence}: Readonly<{line: string; fence: string}>) 
  * fence into the opener. Only applies when the next fence line is a bare closing fence.
  */
 export function splitTrailingFences(text: string) {
+    if (!fenceMarkerPattern.test(text)) {
+        return text;
+    }
     const lines = text.split('\n');
     /**
      * Closure state instead of a reducer keeps this linear for a large pasted message: a reducer

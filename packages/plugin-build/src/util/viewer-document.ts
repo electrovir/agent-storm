@@ -73,12 +73,11 @@ const tableDelimiters: Readonly<Record<ViewerFileType.Csv | ViewerFileType.Tsv, 
  * write TSV that way too: a quoted cell may hold separators, line breaks, and doubled quotes.
  * Malformed quoting is kept as text instead of failing, and blank lines are dropped.
  */
-export function parseTable({
+export function* parseTableRows({
     text,
     fileType,
 }: Readonly<{text: string; fileType: ViewerFileType.Csv | ViewerFileType.Tsv}>) {
     const content = text.startsWith('﻿') ? text.slice(1) : text;
-    const rows: string[][] = [];
     let row: string[] = [];
     let cell = '';
     let isQuoted = false;
@@ -102,23 +101,24 @@ export function parseTable({
             if (character === '\r' && content.charAt(index + 1) === '\n') {
                 index++;
             }
-            rows.push([
-                ...row,
-                cell,
-            ]);
-            row = [];
-            cell = '';
+            if (cell || row.length) {
+                yield [
+                    ...row,
+                    cell,
+                ];
+                row = [];
+                cell = '';
+            }
         } else {
             cell += character;
         }
     }
     if (cell || row.length) {
-        rows.push([
+        yield [
             ...row,
             cell,
-        ]);
+        ];
     }
-    return rows.filter((cells) => cells.length > 1 || cells[0]);
 }
 
 function buildTableRow(cells: ReadonlyArray<string>, cellTag: 'th' | 'td') {
@@ -137,10 +137,12 @@ function buildTableRow(cells: ReadonlyArray<string>, cellTag: 'th' | 'td') {
 export function buildTableDocument(
     params: Readonly<{text: string; fileType: ViewerFileType.Csv | ViewerFileType.Tsv}>,
 ) {
-    const [
-        header = [],
-        ...body
-    ] = parseTable(params);
+    const rows = parseTableRows(params);
+    const header = rows.next().value || [];
+    let body = '';
+    for (const cells of rows) {
+        body += buildTableRow(cells, 'td');
+    }
     return [
         '<!doctype html><meta charset="utf-8">',
         '<style>',
@@ -154,7 +156,7 @@ export function buildTableDocument(
         '<table><thead>',
         buildTableRow(header, 'th'),
         '</thead><tbody>',
-        ...body.map((cells) => buildTableRow(cells, 'td')),
+        body,
         '</tbody></table>',
     ].join('');
 }

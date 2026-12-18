@@ -55,6 +55,22 @@ const previewsByTurn = new WeakMap<
 >();
 const previewTurnsByMinimap = new WeakMap<HTMLElement, Readonly<MinimapTurn>>();
 
+function haveSameTurnIds({
+    previous,
+    next,
+}: Readonly<{
+    previous: ReadonlyArray<Readonly<MinimapTurn>>;
+    next: ReadonlyArray<Readonly<MinimapTurn>>;
+}>) {
+    if (previous.length !== next.length) {
+        return false;
+    }
+    return next.every((nextTurn, index) => {
+        const previousTurn = previous[index];
+        return previousTurn === nextTurn || previousTurn?.id === nextTurn.id;
+    });
+}
+
 /** Pixels between neighboring ticks while the rail has room for them. */
 const tickSpacing = 8;
 /** Pixels a jumped-to message lands below the top of the scroller. */
@@ -121,6 +137,7 @@ export const VirAiChatMinimap = defineAppElement<{
             /** The first turn still on screen below the jump offset. */
             currentId: undefined as string | undefined,
             isAtEnd: true,
+            isRailVisible: false,
             scroller: undefined as HTMLElement | undefined,
             detachScroller: (() => {}) as () => void,
         };
@@ -138,7 +155,6 @@ export const VirAiChatMinimap = defineAppElement<{
         }
 
         .rail {
-            display: none;
             position: absolute;
             top: 50%;
             left: 12px;
@@ -146,10 +162,6 @@ export const VirAiChatMinimap = defineAppElement<{
             width: 32px;
             transform: translateY(-50%);
             user-select: none;
-
-            @media (min-width: 640px) and (pointer: fine) {
-                display: block;
-            }
         }
 
         .ticks {
@@ -254,18 +266,25 @@ export const VirAiChatMinimap = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, host}) {
-        function findTurnEntries() {
+        function findTurnEntries(selector = '[data-turn-id]') {
             return (
                 host.instanceState.scroller
                     ?.querySelector(VirAiChatTimeline.tagName)
-                    ?.shadowRoot?.querySelectorAll<HTMLElement>('[data-turn-id]') || []
+                    ?.shadowRoot?.querySelectorAll<HTMLElement>(selector) || []
+            );
+        }
+
+        function isRailShown() {
+            return (
+                host.instanceState.isRailVisible &&
+                host.instanceInputs.turns.length >= minimumRailTurns
             );
         }
 
         /** Re-reads which turns are on screen from the layout. */
         function refresh() {
             const scroller = host.instanceState.scroller;
-            if (!scroller || host.instanceInputs.turns.length < minimumRailTurns) {
+            if (!scroller || !isRailShown()) {
                 return;
             }
             const next = getMinimapViewport({
@@ -287,24 +306,47 @@ export const VirAiChatMinimap = defineAppElement<{
             state.detachScroller();
             if (!scroller) {
                 updateState({
+                    isRailVisible: false,
                     scroller: undefined,
                     detachScroller() {},
                 });
                 return;
             }
-            const resizeObserver = new ResizeObserver(refresh);
+            const railMedia = globalThis.matchMedia('(min-width: 640px) and (pointer: fine)');
+            function updateRailVisibility() {
+                updateState({
+                    isRailVisible: railMedia.matches,
+                    activeIndex: undefined,
+                });
+            }
+            let refreshFrame: number | undefined;
+            function queueRefresh() {
+                if (refreshFrame == undefined && isRailShown()) {
+                    refreshFrame = requestAnimationFrame(() => {
+                        refreshFrame = undefined;
+                        refresh();
+                    });
+                }
+            }
+            const resizeObserver = new ResizeObserver(queueRefresh);
             resizeObserver.observe(scroller);
             if (scroller.firstElementChild) {
                 resizeObserver.observe(scroller.firstElementChild);
             }
-            scroller.addEventListener('scroll', refresh, {
+            scroller.addEventListener('scroll', queueRefresh, {
                 passive: true,
             });
+            railMedia.addEventListener('change', updateRailVisibility);
             updateState({
                 scroller,
+                isRailVisible: railMedia.matches,
                 detachScroller() {
+                    if (refreshFrame != undefined) {
+                        cancelAnimationFrame(refreshFrame);
+                    }
                     resizeObserver.disconnect();
-                    scroller.removeEventListener('scroll', refresh);
+                    scroller.removeEventListener('scroll', queueRefresh);
+                    railMedia.removeEventListener('change', updateRailVisibility);
                 },
             });
             refresh();
@@ -312,10 +354,11 @@ export const VirAiChatMinimap = defineAppElement<{
 
         function jumpTo(turnId: string | undefined) {
             const scroller = host.instanceState.scroller;
-            if (!scroller) {
+            if (!scroller || turnId == undefined) {
                 return;
             }
-            for (const entry of findTurnEntries()) {
+            const entries = findTurnEntries(`[data-turn-id="${CSS.escape(turnId)}"]`);
+            for (const entry of entries) {
                 if (entry.dataset.turnId === turnId) {
                     scroller.scrollBy({
                         top:
@@ -369,7 +412,7 @@ export const VirAiChatMinimap = defineAppElement<{
         `;
 
         const turnCount = inputs.turns.length;
-        if (turnCount < minimumRailTurns) {
+        if (!state.isRailVisible || turnCount < minimumRailTurns) {
             tickLayoutsByMinimap.delete(host);
             return slot;
         }
@@ -377,12 +420,25 @@ export const VirAiChatMinimap = defineAppElement<{
         function readTickLayout() {
             const cachedLayout = tickLayoutsByMinimap.get(host);
             if (
-                cachedLayout?.turns === inputs.turns &&
-                cachedLayout.inViewIds === state.inViewIds &&
+                cachedLayout?.inViewIds === state.inViewIds &&
                 cachedLayout.activeIndex === state.activeIndex &&
                 cachedLayout.currentId === state.currentId
             ) {
-                return cachedLayout;
+                if (cachedLayout.turns === inputs.turns) {
+                    return cachedLayout;
+                } else if (
+                    haveSameTurnIds({
+                        previous: cachedLayout.turns,
+                        next: inputs.turns,
+                    })
+                ) {
+                    const layout = {
+                        ...cachedLayout,
+                        turns: inputs.turns,
+                    };
+                    tickLayoutsByMinimap.set(host, layout);
+                    return layout;
+                }
             }
             const inViewIdSet = getOrSetFromMap(
                 inViewSetsByIds,

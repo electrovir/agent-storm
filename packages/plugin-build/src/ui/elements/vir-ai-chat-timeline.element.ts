@@ -6,7 +6,7 @@ import {
     type HourCycle,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
+import {filterMap, getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {convertDuration, formatDuration} from 'date-vir';
 import {
     classMap,
@@ -16,6 +16,7 @@ import {
     html,
     listen,
     nothing,
+    repeat,
     type HtmlInterpolation,
     type HTMLTemplateResult,
 } from 'element-vir';
@@ -44,7 +45,9 @@ import {
 } from '../../util/message-attachments.js';
 import {
     buildTimeline,
+    findLastLiveTimelineItem,
     findTurnTimings,
+    readTimelineImagePaths,
     summarizeWork,
     TimelineEntryKind,
     type TimelineEntry,
@@ -62,14 +65,6 @@ import {workingIcon, workItemDisplays} from './thread-display.js';
 import {findCommandMentionColor} from './vir-ai-chat-command-menu.element.js';
 import {toLocalImageAttachment, VirAiChatLocalImage} from './vir-ai-chat-local-image.element.js';
 import {VirAiChatSentAttachment} from './vir-ai-chat-sent-attachment.element.js';
-
-const timelineDataByItems = new WeakMap<
-    Parameters<typeof buildTimeline>[0],
-    {
-        timeline: ReturnType<typeof buildTimeline>;
-        lastLiveItem: Readonly<ThreadItem> | undefined;
-    }
->();
 
 const entryTimingsByItemTimings = new WeakMap<
     ReturnType<typeof findTurnTimings>,
@@ -297,6 +292,49 @@ function renderSentTime(item: Readonly<ThreadItem>, hourCycle: HourCycle | undef
                 <div class="sent-time">${formatChatTime(item.createdAt, hourCycle)}</div>
             `;
         },
+    );
+}
+
+function renderShellCommandHeader(item: Readonly<ThreadItem>, hourCycle: HourCycle | undefined) {
+    return guard(
+        [
+            item.title,
+            item.createdAt,
+            hourCycle,
+        ],
+        () => {
+            return html`
+                <div class="user-entry">
+                    <h3 hidden>You</h3>
+                    <div class="user-bubble shell-command">!&nbsp;${item.title}</div>
+                    ${renderSentTime(item, hourCycle)}
+                </div>
+            `;
+        },
+    );
+}
+
+function collectCommandMarks(
+    text: string,
+    commands: ReadonlyArray<Readonly<ComposerCommand>> | undefined,
+) {
+    if (!commands?.length) {
+        return undefined;
+    }
+    return filterMap(
+        splitComposerCommandMentions({
+            text,
+            commands,
+        }),
+        ({command, text: mention}) => {
+            return command
+                ? {
+                      text: mention,
+                      color: findCommandMentionColor(command).cssText,
+                  }
+                : undefined;
+        },
+        check.isDefined,
     );
 }
 
@@ -750,20 +788,7 @@ export const VirAiChatTimeline = defineAppElement<{
         }
     `,
     render({host, inputs, state, updateState, dispatch, events}) {
-        const {timeline, lastLiveItem} = getOrSetFromMap(timelineDataByItems, inputs.items, () => {
-            const timeline = buildTimeline(inputs.items);
-            return {
-                timeline,
-                /**
-                 * Only the last entry shows a spinner, so it stays under everything the turn has
-                 * shown so far, such as images `show_image` adds while its own tool call is still
-                 * in progress.
-                 */
-                lastLiveItem: timeline.at(-1)?.items.findLast(({status}) => {
-                    return status === ThreadItemStatus.InProgress;
-                }),
-            };
-        });
+        const timeline = buildTimeline(inputs.items);
         const timingsByItem = findTurnTimings({
             items: inputs.items,
             isLatestTurnOpen: inputs.isTurnOpen,
@@ -772,13 +797,18 @@ export const VirAiChatTimeline = defineAppElement<{
             return getObjectTypedKeys(timingsByItem).length ? new WeakMap() : undefined;
         });
         const lastEntryIndex = timeline.length - 1;
+        const lastEntry = timeline[lastEntryIndex];
+        /**
+         * Only the last entry shows a spinner, so it stays under everything the turn has shown so
+         * far, such as images `show_image` adds while its own tool call is still in progress.
+         */
+        const lastLiveItem = lastEntry && findLastLiveTimelineItem(lastEntry.items);
         /**
          * Like T3 Code, a running turn's trailing work log is one line that names the current step
          * or says it's working between steps. Swapping between that line and a separate
          * "Working..." row changes the timeline's height, which jumps everything above it.
          */
-        const isLastEntryWorking =
-            inputs.isRunning && timeline[lastEntryIndex]?.kind === TimelineEntryKind.Work;
+        const isLastEntryWorking = inputs.isRunning && lastEntry?.kind === TimelineEntryKind.Work;
 
         /** A link to a file would otherwise load its path as a page of this app. */
         function openFileLink(event: Event) {
@@ -937,6 +967,16 @@ export const VirAiChatTimeline = defineAppElement<{
             `;
         }
 
+        function renderGuardedWorkItem(item: Readonly<ThreadItem>) {
+            return guard(
+                [
+                    item,
+                    state.expandedItems[item.id],
+                ],
+                () => renderWorkItem(item),
+            );
+        }
+
         function renderWork(entry: Readonly<TimelineEntry>, isLastEntry: boolean) {
             const liveItem = isLastEntry ? lastLiveItem : undefined;
             /**
@@ -996,7 +1036,7 @@ export const VirAiChatTimeline = defineAppElement<{
 
             return html`
                 ${guard([entry.items], () => {
-                    const imagePaths = entry.items.flatMap((item) => item.imagePaths);
+                    const imagePaths = readTimelineImagePaths(entry.items);
                     return imagePaths.length
                         ? guard(imagePaths, () => {
                               return html`
@@ -1027,7 +1067,7 @@ export const VirAiChatTimeline = defineAppElement<{
                                           entry.items,
                                           state.expandedItems,
                                       ],
-                                      () => entry.items.map(renderWorkItem),
+                                      () => entry.items.map(renderGuardedWorkItem),
                                   )}
                               </div>
                           </div>
@@ -1063,20 +1103,7 @@ export const VirAiChatTimeline = defineAppElement<{
                                   hasLocalImages: true,
                                   text: message.text,
                                   hasLineBreaks: true,
-                                  marks: splitComposerCommandMentions({
-                                      text: message.text,
-                                      commands: inputs.commands || [],
-                                  }).flatMap((part) => {
-                                      return part.command
-                                          ? [
-                                                {
-                                                    text: part.text,
-                                                    color: findCommandMentionColor(part.command)
-                                                        .cssText,
-                                                },
-                                            ]
-                                          : [];
-                                  }),
+                                  marks: collectCommandMarks(message.text, inputs.commands),
                               })}
                           </div>
                       `
@@ -1176,18 +1203,8 @@ export const VirAiChatTimeline = defineAppElement<{
             [TimelineEntryKind.ShellCommand](entry) {
                 return entry.items.map((item) => {
                     return html`
-                        <div class="user-entry">
-                            <h3 hidden>You</h3>
-                            <div class="user-bubble shell-command">!&nbsp;${item.title}</div>
-                            ${renderSentTime(item, inputs.hourCycle)}
-                        </div>
-                        ${guard(
-                            [
-                                item,
-                                state.expandedItems[item.id],
-                            ],
-                            () => renderWorkItem(item),
-                        )}
+                        ${renderShellCommandHeader(item, inputs.hourCycle)}
+                        ${renderGuardedWorkItem(item)}
                     `;
                 });
             },
@@ -1198,26 +1215,37 @@ export const VirAiChatTimeline = defineAppElement<{
         };
 
         function renderEntries() {
-            return timeline.map((entry, entryIndex) => {
-                const entryTimings =
-                    timingsByEntry &&
-                    getOrSetFromMap(timingsByEntry, entry, () => {
-                        /** Stays undefined for entries without timings, so they allocate no array. */
-                        let timings: Readonly<TurnTiming>[] | undefined;
-                        entry.items.forEach(({id}) => {
-                            const timing = timingsByItem[id];
-                            if (check.isDefined(timing)) {
-                                timings ||= [];
-                                timings.push(timing);
-                            }
+            /**
+             * Keyed, so the entries an earlier page adds at the top don't refill every element
+             * below them, which would also move what's in view.
+             */
+            return repeat(
+                timeline,
+                (entry) => entry.items[0]?.id,
+                (entry, entryIndex) => {
+                    const entryTimings =
+                        timingsByEntry &&
+                        getOrSetFromMap(timingsByEntry, entry, () => {
+                            /**
+                             * Stays undefined for entries without timings, so they allocate no
+                             * array.
+                             */
+                            let timings: Readonly<TurnTiming>[] | undefined;
+                            entry.items.forEach(({id}) => {
+                                const timing = timingsByItem[id];
+                                if (check.isDefined(timing)) {
+                                    timings ||= [];
+                                    timings.push(timing);
+                                }
+                            });
+                            return timings;
                         });
-                        return timings;
-                    });
-                return html`
-                    ${entryRenderers[entry.kind](entry, entryIndex === lastEntryIndex)}
-                    ${entryTimings && readTurnTimingLabels(entryTimings, inputs.hourCycle)}
-                `;
-            });
+                    return html`
+                        ${entryRenderers[entry.kind](entry, entryIndex === lastEntryIndex)}
+                        ${entryTimings && readTurnTimingLabels(entryTimings, inputs.hourCycle)}
+                    `;
+                },
+            );
         }
 
         /**
@@ -1231,30 +1259,33 @@ export const VirAiChatTimeline = defineAppElement<{
             target: EventTarget | null;
             detail: Readonly<MessageAttachment>;
         }>) {
-            const elements = Array.from(
-                host.shadowRoot.querySelectorAll(
-                    `${VirAiChatSentAttachment.tagName}, ${VirAiChatLocalImage.tagName}`,
-                ),
+            const selector = `${VirAiChatSentAttachment.tagName}, ${VirAiChatLocalImage.tagName}`;
+            const canShowGallery =
+                check.instanceOf(target, Element) &&
+                target.getRootNode() === host.shadowRoot &&
+                target.matches(selector);
+            const elements = canShowGallery
+                ? Array.from(host.shadowRoot.querySelectorAll(selector))
+                : [];
+            const index = Math.max(
+                elements.findIndex((element) => element === target),
+                0,
             );
-            const index = elements.findIndex((element) => element === target);
+            const attachments = canShowGallery
+                ? elements.map((element) => {
+                      return element instanceof VirAiChatSentAttachment
+                          ? element.instanceInputs.attachment
+                          : toLocalImageAttachment(element);
+                  })
+                : [
+                      detail,
+                  ];
             dispatch(
                 new events.attachmentOpened({
-                    detail:
-                        index < 0
-                            ? {
-                                  attachments: [
-                                      detail,
-                                  ],
-                                  index: 0,
-                              }
-                            : {
-                                  attachments: elements.map((element) => {
-                                      return element instanceof VirAiChatSentAttachment
-                                          ? element.instanceInputs.attachment
-                                          : toLocalImageAttachment(element);
-                                  }),
-                                  index,
-                              },
+                    detail: {
+                        attachments,
+                        index,
+                    },
                 }),
             );
         }

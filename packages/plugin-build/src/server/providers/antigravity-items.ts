@@ -1,6 +1,6 @@
 import {UsageSpeed} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
-import {createArray, getObjectTypedKeys} from '@augment-vir/common';
+import {getObjectTypedKeys} from '@augment-vir/common';
 import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
 import {ApprovalDecision, ApprovalKind, ThreadItemKind, ThreadItemStatus} from '../../build-api.js';
 import {formatReplacement} from './claude-items.js';
@@ -117,18 +117,24 @@ const acpToolStatuses: Readonly<Record<string, ThreadItemStatus>> = {
  * Antigravity's finished edits carry the whole file before and after.
  */
 function formatChangedLines({oldText, newText}: Readonly<{oldText: string; newText: string}>) {
+    if (oldText === newText) {
+        return '';
+    }
     const oldLines = oldText.split('\n');
     const newLines = newText.split('\n');
     const shortestLength = Math.min(oldLines.length, newLines.length);
-    const firstChange = createArray(shortestLength, (index) => index).find(
-        (index) => oldLines[index] !== newLines[index],
-    );
-    const prefixLength = firstChange ?? shortestLength;
+    let prefixLength = 0;
+    while (prefixLength < shortestLength && oldLines[prefixLength] === newLines[prefixLength]) {
+        prefixLength++;
+    }
     const suffixLimit = shortestLength - prefixLength;
-    const lastChange = createArray(suffixLimit, (index) => index).find(
-        (index) => oldLines.at(-1 - index) !== newLines.at(-1 - index),
-    );
-    const suffixLength = lastChange ?? suffixLimit;
+    let suffixLength = 0;
+    while (
+        suffixLength < suffixLimit &&
+        oldLines.at(-1 - suffixLength) === newLines.at(-1 - suffixLength)
+    ) {
+        suffixLength++;
+    }
     return formatReplacement({
         oldText: oldLines.slice(prefixLength, oldLines.length - suffixLength).join('\n'),
         newText: newLines.slice(prefixLength, newLines.length - suffixLength).join('\n'),

@@ -15,13 +15,39 @@ import {
 import {
     applyItemDelta,
     buildTimeline,
+    findLastLiveTimelineItem,
+    findPathName,
     findTurnTimings,
     groupThreadsByRepo,
+    readTimelineImagePaths,
     summarizeWork,
     TimelineEntryKind,
     upsertItems,
     upsertThread,
 } from './thread-timeline.js';
+
+describe(findPathName.name, () => {
+    it('keeps roots and extracts the final segment with or without trailing separators', () => {
+        assert.deepEquals(
+            [
+                '',
+                '/',
+                '///',
+                'project',
+                '/repos//project/',
+                '/repos/project.test#draft//',
+            ].map(findPathName),
+            [
+                '',
+                '/',
+                '///',
+                'project',
+                'project',
+                'project.test#draft',
+            ],
+        );
+    });
+});
 
 function createThread(overrides: Readonly<Partial<Thread>>): Thread {
     return {
@@ -395,6 +421,98 @@ describe(buildTimeline.name, () => {
                 reply: 'Answer',
             },
         );
+    });
+});
+
+describe(findLastLiveTimelineItem.name, () => {
+    it('reads the streamed item at the cached position and refreshes after a status change', () => {
+        const running = createItem({
+            id: 'running',
+            status: ThreadItemStatus.InProgress,
+            text: 'Running',
+        });
+        const items = [
+            running,
+            createItem({
+                id: 'completed',
+                order: 1,
+            }),
+        ];
+        const [original] = buildTimeline(items);
+        assert.strictEquals(
+            findLastLiveTimelineItem(assertWrap.isDefined(original).items),
+            running,
+        );
+
+        const streamed = applyItemDelta(items, {
+            itemId: running.id,
+            delta: ' checks',
+        });
+        const [afterDelta] = buildTimeline(streamed.items);
+        assert.deepEquals(findLastLiveTimelineItem(assertWrap.isDefined(afterDelta).items), {
+            ...running,
+            text: 'Running checks',
+        });
+
+        const [afterSave] = buildTimeline(
+            upsertItems({
+                items: streamed.items,
+                changedItems: [
+                    {
+                        ...running,
+                        status: ThreadItemStatus.Completed,
+                    },
+                ],
+            }),
+        );
+        assert.isUndefined(findLastLiveTimelineItem(assertWrap.isDefined(afterSave).items));
+    });
+});
+
+describe(readTimelineImagePaths.name, () => {
+    it('keeps work log images across text deltas and refreshes them after an item save', () => {
+        const command = createItem({
+            id: 'command',
+            imagePaths: [
+                '/work/before.png',
+            ],
+        });
+        const items = [
+            command,
+            createItem({
+                id: 'tool',
+                kind: ThreadItemKind.ToolCall,
+                order: 1,
+                imagePaths: [
+                    '/work/after.png',
+                ],
+            }),
+        ];
+        const original = assertWrap.isDefined(buildTimeline(items)[0]);
+        const originalPaths = readTimelineImagePaths(original.items);
+        const streamed = applyItemDelta(items, {
+            itemId: command.id,
+            delta: 'Done.',
+        });
+        const afterDelta = assertWrap.isDefined(buildTimeline(streamed.items)[0]);
+        assert.strictEquals(readTimelineImagePaths(afterDelta.items), originalPaths);
+
+        const saved = upsertItems({
+            items: streamed.items,
+            changedItems: [
+                {
+                    ...command,
+                    imagePaths: [
+                        '/work/replacement.png',
+                    ],
+                },
+            ],
+        });
+        const afterSave = assertWrap.isDefined(buildTimeline(saved)[0]);
+        assert.deepEquals(readTimelineImagePaths(afterSave.items), [
+            '/work/replacement.png',
+            '/work/after.png',
+        ]);
     });
 });
 

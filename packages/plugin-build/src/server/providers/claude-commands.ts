@@ -226,13 +226,12 @@ export function findClaudeConfigDir() {
 /**
  * Claude Code marks only its own commands, so the rest are matched by name to the folders they're
  * defined in. Personal beats repo and a skill beats a command, the order Claude Code itself picks
- * between same-named definitions in. Each repo skill in `hiddenRepoSkillNames` is added as
- * `repo:name`, since Claude Code lists only the personal one.
+ * between same-named definitions in. A repo skill shadowed by a personal one is listed as
+ * `repo:name`.
  */
 export function classifyClaudeCommands({
     commands,
     skills,
-    hiddenRepoSkillNames,
     origins,
 }: Readonly<{
     commands: ReadonlyArray<Readonly<SlashCommand>>;
@@ -242,9 +241,11 @@ export function classifyClaudeCommands({
      * tells them apart.
      */
     skills: ReadonlyArray<Readonly<SlashCommand>>;
-    hiddenRepoSkillNames: ReadonlyArray<string>;
     origins: ClaudeCommandOrigins;
 }>) {
+    const hiddenRepoSkillNames = removeDuplicates(
+        origins.repoSkills.filter((name) => origins.personalSkills.includes(name)),
+    );
     const hiddenRepoSkills = hiddenRepoSkillNames.map((name) => {
         /**
          * `commands` carries only the listed copy, so the `reloadSkills` entry whose description

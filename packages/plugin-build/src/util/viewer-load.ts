@@ -1,12 +1,7 @@
 import {ViewerFileStatus, ViewerFileType} from '@agent-storm/common';
 import {buildUrl} from 'url-vir';
 import {buildClient} from './build-client.js';
-import {
-    buildMarkdownDocument,
-    buildTableDocument,
-    decodeBase64Bytes,
-    decodeBase64Text,
-} from './viewer-document.js';
+import {buildMarkdownDocument, buildTableDocument, decodeBase64Bytes} from './viewer-document.js';
 
 /** A file the server sent, prepared for the pane to show. */
 export type ViewerFile = Readonly<{
@@ -26,7 +21,7 @@ export type ViewerFile = Readonly<{
 const contentBuilders: Readonly<
     Record<
         ViewerFileType,
-        (params: Readonly<{contentBase64: string; shareFile: File}>) => {
+        (params: Readonly<{bytes: Uint8Array<ArrayBuffer>; shareFile: File}>) => {
             srcdoc: string;
             imageUrl: string;
         }
@@ -38,25 +33,25 @@ const contentBuilders: Readonly<
             imageUrl: '',
         };
     },
-    [ViewerFileType.Markdown]({contentBase64}) {
+    [ViewerFileType.Markdown]({bytes}) {
         return {
-            srcdoc: buildMarkdownDocument(decodeBase64Text(contentBase64)),
+            srcdoc: buildMarkdownDocument(new TextDecoder().decode(bytes)),
             imageUrl: '',
         };
     },
-    [ViewerFileType.Csv]({contentBase64}) {
+    [ViewerFileType.Csv]({bytes}) {
         return {
             srcdoc: buildTableDocument({
-                text: decodeBase64Text(contentBase64),
+                text: new TextDecoder().decode(bytes),
                 fileType: ViewerFileType.Csv,
             }),
             imageUrl: '',
         };
     },
-    [ViewerFileType.Tsv]({contentBase64}) {
+    [ViewerFileType.Tsv]({bytes}) {
         return {
             srcdoc: buildTableDocument({
-                text: decodeBase64Text(contentBase64),
+                text: new TextDecoder().decode(bytes),
                 fileType: ViewerFileType.Tsv,
             }),
             imageUrl: '',
@@ -95,45 +90,50 @@ export async function loadViewerFile({
         path,
         knownModifiedAtMs,
     });
-    const shareFile =
-        response.status === ViewerFileStatus.Loaded
-            ? new File(
-                  [
-                      decodeBase64Bytes(response.contentBase64),
-                  ],
-                  response.fileName,
-                  {
-                      type: response.mimeType,
-                  },
-              )
-            : undefined;
-    const file: ViewerFile | undefined =
-        shareFile && response.fileType
-            ? {
-                  fileType: response.fileType,
-                  resolvedPath: response.resolvedPath,
-                  modifiedAtMs: response.modifiedAtMs,
-                  /**
-                   * A new URL each load makes the frame reload, and revalidate the files it links,
-                   * even when the page's own path is unchanged.
-                   */
-                  pageUrl:
-                      response.pageUrl &&
-                      buildUrl(response.pageUrl, {
-                          search: {
-                              loadedAt: Date.now(),
-                          },
-                      }).href,
-                  shareFile,
-                  ...contentBuilders[response.fileType]({
-                      contentBase64: response.contentBase64,
-                      shareFile,
-                  }),
-              }
-            : undefined;
-    return {
+    const result = {
         status: response.status,
-        file,
         fileManagerName: response.fileManagerName,
+    };
+    if (response.status !== ViewerFileStatus.Loaded || !response.fileType) {
+        return {
+            ...result,
+            file: undefined,
+        };
+    }
+
+    const bytes = decodeBase64Bytes(response.contentBase64);
+    const shareFile = new File(
+        [
+            bytes,
+        ],
+        response.fileName,
+        {
+            type: response.mimeType,
+        },
+    );
+    const file: ViewerFile = {
+        fileType: response.fileType,
+        resolvedPath: response.resolvedPath,
+        modifiedAtMs: response.modifiedAtMs,
+        /**
+         * A new URL each load makes the frame reload, and revalidate the files it links, even when
+         * the page's own path is unchanged.
+         */
+        pageUrl:
+            response.pageUrl &&
+            buildUrl(response.pageUrl, {
+                search: {
+                    loadedAt: Date.now(),
+                },
+            }).href,
+        shareFile,
+        ...contentBuilders[response.fileType]({
+            bytes,
+            shareFile,
+        }),
+    };
+    return {
+        ...result,
+        file,
     };
 }

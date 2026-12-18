@@ -13,12 +13,9 @@ const imageReuseDuration = {
     milliseconds: 30_000,
 } as const satisfies AnyDuration;
 
-const recentImages = new Map<string, Readonly<{imageUrl: string; loadedAt: number}>>();
+const recentImages = new Map<string, Readonly<{imageUrl: string; expiresAt: number}>>();
 const pendingImageLoads = new Map<string, Promise<string>>();
-
-function isRecent(loadedAt: number) {
-    return Date.now() - loadedAt < imageReuseDuration.milliseconds;
-}
+let earliestImageExpiry = Infinity;
 
 function loadImageUrl(path: string) {
     const pending = pendingImageLoads.get(path);
@@ -31,15 +28,23 @@ function loadImageUrl(path: string) {
         })
         .then(({mimeType, dataBase64}) => {
             const imageUrl = `data:${mimeType};base64,${dataBase64}`;
-            recentImages.forEach(({loadedAt}, recentPath) => {
-                if (!isRecent(loadedAt)) {
-                    recentImages.delete(recentPath);
-                }
-            });
+            const now = Date.now();
+            if (now >= earliestImageExpiry) {
+                earliestImageExpiry = Infinity;
+                recentImages.forEach(({expiresAt}, recentPath) => {
+                    if (now >= expiresAt) {
+                        recentImages.delete(recentPath);
+                    } else {
+                        earliestImageExpiry = Math.min(earliestImageExpiry, expiresAt);
+                    }
+                });
+            }
+            const expiresAt = now + imageReuseDuration.milliseconds;
             recentImages.set(path, {
                 imageUrl,
-                loadedAt: Date.now(),
+                expiresAt,
             });
+            earliestImageExpiry = Math.min(earliestImageExpiry, expiresAt);
             return imageUrl;
         })
         .finally(() => {
@@ -104,7 +109,7 @@ export const VirAiChatLocalImage = defineAppElement()({
         const path = host.getAttribute('path') || '';
         const alt = host.getAttribute('alt') || '';
         const recent = recentImages.get(path);
-        const recentUrl = recent && isRecent(recent.loadedAt) ? recent.imageUrl : undefined;
+        const recentUrl = recent && Date.now() < recent.expiresAt ? recent.imageUrl : undefined;
         if (!recentUrl) {
             state.image.update(path);
         }

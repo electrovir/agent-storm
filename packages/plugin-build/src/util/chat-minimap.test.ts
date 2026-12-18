@@ -1,7 +1,7 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {ThreadItemKind, ThreadItemStatus, type ThreadItem} from '../build-api.js';
-import {buildMinimapTurns, getMinimapViewport} from './chat-minimap.js';
+import {buildMinimapTurns, getMinimapViewport, updateLastMinimapReply} from './chat-minimap.js';
 import {applyItemDelta} from './thread-timeline.js';
 
 function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
@@ -20,6 +20,38 @@ function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
         ...overrides,
     };
 }
+
+describe(updateLastMinimapReply.name, () => {
+    it('keeps the previous preview until the final reply has text', () => {
+        const turns = [
+            {
+                id: 'request',
+                userText: 'Check the build.',
+                replyText: 'Starting the build.',
+            },
+        ];
+        assert.strictEquals(
+            updateLastMinimapReply({
+                turns,
+                text: ' \n ',
+            }),
+            turns,
+        );
+        assert.deepEquals(
+            updateLastMinimapReply({
+                turns,
+                text: '  The build passes.  ',
+            }),
+            [
+                {
+                    id: 'request',
+                    userText: 'Check the build.',
+                    replyText: 'The build passes.',
+                },
+            ],
+        );
+    });
+});
 
 describe(buildMinimapTurns.name, () => {
     it('pairs each user message with its last reply with text', () => {

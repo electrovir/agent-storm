@@ -62,6 +62,18 @@ describe(splitMessageAttachments.name, () => {
         });
     });
 
+    it('keeps an upload path after a tab in the text when peeling off later attachments', () => {
+        const upload = `${uploadsDir}/1763500000000-a12345678901234567890123-a.png`;
+        const text = `keep\t${upload}`;
+
+        assert.deepEquals(splitMessageAttachments(`${text} ${upload}`), {
+            text,
+            attachments: [
+                toMessageAttachment(upload),
+            ],
+        });
+    });
+
     it('keeps the line breaks and upload paths inside the message text', () => {
         const upload = `${uploadsDir}/1763500000000-a12345678901234567890123-a.png`;
         const text = `\n${upload}\n\nKeep this line.\n`;

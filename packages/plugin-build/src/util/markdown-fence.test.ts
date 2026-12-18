@@ -1,6 +1,6 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {splitTrailingFences} from './markdown-fence.js';
+import {mapOutsideCodeBlocks, splitTrailingFences} from './markdown-fence.js';
 
 describe(splitTrailingFences.name, () => {
     it('moves a fence that ends a line of text onto its own line', () => {
@@ -25,6 +25,14 @@ describe(splitTrailingFences.name, () => {
         assert.strictEquals(
             splitTrailingFences('Keep this ```\n```js\nfirst\n```\nThen this ~~~\nsecond\n~~~~'),
             'Keep this ```\n```js\nfirst\n```\nThen this\n~~~\nsecond\n~~~~',
+        );
+    });
+    it('handles tilde fences in a message with no backticks', () => {
+        assert.strictEquals(
+            mapOutsideCodeBlocks(splitTrailingFences('Example: ~~~\ncode\n~~~\nafter'), (part) => {
+                return part.toUpperCase();
+            }),
+            'EXAMPLE:\n~~~\ncode\n~~~\nAFTER',
         );
     });
     it('leaves text inside an existing code block alone', () => {

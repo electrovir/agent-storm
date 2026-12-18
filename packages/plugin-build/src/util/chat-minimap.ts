@@ -24,6 +24,25 @@ function clipMinimapPreview(text: string) {
     return text.trim().slice(0, maxPreviewSourceLength);
 }
 
+/**
+ * Sets the last turn's reply preview from `text`. Returns `turns` itself, not a copy, when `text`
+ * is blank or is already the preview.
+ */
+export function updateLastMinimapReply({
+    turns,
+    text,
+}: Readonly<{turns: ReadonlyArray<Readonly<MinimapTurn>>; text: string}>) {
+    const lastTurn = turns.at(-1);
+    const replyText = lastTurn && clipMinimapPreview(text);
+    /** A blank reply leaves the last non-empty reply in the preview. */
+    return lastTurn && replyText && lastTurn.replyText !== replyText
+        ? turns.with(-1, {
+              ...lastTurn,
+              replyText,
+          })
+        : turns;
+}
+
 /** A minimap entry for each user message in `items`, in timeline order. */
 export function buildMinimapTurns(items: ReadonlyArray<Readonly<ThreadItem>>) {
     const firstUserIndex = items.findIndex((item: Readonly<ThreadItem> | undefined) => {

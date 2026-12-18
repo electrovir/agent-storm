@@ -10,20 +10,20 @@ import {
 } from './claude-items.js';
 
 describe(describeClaudeToolUse.name, () => {
-    it('shows an edit as removed and added lines', () => {
+    it('shows removed and added lines with their original line endings and blank lines', () => {
         assert.deepEquals(
             describeClaudeToolUse({
                 name: 'Edit',
                 input: {
                     file_path: '/repo/a.ts',
-                    old_string: 'one\ntwo',
-                    new_string: 'three',
+                    old_string: 'one\r\ntwo\r\n',
+                    new_string: 'three\n\nfour\n',
                 },
             }),
             {
                 kind: ThreadItemKind.FileChange,
                 title: '/repo/a.ts',
-                text: '-one\n-two\n+three',
+                text: '-one\r\n-two\r\n-\n+three\n+\n+four\n+',
             },
         );
     });
@@ -61,6 +61,15 @@ describe(readClaudeToolResultText.name, () => {
                 },
                 {
                     type: 'image',
+                },
+                'invalid block',
+                {
+                    type: 'text',
+                    text: 123,
+                },
+                {
+                    type: 'text',
+                    text: '',
                 },
                 {
                     type: 'text',

@@ -105,6 +105,7 @@ describe(classifyClaudeCommands.name, () => {
         repoSkills: [
             'shared',
             'deploy',
+            'shared',
         ],
         repoCommands: [],
         personalSkills: [
@@ -175,9 +176,6 @@ describe(classifyClaudeCommands.name, () => {
                         description: 'Repo copy. (project)',
                         argumentHint: '<target>',
                     },
-                ],
-                hiddenRepoSkillNames: [
-                    'shared',
                 ],
                 origins,
             }).map((command) => {

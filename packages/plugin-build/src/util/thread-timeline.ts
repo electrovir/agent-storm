@@ -1,7 +1,7 @@
 import {type FolderInfo} from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {getOrSetFromMap, typedObjectFromEntries, type SelectFrom} from '@augment-vir/common';
-import {ThreadItemKind, type Thread, type ThreadItem} from '../build-api.js';
+import {ThreadItemKind, ThreadItemStatus, type Thread, type ThreadItem} from '../build-api.js';
 
 /** A checkout the sidebar lists threads under. */
 export type ThreadRepo = Readonly<{
@@ -39,7 +39,11 @@ export function findWorktreeBranch({
 
 /** The last segment of `path`, for a repo the app's folder list doesn't name. */
 export function findPathName(path: string) {
-    return path.split('/').findLast(Boolean) || path;
+    let end = path.length;
+    while (end > 0 && path.charAt(end - 1) === '/') {
+        end--;
+    }
+    return end ? path.slice(path.lastIndexOf('/', end - 1) + 1, end) : path;
 }
 
 const listedPathsByRepos = new WeakMap<
@@ -173,6 +177,20 @@ export function upsertItems({
     return mergedItems;
 }
 
+const deltaItemIndexes = new WeakMap<ReadonlyArray<Readonly<ThreadItem>>, number>();
+
+function findDeltaItemIndex(items: ReadonlyArray<Readonly<ThreadItem>>, itemId: string) {
+    const lastIndex = items.length - 1;
+    if (items[lastIndex]?.id === itemId) {
+        return lastIndex;
+    }
+    const previousIndex = deltaItemIndexes.get(items);
+    if (previousIndex != undefined && items[previousIndex]?.id === itemId) {
+        return previousIndex;
+    }
+    return items.findLastIndex((item) => item.id === itemId);
+}
+
 /** Appends a streamed `delta` to the matching item's text. An unknown item id changes nothing. */
 export function applyItemDelta(
     items: ReadonlyArray<Readonly<ThreadItem>>,
@@ -184,7 +202,7 @@ export function applyItemDelta(
         delta: string;
     }>,
 ) {
-    const itemIndex = items.findLastIndex((item) => item.id === itemId);
+    const itemIndex = findDeltaItemIndex(items, itemId);
     if (itemIndex < 0) {
         return {
             items,
@@ -196,6 +214,9 @@ export function applyItemDelta(
         ...item,
         text: item.text + delta,
     });
+    if (itemIndex < items.length - 1) {
+        deltaItemIndexes.set(nextItems, itemIndex);
+    }
     const timings = turnTimingsByItems.get(items);
     if (timings) {
         turnTimingsByItems.set(nextItems, timings);
@@ -250,6 +271,10 @@ export type TimelineEntry = Readonly<{
  * at the same first item is unchanged.
  */
 const entriesByFirstItem = new WeakMap<Readonly<ThreadItem>, TimelineEntry>();
+/** The caches below are only valid for the exact `items` array they were computed from. */
+const imagePathsByEntryItems = new WeakMap<TimelineEntry['items'], ThreadItem['imagePaths']>();
+const workSummariesByItems = new WeakMap<TimelineEntry['items'], string>();
+const liveItemIndexesByEntryItems = new WeakMap<TimelineEntry['items'], number>();
 const timelineLayoutsByItems = new WeakMap<
     ReadonlyArray<Readonly<ThreadItem>>,
     {
@@ -258,6 +283,21 @@ const timelineLayoutsByItems = new WeakMap<
         changedItemIndex: number | undefined;
     }
 >();
+
+/** The image paths of every item in a timeline entry, as one array that is reused per `items` array. */
+export function readTimelineImagePaths(items: TimelineEntry['items']) {
+    return getOrSetFromMap(imagePathsByEntryItems, items, () => {
+        return items.flatMap(({imagePaths}) => imagePaths);
+    });
+}
+
+/** The last in-progress item of a timeline entry, or `undefined` when none is in progress. */
+export function findLastLiveTimelineItem(items: TimelineEntry['items']) {
+    const itemIndex = getOrSetFromMap(liveItemIndexesByEntryItems, items, () => {
+        return items.findLastIndex(({status}) => status === ThreadItemStatus.InProgress);
+    });
+    return itemIndex < 0 ? undefined : items[itemIndex];
+}
 
 function findTimelineRowIndex(rowStarts: ReadonlyArray<number>, itemIndex: number) {
     let last = rowStarts.length - 1;
@@ -292,6 +332,20 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
             ...oldEntry,
             items: items.slice(rowStart, rowStart + oldEntry.items.length),
         };
+        if (oldEntry.kind === TimelineEntryKind.Work) {
+            const imagePaths = imagePathsByEntryItems.get(oldEntry.items);
+            if (imagePaths) {
+                imagePathsByEntryItems.set(entry.items, imagePaths);
+            }
+            const summary = workSummariesByItems.get(oldEntry.items);
+            if (summary != undefined) {
+                workSummariesByItems.set(entry.items, summary);
+            }
+        }
+        const liveItemIndex = liveItemIndexesByEntryItems.get(oldEntry.items);
+        if (liveItemIndex != undefined) {
+            liveItemIndexesByEntryItems.set(entry.items, liveItemIndex);
+        }
         const timeline = layout.timeline.with(rowIndex, entry);
         entriesByFirstItem.set(assertWrap.isDefined(items[rowStart]), entry);
         timelineLayoutsByItems.set(items, {
@@ -475,6 +529,10 @@ export function summarizeWork(items: ReadonlyArray<Readonly<ThreadItem>>) {
         const item = items[0];
         return item ? workSummaries[item.kind]?.(1) || '' : '';
     }
+    const cachedSummary = workSummariesByItems.get(items);
+    if (cachedSummary != undefined) {
+        return cachedSummary;
+    }
     /** Counting per kind avoids `groupArrayBy` allocating an items array for every kind. */
     const counts = new Map<ThreadItemKind, number>();
     items.forEach(({kind}) => {
@@ -494,5 +552,7 @@ export function summarizeWork(items: ReadonlyArray<Readonly<ThreadItem>>) {
         }
     });
     const shown = summaries.join(', ');
-    return additionalKinds ? `${shown} +${additionalKinds} more` : shown;
+    const summary = additionalKinds ? `${shown} +${additionalKinds} more` : shown;
+    workSummariesByItems.set(items, summary);
+    return summary;
 }

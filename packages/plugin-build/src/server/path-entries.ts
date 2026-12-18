@@ -1,9 +1,9 @@
-import {wrapInTry} from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
 import {hasErrorCode} from 'agent-storm-util';
 import {readdir, stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
+import {type ComposerPathEntry} from '../build-api.js';
 
 /** Errors that mean the typed folder doesn't exist or isn't readable, which the menu shows as empty. */
 const unreadableFolderCodes = [
@@ -53,20 +53,21 @@ export async function readPathEntries({
         });
         return await Promise.all(
             entries.map(async (entry) => {
-                return {
+                const listedEntry: ComposerPathEntry = {
                     name: entry.name,
-                    isFolder:
-                        entry.isDirectory() ||
-                        (entry.isSymbolicLink() &&
-                            (await wrapInTry(
-                                async () => {
-                                    return (await stat(join(folderPath, entry.name))).isDirectory();
-                                },
-                                {
-                                    fallbackValue: false,
-                                },
-                            ))),
+                    isFolder: entry.isDirectory(),
                 };
+                if (!entry.isSymbolicLink()) {
+                    return listedEntry;
+                }
+                try {
+                    return {
+                        ...listedEntry,
+                        isFolder: (await stat(join(folderPath, entry.name))).isDirectory(),
+                    };
+                } catch {
+                    return listedEntry;
+                }
             }),
         );
     } catch (error) {

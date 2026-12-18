@@ -76,14 +76,18 @@ function findMessageTextEnd(message: string) {
     /** Walks back from the end instead of splitting, so a large message isn't copied line by line. */
     let textEnd = message.length;
     while (textEnd > 0) {
-        const separator = Math.max(
-            message.lastIndexOf('\n', textEnd - 1),
-            message.lastIndexOf(' ', textEnd - 1),
-        );
-        if (!isUploadPath(message.slice(separator + 1, textEnd))) {
+        let start = textEnd;
+        while (start > 0) {
+            const character = message.charAt(start - 1);
+            if (character === '\n' || character === ' ') {
+                break;
+            }
+            start--;
+        }
+        if (message[start] !== '/' || !isUploadPath(message.slice(start, textEnd))) {
             break;
         }
-        textEnd = separator;
+        textEnd = start - 1;
     }
     return textEnd;
 }

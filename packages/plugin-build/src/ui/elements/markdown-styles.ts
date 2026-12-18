@@ -1,3 +1,4 @@
+import {getOrSetFromMap} from '@augment-vir/common';
 import {classMap, css, guard, html, nothing, unsafeHTML} from 'element-vir';
 import {micromark} from 'micromark';
 import {viraThemeByKeys} from 'vira';
@@ -15,6 +16,7 @@ function preserveLineBreaks(text: string) {
 }
 
 const unmarkedTagPattern = /^<(\/?)(?:a|code|pre)[\s>]/;
+const whitespaceOnlyPattern = /^\s+$/;
 
 /**
  * Wraps words matching a mark's text, outside links and code. Each mark wraps one word, in order,
@@ -28,74 +30,96 @@ function markWords({
     marks: ReadonlyArray<Readonly<ChatMarkdownMark>>;
 }>) {
     /** Marks are consumed as they match, so scanning stops once none are left. */
-    let remainingMarks = marks;
+    const marksByText = new Map<string, Set<Readonly<ChatMarkdownMark>>>();
+    marks.forEach((mark) => {
+        getOrSetFromMap(marksByText, mark.text, () => new Set()).add(mark);
+    });
+    const hasWhitespaceMarks = marks.some(({text}) => whitespaceOnlyPattern.test(text));
+    const whitespace = /\s+/g;
     let unmarkedDepth = 0;
 
     function markWord(word: string) {
-        const mark = remainingMarks.find((entry) => entry.text === word);
-        if (!mark) {
+        const wordMarks = marksByText.get(word);
+        const mark = wordMarks?.values().next().value;
+        if (!wordMarks || !mark) {
             return word;
         }
-        remainingMarks = remainingMarks.filter((entry) => entry !== mark);
+        wordMarks.delete(mark);
+        if (!wordMarks.size) {
+            marksByText.delete(word);
+        }
         return `<mark style="background-color: ${mark.color}; box-shadow: 0 0 0 2px ${mark.color};">${word}</mark>`;
     }
 
-    return markupHtml
-        .split(/(<[^<>]*>)/)
-        .map((part, index) => {
-            if (!remainingMarks.length) {
-                return part;
-            } else if (index % 2) {
-                const unmarkedTag = unmarkedTagPattern.exec(part);
-                if (unmarkedTag) {
-                    unmarkedDepth += unmarkedTag[1] ? -1 : 1;
-                }
-                return part;
-            } else if (unmarkedDepth) {
-                return part;
-            } else {
-                const whitespace = /\s+/g;
-                let marked = '';
-                let offset = 0;
-                while (remainingMarks.length) {
-                    const gap = whitespace.exec(part);
-                    if (!gap) {
-                        return marked + markWord(part.slice(offset));
-                    }
-                    marked += markWord(part.slice(offset, gap.index)) + markWord(gap[0]);
-                    offset = whitespace.lastIndex;
-                }
-                return marked + part.slice(offset);
+    function markText(part: string) {
+        if (unmarkedDepth) {
+            return part;
+        }
+        whitespace.lastIndex = 0;
+        let marked = '';
+        let offset = 0;
+        while (marksByText.size) {
+            const gap = whitespace.exec(part);
+            if (!gap) {
+                return marked + markWord(part.slice(offset));
             }
-        })
-        .join('');
+            marked +=
+                markWord(part.slice(offset, gap.index)) +
+                (hasWhitespaceMarks ? markWord(gap[0]) : gap[0]);
+            offset = whitespace.lastIndex;
+        }
+        return marked + part.slice(offset);
+    }
+
+    let markedHtml = '';
+    let offset = 0;
+    for (const tag of markupHtml.matchAll(/<[^<>]*>/g)) {
+        markedHtml += markText(markupHtml.slice(offset, tag.index)) + tag[0];
+        offset = tag.index + tag[0].length;
+        if (!marksByText.size) {
+            return markedHtml + markupHtml.slice(offset);
+        }
+        const unmarkedTag = unmarkedTagPattern.exec(tag[0]);
+        if (unmarkedTag) {
+            unmarkedDepth += unmarkedTag[1] ? -1 : 1;
+        }
+    }
+    return markedHtml + markText(markupHtml.slice(offset));
 }
 
 function wrapCodeBlocks(markupHtml: string) {
     return markupHtml.replaceAll(codeBlockPattern, (_match, language = 'text', code) => {
-        return [
-            `<div class="chat-markdown-codeblock" data-language="${language}">`,
-            `<div class="chat-markdown-codeblock-header"><span>${language}</span><${VirAiChatCodeCopy.tagName}></${VirAiChatCodeCopy.tagName}></div>`,
-            `<pre><code>${code}</code></pre>`,
-            '</div>',
-        ].join('');
+        return (
+            `<div class="chat-markdown-codeblock" data-language="${language}">` +
+            `<div class="chat-markdown-codeblock-header"><span>${language}</span>` +
+            `<${VirAiChatCodeCopy.tagName}></${VirAiChatCodeCopy.tagName}></div>` +
+            `<pre><code>${code}</code></pre></div>`
+        );
     });
 }
 
 /** An image Micromark rendered whose source is an absolute file path, not a URL. */
 const localImagePattern = /<img src="(\/(?!\/)[^"]*)" alt="([^"]*)"(?: title="[^"]*")? \/>/g;
+const imagePathEscapePattern = /[&"<]/g;
+const imagePathEscapes: Readonly<Record<string, string>> = {
+    '&': '&amp;',
+    '"': '&quot;',
+    '<': '&lt;',
+};
 
 function toLocalImageTag({path, altHtml}: Readonly<{path: string; altHtml: string}>) {
-    const pathAttribute = path
-        .replaceAll('&', '&amp;')
-        .replaceAll('"', '&quot;')
-        .replaceAll('<', '&lt;');
+    const pathAttribute = path.replace(imagePathEscapePattern, (character) => {
+        return imagePathEscapes[character] || character;
+    });
     return `<${VirAiChatLocalImage.tagName} path="${pathAttribute}" alt="${altHtml}"></${VirAiChatLocalImage.tagName}>`;
 }
 
 /** Micromark percent-encodes a source and escapes it for HTML, so the file path is undone from both. */
 function decodeImageSource(source: string) {
     const unescaped = source.replaceAll('&amp;', '&');
+    if (!unescaped.includes('%')) {
+        return unescaped;
+    }
     try {
         return decodeURIComponent(unescaped);
     } catch {
@@ -105,6 +129,9 @@ function decodeImageSource(source: string) {
 
 /** Swaps each image of a local file for a `VirAiChatLocalImage`, which reads it through the server. */
 function replaceLocalImages(markupHtml: string) {
+    if (!markupHtml.includes('<img src="/')) {
+        return markupHtml;
+    }
     return markupHtml.replaceAll(localImagePattern, (_match, source: string, altHtml: string) => {
         return toLocalImageTag({
             path: decodeImageSource(source),
@@ -365,11 +392,15 @@ export function renderChatMarkdown({
     marks?: ReadonlyArray<Readonly<ChatMarkdownMark>> | undefined;
 }>) {
     function renderMarkdownContent() {
-        const quotedText = endBlockQuotesAtUnquotedLines(
-            hasLineBreaks ? splitTrailingFences(text) : text,
-        );
+        const hasLineFeed = text.includes('\n');
+        const quotedText = hasLineFeed
+            ? endBlockQuotesAtUnquotedLines(hasLineBreaks ? splitTrailingFences(text) : text)
+            : text;
         const renderedHtml = wrapCodeBlocks(
-            micromark(hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText, markdownOptions),
+            micromark(
+                hasLineFeed && hasLineBreaks ? preserveLineBreaks(quotedText) : quotedText,
+                markdownOptions,
+            ),
         );
         const markupHtml = hasLocalImages ? replaceLocalImages(renderedHtml) : renderedHtml;
         return unsafeHTML(

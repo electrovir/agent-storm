@@ -5,7 +5,7 @@ import {
     buildMarkdownDocument,
     buildTableDocument,
     decodeBase64Text,
-    parseTable,
+    parseTableRows,
 } from './viewer-document.js';
 
 describe(buildMarkdownDocument.name, () => {
@@ -37,13 +37,15 @@ describe(buildMarkdownDocument.name, () => {
     });
 });
 
-describe(parseTable.name, () => {
+describe(parseTableRows.name, () => {
     it('handles quoted commas, line breaks, and doubled quotes', () => {
         assert.deepEquals(
-            parseTable({
-                text: '﻿a,b\r\n"x, y","say ""hi"""\r\n"two\nlines",\r\n',
-                fileType: ViewerFileType.Csv,
-            }),
+            Array.from(
+                parseTableRows({
+                    text: '﻿a,b\r\n"x, y","say ""hi"""\r\n"two\nlines",\r\n',
+                    fileType: ViewerFileType.Csv,
+                }),
+            ),
             [
                 [
                     'a',
@@ -63,10 +65,12 @@ describe(parseTable.name, () => {
 
     it('keeps a stray quote as text and drops blank lines', () => {
         assert.deepEquals(
-            parseTable({
-                text: 'ab"c,d\n\ne',
-                fileType: ViewerFileType.Csv,
-            }),
+            Array.from(
+                parseTableRows({
+                    text: 'ab"c,d\n\ne',
+                    fileType: ViewerFileType.Csv,
+                }),
+            ),
             [
                 [
                     'ab"c',
@@ -81,10 +85,12 @@ describe(parseTable.name, () => {
 
     it('splits TSV on tabs, leaving commas in cells', () => {
         assert.deepEquals(
-            parseTable({
-                text: 'a\tb, c\n"x\ty"\t1\n',
-                fileType: ViewerFileType.Tsv,
-            }),
+            Array.from(
+                parseTableRows({
+                    text: 'a\tb, c\n"x\ty"\t1\n',
+                    fileType: ViewerFileType.Tsv,
+                }),
+            ),
             [
                 [
                     'a',
