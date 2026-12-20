@@ -7,15 +7,17 @@ import {
 import {defineAppElement, VirSidebarSearch} from '@agent-storm/core/frontend';
 import {
     changeBadgeColors,
-    changeBadges,
+    fileRowBadges,
     fileRowStyles,
 } from '@agent-storm/plugin-diff/src/ui/elements/diff-file-row.js';
 import {toFileIconUrl} from '@agent-storm/plugin-diff/src/util/file-icon.js';
+import {check} from '@augment-vir/assert';
 import {extractErrorMessage, wait} from '@augment-vir/common';
 import {
     asyncProp,
     css,
     defineElementEvent,
+    guard,
     html,
     listen,
     nothing,
@@ -39,6 +41,31 @@ const expandedIcon = createSizedIcon(LucideChevronDownIcon, 14);
 const collapsedIcon = createSizedIcon(LucideChevronRightIcon, 14);
 const folderIcon = createSizedIcon(LucideFolderIcon, 16);
 const openFolderIcon = createSizedIcon(LucideFolderOpenIcon, 16);
+
+const rowsByTree = new WeakMap<
+    Readonly<FileTree>,
+    Readonly<{
+        expandedPaths: ReadonlyArray<string>;
+        rows: ReadonlyArray<FileTreeRow>;
+    }>
+>();
+
+function readTreeRows(params: Parameters<typeof buildFileTreeRows>[0]) {
+    const cached = rowsByTree.get(params.tree);
+    if (
+        cached &&
+        (cached.expandedPaths === params.expandedPaths ||
+            check.deepEquals(cached.expandedPaths, params.expandedPaths))
+    ) {
+        return cached.rows;
+    }
+    const rows = buildFileTreeRows(params);
+    rowsByTree.set(params.tree, {
+        expandedPaths: params.expandedPaths,
+        rows,
+    });
+    return rows;
+}
 
 /**
  * A folder's file tree, like VS Code's explorer: folders expand in place, git changes color the
@@ -196,7 +223,7 @@ export const VirFilesTree = defineAppElement<{
             );
         }
 
-        function renderTreeRow(row: FileTreeRow) {
+        function renderTreeRow(row: FileTreeRow, isSelected: boolean) {
             const indent = css`
                 padding-left: ${8 + row.depth * 12}px;
             `;
@@ -243,7 +270,7 @@ export const VirFilesTree = defineAppElement<{
                     type="button"
                     class="row"
                     style=${fileIndent}
-                    ?data-selected=${row.path === inputs.openPath}
+                    ?data-selected=${isSelected}
                     ?data-ignored=${row.isIgnored}
                     ${listen('click', () => {
                         openFile(row.path);
@@ -260,16 +287,29 @@ export const VirFilesTree = defineAppElement<{
                     >
                         ${row.name}
                     </span>
-                    ${row.change
+                    ${row.change ? fileRowBadges[row.change] : nothing}
+                </button>
+            `;
+        }
+
+        function renderSearchRow(path: string, isSelected: boolean) {
+            const pathParts = splitFilePath(path);
+            return html`
+                <button
+                    type="button"
+                    class="row"
+                    data-sidebar-search-result
+                    ?data-selected=${isSelected}
+                    ${tooltip(path)}
+                    ${listen('click', () => {
+                        openFile(path);
+                    })}
+                >
+                    <img class="file-icon" src=${toFileIconUrl(path)} alt="" />
+                    <span class="file-basename">${pathParts.name}</span>
+                    ${pathParts.folder
                         ? html`
-                              <span
-                                  class="badge"
-                                  style=${css`
-                                      color: ${changeBadgeColors[row.change]};
-                                  `}
-                              >
-                                  ${changeBadges[row.change]}
-                              </span>
+                              <span class="result-folder">${pathParts.folder}</span>
                           `
                         : nothing}
                 </button>
@@ -288,27 +328,14 @@ export const VirFilesTree = defineAppElement<{
             } else if (results.paths.length) {
                 return html`
                     ${results.paths.map((path) => {
-                        const pathParts = splitFilePath(path);
-                        return html`
-                            <button
-                                type="button"
-                                class="row"
-                                data-sidebar-search-result
-                                ?data-selected=${path === inputs.openPath}
-                                ${tooltip(path)}
-                                ${listen('click', () => {
-                                    openFile(path);
-                                })}
-                            >
-                                <img class="file-icon" src=${toFileIconUrl(path)} alt="" />
-                                <span class="file-basename">${pathParts.name}</span>
-                                ${pathParts.folder
-                                    ? html`
-                                          <span class="result-folder">${pathParts.folder}</span>
-                                      `
-                                    : nothing}
-                            </button>
-                        `;
+                        const isSelected = path === inputs.openPath;
+                        return guard(
+                            [
+                                path,
+                                isSelected,
+                            ],
+                            () => renderSearchRow(path, isSelected),
+                        );
                     })}
                     ${results.isTruncated
                         ? html`
@@ -339,12 +366,21 @@ export const VirFilesTree = defineAppElement<{
                     <div class="message">This folder no longer exists.</div>
                 `;
             }
-            const rows = buildFileTreeRows({
+            const rows = readTreeRows({
                 tree: inputs.tree,
                 expandedPaths: inputs.expandedPaths,
             });
             return rows.length
-                ? rows.map(renderTreeRow)
+                ? rows.map((row) => {
+                      const isSelected = !row.isFolder && row.path === inputs.openPath;
+                      return guard(
+                          [
+                              row,
+                              isSelected,
+                          ],
+                          () => renderTreeRow(row, isSelected),
+                      );
+                  })
                 : html`
                       <div class="message">This folder is empty.</div>
                   `;

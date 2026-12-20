@@ -21,7 +21,7 @@ describe(toVisibleFolderPaths.name, () => {
 });
 
 describe(buildFileTreeRows.name, () => {
-    it('nests expanded folders and marks changes', () => {
+    it('nests expanded folders and shows the last change for each file', () => {
         assert.deepEquals(
             buildFileTreeRows({
                 tree: {
@@ -60,6 +60,10 @@ describe(buildFileTreeRows.name, () => {
                         },
                     ],
                     changes: [
+                        {
+                            path: 'src/b.ts',
+                            change: GitFileChange.Added,
+                        },
                         {
                             path: 'src/b.ts',
                             change: GitFileChange.Modified,
