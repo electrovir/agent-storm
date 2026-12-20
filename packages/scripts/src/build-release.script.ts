@@ -129,6 +129,40 @@ await build({
         [releaseBuildGlobalName]: JSON.stringify(releaseBuild),
     },
     logLevel: 'warning',
+    plugins: [
+        {
+            /**
+             * `forge-adapter` declares `"sideEffects": false`, so esbuild drops the call that
+             * initializes its lazily wrapped module and the server reads `ForgeType.Github` from
+             * `undefined` at startup. Only this package keeps its side effects: ignoring every
+             * package's annotations breaks the bundling of others.
+             */
+            name: 'keep-forge-adapter-side-effects',
+            setup(pluginBuild) {
+                pluginBuild.onResolve(
+                    {
+                        filter: /^forge-adapter$/,
+                    },
+                    async (args) => {
+                        /** Marks the nested resolve below, so it isn't handled here again. */
+                        if (args.pluginData === 'keep-forge-adapter-side-effects') {
+                            return undefined;
+                        }
+                        const resolved = await pluginBuild.resolve(args.path, {
+                            kind: args.kind,
+                            importer: args.importer,
+                            resolveDir: args.resolveDir,
+                            pluginData: 'keep-forge-adapter-side-effects',
+                        });
+                        return {
+                            ...resolved,
+                            sideEffects: true,
+                        };
+                    },
+                );
+            },
+        },
+    ],
     entryPoints: [
         resolve(serverSourceDir, 'index.ts'),
         resolve(serverSourceDir, 'launcher', 'launcher.ts'),
@@ -140,8 +174,11 @@ await build({
     entryNames: '[name]',
     outdir: serverOutDir,
     banner: {
-        /** Bundled CommonJS dependencies `require` Node's built-ins, which ES modules lack. */
-        js: "import {createRequire} from 'node:module'; const require = createRequire(import.meta.url);",
+        /**
+         * Bundled CommonJS dependencies `require` Node's built-ins, which ES modules lack. The
+         * import is renamed because bundled server modules import `createRequire` themselves.
+         */
+        js: "import {createRequire as createBannerRequire} from 'node:module'; const require = createBannerRequire(import.meta.url);",
     },
 });
 if (
