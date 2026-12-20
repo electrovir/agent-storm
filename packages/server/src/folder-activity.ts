@@ -113,10 +113,11 @@ function parseTimestamps(value: unknown): Timestamps {
 }
 
 function parseActivity(value: unknown): Activity {
+    if (!checkValidShape(value, unknownObjectShape)) {
+        return createEmptyActivity();
+    }
     return mapEnumToObject(ActivityKind, (kind) => {
-        return parseTimestamps(
-            checkValidShape(value, unknownObjectShape) ? value[kind] : undefined,
-        );
+        return parseTimestamps(value[kind]);
     });
 }
 
@@ -314,7 +315,7 @@ export function recordActivity({
     const activity = user
         ? storeState.store.byUser[user.id] || createEmptyActivity()
         : storeState.store.unowned;
-    const normalizedPath = normalizePath(path);
+    const normalizedPath = Object.hasOwn(activity[kind], path) ? path : normalizePath(path);
     const recordedAt = Date.now();
     if (activity[kind][normalizedPath] !== recordedAt) {
         const updated: Activity = {
@@ -466,28 +467,29 @@ export function addRepoActivity({
         ? createActivityTimestampLookup(visibleActivity, ActivityKind.Hidden)
         : undefined;
     return repos.map((repo) => {
+        const path = repo.path;
         const shouldNormalize =
-            !!readInteractionTimestamp && canonicalActivityPaths.get(repo) !== repo.path;
-        const activityPath = shouldNormalize ? normalizePath(repo.path) : repo.path;
+            !!readInteractionTimestamp && canonicalActivityPaths.get(repo) !== path;
+        const activityPath = shouldNormalize ? normalizePath(path) : path;
         /**
          * Relative paths and home aliases can resolve differently if the process environment
          * changes.
          */
-        if (shouldNormalize && activityPath === repo.path) {
-            canonicalActivityPaths.set(repo, repo.path);
+        if (shouldNormalize && activityPath === path) {
+            canonicalActivityPaths.set(repo, path);
         }
         const lastInteractedAtMs = readInteractionTimestamp?.(activityPath) || undefined;
         const hiddenAtMs = readHiddenTimestamp?.(activityPath) || undefined;
         const previous = repoActivityRows.get(repo);
         if (
-            previous?.path === repo.path &&
+            previous?.path === path &&
             previous.lastInteractedAtMs === lastInteractedAtMs &&
             previous.hiddenAtMs === hiddenAtMs
         ) {
             return previous;
         }
         const row = Object.freeze({
-            path: repo.path,
+            path,
             lastInteractedAtMs,
             hiddenAtMs,
         });

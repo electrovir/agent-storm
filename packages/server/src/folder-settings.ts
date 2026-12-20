@@ -711,7 +711,8 @@ export async function readFoldersWithSettingsApproval<
 >(folders: ReadonlyArray<Readonly<Folder>>) {
     const now = Date.now();
     let readOptions: ReturnType<typeof createFolderSettingsBatchReaders> | undefined;
-    const flags = folders.map(({path}) => {
+    let pending: {indexes: number[]; reads: Promise<boolean>[]} | undefined;
+    const unapprovedSettingsByIndex = folders.map(({path}, index) => {
         const entry = folderSettingsCache.get(path);
         const cached = readCachedFolderSettings(entry, now);
         if (cached && check.isNotPromise(cached)) {
@@ -730,20 +731,31 @@ export async function readFoldersWithSettingsApproval<
         if (!check.isPromise(snapshot)) {
             return snapshot.hasUnapprovedSettings;
         }
-        const pending = approvalFlagsByPendingSettings.get(snapshot);
-        if (pending) {
-            return pending;
+        const existingRead = approvalFlagsByPendingSettings.get(snapshot);
+        const approvalRead =
+            existingRead || snapshot.then(({hasUnapprovedSettings}) => hasUnapprovedSettings);
+        if (!existingRead) {
+            approvalFlagsByPendingSettings.set(snapshot, approvalRead);
         }
-        const approvalFlag = snapshot.then(({hasUnapprovedSettings}) => hasUnapprovedSettings);
-        approvalFlagsByPendingSettings.set(snapshot, approvalFlag);
-        return approvalFlag;
+        pending ||= {
+            indexes: [],
+            reads: [],
+        };
+        pending.indexes.push(index);
+        pending.reads.push(approvalRead);
+        return false;
     });
-    /** Awaiting only when a folder needs a read keeps the usual all-cached poll free of promises. */
+    if (pending) {
+        const resolvedFlags = await Promise.all(pending.reads);
+        pending.indexes.forEach((folderIndex, pendingIndex) => {
+            unapprovedSettingsByIndex[folderIndex] = assertWrap.isDefined(
+                resolvedFlags[pendingIndex],
+            );
+        });
+    }
     return {
         folders,
-        unapprovedSettingsByIndex: flags.every(check.isNotPromise)
-            ? flags
-            : await Promise.all(flags.map((flag) => Promise.resolve(flag))),
+        unapprovedSettingsByIndex,
     };
 }
 

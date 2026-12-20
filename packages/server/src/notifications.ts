@@ -52,7 +52,7 @@ type NotificationSocket = Readonly<{
     send(message: NotificationMessage): void;
 }>;
 
-const pendingReplayMessages = new WeakMap<NotificationSocket, ReadonlyArray<NotificationMessage>>();
+const pendingReplayMessages = new WeakMap<NotificationSocket, NotificationMessage[]>();
 /** Dismissals a replay should skip while they are being saved. */
 const pendingDismissals = new Set<ReadonlySet<string>>();
 
@@ -110,16 +110,10 @@ export async function setNotificationSocket({
     user: Readonly<PublicUser>;
     windowState: Readonly<typeof notificationWindowStateShape.runtimeType>;
 }>) {
-    notificationState.sockets = new Map([
-        ...notificationState.sockets,
-        [
-            socket,
-            {
-                user,
-                windowState,
-            },
-        ],
-    ]);
+    notificationState.sockets = new Map(notificationState.sockets).set(socket, {
+        user,
+        windowState,
+    });
     if (windowState.isActive) {
         await updateAppState((state) => {
             return state.latestDeviceIds?.[user.id] === windowState.deviceId
@@ -138,10 +132,7 @@ export async function setNotificationSocket({
 function sendSocketMessage(socket: NotificationSocket, message: Readonly<NotificationMessage>) {
     const pending = pendingReplayMessages.get(socket);
     if (pending) {
-        pendingReplayMessages.set(socket, [
-            ...pending,
-            message,
-        ]);
+        pending.push(message);
     } else {
         socket.send(message);
     }
@@ -159,14 +150,15 @@ export async function sendSavedNotifications({
     try {
         const {notifications} = await loadAppStateSnapshot();
         const pending = pendingReplayMessages.get(socket);
-        if (!pending) {
+        if (!pending || !notifications?.length) {
             return;
         }
+        const pendingAtReplayStart = [...pending];
         const dismissals = [...pendingDismissals];
-        notifications?.forEach((notification) => {
+        notifications.forEach((notification) => {
             const hasPendingUpdate =
                 dismissals.some((ids) => ids.has(notification.id)) ||
-                pending.some((message) => {
+                pendingAtReplayStart.some((message) => {
                     return 'id' in message
                         ? message.id === notification.id ||
                               doNotificationRoutesMatch({
@@ -179,12 +171,15 @@ export async function sendSavedNotifications({
                 !hasPendingUpdate &&
                 isInAudience({
                     audience: notification.audience,
+                    repoPath: notification.repoPath,
+                    activity: notification.paths[0],
                     user,
                 })
             ) {
                 socket.send({
                     ...omitObjectKeys(notification, [
                         'audience',
+                        'repoPath',
                     ]),
                     paths: [...notification.paths],
                 });
@@ -234,26 +229,33 @@ export async function rescindNotifications({
     type,
     paths,
 }: Readonly<SelectFrom<NotifyParams, {type: true; paths: true}>>) {
-    await sendDismissedNotifications(
-        ((await loadAppStateSnapshot()).notifications || [])
-            .filter((notification) => {
-                return (
-                    notification.typeId === type.id &&
-                    doNotificationRoutesMatch({
-                        paths: notification.paths,
-                        otherPaths: paths,
-                    })
-                );
+    const {notifications} = await loadAppStateSnapshot();
+    if (!notifications) {
+        return;
+    }
+    let dismissedIds: string[] | undefined;
+    for (const notification of notifications) {
+        if (
+            notification.typeId === type.id &&
+            doNotificationRoutesMatch({
+                paths: notification.paths,
+                otherPaths: paths,
             })
-            .map((notification) => notification.id),
-    );
+        ) {
+            dismissedIds ||= [];
+            dismissedIds.push(notification.id);
+        }
+    }
+    if (dismissedIds) {
+        await sendDismissedNotifications(dismissedIds);
+    }
 }
 
 export function removeNotificationSocket(socket: NotificationSocket) {
     pendingReplayMessages.delete(socket);
-    notificationState.sockets = new Map(
-        [...notificationState.sockets].filter(([entry]) => entry !== socket),
-    );
+    const sockets = new Map(notificationState.sockets);
+    sockets.delete(socket);
+    notificationState.sockets = sockets;
 }
 
 /** Saves `subscription`, replacing an earlier one with the same endpoint. */
@@ -398,6 +400,8 @@ export async function sendNotification({
     audience,
 }: NotifyParams) {
     const settings = await loadSettings();
+    const folders = folder ? findOverrideFolders(folder) : [];
+    const repoPath = folders.at(-1);
     const openSockets = Array.from(notificationState.sockets).filter(
         ([
             socket,
@@ -407,6 +411,8 @@ export async function sendNotification({
                 socket.readyState === CommonWebSocketState.Open &&
                 isInAudience({
                     audience,
+                    activity: paths[0],
+                    repoPath,
                     user,
                 })
             );
@@ -429,7 +435,6 @@ export async function sendNotification({
     if (settings.muteNotifications || isRouteInView) {
         return;
     }
-    const folders = folder ? findOverrideFolders(folder) : [];
     const isEnabled = mapEnumToObject(NotificationDelivery, (delivery) => {
         return isNotificationEnabled({
             settings,
@@ -485,6 +490,7 @@ export async function sendNotification({
                           {
                               ...notification,
                               audience,
+                              repoPath,
                           },
                       ]
                     : retained,
@@ -509,6 +515,8 @@ export async function sendNotification({
                 !!owner &&
                 isInAudience({
                     audience,
+                    activity: paths[0],
+                    repoPath,
                     user: owner,
                 }) &&
                 (latestDeviceId == undefined || deviceId === latestDeviceId)

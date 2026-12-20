@@ -1,6 +1,6 @@
 import {PaneKind, PaneStatus, type FolderInfo, type PaneSessionStatus} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {getObjectTypedKeys, getOrSet, mapEnumToObject} from '@augment-vir/common';
+import {getObjectTypedKeys, mapEnumToObject, setOwnValue} from '@augment-vir/common';
 import {type AnyDuration} from 'date-vir';
 import {fetchPaneStatuses} from './daemon/daemon-client.js';
 import {type StatusEntry} from './daemon/protocol.js';
@@ -54,11 +54,21 @@ export function collectPaneStatuses(entries: ReadonlyArray<Readonly<StatusEntry>
         }
         /** Version-1 daemons report pane status without a session id. */
         if (sessionId) {
-            getOrSet(sessionStatuses, folder, () => []).push({
+            const session = {
                 kind,
                 sessionId,
                 status,
-            });
+            };
+            const sessions = Object.hasOwn(sessionStatuses, folder)
+                ? sessionStatuses[folder]
+                : undefined;
+            if (sessions) {
+                sessions.push(session);
+            } else {
+                setOwnValue(sessionStatuses, folder, [
+                    session,
+                ]);
+            }
         }
     });
     return {

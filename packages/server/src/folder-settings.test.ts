@@ -627,6 +627,11 @@ describe(readFoldersWithSettingsApproval.name, () => {
                 };
             });
             try {
+                await readFoldersWithSettingsApproval([
+                    {
+                        path: unrelated,
+                    },
+                ]);
                 const pending = await readFoldersWithSettingsApproval(folders);
                 const cached = await readFoldersWithSettingsApproval(folders);
                 assert.strictEquals(pending.folders, folders);

@@ -12,7 +12,6 @@ import {
     filterMap,
     getEnumValues,
     getObjectTypedEntries,
-    getOrSetFromMap,
     mapEnumToObject,
     mapObjectValues,
     omitObjectKeys,
@@ -73,15 +72,18 @@ const sessionIndexesByList = new WeakMap<
 >();
 
 function readStoredSessionIndex(sessions: ReadonlyArray<Readonly<SessionMeta>>) {
-    return getOrSetFromMap(sessionIndexesByList, sessions, () => {
-        const byId = new Map<SessionMeta['id'], Readonly<SessionMeta>>();
-        sessions.forEach((session) => {
-            if (!byId.has(session.id)) {
-                byId.set(session.id, session);
-            }
-        });
-        return byId;
+    const cached = sessionIndexesByList.get(sessions);
+    if (cached) {
+        return cached;
+    }
+    const byId = new Map<SessionMeta['id'], Readonly<SessionMeta>>();
+    sessions.forEach((session) => {
+        if (!byId.has(session.id)) {
+            byId.set(session.id, session);
+        }
     });
+    sessionIndexesByList.set(sessions, byId);
+    return byId;
 }
 
 function findStoredSession(
@@ -114,7 +116,9 @@ function findVisibleSession(
 function filterForRequestUser(sessions: Readonly<FolderSessions>): FolderSessions {
     const user = findRequestUser();
     return mapEnumToObject(PaneKind, (kind) => {
-        return sessions[kind].filter((session) => isVisibleToRequestUser(session, user));
+        return user
+            ? sessions[kind].filter((session) => isVisibleToRequestUser(session, user))
+            : sessions[kind].slice();
     });
 }
 

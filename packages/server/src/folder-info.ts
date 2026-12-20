@@ -1,8 +1,12 @@
 import {
+    canAccessFolder,
+    canAccessPane,
     folderInfoShape,
     ForgeType,
+    getMemberAccess,
     GitHubPollingDisableReason,
     PaneKind,
+    PaneStatus,
     PrStatus,
     WatchModeStatus,
     type FolderInfo,
@@ -488,17 +492,19 @@ function createFolderLayout(targets: ReadonlyArray<RefreshTarget>) {
     /** Created on the first alias, since most folders have none. */
     let normalizedPathsByAlias: Map<string, string> | undefined;
     targets.forEach((target) => {
-        const path = normalizePath(target.folder);
-        getOrSetFromMap(targetsByNormalizedPath, path, () => target);
-        if (path !== target.folder) {
-            normalizedPathsByAlias ||= new Map();
-            normalizedPathsByAlias.set(target.folder, path);
+        const {folder, parentRepoPath} = target;
+        const path = normalizePath(folder);
+        if (!targetsByNormalizedPath.has(path)) {
+            targetsByNormalizedPath.set(path, target);
         }
-        if (target.parentRepoPath) {
-            const repoPath = targetsByNormalizedPath.has(target.parentRepoPath)
-                ? target.parentRepoPath
-                : normalizedPathsByAlias?.get(target.parentRepoPath) ||
-                  normalizePath(target.parentRepoPath);
+        if (path !== folder) {
+            normalizedPathsByAlias ||= new Map();
+            normalizedPathsByAlias.set(folder, path);
+        }
+        if (parentRepoPath) {
+            const repoPath = targetsByNormalizedPath.has(parentRepoPath)
+                ? parentRepoPath
+                : normalizedPathsByAlias?.get(parentRepoPath) || normalizePath(parentRepoPath);
             const newest = newestWorktreesByRepo.get(repoPath);
             if (!newest || target.createdAtMs > newest.createdAtMs) {
                 newestWorktreesByRepo.set(repoPath, target);
@@ -553,19 +559,18 @@ async function enumerateTargets({
             if (!children?.length) {
                 return rootTarget;
             }
-            return [
-                rootTarget,
-                ...(await Promise.all(
-                    children.map(async (child): Promise<RefreshTarget> => {
-                        return {
-                            folder: child,
-                            parentRepoPath: path,
-                            createdAtMs: await getCreatedAtMs(child),
-                            isWorktreeRoot: false,
-                        };
-                    }),
-                )),
-            ];
+            const worktreeTargets = await Promise.all(
+                children.map(async (child): Promise<RefreshTarget> => {
+                    return {
+                        folder: child,
+                        parentRepoPath: path,
+                        createdAtMs: await getCreatedAtMs(child),
+                        isWorktreeRoot: false,
+                    };
+                }),
+            );
+            worktreeTargets.unshift(rootTarget);
+            return worktreeTargets;
         }),
     );
     return perRepo.flat();
@@ -683,15 +688,26 @@ const refreshState: {
 /** When each folder's git state was last read, which is what spaces out refreshes of idle folders. */
 const lastRefreshedAtMsByFolder = new Map<string, number>();
 
-function clearDerivedFolderViews() {
-    refreshState.serializedFolderCache = undefined;
-    refreshState.prStatusSnapshot = undefined;
-}
-
 function setCachedFolderInfo(path: string, info: Readonly<FolderInfo>) {
     const previous = cache.get(path);
     cache.set(path, info);
-    clearDerivedFolderViews();
+    refreshState.serializedFolderCache = undefined;
+    /**
+     * These are the fields `listFolderPrStatuses` reads, so adding a field there means adding it
+     * here.
+     */
+    if (
+        refreshState.prStatusSnapshot &&
+        (!previous ||
+            previous.path !== info.path ||
+            previous.branch !== info.branch ||
+            previous.prUrl !== info.prUrl ||
+            previous.prStatus !== info.prStatus ||
+            previous.prBaseBranch !== info.prBaseBranch ||
+            Object.hasOwn(previous, 'prBaseBranch') !== Object.hasOwn(info, 'prBaseBranch'))
+    ) {
+        refreshState.prStatusSnapshot = undefined;
+    }
     if (!previous) {
         refreshState.prunedCacheTargets = undefined;
     }
@@ -743,25 +759,33 @@ function findTargetByNormalizedPath(normalizedFolder: string) {
     return refreshState.layout.targetsByNormalizedPath.get(normalizedFolder);
 }
 
+function normalizeLayoutPath(path: string) {
+    return refreshState.layout.targetsByNormalizedPath.has(path) ? path : normalizePath(path);
+}
+
+function findFolderTarget(folder: string) {
+    return findTargetByNormalizedPath(folder) || findTargetByNormalizedPath(normalizePath(folder));
+}
+
 /**
  * The repo `folder` is a worktree of, per the last sweep. Undefined for a repo or an unknown
  * folder.
  */
 export function findParentRepoPath(folder: string) {
-    return findTargetByNormalizedPath(normalizePath(folder))?.parentRepoPath || undefined;
+    return findFolderTarget(folder)?.parentRepoPath || undefined;
 }
 
 export function findFolderRepoPath(folder: string) {
-    const normalizedFolder = normalizePath(folder);
+    const normalizedFolder = normalizeLayoutPath(folder);
     const target = findTargetByNormalizedPath(normalizedFolder);
     if (!target) {
         return undefined;
     }
-    return target.parentRepoPath ? normalizePath(target.parentRepoPath) : normalizedFolder;
+    return target.parentRepoPath ? normalizeLayoutPath(target.parentRepoPath) : normalizedFolder;
 }
 
 export function resolveCheckoutPath(folder: string) {
-    const normalizedFolder = normalizePath(folder);
+    const normalizedFolder = normalizeLayoutPath(folder);
     if (!findTargetByNormalizedPath(normalizedFolder)?.isWorktreeRoot) {
         return normalizedFolder;
     }
@@ -828,6 +852,16 @@ const placeholderBaseByTarget = new WeakMap<
     ReturnType<typeof createFolderInfoBase>
 >();
 
+function readFolderPlaceholder(target: RefreshTarget) {
+    const cached = placeholderBaseByTarget.get(target);
+    if (cached) {
+        return cached;
+    }
+    const placeholder = createFolderInfoBase(target);
+    placeholderBaseByTarget.set(target, placeholder);
+    return placeholder;
+}
+
 /**
  * Pane status changes (Busy ↔ Idle) need to surface within a frontend poll, not within the slow
  * git-driven sweep cycle. Overlay live statuses from the daemon (briefly cached in
@@ -839,24 +873,36 @@ export async function getCachedFolders(): Promise<FolderInfo[]> {
     if (!refreshState.layout.targets.length) {
         return [];
     }
-    const paneStatusLookup = await getPaneStatusLookup();
+    const access = getMemberAccess(findRequestUser());
+    const paneStatusLookup = canAccessPane({
+        access,
+        paneId: PaneKind.Shell,
+    })
+        ? await getPaneStatusLookup()
+        : undefined;
     const activityLookup = getActivityLookup({
         user: findRequestUser(),
         kind: ActivityKind.Folder,
         fallbackKind: ActivityKind.Repo,
         normalizedPaths: refreshState.layout.targetsByNormalizedPath,
     });
-    return refreshState.layout.targets.map((target) => {
+    const targets = access
+        ? refreshState.layout.targets.filter((target) => {
+              return canAccessFolder({
+                  access,
+                  repoPath: repoActivityKey(target),
+              });
+          })
+        : refreshState.layout.targets;
+    return targets.map((target) => {
         const path = target.folder;
-        const info = cache.get(path);
-        const base =
-            info ||
-            getOrSetFromMap(placeholderBaseByTarget, target, () => createFolderInfoBase(target));
+        const base = cache.get(path) || readFolderPlaceholder(target);
         return {
             ...base,
-            git: base.git,
-            panes: paneStatusLookup.readPanes(path),
-            sessionStatuses: paneStatusLookup.readSessions(path),
+            panes: paneStatusLookup?.readPanes(path) || {
+                [PaneKind.Shell]: PaneStatus.None,
+            },
+            sessionStatuses: paneStatusLookup?.readSessions(path) || [],
             /**
              * Overlaid like `sessionStatuses` rather than baked into the sweep's cache: a keystroke
              * has to move the sidebar's activity sort within a poll, not within a sweep. Each
@@ -1218,8 +1264,7 @@ function storeFolderInfo({info, requestId}: Readonly<Awaited<ReturnType<typeof b
 
 /** Rebuilds a known folder from Git, cached PRs, and the pane statuses already shown. */
 async function refreshCachedFolderInfo(folder: string) {
-    const target =
-        findTargetByNormalizedPath(folder) || findTargetByNormalizedPath(normalizePath(folder));
+    const target = findFolderTarget(folder);
     const previous = target && cache.get(target.folder);
     if (!target || !previous) {
         return;
@@ -1628,7 +1673,8 @@ function pruneAndPersistFolderCache() {
                 return;
             }
             cache.delete(path);
-            clearDerivedFolderViews();
+            refreshState.serializedFolderCache = undefined;
+            refreshState.prStatusSnapshot = undefined;
             refreshState.cachedPathsByBranch = undefined;
             publishedFolderInfoRequestIdByPath.delete(path);
             lastRefreshedAtMsByFolder.delete(path);

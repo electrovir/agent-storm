@@ -1,9 +1,10 @@
-import {type PrStatus} from '@agent-storm/common';
+import {PrStatus} from '@agent-storm/common';
 import {type PluginFolderHooks} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
     ensureError,
     getObjectTypedValues,
+    mapEnumToObject,
     mapObjectValuesSync,
     omitObjectKeys,
 } from '@augment-vir/common';
@@ -52,6 +53,13 @@ export function setPluginFolderHooks({
     });
 }
 
+/** Each promise sits in an object because `mapEnumToObject` would await a table of bare promises. */
+const initialPrStatuses = mapEnumToObject(PrStatus, (status) => {
+    return {
+        promise: Promise.resolve(status),
+    };
+});
+
 /** The branch's PR status after every running plugin's `overridePrStatus`, in turn. */
 export function applyPluginPrStatusOverrides({
     prStatus,
@@ -71,7 +79,7 @@ export function applyPluginPrStatusOverrides({
         if (!overridePrStatus) {
             return previousStatus;
         }
-        return (previousStatus || Promise.resolve(prStatus)).then((status) => {
+        return (previousStatus || initialPrStatuses[prStatus].promise).then((status) => {
             return overridePrStatus.call(hooks, {
                 ...branch,
                 prStatus: status,
@@ -81,8 +89,10 @@ export function applyPluginPrStatusOverrides({
     return statusRead || prStatus;
 }
 
+const idleFolderResult = Promise.resolve(false);
+
 /** Whether any running plugin's `isFolderBusy` is true for the folder. */
-export async function isFolderBusyInPlugins(folder: string) {
+export function isFolderBusyInPlugins(folder: string) {
     let isBusy = false;
     /**
      * Created on the first hook that answers asynchronously or throws, so a sync poll allocates
@@ -103,7 +113,10 @@ export async function isFolderBusyInPlugins(folder: string) {
             pendingChecks.push(Promise.reject(ensureError(error)));
         }
     }
-    return pendingChecks ? (await Promise.all(pendingChecks)).some(Boolean) || isBusy : isBusy;
+    if (pendingChecks) {
+        return Promise.all(pendingChecks).then((results) => results.some(Boolean) || isBusy);
+    }
+    return isBusy ? Promise.resolve(true) : idleFolderResult;
 }
 
 /** Turns the folder's watch mode on or off through the first running plugin that has it. */
