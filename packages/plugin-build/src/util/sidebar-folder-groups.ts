@@ -1,5 +1,6 @@
 import {SidebarGrouping, type Settings} from '@agent-storm/common';
-import {getOrSetFromMap} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {filterMap, getOrSetFromMap} from '@augment-vir/common';
 import {findPathName, type ThreadRepoGroup} from './thread-timeline.js';
 
 /** One of the groups "manual" sidebar grouping shows. */
@@ -38,6 +39,18 @@ function findParentPath(folderPath: string) {
     return parent.startsWith('/') ? parent : `/${parent}`;
 }
 
+const parentPathsByRepo = new WeakMap<ThreadRepoGroup['repo'], string>();
+
+function readParentPath(repo: ThreadRepoGroup['repo']) {
+    const cached = parentPathsByRepo.get(repo);
+    if (cached != undefined) {
+        return cached;
+    }
+    const parentPath = findParentPath(repo.path);
+    parentPathsByRepo.set(repo, parentPath);
+    return parentPath;
+}
+
 type FolderGroupingParams = Readonly<{
     folders: ReadonlyArray<ThreadRepoGroup>;
     /**
@@ -48,12 +61,9 @@ type FolderGroupingParams = Readonly<{
     manualGroups: ReadonlyArray<Readonly<ManualFolderGroup>> | undefined;
 }>;
 
-const parentIndexesByFolderList = new WeakMap<
+const parentCountsByFolderList = new WeakMap<
     FolderGroupingParams['allFolders'],
-    Readonly<{
-        parentsByPath: Map<string, string>;
-        countsByParent: ReadonlyMap<string, number>;
-    }>
+    ReadonlyMap<string, number>
 >();
 const manualGroupIndexesByList = new WeakMap<
     NonNullable<FolderGroupingParams['manualGroups']>,
@@ -73,35 +83,30 @@ const folderGroupers: Readonly<
         if (!folders.length) {
             return undefined;
         }
-        const {parentsByPath, countsByParent} = getOrSetFromMap(
-            parentIndexesByFolderList,
-            allFolders,
-            () => {
-                const parentsByPath = new Map<string, string>();
-                const countsByParent = new Map<string, number>();
-                allFolders.forEach(({repo}) => {
-                    const path = repo.path;
-                    const parentPath = getOrSetFromMap(parentsByPath, path, () => {
-                        return findParentPath(path);
-                    });
-                    countsByParent.set(parentPath, (countsByParent.get(parentPath) ?? 0) + 1);
-                });
-                return {
-                    parentsByPath,
-                    countsByParent,
-                };
-            },
-        );
+        const countsByParent = getOrSetFromMap(parentCountsByFolderList, allFolders, () => {
+            const counts = new Map<string, number>();
+            allFolders.forEach(({repo}) => {
+                const parentPath = readParentPath(repo);
+                counts.set(parentPath, (counts.get(parentPath) ?? 0) + 1);
+            });
+            return counts;
+        });
         const foldersByParent = new Map<string, ThreadRepoGroup[]>();
         const otherFolders: ThreadRepoGroup[] = [];
         folders.forEach((folder) => {
-            const path = folder.repo.path;
-            const parentPath = getOrSetFromMap(parentsByPath, path, () => findParentPath(path));
-            const groupFolders =
-                (countsByParent.get(parentPath) ?? 0) > 1
-                    ? getOrSetFromMap(foldersByParent, parentPath, () => [])
-                    : otherFolders;
-            groupFolders.push(folder);
+            const parentPath = readParentPath(folder.repo);
+            if ((countsByParent.get(parentPath) ?? 0) <= 1) {
+                otherFolders.push(folder);
+                return;
+            }
+            const groupFolders = foldersByParent.get(parentPath);
+            if (groupFolders) {
+                groupFolders.push(folder);
+            } else {
+                foldersByParent.set(parentPath, [
+                    folder,
+                ]);
+            }
         });
         return finishGroups({
             groups: Array.from(
@@ -226,32 +231,28 @@ export function moveFolderToGroup({
           }>
         | undefined;
 }>) {
-    const newGroupFolders = target && 'newGroup' in target ? target.newGroup.folders : [];
-    const withoutFolder = manualGroups.map((group) => {
-        return {
-            ...group,
-            folders: group.folders.filter((path) => {
-                return path !== folder && !newGroupFolders.includes(path);
-            }),
-        };
-    });
-    const moved = target
-        ? 'newGroup' in target
-            ? [
-                  ...withoutFolder,
-                  target.newGroup,
-              ]
-            : withoutFolder.map((group) => {
-                  return group.id === target.groupId
-                      ? {
-                            ...group,
-                            folders: [
-                                ...group.folders,
-                                folder,
-                            ],
-                        }
-                      : group;
-              })
-        : withoutFolder;
-    return moved.filter((group) => group.folders.length);
+    const newGroup = target && 'newGroup' in target ? target.newGroup : undefined;
+    const targetGroupId = target && !('newGroup' in target) ? target.groupId : undefined;
+    const moved = filterMap(
+        manualGroups,
+        (group) => {
+            const folders = group.folders.filter((path) => {
+                return path !== folder && !newGroup?.folders.includes(path);
+            });
+            if (targetGroupId != undefined && group.id === targetGroupId) {
+                folders.push(folder);
+            }
+            return folders.length
+                ? {
+                      ...group,
+                      folders,
+                  }
+                : undefined;
+        },
+        check.isDefined,
+    );
+    if (newGroup?.folders.length) {
+        moved.push(newGroup);
+    }
+    return moved;
 }

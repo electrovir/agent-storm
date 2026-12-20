@@ -61,6 +61,33 @@ describe(`${detectComposerMenuTrigger.name} commands and skills`, () => {
         );
     });
 
+    it('opens the skill menu once the caret is past a supplementary currency sign', () => {
+        const text = '\u{11fdd}review';
+        assert.deepEquals(
+            [
+                detectComposerMenuTrigger({
+                    text,
+                    cursor: 1,
+                }),
+                detectComposerMenuTrigger({
+                    text,
+                    cursor: 2,
+                }),
+            ],
+            [
+                undefined,
+                {
+                    trigger: {
+                        kind: ComposerCommandKind.Skill,
+                        query: '',
+                        rangeStart: 0,
+                        rangeEnd: 2,
+                    },
+                },
+            ],
+        );
+    });
+
     it('ignores paths and amounts', () => {
         assert.deepEquals(
             [

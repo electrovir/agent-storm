@@ -1,6 +1,6 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, wait} from '@augment-vir/common';
+import {extractErrorMessage, getObjectTypedKeys, wait} from '@augment-vir/common';
 import {css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -107,8 +107,15 @@ function readServerListSummary(servers: ReadonlyArray<Readonly<McpServer>> | und
     if (cached) {
         return cached;
     }
-    const connectedCount = servers.filter(({state}) => state === McpServerState.Connected).length;
-    const hasPendingServer = servers.some(({state}) => state === McpServerState.Pending);
+    let connectedCount = 0;
+    let hasPendingServer = false;
+    servers.forEach(({state}) => {
+        if (state === McpServerState.Connected) {
+            connectedCount++;
+        } else {
+            hasPendingServer ||= state === McpServerState.Pending;
+        }
+    });
     const summary = {
         triggerLabel:
             connectedCount < servers.length
@@ -118,6 +125,42 @@ function readServerListSummary(servers: ReadonlyArray<Readonly<McpServer>> | und
     };
     serverListSummaries.set(servers, summary);
     return summary;
+}
+
+const serverRowKeys = new WeakMap<Readonly<McpServer>, ReadonlyArray<keyof McpServer>>();
+
+function areServerRowsEqual({
+    previous,
+    next,
+}: Readonly<{
+    previous: Readonly<McpServer>;
+    next: Readonly<McpServer>;
+}>) {
+    if (previous === next) {
+        return true;
+    }
+    const cachedKeys = serverRowKeys.get(previous);
+    const previousKeys = cachedKeys || getObjectTypedKeys(previous);
+    if (!cachedKeys) {
+        serverRowKeys.set(previous, previousKeys);
+    }
+    const nextKeys = getObjectTypedKeys(next);
+    if (previousKeys.length !== nextKeys.length) {
+        return false;
+    }
+    let index = 0;
+    for (const key of nextKeys) {
+        /** A key in the same position skips the lookup, so a different key order still passes. */
+        if (key !== previousKeys[index++] && !Object.hasOwn(previous, key)) {
+            return false;
+        }
+        const previousValue = previous[key];
+        const nextValue = next[key];
+        if (!Object.is(previousValue, nextValue) && !check.deepEquals(previousValue, nextValue)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function reuseUnchangedServers({
@@ -133,7 +176,13 @@ function reuseUnchangedServers({
     let updated: Readonly<McpServer>[] | undefined;
     next.forEach((server, index) => {
         const previousServer = previous[index];
-        if (previousServer && check.deepEquals(previousServer, server)) {
+        if (
+            previousServer &&
+            areServerRowsEqual({
+                previous: previousServer,
+                next: server,
+            })
+        ) {
             updated?.push(previousServer);
         } else {
             updated ||= previous.slice(0, index);
@@ -365,7 +414,7 @@ export const VirAiChatMcp = defineAppElement<{
         /** Whether the user started signing in to one of `servers` that still needs it. */
         function isAwaitingSignIn(servers: ReadonlyArray<Readonly<McpServer>>) {
             const signIn = state.signIn;
-            if (!signIn || signIn.targetKey !== findMcpTargetKey(inputs.target)) {
+            if (!signIn || signIn.targetKey !== targetKey) {
                 return false;
             }
             const cached = signInChecksByServerList.get(servers);
@@ -467,33 +516,33 @@ export const VirAiChatMcp = defineAppElement<{
          * they're read until done.
          */
         async function pollWhilePending(servers: ReadonlyArray<Readonly<McpServer>> | undefined) {
-            if (
-                !isCurrentTarget() ||
-                state.isPolling ||
-                !servers ||
-                !(readServerListSummary(servers).hasPendingServer || isAwaitingSignIn(servers))
+            let pendingServers = servers;
+            while (
+                isCurrentTarget() &&
+                !state.isPolling &&
+                pendingServers &&
+                (readServerListSummary(pendingServers).hasPendingServer ||
+                    isAwaitingSignIn(pendingServers))
             ) {
-                return;
+                updateState({
+                    isPolling: true,
+                });
+                await wait({
+                    seconds: 2,
+                });
+                pendingServers =
+                    isCurrentTarget() && inputs.isOpen
+                        ? state.busyServerName
+                            ? state.servers
+                            : await readServers(false)
+                        : undefined;
+                if (mountSignal.aborted) {
+                    return;
+                }
+                updateState({
+                    isPolling: false,
+                });
             }
-            updateState({
-                isPolling: true,
-            });
-            await wait({
-                seconds: 2,
-            });
-            const next =
-                isCurrentTarget() && inputs.isOpen
-                    ? state.busyServerName
-                        ? state.servers
-                        : await readServers(false)
-                    : undefined;
-            if (mountSignal.aborted) {
-                return;
-            }
-            updateState({
-                isPolling: false,
-            });
-            await pollWhilePending(next);
         }
 
         async function changeServer({
@@ -595,25 +644,42 @@ export const VirAiChatMcp = defineAppElement<{
             }
         }
 
-        function renderServerRow(server: Readonly<McpServer>) {
-            const signIn =
-                state.signIn?.targetKey === targetKey && state.signIn.serverName === server.name
-                    ? state.signIn
-                    : undefined;
+        function renderServerRows(servers: ReadonlyArray<Readonly<McpServer>>) {
+            const busyServerName = state.busyServerName;
+            const signIn = state.signIn;
+            const callbackUrl = state.callbackUrl;
             return guard(
                 [
-                    server,
+                    servers,
                     targetKey,
                     mountSignal,
-                    !!state.busyServerName,
-                    state.busyServerName === server.name,
+                    busyServerName,
                     signIn,
-                    signIn?.isCallbackExpected ? state.callbackUrl : undefined,
+                    callbackUrl,
                 ],
                 () => {
-                    return renderServerRowContents({
-                        server,
-                        signIn,
+                    const targetSignIn = signIn?.targetKey === targetKey ? signIn : undefined;
+                    return servers.map((server) => {
+                        const serverName = server.name;
+                        const rowSignIn =
+                            targetSignIn?.serverName === serverName ? targetSignIn : undefined;
+                        return guard(
+                            [
+                                server,
+                                targetKey,
+                                mountSignal,
+                                !!busyServerName,
+                                busyServerName === serverName,
+                                rowSignIn,
+                                rowSignIn?.isCallbackExpected ? callbackUrl : undefined,
+                            ],
+                            () => {
+                                return renderServerRowContents({
+                                    server,
+                                    signIn: rowSignIn,
+                                });
+                            },
+                        );
                     });
                 },
             );
@@ -978,19 +1044,7 @@ export const VirAiChatMcp = defineAppElement<{
                               ${servers
                                   ? servers.length
                                       ? html`
-                                            <div class="servers">
-                                                ${guard(
-                                                    [
-                                                        servers,
-                                                        targetKey,
-                                                        mountSignal,
-                                                        state.busyServerName,
-                                                        state.signIn,
-                                                        state.callbackUrl,
-                                                    ],
-                                                    () => servers.map(renderServerRow),
-                                                )}
-                                            </div>
+                                            <div class="servers">${renderServerRows(servers)}</div>
                                         `
                                       : html`
                                             <span class="muted">

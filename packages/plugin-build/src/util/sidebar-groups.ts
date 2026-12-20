@@ -83,8 +83,13 @@ const searchMatchesByList = new WeakMap<
     }>
 >();
 const searchNameByRepo = new WeakMap<ThreadRepoGroup['repo'], string>();
-const branchSearchTextByFolder = new WeakMap<Readonly<FolderInfo>, string>();
-const prSearchTextByFolder = new WeakMap<Readonly<FolderInfo>, string>();
+const searchTextByFolder = new WeakMap<
+    Readonly<FolderInfo>,
+    Readonly<{
+        branch: string;
+        pullRequestText?: string | undefined;
+    }>
+>();
 const searchTextByThread = new WeakMap<
     Readonly<Thread>,
     Readonly<{
@@ -118,13 +123,16 @@ export function getSavedReposByPath(repos: RepoGroupVisibilityParams['repos']) {
 }
 
 function getOrderIndexes(order: ReadonlyArray<string>) {
-    return getOrSetFromMap(orderIndexesByList, order, () => {
-        const indexes = new Map<string, number>();
-        order.forEach((entry, index) => {
-            indexes.set(entry, index);
-        });
-        return indexes;
+    const cached = orderIndexesByList.get(order);
+    if (cached) {
+        return cached;
+    }
+    const indexes = new Map<string, number>();
+    order.forEach((entry, index) => {
+        indexes.set(entry, index);
     });
+    orderIndexesByList.set(order, indexes);
+    return indexes;
 }
 
 function defineRepoGroupSort<const InputKey extends keyof RepoGroupSortInputs>(
@@ -223,6 +231,41 @@ function readRepoSearchName(repo: ThreadRepoGroup['repo']) {
     return normalized;
 }
 
+function matchesFolderSearch(folder: Readonly<FolderInfo>, needle: string) {
+    const cached = searchTextByFolder.get(folder);
+    const branch = cached ? cached.branch : folder.branch?.toLowerCase() || '';
+    if (branch.includes(needle)) {
+        if (!cached) {
+            searchTextByFolder.set(folder, {
+                branch,
+            });
+        }
+        return true;
+    } else if (cached?.pullRequestText != undefined) {
+        return cached.pullRequestText.includes(needle);
+    }
+    const prNumber = folder.prUrl?.match(/\/pull\/(\d+)/)?.[1];
+    const pullRequestText = prNumber ? `#${prNumber}` : '';
+    searchTextByFolder.set(folder, {
+        branch,
+        pullRequestText,
+    });
+    return pullRequestText.includes(needle);
+}
+
+function readThreadSearchText(thread: Readonly<Thread>) {
+    const cached = searchTextByThread.get(thread);
+    if (cached) {
+        return cached;
+    }
+    const normalized = {
+        title: thread.title.toLowerCase(),
+        worktreeBranch: thread.worktreeBranch?.toLowerCase() || '',
+    };
+    searchTextByThread.set(thread, normalized);
+    return normalized;
+}
+
 /**
  * Keeps whole folders whose name, branch, or PR number matches, and otherwise the threads whose
  * title, branch, or working folder's branch or PR number matches, so an issue id in a branch name
@@ -252,15 +295,7 @@ function filterBySearch(
             return cachedMatch;
         }
         const folder = folderInfo.get(path);
-        const matches =
-            !!folder &&
-            (getOrSetFromMap(branchSearchTextByFolder, folder, () => {
-                return folder.branch?.toLowerCase() || '';
-            }).includes(needle) ||
-                getOrSetFromMap(prSearchTextByFolder, folder, () => {
-                    const prNumber = folder.prUrl?.match(/\/pull\/(\d+)/)?.[1];
-                    return prNumber ? `#${prNumber}` : '';
-                }).includes(needle));
+        const matches = !!folder && matchesFolderSearch(folder, needle);
         folderMatchesByPath.set(path, matches);
         return matches;
     }
@@ -280,12 +315,7 @@ function filterBySearch(
             let matchedPrefixLength = 0;
             let threads: Thread[] | undefined;
             group.threads.forEach((thread, index) => {
-                const searchText = getOrSetFromMap(searchTextByThread, thread, () => {
-                    return {
-                        title: thread.title.toLowerCase(),
-                        worktreeBranch: thread.worktreeBranch?.toLowerCase() || '',
-                    };
-                });
+                const searchText = readThreadSearchText(thread);
                 if (
                     searchText.title.includes(needle) ||
                     searchText.worktreeBranch.includes(needle) ||

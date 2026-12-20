@@ -642,17 +642,20 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
             return {
                 async listServers() {
                     const reported = (await control?.listServers()) || [];
-                    const reportedNames = reported.map(({name}) => name);
-                    return [
-                        ...reported.map((server) => {
-                            return isHubServer(server.name)
-                                ? describeServer(server.name, server)
-                                : server;
-                        }),
-                        ...getObjectTypedKeys(state.servers)
-                            .filter((serverName) => !reportedNames.includes(serverName))
-                            .map((serverName) => describeServer(serverName, undefined)),
+                    const unreportedNames = new Set(getObjectTypedKeys(state.servers));
+                    const servers = [
+                        ...reported,
                     ];
+                    reported.forEach((server, index) => {
+                        if (isHubServer(server.name)) {
+                            unreportedNames.delete(server.name);
+                            servers[index] = describeServer(server.name, server);
+                        }
+                    });
+                    unreportedNames.forEach((serverName) => {
+                        servers.push(describeServer(serverName, undefined));
+                    });
+                    return servers;
                 },
                 async setServerEnabled({serverName, isEnabled}) {
                     if (!isHubServer(serverName)) {

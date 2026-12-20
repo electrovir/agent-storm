@@ -16,6 +16,7 @@ import {
     defineAppElement,
     fetchApi,
     isAdminLoggedIn,
+    isPointerDragPress,
     matchesShortcut,
     ScreenSize,
     SettingsSection,
@@ -37,9 +38,9 @@ import {
     randomString,
     type PartialWithUndefined,
 } from '@augment-vir/common';
-import {extractEventTarget} from '@augment-vir/web';
+import {extractEventTarget, queryThroughShadow, waitForAnimationFrame} from '@augment-vir/web';
 import {HttpMethod, type EndpointRequestType} from '@rest-vir/api';
-import {classMap, css, guard, html, listen, nothing, repeat} from 'element-vir';
+import {classMap, css, guard, html, listen, nothing, onDomRendered, repeat} from 'element-vir';
 import {
     createSizedIcon,
     LucideChevronDownIcon,
@@ -61,6 +62,7 @@ import {setRepoCollapsed} from '../../util/build-local-db.client.js';
 import {buildMemory} from '../../util/build-memory.js';
 import {
     confirmThreadArchive,
+    findStateThread,
     findThreadRepos,
     loadThreads,
     newThreadSubPath,
@@ -142,7 +144,11 @@ const paneActivityByList = new WeakMap<
 >();
 const groupsByRepos = new WeakMap<
     ReturnType<typeof findThreadRepos>,
-    WeakMap<NonNullable<BuildState['threads']['value']>, ReturnType<typeof groupSidebarThreads>>
+    WeakMap<NonNullable<BuildState['threads']['value']>, ReturnType<typeof groupThreadsByRepo>>
+>();
+const threadIndexesByGroups = new WeakMap<
+    ReadonlyArray<Readonly<ThreadRepoGroup>>,
+    ReadonlyMap<Thread['repoPath'], ReadonlyArray<Readonly<Thread>>>
 >();
 
 const folderGroupsByList = new WeakMap<
@@ -152,6 +158,14 @@ const folderGroupsByList = new WeakMap<
             folderGroups: ReturnType<typeof groupSidebarFolders>;
         }
     >
+>();
+/**
+ * The groups each open-menu paths array was last checked against, so the check is skipped until
+ * either changes.
+ */
+const visibleGroupsByOpenFolderMenuPaths = new WeakMap<
+    ReadonlyArray<string>,
+    ReturnType<typeof arrangeRepoGroups>
 >();
 
 /**
@@ -239,16 +253,14 @@ function collectPaneActivity(paneThreads: BuildState['paneThreads']['value']) {
     };
 }
 
-function groupSidebarThreads(grouping: Parameters<typeof groupThreadsByRepo>[0]) {
-    const allGroups = groupThreadsByRepo(grouping);
-    const allThreadsByRepo = new Map<Thread['repoPath'], ReadonlyArray<Readonly<Thread>>>();
-    allGroups.forEach(({repo, threads}) => {
-        allThreadsByRepo.set(repo.path, threads);
+function readSidebarThreadsByRepo(groups: ReadonlyArray<Readonly<ThreadRepoGroup>>) {
+    return getOrSetFromMap(threadIndexesByGroups, groups, () => {
+        const threadsByRepo = new Map<Thread['repoPath'], ReadonlyArray<Readonly<Thread>>>();
+        groups.forEach(({repo, threads}) => {
+            threadsByRepo.set(repo.path, threads);
+        });
+        return threadsByRepo;
     });
-    return {
-        allGroups,
-        allThreadsByRepo,
-    };
 }
 
 const priorityNamesByThread = new WeakMap<
@@ -683,17 +695,13 @@ export const VirBuildSidebar = defineAppElement<{
         const threadRepos = findThreadRepos(inputs.context);
         const groupsByThreadList = getOrSetFromMap(groupsByRepos, threadRepos, () => new WeakMap());
         const threadList = threads || emptyThreads;
-        const {allGroups, allThreadsByRepo} = getOrSetFromMap(
-            groupsByThreadList,
-            threadList,
-            () => {
-                return groupSidebarThreads({
-                    repos: threadRepos,
-                    threads: threadList,
-                });
-            },
-        );
-        const {folderInfo: folderInfoByPath, snapshot} = inputs.context.folderData.value;
+        const allGroups = getOrSetFromMap(groupsByThreadList, threadList, () => {
+            return groupThreadsByRepo({
+                repos: threadRepos,
+                threads: threadList,
+            });
+        });
+        const {folderInfo: folderInfoByPath, snapshot, live} = inputs.context.folderData.value;
         const repos = snapshot?.repos || emptySavedRepos;
         const showHidden = inputs.buildState.showHiddenRepos.value;
         function arrangeGroups(searchQuery: string) {
@@ -712,13 +720,22 @@ export const VirBuildSidebar = defineAppElement<{
             });
         }
         const groups = arrangeGroups(search.query);
-        if (state.openFolderMenuRepoPaths.length) {
+        if (
+            state.openFolderMenuRepoPaths.length &&
+            visibleGroupsByOpenFolderMenuPaths.get(state.openFolderMenuRepoPaths) !== groups
+        ) {
             const shownOpenFolderMenuRepoPaths = state.openFolderMenuRepoPaths.filter(
                 (repoPath) => {
                     return groups.some((group) => group.repo.path === repoPath);
                 },
             );
-            if (shownOpenFolderMenuRepoPaths.length !== state.openFolderMenuRepoPaths.length) {
+            const menusChanged =
+                shownOpenFolderMenuRepoPaths.length !== state.openFolderMenuRepoPaths.length;
+            visibleGroupsByOpenFolderMenuPaths.set(
+                menusChanged ? shownOpenFolderMenuRepoPaths : state.openFolderMenuRepoPaths,
+                groups,
+            );
+            if (menusChanged) {
                 updateState({
                     openFolderMenuRepoPaths: shownOpenFolderMenuRepoPaths,
                 });
@@ -751,15 +768,78 @@ export const VirBuildSidebar = defineAppElement<{
             });
         }
         const isSearching = !!search.query.trim();
+        const notificationThread =
+            activeThreadId &&
+            !inputs.context.isInActivityTab &&
+            live &&
+            inputs.buildState.hasLoadedInitialThreads.value &&
+            inputs.context.consumeNotificationOpen(buildPluginId)
+                ? findStateThread(inputs.buildState, activeThreadId)
+                : undefined;
+        if (notificationThread) {
+            if (
+                isSearching &&
+                !readSidebarThreadsByRepo(groups)
+                    .get(notificationThread.repoPath)
+                    ?.includes(notificationThread)
+            ) {
+                updateState({
+                    search: {
+                        query: '',
+                    },
+                });
+            }
+            const notificationGroups = isSearching
+                ? groupSidebarFolders({
+                      folders: arrangeGroups(''),
+                      allFolders: allGroups,
+                      grouping,
+                      manualGroups,
+                  })
+                : folderGroups;
+            const group = notificationGroups?.find(({folders}) => {
+                return folders.some(({repo}) => repo.path === notificationThread.repoPath);
+            });
+            void runAction(async () => {
+                await Promise.all([
+                    setRepoCollapsed({
+                        repoPath: notificationThread.repoPath,
+                        isCollapsed: false,
+                    }),
+                    group &&
+                        setRepoCollapsed({
+                            repoPath: group.key,
+                            isCollapsed: false,
+                        }),
+                ]);
+            });
+        }
+        const searchThreadsByRepo =
+            isSearching && groups.length ? readSidebarThreadsByRepo(allGroups) : undefined;
         const reposByPath = showHidden || isSearching ? getSavedReposByPath(repos) : undefined;
         /** A collapsed folder would hide the threads a search matched. */
         const collapsedRepoPathList =
             groups.length && !isSearching ? inputs.buildState.collapsedRepoPaths.value : undefined;
-        const collapsedRepoPaths =
-            collapsedRepoPathList &&
-            getOrSetFromMap(collapsedRepoPathsByList, collapsedRepoPathList, () => {
-                return new Set(collapsedRepoPathList);
+        const collapsedRepoPaths = collapsedRepoPathList?.length
+            ? getOrSetFromMap(collapsedRepoPathsByList, collapsedRepoPathList, () => {
+                  return new Set(collapsedRepoPathList);
+              })
+            : undefined;
+
+        async function scrollToNotificationThread(list: Element) {
+            /** Expanding folders above the thread can move it even after its own group opens. */
+            let height: number;
+            do {
+                height = list.getBoundingClientRect().height;
+                await waitForAnimationFrame(2);
+                if (!list.isConnected || inputs.route.subPaths[0] !== activeThreadId) {
+                    return;
+                }
+            } while (height !== list.getBoundingClientRect().height);
+            queryThroughShadow(list, '[aria-current="page"]')?.scrollIntoView({
+                block: 'center',
             });
+        }
 
         async function runAction(action: () => Promise<void>) {
             try {
@@ -817,7 +897,10 @@ export const VirBuildSidebar = defineAppElement<{
                 }>;
             }>
         >) {
-            if (event.composedPath().some((target) => target instanceof HTMLInputElement)) {
+            if (
+                !isPointerDragPress(event) ||
+                event.composedPath().some((target) => target instanceof HTMLInputElement)
+            ) {
                 return;
             }
             const rows = Array.from(row.parentElement?.children || []);
@@ -1151,9 +1234,7 @@ export const VirBuildSidebar = defineAppElement<{
                       })
                     : undefined;
             /** Counted before search filtering. */
-            const threadCount = isSearching
-                ? (allThreadsByRepo.get(group.repo.path) || group.threads).length
-                : group.threads.length;
+            const threadCount = (searchThreadsByRepo?.get(group.repo.path) || group.threads).length;
             const isHidden = !!reposByPath?.get(group.repo.path)?.hiddenAtMs;
             const menuItems = state.openFolderMenuRepoPaths.includes(group.repo.path)
                 ? renderMenuItemEntries([
@@ -1226,7 +1307,9 @@ export const VirBuildSidebar = defineAppElement<{
                                     content: 'Remove folder',
                                     async onClick() {
                                         const allThreads =
-                                            allThreadsByRepo.get(group.repo.path) || group.threads;
+                                            readSidebarThreadsByRepo(allGroups).get(
+                                                group.repo.path,
+                                            ) || group.threads;
                                         if (
                                             !globalThis.confirm(
                                                 [
@@ -1315,18 +1398,19 @@ export const VirBuildSidebar = defineAppElement<{
                                  * button, which toggles on any click that reaches it, so only a
                                  * chevron click may.
                                  */
-                                const clickedClasses = event.composedPath().flatMap((target) => {
-                                    return target instanceof HTMLElement
-                                        ? [
-                                              ...target.classList,
-                                          ]
-                                        : [];
-                                });
-                                if (clickedClasses.includes('chevron')) {
-                                    return;
+                                let clickedProjectHeader = false;
+                                for (const target of event.composedPath()) {
+                                    if (!(target instanceof HTMLElement)) {
+                                        continue;
+                                    }
+                                    if (target.classList.contains('chevron')) {
+                                        return;
+                                    }
+                                    clickedProjectHeader ||=
+                                        target.classList.contains('project-header');
                                 }
                                 event.stopPropagation();
-                                if (clickedClasses.includes('project-header')) {
+                                if (clickedProjectHeader) {
                                     await startDraft(group.repo.path);
                                 }
                             })}
@@ -1578,7 +1662,9 @@ export const VirBuildSidebar = defineAppElement<{
                     ? nothing
                     : html`
                           <div class="message">
-                              No projects yet. Add a folder to start a thread in it.
+                              ${isAdmin
+                                  ? 'No projects yet. Add a folder to start a thread in it.'
+                                  : 'No folders yet. Ask an admin to share a folder with you.'}
                           </div>
                       `}
                 ${groups.length || !allGroups.length
@@ -1591,6 +1677,7 @@ export const VirBuildSidebar = defineAppElement<{
                           </div>
                       `}
                 <ul
+                    ${notificationThread ? onDomRendered(scrollToNotificationThread) : nothing}
                     ${listen(VirBuildThreadRow.events.selected, async (event) => {
                         await selectThread(threadFromRowEvent(event));
                     })}

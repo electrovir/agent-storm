@@ -18,6 +18,7 @@ import {
     describeArchiveLoss,
     findActiveThread,
     findBuildRedirect,
+    findListedThread,
     findStateThread,
     findThreadRepos,
     loadThreads,
@@ -86,6 +87,51 @@ async function withThreadListResponse({
         Reflect.deleteProperty(globalThis.document, 'cookie');
     }
 }
+
+describe(findListedThread.name, () => {
+    it('reads later thread IDs only when a lookup reaches them', () => {
+        let laterReads = 0;
+        const matchingThread = {
+            ...baseThread,
+            id: 'match',
+        };
+        const laterThread = {
+            ...baseThread,
+            get id() {
+                laterReads++;
+                return 'later';
+            },
+        };
+        const threads = [
+            {
+                ...baseThread,
+                id: 'first',
+            },
+            matchingThread,
+            {
+                ...matchingThread,
+                title: 'Duplicate',
+            },
+            laterThread,
+        ];
+
+        assert.strictEquals(findListedThread(threads, 'match'), matchingThread);
+        const readsBeforeLaterLookup = laterReads;
+        assert.strictEquals(findListedThread(threads, 'later'), laterThread);
+        assert.strictEquals(findListedThread(threads, 'match'), matchingThread);
+        assert.isUndefined(findListedThread(threads, 'missing'));
+        assert.deepEquals(
+            [
+                readsBeforeLaterLookup,
+                laterReads,
+            ],
+            [
+                0,
+                1,
+            ],
+        );
+    });
+});
 
 describe(findActiveThread.name, () => {
     it('finds the first match in the current thread lists', () => {

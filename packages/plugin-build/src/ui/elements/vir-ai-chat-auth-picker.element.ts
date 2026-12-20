@@ -700,11 +700,15 @@ export const VirAiChatAuthPicker = defineAppElement<
                     : nothing}
             </${VirAiChatChipMenu}>
             ${loginMethod?.isLoginRefused ? renderLoginRefusedButton(loginMethod) : nothing}
-            ${isPlanUsageShown && loggedInId
+            ${isPlanUsageShown
                 ? html`
                       <${VirAiChatPlanUsage.assign({
                           provider: inputs.provider,
-                          authMethodId: fallbackMethod?.id || loggedInId,
+                          pickedMethod,
+                          fallbackMethod:
+                              fallbackMethod && authMethodKinds[fallbackMethod.kind].hasPlanUsage
+                                  ? fallbackMethod
+                                  : undefined,
                           hourCycle: inputs.hourCycle,
                           isMobile: !!inputs.isMobile,
                       })}></${VirAiChatPlanUsage}>

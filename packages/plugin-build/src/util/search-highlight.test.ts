@@ -22,7 +22,7 @@ describe(splitSearchTerms.name, () => {
 });
 
 describe(renderHighlighted.name, () => {
-    it('uses plain text for blank queries and empty labels', () => {
+    it('uses plain text for blank queries, empty labels, and labels without matches', () => {
         const label = 'Fix <input> & buttons';
         assert.deepEquals(
             [
@@ -34,10 +34,15 @@ describe(renderHighlighted.name, () => {
                     text: '',
                     searchTerms: ['fix'],
                 }),
+                renderHighlighted({
+                    text: label,
+                    searchTerms: splitSearchTerms('terminal log'),
+                }),
             ],
             [
                 label,
                 '',
+                label,
             ],
         );
     });

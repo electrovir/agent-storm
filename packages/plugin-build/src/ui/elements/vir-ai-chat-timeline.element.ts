@@ -6,7 +6,7 @@ import {
     type HourCycle,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {filterMap, getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
+import {filterMap, getOrSetFromMap} from '@augment-vir/common';
 import {convertDuration, formatDuration} from 'date-vir';
 import {
     classMap,
@@ -45,6 +45,7 @@ import {
 } from '../../util/message-attachments.js';
 import {
     buildTimeline,
+    emptyTurnTimings,
     findLastLiveTimelineItem,
     findTurnTimings,
     readTimelineImagePaths,
@@ -68,7 +69,7 @@ import {VirAiChatSentAttachment} from './vir-ai-chat-sent-attachment.element.js'
 
 const entryTimingsByItemTimings = new WeakMap<
     ReturnType<typeof findTurnTimings>,
-    WeakMap<TimelineEntry, ReadonlyArray<Readonly<TurnTiming>> | undefined> | undefined
+    WeakMap<TimelineEntry, ReadonlyArray<Readonly<TurnTiming>> | false>
 >();
 const timingLabelsByList = new WeakMap<
     ReadonlyArray<Readonly<TurnTiming>>,
@@ -79,6 +80,8 @@ const timingLabelsByList = new WeakMap<
 >();
 
 const workSummaryMarkupByItems = new WeakMap<TimelineEntry['items'], HTMLTemplateResult>();
+const workImagesByItems = new WeakMap<TimelineEntry['items'], HtmlInterpolation>();
+const noticesByItems = new WeakMap<TimelineEntry['items'], HtmlInterpolation>();
 
 function isFailedStatus(status: ThreadItemStatus) {
     return status === ThreadItemStatus.Failed || status === ThreadItemStatus.Declined;
@@ -120,11 +123,27 @@ function renderNotice(item: Readonly<ThreadItem>) {
           `;
 }
 
+function renderNotices({items}: Readonly<TimelineEntry>) {
+    const cached = noticesByItems.get(items);
+    if (cached) {
+        return cached;
+    }
+    const notices = guard([items], () => items.map(renderNotice));
+    noticesByItems.set(items, notices);
+    return notices;
+}
+
 function describeLiveWorkItem(item: Readonly<ThreadItem>) {
     if (item.kind === ThreadItemKind.Reasoning) {
-        const text = item.text.trim();
-        if (text) {
-            return text.slice(text.lastIndexOf('\n') + 1);
+        const text = item.text;
+        const start = text.search(/\S/);
+        if (start >= 0) {
+            const whitespace = /\s/;
+            let end = text.length;
+            while (whitespace.test(text.charAt(end - 1))) {
+                end--;
+            }
+            return text.slice(Math.max(start, text.lastIndexOf('\n', end - 1) + 1), end);
         }
     }
     return workItemDisplays[item.kind].describe(item);
@@ -183,6 +202,41 @@ function renderWorkLogLine({
             ${trailing}
         </div>
     `;
+}
+
+function readWorkSummaryMarkup(items: TimelineEntry['items']) {
+    const cached = workSummaryMarkupByItems.get(items);
+    if (cached) {
+        return cached;
+    }
+    const markup = renderWorkLogLine({
+        icon: renderIcon({
+            icon: workItemDisplays[items[0]?.kind || ThreadItemKind.ToolCall].icon,
+        }),
+        label: summarizeWork(items),
+        trailing: nothing,
+    });
+    workSummaryMarkupByItems.set(items, markup);
+    return markup;
+}
+
+function renderWorkImages(items: TimelineEntry['items']) {
+    const cached = workImagesByItems.get(items);
+    if (cached) {
+        return cached;
+    }
+    const images = guard([items], () => {
+        const imagePaths = readTimelineImagePaths(items);
+        return imagePaths.length
+            ? guard(imagePaths, () => {
+                  return html`
+                      <div class="work-images">${renderChatImages(imagePaths)}</div>
+                  `;
+              })
+            : nothing;
+    });
+    workImagesByItems.set(items, images);
+    return images;
 }
 
 function renderChevron({
@@ -295,8 +349,97 @@ function renderSentTime(item: Readonly<ThreadItem>, hourCycle: HourCycle | undef
     );
 }
 
+function renderSentAttachments(attachments: ReadonlyArray<Readonly<MessageAttachment>>) {
+    return attachments.length
+        ? html`
+              <div class="sent-attachments">
+                  ${attachments.map((attachment) => {
+                      return html`
+                          <${VirAiChatSentAttachment.assign({
+                              attachment,
+                          })}></${VirAiChatSentAttachment}>
+                      `;
+                  })}
+              </div>
+          `
+        : nothing;
+}
+
+const questionAnswersByItems = new WeakMap<
+    TimelineEntry['items'],
+    Readonly<{hourCycle: HourCycle | undefined; binding: HtmlInterpolation}>
+>();
+
+function renderQuestionAnswers(items: TimelineEntry['items'], hourCycle: HourCycle | undefined) {
+    const cached = questionAnswersByItems.get(items);
+    if (cached && cached.hourCycle === hourCycle) {
+        return cached.binding;
+    }
+    const binding = guard(
+        [
+            items,
+            hourCycle,
+        ],
+        () => {
+            return items.map((item) => {
+                return html`
+                    <div class="user-entry">
+                        <h3 hidden>You</h3>
+                        ${guard([item.text], () => {
+                            /** Each question's answer ends with its own upload paths. */
+                            const attachments: MessageAttachment[] = [];
+                            const textLines: string[] = [];
+                            item.text.split('\n').forEach((line) => {
+                                if (isUploadPath(line)) {
+                                    attachments.push(toMessageAttachment(line));
+                                } else {
+                                    textLines.push(line);
+                                }
+                            });
+                            return html`
+                                ${renderSentAttachments(attachments)}
+                                <div class="user-bubble">
+                                    ${renderChatMarkdown({
+                                        hasLocalImages: true,
+                                        text: textLines.join('\n'),
+                                        hasLineBreaks: true,
+                                    })}
+                                </div>
+                            `;
+                        })}
+                        ${renderSentTime(item, hourCycle)}
+                    </div>
+                `;
+            });
+        },
+    );
+    questionAnswersByItems.set(items, {
+        hourCycle,
+        binding,
+    });
+    return binding;
+}
+
+const shellCommandHeadersByItem = new WeakMap<
+    Readonly<ThreadItem>,
+    Readonly<{
+        title: ThreadItem['title'];
+        createdAt: ThreadItem['createdAt'];
+        hourCycle: HourCycle | undefined;
+        header: HtmlInterpolation;
+    }>
+>();
+
 function renderShellCommandHeader(item: Readonly<ThreadItem>, hourCycle: HourCycle | undefined) {
-    return guard(
+    const cached = shellCommandHeadersByItem.get(item);
+    if (
+        cached?.title === item.title &&
+        cached.createdAt === item.createdAt &&
+        cached.hourCycle === hourCycle
+    ) {
+        return cached.header;
+    }
+    const header = guard(
         [
             item.title,
             item.createdAt,
@@ -312,6 +455,41 @@ function renderShellCommandHeader(item: Readonly<ThreadItem>, hourCycle: HourCyc
             `;
         },
     );
+    shellCommandHeadersByItem.set(item, {
+        title: item.title,
+        createdAt: item.createdAt,
+        hourCycle,
+        header,
+    });
+    return header;
+}
+
+const assistantMessagesByItems = new WeakMap<TimelineEntry['items'], HtmlInterpolation>();
+
+function renderAssistantMessages({items}: Readonly<TimelineEntry>) {
+    const cached = assistantMessagesByItems.get(items);
+    if (cached) {
+        return cached;
+    }
+    const messages = guard([items], () => {
+        return items.map(({imagePaths, text}) => {
+            return html`
+                <div class="assistant-entry">
+                    ${text
+                        ? renderChatMarkdown({
+                              hasLocalImages: true,
+                              text,
+                          })
+                        : nothing}
+                    ${imagePaths.length
+                        ? guard([imagePaths], () => renderChatImages(imagePaths))
+                        : nothing}
+                </div>
+            `;
+        });
+    });
+    assistantMessagesByItems.set(items, messages);
+    return messages;
 }
 
 function collectCommandMarks(
@@ -368,6 +546,18 @@ export const VirAiChatTimeline = defineAppElement<{
         return {
             expandedWorkLogs: {} as Readonly<Record<string, boolean>>,
             expandedItems: {} as Readonly<Record<string, boolean>>,
+            workItemBindings: new WeakMap<
+                Readonly<ThreadItem>,
+                Readonly<{expanded: boolean | undefined; binding: HtmlInterpolation}>
+            >(),
+            userMessageBindings: new WeakMap<
+                TimelineEntry['items'],
+                Readonly<{
+                    commands: ReadonlyArray<Readonly<ComposerCommand>> | undefined;
+                    hourCycle: HourCycle | undefined;
+                    binding: HtmlInterpolation;
+                }>
+            >(),
             quoteSelection: undefined as QuoteSelection | undefined,
             removeSelectionListener: (() => {}) as () => void,
         };
@@ -793,9 +983,10 @@ export const VirAiChatTimeline = defineAppElement<{
             items: inputs.items,
             isLatestTurnOpen: inputs.isTurnOpen,
         });
-        const timingsByEntry = getOrSetFromMap(entryTimingsByItemTimings, timingsByItem, () => {
-            return getObjectTypedKeys(timingsByItem).length ? new WeakMap() : undefined;
-        });
+        const timingsByEntry =
+            timingsByItem === emptyTurnTimings
+                ? undefined
+                : getOrSetFromMap(entryTimingsByItemTimings, timingsByItem, () => new WeakMap());
         const lastEntryIndex = timeline.length - 1;
         const lastEntry = timeline[lastEntryIndex];
         /**
@@ -968,13 +1159,23 @@ export const VirAiChatTimeline = defineAppElement<{
         }
 
         function renderGuardedWorkItem(item: Readonly<ThreadItem>) {
-            return guard(
+            const expanded = state.expandedItems[item.id];
+            const cached = state.workItemBindings.get(item);
+            if (cached && cached.expanded === expanded) {
+                return cached.binding;
+            }
+            const binding = guard(
                 [
                     item,
-                    state.expandedItems[item.id],
+                    expanded,
                 ],
                 () => renderWorkItem(item),
             );
+            state.workItemBindings.set(item, {
+                expanded,
+                binding,
+            });
+            return binding;
         }
 
         function renderWork(entry: Readonly<TimelineEntry>, isLastEntry: boolean) {
@@ -984,8 +1185,6 @@ export const VirAiChatTimeline = defineAppElement<{
              * closing it between steps makes the whole timeline jump.
              */
             const isOpen = state.expandedWorkLogs[entry.key] ?? false;
-            const firstIcon =
-                workItemDisplays[entry.items[0]?.kind || ThreadItemKind.ToolCall].icon;
 
             const header = html`
                 <button
@@ -1006,9 +1205,11 @@ export const VirAiChatTimeline = defineAppElement<{
                               <div class="live-row">
                                   ${renderWorkLogLine({
                                       icon: renderIcon({
-                                          icon: liveItem
-                                              ? workItemDisplays[liveItem.kind].icon
-                                              : firstIcon,
+                                          icon: workItemDisplays[
+                                              liveItem?.kind ||
+                                                  entry.items[0]?.kind ||
+                                                  ThreadItemKind.ToolCall
+                                          ].icon,
                                       }),
                                       label: html`
                                           <span class="live-label">
@@ -1022,29 +1223,12 @@ export const VirAiChatTimeline = defineAppElement<{
                                   })}
                               </div>
                           `
-                        : getOrSetFromMap(workSummaryMarkupByItems, entry.items, () => {
-                              return renderWorkLogLine({
-                                  icon: renderIcon({
-                                      icon: firstIcon,
-                                  }),
-                                  label: summarizeWork(entry.items),
-                                  trailing: nothing,
-                              });
-                          })}
+                        : readWorkSummaryMarkup(entry.items)}
                 </button>
             `;
 
             return html`
-                ${guard([entry.items], () => {
-                    const imagePaths = readTimelineImagePaths(entry.items);
-                    return imagePaths.length
-                        ? guard(imagePaths, () => {
-                              return html`
-                                  <div class="work-images">${renderChatImages(imagePaths)}</div>
-                              `;
-                          })
-                        : nothing;
-                })}
+                ${renderWorkImages(entry.items)}
                 <div
                     class=${classMap({
                         'work-group-header': true,
@@ -1076,22 +1260,6 @@ export const VirAiChatTimeline = defineAppElement<{
             `;
         }
 
-        function renderSentAttachments(attachments: ReadonlyArray<Readonly<MessageAttachment>>) {
-            return attachments.length
-                ? html`
-                      <div class="sent-attachments">
-                          ${attachments.map((attachment) => {
-                              return html`
-                                  <${VirAiChatSentAttachment.assign({
-                                      attachment,
-                                  })}></${VirAiChatSentAttachment}>
-                              `;
-                          })}
-                      </div>
-                  `
-                : nothing;
-        }
-
         function renderUserMessageBody(textWithAttachments: string) {
             const message = splitMessageAttachments(textWithAttachments);
             return html`
@@ -1116,7 +1284,15 @@ export const VirAiChatTimeline = defineAppElement<{
             (entry: Readonly<TimelineEntry>, isLastEntry: boolean) => HtmlInterpolation
         > = {
             [TimelineEntryKind.UserMessage]({items}) {
-                return guard(
+                const cached = state.userMessageBindings.get(items);
+                if (
+                    cached &&
+                    cached.commands === inputs.commands &&
+                    cached.hourCycle === inputs.hourCycle
+                ) {
+                    return cached.binding;
+                }
+                const binding = guard(
                     [
                         items,
                         inputs.commands,
@@ -1140,65 +1316,16 @@ export const VirAiChatTimeline = defineAppElement<{
                         });
                     },
                 );
-            },
-            [TimelineEntryKind.AssistantMessage]({items}) {
-                return guard([items], () => {
-                    return items.map(({imagePaths, text}) => {
-                        return html`
-                            <div class="assistant-entry">
-                                ${text
-                                    ? renderChatMarkdown({
-                                          hasLocalImages: true,
-                                          text,
-                                      })
-                                    : nothing}
-                                ${imagePaths.length
-                                    ? guard([imagePaths], () => renderChatImages(imagePaths))
-                                    : nothing}
-                            </div>
-                        `;
-                    });
+                state.userMessageBindings.set(items, {
+                    commands: inputs.commands,
+                    hourCycle: inputs.hourCycle,
+                    binding,
                 });
+                return binding;
             },
+            [TimelineEntryKind.AssistantMessage]: renderAssistantMessages,
             [TimelineEntryKind.QuestionAnswer]({items}) {
-                return guard(
-                    [
-                        items,
-                        inputs.hourCycle,
-                    ],
-                    () => {
-                        return items.map((item) => {
-                            return html`
-                                <div class="user-entry">
-                                    <h3 hidden>You</h3>
-                                    ${guard([item.text], () => {
-                                        /** Each question's answer ends with its own upload paths. */
-                                        const attachments: MessageAttachment[] = [];
-                                        const textLines: string[] = [];
-                                        item.text.split('\n').forEach((line) => {
-                                            if (isUploadPath(line)) {
-                                                attachments.push(toMessageAttachment(line));
-                                            } else {
-                                                textLines.push(line);
-                                            }
-                                        });
-                                        return html`
-                                            ${renderSentAttachments(attachments)}
-                                            <div class="user-bubble">
-                                                ${renderChatMarkdown({
-                                                    hasLocalImages: true,
-                                                    text: textLines.join('\n'),
-                                                    hasLineBreaks: true,
-                                                })}
-                                            </div>
-                                        `;
-                                    })}
-                                    ${renderSentTime(item, inputs.hourCycle)}
-                                </div>
-                            `;
-                        });
-                    },
-                );
+                return renderQuestionAnswers(items, inputs.hourCycle);
             },
             [TimelineEntryKind.ShellCommand](entry) {
                 return entry.items.map((item) => {
@@ -1209,10 +1336,29 @@ export const VirAiChatTimeline = defineAppElement<{
                 });
             },
             [TimelineEntryKind.Work]: renderWork,
-            [TimelineEntryKind.Notice]({items}) {
-                return guard([items], () => items.map(renderNotice));
-            },
+            [TimelineEntryKind.Notice]: renderNotices,
         };
+
+        function readEntryTimings(entry: Readonly<TimelineEntry>) {
+            if (!timingsByEntry) {
+                return undefined;
+            }
+            const cached = timingsByEntry.get(entry);
+            if (cached != undefined) {
+                return cached || undefined;
+            }
+            /** Stays undefined for entries without timings, so they allocate no array. */
+            let timings: Readonly<TurnTiming>[] | undefined;
+            entry.items.forEach(({id}) => {
+                const timing = timingsByItem[id];
+                if (check.isDefined(timing)) {
+                    timings ||= [];
+                    timings.push(timing);
+                }
+            });
+            timingsByEntry.set(entry, timings || false);
+            return timings;
+        }
 
         function renderEntries() {
             /**
@@ -1223,23 +1369,7 @@ export const VirAiChatTimeline = defineAppElement<{
                 timeline,
                 (entry) => entry.items[0]?.id,
                 (entry, entryIndex) => {
-                    const entryTimings =
-                        timingsByEntry &&
-                        getOrSetFromMap(timingsByEntry, entry, () => {
-                            /**
-                             * Stays undefined for entries without timings, so they allocate no
-                             * array.
-                             */
-                            let timings: Readonly<TurnTiming>[] | undefined;
-                            entry.items.forEach(({id}) => {
-                                const timing = timingsByItem[id];
-                                if (check.isDefined(timing)) {
-                                    timings ||= [];
-                                    timings.push(timing);
-                                }
-                            });
-                            return timings;
-                        });
+                    const entryTimings = readEntryTimings(entry);
                     return html`
                         ${entryRenderers[entry.kind](entry, entryIndex === lastEntryIndex)}
                         ${entryTimings && readTurnTimingLabels(entryTimings, inputs.hourCycle)}
@@ -1264,19 +1394,19 @@ export const VirAiChatTimeline = defineAppElement<{
                 check.instanceOf(target, Element) &&
                 target.getRootNode() === host.shadowRoot &&
                 target.matches(selector);
-            const elements = canShowGallery
-                ? Array.from(host.shadowRoot.querySelectorAll(selector))
-                : [];
-            const index = Math.max(
-                elements.findIndex((element) => element === target),
-                0,
-            );
+            let index = 0;
             const attachments = canShowGallery
-                ? elements.map((element) => {
-                      return element instanceof VirAiChatSentAttachment
-                          ? element.instanceInputs.attachment
-                          : toLocalImageAttachment(element);
-                  })
+                ? Array.from(
+                      host.shadowRoot.querySelectorAll(selector),
+                      (element, galleryIndex) => {
+                          if (element === target) {
+                              index = galleryIndex;
+                          }
+                          return element instanceof VirAiChatSentAttachment
+                              ? element.instanceInputs.attachment
+                              : toLocalImageAttachment(element);
+                      },
+                  )
                 : [
                       detail,
                   ];

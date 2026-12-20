@@ -51,25 +51,31 @@ export async function readPathEntries({
         const entries = await readdir(folderPath, {
             withFileTypes: true,
         });
-        return await Promise.all(
-            entries.map(async (entry) => {
-                const listedEntry: ComposerPathEntry = {
-                    name: entry.name,
-                    isFolder: entry.isDirectory(),
-                };
-                if (!entry.isSymbolicLink()) {
-                    return listedEntry;
-                }
-                try {
-                    return {
-                        ...listedEntry,
-                        isFolder: (await stat(join(folderPath, entry.name))).isDirectory(),
-                    };
-                } catch {
-                    return listedEntry;
-                }
-            }),
-        );
+        const listed: ComposerPathEntry[] = [];
+        const pendingLinks: Promise<void>[] = [];
+        entries.forEach((entry, index) => {
+            listed.push({
+                name: entry.name,
+                isFolder: entry.isDirectory(),
+            });
+            if (entry.isSymbolicLink()) {
+                pendingLinks.push(
+                    stat(join(folderPath, entry.name)).then(
+                        (target) => {
+                            listed[index] = {
+                                name: entry.name,
+                                isFolder: target.isDirectory(),
+                            };
+                        },
+                        () => undefined,
+                    ),
+                );
+            }
+        });
+        if (pendingLinks.length) {
+            await Promise.all(pendingLinks);
+        }
+        return listed;
     } catch (error) {
         if (unreadableFolderCodes.some((code) => hasErrorCode(error, code))) {
             return [];

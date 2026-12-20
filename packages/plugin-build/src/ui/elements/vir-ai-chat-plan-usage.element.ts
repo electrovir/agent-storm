@@ -3,9 +3,9 @@ import {type PlanLimits} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
 import {getEnumValues, mapEnumToObject} from '@augment-vir/common';
 import {type AnyDuration, createFullDateInUserTimezone} from 'date-vir';
-import {asyncProp, css, html, listen, nothing} from 'element-vir';
+import {asyncProp, css, guard, html, keyed, listen, nothing} from 'element-vir';
 import {tooltip, viraColorPalette, ViraRelativeTime, viraShadows, viraThemeByKeys} from 'vira';
-import {AiProvider} from '../../build-api.js';
+import {AiProvider, type AuthMethod} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 import {VirAiChatChipMenu} from './vir-ai-chat-chip-menu.element.js';
 import {VirAiChatPlanResets} from './vir-ai-chat-plan-resets.element.js';
@@ -56,6 +56,24 @@ const historyAge = {
     milliseconds: 604_800_000,
 } as const satisfies AnyDuration;
 
+async function readLimits({authMethodId}: Readonly<{authMethodId: string; readCount: number}>) {
+    return await buildClient.call('readAuthPlanLimits', {
+        authMethodId,
+    });
+}
+
+async function readHistory({authMethodId}: Readonly<{authMethodId: string; checkedAt: number}>) {
+    return {
+        authMethodId,
+        points: (
+            await buildClient.call('readAuthPlanLimitHistory', {
+                authMethodId,
+                since: Date.now() - historyAge.milliseconds,
+            })
+        ).points,
+    };
+}
+
 /**
  * A nested donut of how much of a subscription plan's limits are used: the short window, such as
  * Claude's 5 hours, outside, and the weekly window inside. Hovering lists both with their resets,
@@ -64,8 +82,8 @@ const historyAge = {
  */
 export const VirAiChatPlanUsage = defineAppElement<{
     provider: AiProvider;
-    /** A saved plan login's id. */
-    authMethodId: string;
+    pickedMethod: Readonly<AuthMethod>;
+    fallbackMethod: Readonly<AuthMethod> | undefined;
     hourCycle: HourCycle | undefined;
     /** Opens the details in a modal instead of a popover. */
     isMobile: boolean;
@@ -75,33 +93,18 @@ export const VirAiChatPlanUsage = defineAppElement<{
         return {
             /** By auth method id. */
             planLoginLimits: {} as Readonly<Record<string, PlanLimits>>,
-            tokenRead: asyncProp({
-                async updateCallback({
-                    authMethodId,
-                }: Readonly<{authMethodId: string; readCount: number}>) {
-                    return {
-                        authMethodId,
-                        planLimits: await buildClient.call('readAuthPlanLimits', {
-                            authMethodId,
-                        }),
-                    };
-                },
+            pickedRead: asyncProp({
+                updateCallback: readLimits,
+            }),
+            fallbackRead: asyncProp({
+                updateCallback: readLimits,
             }),
             /** Read while the details are open, again for each new reading. */
-            history: asyncProp({
-                async updateCallback({
-                    authMethodId,
-                }: Readonly<{authMethodId: string; checkedAt: number}>) {
-                    return {
-                        authMethodId,
-                        points: (
-                            await buildClient.call('readAuthPlanLimitHistory', {
-                                authMethodId,
-                                since: Date.now() - historyAge.milliseconds,
-                            })
-                        ).points,
-                    };
-                },
+            pickedHistory: asyncProp({
+                updateCallback: readHistory,
+            }),
+            fallbackHistory: asyncProp({
+                updateCallback: readHistory,
             }),
             /** Goes up to read a token's usage again. */
             readCount: 0,
@@ -228,7 +231,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
                 gap: 12px;
                 width: 320px;
                 max-width: calc(100vw - 32px);
-                max-height: 480px;
+                max-height: min(640px, calc(100dvh - 32px));
                 overflow-y: auto;
                 box-sizing: border-box;
                 padding: 12px;
@@ -242,11 +245,29 @@ export const VirAiChatPlanUsage = defineAppElement<{
                 }
             }
 
+            section {
+                display: flex;
+                flex-direction: column;
+                gap: 12px;
+                flex-shrink: 0;
+
+                & + section {
+                    padding-top: 12px;
+                    border-top: 1px solid ${borderColor};
+                }
+            }
+
             .popover-heading {
                 display: flex;
                 align-items: baseline;
-                gap: 8px;
+                flex-wrap: wrap;
+                gap: 2px 8px;
                 font-weight: 500;
+                overflow-wrap: anywhere;
+
+                & .tier {
+                    width: 100%;
+                }
 
                 & .muted {
                     font-size: 12px;
@@ -257,89 +278,190 @@ export const VirAiChatPlanUsage = defineAppElement<{
         `;
     },
     render({inputs, state, updateState}) {
-        state.tokenRead.update({
-            authMethodId: inputs.authMethodId,
-            readCount: state.readCount,
-        });
-        const tokenReading = state.tokenRead.lastResolvedValue;
-        const planLimits = [
-            state.planLoginLimits[inputs.authMethodId],
-            tokenReading?.authMethodId === inputs.authMethodId
-                ? tokenReading.planLimits
-                : undefined,
-        ]
-            .filter(check.isDefined)
-            .toSorted((first, second) => second.checkedAt - first.checkedAt)[0];
-        const rings = getEnumValues(PlanUsageRing).flatMap((ring) => {
-            const window = planLimits?.windows.find(
-                ({windowId}) => windowId === ringWindowIds[inputs.provider]?.[ring],
-            );
-            return window
-                ? [
-                      {
-                          ring,
-                          window,
-                          usedPercent: Math.min(100, Math.max(0, window.usedPercent)),
-                      },
-                  ]
-                : [];
-        });
-        if (!planLimits || !rings.length) {
-            return nothing;
-        }
-        if (state.isOpen) {
-            state.history.update({
-                authMethodId: inputs.authMethodId,
-                checkedAt: planLimits.checkedAt,
+        const now = Date.now();
+
+        function getPlan(method: Readonly<AuthMethod>) {
+            const isFallback = method === inputs.fallbackMethod;
+            const limitsRead = isFallback ? state.fallbackRead : state.pickedRead;
+            limitsRead.update({
+                authMethodId: method.id,
+                readCount: state.readCount,
             });
+            const reading = limitsRead.lastResolvedValue;
+            const planLimits = [
+                state.planLoginLimits[method.id],
+                reading?.authMethodKey === method.id ? reading : undefined,
+            ]
+                .filter(check.isDefined)
+                .toSorted((first, second) => second.checkedAt - first.checkedAt)[0];
+            const rings = getEnumValues(PlanUsageRing).flatMap((ring) => {
+                const window = planLimits?.windows.find(
+                    ({windowId}) => windowId === ringWindowIds[inputs.provider]?.[ring],
+                );
+                return window
+                    ? [
+                          {
+                              ring,
+                              window,
+                              usedPercent: Math.min(100, Math.max(0, window.usedPercent)),
+                          },
+                      ]
+                    : [];
+            });
+            const details = guard(
+                [
+                    planLimits,
+                    inputs.provider,
+                    inputs.hourCycle,
+                ],
+                () => {
+                    return html`
+                        <div class="details">
+                            ${rings.map(({ring, window, usedPercent}) => {
+                                return html`
+                                    <span class="swatch ${ring}"></span>
+                                    <span>${window.label}</span>
+                                    <span class="percent">${Math.round(usedPercent)}% used</span>
+                                    <span class="muted">
+                                        ${window.resetsAt
+                                            ? `resets ${formatLocalTime(window.resetsAt, {
+                                                  weekday: 'short',
+                                                  hour: 'numeric',
+                                                  minute: '2-digit',
+                                                  hourCycle: inputs.hourCycle,
+                                              })}`
+                                            : ''}
+                                    </span>
+                                `;
+                            })}
+                            ${planLimits?.problem
+                                ? html`
+                                      <span class="problem">
+                                          The latest check failed, so these are older numbers:
+                                          ${planLimits.problem}
+                                      </span>
+                                  `
+                                : nothing}
+                        </div>
+                    `;
+                },
+            );
+
+            return {
+                method,
+                isFallback,
+                isLoading: !planLimits && !limitsRead.isError(),
+                planLimits,
+                rings,
+                details,
+            };
+        }
+
+        function renderPlan({
+            method,
+            isFallback,
+            isLoading,
+            planLimits,
+            rings,
+            details,
+        }: Readonly<ReturnType<typeof getPlan>>) {
+            const historyRead = isFallback ? state.fallbackHistory : state.pickedHistory;
+            if (planLimits && rings.length) {
+                historyRead.update({
+                    authMethodId: method.id,
+                    checkedAt: planLimits.checkedAt,
+                });
+            }
+            const historyReading = historyRead.lastResolvedValue;
+            const history = historyReading?.authMethodId === method.id ? historyReading.points : [];
+            return keyed(
+                method.id,
+                html`
+                    <section>
+                        <div class="popover-heading">
+                            <div>
+                                ${method.name}
+                                ${isFallback
+                                    ? html`
+                                          <span class="muted">Fallback</span>
+                                      `
+                                    : nothing}
+                            </div>
+                            ${planLimits?.checkedAt
+                                ? html`
+                                      <span class="muted">
+                                          checked
+                                          <${ViraRelativeTime.assign({
+                                              time: createFullDateInUserTimezone(
+                                                  planLimits.checkedAt,
+                                              ),
+                                          })}></${ViraRelativeTime}>
+                                      </span>
+                                  `
+                                : nothing}
+                            ${planLimits?.planName
+                                ? html`
+                                      <div class="tier muted">${planLimits.planName} plan</div>
+                                  `
+                                : nothing}
+                        </div>
+                        ${planLimits && rings.length
+                            ? html`
+                                  ${details}
+                                  <${VirAiChatPlanUsageChart.assign({
+                                      lines: rings.map(({ring, window}) => {
+                                          return {
+                                              label: window.label,
+                                              color: ringColors[ring].default,
+                                              points: history
+                                                  .filter(
+                                                      ({windowId}) => windowId === window.windowId,
+                                                  )
+                                                  .map((point) => {
+                                                      return {
+                                                          at: point.recordedAt,
+                                                          percent: point.usedPercent,
+                                                      };
+                                                  }),
+                                          };
+                                      }),
+                                      startAt: now - historyAge.milliseconds,
+                                      endAt: now,
+                                      hourCycle: inputs.hourCycle,
+                                  })}></${VirAiChatPlanUsageChart}>
+                                  <${VirAiChatPlanResets.assign({
+                                      authMethodId: method.id,
+                                      resetCreditCount: planLimits.resetCreditCount ?? undefined,
+                                      resetCredits: planLimits.resetCredits || undefined,
+                                      hourCycle: inputs.hourCycle,
+                                  })}></${VirAiChatPlanResets}>
+                              `
+                            : html`
+                                  <span>
+                                      ${planLimits?.problem ||
+                                      (isLoading ? 'Loading usage…' : 'Usage unavailable.')}
+                                  </span>
+                              `}
+                    </section>
+                `,
+            );
+        }
+
+        const active = getPlan(inputs.fallbackMethod || inputs.pickedMethod);
+        if (!active.rings.length) {
+            return nothing;
         }
         /**
          * Lit's `html` makes HTML elements of the tags in a nested template, which an `svg` doesn't
          * draw, so each ring is written out rather than mapped.
          */
         const ringPercents = mapEnumToObject(PlanUsageRing, (ring) => {
-            return rings.find((entry) => entry.ring === ring)?.usedPercent;
+            return active.rings.find((entry) => entry.ring === ring)?.usedPercent;
         });
-        const historyReading = state.history.lastResolvedValue;
-        const history =
-            historyReading?.authMethodId === inputs.authMethodId ? historyReading.points : [];
-        const now = Date.now();
-        const planTitle = planLimits.planName ? `${planLimits.planName} plan` : 'Plan usage';
-
-        const details = html`
-            <div class="details">
-                ${rings.map(({ring, window, usedPercent}) => {
-                    return html`
-                        <span class="swatch ${ring}"></span>
-                        <span>${window.label}</span>
-                        <span class="percent">${Math.round(usedPercent)}% used</span>
-                        <span class="muted">
-                            ${window.resetsAt
-                                ? `resets ${formatLocalTime(window.resetsAt, {
-                                      weekday: 'short',
-                                      hour: 'numeric',
-                                      minute: '2-digit',
-                                      hourCycle: inputs.hourCycle,
-                                  })}`
-                                : ''}
-                        </span>
-                    `;
-                })}
-                ${planLimits.problem
-                    ? html`
-                          <span class="problem">
-                              The latest check failed, so these are older numbers:
-                              ${planLimits.problem}
-                          </span>
-                      `
-                    : nothing}
-            </div>
-        `;
-
         return html`
             <${VirAiChatChipMenu.assign({
                 isMobile: inputs.isMobile,
-                menuTitle: planTitle,
+                menuTitle: 'Plan usage',
             })}
                 ${listen(VirAiChatChipMenu.events.openChange, (event) => {
                     updateState({
@@ -351,12 +473,12 @@ export const VirAiChatPlanUsage = defineAppElement<{
                     class="donut"
                     slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
                     role="button"
-                    aria-label=${rings
+                    aria-label=${active.rings
                         .map(({window, usedPercent}) => {
                             return `${window.label} ${Math.round(usedPercent)}% used`;
                         })
                         .join(', ')}
-                    ${tooltip(details)}
+                    ${state.isOpen ? nothing : tooltip(active.details)}
                 >
                     <svg viewBox="0 0 20 20" aria-hidden="true">
                         <circle
@@ -403,47 +525,10 @@ export const VirAiChatPlanUsage = defineAppElement<{
                               role="dialog"
                               aria-label="Plan usage"
                           >
-                              <div class="popover-heading">
-                                  ${inputs.isMobile ? nothing : planTitle}
-                                  ${planLimits.checkedAt
-                                      ? html`
-                                            <span class="muted">
-                                                checked
-                                                <${ViraRelativeTime.assign({
-                                                    time: createFullDateInUserTimezone(
-                                                        planLimits.checkedAt,
-                                                    ),
-                                                })}></${ViraRelativeTime}>
-                                            </span>
-                                        `
-                                      : nothing}
-                              </div>
-                              ${details}
-                              <${VirAiChatPlanUsageChart.assign({
-                                  lines: rings.map(({ring, window}) => {
-                                      return {
-                                          label: window.label,
-                                          color: ringColors[ring].default,
-                                          points: history
-                                              .filter(({windowId}) => windowId === window.windowId)
-                                              .map((point) => {
-                                                  return {
-                                                      at: point.recordedAt,
-                                                      percent: point.usedPercent,
-                                                  };
-                                              }),
-                                      };
-                                  }),
-                                  startAt: now - historyAge.milliseconds,
-                                  endAt: now,
-                                  hourCycle: inputs.hourCycle,
-                              })}></${VirAiChatPlanUsageChart}>
-                              <${VirAiChatPlanResets.assign({
-                                  authMethodId: inputs.authMethodId,
-                                  resetCreditCount: planLimits.resetCreditCount ?? undefined,
-                                  resetCredits: planLimits.resetCredits || undefined,
-                                  hourCycle: inputs.hourCycle,
-                              })}></${VirAiChatPlanResets}>
+                              ${inputs.fallbackMethod
+                                  ? renderPlan(getPlan(inputs.pickedMethod))
+                                  : nothing}
+                              ${renderPlan(active)}
                           </div>
                       `
                     : nothing}

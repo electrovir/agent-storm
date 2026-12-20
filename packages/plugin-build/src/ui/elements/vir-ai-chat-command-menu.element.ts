@@ -43,6 +43,14 @@ export type ComposerMenuRow = {
 }>;
 
 const menusWithPendingScroll = new WeakSet<HTMLElement>();
+const rowTemplatesByMenu = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        rows: ReadonlyArray<Readonly<ComposerMenuRow>>;
+        activeIndex: number;
+        templates: ReadonlyArray<ReturnType<typeof html>>;
+    }>
+>();
 
 /**
  * The rows matching the word typed at the composer's caret, such as its commands and skills, shown
@@ -126,6 +134,7 @@ export const VirAiChatCommandMenu = defineAppElement<{
     `,
     render({inputs: {rows, activeIndex, emptyText, loadingText, label}, dispatch, events, host}) {
         if (!rows?.length) {
+            rowTemplatesByMenu.delete(host);
             return html`
                 <div class="empty">${rows ? emptyText : loadingText}</div>
             `;
@@ -153,7 +162,13 @@ export const VirAiChatCommandMenu = defineAppElement<{
                             });
                         }
 
-                        return rows.map((row, index) => {
+                        const previous = rowTemplatesByMenu.get(host);
+                        const canReuseRows = previous?.rows === rows;
+                        if (canReuseRows && previous.activeIndex === activeIndex) {
+                            return previous.templates;
+                        }
+
+                        function renderRow(row: Readonly<ComposerMenuRow>, index: number) {
                             return html`
                                 <div
                                     class=${classMap({
@@ -204,7 +219,35 @@ export const VirAiChatCommandMenu = defineAppElement<{
                                     })}
                                 </div>
                             `;
+                        }
+
+                        const templates = canReuseRows
+                            ? previous.templates.slice()
+                            : rows.map((row, index) => {
+                                  const cached = previous?.templates[index];
+                                  return cached &&
+                                      previous.rows[index] === row &&
+                                      (previous.activeIndex === index) === (activeIndex === index)
+                                      ? cached
+                                      : renderRow(row, index);
+                              });
+                        if (canReuseRows) {
+                            [
+                                previous.activeIndex,
+                                activeIndex,
+                            ].forEach((index) => {
+                                const row = rows[index];
+                                if (row) {
+                                    templates[index] = renderRow(row, index);
+                                }
+                            });
+                        }
+                        rowTemplatesByMenu.set(host, {
+                            rows,
+                            activeIndex,
+                            templates,
                         });
+                        return templates;
                     },
                 )}
             </div>

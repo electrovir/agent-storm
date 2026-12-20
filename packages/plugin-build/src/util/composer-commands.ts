@@ -4,6 +4,7 @@ import {
     filterMap,
     getObjectTypedValues,
     getOrSetFromMap,
+    mapObjectValuesSync,
 } from '@augment-vir/common';
 import {
     ComposerCommandKind,
@@ -52,15 +53,19 @@ export function detectComposerMenuTrigger({
     | Readonly<{trigger: ComposerTrigger}>
     | Readonly<{pathTrigger: ComposerPathTrigger}>
     | undefined {
-    const beforeCaret = text.slice(0, cursor);
+    const caret = Math.min(cursor, text.length);
     const whitespace = /\s/;
-    let wordStart = beforeCaret.length;
-    while (wordStart > 0 && !whitespace.test(beforeCaret.charAt(wordStart - 1))) {
+    let wordStart = caret;
+    while (wordStart > 0 && !whitespace.test(text.charAt(wordStart - 1))) {
         wordStart--;
     }
-    const word = beforeCaret.slice(wordStart);
-    const rangeStart = cursor - word.length;
-    if (word.startsWith('@')) {
+    if (wordStart === caret) {
+        return undefined;
+    }
+    const rangeStart = cursor - (caret - wordStart);
+    const prefix = text.charAt(wordStart);
+    if (prefix === '@') {
+        const word = text.slice(wordStart, caret);
         const folderEnd = word.lastIndexOf('/') + 1 || 1;
         return {
             pathTrigger: {
@@ -70,30 +75,37 @@ export function detectComposerMenuTrigger({
                 rangeEnd: cursor,
             },
         };
-    } else if (word.startsWith('/')) {
-        const wordEnd = cursor + (/^\S*/.exec(text.slice(cursor))?.[0].length || 0);
+    } else if (prefix === '/') {
+        const remainingWord = /\S*/y;
+        remainingWord.lastIndex = caret;
+        const wordEnd = cursor + (remainingWord.exec(text)?.[0].length || 0);
         return /[/\\]/.test(text.slice(rangeStart + 1, wordEnd))
             ? undefined
             : {
                   trigger: {
                       kind: ComposerCommandKind.Command,
-                      query: word.slice(1),
+                      query: text.slice(wordStart + 1, caret),
                       rangeStart,
                       rangeEnd: cursor,
                   },
               };
     } else {
-        const sign = /^\p{Sc}/u.exec(word)?.[0];
-        return sign && !/^\.?\d/.test(word.slice(sign.length))
-            ? {
+        const currencySign = /\p{Sc}/uy;
+        currencySign.lastIndex = wordStart;
+        if (!currencySign.test(text) || currencySign.lastIndex > caret) {
+            return undefined;
+        }
+        const query = text.slice(currencySign.lastIndex, caret);
+        return /^\.?\d/.test(query)
+            ? undefined
+            : {
                   trigger: {
                       kind: ComposerCommandKind.Skill,
-                      query: word.slice(sign.length),
+                      query,
                       rangeStart,
                       rangeEnd: cursor,
                   },
-              }
-            : undefined;
+              };
     }
 }
 
@@ -146,10 +158,11 @@ function scoreMatch(
         fuzzy?: number | undefined;
     }>,
 ) {
-    if (value.length <= query.length) {
+    const extraLength = value.length - query.length;
+    if (extraLength <= 0) {
         return value === query ? tiers.exact : undefined;
     }
-    const lengthPenalty = Math.min(64, value.length - query.length);
+    const lengthPenalty = Math.min(64, extraLength);
     const includesIndex = value.indexOf(query);
     if (includesIndex === 0) {
         return tiers.prefix + lengthPenalty;
@@ -157,7 +170,9 @@ function scoreMatch(
         if (tiers.boundary != undefined) {
             const boundaryIndex = matchBoundaryCharacters.includes(value.charAt(includesIndex - 1))
                 ? includesIndex - 1
-                : findBoundary(value);
+                : includesIndex < extraLength
+                  ? findBoundary(value)
+                  : -1;
             if (boundaryIndex !== -1) {
                 return tiers.boundary + (boundaryIndex + 1) * 2 + lengthPenalty;
             }
@@ -197,9 +212,22 @@ const composerCommandKindLabels: Readonly<Record<ComposerCommandKind, string>> =
     [ComposerCommandKind.Skill]: 'skill',
 };
 
+const composerCommandOrigins = mapObjectValuesSync(
+    composerCommandSourceLabels,
+    (_source, sourceLabel) => {
+        return mapObjectValuesSync(composerCommandKindLabels, (_kind, kindLabel) => {
+            const label = `${sourceLabel} ${kindLabel}`;
+            return {
+                label,
+                searchLabel: label.toLowerCase(),
+            };
+        });
+    },
+);
+
 /** Where a command comes from and what it is, such as "Repo skill". */
-export function describeComposerCommandOrigin(command: Readonly<ComposerCommand>) {
-    return `${composerCommandSourceLabels[command.source]} ${composerCommandKindLabels[command.kind]}`;
+export function describeComposerCommandOrigin({source, kind}: Readonly<ComposerCommand>) {
+    return composerCommandOrigins[source][kind].label;
 }
 
 /** What starts a command's word in a message. */
@@ -261,31 +289,67 @@ const originMatchTiers = {
     includes: 44,
 } as const;
 
+type LowercaseText = Readonly<{text: string; lowercase: string}>;
+
+const lowercaseCommandNames = new WeakMap<Readonly<ComposerCommand>, LowercaseText>();
+const lowercaseCommandDescriptions = new WeakMap<Readonly<ComposerCommand>, LowercaseText>();
+
+function readLowercaseText<Entry extends object>(
+    cache: WeakMap<Readonly<Entry>, LowercaseText>,
+    entry: Readonly<Entry>,
+    text: string,
+) {
+    const cached = cache.get(entry);
+    if (cached?.text === text) {
+        return cached.lowercase;
+    }
+    const lowercase = text.toLowerCase();
+    cache.set(entry, {
+        text,
+        lowercase,
+    });
+    return lowercase;
+}
+
 function createCommandScorer(text: string) {
     const query = createMatchQuery(text);
     if (!query) {
         return undefined;
     }
-    const scoresByOrigin = new Map<string, number>();
+    let scoresByOrigin: Map<string, number> | undefined;
     return (command: Readonly<ComposerCommand>) => {
-        const nameScore = scoreMatch(command.name.toLowerCase(), query, nameMatchTiers) ?? Infinity;
+        const nameScore =
+            scoreMatch(
+                readLowercaseText(lowercaseCommandNames, command, command.name),
+                query,
+                nameMatchTiers,
+            ) ?? Infinity;
         if (nameScore <= descriptionMatchTiers.exact) {
             return nameScore;
         }
-        const textScore = Math.min(
-            nameScore,
-            scoreMatch(command.description.toLowerCase(), query, descriptionMatchTiers) ?? Infinity,
-        );
+        const description = command.description;
+        const textScore = description
+            ? Math.min(
+                  nameScore,
+                  scoreMatch(
+                      readLowercaseText(lowercaseCommandDescriptions, command, description),
+                      query,
+                      descriptionMatchTiers,
+                  ) ?? Infinity,
+              )
+            : nameScore;
         if (textScore <= originMatchTiers.exact) {
             return textScore;
         }
-        const origin = describeComposerCommandOrigin(command);
-        const score = Math.min(
-            textScore,
-            getOrSetFromMap(scoresByOrigin, origin, () => {
-                return scoreMatch(origin.toLowerCase(), query, originMatchTiers) ?? Infinity;
-            }),
-        );
+        const origin = composerCommandOrigins[command.source][command.kind].searchLabel;
+        scoresByOrigin ||= new Map();
+        const cachedOriginScore = scoresByOrigin.get(origin);
+        const originScore =
+            cachedOriginScore ?? scoreMatch(origin, query, originMatchTiers) ?? Infinity;
+        if (cachedOriginScore == undefined) {
+            scoresByOrigin.set(origin, originScore);
+        }
+        const score = Math.min(textScore, originScore);
         return score === Infinity ? undefined : score;
     };
 }
@@ -364,12 +428,13 @@ export function formatComposerPathEntry(entry: Readonly<ComposerPathEntry>) {
     return entry.isFolder ? `${entry.name}/` : entry.name;
 }
 
-function comparePathEntries({
-    left,
-    right,
-}: Readonly<{left: Readonly<ComposerPathEntry>; right: Readonly<ComposerPathEntry>}>) {
+const comparePathEntries: NonNullable<
+    Parameters<ReadonlyArray<Readonly<ComposerPathEntry>>['toSorted']>[0]
+> = function comparePathEntries(left, right) {
     return Number(right.isFolder) - Number(left.isFolder) || left.name.localeCompare(right.name);
-}
+};
+
+const lowercasePathNames = new WeakMap<Readonly<ComposerPathEntry>, LowercaseText>();
 
 /**
  * The entries `trigger`'s menu lists, best match first, then folders before files. Dot files and
@@ -384,14 +449,7 @@ export function listComposerMenuPaths({
 }>) {
     const query = createMatchQuery(trigger.query);
     if (!query) {
-        return entries
-            .filter((entry) => !entry.name.startsWith('.'))
-            .sort((left, right) => {
-                return comparePathEntries({
-                    left,
-                    right,
-                });
-            });
+        return entries.filter((entry) => !entry.name.startsWith('.')).sort(comparePathEntries);
     }
     const showsDotEntries = query.text.startsWith('.');
     return filterMap(
@@ -400,7 +458,11 @@ export function listComposerMenuPaths({
             if (!showsDotEntries && entry.name.startsWith('.')) {
                 return undefined;
             }
-            const score = scoreMatch(entry.name.toLowerCase(), query, nameMatchTiers);
+            const score = scoreMatch(
+                readLowercaseText(lowercasePathNames, entry, entry.name),
+                query,
+                nameMatchTiers,
+            );
             return score == undefined
                 ? undefined
                 : {
@@ -411,13 +473,7 @@ export function listComposerMenuPaths({
         check.isDefined,
     )
         .sort((left, right) => {
-            return (
-                left.score - right.score ||
-                comparePathEntries({
-                    left: left.entry,
-                    right: right.entry,
-                })
-            );
+            return left.score - right.score || comparePathEntries(left.entry, right.entry);
         })
         .map(({entry}) => entry);
 }

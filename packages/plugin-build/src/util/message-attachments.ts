@@ -55,11 +55,12 @@ export type AttachmentGallery = {
 /** Reads an upload's name and kind back out of its path. */
 export function toMessageAttachment(path: string): MessageAttachment {
     const name = path.replace(uploadPathRegExp, '$1');
+    const fileExtension = extractExtension(name);
     return {
         path,
         name,
         tag: toAttachmentTag(name),
-        isImage: imageExtensions.includes(extractExtension(name).extension.toLowerCase()),
+        isImage: imageExtensions.includes(fileExtension.extension.toLowerCase()),
         isPastedText: name === pastedTextFilename,
     };
 }

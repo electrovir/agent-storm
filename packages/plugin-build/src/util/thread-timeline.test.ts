@@ -156,6 +156,47 @@ describe(groupThreadsByRepo.name, () => {
         );
     });
 
+    it('gives duplicate repo entries independent sorted thread lists', () => {
+        const threads = [
+            createThread({
+                id: 'older',
+                lastUserMessageAt: 1,
+            }),
+            createThread({
+                id: 'newer',
+                lastUserMessageAt: 2,
+            }),
+        ];
+        const groups = groupThreadsByRepo({
+            repos: [
+                {
+                    path: '/repos/app',
+                    name: 'First',
+                },
+                {
+                    path: '/repos/app',
+                    name: 'Second',
+                },
+            ],
+            threads,
+        });
+        assert.isLengthExactly(groups, 2);
+        assert.notStrictEquals(groups[0].threads, groups[1].threads);
+        assert.deepEquals(
+            groups.map(({threads: groupThreads}) => groupThreads.map(({id}) => id)),
+            [
+                [
+                    'newer',
+                    'older',
+                ],
+                [
+                    'newer',
+                    'older',
+                ],
+            ],
+        );
+    });
+
     it('groups threads with a blank repo path once', () => {
         const threads = [
             createThread({
@@ -360,6 +401,36 @@ describe(buildTimeline.name, () => {
         );
     });
 
+    it('reuses a work row with the same gap and rebuilds it when the gap fills or returns', () => {
+        const first = createItem({
+            id: 'first',
+        });
+        const second = createItem({
+            id: 'second',
+        });
+        const reply = createItem({
+            id: 'reply',
+            kind: ThreadItemKind.AssistantMessage,
+        });
+        const items = [
+            first,
+            second,
+        ].concat(new Array<ThreadItem>(1), reply);
+        const initial = assertWrap.isDefined(buildTimeline(items)[0]);
+        assert.strictEquals(buildTimeline(items.slice())[0], initial);
+
+        const replacement = createItem({
+            id: 'replacement',
+        });
+        const filled = assertWrap.isDefined(buildTimeline(items.with(2, replacement))[0]);
+        assert.deepEquals(filled.items, [
+            first,
+            second,
+            replacement,
+        ]);
+        assert.isFalse(2 in assertWrap.isDefined(buildTimeline(items.slice())[0]).items);
+    });
+
     it('reuses row groupings when text streams into older rows', () => {
         const reads = {
             kind: 0,
@@ -517,11 +588,17 @@ describe(readTimelineImagePaths.name, () => {
 });
 
 describe(summarizeWork.name, () => {
-    it('names two kinds of work and counts the rest', () => {
+    it('names the first two kinds of work and counts the remaining kinds with labels', () => {
         assert.strictEquals(
             summarizeWork([
                 createItem({
+                    kind: ThreadItemKind.Notice,
+                }),
+                createItem({
                     kind: ThreadItemKind.Command,
+                }),
+                createItem({
+                    kind: ThreadItemKind.ShellCommand,
                 }),
                 createItem({
                     kind: ThreadItemKind.FileChange,
@@ -532,8 +609,11 @@ describe(summarizeWork.name, () => {
                 createItem({
                     kind: ThreadItemKind.Reasoning,
                 }),
+                createItem({
+                    kind: ThreadItemKind.ToolCall,
+                }),
             ]),
-            'Ran 2 commands, Changed 1 file +1 more',
+            'Ran 2 commands, Changed 1 file +2 more',
         );
     });
     it('counts repeated reasoning', () => {
@@ -688,6 +768,31 @@ describe(findTurnTimings.name, () => {
                     endedAt: 9000,
                 },
             },
+        );
+    });
+
+    it('times the first turn when it closes without any new items', () => {
+        const firstTurnItems = items.filter(({turnId}) => turnId === 'first');
+        assert.deepEquals(
+            [
+                findTurnTimings({
+                    items: firstTurnItems,
+                    isLatestTurnOpen: true,
+                }),
+                findTurnTimings({
+                    items: firstTurnItems,
+                    isLatestTurnOpen: false,
+                }),
+            ],
+            [
+                {},
+                {
+                    'first-reply': {
+                        startedAt: 1000,
+                        endedAt: 9000,
+                    },
+                },
+            ],
         );
     });
 });

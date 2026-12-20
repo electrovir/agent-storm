@@ -1,13 +1,8 @@
 // cspell:words unpushed
 import {PrStatus, sidebarThreadOrigins, type PluginCallResponse} from '@agent-storm/common';
-import {indexContributionsById, type AppContext} from '@agent-storm/core/frontend';
+import {type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {
-    extractErrorMessage,
-    filterMap,
-    getOrSetFromMap,
-    type SelectFrom,
-} from '@augment-vir/common';
+import {extractErrorMessage, filterMap, type SelectFrom} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {
     buildPluginId,
@@ -338,7 +333,10 @@ export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread
 /** Skips re-indexing a thread list by id on every lookup while the same list is current. */
 const threadIndexesByList = new WeakMap<
     ReadonlyArray<Readonly<Thread>>,
-    ReadonlyMap<Thread['id'], Readonly<Thread>>
+    {
+        byId: Map<Thread['id'], Readonly<Thread>>;
+        nextIndex: number;
+    }
 >();
 
 export function findListedThread(
@@ -348,13 +346,36 @@ export function findListedThread(
     if (threadId == undefined || !threads?.length) {
         return undefined;
     }
-    const firstThread = threads[0];
+    const previous = threadIndexesByList.get(threads);
+    const firstThread = previous ? undefined : threads[0];
     if (firstThread?.id === threadId) {
         return firstThread;
     }
-    return getOrSetFromMap(threadIndexesByList, threads, () => {
-        return indexContributionsById(threads);
-    }).get(threadId);
+    const index = previous || {
+        byId: new Map<Thread['id'], Readonly<Thread>>(),
+        nextIndex: 0,
+    };
+    if (!previous) {
+        threadIndexesByList.set(threads, index);
+    }
+    const cached = index.byId.get(threadId);
+    if (cached) {
+        return cached;
+    }
+    while (index.nextIndex < threads.length) {
+        const thread = threads[index.nextIndex++];
+        if (!thread) {
+            continue;
+        }
+        const id = thread.id;
+        if (!index.byId.has(id)) {
+            index.byId.set(id, thread);
+            if (id === threadId) {
+                return thread;
+            }
+        }
+    }
+    return undefined;
 }
 
 export function findStateThread(state: Readonly<BuildState>, threadId: Thread['id']) {

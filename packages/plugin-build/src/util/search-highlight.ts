@@ -1,4 +1,4 @@
-import {escapeStringForRegExp, getOrSetFromMap} from '@augment-vir/common';
+import {escapeStringForRegExp} from '@augment-vir/common';
 import {html} from 'element-vir';
 
 const searchTermPattern = /\S+/g;
@@ -62,8 +62,13 @@ export function splitSearchMatches({
     const matches: {index: number; length: number}[] | undefined =
         searchTerms.length > 1 ? [] : undefined;
     if (searchTerms.length && text) {
-        const patterns = getOrSetFromMap(patternsByTermList, searchTerms, () => []);
-        patterns.length = searchTerms.length;
+        const cachedPatterns = patternsByTermList.get(searchTerms);
+        const patterns = cachedPatterns || [];
+        if (!cachedPatterns) {
+            patternsByTermList.set(searchTerms, patterns);
+        } else if (patterns.length > searchTerms.length) {
+            patterns.length = searchTerms.length;
+        }
         searchTerms.forEach((term, termIndex) => {
             if (!term) {
                 return;
@@ -119,10 +124,14 @@ export function renderHighlighted({
     if (!text || !searchTerms.length) {
         return text;
     }
-    return splitSearchMatches({
+    const runs = splitSearchMatches({
         text,
         searchTerms,
-    }).map(({text: runText, isMatch}) => {
+    });
+    if (runs.length === 1 && !runs[0]?.isMatch) {
+        return text;
+    }
+    return runs.map(({text: runText, isMatch}) => {
         // prettier-ignore
         return isMatch ? html`<mark>${runText}</mark>` : runText;
     });

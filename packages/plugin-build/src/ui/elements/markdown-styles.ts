@@ -88,6 +88,9 @@ function markWords({
 }
 
 function wrapCodeBlocks(markupHtml: string) {
+    if (!markupHtml.includes('<pre><code')) {
+        return markupHtml;
+    }
     return markupHtml.replaceAll(codeBlockPattern, (_match, language = 'text', code) => {
         return (
             `<div class="chat-markdown-codeblock" data-language="${language}">` +

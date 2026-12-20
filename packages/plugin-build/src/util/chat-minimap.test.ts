@@ -203,6 +203,69 @@ function createTurnEntry(turnId: string, top: number) {
 }
 
 describe(getMinimapViewport.name, () => {
+    it('keeps an empty current turn ID when a later turn has an ID', () => {
+        const viewport = getMinimapViewport({
+            entries: [
+                createTurnEntry('', 0),
+                createTurnEntry('second', 100),
+            ],
+            view: {
+                top: 0,
+                bottom: 160,
+            },
+            contentBottom: 200,
+            jumpOffset: 24,
+        });
+        assert.strictEquals(viewport.currentId, '');
+    });
+
+    it('reuses the visible turn list while the current turn changes', () => {
+        const entries = [
+            createTurnEntry('first', 0),
+            createTurnEntry('second', 100),
+        ];
+        const viewport = {
+            entries,
+            view: {
+                top: 60,
+                bottom: 160,
+            },
+            contentBottom: 200,
+            jumpOffset: 24,
+        };
+        const first = getMinimapViewport(viewport);
+        const next = getMinimapViewport({
+            ...viewport,
+            view: {
+                top: 80,
+                bottom: 180,
+            },
+            previousInViewIds: first.inViewIds,
+        });
+        assert.strictEquals(next.inViewIds, first.inViewIds);
+        assert.deepEquals(
+            [
+                first.currentId,
+                next.currentId,
+            ],
+            [
+                'first',
+                'second',
+            ],
+        );
+        assert.deepEquals(
+            getMinimapViewport({
+                ...viewport,
+                entries: entries.with(1, createTurnEntry('replacement', 100)),
+                previousInViewIds: next.inViewIds,
+            }).inViewIds,
+            [
+                'first',
+                'replacement',
+            ],
+        );
+    });
+
     it('reuses each turn measurement only within the current update', () => {
         const positions = [
             0,

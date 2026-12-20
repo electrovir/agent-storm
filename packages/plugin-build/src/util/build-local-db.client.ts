@@ -45,6 +45,10 @@ export async function setRepoCollapsed({
     repoPath,
     isCollapsed,
 }: Readonly<{repoPath: string; isCollapsed: boolean}>) {
+    const changedPaths = pendingCollapseLoad.changedPaths;
+    if (!changedPaths && collapsedRepoPaths.value.includes(repoPath) === isCollapsed) {
+        return;
+    }
     const otherPaths = collapsedRepoPaths.value.filter((path) => path !== repoPath);
     const paths = isCollapsed
         ? [
@@ -52,7 +56,6 @@ export async function setRepoCollapsed({
               repoPath,
           ]
         : otherPaths;
-    const changedPaths = pendingCollapseLoad.changedPaths;
     if (changedPaths) {
         pendingCollapseLoad.changedPaths = new Set([
             ...changedPaths,

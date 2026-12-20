@@ -65,23 +65,28 @@ function haveSameTurnIds({
     if (previous.length !== next.length) {
         return false;
     }
-    return next.every((nextTurn, index) => {
+    let index = 0;
+    for (const nextTurn of next) {
         const previousTurn = previous[index];
-        return previousTurn === nextTurn || previousTurn?.id === nextTurn.id;
-    });
+        if (previousTurn !== nextTurn && previousTurn?.id !== nextTurn.id) {
+            return false;
+        }
+        index++;
+    }
+    return true;
 }
 
 /** Pixels between neighboring ticks while the rail has room for them. */
 const tickSpacing = 8;
 /** Pixels a jumped-to message lands below the top of the scroller. */
 const jumpOffset = 24;
-/** How wide each tick is drawn, by its distance from the hovered tick. Farther ticks use the last. */
+/** How wide each nearby tick is drawn, by its distance from the hovered tick. */
 const tickScales = [
     1,
     0.667,
     0.417,
-    0.333,
 ] as const;
+const distantTickScale = 0.333;
 
 /** Markdown as one line of the text it renders. */
 function toPlainText(markdown: string) {
@@ -287,18 +292,21 @@ export const VirAiChatMinimap = defineAppElement<{
             if (!scroller || !isRailShown()) {
                 return;
             }
+            const previous = host.instanceState;
             const next = getMinimapViewport({
                 entries: findTurnEntries(),
                 view: scroller.getBoundingClientRect(),
                 contentBottom: scroller.firstElementChild?.getBoundingClientRect().bottom ?? 0,
                 jumpOffset,
+                previousInViewIds: previous.inViewIds,
             });
-            if (
-                next.currentId !== host.instanceState.currentId ||
-                next.isAtEnd !== host.instanceState.isAtEnd ||
-                !check.deepEquals(host.instanceState.inViewIds, next.inViewIds)
-            ) {
+            if (next.inViewIds !== previous.inViewIds) {
                 updateState(next);
+            } else if (next.currentId !== previous.currentId || next.isAtEnd !== previous.isAtEnd) {
+                updateState({
+                    currentId: next.currentId,
+                    isAtEnd: next.isAtEnd,
+                });
             }
         }
 
@@ -419,26 +427,31 @@ export const VirAiChatMinimap = defineAppElement<{
 
         function readTickLayout() {
             const cachedLayout = tickLayoutsByMinimap.get(host);
-            if (
+            const canReuseTicks =
                 cachedLayout?.inViewIds === state.inViewIds &&
-                cachedLayout.activeIndex === state.activeIndex &&
-                cachedLayout.currentId === state.currentId
-            ) {
-                if (cachedLayout.turns === inputs.turns) {
-                    return cachedLayout;
-                } else if (
+                (cachedLayout.turns === inputs.turns ||
                     haveSameTurnIds({
                         previous: cachedLayout.turns,
                         next: inputs.turns,
-                    })
-                ) {
-                    const layout = {
-                        ...cachedLayout,
-                        turns: inputs.turns,
-                    };
-                    tickLayoutsByMinimap.set(host, layout);
-                    return layout;
+                    }));
+            const currentId = state.currentId;
+            const isSameCurrentId = cachedLayout?.currentId === currentId;
+            let currentIndex = canReuseTicks && isSameCurrentId ? cachedLayout.currentIndex : -1;
+            if (canReuseTicks && !isSameCurrentId && currentId != undefined) {
+                currentIndex = inputs.turns.findIndex((turn) => turn.id === currentId);
+            }
+            if (canReuseTicks && cachedLayout.activeIndex === state.activeIndex) {
+                if (cachedLayout.turns === inputs.turns && isSameCurrentId) {
+                    return cachedLayout;
                 }
+                const layout = {
+                    ...cachedLayout,
+                    turns: inputs.turns,
+                    currentId,
+                    currentIndex,
+                };
+                tickLayoutsByMinimap.set(host, layout);
+                return layout;
             }
             const inViewIdSet = getOrSetFromMap(
                 inViewSetsByIds,
@@ -449,19 +462,14 @@ export const VirAiChatMinimap = defineAppElement<{
                 cachedLayout?.turns.length === turnCount
                     ? cachedLayout.templates
                     : new Map<number, TickTemplate>();
-            /** Found in the same pass that builds the ticks, which reruns as the user scrolls. */
-            let currentIndex = -1;
-            const ticks = inputs.turns.map(({id}, index) => {
-                if (currentIndex < 0 && id === state.currentId) {
-                    currentIndex = index;
-                }
+            function renderTick(id: string, index: number) {
                 const distance =
                     state.activeIndex == undefined
-                        ? tickScales.length - 1
+                        ? tickScales.length
                         : Math.abs(index - state.activeIndex);
                 const isInView = inViewIdSet.has(id);
                 const isActive = distance === 0;
-                const scale = tickScales[distance] || tickScales[3];
+                const scale = tickScales[distance] || distantTickScale;
                 const cached = tickTemplates.get(index);
                 if (
                     cached?.isInView === isInView &&
@@ -486,12 +494,40 @@ export const VirAiChatMinimap = defineAppElement<{
                     template,
                 });
                 return template;
-            });
+            }
+
+            const ticks = canReuseTicks
+                ? cachedLayout.ticks.slice()
+                : inputs.turns.map(({id}, index) => {
+                      if (currentIndex < 0 && id === currentId) {
+                          currentIndex = index;
+                      }
+                      return renderTick(id, index);
+                  });
+            if (canReuseTicks) {
+                const radius = tickScales.length - 1;
+                [
+                    cachedLayout.activeIndex,
+                    state.activeIndex,
+                ].forEach((activeIndex) => {
+                    if (activeIndex == undefined) {
+                        return;
+                    }
+                    const start = Math.max(0, activeIndex - radius);
+                    const end = Math.min(turnCount - 1, activeIndex + radius);
+                    for (let index = start; index <= end; index++) {
+                        const turn = inputs.turns[index];
+                        if (turn) {
+                            ticks[index] = renderTick(turn.id, index);
+                        }
+                    }
+                });
+            }
             const layout = {
                 turns: inputs.turns,
                 inViewIds: state.inViewIds,
                 activeIndex: state.activeIndex,
-                currentId: state.currentId,
+                currentId,
                 templates: tickTemplates,
                 ticks,
                 currentIndex,

@@ -161,20 +161,20 @@ export const VirBuildQuickSearchModal = defineAppElement<{
         const folderInfo = inputs.context.folderData.value.folderInfo;
         const groups = inputs.arrangeGroups(state.query);
         const hits = getOrSetFromMap(hitsByGroupList, groups, () => {
-            return groups.flatMap(({repo, threads}): QuickSearchHit[] => {
-                return [
-                    {
+            const orderedHits: QuickSearchHit[] = [];
+            groups.forEach(({repo, threads}) => {
+                orderedHits.push({
+                    repo,
+                    thread: undefined,
+                });
+                threads.forEach((thread) => {
+                    orderedHits.push({
                         repo,
-                        thread: undefined,
-                    },
-                    ...threads.map((thread) => {
-                        return {
-                            repo,
-                            thread,
-                        };
-                    }),
-                ];
+                        thread,
+                    });
+                });
             });
+            return orderedHits;
         });
         const selectedIndex = Math.min(state.selectedIndex, hits.length - 1);
 

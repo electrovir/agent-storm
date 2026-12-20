@@ -8,7 +8,6 @@ import {
     type KeyboardShortcut,
 } from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
-import {getOrSetFromMap} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {
     classMap,
@@ -154,44 +153,50 @@ type CachedMenu<Item> = Readonly<{
 }>;
 
 /** The menu rows depend on ranking inputs. Insertion uses the live trigger range. */
-function getCachedMenu<Source extends object, Item>({
-    cache,
-    source,
-    rankingKey,
-    list,
-    toRow,
-}: Readonly<{
-    cache: WeakMap<Source, CachedMenu<Item>>;
-    source: Source;
-    rankingKey: string;
-    list: (source: Source) => ReadonlyArray<Readonly<Item>>;
-    toRow: (item: Readonly<Item>) => ComposerMenuRow;
-}>) {
-    const cached = cache.get(source);
-    if (cached?.rankingKey === rankingKey) {
-        return cached;
-    }
-    const items = list(source);
-    const menu =
-        cached?.items.length === items.length &&
-        items.every((item, index) => item === cached.items[index])
-            ? {
-                  ...cached,
-                  rankingKey,
-              }
-            : {
-                  rankingKey,
-                  items,
-                  rows: items.map(toRow),
-              };
-    cache.set(source, menu);
-    return menu;
-}
+function createMenuReader<Item extends object>(toRow: (item: Readonly<Item>) => ComposerMenuRow) {
+    const menusByList = new WeakMap<ReadonlyArray<Readonly<Item>>, CachedMenu<Item>>();
+    const rowsByItem = new WeakMap<Readonly<Item>, Readonly<ComposerMenuRow>>();
 
-const commandMenusByList = new WeakMap<
-    ReadonlyArray<Readonly<ComposerCommand>>,
-    CachedMenu<ComposerCommand>
->();
+    function readRow(item: Readonly<Item>) {
+        const cached = rowsByItem.get(item);
+        if (cached) {
+            return cached;
+        }
+        const row = toRow(item);
+        rowsByItem.set(item, row);
+        return row;
+    }
+
+    return function readMenu({
+        source,
+        rankingKey,
+        list,
+    }: Readonly<{
+        source: ReadonlyArray<Readonly<Item>>;
+        rankingKey: string;
+        list: (source: ReadonlyArray<Readonly<Item>>) => ReadonlyArray<Readonly<Item>>;
+    }>) {
+        const cached = menusByList.get(source);
+        if (cached?.rankingKey === rankingKey) {
+            return cached;
+        }
+        const items = list(source);
+        const menu =
+            cached?.items.length === items.length &&
+            items.every((item, index) => item === cached.items[index])
+                ? {
+                      ...cached,
+                      rankingKey,
+                  }
+                : {
+                      rankingKey,
+                      items,
+                      rows: items.map(readRow),
+                  };
+        menusByList.set(source, menu);
+        return menu;
+    };
+}
 
 function toCommandMenuRow(command: Readonly<ComposerCommand>): ComposerMenuRow {
     return {
@@ -204,17 +209,15 @@ function toCommandMenuRow(command: Readonly<ComposerCommand>): ComposerMenuRow {
     };
 }
 
-const pathMenusByList = new WeakMap<
-    ReadonlyArray<Readonly<ComposerPathEntry>>,
-    CachedMenu<ComposerPathEntry>
->();
-
 function toPathMenuRow(entry: Readonly<ComposerPathEntry>): ComposerMenuRow {
     return {
         label: formatComposerPathEntry(entry),
         icon: entry.isFolder ? folderIcon : fileIcon,
     };
 }
+
+const readCommandMenu = createMenuReader(toCommandMenuRow);
+const readPathMenu = createMenuReader(toPathMenuRow);
 
 function renderShortcutTooltip(label: string, shortcuts: ReadonlyArray<KeyboardShortcut>) {
     return guard(
@@ -845,8 +848,7 @@ export const VirAiChatComposer = defineAppElement<{
         const menuTrigger = trigger || pathTrigger;
         const commandMenu =
             trigger && inputs.commands
-                ? getCachedMenu({
-                      cache: commandMenusByList,
+                ? readCommandMenu({
                       source: inputs.commands,
                       rankingKey: `${includesComposerMenuCommands(trigger)}:${trigger.query}`,
                       list(commands) {
@@ -855,7 +857,6 @@ export const VirAiChatComposer = defineAppElement<{
                               trigger,
                           });
                       },
-                      toRow: toCommandMenuRow,
                   })
                 : undefined;
         /** A listing of another folder stays out, and the menu shows it loading. */
@@ -865,8 +866,7 @@ export const VirAiChatComposer = defineAppElement<{
                 : undefined;
         const pathMenu =
             pathTrigger && pathEntries
-                ? getCachedMenu({
-                      cache: pathMenusByList,
+                ? readPathMenu({
                       source: pathEntries,
                       rankingKey: pathTrigger.query,
                       list(entries) {
@@ -875,7 +875,6 @@ export const VirAiChatComposer = defineAppElement<{
                               trigger: pathTrigger,
                           });
                       },
-                      toRow: toPathMenuRow,
                   })
                 : undefined;
         const menuRows = trigger ? commandMenu?.rows : pathMenu?.rows;
@@ -1147,12 +1146,16 @@ export const VirAiChatComposer = defineAppElement<{
                          * render that created it. Read the live `host.instanceInputs`, not the
                          * render's `inputs`, to see the current attachments.
                          */
-                        const paths = host.instanceInputs.attachments.flatMap(
-                            ({path: uploadedPath}) => {
-                                return uploadedPath ? [uploadedPath] : [];
-                            },
-                        );
-                        const index = paths.indexOf(path);
+                        const paths: string[] = [];
+                        let index = -1;
+                        host.instanceInputs.attachments.forEach(({path: uploadedPath}) => {
+                            if (uploadedPath) {
+                                if (index < 0 && uploadedPath === path) {
+                                    index = paths.length;
+                                }
+                                paths.push(uploadedPath);
+                            }
+                        });
                         if (index < 0) {
                             return;
                         }
@@ -1245,18 +1248,24 @@ export const VirAiChatComposer = defineAppElement<{
                         if (!command) {
                             return mention;
                         }
-                        const marks = getOrSetFromMap(mentionMarksByCommand, command, () => {
-                            return new Map();
-                        });
-                        return getOrSetFromMap(marks, mention, () => {
-                            const color = findCommandMentionColor(command);
-                            const style = css`
-                                background-color: ${color};
-                                box-shadow: 0 0 0 2px ${color};
-                            `;
-                            // prettier-ignore
-                            return html`<mark style=${style}>${mention}</mark>`;
-                        });
+                        const cachedMarks = mentionMarksByCommand.get(command);
+                        const cached = cachedMarks?.get(mention);
+                        if (cached) {
+                            return cached;
+                        }
+                        const color = findCommandMentionColor(command);
+                        const style = css`
+                            background-color: ${color};
+                            box-shadow: 0 0 0 2px ${color};
+                        `;
+                        // prettier-ignore
+                        const mark = html`<mark style=${style}>${mention}</mark>`;
+                        const marks = cachedMarks || new Map<string, typeof mark>();
+                        marks.set(mention, mark);
+                        if (!cachedMarks) {
+                            mentionMarksByCommand.set(command, marks);
+                        }
+                        return mark;
                     });
                 },
             );
@@ -1284,6 +1293,36 @@ export const VirAiChatComposer = defineAppElement<{
                     renderHighlights(inputs.text.slice(menuTrigger.rangeEnd)),
                 ]
               : renderHighlights(inputs.text);
+
+        function renderMcpChip(target: Readonly<McpTarget>) {
+            const targetKey = findMcpTargetKey(target);
+            return guard(
+                [
+                    targetKey,
+                    'threadId' in target,
+                    state.isMcpOpen,
+                    inputs.isMobile,
+                ],
+                () => {
+                    return keyed(
+                        targetKey,
+                        html`
+                            <${VirAiChatMcp.assign({
+                                target,
+                                isOpen: state.isMcpOpen,
+                                isMobile: inputs.isMobile,
+                            })}
+                                ${listen(VirAiChatMcp.events.openChange, (event) => {
+                                    updateState({
+                                        isMcpOpen: event.detail,
+                                    });
+                                })}
+                            ></${VirAiChatMcp}>
+                        `,
+                    );
+                },
+            );
+        }
 
         /**
          * Renders can repeat before the next frame, and the fit reads layout, so it runs once per
@@ -1584,24 +1623,7 @@ export const VirAiChatComposer = defineAppElement<{
                                 );
                             })}
                         ></${VirAiChatPermissions}>
-                        ${inputs.mcpTarget
-                            ? keyed(
-                                  findMcpTargetKey(inputs.mcpTarget),
-                                  html`
-                                      <${VirAiChatMcp.assign({
-                                          target: inputs.mcpTarget,
-                                          isOpen: state.isMcpOpen,
-                                          isMobile: inputs.isMobile,
-                                      })}
-                                          ${listen(VirAiChatMcp.events.openChange, (event) => {
-                                              updateState({
-                                                  isMcpOpen: event.detail,
-                                              });
-                                          })}
-                                      ></${VirAiChatMcp}>
-                                  `,
-                              )
-                            : nothing}
+                        ${inputs.mcpTarget ? renderMcpChip(inputs.mcpTarget) : nothing}
                         <${VirAiChatModelPicker.assign({
                             provider: inputs.provider,
                             customProviderId: inputs.customProviderId,

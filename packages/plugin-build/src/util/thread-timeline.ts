@@ -1,6 +1,6 @@
 import {type FolderInfo} from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
-import {getOrSetFromMap, typedObjectFromEntries, type SelectFrom} from '@augment-vir/common';
+import {setOwnValue, type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 import {ThreadItemKind, ThreadItemStatus, type Thread, type ThreadItem} from '../build-api.js';
 
 /** A checkout the sidebar lists threads under. */
@@ -51,6 +51,19 @@ const listedPathsByRepos = new WeakMap<
     ReadonlySet<ThreadRepo['path']>
 >();
 
+function readListedRepoPaths(repos: ReadonlyArray<ThreadRepo>) {
+    const cached = listedPathsByRepos.get(repos);
+    if (cached) {
+        return cached;
+    }
+    const paths = new Set<ThreadRepo['path']>();
+    repos.forEach(({path}) => {
+        paths.add(path);
+    });
+    listedPathsByRepos.set(repos, paths);
+    return paths;
+}
+
 /**
  * Groups threads in saved repo order. Repos missing from `repos` get groups at the end, ordered by
  * path.
@@ -71,9 +84,8 @@ export function groupThreadsByRepo({
             };
         });
     }
-    const listedPaths = getOrSetFromMap(listedPathsByRepos, repos, () => {
-        return new Set(repos.map(({path}) => path));
-    });
+    const listedPaths = readListedRepoPaths(repos);
+    const hasUniqueRepoPaths = listedPaths.size === repos.length;
     const threadsByRepo = Map.groupBy(threads, ({repoPath}) => repoPath);
     const unlistedRepoPaths: string[] = [];
     for (const repoPath of threadsByRepo.keys()) {
@@ -83,11 +95,12 @@ export function groupThreadsByRepo({
     }
     unlistedRepoPaths.sort();
     function buildGroup(repo: ThreadRepo) {
-        const repoThreads =
-            threadsByRepo
-                .get(repo.path)
-                ?.toSorted((first, second) => second.lastUserMessageAt - first.lastUserMessageAt) ||
-            [];
+        const groupedThreads = threadsByRepo.get(repo.path);
+        /** Two repos with the same path would otherwise get the same array as their `threads`. */
+        const repoThreads = (hasUniqueRepoPaths ? groupedThreads : groupedThreads?.slice()) || [];
+        if (repoThreads.length > 1) {
+            repoThreads.sort((first, second) => second.lastUserMessageAt - first.lastUserMessageAt);
+        }
         return {
             repo,
             threads: repoThreads,
@@ -143,6 +156,12 @@ function removeItems({
     return items.filter((item) => !removedIds.has(item.id));
 }
 
+/**
+ * Item arrays this module already knows are sorted by `order`, so `upsertItems` only checks where
+ * new items join them.
+ */
+const orderedItemLists = new WeakSet<ReadonlyArray<Readonly<ThreadItem>>>();
+
 /** Replaces items with the same id, adds the rest, and orders the result by timeline position. */
 export function upsertItems({
     items,
@@ -152,12 +171,17 @@ export function upsertItems({
     changedItems: ReadonlyArray<Readonly<ThreadItem>>;
 }>) {
     /** Runs for every streamed item change, so a single changed item skips building a `Set`. */
-    const mergedItems = check.isLengthExactly(changedItems, 1)
-        ? items.filter((item) => item.id !== changedItems[0].id)
-        : removeItems({
-              items,
-              removedItems: changedItems,
-          });
+    const changedId = check.isLengthExactly(changedItems, 1) ? changedItems.at(0)?.id : undefined;
+    const mergedItems =
+        changedId == undefined
+            ? removeItems({
+                  items,
+                  removedItems: changedItems,
+              })
+            : items.filter(({id}) => id !== changedId);
+    const firstOrderCheckIndex = orderedItemLists.has(items)
+        ? Math.max(0, mergedItems.length - 1)
+        : 0;
     changedItems.forEach((item) => {
         mergedItems.push(item);
     });
@@ -166,7 +190,7 @@ export function upsertItems({
      * the sort in the common case.
      */
     let followingOrder = Infinity;
-    for (let itemIndex = mergedItems.length - 1; itemIndex >= 0; itemIndex--) {
+    for (let itemIndex = mergedItems.length - 1; itemIndex >= firstOrderCheckIndex; itemIndex--) {
         const order = assertWrap.isDefined(mergedItems[itemIndex]).order;
         if (order <= followingOrder) {
             followingOrder = order;
@@ -174,6 +198,7 @@ export function upsertItems({
             return mergedItems.sort((first, second) => first.order - second.order);
         }
     }
+    orderedItemLists.add(mergedItems);
     return mergedItems;
 }
 
@@ -214,6 +239,9 @@ export function applyItemDelta(
         ...item,
         text: item.text + delta,
     });
+    if (orderedItemLists.has(items)) {
+        orderedItemLists.add(nextItems);
+    }
     if (itemIndex < items.length - 1) {
         deltaItemIndexes.set(nextItems, itemIndex);
     }
@@ -286,16 +314,23 @@ const timelineLayoutsByItems = new WeakMap<
 
 /** The image paths of every item in a timeline entry, as one array that is reused per `items` array. */
 export function readTimelineImagePaths(items: TimelineEntry['items']) {
-    return getOrSetFromMap(imagePathsByEntryItems, items, () => {
-        return items.flatMap(({imagePaths}) => imagePaths);
-    });
+    const cached = imagePathsByEntryItems.get(items);
+    if (cached) {
+        return cached;
+    }
+    const paths = items.flatMap(({imagePaths}) => imagePaths);
+    imagePathsByEntryItems.set(items, paths);
+    return paths;
 }
 
 /** The last in-progress item of a timeline entry, or `undefined` when none is in progress. */
 export function findLastLiveTimelineItem(items: TimelineEntry['items']) {
-    const itemIndex = getOrSetFromMap(liveItemIndexesByEntryItems, items, () => {
-        return items.findLastIndex(({status}) => status === ThreadItemStatus.InProgress);
-    });
+    const cachedIndex = liveItemIndexesByEntryItems.get(items);
+    const itemIndex =
+        cachedIndex ?? items.findLastIndex(({status}) => status === ThreadItemStatus.InProgress);
+    if (cachedIndex == undefined) {
+        liveItemIndexesByEntryItems.set(items, itemIndex);
+    }
     return itemIndex < 0 ? undefined : items[itemIndex];
 }
 
@@ -369,30 +404,29 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
             continue;
         }
         const kind = timelineEntryKinds[item.kind];
+        const cachedEntry = entriesByFirstItem.get(item);
+        let hasSameItems = !!cachedEntry;
         if (kind === TimelineEntryKind.Work) {
             while (endIndex < items.length) {
                 const nextItem = items[endIndex];
                 if (!nextItem || timelineEntryKinds[nextItem.kind] !== TimelineEntryKind.Work) {
                     break;
                 }
+                hasSameItems &&= cachedEntry?.items[endIndex - itemIndex] === nextItem;
                 endIndex++;
             }
         }
         while (endIndex < items.length && !(endIndex in items)) {
             isSparse = true;
+            hasSameItems &&= cachedEntry?.items[endIndex - itemIndex] == undefined;
             endIndex++;
         }
         rowStarts.push(itemIndex);
-        const cachedEntry = entriesByFirstItem.get(item);
         if (
             cachedEntry?.kind === kind &&
             cachedEntry.key === item.id &&
             cachedEntry.items.length === endIndex - itemIndex &&
-            (cachedEntry.items.length === 1 ||
-                // eslint-disable-next-line unicorn/prefer-array-some -- some skips gaps in sparse timelines
-                cachedEntry.items.findIndex(
-                    (cachedItem, offset) => items[itemIndex + offset] !== cachedItem,
-                ) < 0)
+            (cachedEntry.items.length === 1 || hasSameItems)
         ) {
             timeline.push(cachedEntry);
             continue;
@@ -422,9 +456,16 @@ export type TurnTiming = {
     endedAt: number;
 };
 
+type TurnTimingsByItem = Readonly<Record<ThreadItem['id'], Readonly<TurnTiming>>>;
+
+export const emptyTurnTimings: TurnTimingsByItem = Object.freeze({});
+
 const turnTimingsByItems = new WeakMap<
     ReadonlyArray<Readonly<ThreadItem>>,
-    Map<boolean, Readonly<Record<ThreadItem['id'], Readonly<TurnTiming>>>>
+    PartialWithUndefined<{
+        allTurns: TurnTimingsByItem;
+        priorTurns: TurnTimingsByItem;
+    }>
 >();
 
 /**
@@ -440,50 +481,54 @@ export function findTurnTimings({
     items: ReadonlyArray<Readonly<ThreadItem>>;
     isLatestTurnOpen: boolean;
 }>) {
-    const timings = getOrSetFromMap(turnTimingsByItems, items, () => new Map());
-    return getOrSetFromMap(timings, isLatestTurnOpen, () => {
-        const openTurnId = isLatestTurnOpen
-            ? items.findLast((item) => item.turnId)?.turnId
-            : undefined;
-        const turns = new Map<
-            ThreadItem['turnId'],
-            {
-                lastItem: Readonly<ThreadItem>;
-                startedAt: number;
-                latestUpdate: number;
-            }
-        >();
-        items.forEach((item) => {
-            if (!item.turnId || item.turnId === openTurnId) {
-                return;
-            }
-            const turn = getOrSetFromMap(turns, item.turnId, () => {
-                return {
-                    lastItem: item,
-                    startedAt: Number.POSITIVE_INFINITY,
-                    latestUpdate: Number.NEGATIVE_INFINITY,
-                };
+    const cachedTimings = turnTimingsByItems.get(items);
+    const timingKey = isLatestTurnOpen ? 'priorTurns' : 'allTurns';
+    const cached = cachedTimings?.[timingKey];
+    if (cached) {
+        return cached;
+    }
+    const openTurnId = isLatestTurnOpen ? items.findLast((item) => item.turnId)?.turnId : undefined;
+    const turns = new Map<
+        ThreadItem['turnId'],
+        {
+            lastItem: Readonly<ThreadItem>;
+            startedAt: number;
+            latestUpdate: number;
+        }
+    >();
+    items.forEach((item) => {
+        const {turnId} = item;
+        if (!turnId || turnId === openTurnId) {
+            return;
+        }
+        const turn = turns.get(turnId);
+        if (!turn) {
+            turns.set(turnId, {
+                lastItem: item,
+                startedAt: item.createdAt,
+                latestUpdate: item.updatedAt,
             });
-            turn.lastItem = item;
-            turn.startedAt = Math.min(turn.startedAt, item.createdAt);
-            turn.latestUpdate = Math.max(turn.latestUpdate, item.updatedAt);
-        });
-        /**
-         * Runs again for every streamed change, so this skips the extra arrays and per-turn `{key,
-         * value}` objects `arrayToObject` allocates.
-         */
-        return typedObjectFromEntries(
-            Array.from(turns.values(), ({lastItem, startedAt, latestUpdate}) => {
-                return [
-                    lastItem.id,
-                    {
-                        startedAt,
-                        endedAt: Math.max(startedAt, latestUpdate),
-                    } satisfies TurnTiming,
-                ] as const;
-            }),
-        );
+            return;
+        }
+        turn.lastItem = item;
+        turn.startedAt = Math.min(turn.startedAt, item.createdAt);
+        turn.latestUpdate = Math.max(turn.latestUpdate, item.updatedAt);
     });
+    const timings: Record<ThreadItem['id'], TurnTiming> = turns.size ? {} : emptyTurnTimings;
+    turns.forEach(({lastItem, startedAt, latestUpdate}) => {
+        setOwnValue(timings, lastItem.id, {
+            startedAt,
+            endedAt: Math.max(startedAt, latestUpdate),
+        });
+    });
+    if (cachedTimings) {
+        cachedTimings[timingKey] = timings;
+    } else {
+        turnTimingsByItems.set(items, {
+            [timingKey]: timings,
+        });
+    }
+    return timings;
 }
 
 /** Counts a noun whose plural adds an "s". */
@@ -538,21 +583,21 @@ export function summarizeWork(items: ReadonlyArray<Readonly<ThreadItem>>) {
     items.forEach(({kind}) => {
         counts.set(kind, (counts.get(kind) ?? 0) + 1);
     });
-    const summaries: string[] = [];
-    let additionalKinds = 0;
+    let shown = '';
+    let kindCount = 0;
     counts.forEach((count, kind) => {
         const summarize = workSummaries[kind];
         if (!summarize) {
             return;
         }
-        if (summaries.length < 2) {
-            summaries.push(summarize(count));
-        } else {
-            additionalKinds++;
+        kindCount++;
+        if (kindCount === 1) {
+            shown = summarize(count);
+        } else if (kindCount === 2) {
+            shown += `, ${summarize(count)}`;
         }
     });
-    const shown = summaries.join(', ');
-    const summary = additionalKinds ? `${shown} +${additionalKinds} more` : shown;
+    const summary = kindCount > 2 ? `${shown} +${kindCount - 2} more` : shown;
     workSummariesByItems.set(items, summary);
     return summary;
 }

@@ -1,4 +1,4 @@
-import {createArray, type SelectFrom} from '@augment-vir/common';
+import {type SelectFrom} from '@augment-vir/common';
 import {ThreadItemKind, type ThreadItem} from '../build-api.js';
 import {stripMessageAttachments} from './message-attachments.js';
 
@@ -106,12 +106,15 @@ function findTurnBoundary(turnCount: number, isBeforeBoundary: (index: number) =
     return start;
 }
 
+const emptyVisibleTurnIds: ReadonlyArray<string> = Object.freeze([]);
+
 /** Entries are in vertical layout order. The last turn ends at `contentBottom`. */
 export function getMinimapViewport({
     entries,
     view,
     contentBottom,
     jumpOffset,
+    previousInViewIds = emptyVisibleTurnIds,
 }: Readonly<{
     entries: ArrayLike<
         Readonly<{
@@ -122,6 +125,11 @@ export function getMinimapViewport({
     view: Readonly<SelectFrom<DOMRectReadOnly, {top: true; bottom: true}>>;
     contentBottom: number;
     jumpOffset: number;
+    /**
+     * The `inViewIds` of the last call. When the visible turn ids match it, the returned
+     * `inViewIds` is this same array, so a caller can compare by identity.
+     */
+    previousInViewIds?: ReadonlyArray<string> | undefined;
 }>) {
     const topsByIndex = new Map<number, number>();
     function readTurnTop(index: number) {
@@ -140,15 +148,25 @@ export function getMinimapViewport({
     const afterVisible = findTurnBoundary(entries.length, (index) => {
         return readTurnTop(index) < view.bottom;
     });
-    const inViewIds = createArray(Math.max(0, afterVisible - firstVisible), (offset) => {
-        return entries[firstVisible + offset]?.dataset.turnId || '';
-    });
-    const currentIndex = inViewIds.findIndex((_id, index) => {
-        return readTurnTop(firstVisible + index + 1) > view.top + jumpOffset;
-    });
+    const visibleCount = Math.max(0, afterVisible - firstVisible);
+    const jumpTarget = view.top + jumpOffset;
+    let currentId: string | undefined;
+    let changedIds: string[] | undefined =
+        previousInViewIds.length === visibleCount ? undefined : [];
+    for (let offset = 0; offset < visibleCount; offset++) {
+        const index = firstVisible + offset;
+        const id = entries[index]?.dataset.turnId || '';
+        if (!changedIds && id !== previousInViewIds[offset]) {
+            changedIds = previousInViewIds.slice(0, offset);
+        }
+        changedIds?.push(id);
+        if (currentId == undefined && readTurnTop(index + 1) > jumpTarget) {
+            currentId = id;
+        }
+    }
     return {
-        inViewIds,
-        currentId: inViewIds[currentIndex],
+        inViewIds: changedIds || previousInViewIds,
+        currentId,
         isAtEnd: contentBottom <= view.bottom + 1,
     };
 }
