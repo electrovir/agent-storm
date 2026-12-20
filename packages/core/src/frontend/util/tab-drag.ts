@@ -1,3 +1,5 @@
+import {type SelectFrom} from '@augment-vir/common';
+
 /** How far the pointer moves before a press becomes a drag, so a plain click still clicks. */
 const dragThresholdPx = 5;
 
@@ -58,6 +60,13 @@ export function countElementsBefore({
     }, 0);
 }
 
+export function isPointerDragPress({
+    pointerType,
+    button,
+}: Readonly<SelectFrom<PointerEvent, {pointerType: true; button: true}>>) {
+    return pointerType !== 'touch' && button === 0;
+}
+
 /**
  * Follows a mouse or pen press until it's released, and reports it as a drag once it moves far
  * enough. Touch is left alone, so a finger still scrolls and long-presses. The press starts no text
@@ -79,7 +88,7 @@ export function trackPointerDrag({
     /** Given the release, or undefined when the drag was cancelled. */
     onEnd: (event: PointerEvent | undefined) => void;
 }>) {
-    if (event.pointerType === 'touch' || event.button !== 0) {
+    if (!isPointerDragPress(event)) {
         return;
     }
     const drag = {

@@ -1,12 +1,19 @@
 import {
     folderInfoShape,
+    publicUserShape,
     savedRepoShape,
     settingsShape,
     tabSelectionShape,
 } from '@agent-storm/common';
 import {checkWrap} from '@augment-vir/assert';
 import {clamp, omitObjectKeys, type PartialWithUndefined} from '@augment-vir/common';
-import {checkValidShape, defineShape, recordShape, type ShapeInitType} from 'object-shape-tester';
+import {
+    checkValidShape,
+    defineShape,
+    optionalShape,
+    recordShape,
+    type ShapeInitType,
+} from 'object-shape-tester';
 
 type Listener<T> = (value: T) => void;
 
@@ -109,6 +116,9 @@ export function defineRememberedSelection(key: string) {
 export type RememberedSelection = ReturnType<typeof defineRememberedSelection>;
 
 const sidebarSnapshotShape = defineShape({
+    user: optionalShape(publicUserShape, {
+        alsoUndefined: true,
+    }),
     folders: [
         folderInfoShape,
     ],

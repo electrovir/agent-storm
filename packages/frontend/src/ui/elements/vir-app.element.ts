@@ -135,19 +135,27 @@ function findShownNotificationIds(
     notifications: ReadonlyArray<AppNotification>,
     route: ReadonlyArray<string>,
 ) {
-    return notifications
-        .filter((notification) => {
-            return isNotificationRouteShown({
-                paths: notification.paths,
+    let ids: string[] | undefined;
+    for (const {id, paths} of notifications) {
+        if (
+            isNotificationRouteShown({
+                paths,
                 route,
-            });
-        })
-        .map((notification) => notification.id);
+            })
+        ) {
+            ids ||= [];
+            ids.push(id);
+        }
+    }
+    return ids;
 }
 
 export const VirApp = defineAppElement()({
     tagName: 'vir-app',
     state() {
+        const openedNotificationPaths = new Observable<ReadonlyArray<string> | undefined>({
+            defaultValue: undefined,
+        });
         const folderData = createFolderData();
         const paneRestarts = createPaneRestarts(folderData);
         const uiLayout = createUiLayout(folderData);
@@ -157,6 +165,11 @@ export const VirApp = defineAppElement()({
         });
         return {
             route: router.readCurrentRoute(),
+            openedNotificationPaths,
+            openNotification(paths: ReadonlyArray<string>) {
+                navigateWindow(paths);
+                openedNotificationPaths.setValue(paths);
+            },
             folderData,
             paneRestarts,
             uiLayout,
@@ -247,17 +260,26 @@ export const VirApp = defineAppElement()({
         globalThis.addEventListener('keydown', openSettingsOnShortcut, true);
         const inAppNotifications = startInAppNotifications({
             async onNotification(notification) {
-                state.notifications.setValue([
-                    ...state.notifications.value
-                        .filter((existing) => {
-                            return !doNotificationRoutesMatch({
-                                paths: existing.paths,
-                                otherPaths: notification.paths,
-                            });
-                        })
-                        .slice(-4),
+                const visibleNotifications = [
                     notification,
-                ]);
+                ];
+                const currentNotifications = state.notifications.value;
+                let index = currentNotifications.length;
+                while (index > 0 && visibleNotifications.length < 5) {
+                    index--;
+                    const existing = currentNotifications[index];
+                    if (
+                        existing &&
+                        !doNotificationRoutesMatch({
+                            paths: existing.paths,
+                            otherPaths: notification.paths,
+                        })
+                    ) {
+                        visibleNotifications.push(existing);
+                    }
+                }
+                visibleNotifications.reverse();
+                state.notifications.setValue(visibleNotifications);
                 if (notification.isPersistent) {
                     return;
                 }
@@ -276,8 +298,10 @@ export const VirApp = defineAppElement()({
             },
             async onRouteSeen(paths) {
                 const seenIds = findShownNotificationIds(state.notifications.value, paths);
-                dismissNotifications(state.notifications, seenIds);
-                inAppNotifications.sendDismissed(seenIds);
+                if (seenIds) {
+                    dismissNotifications(state.notifications, seenIds);
+                    inAppNotifications.sendDismissed(seenIds);
+                }
                 await closePushNotifications({
                     route: paths,
                 });
@@ -287,11 +311,7 @@ export const VirApp = defineAppElement()({
             inAppNotifications,
             disposers: [
                 () => inAppNotifications.stop(),
-                startPushNotifications((paths) => {
-                    router.setRoute({
-                        paths,
-                    });
-                }),
+                startPushNotifications(state.openNotification),
                 state.folderData.listen(true, ({snapshot}, previous) => {
                     if (
                         !previous ||
@@ -307,6 +327,7 @@ export const VirApp = defineAppElement()({
                     }
                 }),
                 router.listen(true, (route) => {
+                    state.openedNotificationPaths.setValue(undefined);
                     updateState({
                         route,
                     });
@@ -350,6 +371,7 @@ export const VirApp = defineAppElement()({
             `;
         }
 
+        const openedNotificationPaths = state.openedNotificationPaths.value;
         const context: AppContext = {
             screenSize: state.screenSize,
             hourCycle: state.hourCycle.value,
@@ -360,6 +382,16 @@ export const VirApp = defineAppElement()({
             activityStates: state.plugins.value.activityStates,
             plugins: state.plugins,
             isInActivityTab: false,
+            consumeNotificationOpen(activityId) {
+                if (
+                    openedNotificationPaths?.[0] !== activityId ||
+                    state.openedNotificationPaths.value !== openedNotificationPaths
+                ) {
+                    return false;
+                }
+                state.openedNotificationPaths.setValue(undefined);
+                return true;
+            },
             renderActivityTab({paths, navigate}) {
                 const tabContext: AppContext = {
                     ...context,
@@ -508,7 +540,7 @@ export const VirApp = defineAppElement()({
                     state.inAppNotifications?.sendDismissed([
                         event.detail.id,
                     ]);
-                    context.navigate(event.detail.paths);
+                    state.openNotification(event.detail.paths);
                 })}
                 ${listen(VirNotificationToasts.events.dismiss, (event) => {
                     dismissNotifications(state.notifications, [

@@ -83,28 +83,29 @@ export function subscribeLoginState(listener: (state: LoginState) => void) {
 
 /** Asks the server who is logged in, retrying until it answers. */
 async function checkLogin() {
-    try {
-        const result = await authClient.fetch(authStatusEndpoint)[HttpMethod.Get]();
-        if (result.Ok) {
-            setLoginState({
-                user: undefined,
-                ...result.Ok.responseData,
-            });
-            /**
-             * Another browser can create the first account, so a page showing the setup form keeps
-             * checking until it can show the login form instead.
-             */
-            if (result.Ok.responseData.hasUsers) {
-                return;
+    for (;;) {
+        try {
+            const result = await authClient.fetch(authStatusEndpoint)[HttpMethod.Get]();
+            if (result.Ok) {
+                setLoginState({
+                    user: undefined,
+                    ...result.Ok.responseData,
+                });
+                /**
+                 * Another browser can create the first account, so a page showing the setup form
+                 * keeps checking until it can show the login form instead.
+                 */
+                if (result.Ok.responseData.hasUsers) {
+                    return;
+                }
             }
+        } catch {
+            /** The server is down. The retry below waits for it. */
         }
-    } catch {
-        /** The server is down. The retry below waits for it. */
+        await wait({
+            seconds: 2,
+        });
     }
-    await wait({
-        seconds: 2,
-    });
-    await checkLogin();
 }
 
 /**

@@ -286,6 +286,8 @@ export type AppContext = Readonly<{
     folderMenuSources: ReadonlyArray<FolderMenuSource>;
     /** Set inside an Activity tab, which can't hold another and doesn't touch remembered selections. */
     isInActivityTab: boolean;
+    /** True once for the activity a notification opened, until the window navigates away. */
+    consumeNotificationOpen(activityId: string): boolean;
     /**
      * Renders an Activity tab's activity. `vir-app` supplies it because the activities' elements
      * import the pane groups that hold Activity tabs.

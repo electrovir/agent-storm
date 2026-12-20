@@ -1,10 +1,5 @@
 import {type PaneTab, type TabState} from '@agent-storm/common';
-import {
-    getObjectTypedEntries,
-    getObjectTypedKeys,
-    getOrSetFromMap,
-    typedObjectFromEntries,
-} from '@augment-vir/common';
+import {getObjectTypedKeys, getOrSetFromMap, setOwnValue} from '@augment-vir/common';
 import {checkValidShape, partialShape, type Shape} from 'object-shape-tester';
 
 const partialTabStateShapes = new WeakMap<Shape, Shape>();
@@ -22,49 +17,58 @@ export function resolveTabState<const TabStateShape extends Shape>({
     tabState: Readonly<TabState> | undefined;
 }>) {
     const defaults: Readonly<TabState> = tabStateShape.default;
-    if (tabState == undefined) {
-        return typedObjectFromEntries(
-            getObjectTypedEntries(defaults),
-        ) satisfies TabState as TabStateShape['runtimeType'];
-    }
     const defaultKeys = getObjectTypedKeys(defaults);
-    if (!defaultKeys.length) {
-        return {} satisfies TabState as TabStateShape['runtimeType'];
-    }
     /** `checkValidShape` keeps the compiled checker on the partial shape. */
-    const ownValueShape = getOrSetFromMap(partialTabStateShapes, tabStateShape, () => {
-        return partialShape(tabStateShape);
+    const ownValueShape =
+        tabState && defaultKeys.length
+            ? getOrSetFromMap(partialTabStateShapes, tabStateShape, () => {
+                  return partialShape(tabStateShape);
+              })
+            : undefined;
+    const resolved: TabState = {};
+    defaultKeys.forEach((key) => {
+        const value = tabState?.[key];
+        const isValid =
+            value !== undefined &&
+            ownValueShape &&
+            checkValidShape(
+                {
+                    [key]: value,
+                },
+                ownValueShape,
+            );
+        setOwnValue(resolved, key, isValid ? value : defaults[key]);
     });
-    return typedObjectFromEntries(
-        defaultKeys.map((key) => {
-            const value = tabState[key];
-            const isValid =
-                value !== undefined &&
-                checkValidShape(
-                    {
-                        [key]: value,
-                    },
-                    ownValueShape,
-                );
-            return [
-                key,
-                isValid ? value : defaults[key],
-            ];
-        }),
-    ) satisfies TabState as TabStateShape['runtimeType'];
+    return resolved satisfies TabState as TabStateShape['runtimeType'];
 }
 
 export function resolvePaneTabState<const TabStateShape extends Shape>({
     tab,
     tabStateShape,
 }: Readonly<{tab: Readonly<PaneTab>; tabStateShape: TabStateShape}>) {
-    const states = getOrSetFromMap(resolvedTabStatesByShape, tabStateShape, () => new WeakMap());
-    return getOrSetFromMap(states, tab, () => {
-        return resolveTabState({
+    const states = resolvedTabStatesByShape.get(tabStateShape);
+    const cached = states?.get(tab);
+    if (cached) {
+        return cached satisfies TabState as TabStateShape['runtimeType'];
+    }
+    const resolved = resolveTabState({
+        tabStateShape,
+        tabState: tab.state,
+    });
+    if (states) {
+        states.set(tab, resolved);
+    } else {
+        resolvedTabStatesByShape.set(
             tabStateShape,
-            tabState: tab.state,
-        });
-    }) satisfies TabState as TabStateShape['runtimeType'];
+            new WeakMap([
+                [
+                    tab,
+                    resolved,
+                ],
+            ]),
+        );
+    }
+    return resolved;
 }
 
 function trimUnusedLanes<Lanes extends ReadonlyArray<string | undefined>>(lanes: Lanes) {
@@ -92,6 +96,9 @@ export function placeInLanes({
         }
         return undefined;
     });
+    if (keptKeys.size === activeKeys.size) {
+        return trimUnusedLanes(keptLanes);
+    }
     const newKeys = keys.filter((key) => !keptKeys.has(key)).values();
     const firstKey = newKeys.next();
     if (firstKey.done) {

@@ -44,9 +44,6 @@ describe(createFolderSessions.name, () => {
             assert.strictEquals(path, sessionListEndpoint.path);
             return ++reads === 1 ? startupResponse.promise : Response.json(initialSessions);
         };
-        const unscoped = createFolderSessions({
-            folder: '/repo',
-        });
         const scoped = createFolderSessions({
             folder: '/repo',
             scope: scopedSession.scope,
@@ -54,6 +51,9 @@ describe(createFolderSessions.name, () => {
         const peer = createFolderSessions({
             folder: '/repo',
             scope: scopedSession.scope,
+        });
+        const unscoped = createFolderSessions({
+            folder: '/repo',
         });
         try {
             await waitUntil(() => !!reads);

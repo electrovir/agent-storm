@@ -3,6 +3,7 @@ import {
     PluginDecision,
     pluginDecisionEndpoint,
     pluginEntryShape,
+    pluginManifestShape,
     pluginsEndpoint,
     pluginsResponseShape,
     PluginStatus,
@@ -107,6 +108,57 @@ function createRegistryFixture(
 }
 
 describe(createPluginRegistry.name, () => {
+    it('lists only plugins with a manifest awaiting approval, in catalog order', async () => {
+        const catalog = {
+            ...pluginsResponseShape.default,
+            revision: startupRevision,
+            plugins: [
+                PluginStatus.Changed,
+                PluginStatus.Active,
+                PluginStatus.Blocked,
+                PluginStatus.NeedsApproval,
+                PluginStatus.NeedsApproval,
+            ].map((status, index) => {
+                return {
+                    ...pluginEntryShape.default,
+                    id: `plugin-${index}`,
+                    status,
+                    manifest:
+                        index === 4
+                            ? undefined
+                            : {
+                                  ...pluginManifestShape.default,
+                                  activities: [],
+                                  panes: [],
+                              },
+                };
+            }),
+        };
+        const fixture = createRegistryFixture((path) => {
+            assert.strictEquals(path, pluginsEndpoint.path);
+            return Response.json(catalog);
+        });
+        const loaded = new DeferredPromise<undefined>();
+        const stopListening = fixture.registry.listen(true, ({response}) => {
+            if (response) {
+                loaded.resolve(undefined);
+            }
+        });
+        try {
+            await loaded.promise;
+            assert.deepEquals(
+                fixture.registry.value.pendingPlugins.map(({id}) => id),
+                [
+                    'plugin-0',
+                    'plugin-3',
+                ],
+            );
+        } finally {
+            stopListening();
+            fixture.destroy();
+        }
+    });
+
     it('reuses a catalog that already has the reported revision', async () => {
         const folderListingReady = new DeferredPromise<undefined>();
         const initialCatalog = {

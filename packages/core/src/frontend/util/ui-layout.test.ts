@@ -12,6 +12,7 @@ import {HttpMethod} from '@rest-vir/api';
 import {Observable} from 'element-vir';
 import {client} from './api-client.js';
 import {type FolderData} from './folder-data.js';
+import {defineRememberedSelection} from './local-storage-client.js';
 import {createUiLayout} from './ui-layout.js';
 
 const newestLayout = {
@@ -187,6 +188,120 @@ describe(createUiLayout.name, () => {
             layout.destroy();
             folderData.destroy();
             client.fetchOverride = originalFetch;
+        }
+    });
+
+    it('saves the activity bar values applied before a queued write starts', async () => {
+        const originalFetch = client.fetchOverride;
+        const layoutLoaded = new DeferredPromise<undefined>();
+        const firstSaveStarted = new DeferredPromise<undefined>();
+        const firstSaveResponse = new DeferredPromise<Response>();
+        const secondSaveBody = new DeferredPromise<unknown>();
+        client.fetchOverride = (_url, request, {path}) => {
+            if (path === uiLayoutEndpoint.path) {
+                return Response.json(newestLayout);
+            }
+            assert.strictEquals(path, activityBarSaveEndpoint.path);
+            if (!firstSaveStarted.isSettled) {
+                firstSaveStarted.resolve(undefined);
+                return firstSaveResponse.promise;
+            }
+            assert.isString(request.body);
+            secondSaveBody.resolve(JSON.parse(request.body));
+            return Response.json(newestLayout);
+        };
+        const folderData = new Observable<FolderData>({
+            equalityCheck: undefined,
+            defaultValue: folderDataWithLayoutRevision(1),
+        });
+        const layout = createUiLayout(folderData);
+        const stopListening = layout.listen(false, () => {
+            layoutLoaded.resolve(undefined);
+        });
+        try {
+            await layoutLoaded.promise;
+            stopListening();
+            layout.setActivityBar({
+                order: ['first-write'],
+            });
+            await firstSaveStarted.promise;
+
+            const order = [...newestLayout.mainTabOrder];
+            const enabledActivities = {
+                'first-activity': false,
+            };
+            layout.setActivityBar({
+                order,
+                enabledActivities,
+            });
+            order.push('late-activity');
+            enabledActivities['first-activity'] = true;
+            firstSaveResponse.resolve(Response.json(newestLayout));
+
+            assert.deepEquals(await secondSaveBody.promise, {
+                order: newestLayout.mainTabOrder,
+                enabledActivities: {
+                    'first-activity': false,
+                },
+            });
+        } finally {
+            firstSaveResponse.resolve(Response.json(newestLayout));
+            layout.destroy();
+            folderData.destroy();
+            client.fetchOverride = originalFetch;
+        }
+    });
+
+    it('reads the browser selection only when the window has no usable selection', () => {
+        const folderData = new Observable<FolderData>({
+            defaultValue: {
+                folderInfo: new Map(),
+            },
+        });
+        const layout = createUiLayout(folderData);
+        const memory = defineRememberedSelection('fixture');
+        const reads = {
+            browser: 0,
+        };
+        const selection = {
+            ...memory,
+            window: {
+                ...memory.window,
+                read() {
+                    return 'window-selection';
+                },
+            },
+            browser: {
+                ...memory.browser,
+                read() {
+                    reads.browser++;
+                    return 'browser-selection';
+                },
+            },
+        };
+        try {
+            const windowMatch = layout.findRemembered(selection, (value) => value);
+            const browserReadsAfterWindow = reads.browser;
+            const browserMatch = layout.findRemembered(selection, (value) => {
+                return value === 'browser-selection' ? value : undefined;
+            });
+            assert.deepEquals(
+                {
+                    windowMatch,
+                    browserReadsAfterWindow,
+                    browserMatch,
+                    browserReads: reads.browser,
+                },
+                {
+                    windowMatch: 'window-selection',
+                    browserReadsAfterWindow: 0,
+                    browserMatch: 'browser-selection',
+                    browserReads: 1,
+                },
+            );
+        } finally {
+            layout.destroy();
+            folderData.destroy();
         }
     });
 });

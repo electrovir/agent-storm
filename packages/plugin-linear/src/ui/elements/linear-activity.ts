@@ -18,8 +18,8 @@ export function findRestoredListSegment(
     context: Readonly<SelectFrom<AppContext, {uiLayout: true}>>,
 ) {
     return (
-        context.uiLayout.readRemembered(linearMemory.selectedPage).find((segment) => {
-            return segment === inboxSegment || !!parseListSegment(segment);
+        context.uiLayout.findRemembered(linearMemory.selectedPage, (segment) => {
+            return segment === inboxSegment || parseListSegment(segment) ? segment : undefined;
         }) ||
         toListSegment({
             kind: LinearListKind.MyIssues,

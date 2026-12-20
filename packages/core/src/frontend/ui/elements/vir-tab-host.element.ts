@@ -1,12 +1,6 @@
 import {SplitDirection, SplitEdge, type PaneTab, type TabState} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {
-    clamp,
-    filterMap,
-    getObjectTypedValues,
-    getOrSetFromMap,
-    type PartialWithUndefined,
-} from '@augment-vir/common';
+import {clamp, filterMap, getObjectTypedKeys, type PartialWithUndefined} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {convertDuration} from 'date-vir';
 import {
@@ -44,7 +38,12 @@ import {
 import {isDebugLogEnabled, logDebug} from '../../util/debug-log.js';
 import {type NewTabRequest} from '../../util/plugin-api.js';
 import {staticTabRouter, toStaticTabRoute} from '../../util/static-tab-router.js';
-import {findElementIndexAt, queryInlineTabElements, trackPointerDrag} from '../../util/tab-drag.js';
+import {
+    findElementIndexAt,
+    isPointerDragPress,
+    queryInlineTabElements,
+    trackPointerDrag,
+} from '../../util/tab-drag.js';
 import {
     extractTabSelection,
     findDisplayedTabId,
@@ -84,6 +83,19 @@ const newTabButton = renderNewTabButton(LucidePlusIcon, 'New tab');
 const splitTabButton = renderNewTabButton(LucidePanelRightIcon, 'New tab in right split');
 /** Whether a splits table has a row split, so renders scan each table once. */
 const hasRowSplitByTable = new WeakMap<Readonly<TabLayout['splits']>, boolean>();
+
+function hasRowSplit(splits: Readonly<TabLayout['splits']>) {
+    const cached = hasRowSplitByTable.get(splits);
+    if (cached != undefined) {
+        return cached;
+    }
+    const hasRow = getObjectTypedKeys(splits).some(
+        (splitId) => splits[splitId]?.direction === SplitDirection.Row,
+    );
+    hasRowSplitByTable.set(splits, hasRow);
+    return hasRow;
+}
+
 const tabPathsByTab = new WeakMap<Readonly<PaneTab>, ViraTab['paths']>();
 const dropOrdersByTabIds = new WeakMap<
     ReadonlyArray<string>,
@@ -173,7 +185,11 @@ function readStripTabs({
     tabDisplays: TabHostDisplays;
     layoutTabs: Readonly<TabLayout['tabs']>;
 }>) {
-    const tabsByIds = getOrSetFromMap(stripTabsByDisplays, tabDisplays, () => new WeakMap());
+    let tabsByIds = stripTabsByDisplays.get(tabDisplays);
+    if (!tabsByIds) {
+        tabsByIds = new WeakMap();
+        stripTabsByDisplays.set(tabDisplays, tabsByIds);
+    }
     const cached = tabsByIds.get(tabIds);
     if (cached?.layoutTabs === layoutTabs) {
         return cached.tabs;
@@ -576,14 +592,17 @@ export const VirTabHost = defineAppElement<{
              */
             let inlineIndex = 0;
             let insertBefore = 0;
-            group.tabIds.forEach((otherTabId) => {
+            for (const otherTabId of group.tabIds) {
+                if (inlineIndex >= inlineTabs.length) {
+                    break;
+                }
                 if (!isAvailable(otherTabId)) {
-                    return;
+                    continue;
                 }
                 const element = inlineTabs[inlineIndex];
                 inlineIndex++;
                 if (!element || !otherTabId || otherTabId === tabId) {
-                    return;
+                    continue;
                 }
                 const rect = element.getBoundingClientRect();
                 others.push({
@@ -593,7 +612,7 @@ export const VirTabHost = defineAppElement<{
                 if (rect.left + rect.width / 2 < clientX) {
                     insertBefore++;
                 }
-            });
+            }
             const {originalIndex, remainingTabIndexes, remainingTabCount} = readDropOrder(
                 group.tabIds,
                 tabId,
@@ -650,10 +669,9 @@ export const VirTabHost = defineAppElement<{
                 clientX,
                 clientY,
             });
-            const isOwnGroup = group.tabIds.includes(tabId);
             if (edge) {
                 /** Splitting a group's only tab off itself changes nothing. */
-                return isOwnGroup && group.tabIds.length === 1
+                return group.tabIds.length === 1 && group.tabIds[0] === tabId
                     ? undefined
                     : {
                           apply(layoutToChange) {
@@ -666,7 +684,7 @@ export const VirTabHost = defineAppElement<{
                           preview: splitPreviewByEdge[edge](toHostRect(rect)),
                       };
             }
-            return isOwnGroup
+            return group.tabIds.includes(tabId)
                 ? undefined
                 : {
                       apply(layoutToChange) {
@@ -724,10 +742,6 @@ export const VirTabHost = defineAppElement<{
                   });
         }
 
-        /**
-         * Notes which tab a press landed on, for the context menu, and starts dragging it. Tabs are
-         * found by position, since `ViraTabs` doesn't put the tab on the event.
-         */
         function onStripPointerDown({
             event,
             stripTabs,
@@ -741,13 +755,18 @@ export const VirTabHost = defineAppElement<{
             if (!check.instanceOf(stripTabsElement, HTMLElement)) {
                 return;
             }
+            const canDrag = isDraggable && isPointerDragPress(event);
+            const isDebugging = isDebugLogEnabled();
+            if (!canDrag && !isDebugging) {
+                return;
+            }
             const tabIndex = findElementIndexAt({
                 elements: queryInlineTabElements(stripTabsElement.querySelector(ViraTabs.tagName)),
                 clientX: event.clientX,
                 clientY: event.clientY,
             });
             const tabId = stripTabs[tabIndex]?.paths.path;
-            if (isDebugLogEnabled()) {
+            if (isDebugging) {
                 logTabDebug('strip pointerdown', {
                     tabIndex,
                     tabId,
@@ -755,7 +774,7 @@ export const VirTabHost = defineAppElement<{
                     target: describeElement(event.composedPath()[0]),
                 });
             }
-            if (!tabId || !isDraggable) {
+            if (!tabId || !canDrag) {
                 return;
             }
             const previewFrame: {
@@ -809,13 +828,7 @@ export const VirTabHost = defineAppElement<{
             });
         }
 
-        const showSplitTabButton =
-            !inputs.isMobile &&
-            !getOrSetFromMap(hasRowSplitByTable, layout.splits, () => {
-                return getObjectTypedValues(layout.splits).some(
-                    (split) => split.direction === SplitDirection.Row,
-                );
-            });
+        const showSplitTabButton = !inputs.isMobile && !hasRowSplit(layout.splits);
 
         function renderStrip({
             tabIds,

@@ -32,9 +32,14 @@ const sessionIdsBySnapshot = new WeakMap<
     Readonly<FolderSessions>,
     Readonly<Record<PaneKind, ReadonlySet<string>>>
 >();
+/**
+ * Most folders are read by one pane group, so a list first caches only the scope read first. A
+ * second scope replaces that entry with every scope's sessions.
+ */
 const sessionScopesByList = new WeakMap<
     ReadonlyArray<SessionMeta>,
-    ReadonlyMap<string, ReadonlyArray<SessionMeta>> | undefined
+    | Readonly<{scope: string; matches: ReadonlyArray<SessionMeta>}>
+    | ReadonlyMap<string, ReadonlyArray<SessionMeta>>
 >();
 
 function readScopedSessions({
@@ -42,16 +47,22 @@ function readScopedSessions({
     scope,
 }: Readonly<{sessions: ReadonlyArray<SessionMeta>; scope: string}>) {
     const cached = sessionScopesByList.get(sessions);
-    if (!cached && !sessionScopesByList.has(sessions)) {
-        /** A folder used by just one pane group only needs that group's filtered list. */
-        sessionScopesByList.set(sessions, undefined);
-        return sessions.filter((session) => (session.scope || '') === scope);
-    }
-    const byScope = cached || Map.groupBy(sessions, (session) => session.scope || '');
     if (!cached) {
+        const matches = sessions.filter((session) => (session.scope || '') === scope);
+        sessionScopesByList.set(sessions, {
+            scope,
+            matches: matches.length === sessions.length ? sessions : matches.slice(),
+        });
+        return matches;
+    } else if (!('scope' in cached)) {
+        return cached.get(scope)?.slice() || [];
+    } else if (cached.scope === scope) {
+        return cached.matches.slice();
+    } else {
+        const byScope = Map.groupBy(sessions, (session) => session.scope || '');
         sessionScopesByList.set(sessions, byScope);
+        return byScope.get(scope)?.slice() || [];
     }
-    return byScope.get(scope)?.slice() || [];
 }
 
 function readFolderSessions(folder: string) {
@@ -130,17 +141,22 @@ export function createFolderSessions({
 
     function filterToScope(allSessions: Readonly<FolderSessions>) {
         return mapEnumToObject(PaneKind, (kind) => {
-            if (!folderWide.watchSessionId) {
+            const sessions = allSessions[kind];
+            if (!sessions.length) {
+                return [];
+            } else if (folderWide.watchSessionId) {
+                return sessions.filter((session) => {
+                    return (
+                        (session.scope || '') === groupScope ||
+                        session.id === folderWide.watchSessionId
+                    );
+                });
+            } else {
                 return readScopedSessions({
-                    sessions: allSessions[kind],
+                    sessions,
                     scope: groupScope,
                 });
             }
-            return allSessions[kind].filter((session) => {
-                return (
-                    (session.scope || '') === groupScope || session.id === folderWide.watchSessionId
-                );
-            });
         });
     }
 
@@ -224,7 +240,6 @@ export function createFolderSessions({
             folderListing?: NonNullable<FolderData['live']>['listing'] | undefined;
         }>) {
             const sessions = folderWide.sessions;
-            const discoverySnapshot = folderListing || sessionStatuses;
             if (watchSessionId !== folderWide.watchSessionId) {
                 folderWide.watchSessionId = watchSessionId;
                 if (sessions) {
@@ -236,9 +251,12 @@ export function createFolderSessions({
             if (
                 !sessions ||
                 !sessionStatuses.length ||
-                discoverySnapshots.has(discoverySnapshot) ||
                 sessions.lastScannedStatuses === sessionStatuses
             ) {
+                return;
+            }
+            const discoverySnapshot = folderListing || sessionStatuses;
+            if (discoverySnapshots.has(discoverySnapshot)) {
                 return;
             }
             const idsByKind = getOrSetFromMap(sessionIdsBySnapshot, sessions.all, () => {
@@ -255,18 +273,19 @@ export function createFolderSessions({
              * A tab the server opened on its own, like watch mode's, appears as a live session
              * first.
              */
-            const unlistedSessionIds: string[] = [];
+            let unlistedSessionIds: string[] | undefined;
             sessionStatuses.forEach(({kind, sessionId}) => {
                 if (
                     sessionId &&
                     !idsByKind[kind].has(sessionId) &&
                     !folderWide.reloadedSessionIds.has(sessionId)
                 ) {
+                    unlistedSessionIds ||= [];
                     unlistedSessionIds.push(sessionId);
                 }
             });
             sessions.lastScannedStatuses = sessionStatuses;
-            if (!unlistedSessionIds.length) {
+            if (!unlistedSessionIds) {
                 return;
             }
             discoverySnapshots.add(discoverySnapshot);

@@ -6,6 +6,7 @@ import {
     findElementIndexAt,
     indexContributionsById,
     isActivityEnabled,
+    isPointerDragPress,
     listInlineTabElements,
     PaneAttention,
     paneAttentionPriority,
@@ -236,7 +237,7 @@ function createPaneAttentionGroupReader(panes: AppContext['panes']) {
     }
     const sourcesByTab = new WeakMap<
         Readonly<SavedPaneTabs[string]>,
-        ReturnType<typeof createTabAttentionSource> | undefined
+        ReturnType<typeof createTabAttentionSource> | false
     >();
     const groupsByTabs = new WeakMap<
         SavedPaneTabs,
@@ -251,11 +252,13 @@ function createPaneAttentionGroupReader(panes: AppContext['panes']) {
     function collectTabAttentionSources(tabs: SavedPaneTabs) {
         const sources = [];
         for (const tab of getObjectTypedValues(tabs)) {
-            const source = getOrSetFromMap(sourcesByTab, tab, () => {
+            let source = sourcesByTab.get(tab);
+            if (source == undefined) {
                 panesById ||= indexContributionsById(panes);
                 const pane = panesById.get(tab.kind);
-                return pane?.findAttention ? createTabAttentionSource(tab, pane) : undefined;
-            });
+                source = pane?.findAttention ? createTabAttentionSource(tab, pane) : false;
+                sourcesByTab.set(tab, source);
+            }
             if (source) {
                 sources.push(source);
             }
@@ -476,10 +479,8 @@ export const VirMainTabs = defineAppElement<{
         const pendingActivityIds = getPendingActivityIdSet(
             context.plugins.value.pendingActivityIds,
         );
-        const hasPendingActivities = !!pendingActivityIds.size;
         const paneAttentionScopes =
-            attentionTabIds.length &&
-            (!hasPendingActivities || attentionTabIds.some((id) => !pendingActivityIds.has(id)))
+            attentionTabIds.length && attentionTabIds.some((id) => !pendingActivityIds.has(id))
                 ? groupPaneAttentionScopes(context)
                 : undefined;
         function renderVisibilityMenu() {
@@ -506,10 +507,11 @@ export const VirMainTabs = defineAppElement<{
         }
 
         function readRestoredSubPaths(tabId: string) {
-            const tab = findActivityById(host.instanceInputs.context.activities, tabId);
+            const liveContext = host.instanceInputs.context;
+            const tab = findActivityById(liveContext.activities, tabId);
             return tab?.findRestoredSubPaths?.({
-                context: host.instanceInputs.context,
-                state: host.instanceInputs.context.activityStates[tabId],
+                context: liveContext,
+                state: liveContext.activityStates[tabId],
             });
         }
 
@@ -525,6 +527,9 @@ export const VirMainTabs = defineAppElement<{
         }
 
         function onPointerDown(event: PointerEvent) {
+            if (!isPointerDragPress(event)) {
+                return;
+            }
             const elements = listInlineTabElements(host.shadowRoot.querySelector(ViraTabs.tagName));
             const draggedIndex = findElementIndexAt({
                 elements,
@@ -537,9 +542,14 @@ export const VirMainTabs = defineAppElement<{
             }
             const dropTargets = elements.toSpliced(draggedIndex, 1);
             const dropLine = host.shadowRoot.querySelector<HTMLDivElement>('.drop-line');
-            const dropPreview: {position: number; frameId: number | undefined} = {
+            const dropPreview: {
+                position: number;
+                frameId: number | undefined;
+                lastBounds: Readonly<{offset: number; size: number}> | undefined;
+            } = {
                 position: 0,
                 frameId: undefined,
+                lastBounds: undefined,
             };
 
             function findInsertIndex(position: number) {
@@ -561,23 +571,37 @@ export const VirMainTabs = defineAppElement<{
                         isVertical ? 'bottom' : 'right'
                     ] ??
                     0;
+                const offset =
+                    edge - (isVertical ? hostRect.top : hostRect.left) - dropLineThicknessPx / 2;
+                const size = isVertical ? hostRect.width : hostRect.height;
+                if (
+                    dropPreview.lastBounds?.offset === offset &&
+                    dropPreview.lastBounds.size === size &&
+                    !line.hidden
+                ) {
+                    return;
+                }
                 Object.assign(
                     line.style,
                     isVertical
                         ? {
                               left: '0px',
-                              top: `${edge - hostRect.top - dropLineThicknessPx / 2}px`,
-                              width: `${hostRect.width}px`,
+                              top: `${offset}px`,
+                              width: `${size}px`,
                               height: `${dropLineThicknessPx}px`,
                           }
                         : {
-                              left: `${edge - hostRect.left - dropLineThicknessPx / 2}px`,
+                              left: `${offset}px`,
                               top: '0px',
                               width: `${dropLineThicknessPx}px`,
-                              height: `${hostRect.height}px`,
+                              height: `${size}px`,
                           },
                 );
                 line.hidden = false;
+                dropPreview.lastBounds = {
+                    offset,
+                    size,
+                };
             }
 
             trackPointerDrag({
@@ -640,7 +664,7 @@ export const VirMainTabs = defineAppElement<{
                 context,
                 state: context.activityStates[tab.id],
             });
-            const isPending = hasPendingActivities && pendingActivityIds.has(tab.id);
+            const isPending = pendingActivityIds.has(tab.id);
             const label = tab.label;
             const attention = isPending ? undefined : findTabAttention(tab, paneAttentionScopes);
             const icon = isPending ? pendingActivityIcon : attention && attentionIcons[attention];
