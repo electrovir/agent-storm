@@ -15,6 +15,7 @@ import {
     reselectValue,
     retainAvailableMarks,
     toSelectValue,
+    withFilesMoved,
 } from './diff-status.js';
 
 function createFile(path: string): GitDiffFile {
@@ -38,6 +39,31 @@ const status = {
     ],
     pullRequest: [],
 };
+
+describe(withFilesMoved.name, () => {
+    it('preserves the destination entry when staging a partly staged file', () => {
+        const partlyStaged = {
+            ...status,
+            staged: [
+                {
+                    ...createFile('first.ts'),
+                    deletions: 3,
+                },
+            ],
+        };
+        const file = status.unstaged[0];
+        assert.isDefined(file);
+        const moved = withFilesMoved(partlyStaged, [
+            {
+                side: GitDiffSide.Unstaged,
+                file,
+            },
+        ]);
+
+        assert.strictEquals(moved.staged, partlyStaged.staged);
+        assert.deepEquals(moved.unstaged, status.unstaged.slice(1));
+    });
+});
 
 describe(filterStatusByPath.name, () => {
     it('keeps only files whose path contains the query, ignoring case', () => {
@@ -347,6 +373,40 @@ describe(findFileValueAtOffset.name, () => {
         );
     });
 
+    it('crosses a side boundary without indexing later files', () => {
+        const unrelatedFile = createFile('unrelated.ts');
+        const reads = {
+            unrelatedPath: 0,
+        };
+        const freshStatus = {
+            ...status,
+            pullRequest: [
+                {
+                    ...unrelatedFile,
+                    get path() {
+                        reads.unrelatedPath++;
+                        return unrelatedFile.path;
+                    },
+                },
+            ],
+        };
+        const next = findFileValueAtOffset({
+            status: freshStatus,
+            currentValue: toSelectValue(GitDiffSide.Staged, 'staged.ts'),
+            offset: 1,
+        });
+        assert.deepEquals(
+            {
+                next,
+                unrelatedPathReads: reads.unrelatedPath,
+            },
+            {
+                next: toSelectValue(GitDiffSide.Unstaged, 'first.ts'),
+                unrelatedPathReads: 0,
+            },
+        );
+    });
+
     it('uses the first occurrence of a repeated path for navigation and ranges', () => {
         const repeatedStatus = {
             ...status,
@@ -466,11 +526,16 @@ describe(reselectValue.name, () => {
             [
                 reselectValue(toSelectValue(GitDiffSide.Unstaged, 'second.ts'), movedStatus),
                 reselectValue(toSelectValue(GitDiffSide.Unstaged, 'first.ts'), movedStatus),
+                reselectValue(toSelectValue(GitDiffSide.Unstaged, 'first.ts'), {
+                    ...movedStatus,
+                    unstaged: [],
+                }),
                 reselectValue(toSelectValue(GitDiffSide.Unstaged, 'gone.ts'), movedStatus),
                 reselectValue(undefined, movedStatus),
             ],
             [
                 toSelectValue(GitDiffSide.Unstaged, 'second.ts'),
+                toSelectValue(GitDiffSide.Staged, 'first.ts'),
                 toSelectValue(GitDiffSide.Staged, 'first.ts'),
                 toSelectValue(GitDiffSide.Staged, 'other.ts'),
                 toSelectValue(GitDiffSide.Staged, 'other.ts'),
@@ -480,6 +545,26 @@ describe(reselectValue.name, () => {
 });
 
 describe(retainAvailableMarks.name, () => {
+    it('drops keys with extra separators even when their file path exists', () => {
+        const file = createFile('first.ts');
+        const markedValue = toSelectValue(GitDiffSide.Unstaged, file.path);
+        assert.deepEquals(
+            retainAvailableMarks({
+                status: {
+                    staged: [],
+                    unstaged: [file],
+                    pullRequest: [],
+                },
+                markedValues: [
+                    `${markedValue}\0`,
+                    markedValue,
+                    `${markedValue}\0extra`,
+                ],
+            }),
+            [markedValue],
+        );
+    });
+
     it('checks multiple marks without reading unmarked sides or later files', () => {
         const accesses = {
             unrelatedPathReads: 0,

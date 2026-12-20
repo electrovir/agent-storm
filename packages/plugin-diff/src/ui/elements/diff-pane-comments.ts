@@ -1,11 +1,11 @@
 import {type ReviewComment} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
+import {extractErrorMessage} from '@augment-vir/common';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {type DiffPaneContext} from './diff-pane-controller.js';
 import {deleteReviewComment, saveReviewComment} from './diff-pane-requests.js';
 
-const emptyReviewComments: ReadonlyArray<ReviewComment> = [];
+export const emptyReviewComments: ReadonlyArray<ReviewComment> = [];
 const reviewCommentLookups = new WeakMap<
     ReadonlyArray<ReviewComment>,
     (path: string | undefined) => ReadonlyArray<ReviewComment>
@@ -15,22 +15,30 @@ function readEmptyReviewComments() {
     return emptyReviewComments;
 }
 
+function createReviewCommentLookup(comments: ReadonlyArray<ReviewComment>) {
+    if (check.isLengthExactly(comments, 1)) {
+        const commentPath = comments[0].path;
+        return (path: string | undefined) => {
+            return path === commentPath ? comments : emptyReviewComments;
+        };
+    }
+    const commentsByPath = Map.groupBy(comments, ({path}) => path);
+    return (path: string | undefined) => {
+        return (path == undefined ? undefined : commentsByPath.get(path)) || emptyReviewComments;
+    };
+}
+
 export function getReviewCommentLookup(comments: ReadonlyArray<ReviewComment>) {
     if (!comments.length) {
         return readEmptyReviewComments;
     }
-    return getOrSetFromMap(reviewCommentLookups, comments, () => {
-        if (check.isLengthExactly(comments, 1)) {
-            const commentPath = comments[0].path;
-            return (path) => (path === commentPath ? comments : emptyReviewComments);
-        }
-        const commentsByPath = Map.groupBy(comments, ({path}) => path);
-        return (path) => {
-            return (
-                (path == undefined ? undefined : commentsByPath.get(path)) || emptyReviewComments
-            );
-        };
-    });
+    const cached = reviewCommentLookups.get(comments);
+    if (cached) {
+        return cached;
+    }
+    const lookup = createReviewCommentLookup(comments);
+    reviewCommentLookups.set(comments, lookup);
+    return lookup;
 }
 
 /** The review comment draft's lifecycle, and comment deletes, for `vir-diff-pane`. */

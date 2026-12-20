@@ -1171,15 +1171,8 @@ const movePathsFromSide: Readonly<
     },
 };
 
-function pathsForChange(entry: Readonly<StatusEntry>, side: IndexSide) {
-    return entry[statusChangeKeys[side]] === GitFileChange.Renamed && entry.oldPath
-        ? [
-              entry.path,
-              entry.oldPath,
-          ]
-        : [
-              entry.path,
-          ];
+function findRenameSourcePath(entry: Readonly<StatusEntry>, side: IndexSide) {
+    return entry[statusChangeKeys[side]] === GitFileChange.Renamed ? entry.oldPath : undefined;
 }
 
 async function readBatchRestorePaths({
@@ -1198,7 +1191,16 @@ async function readBatchRestorePaths({
         if (!remainingPaths.delete(resolvedPath)) {
             continue;
         }
-        restorePathsByPath.set(resolvedPath, pathsForChange(entry, GitDiffSide.Staged));
+        const originalPath = findRenameSourcePath(entry, GitDiffSide.Staged);
+        restorePathsByPath.set(
+            resolvedPath,
+            originalPath
+                ? [
+                      entry.path,
+                      originalPath,
+                  ]
+                : [entry.path],
+        );
         if (!remainingPaths.size) {
             break;
         }
@@ -1497,9 +1499,17 @@ export async function setSideStaged({
         folder,
         side,
     });
+    const paths: string[] = [];
+    entries.forEach((entry) => {
+        paths.push(entry.path);
+        const originalPath = findRenameSourcePath(entry, side);
+        if (originalPath) {
+            paths.push(originalPath);
+        }
+    });
     await moveIndexPaths({
         folder,
-        paths: entries.flatMap((entry) => pathsForChange(entry, side)),
+        paths,
         side,
     });
 }

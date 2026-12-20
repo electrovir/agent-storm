@@ -24,7 +24,7 @@ import {
     tooltip,
     viraThemeByKeys,
 } from 'vira';
-import {type GitDiffStatus} from '../../diff-api.js';
+import {type GitDiffFile, type GitDiffStatus} from '../../diff-api.js';
 import {
     canDiscardSide,
     findFileIndexBySelectValue,
@@ -34,7 +34,7 @@ import {
     type SelectedFile,
 } from '../../util/diff-status.js';
 import {
-    fileRowBadge,
+    fileRowBadges,
     fileRowContents,
     fileRowStyles,
     reviewButtonTitle,
@@ -379,18 +379,24 @@ export const VirDiffFileSection = defineAppElement<{
                     value: inputs.selectedValue,
                 });
                 /** A file opened from elsewhere, such as a review comment, stays in view. */
-                const shownRowCount = Math.max(state.shownRowCount, (selectedIndex ?? -1) + 1);
+                const shownRowCount = Math.min(
+                    files.length,
+                    Math.max(state.shownRowCount, (selectedIndex ?? -1) + 1),
+                );
                 const hiddenRowCount = files.length - shownRowCount;
                 const stageIconBinding = stageActionIconBindings[side];
-                const markedValues = getOrSetFromMap(markedValueSets, inputs.markedValues, () => {
-                    return new Set(inputs.markedValues);
-                });
-                const markedTargets = stageIconBinding
-                    ? findSelectedFiles(inputs.status, inputs.markedValues)
+                const markedValues = inputs.markedValues.length
+                    ? getOrSetFromMap(markedValueSets, inputs.markedValues, () => {
+                          return new Set(inputs.markedValues);
+                      })
                     : undefined;
-                const rows = files.slice(0, shownRowCount).map((file) => {
+                const markedTargets =
+                    markedValues && stageIconBinding
+                        ? findSelectedFiles(inputs.status, inputs.markedValues)
+                        : undefined;
+                function renderRowBinding(file: Readonly<GitDiffFile>) {
                     const value = toSelectValue(side, file.path);
-                    const isMarked = markedValues.has(value);
+                    const isMarked = markedValues?.has(value) ?? false;
                     const isSelected = value === inputs.selectedValue;
                     const markedRowTargets = isMarked ? markedTargets : undefined;
 
@@ -486,7 +492,7 @@ export const VirDiffFileSection = defineAppElement<{
                                       `
                                     : nothing}
                                 <span class="badge-slot" ${listen('click', onOpenClick)}>
-                                    ${fileRowBadge(file)}
+                                    ${fileRowBadges[file.change]}
                                 </span>
                             </div>
                         `;
@@ -503,7 +509,12 @@ export const VirDiffFileSection = defineAppElement<{
                         ],
                         renderRow,
                     );
-                });
+                }
+                const rows: HtmlInterpolation[] = [];
+                for (let index = 0; index < shownRowCount; index++) {
+                    const file = files[index];
+                    rows.push(file ? renderRowBinding(file) : nothing);
+                }
                 return html`
                     ${rows}
                     ${hiddenRowCount > 0

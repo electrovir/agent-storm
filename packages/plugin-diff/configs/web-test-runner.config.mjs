@@ -13,8 +13,8 @@ const webTestRunnerConfig = {
     ...baseConfig,
     /**
      * `src/server/` runs in Node, so its tests run there through `virmator test node`. So do the
-     * tests that import the diff config (the whitespace fold's, the diff config's, and the diff
-     * selection's): `vscode-diff`'s package entry has no `linesDiffComputers` export in the
+     * tests that import the diff config (the whitespace fold's, the diff config's, and both diff
+     * selection ones): `vscode-diff`'s package entry has no `linesDiffComputers` export in the
      * browsers this runner uses.
      */
     files: [
@@ -23,6 +23,7 @@ const webTestRunnerConfig = {
         '!src/util/diff-whitespace.test.ts',
         '!src/util/vscode-diff.test.ts',
         '!src/ui/elements/diff-selection.test.ts',
+        '!src/ui/elements/diff-selection-at-line.test.ts',
     ].flat(),
     coverageConfig: {
         ...baseConfig.coverageConfig,

@@ -1,6 +1,5 @@
 import {type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {check} from '@augment-vir/assert';
 import {clamp} from '@augment-vir/common';
 import {type Text} from '@codemirror/state';
 import {EditorView} from '@codemirror/view';
@@ -17,13 +16,13 @@ import {
 import {tooltip, viraThemeByKeys} from 'vira';
 import {type GitDiffFileContents} from '../../diff-api.js';
 import {loadSyntaxExtensionsForAsyncProp} from '../../util/diff-syntax.js';
+import {toDisplayedOldContent} from '../../util/diff-whitespace.js';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {
     blurDiffEditorOnScroll,
     createDiffCommentHandlers,
     remountChangedDiffEditor,
     syncDiffEditorComments,
-    toDisplayedOldContent,
     type RenderedDiff,
 } from './diff-editor.js';
 import {toRulerMarks, type RulerMark} from './diff-ruler.js';
@@ -112,7 +111,7 @@ export const VirDiffCodeView = defineAppElement<{
              * from tearing down the editor and throwing away the user's scroll position.
              */
             rendered: undefined as RenderedDiff | undefined,
-            rulerMarks: [] as RulerMark[],
+            rulerMarks: [] as ReadonlyArray<RulerMark>,
             /**
              * Grammar for the open path. The editor waits for this rather than mounting plain and
              * re-mounting when it lands, which would throw away scroll position on every file
@@ -255,12 +254,12 @@ export const VirDiffCodeView = defineAppElement<{
                     });
                 },
                 onGeometryChange(view, chunks) {
-                    const rulerMarks = toRulerMarks(view, chunks);
                     /**
                      * CodeMirror reports a geometry change on every measure that moves anything,
                      * and a fresh array re-renders this element even when no mark moved.
                      */
-                    if (!check.deepEquals(state.rulerMarks, rulerMarks)) {
+                    const rulerMarks = toRulerMarks(view, chunks, state.rulerMarks);
+                    if (rulerMarks !== state.rulerMarks) {
                         updateState({
                             rulerMarks,
                         });
@@ -402,27 +401,29 @@ export const VirDiffCodeView = defineAppElement<{
                       return html`
                           <div class="ruler">
                               ${state.rulerMarks.map((mark, index) => {
-                                  return html`
-                                      <button
-                                          type="button"
-                                          class="ruler-mark"
-                                          ${tooltip(`Jump to change ${index + 1}`)}
-                                          style=${css`
-                                              top: ${mark.topPercent}%;
-                                              height: ${mark.heightPercent}%;
-                                              background: ${mark.color};
-                                          `}
-                                          ${listen('click', () => {
-                                              if (scrollToChunk(index)) {
-                                                  dispatch(
-                                                      new events.chunkActivate({
-                                                          detail: index,
-                                                      }),
-                                                  );
-                                              }
-                                          })}
-                                      ></button>
-                                  `;
+                                  return guard([mark], () => {
+                                      return html`
+                                          <button
+                                              type="button"
+                                              class="ruler-mark"
+                                              ${tooltip(`Jump to change ${index + 1}`)}
+                                              style=${css`
+                                                  top: ${mark.topPercent}%;
+                                                  height: ${mark.heightPercent}%;
+                                                  background: ${mark.color};
+                                              `}
+                                              ${listen('click', () => {
+                                                  if (scrollToChunk(index)) {
+                                                      dispatch(
+                                                          new events.chunkActivate({
+                                                              detail: index,
+                                                          }),
+                                                      );
+                                                  }
+                                              })}
+                                          ></button>
+                                      `;
+                                  });
                               })}
                           </div>
                       `;

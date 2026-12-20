@@ -36,7 +36,6 @@ import {
     hasDiffFiles,
     statusFilesKeys,
 } from '../../util/diff-status.js';
-import {toDisplayedOldContent} from './diff-editor.js';
 import {createDiffPaneComments, getReviewCommentLookup} from './diff-pane-comments.js';
 import {createDiffPaneController, createDiffPaneState} from './diff-pane-controller.js';
 import {stageSide, writeDiffSettings} from './diff-pane-requests.js';
@@ -505,11 +504,8 @@ export const VirDiffPane = defineAppElement<{
                       const chunkSelection =
                           content && !content.tooLargeOrBinary && !content.isImage
                               ? chunkSelectionAtLine({
-                                    oldContent: toDisplayedOldContent({
-                                        content,
-                                        hideWhitespace: diffSettings.hideWhitespace,
-                                    }),
-                                    newContent: content.newContent,
+                                    content,
+                                    hideWhitespace: diffSettings.hideWhitespace,
                                     lineNumber,
                                     isRemovedLine,
                                 })

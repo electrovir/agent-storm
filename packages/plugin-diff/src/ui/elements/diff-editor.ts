@@ -22,7 +22,6 @@ import {
     type ViewUpdate,
 } from '@codemirror/view';
 import {colorsFor} from '../../util/diff-colors.js';
-import {foldWhitespaceOnlyChanges} from '../../util/diff-whitespace.js';
 import {diffConfig} from '../../util/vscode-diff.js';
 import {editorSurfaceTheme} from './diff-editor-colors.js';
 import {
@@ -118,6 +117,13 @@ function baseExtensions({isDark, softWrap}: Readonly<{isDark: boolean; softWrap:
  */
 const wholeLineChangedClass = 'agent-storm-whole-line-changed';
 
+type WholeLineExtensionCache = WeakMap<
+    ReadonlyArray<Chunk>,
+    Readonly<{text: Text; extension: Extension}>
+>;
+const oldWholeLineExtensions: WholeLineExtensionCache = new WeakMap();
+const newWholeLineExtensions: WholeLineExtensionCache = new WeakMap();
+
 /**
  * Read off the chunks rather than off the rendered spans, which is the only version of this that
  * holds: CodeMirror rebuilds a line's DOM whenever the highlighter catches up or the viewport
@@ -132,6 +138,11 @@ function wholeLineChangedExtension({
     text: Text;
     isOldSide: boolean;
 }>) {
+    const extensions = isOldSide ? oldWholeLineExtensions : newWholeLineExtensions;
+    const cached = extensions.get(chunks);
+    if (cached?.text === text) {
+        return cached.extension;
+    }
     const from = isOldSide ? 'fromA' : 'fromB';
     const to = isOldSide ? 'toA' : 'toB';
     const lineDecoration = Decoration.line({
@@ -174,7 +185,12 @@ function wholeLineChangedExtension({
             }
         }
     });
-    return EditorView.decorations.of(ranges.finish());
+    const extension = EditorView.decorations.of(ranges.finish());
+    extensions.set(chunks, {
+        text,
+        extension,
+    });
+    return extension;
 }
 
 /**
@@ -183,49 +199,47 @@ function wholeLineChangedExtension({
  * for real lines — a deletion widget's element is built once per chunk and cached, so no redraw
  * drops the class.
  */
-function deletedLineFlattenExtension() {
-    return ViewPlugin.fromClass(
-        class {
-            protected readonly measuredDeletedLines = new WeakSet<Element>();
+const deletedLineFlattenExtension = ViewPlugin.fromClass(
+    class {
+        protected readonly measuredDeletedLines = new WeakSet<Element>();
 
-            constructor(view: EditorView) {
-                this.markLines(view);
+        constructor(view: EditorView) {
+            this.markLines(view);
+        }
+
+        public update(update: ViewUpdate) {
+            if (update.docChanged || update.viewportChanged || update.geometryChanged) {
+                this.markLines(update.view);
             }
+        }
 
-            public update(update: ViewUpdate) {
-                if (update.docChanged || update.viewportChanged || update.geometryChanged) {
-                    this.markLines(update.view);
-                }
-            }
-
-            protected markLines(view: EditorView) {
-                view.requestMeasure({
-                    key: this,
-                    read: () => {
-                        const lines: {line: Element; isWhole: boolean}[] = [];
-                        for (const line of view.contentDOM.querySelectorAll(
-                            '.cm-deletedChunk > .cm-deletedLine',
-                        )) {
-                            if (!this.measuredDeletedLines.has(line)) {
-                                lines.push({
-                                    line,
-                                    isWhole: isFullyDeletedLine(line),
-                                });
-                            }
+        protected markLines(view: EditorView) {
+            view.requestMeasure({
+                key: this,
+                read: () => {
+                    const lines: {line: Element; isWhole: boolean}[] = [];
+                    for (const line of view.contentDOM.querySelectorAll(
+                        '.cm-deletedChunk > .cm-deletedLine',
+                    )) {
+                        if (!this.measuredDeletedLines.has(line)) {
+                            lines.push({
+                                line,
+                                isWhole: isFullyDeletedLine(line),
+                            });
                         }
-                        return lines;
-                    },
-                    write: (lines) => {
-                        lines.forEach(({line, isWhole}) => {
-                            line.classList.toggle(wholeLineChangedClass, isWhole);
-                            this.measuredDeletedLines.add(line);
-                        });
-                    },
-                });
-            }
-        },
-    );
-}
+                    }
+                    return lines;
+                },
+                write: (lines) => {
+                    lines.forEach(({line, isWhole}) => {
+                        line.classList.toggle(wholeLineChangedClass, isWhole);
+                        this.measuredDeletedLines.add(line);
+                    });
+                },
+            });
+        }
+    },
+);
 
 function isFullyDeletedLine(line: Element) {
     let hasDeletion = false;
@@ -428,7 +442,7 @@ function mountDiffEditor({
                     text: newText,
                     isOldSide: false,
                 }),
-                deletedLineFlattenExtension(),
+                deletedLineFlattenExtension,
                 reviewComments,
                 geometryListener,
                 unifiedMergeView({
@@ -774,34 +788,4 @@ export function blurDiffEditorOnScroll(host: Readonly<HTMLElement>) {
     host.addEventListener('touchmove', blurFocusedEditor, {
         passive: true,
     });
-}
-
-/**
- * Each loaded diff's whitespace-folded old side. Folding runs a full line diff, and the pane
- * re-renders on every editor geometry change while scrolling, so recomputing it per render stalls
- * the scroll. File reads keep the same contents object while their results match.
- */
-const foldedOldContents = new WeakMap<Readonly<{oldContent: string; newContent: string}>, string>();
-
-/** The old side as the editor should diff it, which is not the file's real old text. */
-export function toDisplayedOldContent({
-    content,
-    hideWhitespace,
-}: Readonly<{
-    content: Readonly<{oldContent: string; newContent: string}>;
-    hideWhitespace: boolean;
-}>) {
-    if (!hideWhitespace) {
-        return content.oldContent;
-    }
-    const cached = foldedOldContents.get(content);
-    if (cached != undefined) {
-        return cached;
-    }
-    const folded = foldWhitespaceOnlyChanges({
-        oldContent: content.oldContent,
-        newContent: content.newContent,
-    });
-    foldedOldContents.set(content, folded);
-    return folded;
 }

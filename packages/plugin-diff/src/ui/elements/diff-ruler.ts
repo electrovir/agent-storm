@@ -23,33 +23,66 @@ const rulerColors = {
 
 /** Smallest visible ruler mark, so a one-line change in a huge file is still clickable. */
 const minRulerMarkPercent = 0.8;
+const emptyRulerMarks: ReadonlyArray<RulerMark> = [];
 
 /**
  * Marks are placed by asking the editor where each chunk actually sits, not by dividing line
  * numbers. Wrapped lines and, in the inline layout, the deleted-text widgets mean a line's share of
  * the file is nothing like its share of the scroll height — going by line number puts a mark next
  * to unrelated code.
+ *
+ * Returns `previousMarks` itself when every mark is unchanged, so callers can compare by identity
+ * to skip a re-render.
  */
-export function toRulerMarks(view: EditorView, chunks: ReadonlyArray<Chunk>) {
+export function toRulerMarks(
+    view: EditorView,
+    chunks: ReadonlyArray<Chunk>,
+    previousMarks: ReadonlyArray<RulerMark> = emptyRulerMarks,
+) {
     const totalHeight = Math.max(1, view.contentHeight);
     const documentLength = view.state.doc.length;
-    return chunks.map((chunk) => {
+    let marks: RulerMark[] | undefined = chunks.length === previousMarks.length ? undefined : [];
+    for (const [
+        index,
+        chunk,
+    ] of chunks.entries()) {
+        const previousMark = previousMarks[index];
         const startPosition = Math.min(chunk.fromB, documentLength);
         const endPosition = Math.min(chunk.toB, documentLength);
         const start = view.lineBlockAt(startPosition);
         const end = startPosition === endPosition ? start : view.lineBlockAt(endPosition);
-        return {
-            topPercent: (start.top / totalHeight) * 100,
-            heightPercent: Math.max(
-                minRulerMarkPercent,
-                ((end.bottom - start.top) / totalHeight) * 100,
-            ),
-            color:
-                chunk.fromA === chunk.toA
-                    ? rulerColors.inserted
-                    : chunk.fromB === chunk.toB
-                      ? rulerColors.deleted
-                      : rulerColors.modified,
-        };
-    });
+        const topPercent = (start.top / totalHeight) * 100;
+        const heightPercent = Math.max(
+            minRulerMarkPercent,
+            ((end.bottom - start.top) / totalHeight) * 100,
+        );
+        const color =
+            chunk.fromA === chunk.toA
+                ? rulerColors.inserted
+                : chunk.fromB === chunk.toB
+                  ? rulerColors.deleted
+                  : rulerColors.modified;
+        const matches =
+            previousMark &&
+            Object.is(previousMark.topPercent, topPercent) &&
+            Object.is(previousMark.heightPercent, heightPercent) &&
+            previousMark.color === color;
+        if (!matches) {
+            marks ||= previousMarks.slice(0, index);
+        }
+        if (marks) {
+            marks[index] = matches
+                ? previousMark
+                : {
+                      topPercent,
+                      heightPercent,
+                      color,
+                  };
+        }
+    }
+    if (!marks) {
+        return previousMarks;
+    }
+    marks.length = chunks.length;
+    return marks;
 }

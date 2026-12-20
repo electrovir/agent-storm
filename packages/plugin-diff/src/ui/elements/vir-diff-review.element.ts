@@ -1,21 +1,12 @@
 import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {getObjectTypedKeys, getOrSetFromMap, pickObjectKeys} from '@augment-vir/common';
-import {
-    css,
-    guard,
-    html,
-    keyed,
-    nothing,
-    onDomCreated,
-    repeat,
-    type HtmlInterpolation,
-} from 'element-vir';
+import {getObjectTypedKeys, pickObjectKeys} from '@augment-vir/common';
+import {css, guard, html, keyed, nothing, ref, repeat, type HtmlInterpolation} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {blurDiffEditorOnScroll} from './diff-editor.js';
-import {getReviewCommentLookup} from './diff-pane-comments.js';
+import {emptyReviewComments, getReviewCommentLookup} from './diff-pane-comments.js';
 import {probeScrollJumps} from './diff-scroll-probe.js';
 import {VirDiffReviewFile} from './vir-diff-review-file.element.js';
 
@@ -48,8 +39,14 @@ function readFileKey(file: Readonly<GitDiffFile>) {
     if (oldPath == undefined) {
         return file.path;
     }
+    const cached = renamedFileKeys.get(file);
+    if (cached != undefined) {
+        return cached;
+    }
     /** Git file paths cannot contain NUL. */
-    return getOrSetFromMap(renamedFileKeys, file, () => `${file.path}\0${oldPath}`);
+    const key = `${file.path}\0${oldPath}`;
+    renamedFileKeys.set(file, key);
+    return key;
 }
 
 type ReviewFileInputs = Readonly<typeof VirDiffReviewFile.InputsType>;
@@ -154,7 +151,7 @@ export const VirDiffReview = defineAppElement<{
             pendingScroll: undefined as PendingStageScroll | undefined,
             shownFileCount: reviewPageSize,
             /** Mounts the next page of files once the marker after the last one nears the screen. */
-            loadMoreObserver: undefined as IntersectionObserver | undefined,
+            setLoadMoreMarker: undefined as ((element: Element | undefined) => void) | undefined,
             disposeReview: undefined as (() => void) | undefined,
         };
     },
@@ -168,22 +165,38 @@ export const VirDiffReview = defineAppElement<{
             }
         });
         resizeObserver.observe(host);
-        const loadMoreObserver = new IntersectionObserver(
+        let loadMoreMarker: Element | undefined;
+        let loadMoreObserver: IntersectionObserver | undefined = new IntersectionObserver(
             (entries) => {
-                entries
-                    .filter((entry) => entry.isIntersecting)
-                    .forEach((entry) => {
-                        loadMoreObserver.unobserve(entry.target);
-                        updateState({
-                            shownFileCount: state.shownFileCount + reviewPageSize,
-                        });
+                if (
+                    entries.some(
+                        ({target, isIntersecting}) => target === loadMoreMarker && isIntersecting,
+                    )
+                ) {
+                    setLoadMoreMarker(undefined);
+                    updateState({
+                        shownFileCount: state.shownFileCount + reviewPageSize,
                     });
+                }
             },
             {
                 root: host,
                 rootMargin: '1000px 0px',
             },
         );
+
+        function setLoadMoreMarker(element: Element | undefined) {
+            if (!loadMoreObserver || element === loadMoreMarker) {
+                return;
+            }
+            if (loadMoreMarker) {
+                loadMoreObserver.unobserve(loadMoreMarker);
+            }
+            loadMoreMarker = element;
+            if (element) {
+                loadMoreObserver.observe(element);
+            }
+        }
 
         function recordStageScroll(event: Event) {
             if (!(event instanceof VirDiffReviewFile.events.stageFile)) {
@@ -205,10 +218,12 @@ export const VirDiffReview = defineAppElement<{
             recordStageScroll,
         );
         updateState({
-            loadMoreObserver,
+            setLoadMoreMarker,
             disposeReview() {
                 resizeObserver.disconnect();
-                loadMoreObserver.disconnect();
+                loadMoreObserver?.disconnect();
+                loadMoreObserver = undefined;
+                loadMoreMarker = undefined;
                 host.shadowRoot.removeEventListener(
                     VirDiffReviewFile.events.stageFile.type,
                     recordStageScroll,
@@ -270,7 +285,9 @@ export const VirDiffReview = defineAppElement<{
                 <div class="note">Nothing to review on this side.</div>
             `;
         }
-        const findFileComments = getReviewCommentLookup(inputs.reviewComments);
+        const findFileComments = inputs.reviewComments.length
+            ? getReviewCommentLookup(inputs.reviewComments)
+            : undefined;
         const isExplanationShown = !!inputs.fileExplanations;
         const cachedSharedFileInputs = sharedFileInputsByHost.get(host);
         const shared =
@@ -320,7 +337,8 @@ export const VirDiffReview = defineAppElement<{
                         readShownReviewFiles(inputs.files, state.shownFileCount),
                         readFileKey,
                         (file) => {
-                            const reviewComments = findFileComments(file.path);
+                            const reviewComments =
+                                findFileComments?.(file.path) || emptyReviewComments;
                             const commentingLine =
                                 commentingPath === file.path ? inputs.commentingLine : undefined;
                             const explanation = inputs.fileExplanations?.[file.path];
@@ -364,12 +382,7 @@ export const VirDiffReview = defineAppElement<{
                       /** A fresh marker per page, so one already on screen reports again. */
                       state.shownFileCount,
                       html`
-                          <div
-                              class="note"
-                              ${onDomCreated((element) => {
-                                  state.loadMoreObserver?.observe(element);
-                              })}
-                          >
+                          <div class="note" ${ref(state.setLoadMoreMarker)}>
                               ${hiddenFileCount} more files load as you scroll.
                           </div>
                       `,

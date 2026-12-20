@@ -67,6 +67,7 @@ function extractSelectValue(value: string) {
         side: check.isEnumValue(side, GitDiffSide) ? side : undefined,
         path:
             sideEnd < 0 ? undefined : value.slice(pathStart, pathEnd < 0 ? value.length : pathEnd),
+        hasExtraSeparator: pathEnd >= 0,
     };
 }
 
@@ -147,6 +148,9 @@ const indexedFilesByList = new WeakMap<
  * list when the file is near the front.
  */
 function findFileIndexByPath(files: ReadonlyArray<GitDiffFile>, path: GitDiffFile['path']) {
+    if (!files.length) {
+        return undefined;
+    }
     const previous = indexedFilesByList.get(files);
     const index = previous || {
         byPath: new Map<GitDiffFile['path'], number>(),
@@ -244,8 +248,11 @@ function applyMovesToSide({
     outgoing: ReadonlyArray<SelectedFile>;
     incoming: ReadonlyArray<SelectedFile>;
 }>) {
-    const outgoingPaths = collectSelectedFilePaths(outgoing);
-    const pathsToAppend = collectSelectedFilePaths(incoming);
+    const outgoingPath = check.isLengthExactly(outgoing, 1) ? outgoing[0].file.path : undefined;
+    const outgoingPaths = outgoing.length > 1 ? collectSelectedFilePaths(outgoing) : undefined;
+    let fileToAppend = check.isLengthExactly(incoming, 1) ? incoming[0].file : undefined;
+    const incomingPath = fileToAppend?.path;
+    const pathsToAppend = incoming.length > 1 ? collectSelectedFilePaths(incoming) : undefined;
     /**
      * Drops moved-out rows and notes which incoming rows are already present in one pass, instead
      * of also building a set of every remaining path.
@@ -253,22 +260,32 @@ function applyMovesToSide({
     let remaining: GitDiffFile[] | undefined;
     for (const index of files.keys()) {
         const file = files[index];
-        if (!file || outgoingPaths.has(file.path)) {
+        if (
+            !file ||
+            (outgoingPath == undefined ? outgoingPaths?.has(file.path) : file.path === outgoingPath)
+        ) {
             remaining ||= files.slice(0, index);
         } else {
-            pathsToAppend.delete(file.path);
+            if (fileToAppend && file.path === incomingPath) {
+                fileToAppend = undefined;
+            }
+            pathsToAppend?.delete(file.path);
             remaining?.push(file);
         }
     }
-    if (!pathsToAppend.size) {
+    if (!fileToAppend && !pathsToAppend?.size) {
         return remaining || files;
     }
     const updated = remaining || files.slice();
-    incoming.forEach(({file}) => {
-        if (pathsToAppend.has(file.path)) {
-            updated.push(file);
-        }
-    });
+    if (fileToAppend) {
+        updated.push(fileToAppend);
+    } else {
+        incoming.forEach(({file}) => {
+            if (pathsToAppend?.has(file.path)) {
+                updated.push(file);
+            }
+        });
+    }
     return updated;
 }
 
@@ -381,11 +398,13 @@ function readSelectValues(status: Readonly<GitDiffStatus>) {
 function readSelectIndexes(values: ReadonlyArray<string>) {
     return getOrSetFromMap(selectIndexesByList, values, () => {
         const indexes = new Map<string, number>();
-        values.forEach((value, index) => {
-            if (!indexes.has(value)) {
+        /** Navigation starts at the first occurrence of a repeated file key. */
+        for (let index = values.length - 1; index >= 0; index--) {
+            const value = values[index];
+            if (value != undefined) {
                 indexes.set(value, index);
             }
-        });
+        }
         return indexes;
     });
 }
@@ -408,11 +427,11 @@ export function retainAvailableMarks({
         if (availableIndexes) {
             return availableIndexes.has(value);
         }
-        const {side, path} = extractSelectValue(value);
+        const {side, path, hasExtraSeparator} = extractSelectValue(value);
         return (
             side != undefined &&
             path != undefined &&
-            toSelectValue(side, path) === value &&
+            !hasExtraSeparator &&
             findFileIndexByPath(status[statusFilesKeys[side]], path) != undefined
         );
     }
@@ -486,13 +505,35 @@ export function findFileValueAtOffset({
     const cachedValues = selectValuesByStatus.get(status);
     /** Stepping one file when no select values are cached avoids building and indexing every side. */
     if (!cachedValues && currentValue && (offset === -1 || offset === 1)) {
-        const {side, path} = extractSelectValue(currentValue);
-        if (side && path != undefined && toSelectValue(side, path) === currentValue) {
+        const {side, path, hasExtraSeparator} = extractSelectValue(currentValue);
+        if (side && path != undefined && !hasExtraSeparator) {
             const files = status[statusFilesKeys[side]];
             const index = findFileIndexByPath(files, path);
-            const neighbor = index == undefined ? undefined : files[index + offset];
+            const neighborIndex = index == undefined ? undefined : index + offset;
+            const neighbor = neighborIndex == undefined ? undefined : files[neighborIndex];
             if (neighbor) {
                 return toSelectValue(side, neighbor.path);
+            } else if (neighborIndex === -1 || neighborIndex === files.length) {
+                const sideIndex = statusFileEntries.findIndex(([candidate]) => candidate === side);
+                for (let nextSideIndex = sideIndex + offset; ; nextSideIndex += offset) {
+                    const nextSide = statusFileEntries[nextSideIndex];
+                    if (!nextSide) {
+                        return currentValue;
+                    }
+                    const [
+                        neighborSide,
+                        filesKey,
+                    ] = nextSide;
+                    const nextFiles = status[filesKey];
+                    if (!nextFiles.length) {
+                        continue;
+                    }
+                    const nextFile = nextFiles[offset === 1 ? 0 : nextFiles.length - 1];
+                    if (nextFile) {
+                        return toSelectValue(neighborSide, nextFile.path);
+                    }
+                    break;
+                }
             }
         }
     }

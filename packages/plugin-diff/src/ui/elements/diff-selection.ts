@@ -14,22 +14,18 @@ export function stageScopeLabel(selections: ReadonlyArray<SelectedChunk>): {
     /** True when the label names a single thing, so a sentence can pick `this` over `these`. */
     isSingular: boolean;
 } {
-    if (selections.some((selection) => !selection.newLines)) {
-        return {
-            text: selections.length === 1 ? 'hunk' : `${selections.length} hunks`,
-            isSingular: selections.length === 1,
-        };
-    } else {
-        const lineCount = selections.reduce((total, selection) => {
-            return (
-                total + (selection.newLines ? selection.newLines.to - selection.newLines.from : 0)
-            );
-        }, 0);
-        return {
-            text: lineCount === 1 ? 'line' : `${lineCount} lines`,
-            isSingular: lineCount === 1,
-        };
-    }
+    const hasWholeHunk = selections.some(({newLines}) => !newLines);
+    const count = hasWholeHunk
+        ? selections.length
+        : selections.reduce((total, {newLines}) => {
+              return total + (newLines ? newLines.to - newLines.from : 0);
+          }, 0);
+    const unit = hasWholeHunk ? 'hunk' : 'line';
+    const isSingular = count === 1;
+    return {
+        text: isSingular ? unit : `${count} ${unit}s`,
+        isSingular,
+    };
 }
 
 /**

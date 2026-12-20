@@ -1,6 +1,7 @@
 import {diffLines} from './vscode-diff.js';
 
-const whitespacePattern = /\s+/g;
+const whitespacePattern = /[^\S\n]+/g;
+const lineWhitespacePattern = new RegExp(whitespacePattern.source);
 
 function removeWhitespace(line: string) {
     return line.replace(whitespacePattern, '');
@@ -22,7 +23,10 @@ export function foldWhitespaceOnlyChanges({
     oldContent: string;
     newContent: string;
 }>) {
-    if (oldContent === newContent) {
+    if (
+        oldContent === newContent ||
+        (!lineWhitespacePattern.test(oldContent) && !lineWhitespacePattern.test(newContent))
+    ) {
         return oldContent;
     }
     const oldLines = oldContent.split('\n');
@@ -88,4 +92,34 @@ export function foldWhitespaceOnlyChanges({
         }
     }
     return didFoldWhitespace ? oldLines.join('\n') : oldContent;
+}
+
+/**
+ * Each loaded diff's whitespace-folded old side. Folding runs a full line diff, and the pane
+ * re-renders on every editor geometry change while scrolling, so recomputing it per render stalls
+ * the scroll. File reads keep the same contents object while their results match.
+ */
+const foldedOldContents = new WeakMap<Readonly<{oldContent: string; newContent: string}>, string>();
+
+/** The old side as the editor should diff it, which is not the file's real old text. */
+export function toDisplayedOldContent({
+    content,
+    hideWhitespace,
+}: Readonly<{
+    content: Readonly<{oldContent: string; newContent: string}>;
+    hideWhitespace: boolean;
+}>) {
+    if (!hideWhitespace) {
+        return content.oldContent;
+    }
+    const cached = foldedOldContents.get(content);
+    if (cached != undefined) {
+        return cached;
+    }
+    const folded = foldWhitespaceOnlyChanges({
+        oldContent: content.oldContent,
+        newContent: content.newContent,
+    });
+    foldedOldContents.set(content, folded);
+    return folded;
 }

@@ -21,6 +21,16 @@ describe(foldWhitespaceOnlyChanges.name, () => {
             'a\nb\nc',
         );
     });
+
+    it('folds whitespace present only in the new file', () => {
+        assert.strictEquals(
+            foldWhitespaceOnlyChanges({
+                oldContent: 'first\nkeep\nold',
+                newContent: 'first\r\n\tkeep\u00a0\r\nnew',
+            }),
+            'first\r\n\tkeep\u00a0\r\nold',
+        );
+    });
     it('folds aligned whitespace after insertions and deletions while keeping the old lines', () => {
         assert.strictEquals(
             foldWhitespaceOnlyChanges({
