@@ -9,23 +9,26 @@ export enum FrameType {
 
 const headerSize = 5;
 
-function encodeFrame(type: FrameType, payload: Buffer): Buffer {
-    const header = Buffer.alloc(headerSize);
-    header.writeUInt8(type, 0);
-    header.writeUInt32BE(payload.length, 1);
-    return Buffer.concat([
-        header,
-        payload,
-    ]);
+function encodeFrame(type: FrameType, payload: string | Buffer): Buffer {
+    const isText = check.isString(payload);
+    const length = isText ? Buffer.byteLength(payload, 'utf8') : payload.length;
+    const frame = Buffer.alloc(headerSize + length);
+    frame.writeUInt8(type, 0);
+    frame.writeUInt32BE(length, 1);
+    if (isText) {
+        frame.write(payload, headerSize, length, 'utf8');
+    } else {
+        frame.set(payload, headerSize);
+    }
+    return frame;
 }
 
 export function encodeControlFrame(message: unknown): Buffer {
-    return encodeFrame(FrameType.Control, Buffer.from(JSON.stringify(message)));
+    return encodeFrame(FrameType.Control, JSON.stringify(message));
 }
 
 export function encodeDataFrame(data: string | Buffer): Buffer {
-    const payload = check.isString(data) ? Buffer.from(data, 'utf-8') : data;
-    return encodeFrame(FrameType.Data, payload);
+    return encodeFrame(FrameType.Data, data);
 }
 
 export type ParsedFrame = {
@@ -33,33 +36,47 @@ export type ParsedFrame = {
     payload: Buffer;
 };
 
-/**
- * Stateful decoder that accumulates byte chunks and emits complete frames as they arrive. Buffers
- * are mutated in place because this sits on a hot socket-read path.
- */
+/** Emits complete frames as they arrive and keeps any unfinished frame for the next chunk. */
 export class FrameDecoder {
-    protected buffer: Buffer = Buffer.alloc(0);
+    protected buffer: Buffer | undefined;
+    protected bufferedLength = 0;
 
     public push(chunk: Buffer): ParsedFrame[] {
-        this.buffer = Buffer.concat([
-            this.buffer,
-            chunk,
-        ]);
+        const pending = this.buffer;
+        const length = this.bufferedLength + chunk.length;
+        let buffer = chunk;
+        if (pending) {
+            buffer = pending;
+            if (length > pending.length) {
+                buffer = Buffer.alloc(Math.max(length, pending.length * 2));
+                pending.copy(buffer, 0, 0, this.bufferedLength);
+            }
+            chunk.copy(buffer, this.bufferedLength);
+        }
         const frames: ParsedFrame[] = [];
-        while (this.buffer.length >= headerSize) {
-            const type = this.buffer.readUInt8(0);
-            const length = this.buffer.readUInt32BE(1);
-            if (this.buffer.length < headerSize + length) {
+        let offset = 0;
+        while (length - offset >= headerSize) {
+            const type = buffer.readUInt8(offset);
+            const payloadStart = offset + headerSize;
+            const frameEnd = payloadStart + buffer.readUInt32BE(offset + 1);
+            if (length < frameEnd) {
                 break;
             }
             if (check.isEnumValue(type, FrameType)) {
-                const payload = Buffer.from(this.buffer.subarray(headerSize, headerSize + length));
                 frames.push({
                     type,
-                    payload,
+                    payload: Buffer.from(buffer.subarray(payloadStart, frameEnd)),
                 });
             }
-            this.buffer = this.buffer.subarray(headerSize + length);
+            offset = frameEnd;
+        }
+        this.bufferedLength = length - offset;
+        if (!this.bufferedLength) {
+            this.buffer = undefined;
+        } else if (!pending || offset) {
+            this.buffer = Buffer.from(buffer.subarray(offset, length));
+        } else {
+            this.buffer = buffer;
         }
         return frames;
     }

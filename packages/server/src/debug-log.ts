@@ -6,7 +6,7 @@ import {
     type clientDebugLogRequestShape,
     type PerfTiming,
 } from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {type SelectFrom} from '@augment-vir/common';
 import {
     hasErrorCode,
@@ -227,13 +227,20 @@ function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
     };
 }
 
-function sumSpanTiming(span: Readonly<PerfSpan>, existing?: Readonly<PerfTiming>) {
-    return {
-        name: span.name,
-        count: (existing?.count || 0) + 1,
-        totalMilliseconds: (existing?.totalMilliseconds || 0) + span.milliseconds,
-        maxMilliseconds: Math.max(existing?.maxMilliseconds || 0, span.milliseconds),
-    };
+function addSpanTiming(
+    name: PerfSpan['name'],
+    milliseconds: PerfSpan['milliseconds'],
+    total: PerfTiming = {
+        name,
+        count: 0,
+        totalMilliseconds: 0,
+        maxMilliseconds: 0,
+    },
+) {
+    total.count++;
+    total.totalMilliseconds = total.totalMilliseconds + milliseconds;
+    total.maxMilliseconds = Math.max(total.maxMilliseconds, milliseconds);
+    return total;
 }
 
 function formatLoggedSpan(span: Readonly<PerfSpan>) {
@@ -264,28 +271,40 @@ function summarizePerfTrace(trace: Readonly<PerfTrace> | undefined) {
         return {
             spanCount,
             spanTotals: [
-                roundTiming(sumSpanTiming(span)),
+                roundTiming(addSpanTiming(span.name, span.milliseconds)),
             ],
             slowestSpans: [
                 formatLoggedSpan(span),
             ],
         };
     }
-    const totals = trace.spans.reduce((summed, span) => {
-        return summed.set(span.name, sumSpanTiming(span, summed.get(span.name)));
-    }, new Map<string, PerfTiming>());
+    const totals = new Map<string, PerfTiming>();
+    const slowestSpans = listSlowestEntries(
+        trace.spans,
+        ({name, milliseconds}) => {
+            const total = totals.get(name);
+            if (total) {
+                addSpanTiming(name, milliseconds, total);
+            } else {
+                totals.set(name, addSpanTiming(name, milliseconds));
+            }
+            return milliseconds;
+        },
+        listedSpanCount,
+    );
     return {
         spanCount,
-        spanTotals: listSlowestEntries(
-            totals.values(),
-            (total) => total.totalMilliseconds,
-            listedSpanCount,
-        ).map(roundTiming),
-        slowestSpans: listSlowestEntries(
-            trace.spans,
-            (span) => span.milliseconds,
-            listedSpanCount,
-        ).map(formatLoggedSpan),
+        spanTotals:
+            totals.size === trace.spans.length
+                ? slowestSpans.map(({name}) => {
+                      return roundTiming(assertWrap.isDefined(totals.get(name)));
+                  })
+                : listSlowestEntries(
+                      totals.values(),
+                      (total) => total.totalMilliseconds,
+                      listedSpanCount,
+                  ).map(roundTiming),
+        slowestSpans: slowestSpans.map(formatLoggedSpan),
     };
 }
 

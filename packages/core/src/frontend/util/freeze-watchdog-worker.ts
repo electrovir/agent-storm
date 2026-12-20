@@ -45,7 +45,7 @@ function sendReport({
     silentMilliseconds,
     isOngoing,
 }: Readonly<{
-    ping: FreezeWatchdogPing;
+    ping: Extract<FreezeWatchdogPing, {isVisible: true}>;
     silentMilliseconds: number;
     isOngoing: boolean;
 }>) {
@@ -71,7 +71,7 @@ function sendReport({
 // eslint-disable-next-line sonarjs/post-message -- a dedicated worker only hears from the page that created it
 globalThis.addEventListener('message', (event: MessageEvent<FreezeWatchdogPing>) => {
     const now = performance.now();
-    if (tracking.lastReportAt != undefined && tracking.lastPing) {
+    if (tracking.lastReportAt != undefined && tracking.lastPing?.isVisible) {
         sendReport({
             ping: tracking.lastPing,
             silentMilliseconds: now - tracking.lastPingAt,

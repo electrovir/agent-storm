@@ -16,22 +16,33 @@ export function listSlowestEntries<Entry>(
     const slowest: {entry: Readonly<Entry>; milliseconds: number}[] = [];
     for (const entry of entries) {
         const milliseconds = getMilliseconds(entry);
-        const lastListed = slowest[lastIndex];
-        if (lastListed != undefined) {
-            if (milliseconds <= lastListed.milliseconds) {
-                continue;
-            }
-            slowest.pop();
+        let rankedEntry = slowest[lastIndex];
+        if (rankedEntry && milliseconds <= rankedEntry.milliseconds) {
+            continue;
         }
-        const index = slowest.findIndex((listed) => milliseconds > listed.milliseconds);
-        const rankedEntry = {
-            entry,
-            milliseconds,
-        };
-        if (index === -1) {
-            slowest.push(rankedEntry);
+        let index = 0;
+        let listed = slowest[index];
+        while (listed) {
+            if (milliseconds > listed.milliseconds) {
+                break;
+            }
+            index++;
+            listed = slowest[index];
+        }
+        const end = rankedEntry ? lastIndex : slowest.length;
+        if (rankedEntry) {
+            rankedEntry.entry = entry;
+            rankedEntry.milliseconds = milliseconds;
         } else {
-            slowest.splice(index, 0, rankedEntry);
+            rankedEntry = {
+                entry,
+                milliseconds,
+            };
+            slowest.push(rankedEntry);
+        }
+        if (index < end) {
+            slowest.copyWithin(index + 1, index, end);
+            slowest[index] = rankedEntry;
         }
     }
     return slowest.map(({entry}) => entry);
@@ -40,6 +51,7 @@ export function listSlowestEntries<Entry>(
 const second = {
     milliseconds: 1000,
 } as const satisfies AnyDuration;
+const isoMillisecondsSuffixLength = 4;
 
 /**
  * Formats integer epoch milliseconds as UTC ISO strings, reusing the date and time within each
@@ -47,23 +59,33 @@ const second = {
  */
 export function createLogTimestampFormatter() {
     let previous:
-        | Readonly<{atMs: number; secondStartedAtMs: number; isoString: string}>
+        | Readonly<{
+              atMs: number;
+              secondStartedAtMs: number;
+              isoString: string;
+              prefix: string | undefined;
+          }>
         | undefined;
     return (atMs: number) => {
         if (previous?.atMs === atMs) {
             return previous.isoString;
         }
         const secondStartedAtMs = Math.floor(atMs / second.milliseconds) * second.milliseconds;
-        const isoString =
+        const prefix =
             previous?.secondStartedAtMs === secondStartedAtMs
-                ? `${previous.isoString.slice(0, -4)}${(atMs - secondStartedAtMs)
-                      .toString()
-                      .padStart(3, '0')}Z`
-                : createUtcIsoString(atMs);
+                ? previous.prefix || previous.isoString.slice(0, -isoMillisecondsSuffixLength)
+                : undefined;
+        const isoString = prefix
+            ? `${prefix}${(atMs - secondStartedAtMs).toString().padStart(3, '0')}Z`
+            : createUtcIsoString(atMs);
         previous = {
             atMs,
             secondStartedAtMs,
             isoString,
+            prefix:
+                prefix && isoString.length === prefix.length + isoMillisecondsSuffixLength
+                    ? prefix
+                    : undefined,
         };
         return isoString;
     };

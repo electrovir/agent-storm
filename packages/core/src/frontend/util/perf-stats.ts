@@ -2,14 +2,16 @@ import {type ClientFreezeRequest, type PerfTiming} from '@agent-storm/common';
 import {mapEnumToObject} from '@augment-vir/common';
 
 /** What the page sends this worker every second while its main thread is running. */
-export type FreezeWatchdogPing = Readonly<{
-    isVisible: boolean;
-    backendUrl: string;
-    csrfHeaderName: string;
-    /** The worker can't read cookies, so the page passes the login's CSRF token along. */
-    csrfToken: string | undefined;
-    activity: Readonly<Omit<ClientFreezeRequest, 'frozenSeconds' | 'isOngoing'>>;
-}>;
+export type FreezeWatchdogPing =
+    | Readonly<{isVisible: false}>
+    | Readonly<{
+          isVisible: true;
+          backendUrl: string;
+          csrfHeaderName: string;
+          /** The worker can't read cookies, so the page passes the login's CSRF token along. */
+          csrfToken: string | undefined;
+          activity: Readonly<Omit<ClientFreezeRequest, 'frozenSeconds' | 'isOngoing'>>;
+      }>;
 
 export enum PerfCategory {
     Render = 'render',

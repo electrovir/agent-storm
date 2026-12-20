@@ -35,18 +35,26 @@ function countElements(root: Readonly<Document | ShadowRoot>): number /* recursi
     return count;
 }
 
+const roundedByTiming = new WeakMap<Readonly<PerfTiming>, PerfTiming>();
+
 function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
-    return {
+    const cached = roundedByTiming.get(timing);
+    if (cached) {
+        return cached;
+    }
+    const rounded = {
         ...timing,
         totalMilliseconds: Math.round(timing.totalMilliseconds),
         maxMilliseconds: Math.round(timing.maxMilliseconds),
     };
+    roundedByTiming.set(timing, rounded);
+    return rounded;
 }
 
 const timingMergesByPreviousWindow = new WeakMap<
     ReadonlyArray<Readonly<PerfTiming>>,
     Readonly<{
-        previousByName: ReadonlyMap<string, Readonly<PerfTiming>>;
+        previousIndexesByName: ReadonlyMap<string, number>;
         current: ReadonlyArray<Readonly<PerfTiming>>;
         merged: ReadonlyArray<Readonly<PerfTiming>>;
     }>
@@ -78,19 +86,23 @@ function mergeTimings({
     if (cachedMerge?.current === current) {
         return cachedMerge.merged;
     }
-    const previousByName =
-        cachedMerge?.previousByName ||
-        previous.reduce((byName, timing) => {
-            return byName.set(timing.name, timing);
-        }, new Map<string, Readonly<PerfTiming>>());
-    const merged = current.reduce((byName, timing) => {
-        const existing = byName.get(timing.name);
+    const previousIndexesByName =
+        cachedMerge?.previousIndexesByName ||
+        previous.reduce((indexes, timing, index) => {
+            return indexes.set(timing.name, index);
+        }, new Map<string, number>());
+    const timings = previous.slice();
+    current.forEach((timing) => {
+        const index = previousIndexesByName.get(timing.name) ?? -1;
+        const existing = previous[index];
         if (!existing) {
-            return byName.set(timing.name, timing);
+            timings.push(timing);
+            return;
         }
         const cached = combinedTimingsByCurrentRow.get(timing);
         if (cached?.previous === existing) {
-            return byName.set(timing.name, cached.combined);
+            timings[index] = cached.combined;
+            return;
         }
         const combined = {
             name: timing.name,
@@ -102,13 +114,10 @@ function mergeTimings({
             previous: existing,
             combined,
         });
-        return byName.set(timing.name, combined);
-    }, new Map(previousByName));
-    const timings = [
-        ...merged.values(),
-    ];
+        timings[index] = combined;
+    });
     timingMergesByPreviousWindow.set(previous, {
-        previousByName,
+        previousIndexesByName,
         current,
         merged: timings,
     });
@@ -215,6 +224,12 @@ export function installClientPerfLog() {
     });
 
     function pingWatchdog() {
+        if (document.visibilityState !== 'visible') {
+            watchdog.postMessage({
+                isVisible: false,
+            } satisfies FreezeWatchdogPing);
+            return;
+        }
         const readCategory = peekPerfWindow();
         const currentRenders = readCategory(PerfCategory.Render);
         const renders = mergeTimings({
@@ -222,7 +237,7 @@ export function installClientPerfLog() {
             current: currentRenders.timings,
         });
         watchdog.postMessage({
-            isVisible: document.visibilityState === 'visible',
+            isVisible: true,
             backendUrl: getBackendBaseUrl(),
             csrfHeaderName,
             csrfToken: readCsrfToken(),
