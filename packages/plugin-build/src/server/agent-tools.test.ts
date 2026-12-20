@@ -1,7 +1,14 @@
-import {type FolderInfo, folderInfoShape} from '@agent-storm/common';
+import {
+    botsPluginId,
+    defaultSettings,
+    type FolderInfo,
+    folderInfoShape,
+    PrStatus,
+    WatchModeStatus,
+} from '@agent-storm/common';
 import {type PluginCallHandlers} from '@agent-storm/core/server';
 import {assert, assertWrap} from '@augment-vir/assert';
-import {selectFrom, type SelectFrom} from '@augment-vir/common';
+import {type PartialWithUndefined, selectFrom, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     AiProvider,
@@ -43,6 +50,16 @@ const baseThread: Thread = {
     lastUserMessageAt: 0,
     createdAt: 0,
     updatedAt: 0,
+};
+
+const baseSession = {
+    ...baseThread,
+    effort: ReasoningEffort.High,
+    speedTier: undefined,
+    customProviderId: null,
+    authMethodId: null,
+    providerSessionId: null,
+    pluginLaunch: undefined,
 };
 
 const otherThread: Thread = {
@@ -226,11 +243,14 @@ function createTestContext(
                 request,
             });
         },
-        findFolderSkills() {
-            return Promise.resolve({
-                reviewSkill: '',
-                triageSkill: '',
-            });
+        findSessionDetails() {
+            return Promise.resolve(baseSession);
+        },
+        loadSettings() {
+            return Promise.resolve(defaultSettings);
+        },
+        loadFolderSettings() {
+            return Promise.resolve([]);
         },
         readCheckoutState() {
             return Promise.resolve({
@@ -302,6 +322,129 @@ function readUltracodeRequests(requests: ReadonlyArray<{request: unknown}>) {
     });
 }
 
+describe('list_folders', () => {
+    const worktree = {
+        ...folderInfoShape.default,
+        path: '/repos/feature',
+        parentRepoPath: baseThread.repoPath,
+        prUrl: 'https://github.com/example/example/pull/1',
+        prStatus: PrStatus.Approved,
+        watchMode: {
+            ...folderInfoShape.default.watchMode,
+            status: WatchModeStatus.Watching,
+        },
+    };
+
+    async function readInstructions({
+        session = {},
+        settings = defaultSettings,
+    }: Readonly<
+        PartialWithUndefined<{
+            session: Partial<Awaited<ReturnType<AgentToolContext['findSessionDetails']>>>;
+            settings: typeof defaultSettings;
+        }>
+    > = {}) {
+        const result = await runTool({
+            name: 'list_folders',
+            input: {},
+            context: {
+                ...createTestContext().context,
+                findSessionDetails() {
+                    return Promise.resolve({
+                        ...baseSession,
+                        cwd: worktree.path,
+                        ...session,
+                    });
+                },
+                listFolders() {
+                    return Promise.resolve([
+                        worktree,
+                        {
+                            ...worktree,
+                            path: '/repos/other',
+                        },
+                        {
+                            ...worktree,
+                            path: '/repos/merged',
+                            prStatus: PrStatus.Merged,
+                        },
+                    ]);
+                },
+                loadSettings() {
+                    return Promise.resolve(settings);
+                },
+            },
+        });
+        return assertWrap
+            .isArray(assertWrap.hasKey(result, 'folders').folders)
+            .map((folder) => assertWrap.hasKey(folder, 'onWorkComplete').onWorkComplete)
+            .filter(Boolean);
+    }
+
+    it('only prompts for the current worktree, even before edits with watch mode on', async () => {
+        const prompts = await readInstructions();
+        assert.isLengthExactly(prompts, 1);
+        assert.isTrue(assertWrap.isString(prompts[0]).includes('ask_user'));
+    });
+
+    it('omits the prompt when unchecked', async () => {
+        assert.isEmpty(
+            await readInstructions({
+                settings: {
+                    ...defaultSettings,
+                    askToPushPrChanges: false,
+                },
+            }),
+        );
+    });
+
+    it('keeps the configured review before a push even when the question is disabled', async () => {
+        const prompts = await readInstructions({
+            settings: {
+                ...defaultSettings,
+                reviewSkill: '/review-branch local',
+                askToPushPrChanges: false,
+            },
+        });
+        assert.isLengthExactly(prompts, 1);
+        const instructions = assertWrap.isString(prompts[0]);
+        assert.isTrue(instructions.includes('reviewSkill'));
+        assert.isFalse(instructions.includes('ask_user'));
+    });
+
+    it('skips finished PRs and automation including bot-started sidebar chats', async () => {
+        await Promise.all(
+            [
+                {
+                    cwd: '/repos/merged',
+                },
+                {
+                    origin: ThreadOrigin.Watch,
+                },
+                {
+                    origin: ThreadOrigin.Review,
+                },
+                {
+                    origin: ThreadOrigin.Bot,
+                },
+                {
+                    pluginLaunch: {
+                        pluginId: botsPluginId,
+                        ownerId: 'example',
+                        isUnattended: false,
+                    },
+                },
+            ].map(async (session) => {
+                assert.isEmpty(
+                    await readInstructions({
+                        session,
+                    }),
+                );
+            }),
+        );
+    });
+});
+
 describe('create_thread', () => {
     it("defaults to the caller's checkout, model, and runtime mode", async () => {
         const {context, requests} = createTestContext();
@@ -316,7 +459,7 @@ describe('create_thread', () => {
             {
                 call: 'createThread',
                 request: {
-                    repoPath: baseThread.repoPath,
+                    folder: baseThread.repoPath,
                     provider: baseThread.provider,
                     customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
@@ -354,7 +497,7 @@ describe('create_thread', () => {
             {
                 call: 'createThread',
                 request: {
-                    repoPath: baseThread.repoPath,
+                    folder: baseThread.repoPath,
                     provider: baseThread.provider,
                     customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
@@ -394,7 +537,7 @@ describe('create_thread', () => {
             {
                 call: 'createThread',
                 request: {
-                    repoPath: '/repos/example-worktree',
+                    folder: '/repos/example-worktree',
                     provider: baseThread.provider,
                     customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
@@ -453,7 +596,7 @@ describe('create_thread', () => {
             {
                 call: 'createThread',
                 request: {
-                    repoPath: worktreeCaller.cwd,
+                    folder: worktreeCaller.cwd,
                     provider: baseThread.provider,
                     customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
@@ -513,7 +656,7 @@ describe('create_thread', () => {
             {
                 call: 'createThread',
                 request: {
-                    repoPath: worktreeCaller.cwd,
+                    folder: worktreeCaller.cwd,
                     provider: baseThread.provider,
                     customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
@@ -1065,7 +1208,7 @@ describe('move_to_worktree', () => {
                 call: 'moveToWorktree',
                 request: {
                     threadId: baseThread.id,
-                    baseFolder: '/repos/example-stacked',
+                    folder: '/repos/example-stacked',
                     branchName: 'eng-12-fix-login',
                 },
             },
@@ -1459,7 +1602,7 @@ describe('move_to_worktree', () => {
                         {
                             call: 'createThread',
                             request: {
-                                repoPath: baseThread.repoPath,
+                                folder: baseThread.repoPath,
                                 provider: skillThread.provider,
                                 customProviderId: skillThread.customProviderId,
                                 model: skillThread.model,

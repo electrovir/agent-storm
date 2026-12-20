@@ -1,4 +1,9 @@
-import {type FolderInfo, sidebarThreadOrigins} from '@agent-storm/common';
+import {
+    findNearestFolderSetting,
+    finishedPrStatuses,
+    type FolderInfo,
+    sidebarThreadOrigins,
+} from '@agent-storm/common';
 import {type PluginCallHandlers, type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
@@ -18,9 +23,11 @@ import {
     RuntimeMode,
     type Thread,
     ThreadItemKind,
+    ThreadOrigin,
     type UserQuestion,
     usesCustomProvider,
 } from '../build-api.js';
+import {resolveReviewSkill} from './review-skill.js';
 import {createWorktreeName} from './thread-names.js';
 import {type ThreadStore} from './thread-store.js';
 
@@ -32,6 +39,9 @@ export type AgentToolContext = Readonly<{
     assertThreadVisible: ThreadStore['assertThreadVisible'];
     runAsOwner: PluginServerHost['runAsOwner'];
     setThreadKeywords: ThreadStore['setThreadKeywords'];
+    findSessionDetails: ThreadStore['findSessionDetails'];
+    loadSettings: PluginServerHost['loadSettings'];
+    loadFolderSettings: PluginServerHost['loadFolderSettings'];
     listFolders: PluginServerHost['listFolders'];
     canCreateWorktree: PluginServerHost['canCreateWorktree'];
     setWatchMode: PluginServerHost['setWatchMode'];
@@ -92,14 +102,6 @@ export type AgentToolContext = Readonly<{
             parentThreadId: string;
         }>,
     ): void;
-    /**
-     * The slash commands, with any arguments, that Agent Storm's worktree skills review and triage
-     * a folder's work with. Each is empty when there's none.
-     */
-    findFolderSkills(folder: Readonly<FolderInfo>): Promise<{
-        reviewSkill: string;
-        triageSkill: string;
-    }>;
     /**
      * Reads git's own view of the checkout at `folder`, which covers worktrees the sidebar doesn't
      * list. Undefined when `folder` isn't inside a git work tree, such as a worktree root's own
@@ -468,7 +470,7 @@ export const agentToolInstructions = [
     "Tools that restart or stop this thread's session (move_to_worktree when it moves this thread, archive_thread on this thread, and configure_thread changing this thread's model) take effect when your turn ends, so call them last and then end your turn.",
     'Show local artifacts directly. Call show_image for inline images and show_file to open supported files in a Viewer tab. Never substitute Markdown links or file paths for showing the artifact, even in final replies.',
     'When you need the user to approve or decide something, ask through ask_user rather than ending your reply with a question: the sidebar shows a thread as waiting on the user only while its questions are open. If the user replies with a question or objection instead of a choice, answer it in chat and end your turn without asking again.',
-    "When you finish your work in a folder whose list_folders entry has an open PR (a prUrl, with a prStatus other than merged or closed), and it has changes the PR doesn't have yet (git.dirty or git.notPushed), check its watchMode.status. With watch mode on (any status other than off), commit the changes this thread made, staging them by path, and push them to the PR's branch without asking: watch mode is the user's standing request to keep that PR current, and its own passes never commit work they didn't make. With watch mode off, end your turn by asking through ask_user whether to push them to that PR. A yes is the user's request to commit those changes and push them to the PR's branch.",
+    "When finishing changes or pushing to a PR, follow your worktree's onWorkComplete instructions from list_folders. Call list_folders again if the user approves a push in a later turn.",
 ].join(' ');
 
 export const agentTools: ReadonlyArray<AgentTool> = [
@@ -741,8 +743,23 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             },
         },
         async run({callerId, input, context}) {
-            const repoPath = input.repoPath || (await context.findThread(callerId)).repoPath;
-            const folders = await context.listFolders();
+            const [
+                caller,
+                folders,
+                settings,
+            ] = await Promise.all([
+                context.findSessionDetails(callerId),
+                context.listFolders(),
+                context.loadSettings().catch(() => undefined),
+            ]);
+            const isUserChat =
+                !caller.pluginLaunch &&
+                [
+                    ThreadOrigin.User,
+                    ThreadOrigin.SideChat,
+                    ThreadOrigin.PaneChat,
+                ].includes(caller.origin);
+            const repoPath = input.repoPath || caller.repoPath;
             const rootPath =
                 folders.find((folder) => folder.path === repoPath)?.parentRepoPath || repoPath;
             return {
@@ -752,6 +769,19 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                             return folder.path === rootPath || folder.parentRepoPath === rootPath;
                         })
                         .map(async (folder) => {
+                            const folderLayers = await context.loadFolderSettings(folder.path);
+                            const reviewSkill = resolveReviewSkill({
+                                folderLayers,
+                                settings,
+                                repoPath: folder.parentRepoPath || folder.path,
+                            });
+                            const includePushInstructions =
+                                isUserChat &&
+                                (settings?.askToPushPrChanges || reviewSkill) &&
+                                folder.path === caller.cwd &&
+                                folder.parentRepoPath &&
+                                folder.prUrl &&
+                                !finishedPrStatuses[folder.prStatus];
                             return {
                                 ...selectFrom(folder, {
                                     path: true,
@@ -765,7 +795,23 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                                     prStatus: true,
                                     watchMode: true,
                                 }),
-                                ...(await context.findFolderSkills(folder)),
+                                reviewSkill,
+                                triageSkill:
+                                    findNearestFolderSetting(
+                                        folderLayers,
+                                        (folderSettings) => folderSettings.triageSkill,
+                                    )?.trim() || '',
+                                onWorkComplete: includePushInstructions
+                                    ? [
+                                          settings?.askToPushPrChanges &&
+                                              'If your work on a direct user request leaves changes to push, use ask_user even with watch mode on. Ask whether to commit and push in one short question describing the main change in at most 15 words. Skip file lists and implementation details. Respect an answer already given.',
+                                          reviewSkill &&
+                                              'Once approved, run the reviewSkill for this worktree with its configured arguments before every push. Address every valid finding, fix validation failures and verify the fixes. If the review cannot run or anything remains unresolved, stop and explain without pushing.',
+                                          'Only with user approval, stage your own changes and their review fixes by path, commit if needed and push to the PR branch.',
+                                      ]
+                                          .filter(Boolean)
+                                          .join(' ')
+                                    : undefined,
                             };
                         }),
                 ),
@@ -995,7 +1041,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     context.runAfterTurn(callerId, async () => {
                         const {thread} = await context.calls.moveToWorktree({
                             threadId: callerId,
-                            baseFolder: input.baseFolder,
+                            folder: input.baseFolder,
                             branchName: input.branchName,
                         });
                         if (input.continuationPrompt) {
@@ -1015,7 +1061,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     };
                 } else {
                     const {thread: newThread} = await context.calls.createThread({
-                        repoPath: input.baseFolder || thread.repoPath,
+                        folder: input.baseFolder || thread.repoPath,
                         provider: thread.provider,
                         customProviderId: thread.customProviderId,
                         model: thread.model,
@@ -1135,9 +1181,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                   })
                 : undefined;
             const {thread} = await context.calls.createThread({
-                repoPath: parent
-                    ? parent.cwd || parent.repoPath
-                    : input.repoPath || caller.repoPath,
+                folder: parent ? parent.cwd || parent.repoPath : input.repoPath || caller.repoPath,
                 ...modelSettings,
                 /** Fast mode costs more, so it stays with the thread it was turned on in. */
                 speedTier: input.speedTier || null,

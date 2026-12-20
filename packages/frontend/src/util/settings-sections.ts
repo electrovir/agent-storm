@@ -168,6 +168,7 @@ const coreSectionDefinitions: Readonly<Record<SettingsSection, CoreSectionDefini
             'postWorktreeCmd',
             'reviewSkill',
             'allowPlainCheckoutWorktrees',
+            'askToPushPrChanges',
         ],
     },
     [SettingsSection.Terminal]: {
