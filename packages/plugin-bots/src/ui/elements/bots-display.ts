@@ -1,7 +1,7 @@
 import {RuntimeMode} from '@agent-storm/plugin-build/src/build-api.js';
 import {html} from 'element-vir';
 import {ViraColorVariant, ViraEmphasis, ViraSize, ViraTag} from 'vira';
-import {BotConfigApproval, BotRunStatus, BotState} from '../../bots-api.js';
+import {BotRunStatus, BotState} from '../../bots-api.js';
 
 type TagDisplay = Readonly<{
     text: string;
@@ -55,17 +55,6 @@ export const runStatusTags: Readonly<Record<BotRunStatus, TagDisplay>> = {
     [BotRunStatus.Interrupted]: {
         text: 'Interrupted',
         color: ViraColorVariant.Warning,
-    },
-};
-
-export const approvalTags: Readonly<Record<BotConfigApproval, TagDisplay>> = {
-    [BotConfigApproval.Approved]: {
-        text: 'Allowed',
-        color: ViraColorVariant.Positive,
-    },
-    [BotConfigApproval.Unapproved]: {
-        text: 'Not allowed',
-        color: ViraColorVariant.Muted,
     },
 };
 

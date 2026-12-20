@@ -1,7 +1,6 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {
-    BotConfigApproval,
     botInfoShape,
     botRepoShape,
     toBotScope,
@@ -30,7 +29,7 @@ function createRepo({
 >): BotRepo {
     return {
         ...botRepoShape.default,
-        approval: BotConfigApproval.Approved,
+        isInstalled: true,
         ...overrides,
         repoId,
         bots: botIds.map(createBot),
@@ -38,7 +37,35 @@ function createRepo({
 }
 
 describe(findSelectedBotsTarget.name, () => {
-    it('prefers a bot id in a later approved repo over a repo id match in an earlier one', () => {
+    it('finds the bot for a question even after another AI thread started', () => {
+        const repo = createRepo({
+            repoId: 'repo',
+            botIds: ['other'],
+        });
+        assert.strictEquals(
+            findSelectedBotsTarget({
+                repos: [
+                    {
+                        ...repo,
+                        bots: [
+                            ...repo.bots,
+                            {
+                                ...createBot('wanted'),
+                                aiThreadIds: [
+                                    'newer',
+                                    'asking',
+                                ],
+                            },
+                        ],
+                    },
+                ],
+                selectedId: 'asking',
+            })?.bot?.botId,
+            'wanted',
+        );
+    });
+
+    it('prefers a bot id in a later installed repo over a repo id match in an earlier one', () => {
         const repos = [
             createRepo({
                 repoId: 'wanted',
@@ -67,14 +94,14 @@ describe(findSelectedBotsTarget.name, () => {
         );
     });
 
-    it('ignores a repo that is not approved', () => {
+    it('ignores a repo that is not installed', () => {
         assert.isUndefined(
             findSelectedBotsTarget({
                 repos: [
                     createRepo({
                         repoId: 'repo',
                         botIds: ['bot'],
-                        approval: BotConfigApproval.Unapproved,
+                        isInstalled: false,
                     }),
                 ],
                 selectedId: 'repo',

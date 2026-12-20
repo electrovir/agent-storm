@@ -76,7 +76,9 @@ Outside Agent Storm there's nobody to answer, so the config's `standalone` polic
 
 ### Running in Agent Storm
 
-Right-click the repo's folder in Agent Storm's Build sidebar and turn on Allow Bots. Nothing in a repo runs until you do, and later edits to its config or bot files don't ask again. Its bots then show in the Bots tab, each one off until you turn it on. Each bot gets an on/off switch, an interval, a model override, a setting for each of its flag `args` (a bot with a required one unset doesn't run), environment variables for its command and AI threads (such as API keys or `AWS_PROFILE`), a "Run now" button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history.
+Open Bots to install individual bots discovered in trusted repos, including their worktrees. The first installation trusts a separate, single-branch clone of the repo’s default branch and runs the worktree setup command there. If the bot names require running a config, choose **Set up to list bots** first. Dismissed bots are available in Settings → Bots → Bot installations.
+
+Each bot starts disabled. **Update now** and the optional daily update pull the default branch and rerun setup for every bot sharing the clone. Each bot gets an on/off switch, an interval, a model override, a setting for each of its flag `args` (a bot with a required one unset doesn't run), environment variables for its command and AI threads (such as API keys or `AWS_PROFILE`), a "Run now" button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history.
 
 A bot's `isAvailable` can keep it out of the Bots tab. It gets `agentStormCheckoutPath`: the git checkout Agent Storm runs from, or `undefined` when Agent Storm runs from a release.
 

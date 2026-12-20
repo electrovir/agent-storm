@@ -158,7 +158,7 @@ export const VirBotsSettings = defineAppElement<{
                     description: state.botsState
                         ? bots.length
                             ? 'The bot whose settings to change.'
-                            : "No bots yet. A repo lists its bots in its .agent-storm/agent-storm.config file, and they show here once Allow Bots is on in the repo folder's menu in the Build sidebar."
+                            : 'Install a bot in the Bots tab to change its settings.'
                         : 'Loading...',
                 })}>
                     <${ViraDropdown.assign({

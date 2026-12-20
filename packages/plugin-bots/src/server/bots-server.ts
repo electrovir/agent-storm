@@ -1,5 +1,6 @@
 import {type BotAi} from '@agent-storm/bot/src/bot-ai.js';
 import {
+    agentStormCheckoutEnvVar,
     agentStormRunFlag,
     BotAiRunStatus,
     botCliCommand,
@@ -10,6 +11,8 @@ import {
 } from '@agent-storm/bot/src/protocol.js';
 import {
     buildExportsKey,
+    canAccessPane,
+    getMemberAccess,
     PaneKind,
     RuntimeMode,
     ThreadOrigin,
@@ -27,6 +30,8 @@ import {
     getObjectTypedKeys,
     log,
     omitObjectKeys,
+    PromiseQueue,
+    removeDuplicates,
     shellQuote,
     type Overwrite,
     type SelectFrom,
@@ -35,9 +40,10 @@ import {assertFolderTrusted, isFolderTrusted, writeFileAtomically} from 'agent-s
 import {convertDuration} from 'date-vir';
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {rm} from 'node:fs/promises';
-import {basename, join} from 'node:path';
+import {join} from 'node:path';
 import {
-    BotConfigApproval,
+    BotInstallAction,
+    botPaneId,
     BotRunStatus,
     BotRunTrigger,
     botsApi,
@@ -55,6 +61,14 @@ import {findLaneThread, pruneAiThreads, splitRunEnv} from './bot-ai-threads.js';
 import {startBotCallServer, type BotCallHandlers} from './bot-call-server.js';
 import {createBotId, createRepoId, listRepoBots, readRepoConfig} from './bot-discovery.js';
 import {
+    BotCheckoutUnchangedError,
+    findBotCandidates,
+    needsDailyUpdate,
+    prepareBotCheckout,
+    readBotRemote,
+    restoreInstallation,
+} from './bot-installation.js';
+import {
     findAiRunStop,
     findSpendBreach,
     isAiRunTimedOut,
@@ -62,6 +76,7 @@ import {
 } from './bot-limits-check.js';
 import {
     createBotsStorage,
+    type BotInstallation,
     type StoredAiThreads,
     type StoredBotEnvs,
     type StoredBots,
@@ -112,12 +127,13 @@ type KnownBot = Readonly<{
 }>;
 
 type KnownRepo = Readonly<{
+    name: string;
     repoId: string;
     repoPath: string;
     configPath: string;
-    configBotNames: ReadonlyArray<string>;
-    /** Of the config file and the bot files it names. Empty when it couldn't be read. */
-    hash: string;
+    sourcePath: string;
+    checkout: string;
+    candidates: ReturnType<typeof findBotCandidates>;
     listError: string | undefined;
     bots: ReadonlyArray<KnownBot>;
 }>;
@@ -126,6 +142,7 @@ type ActiveRun = {
     runId: string;
     botId: string;
     token: string;
+    checkout: string;
     /** As it was when the run started, so a config edited mid-run can't strand the run. */
     repoPath: string;
     /**
@@ -196,8 +213,6 @@ export default definePluginServer({
             activeRuns: ActiveRun[];
             questions: PendingQuestion[];
             answers: GivenAnswer[];
-            /** Resolves when the last queued discovery finishes. Undefined while idle. */
-            discovery: Promise<void> | undefined;
             /** Each bot's shell lookup in progress, so two at once don't make two tabs. */
             shellLookups: Map<
                 string,
@@ -212,7 +227,10 @@ export default definePluginServer({
              */
             runThreadEnvs: Map<string, ReturnType<typeof splitRunEnv>['threadEnv']>;
         } = {
-            stored: storedBots,
+            stored: {
+                ...storedBots,
+                installations: storedBots.installations?.map(restoreInstallation) || [],
+            },
             botEnvs: storedBotEnvs,
             runs: storedRuns,
             aiThreads: storedAiThreads.threads,
@@ -224,7 +242,6 @@ export default definePluginServer({
             activeRuns: [],
             questions: [],
             answers: [],
-            discovery: undefined,
             shellLookups: new Map(),
             isStopped: false,
             unregisterThreadOwner: undefined,
@@ -267,11 +284,18 @@ export default definePluginServer({
             }
         }
 
+        function visibleRepos() {
+            const access = getMemberAccess(host.findRequestUser());
+            return access
+                ? state.repos.filter(({repoPath}) => access.folders.includes(repoPath))
+                : state.repos;
+        }
+
         function findBot(botId: string) {
-            return state.repos
+            return visibleRepos()
                 .map((repo) => {
                     const bot = repo.bots.find((known) => known.botId === botId);
-                    return bot
+                    return bot && installationFor(repo.repoPath).installed.includes(bot.entry.name)
                         ? {
                               repo,
                               bot,
@@ -290,7 +314,7 @@ export default definePluginServer({
 
         function requireRepo(repoPath: string) {
             return assertWrap.isDefined(
-                state.repos.find((known) => known.repoPath === repoPath),
+                visibleRepos().find((known) => known.repoPath === repoPath),
                 'That repo has no bots in a .agent-storm/agent-storm.config file.',
             );
         }
@@ -346,10 +370,45 @@ export default definePluginServer({
             return state.botEnvs.bots.find((stored) => stored.botId === botId)?.env || {};
         }
 
-        function readApproval({repoPath}: Readonly<{repoPath: string}>) {
-            return state.stored.approvals.some((stored) => stored.repoPath === repoPath)
-                ? BotConfigApproval.Approved
-                : BotConfigApproval.Unapproved;
+        const updating = new Set<string>();
+        const discovery = new PromiseQueue();
+
+        function installationFor(repoPath: string): BotInstallation {
+            return (
+                state.stored.installations?.find((entry) => entry.repoPath === repoPath) || {
+                    repoPath,
+                    installed: [],
+                    dismissed: [],
+                    isAutoUpdateEnabled: false,
+                    lastAttemptAt: 0,
+                }
+            );
+        }
+
+        async function saveInstallation(
+            installation: Readonly<BotInstallation>,
+            disableBotId?: string,
+        ) {
+            await saveStoredBots({
+                ...state.stored,
+                installations: [
+                    ...(state.stored.installations || []).filter(
+                        (entry) => entry.repoPath !== installation.repoPath,
+                    ),
+                    installation,
+                ],
+                bots: state.stored.bots.map((stored) => {
+                    return stored.botId === disableBotId
+                        ? {
+                              ...stored,
+                              settings: {
+                                  ...stored.settings,
+                                  isEnabled: false,
+                              },
+                          }
+                        : stored;
+                }),
+            });
         }
 
         function findActiveRun(botId: string) {
@@ -367,7 +426,8 @@ export default definePluginServer({
                 bot.entry.error ||
                 findBotMissingArgs(bot).length ||
                 findActiveRun(bot.botId) ||
-                readApproval(repo) !== BotConfigApproval.Approved
+                updating.has(repo.repoPath) ||
+                !installationFor(repo.repoPath).installed.includes(bot.entry.name)
             ) {
                 return undefined;
             }
@@ -446,37 +506,93 @@ export default definePluginServer({
                     now: Date.now(),
                 }),
                 lastRun: state.runs.get(bot.botId)?.[0],
-                aiThreadId: state.aiThreads.findLast((stored) => stored.botId === bot.botId)
-                    ?.threadId,
+                aiThreadIds: removeDuplicates(
+                    state.aiThreads
+                        .filter((stored) => stored.botId === bot.botId)
+                        .map((stored) => stored.threadId)
+                        .toReversed(),
+                ),
             };
         }
 
-        async function readRepo(repoPath: string, isForced: boolean) {
-            const base = {
-                repoId: createRepoId(repoPath),
+        async function readSource({
+            folder,
+            repoPath,
+        }: Readonly<{folder: string; repoPath: string}>) {
+            if (!(await isFolderTrusted(repoPath)) || !(await isFolderTrusted(folder))) {
+                return undefined;
+            }
+            const config = await readRepoConfig(folder);
+            if (!config) {
+                return undefined;
+            }
+            const names = config.botNames.length
+                ? config.botNames
+                : getObjectTypedKeys((await host.loadFolderSettings(folder))[0]?.bots || {}).filter(
+                      check.isString,
+                  );
+            /**
+             * A TS or JS config isn't run before approval, so its bot names are unknown and a text
+             * match for a `bots` key stands in.
+             */
+            if (!names.length && !/\bbots['"]?\s*:/.test(config.contents)) {
+                return undefined;
+            }
+            return {
+                folder,
                 repoPath,
+                remote: await readBotRemote(folder),
+                names,
+                configPath: config.configPath,
             };
+        }
+
+        async function readRepo({
+            sources,
+            isForced,
+        }: Readonly<{
+            sources: ReadonlyArray<NonNullable<Awaited<ReturnType<typeof readSource>>>>;
+            isForced: boolean;
+        }>) {
+            /** Keep the existing checkout, bot settings and history when another copy appears. */
+            const source = assertWrap.isDefined(
+                sources.find((candidate) => installationFor(candidate.repoPath).lastAttemptAt) ||
+                    sources.find(
+                        (candidate) => installationFor(candidate.repoPath).dismissed.length,
+                    ) ||
+                    sources[0],
+            );
+            const repoPath = source.repoPath;
+            const installation = installationFor(repoPath);
+            const repoId = createRepoId(repoPath);
+            const checkout = join(dataDir, 'checkouts', repoId);
+            const discovered = sources.flatMap(({names}) => names);
+            const base = {
+                name: source.remote.name,
+                repoId,
+                repoPath,
+                sourcePath: source.folder,
+                candidates: findBotCandidates({
+                    discovered,
+                }),
+                checkout,
+                configPath: source.configPath,
+                listError: installation.setupError || undefined,
+                bots: [],
+            };
+            if (!installation.lastAttemptAt || installation.setupError) {
+                return base;
+            }
             try {
-                const config = await readRepoConfig(repoPath);
-                if (!config) {
-                    return undefined;
-                }
+                await assertFolderTrusted(checkout);
+                const config = assertWrap.isDefined(
+                    await readRepoConfig(checkout),
+                    'No bot config in the bot checkout.',
+                );
                 const repo = {
                     ...base,
                     configPath: config.configPath,
-                    configBotNames: config.botNames,
-                    hash: config.hash,
                 };
-                if (
-                    readApproval(repo) !== BotConfigApproval.Approved ||
-                    !(await isFolderTrusted(repoPath))
-                ) {
-                    return {
-                        ...repo,
-                        listError: undefined,
-                        bots: [],
-                    };
-                }
                 const cached = state.lists.get(repoPath);
                 /**
                  * A failed list is retried less often than discovery runs, since each try spawns
@@ -498,7 +614,7 @@ export default definePluginServer({
                             ).milliseconds)
                         ? cached
                         : await listRepoBots({
-                              repoPath,
+                              repoPath: checkout,
                               agentStormCheckoutPath: host.readAgentStormCheckoutPath(),
                           }).then(
                               (list) => {
@@ -525,6 +641,11 @@ export default definePluginServer({
                 return {
                     ...repo,
                     listError: listed.error,
+                    candidates: findBotCandidates({
+                        discovered,
+                        listed: listed.list?.bots.map(({name}) => name),
+                        configured: config.botNames,
+                    }),
                     bots:
                         listed.list?.bots.map((entry) => {
                             return {
@@ -542,35 +663,77 @@ export default definePluginServer({
             } catch (error) {
                 return {
                     ...base,
-                    configPath: '',
-                    configBotNames: [],
-                    hash: '',
                     listError: extractErrorMessage(error),
-                    bots: [],
                 };
             }
         }
 
         async function discover(isForced: boolean) {
-            const repoPaths = (await host.listFolders())
-                .filter((folder) => !folder.parentRepoPath)
-                .map((folder) => folder.path);
-            const repos = await Promise.all(
-                repoPaths.map(async (repoPath) => await readRepo(repoPath, isForced)),
+            const folders = await host.listFolders();
+            const sources = (
+                await Promise.all(
+                    folders
+                        .filter((folder) => !folder.isWorktreeRoot)
+                        .map(async (folder) => {
+                            return await readSource({
+                                folder: folder.path,
+                                repoPath: folder.parentRepoPath || folder.path,
+                            }).catch(() => undefined);
+                        }),
+                )
+            ).filter(check.isDefined);
+            const detached = await Promise.all(
+                (state.stored.installations || []).map(async ({repoPath, lastAttemptAt}) => {
+                    if (
+                        !lastAttemptAt ||
+                        sources.some((source) => source.repoPath === repoPath) ||
+                        !(await isFolderTrusted(repoPath))
+                    ) {
+                        return undefined;
+                    }
+                    const folder = join(dataDir, 'checkouts', createRepoId(repoPath));
+                    if (!(await isFolderTrusted(folder))) {
+                        return undefined;
+                    }
+                    const remote = await readBotRemote(folder).catch(() => undefined);
+                    return (
+                        remote && {
+                            folder,
+                            repoPath,
+                            remote,
+                            names: [],
+                            configPath: '',
+                        }
+                    );
+                }),
             );
-            state.repos = repos.filter(check.isDefined);
+            const grouped = Map.groupBy(
+                [
+                    ...sources,
+                    ...detached.filter(check.isDefined),
+                ],
+                (source) => source.remote.key,
+            );
+            const repos = await Promise.all(
+                [...grouped.values()].map(async (copies) => {
+                    return await readRepo({
+                        sources: copies,
+                        isForced,
+                    });
+                }),
+            );
+            state.repos = repos;
             emitStateChanged();
             await pruneLeftovers();
         }
 
         /**
          * Forgets bots their config no longer lists. Only repos whose bots were just listed count,
-         * since a repo missing from the sidebar, unapproved, or failing to list says nothing about
-         * which bots it still has.
+         * since failed setup or discovery says nothing about which bots remain.
          */
         async function pruneLeftovers() {
             const listedRepos = state.repos.filter((repo) => {
-                return readApproval(repo) === BotConfigApproval.Approved && !repo.listError;
+                return installationFor(repo.repoPath).lastAttemptAt && !repo.listError;
             });
             const listedRepoPaths = new Set(listedRepos.map(({repoPath}) => repoPath));
             const listedBots = listedRepos.flatMap((repo) => {
@@ -629,23 +792,81 @@ export default definePluginServer({
             ]);
         }
 
-        /** Runs after any discovery in progress, so an older one can't land last. */
-        async function queueDiscovery(isForced: boolean) {
-            const discovery = (state.discovery || Promise.resolve()).then(async () => {
-                try {
-                    await discover(isForced);
-                } catch (error) {
-                    log.error(`Bots discovery failed: ${extractErrorMessage(error)}`);
-                }
-            });
-            state.discovery = discovery;
-            try {
-                await discovery;
-            } finally {
-                if (state.discovery === discovery) {
-                    state.discovery = undefined;
-                }
+        async function updateCheckout(repo: KnownRepo, isInstall: boolean) {
+            if (
+                updating.has(repo.repoPath) ||
+                state.activeRuns.some((run) => run.repoPath === repo.repoPath)
+            ) {
+                throw new Error('Wait for the current run or update to finish.');
             }
+            updating.add(repo.repoPath);
+            emitStateChanged();
+            try {
+                await queueDiscovery(false, async () => {
+                    const installation = installationFor(repo.repoPath);
+                    const lastAttemptAt = Date.now();
+                    if (installation.lastAttemptAt) {
+                        await saveInstallation(
+                            restoreInstallation({
+                                ...installation,
+                                lastAttemptAt,
+                                setupError: 'Setup was interrupted. Retry to finish installing.',
+                            }),
+                        );
+                    }
+                    state.lists.delete(repo.repoPath);
+                    try {
+                        await prepareBotCheckout({
+                            ...repo,
+                            loadSettings: host.loadSettings,
+                            isInstall,
+                        });
+                    } catch (error) {
+                        if (
+                            error instanceof BotCheckoutUnchangedError &&
+                            installation.lastAttemptAt
+                        ) {
+                            await saveInstallation({
+                                ...installation,
+                                lastAttemptAt,
+                            });
+                        } else if (installation.installed.length) {
+                            await saveInstallation({
+                                ...installationFor(repo.repoPath),
+                                setupError: extractErrorMessage(error),
+                            });
+                        }
+                        throw error;
+                    }
+                    await saveInstallation({
+                        ...installationFor(repo.repoPath),
+                        lastAttemptAt,
+                        setupError: undefined,
+                    });
+                });
+            } finally {
+                updating.delete(repo.repoPath);
+                emitStateChanged();
+            }
+        }
+
+        /**
+         * Runs after any discovery in progress, so an older one can't land last. Runs as the app,
+         * not as the caller: the queue runs every item in the request context of whoever started
+         * it, and discovery must list every user's folders. Readers filter per request.
+         */
+        async function queueDiscovery(isForced: boolean, prepare?: () => Promise<void>) {
+            await discovery.add(async () => {
+                await host.runAsOwner(undefined, async () => {
+                    try {
+                        await prepare?.();
+                    } finally {
+                        await discover(isForced).catch((error: unknown) => {
+                            log.error(`Bots discovery failed: ${extractErrorMessage(error)}`);
+                        });
+                    }
+                });
+            });
         }
 
         async function writeRuns(botId: string) {
@@ -819,7 +1040,14 @@ export default definePluginServer({
         }: Readonly<{botId: string; trigger: BotRunTrigger}>) {
             const {repo, bot} = requireBot(botId);
             await assertFolderTrusted(repo.repoPath);
-            if (findActiveRun(botId)) {
+            await assertFolderTrusted(repo.checkout);
+            if (
+                updating.has(repo.repoPath) ||
+                installationFor(repo.repoPath).setupError ||
+                requireBot(botId).repo !== repo
+            ) {
+                throw new Error('The bot checkout is changing. Try again.');
+            } else if (findActiveRun(botId)) {
                 throw new Error('The bot is already running.');
             }
             const runId = randomUUID();
@@ -829,6 +1057,7 @@ export default definePluginServer({
                 botId,
                 token: randomBytes(32).toString('hex'),
                 repoPath: repo.repoPath,
+                checkout: repo.checkout,
                 entry: bot.entry,
                 shellSessionId: undefined,
                 heardAt: now,
@@ -857,7 +1086,7 @@ export default definePluginServer({
                     ];
                 });
                 emitStateChanged();
-                if (!(await readRepoConfig(repo.repoPath))) {
+                if (!(await readRepoConfig(repo.checkout))) {
                     await queueDiscovery(false);
                     throw new Error(
                         'The repo no longer has bots in a .agent-storm/agent-storm.config file.',
@@ -883,7 +1112,10 @@ export default definePluginServer({
                         token: activeRun.token,
                         runId,
                         ai: readSettings(botId).ai,
-                        env: readBotEnv(botId),
+                        env: {
+                            ...readBotEnv(botId),
+                            [agentStormCheckoutEnvVar]: host.readAgentStormCheckoutPath() || '',
+                        },
                         interval: readSettings(botId).interval || bot.entry.interval,
                         memoryDir: storage.toMemoryPath(botId),
                     } satisfies BotRunFile),
@@ -897,7 +1129,7 @@ export default definePluginServer({
                     sessionId: shell.sessionId,
                     text: [
                         'cd',
-                        shellQuote(shell.folder),
+                        shellQuote(repo.checkout),
                         '&&',
                         botCliCommand,
                         `--${agentStormRunFlag}`,
@@ -1247,7 +1479,7 @@ export default definePluginServer({
                     .update(
                         JSON.stringify({
                             provider: request.ai.provider,
-                            cwd: request.cwd || '',
+                            cwd: request.cwd || run.checkout,
                             /**
                              * Left out when unset, so bots that don't use it keep the key, and the
                              * thread, they already have.
@@ -1303,7 +1535,7 @@ export default definePluginServer({
                         title: request.lane
                             ? `${run.entry.name} bot (${request.lane})`
                             : `${run.entry.name} bot`,
-                        workingDirectory: request.cwd || undefined,
+                        workingDirectory: request.cwd || run.checkout,
                         isUnattended: !!request.isUnattended,
                         tools,
                     }));
@@ -1394,6 +1626,7 @@ export default definePluginServer({
                     paths: [
                         botsPluginId,
                         run.botId,
+                        botPaneId,
                     ],
                     folder: run.repoPath,
                 });
@@ -1537,77 +1770,138 @@ export default definePluginServer({
         const calls: PluginCallHandlers<typeof botsApi> = {
             readState() {
                 return {
-                    repos: state.repos.map((repo) => {
+                    repos: visibleRepos().map((repo) => {
+                        const installation = installationFor(repo.repoPath);
+                        const pendingBots = repo.candidates.filter(({name}) => {
+                            return !installation.installed.includes(name);
+                        });
                         return {
                             repoId: repo.repoId,
                             repoPath: repo.repoPath,
-                            name: basename(repo.repoPath),
+                            name: repo.name,
                             configPath: repo.configPath,
-                            approval: readApproval(repo),
-                            configBotNames: [
-                                ...repo.configBotNames,
-                            ],
+                            checkout: repo.checkout,
+                            isInstalled: !!installation.lastAttemptAt,
+                            isAutoUpdateEnabled: installation.isAutoUpdateEnabled,
+                            isUpdating: updating.has(repo.repoPath),
+                            dismissed: installation.dismissed,
+                            needsInstall: !installation.lastAttemptAt && !pendingBots.length,
+                            pendingBots,
                             listError: repo.listError,
-                            bots: repo.bots.map((bot) => {
-                                return toBotInfo({
-                                    repo,
-                                    bot,
-                                });
-                            }),
+                            bots: repo.bots
+                                .filter((bot) => installation.installed.includes(bot.entry.name))
+                                .map((bot) => {
+                                    return toBotInfo({
+                                        repo,
+                                        bot,
+                                    });
+                                }),
                         };
                     }),
-                    questions: state.questions.map((question) => {
-                        return omitObjectKeys(question, [
-                            'runId',
-                        ]);
-                    }),
+                    questions: state.questions
+                        .filter(({botId}) => findBot(botId))
+                        .map((question) => {
+                            return omitObjectKeys(question, [
+                                'runId',
+                            ]);
+                        }),
                 };
             },
-            async readConfigFile({repoPath}) {
+            async readConfigFile({folder: repoPath}) {
                 const config = assertWrap.isDefined(
-                    await readRepoConfig(requireRepo(repoPath).repoPath),
+                    await readRepoConfig(requireRepo(repoPath).checkout),
                     'The repo no longer has bots in a .agent-storm/agent-storm.config file.',
                 );
                 return {
                     contents: config.contents,
                 };
             },
-            async setConfigApproval({repoPath, approval}) {
-                requireRepo(repoPath);
-                /**
-                 * Allowing a repo only shows its bots, so each one starts off, even one that was on
-                 * before the repo was disallowed.
-                 */
-                const repoBotIds = (state.stored.knownBots || [])
-                    .filter((known) => known.repoPath === repoPath)
-                    .map((known) => known.botId);
-                await saveStoredBots({
-                    ...state.stored,
-                    approvals: [
-                        ...state.stored.approvals.filter((stored) => {
-                            return stored.repoPath !== repoPath;
-                        }),
-                        ...(approval === BotConfigApproval.Approved
-                            ? [
-                                  {
-                                      repoPath,
-                                  },
-                              ]
-                            : []),
-                    ],
-                    bots: state.stored.bots.map((stored) => {
-                        return repoBotIds.includes(stored.botId)
-                            ? {
-                                  ...stored,
-                                  settings: {
-                                      ...stored.settings,
-                                      isEnabled: false,
-                                  },
-                              }
-                            : stored;
-                    }),
+            async changeInstallation({folder: repoPath, action, name}) {
+                const repo = requireRepo(repoPath);
+                const installation = installationFor(repoPath);
+                if (updating.has(repoPath)) {
+                    throw new Error('This checkout is already updating.');
+                }
+                const botName = name || '';
+                const botId = createBotId({
+                    repoPath,
+                    name: botName,
                 });
-                await queueDiscovery(false);
+                const actions: Record<BotInstallAction, () => Promise<void>> = {
+                    async [BotInstallAction.Install]() {
+                        if (installation.installed.includes(botName)) {
+                            return;
+                        }
+                        if (!botName || !repo.bots.some((bot) => bot.entry.name === botName)) {
+                            await updateCheckout(repo, true);
+                        }
+                        if (!botName) {
+                            return;
+                        }
+                        const listed = requireRepo(repoPath);
+                        if (!listed.bots.some((bot) => bot.entry.name === botName)) {
+                            throw new Error(
+                                listed.listError ||
+                                    listed.candidates.find(({name}) => name === botName)?.error ||
+                                    'This bot is not available on the default branch.',
+                            );
+                        }
+                        const current = installationFor(repoPath);
+                        await saveInstallation(
+                            {
+                                ...current,
+                                installed: removeDuplicates([
+                                    ...current.installed,
+                                    botName,
+                                ]),
+                                dismissed: current.dismissed.filter((entry) => entry !== botName),
+                            },
+                            botId,
+                        );
+                    },
+                    async [BotInstallAction.Dismiss]() {
+                        await saveInstallation({
+                            ...installation,
+                            dismissed: removeDuplicates([
+                                ...installation.dismissed,
+                                botName,
+                            ]),
+                        });
+                    },
+                    async [BotInstallAction.Uninstall]() {
+                        if (findActiveRun(botId)) {
+                            throw new Error('Wait for this bot to finish before uninstalling it.');
+                        }
+                        const installed = installation.installed.filter(
+                            (entry) => entry !== botName,
+                        );
+                        await saveInstallation(
+                            {
+                                ...installation,
+                                installed,
+                                isAutoUpdateEnabled:
+                                    !!installed.length && installation.isAutoUpdateEnabled,
+                                dismissed: removeDuplicates([
+                                    ...installation.dismissed,
+                                    botName,
+                                ]),
+                            },
+                            botId,
+                        );
+                    },
+                    async [BotInstallAction.Update]() {
+                        await updateCheckout(repo, false);
+                    },
+                };
+                await actions[action]();
+                return {};
+            },
+            async setAutoUpdate({folder: repoPath, isEnabled}) {
+                requireRepo(repoPath);
+                await saveInstallation({
+                    ...installationFor(repoPath),
+                    isAutoUpdateEnabled: isEnabled,
+                });
                 return {};
             },
             async refresh() {
@@ -1635,13 +1929,9 @@ export default definePluginServer({
                 return {};
             },
             async runNow({botId}) {
-                const {repo, bot} = requireBot(botId);
+                const {bot} = requireBot(botId);
                 const missingArgs = findBotMissingArgs(bot);
-                if (readApproval(repo) !== BotConfigApproval.Approved) {
-                    throw new Error(
-                        "Turn on Allow Bots in the repo's folder menu in the Build sidebar first.",
-                    );
-                } else if (bot.entry.error) {
+                if (bot.entry.error) {
                     throw new Error(`The bot didn't load: ${bot.entry.error}`);
                 } else if (missingArgs.length) {
                     throw new Error(
@@ -1655,6 +1945,7 @@ export default definePluginServer({
                 return {};
             },
             readRuns({botId}) {
+                requireBot(botId);
                 return {
                     runs: state.runs.get(botId) || [],
                 };
@@ -1664,6 +1955,7 @@ export default definePluginServer({
                     state.questions.find((pending) => pending.questionId === questionId),
                     'That question was already answered or its run ended.',
                 );
+                requireBot(question.botId);
                 state.questions = state.questions.filter((pending) => pending !== question);
                 state.answers = [
                     ...state.answers,
@@ -1677,6 +1969,15 @@ export default definePluginServer({
                 return {};
             },
             async ensureBotShell({botId}) {
+                requireBot(botId);
+                if (
+                    !canAccessPane({
+                        access: getMemberAccess(host.findRequestUser()),
+                        paneId: PaneKind.Shell,
+                    })
+                ) {
+                    throw new Error('You do not have access to the terminal.');
+                }
                 const shell = await ensureBotShell(botId);
                 return {
                     folder: shell.folder,
@@ -1690,8 +1991,19 @@ export default definePluginServer({
         const timers = [
             setInterval(
                 async () => {
-                    if (!state.discovery) {
+                    if (!discovery.size) {
                         await queueDiscovery(false);
+                        const due = state.repos.find((repo) => {
+                            return (
+                                needsDailyUpdate(installationFor(repo.repoPath), Date.now()) &&
+                                !state.activeRuns.some((run) => run.repoPath === repo.repoPath)
+                            );
+                        });
+                        if (due) {
+                            await updateCheckout(due, false).catch((error: unknown) => {
+                                return log.error(extractErrorMessage(error));
+                            });
+                        }
                     }
                 },
                 convertDuration(

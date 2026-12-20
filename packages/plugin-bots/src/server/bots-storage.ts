@@ -9,13 +9,25 @@ import {botRunShape, botSettingsShape, type BotRun} from '../bots-api.js';
 /** How many runs each bot's history keeps. */
 const maxStoredRuns = 200;
 
+export const botInstallationShape = defineShape({
+    repoPath: '',
+    installed: [''],
+    dismissed: [''],
+    lastAttemptAt: 0,
+    setupError: nullableShape(''),
+    isAutoUpdateEnabled: false,
+});
+
+export type BotInstallation = typeof botInstallationShape.runtimeType;
+
 const storedBotsShape = defineShape({
-    /** The repos whose config file the user approved. */
-    approvals: [
+    installations: nullableShape([botInstallationShape]),
+    /** Legacy Build approvals never authorize cloning or running setup. */
+    approvals: nullableShape([
         {
             repoPath: '',
         },
-    ],
+    ]),
     bots: [
         {
             botId: '',
@@ -146,7 +158,7 @@ export function createBotsStorage(dataDir: string) {
                     path: paths.bots,
                     shape: storedBotsShape,
                 })) || {
-                    approvals: [],
+                    installations: [],
                     bots: [],
                 }
             );

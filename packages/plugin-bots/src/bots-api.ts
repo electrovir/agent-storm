@@ -53,13 +53,11 @@ export enum BotRunStatus {
     Interrupted = 'interrupted',
 }
 
-/**
- * Whether the user has allowed Agent Storm to run a repo's config file, with Allow Bots in the
- * repo's folder menu in the Build sidebar.
- */
-export enum BotConfigApproval {
-    Approved = 'approved',
-    Unapproved = 'unapproved',
+export enum BotInstallAction {
+    Install = 'install',
+    Dismiss = 'dismiss',
+    Uninstall = 'uninstall',
+    Update = 'update',
 }
 
 /** What a bot is doing, as the Bots sidebar shows it. */
@@ -156,8 +154,10 @@ export const botInfoShape = defineShape({
     /** Epoch milliseconds. Unset while the bot is off or can't run. */
     nextRunAt: nullableShape(0),
     lastRun: nullableShape(botRunShape),
-    /** The Build thread the bot's AI works in, which its AI Chat tab shows. */
-    aiThreadId: nullableShape(''),
+    /** The bot's AI threads, most recently used first. */
+    aiThreadIds: [
+        '',
+    ],
 });
 
 export type BotInfo = typeof botInfoShape.runtimeType;
@@ -168,17 +168,20 @@ export const botRepoShape = defineShape({
     repoPath: '',
     name: '',
     configPath: '',
-    approval: enumShape(BotConfigApproval),
-    /**
-     * The bot names the config file lists, read without running it. Empty for a TS or JS config,
-     * whose bots only show in `bots` once approved.
-     */
-    configBotNames: [
-        '',
+    checkout: '',
+    isInstalled: false,
+    isAutoUpdateEnabled: false,
+    isUpdating: false,
+    dismissed: [''],
+    pendingBots: [
+        {
+            name: '',
+            error: nullableShape(''),
+        },
     ],
+    needsInstall: false,
     /** Why the repo's bots couldn't be listed, such as `@agent-storm/bot` not being installed. */
     listError: nullableShape(''),
-    /** Empty until the config is approved. */
     bots: [
         botInfoShape,
     ],
@@ -222,21 +225,30 @@ export const botsApi = definePluginApi({
         /** The repo's config file as it is now. */
         readConfigFile: {
             requestShape: defineShape({
-                repoPath: '',
+                folder: '',
             }),
             responseShape: defineShape({
                 contents: '',
             }),
         },
-        setConfigApproval: {
+        changeInstallation: {
             isAdminOnly: true,
             requestShape: defineShape({
-                repoPath: '',
-                approval: enumShape(BotConfigApproval),
+                folder: '',
+                action: enumShape(BotInstallAction),
+                name: nullableShape(''),
             }),
             responseShape: defineShape({}),
         },
-        /** Looks for config files again and lists every approved repo's bots again. */
+        setAutoUpdate: {
+            isAdminOnly: true,
+            requestShape: defineShape({
+                folder: '',
+                isEnabled: false,
+            }),
+            responseShape: defineShape({}),
+        },
+        /** Looks for config files again and lists every installed repo's bots again. */
         refresh: {
             requestShape: defineShape({}),
             responseShape: defineShape({}),

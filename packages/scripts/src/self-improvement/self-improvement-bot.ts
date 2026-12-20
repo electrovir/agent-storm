@@ -1,4 +1,5 @@
 import {
+    agentStormCheckoutEnvVar,
     BotAiEffort,
     BotAiProvider,
     BotAiRunStatus,
@@ -11,7 +12,7 @@ import {readFileIfExists} from '@augment-vir/node';
 import {hasErrorCode, userDataDir, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, getNowInIsoString} from 'date-vir';
 import {createHash} from 'node:crypto';
-import {lstat, mkdir, realpath, rm, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, rm, writeFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {defineShape, enumShape, nullableShape, parseJsonWithShape} from 'object-shape-tester';
 import {updateFixRequestDigest} from './fix-requests.js';
@@ -24,7 +25,6 @@ import {
     writeScratchPatch,
 } from './self-improvement-scratch.js';
 
-/** Read from the live checkout, so an edit reaches the next turn. */
 const instructionsPath = resolve(import.meta.dirname, 'self-improvement-instructions.md');
 
 /** Holds the scratch copy, the bot's state, and the proposals made to the user. */
@@ -334,7 +334,7 @@ async function startRun({
  */
 export default defineBot({
     description:
-        "Improves agent-storm on a scratch copy of this checkout while you're away, then proposes its changes for you to approve once you're back.",
+        "Improves agent-storm on a scratch copy of the running app while you're away, then proposes its changes for you to approve once you're back.",
     interval: {
         minutes: 5,
     },
@@ -343,12 +343,8 @@ export default defineBot({
         model: 'gpt-6.2-sol',
         effort: BotAiEffort.Max,
     },
-    /** Its changes are for the live app, so it's only offered when the app runs from this checkout. */
-    async isAvailable({agentStormCheckoutPath}) {
-        return (
-            !!agentStormCheckoutPath &&
-            (await realpath(agentStormCheckoutPath)) === (await realpath(process.cwd()))
-        );
+    isAvailable({agentStormCheckoutPath}) {
+        return !!agentStormCheckoutPath;
     },
     limits: {
         maxSpendPerDayUsd: 200,
@@ -369,7 +365,12 @@ export default defineBot({
         if (lastUserInputAt == undefined) {
             return undefined;
         }
-        const checkoutPath = process.cwd();
+        const checkoutPath = process.env[agentStormCheckoutEnvVar];
+        if (!checkoutPath) {
+            throw new Error(
+                'Self-improvement requires a running Agent Storm development checkout.',
+            );
+        }
         const storedRun = await readRun();
         const current =
             storedRun?.phase === RunPhase.Working && storedRun.isTurnPending

@@ -34,7 +34,7 @@ export const VirBotsRepoView = defineAppElement<{
     init({inputs, updateState}) {
         botsClient
             .call('readConfigFile', {
-                repoPath: inputs.repo.repoPath,
+                folder: inputs.repo.repoPath,
             })
             .then((config) => {
                 updateState({
@@ -107,7 +107,7 @@ export const VirBotsRepoView = defineAppElement<{
                             await act(async () => {
                                 const [config] = await Promise.all([
                                     botsClient.call('readConfigFile', {
-                                        repoPath: host.instanceInputs.repo.repoPath,
+                                        folder: host.instanceInputs.repo.repoPath,
                                     }),
                                     botsClient.call('refresh', {}),
                                 ]);

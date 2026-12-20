@@ -93,13 +93,13 @@ export function startBotsState({
             return;
         }
         const botThreads = repos.flatMap((repo) => {
-            return repo.bots.flatMap((bot) => {
-                return bot.aiThreadId
+            return repo.bots.flatMap(({botId, aiThreadIds: [threadId]}) => {
+                return threadId
                     ? [
                           {
                               repoPath: repo.repoPath,
-                              botId: bot.botId,
-                              threadId: bot.aiThreadId,
+                              botId,
+                              threadId,
                           },
                       ]
                     : [];

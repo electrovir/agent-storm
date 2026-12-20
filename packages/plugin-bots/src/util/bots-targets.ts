@@ -1,19 +1,4 @@
-import {
-    BotConfigApproval,
-    toBotScope,
-    toBotsConfigScope,
-    type BotInfo,
-    type BotRepo,
-} from '../bots-api.js';
-
-function isRepoApproved(repo: Readonly<BotRepo>) {
-    return repo.approval === BotConfigApproval.Approved;
-}
-
-/** The repos with Allow Bots on, the only ones the Bots activity shows. */
-export function filterApprovedRepos(repos: ReadonlyArray<Readonly<BotRepo>>) {
-    return repos.filter(isRepoApproved);
-}
+import {toBotScope, toBotsConfigScope, type BotInfo, type BotRepo} from '../bots-api.js';
 
 /** What one bots pane group shows: a bot, or a repo's config before it has a bot to show. */
 export type BotsTarget = Readonly<{
@@ -31,8 +16,8 @@ function toBotTarget(repo: Readonly<BotRepo>, bot: Readonly<BotInfo>): BotsTarge
 }
 
 /**
- * The target of the Bots activity's route segment, a bot id or a repo id. A repo id opens on the
- * repo's first bot once its bots list.
+ * The target of the Bots activity's route segment, a bot, AI thread, or repo id. A repo id opens on
+ * the repo's first bot once its bots list.
  */
 export function findSelectedBotsTarget({
     repos,
@@ -44,13 +29,15 @@ export function findSelectedBotsTarget({
     if (selectedId == undefined) {
         return undefined;
     }
-    /** One pass over the repos, instead of filtering the approved ones into a new array first. */
+    /** One pass over the repos, instead of filtering the installed ones into a new array first. */
     let selectedRepo: Readonly<BotRepo> | undefined;
     for (const repo of repos) {
-        if (!isRepoApproved(repo)) {
+        if (!repo.isInstalled) {
             continue;
         }
-        const bot = repo.bots.find((bot) => bot.botId === selectedId);
+        const bot = repo.bots.find(
+            (bot) => bot.botId === selectedId || bot.aiThreadIds.includes(selectedId),
+        );
         if (bot) {
             return toBotTarget(repo, bot);
         }
@@ -84,7 +71,7 @@ export function findBotsTargetByScope({
         return undefined;
     }
     for (const repo of repos) {
-        if (!isRepoApproved(repo)) {
+        if (!repo.isInstalled) {
             continue;
         }
         const matchesConfig = toBotsConfigScope(repo.repoId) === scope;

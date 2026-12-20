@@ -29,6 +29,7 @@ import {
     viraThemeByKeys,
 } from 'vira';
 import {
+    BotInstallAction,
     BotState,
     type BotInfo,
     type BotQuestion,
@@ -306,6 +307,45 @@ export const VirBotsBotView = defineAppElement<{
                     </div>
                     <span class="faint">${inputs.repo.name}</span>
                 </div>
+                <div class="actions">
+                    <${ViraCheckbox.assign({
+                        label: 'Update daily for all bots in this repo',
+                        value: inputs.repo.isAutoUpdateEnabled,
+                        useHorizontalLabel: true,
+                        isDisabled: state.isBusy || inputs.repo.isUpdating,
+                    })}
+                        ${listen(ViraCheckbox.events.valueChange, async (event) => {
+                            await act(async () => {
+                                await botsClient.call('setAutoUpdate', {
+                                    folder: inputs.repo.repoPath,
+                                    isEnabled: event.detail,
+                                });
+                            });
+                        })}
+                    ></${ViraCheckbox}>
+                    <${ViraButton.assign({
+                        text: inputs.repo.isUpdating ? 'Updating…' : 'Update now',
+                        buttonSize: ViraSize.Small,
+                        buttonEmphasis: ViraEmphasis.Subtle,
+                        isDisabled: state.isBusy || inputs.repo.isUpdating,
+                    })}
+                        ${listen('click', async () => {
+                            if (inputs.repo.isUpdating || host.instanceState.isBusy) {
+                                return;
+                            }
+                            await act(async () => {
+                                await botsClient.call('changeInstallation', {
+                                    folder: inputs.repo.repoPath,
+                                    action: BotInstallAction.Update,
+                                });
+                            });
+                        })}
+                    ></${ViraButton}>
+                </div>
+                <div class="faint">
+                    Updates pull the default branch and rerun worktree setup in
+                    ${inputs.repo.checkout}.
+                </div>
                 ${inputs.bot.description
                     ? html`
                           <div>${inputs.bot.description}</div>
@@ -366,7 +406,7 @@ export const VirBotsBotView = defineAppElement<{
                         authCandidateIds,
                         authScope: AuthScope.Bots,
                         checksSpeedTier: true,
-                        threadId: inputs.bot.aiThreadId || undefined,
+                        threadId: inputs.bot.aiThreadIds[0],
                         isDisabled: state.isBusy,
                     })}
                         ${listen(VirAiChatModelPicker.events.modelChange, async (event) => {

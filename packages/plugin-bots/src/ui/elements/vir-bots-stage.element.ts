@@ -1,10 +1,11 @@
-import {toPaneGroupKey} from '@agent-storm/common';
+import {aiChatPaneId, toPaneGroupKey} from '@agent-storm/common';
 import {
     addTab,
     createTabId,
     defineAppElement,
     hasTabOfKind,
     listTabIds,
+    showTabKind,
     VirPaneGroup,
     type ActivityRoute,
     type AppContext,
@@ -12,6 +13,7 @@ import {
 import {css, html, repeat} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {botPaneId} from '../../bots-api.js';
+import {addBotThreadTab} from '../../util/bot-tabs.js';
 import {botsMemory} from '../../util/bots-memory.js';
 import {type BotsSnapshot} from '../../util/bots-state.js';
 import {findSelectedBotsTarget} from '../../util/bots-targets.js';
@@ -20,7 +22,7 @@ import {findSelectedBotsTarget} from '../../util/bots-targets.js';
 export const VirBotsStage = defineAppElement<{
     context: AppContext;
     snapshot: BotsSnapshot;
-    /** Its route segments are a repo id or a bot id. */
+    /** A repo, bot, or AI thread id, optionally followed by the pane to open. */
     route: ActivityRoute;
     isShown: boolean;
 }>()({
@@ -56,9 +58,13 @@ export const VirBotsStage = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, host}) {
+        const [
+            selectedId,
+            paneId,
+        ] = inputs.route.subPaths;
         const target = findSelectedBotsTarget({
             repos: inputs.snapshot.state?.repos || [],
-            selectedId: inputs.route.subPaths[0],
+            selectedId,
         });
 
         if (!target) {
@@ -121,6 +127,55 @@ export const VirBotsStage = defineAppElement<{
                                   });
                     },
                 });
+            });
+        }
+
+        if (
+            inputs.isShown &&
+            target.bot &&
+            paneId &&
+            inputs.context.uiLayout.getTabLayout(layoutKey)
+        ) {
+            /**
+             * The second route segment asks to open a tab once, so it is applied after render and
+             * then dropped from the URL.
+             */
+            void Promise.resolve().then(() => {
+                if (
+                    host.instanceInputs.route.subPaths[0] !== selectedId ||
+                    host.instanceInputs.route.subPaths[1] !== paneId ||
+                    !host.instanceInputs.isShown
+                ) {
+                    return;
+                }
+                if (
+                    paneId === aiChatPaneId &&
+                    selectedId &&
+                    target.bot?.aiThreadIds.includes(selectedId)
+                ) {
+                    addBotThreadTab({
+                        uiLayout: inputs.context.uiLayout,
+                        repoPath: target.repo.repoPath,
+                        botId: targetId,
+                        threadId: selectedId,
+                        isShown: true,
+                    });
+                } else if (paneId === botPaneId) {
+                    inputs.context.uiLayout.updateTabLayout({
+                        folder: layoutKey,
+                        update(layout) {
+                            return layout && showTabKind(layout, botPaneId);
+                        },
+                    });
+                }
+                inputs.route.navigate(
+                    [
+                        targetId,
+                    ],
+                    {
+                        replace: true,
+                    },
+                );
             });
         }
 
