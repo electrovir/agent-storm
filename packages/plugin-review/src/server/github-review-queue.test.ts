@@ -35,6 +35,30 @@ describe(toReviewers.name, () => {
         };
     }
 
+    it('shows each reviewer once even when GitHub repeats requests or verdicts', () => {
+        const request = {
+            reviewer: login,
+            reviewerAvatarUrl: 'https://example.com/reviewer.png',
+        };
+        const verdict = createVerdict('bob', GitHubReviewState.Approved);
+        assert.deepEquals(
+            toReviewers({
+                requests: [
+                    request,
+                    request,
+                ],
+                verdicts: [
+                    verdict,
+                    verdict,
+                ],
+            }).map(({login}) => login),
+            [
+                'bob',
+                login,
+            ],
+        );
+    });
+
     it('lets an outstanding request replace an earlier verdict and sorts by login', () => {
         assert.deepEquals(
             toReviewers({
@@ -45,7 +69,7 @@ describe(toReviewers.name, () => {
                     },
                 ],
                 verdicts: [
-                    createVerdict('carol', GitHubReviewState.ChangesRequested),
+                    createVerdict('Carol', GitHubReviewState.ChangesRequested),
                     createVerdict('bob', GitHubReviewState.Approved),
                 ],
             }).map((reviewer) => {

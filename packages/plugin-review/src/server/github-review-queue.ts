@@ -1670,25 +1670,25 @@ export function toReviewers({
     verdicts: ReadonlyArray<Readonly<GitHubReview>>;
 }>) {
     const reviewers: ReviewPr['reviewers'] = [];
-    const requestedLogins = new Set<string>();
     requests.forEach(({reviewer, reviewerAvatarUrl}) => {
-        requestedLogins.add(reviewer);
         reviewers.push({
             login: reviewer,
             avatarUrl: reviewerAvatarUrl,
             state: GitHubReviewState.Pending,
         });
     });
-    verdicts.forEach((verdict) => {
-        if (!requestedLogins.has(verdict.author)) {
-            reviewers.push({
-                login: verdict.author,
-                avatarUrl: verdict.authorAvatarUrl,
-                state: verdict.state,
-            });
-        }
+    verdicts.forEach(({author, authorAvatarUrl, state}) => {
+        reviewers.push({
+            login: author,
+            avatarUrl: authorAvatarUrl,
+            state,
+        });
     });
-    return reviewers.toSorted((first, second) => first.login.localeCompare(second.login));
+    return removeDuplicates(reviewers, ({login}) => login.toLowerCase()).toSorted(
+        (first, second) => {
+            return first.login.localeCompare(second.login);
+        },
+    );
 }
 
 /** Exported for tests. */
@@ -2119,14 +2119,15 @@ function hasDescriptionUser({
     if (!restrictedMatch) {
         return false;
     }
-    return Array.from(restrictedMatch.matchAll(/@([\w-]+)/g)).some(
-        ([
-            ,
-            candidate,
-        ]) => {
-            return candidate === login;
-        },
-    );
+    for (const [
+        ,
+        candidate,
+    ] of restrictedMatch.matchAll(/@([\w-]+)/g)) {
+        if (candidate === login) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function reviewerSortNumber(pr: Readonly<RawReviewPr>, login: string) {

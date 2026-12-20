@@ -4,7 +4,14 @@ import {
     type PullRequestRef,
     type ReviewQueuePr,
 } from '@agent-storm/common';
-import {awaitedFilter, awaitedForEach, extractErrorMessage, log} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {
+    awaitedFilter,
+    awaitedForEach,
+    extractErrorMessage,
+    filterMap,
+    log,
+} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {ManualReviewAction} from '../review-api.js';
 import {fetchFolderPr} from './github-pr.js';
@@ -161,9 +168,13 @@ function createQueueListener() {
     };
     return (pullRequests: ReadonlyArray<Readonly<ReviewQueuePr>>) => {
         const previousAwaitingUrls = queueState.awaitingUrls;
-        queueState.awaitingUrls = new Set(
-            pullRequests.filter((pr) => pr.isAwaitingViewerReview).map((pr) => pr.url),
-        );
+        const awaitingUrls = new Set<string>();
+        pullRequests.forEach((pr) => {
+            if (pr.isAwaitingViewerReview) {
+                awaitingUrls.add(pr.url);
+            }
+        });
+        queueState.awaitingUrls = awaitingUrls;
         /** Reading trust takes a while, and the queue's next update shouldn't wait on it. */
         void startQueuedReviews({
             pullRequests,
@@ -189,25 +200,27 @@ async function startQueuedReviews({
             }))
         );
     });
-    const candidates = reviewablePrs
-        .map((pr) => {
-            return {
-                pullRequest: pr,
-                isReRequested:
-                    !!previousAwaitingUrls &&
-                    pr.isAwaitingViewerReview &&
-                    !previousAwaitingUrls.has(pr.url),
-            };
-        })
-        .filter(({pullRequest, isReRequested}) => {
-            return (
-                isReRequested ||
+    const candidates = filterMap(
+        reviewablePrs,
+        (pullRequest) => {
+            if (
                 pullRequest.isAwaitingViewerReview ||
                 !autoStartState.triedUrls.has(pullRequest.url) ||
                 (isRetryableStart(pullRequest.url) &&
                     canLaunchReview(autoStartState.launches.get(pullRequest.url)))
-            );
-        });
+            ) {
+                return {
+                    pullRequest,
+                    isReRequested:
+                        !!previousAwaitingUrls &&
+                        pullRequest.isAwaitingViewerReview &&
+                        !previousAwaitingUrls.has(pullRequest.url),
+                };
+            }
+            return undefined;
+        },
+        check.isDefined,
+    );
     candidates.forEach(({pullRequest}) => {
         autoStartState.triedUrls.add(pullRequest.url);
     });

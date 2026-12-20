@@ -13,6 +13,57 @@ import {findReviewedCheckouts} from './reviewed-checkouts.js';
 const exec = promisify(execFile);
 
 describe(findReviewedCheckouts.name, () => {
+    it('keeps the first matching checkout for repeated requests', async () => {
+        const branch = {
+            owner: 'owner',
+            repoName: 'repo',
+            branchName: 'Feature',
+        };
+        setReviewHost({
+            ...testReviewHost,
+            getRepoSlug() {
+                return Promise.resolve({
+                    owner: 'Owner',
+                    name: 'Repo',
+                });
+            },
+        });
+        try {
+            assert.deepEquals(
+                await findReviewedCheckouts({
+                    deps: {
+                        listFolderPrStatuses() {
+                            return [
+                                '/fixture/first',
+                                '/fixture/second',
+                            ].map((path) => {
+                                return {
+                                    path,
+                                    branch: branch.branchName,
+                                    prUrl: null,
+                                    prStatus: PrStatus.None,
+                                };
+                            });
+                        },
+                    },
+                    branches: [
+                        branch,
+                        {
+                            ...branch,
+                            owner: 'OWNER',
+                        },
+                    ],
+                }),
+                [
+                    '/fixture/first',
+                    '/fixture/first',
+                ],
+            );
+        } finally {
+            setReviewHost(undefined);
+        }
+    });
+
     it('matches differently cased GitHub remotes and keeps branch names case-sensitive', async () => {
         const folder = await mkdtemp(join(tmpdir(), 'watch-checkout-'));
         const branch = {

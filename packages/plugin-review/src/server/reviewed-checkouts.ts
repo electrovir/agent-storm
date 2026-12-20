@@ -23,7 +23,10 @@ export async function findReviewedCheckouts({
     if (!branches.length) {
         return [];
     }
-    const branchNames = new Set(branches.map((branch) => branch.branchName));
+    const branchNames = new Set<string>();
+    branches.forEach(({branchName}) => {
+        branchNames.add(branchName);
+    });
     async function readCheckoutSlug(
         folder: ReturnType<PluginServerHost['listFolderPrStatuses']>[number],
     ) {
@@ -46,8 +49,12 @@ export async function findReviewedCheckouts({
             check.isDefined,
         ),
     );
-    const branchKeys = branches.map(toReviewedCheckoutKey);
-    const remainingKeys = new Set(branchKeys);
+    const remainingKeys = new Set<string>();
+    const branchKeys = branches.map((branch) => {
+        const key = toReviewedCheckoutKey(branch);
+        remainingKeys.add(key);
+        return key;
+    });
     const checkoutsByBranch = new Map<string, string>();
     /** Stops scanning once every branch has its checkout; the first folder for a branch wins. */
     for (const {folder, slug} of candidates) {

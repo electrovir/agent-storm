@@ -442,31 +442,37 @@ async function resumeFoldersWithNewPr(deps: Readonly<WatchModeDeps>) {
             }
         }
     }
-    await Promise.all(
-        Array.from(
-            stoppedEntriesByFolder,
-            async ([
-                folder,
-                entry,
-            ]) => {
-                const info = foldersByPath.get(folder);
-                const prNumber = Number(info?.prUrl?.split('/').at(-1));
-                if (
-                    watchState.entries[folder] === entry &&
-                    info &&
-                    prNumber &&
-                    prNumber !== entry.closedPrNumber &&
-                    !finishedPrStatuses[info.prStatus]
-                ) {
-                    log.info(`Watching ${folder} again for its new PR #${prNumber}.`);
-                    await setWatchMode({
-                        folder,
-                        isEnabled: true,
-                    });
-                }
-            },
-        ),
-    );
+    let resuming: Promise<void>[] | undefined;
+    stoppedEntriesByFolder.forEach((entry, folder) => {
+        const info = foldersByPath.get(folder);
+        const prNumber = Number(info?.prUrl?.split('/').at(-1));
+        if (
+            watchState.entries[folder] === entry &&
+            info &&
+            prNumber &&
+            prNumber !== entry.closedPrNumber &&
+            !finishedPrStatuses[info.prStatus]
+        ) {
+            resuming ||= [];
+            resuming.push(
+                resumeFolderForPr({
+                    folder,
+                    prNumber,
+                }),
+            );
+        }
+    });
+    if (resuming) {
+        await Promise.all(resuming);
+    }
+}
+
+async function resumeFolderForPr({folder, prNumber}: Readonly<{folder: string; prNumber: number}>) {
+    log.info(`Watching ${folder} again for its new PR #${prNumber}.`);
+    await setWatchMode({
+        folder,
+        isEnabled: true,
+    });
 }
 
 export async function setWatchMode({
@@ -646,26 +652,31 @@ async function watchAssignedCheckouts({
         deps,
         branches: pullRequests.filter((pullRequest) => pullRequest.branchName),
     });
-    await Promise.all(
-        removeDuplicates(folders.filter(check.isTruthy).map((folder) => normalizePath(folder)))
-            /**
-             * A stop for being on a review branch says nothing about the user's wishes, and the
-             * checkout is back on the PR's branch by the time it's found here.
-             */
-            .filter((folder) => {
-                return (
-                    !watchState.entries[folder] ||
-                    (!watchState.entries[folder].isEnabled &&
-                        watchState.entries[folder].message === reviewCopyStopMessage)
-                );
-            })
-            .map(async (folder) => {
-                await setWatchMode({
+    const foldersToWatch = new Set<string>();
+    folders.forEach((checkoutPath) => {
+        if (!checkoutPath) {
+            return;
+        }
+        const folder = normalizePath(checkoutPath);
+        const entry = watchState.entries[folder];
+        /**
+         * A stop for being on a review branch says nothing about the user's wishes, and the
+         * checkout is back on the PR's branch by the time it's found here.
+         */
+        if (!entry || (!entry.isEnabled && entry.message === reviewCopyStopMessage)) {
+            foldersToWatch.add(folder);
+        }
+    });
+    if (foldersToWatch.size) {
+        await Promise.all(
+            Array.from(foldersToWatch, (folder) => {
+                return setWatchMode({
                     folder,
                     isEnabled: true,
                 });
             }),
-    );
+        );
+    }
 }
 
 /**
@@ -1559,12 +1570,17 @@ function findAnsweredAssignees({
     if (!requestedAssignees.length) {
         return requestedAssignees;
     }
-    const openers = new Set(
-        unresolvedThreads
-            .filter(({status}) => status === ThreadStatus.AwaitingHuman)
-            .map(({openedBy}) => openedBy),
-    );
-    return requestedAssignees.filter((login) => openers.has(login));
+    const remainingAssignees = new Set(requestedAssignees);
+    const allAnswered = unresolvedThreads.some((thread) => {
+        return (
+            thread.status === ThreadStatus.AwaitingHuman &&
+            remainingAssignees.delete(thread.openedBy) &&
+            !remainingAssignees.size
+        );
+    });
+    return allAnswered
+        ? requestedAssignees
+        : requestedAssignees.filter((login) => !remainingAssignees.has(login));
 }
 
 /** A manual review in one of these holds back the merge until it's done. */

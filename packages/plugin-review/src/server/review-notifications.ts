@@ -1,4 +1,4 @@
-import {toReviewPrPaths} from '@agent-storm/common';
+import {toReviewPrPaths, type ReviewQueuePr} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {extractErrorMessage, log, type SelectFrom} from '@augment-vir/common';
 import {ReviewNotificationName, reviewNotificationTypes} from '../notification-types.js';
@@ -7,14 +7,20 @@ import {listenToReviewQueue} from './github-review-queue.js';
 async function readRepoFolders(
     host: Readonly<SelectFrom<PluginServerHost, {listFolders: true; getRepoSlug: true}>>,
 ) {
-    const repoFolders = (await host.listFolders()).filter((folder) => !folder.parentRepoPath);
+    const folders = await host.listFolders();
+    async function readRepoFolder(path: string) {
+        return {
+            path,
+            slug: await host.getRepoSlug(path),
+        };
+    }
     return await Promise.all(
-        repoFolders.map(async ({path}) => {
-            return {
-                path,
-                slug: await host.getRepoSlug(path),
-            };
-        }),
+        folders.reduce<ReturnType<typeof readRepoFolder>[]>((reads, {path, parentRepoPath}) => {
+            if (!parentRepoPath) {
+                reads.push(readRepoFolder(path));
+            }
+            return reads;
+        }, []),
     );
 }
 
@@ -29,17 +35,18 @@ export function startReviewNotifications(host: Readonly<PluginServerHost>) {
         seenUrls: undefined,
     };
     return listenToReviewQueue(async (pullRequests) => {
-        const requests = pullRequests.filter((pr) => {
-            return pr.isAwaitingViewerReview && !pr.isViewerAuthor && !pr.isDraft;
-        });
         const seenUrls = notifierState.seenUrls;
-        const latestUrls = new Set(requests.map((pr) => pr.url));
-        if (!seenUrls) {
-            notifierState.seenUrls = latestUrls;
-            return;
-        }
-        const newRequests = requests.filter((pr) => !seenUrls.has(pr.url));
-        if (!newRequests.length) {
+        const latestUrls = new Set<string>();
+        const newRequests: Readonly<ReviewQueuePr>[] = [];
+        pullRequests.forEach((pr) => {
+            if (pr.isAwaitingViewerReview && !pr.isViewerAuthor && !pr.isDraft) {
+                latestUrls.add(pr.url);
+                if (seenUrls && !seenUrls.has(pr.url)) {
+                    newRequests.push(pr);
+                }
+            }
+        });
+        if (!seenUrls || !newRequests.length) {
             notifierState.seenUrls = latestUrls;
             return;
         }
@@ -65,9 +72,12 @@ export function startReviewNotifications(host: Readonly<PluginServerHost>) {
                         `${pr.owner}/${pr.repoName}`.toLowerCase(),
                     );
                     const repoFolder =
-                        matchingFolders?.find(({slug}) => {
-                            return slug?.owner === pr.owner && slug.name === pr.repoName;
-                        }) || matchingFolders?.[0];
+                        (matchingFolders &&
+                            matchingFolders.length > 1 &&
+                            matchingFolders.find(({slug}) => {
+                                return slug?.owner === pr.owner && slug.name === pr.repoName;
+                            })) ||
+                        matchingFolders?.[0];
                     await host.notify({
                         type: reviewNotificationTypes[ReviewNotificationName.NewReviewRequest],
                         title: pr.title,
