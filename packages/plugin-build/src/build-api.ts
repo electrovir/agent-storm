@@ -694,7 +694,7 @@ const mcpTargetShape = defineShape(
         },
         {
             provider: enumShape(AiProvider),
-            cwd: '',
+            folder: '',
         },
     ),
 );
@@ -703,7 +703,7 @@ export type McpTarget = typeof mcpTargetShape.runtimeType;
 
 /** Tells two targets apart, such as to key what is kept per target. */
 export function findMcpTargetKey(target: Readonly<McpTarget>) {
-    return 'threadId' in target ? target.threadId : `${target.provider}:${target.cwd}`;
+    return 'threadId' in target ? target.threadId : `${target.provider}:${target.folder}`;
 }
 
 export function isFolderMcpTargetKey(key: string) {
@@ -824,7 +824,7 @@ export const buildApi = definePluginApi({
             requestShape: defineShape({
                 searchQuery: '',
                 /** Only threads from this folder. Unset for every folder. */
-                repoPath: nullableShape(''),
+                folder: nullableShape(''),
                 /** The last thread of the previous page. Unset for the first page. */
                 afterThreadId: nullableShape(''),
             }),
@@ -885,11 +885,11 @@ export const buildApi = definePluginApi({
             }),
             responseShape: okResponseShape,
         },
-        /** The commands and skills a thread of `provider` running in `cwd` can use. */
+        /** The commands and skills a thread of `provider` running in `folder` can use. */
         listCommands: {
             requestShape: defineShape({
                 provider: enumShape(AiProvider),
-                cwd: '',
+                folder: '',
             }),
             responseShape: defineShape({
                 commands: [
@@ -898,15 +898,15 @@ export const buildApi = definePluginApi({
             }),
         },
         /**
-         * The files and folders in `folder`, for the composer's `@` menu. A relative `folder`
-         * starts from `cwd`, and a leading `~` is the home folder. Empty when `folder` can't be
-         * read, or is outside the `composerPathRoot` setting's folder and isn't inside a `cwd` the
+         * The files and folders in `path`, for the composer's `@` menu. A relative `path` starts
+         * from `folder`, and a leading `~` is the home folder. Empty when `path` can't be read, or
+         * is outside the `composerPathRoot` setting's folder and isn't inside a `folder` the
          * sidebar lists.
          */
         listPathEntries: {
             requestShape: defineShape({
-                cwd: '',
                 folder: '',
+                path: '',
             }),
             responseShape: defineShape({
                 entries: [
@@ -1008,7 +1008,7 @@ export const buildApi = definePluginApi({
                  * when unset.
                  */
                 id: nullableShape(''),
-                repoPath: '',
+                folder: '',
                 provider: enumShape(AiProvider),
                 model: '',
                 effort: nullableShape(enumShape(ReasoningEffort)),
@@ -1092,7 +1092,7 @@ export const buildApi = definePluginApi({
         /** Reads back a file saved by `uploadFile`, to preview it in a sent message. */
         readUpload: {
             requestShape: defineShape({
-                path: '',
+                uploadPath: '',
                 isTextPreview: optionalShape(false, {
                     alsoUndefined: true,
                 }),
@@ -1102,12 +1102,12 @@ export const buildApi = definePluginApi({
             }),
         },
         /**
-         * Reads an image file for the chat to show, from any absolute path the user's account can
-         * read. Rejects anything but an image file.
+         * Reads an image file for the chat to show, from an absolute path. Rejects anything but an
+         * image file. A member can read only uploads and images inside their folders.
          */
         readImage: {
             requestShape: defineShape({
-                path: '',
+                imagePath: '',
             }),
             responseShape: defineShape({
                 mimeType: '',
@@ -1194,7 +1194,7 @@ export const buildApi = definePluginApi({
                  * A worktree of the same repo to branch from instead of the thread's checkout, so
                  * the new branch stacks on that worktree's branch.
                  */
-                baseFolder: nullableShape(''),
+                folder: nullableShape(''),
                 /** Names the new worktree's folder and branch instead of a name made from the title. */
                 branchName: nullableShape(''),
             }),
@@ -1582,7 +1582,9 @@ export const buildApi = definePluginApi({
         showThreadFile: {
             requestShape: defineShape({
                 threadId: '',
-                /** Relative to the thread's folder, absolute, or starting with `~/`. */
+                /** The thread's folder, which a relative `path` resolves against. */
+                folder: '',
+                /** Relative to `folder`, absolute, or starting with `~/`. */
                 path: '',
             }),
             responseShape: okResponseShape,

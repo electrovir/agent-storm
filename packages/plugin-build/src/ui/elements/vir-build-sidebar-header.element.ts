@@ -1,13 +1,14 @@
 import {SidebarGrouping, SidebarSorting} from '@agent-storm/common';
 import {
     defineAppElement,
+    isAdminLoggedIn,
     sidebarSortingLabels,
     sidebarTooltipOptions,
     VirSidebarOptionsMenu,
     VirSidebarSearch,
 } from '@agent-storm/core/frontend';
 import {getObjectTypedKeys} from '@augment-vir/common';
-import {css, defineElementEvent, html, listen} from 'element-vir';
+import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LucideCheckIcon,
@@ -117,20 +118,24 @@ export const VirBuildSidebarHeader = defineAppElement<{
                     query: inputs.searchQuery,
                     hasResult: inputs.hasSearchResult,
                 })}></${VirSidebarSearch}>
-                <${ViraButton.assign({
-                    icon: inputs.mobileModal ? mobilePlusIcon : LucidePlusIcon,
-                    buttonSize,
-                    color: ViraColorVariant.Positive,
-                })}
-                    ${tooltip('Add folder', sidebarTooltipOptions)}
-                    ${listen('click', () => {
-                        dispatch(
-                            new events.addFolderRequest({
-                                detail: undefined,
-                            }),
-                        );
-                    })}
-                ></${ViraButton}>
+                ${isAdminLoggedIn()
+                    ? html`
+                          <${ViraButton.assign({
+                              icon: inputs.mobileModal ? mobilePlusIcon : LucidePlusIcon,
+                              buttonSize,
+                              color: ViraColorVariant.Positive,
+                          })}
+                              ${tooltip('Add folder', sidebarTooltipOptions)}
+                              ${listen('click', () => {
+                                  dispatch(
+                                      new events.addFolderRequest({
+                                          detail: undefined,
+                                      }),
+                                  );
+                              })}
+                          ></${ViraButton}>
+                      `
+                    : nothing}
                 <${ViraMenuTrigger}>
                     <${ViraButton.assign({
                         icon: inputs.mobileModal ? mobileFilterIcon : LucideListFilterIcon,

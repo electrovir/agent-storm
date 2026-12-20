@@ -1,3 +1,4 @@
+import {canAccessFolder, getMemberAccess} from '@agent-storm/common';
 import {definePluginServer, type PluginCallHandlers} from '@agent-storm/core/server';
 import {assertWrap} from '@augment-vir/assert';
 import {
@@ -81,7 +82,7 @@ function toLoginPlanKey(provider: UsageProvider) {
 
 export default definePluginServer({
     api: usageApi,
-    async start({emit, dataDir}) {
+    async start({emit, dataDir, host}) {
         const prismaClient = await openUsageDatabase(dataDir);
         const store = createUsageStore(prismaClient);
         await store.ensureStartingAuthMethods(loginReadProviders);
@@ -416,8 +417,17 @@ export default definePluginServer({
                         ? store.readPlanLimitHistory(planHistorySince)
                         : undefined,
                 ]);
+                const access = getMemberAccess(host.findRequestUser());
                 return {
                     ...usage,
+                    groups: access
+                        ? usage.groups.filter(({repoPath}) => {
+                              return canAccessFolder({
+                                  access,
+                                  repoPath,
+                              });
+                          })
+                        : usage.groups,
                     planLimits: listPlanLimits(),
                     planHistoryRevision,
                     ...(planHistory && {

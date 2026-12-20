@@ -1,4 +1,5 @@
 import {
+    aiChatPaneId,
     botsPluginId,
     type NotifyParams,
     PrStatus,
@@ -148,9 +149,11 @@ function findPrThreadPaths(params: ThreadRouteParams) {
 const threadPathFinders: Readonly<Record<ThreadOrigin, (params: ThreadRouteParams) => string[]>> = {
     [ThreadOrigin.User]: findOwnThreadPaths,
     [ThreadOrigin.SelfImprove]: findOwnThreadPaths,
-    [ThreadOrigin.Bot]() {
+    [ThreadOrigin.Bot]({thread}) {
         return [
             botsPluginId,
+            thread.id,
+            aiChatPaneId,
         ];
     },
     [ThreadOrigin.SideChat]({thread}) {

@@ -1,6 +1,8 @@
 import {
     folderInfoShape,
     foldersEndpoint,
+    PaneKind,
+    PaneStatus,
     settingsEndpoint,
     settingsShape,
     updateCheckEndpoint,
@@ -38,6 +40,88 @@ function createListing({
 }
 
 describe(createFolderData.name, () => {
+    it('retains equal nested folder status and publishes Git and session changes', async () => {
+        const originalFetch = client.fetchOverride;
+        const originalSnapshot = localStorageClient.sidebarSnapshot.read();
+        const folderPath = '/checkout';
+        const listing = createListing({
+            folderPath,
+            settingsRevision: 1,
+        });
+        let dirty = false;
+        let sessionStatus = PaneStatus.Idle;
+        client.fetchOverride = (_url, _request, {path}) => {
+            if (path === foldersEndpoint.path) {
+                return Response.json({
+                    ...listing,
+                    folders: listing.folders.map((folder) => {
+                        return {
+                            ...folder,
+                            git: {
+                                ...folder.git,
+                                dirty,
+                            },
+                            sessionStatuses: [
+                                {
+                                    kind: PaneKind.Shell,
+                                    sessionId: 'shell-1',
+                                    status: sessionStatus,
+                                },
+                            ],
+                        };
+                    }),
+                });
+            } else if (path === updateCheckEndpoint.path) {
+                return Response.json(
+                    updateCheckEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok]
+                        .responseData.default,
+                );
+            }
+            assert.strictEquals(path, settingsEndpoint.path);
+            return Response.json(settingsShape.default);
+        };
+
+        const folderData = createFolderData();
+        try {
+            await folderData.refresh();
+            const original = folderData.value.folderInfo.get(folderPath);
+            assert.isDefined(original);
+            await folderData.refresh();
+            assert.strictEquals(folderData.value.folderInfo.get(folderPath), original);
+
+            dirty = true;
+            await folderData.refresh();
+            assert.deepEquals(
+                {
+                    live: folderData.value.folderInfo.get(folderPath)?.git.dirty,
+                    saved: localStorageClient.sidebarSnapshot.read()?.folders[0]?.git.dirty,
+                },
+                {
+                    live: true,
+                    saved: true,
+                },
+            );
+
+            sessionStatus = PaneStatus.Busy;
+            await folderData.refresh();
+            assert.deepEquals(
+                {
+                    live: folderData.value.folderInfo.get(folderPath)?.sessionStatuses[0]?.status,
+                    saved: localStorageClient.sidebarSnapshot.read()?.folders[0]?.sessionStatuses[0]
+                        ?.status,
+                },
+                {
+                    live: PaneStatus.Busy,
+                    saved: PaneStatus.Busy,
+                },
+            );
+        } finally {
+            folderData.destroy();
+            client.fetchOverride = originalFetch;
+            localStorageClient.sidebarSnapshot.write(originalSnapshot);
+        }
+    });
+
     it('shares the settings read when overlapping listings report the same revisions', async () => {
         const originalFetch = client.fetchOverride;
         const originalSnapshot = localStorageClient.sidebarSnapshot.read();

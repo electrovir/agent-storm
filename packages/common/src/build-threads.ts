@@ -1,5 +1,7 @@
 import {getEnumValues, type MaybePromise, type PartialWithUndefined} from '@augment-vir/common';
 import {defineShape, recordShape} from 'object-shape-tester';
+import {type UserAccess} from './auth-api.js';
+import {canAccessActivity, canAccessPane} from './member-access.js';
 import {definePluginServerExportsKey} from './plugins.js';
 
 export const buildPluginId = 'build';
@@ -12,6 +14,12 @@ export const botsPluginId = 'bots';
  * server can link to a PR's review without loading Review's UI.
  */
 export const reviewActivityId = 'review';
+
+/**
+ * The Voice activity's id. Lives here so Build's server can check access to it without loading its
+ * UI.
+ */
+export const voiceActivityId = 'voice';
 
 /** The Review activity's route to the PR `owner/repoName#number`. */
 export function toReviewPrPaths({
@@ -52,6 +60,34 @@ export enum ThreadOrigin {
     SelfImprove = 'selfImprove',
     /** Runs a bot's AI work for the Bots plugin. */
     Bot = 'bot',
+}
+
+export function allowedThreadOrigins(access: Readonly<UserAccess>) {
+    const build = canAccessActivity({
+        access,
+        activityId: buildPluginId,
+    });
+    const chat = canAccessPane({
+        access,
+        paneId: aiChatPaneId,
+    });
+    const review = canAccessActivity({
+        access,
+        activityId: reviewActivityId,
+    });
+    const allowed: Record<ThreadOrigin, boolean> = {
+        [ThreadOrigin.User]: build,
+        [ThreadOrigin.SelfImprove]: build,
+        [ThreadOrigin.SideChat]: chat,
+        [ThreadOrigin.PaneChat]: chat,
+        [ThreadOrigin.Review]: review,
+        [ThreadOrigin.Watch]: review,
+        [ThreadOrigin.Bot]: canAccessActivity({
+            access,
+            activityId: botsPluginId,
+        }),
+    };
+    return getEnumValues(ThreadOrigin).filter((origin) => allowed[origin]);
 }
 
 const isSidebarOrigin: Readonly<Record<ThreadOrigin, boolean>> = {

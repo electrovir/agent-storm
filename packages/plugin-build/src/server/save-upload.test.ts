@@ -30,7 +30,7 @@ describe(readUpload.name, () => {
             });
             assert.strictEquals(
                 await readUpload({
-                    path,
+                    uploadPath: path,
                     uploadsDir,
                 }),
                 dataBase64,
@@ -50,7 +50,7 @@ describe(readUpload.name, () => {
             });
             const preview = Buffer.from(
                 await readUpload({
-                    path,
+                    uploadPath: path,
                     uploadsDir,
                     isTextPreview: true,
                 }),
@@ -64,7 +64,7 @@ describe(readUpload.name, () => {
             );
             assert.strictEquals(
                 await readUpload({
-                    path,
+                    uploadPath: path,
                     uploadsDir,
                 }),
                 dataBase64,
@@ -79,7 +79,7 @@ describe(readUpload.name, () => {
             await writeFile(join(root, 'secret.txt'), 'secret');
             await assert.throws(
                 readUpload({
-                    path: join(uploadsDir, '..', 'secret.txt'),
+                    uploadPath: join(uploadsDir, '..', 'secret.txt'),
                     uploadsDir,
                 }),
                 {
@@ -88,7 +88,7 @@ describe(readUpload.name, () => {
             );
             await assert.throws(
                 readUpload({
-                    path: siblingFile,
+                    uploadPath: siblingFile,
                     uploadsDir,
                 }),
                 {

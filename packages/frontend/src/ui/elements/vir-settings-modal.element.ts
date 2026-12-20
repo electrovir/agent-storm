@@ -1103,7 +1103,10 @@ export const VirSettingsModal = defineAppElement<{
             },
             [SettingsSection.Users]() {
                 return html`
-                    <${VirSettingsUsers}></${VirSettingsUsers}>
+                    <${VirSettingsUsers.assign({
+                        folderInfo: inputs.context.folderData.value.folderInfo,
+                        plugins: inputs.context.plugins.value.response?.plugins || [],
+                    })}></${VirSettingsUsers}>
                 `;
             },
             [SettingsSection.Activities](_settings, schemaRows) {

@@ -1,5 +1,7 @@
 import {
     buildPluginOnboardingStepId,
+    getMemberAccess,
+    isPluginAllowed,
     UserRole,
     type AnyPluginApiDefinition,
     type OwnerAudience,
@@ -18,7 +20,6 @@ import {
     filterMap,
     getObjectTypedEntries,
     getObjectTypedKeys,
-    getOrSetFromMap,
     log,
     mapObjectValues,
     omitObjectKeys,
@@ -31,6 +32,7 @@ import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {assertValidShape, checkValidShape, defineShape, unknownShape} from 'object-shape-tester';
+import {isRequestAllowed} from './access.js';
 import {pluginDataDir, pluginTempDir} from './file-paths.js';
 import {setPluginFolderHooks} from './plugin-folder-hooks.js';
 import {pluginServerHost} from './plugin-server-host.js';
@@ -54,6 +56,7 @@ const tracedPluginServerHost = mapObjectValues(pluginServerHost, (name, value) =
 
 /** One plugin's started server part, or why it didn't start. */
 type PluginServerStart = Readonly<{
+    manifest: ActivePluginServer['manifest'];
     serverHash: string;
     /** Its manifest's `dependencies` and `optionalDependencies`, which stop only after it. */
     dependencies: ReadonlyArray<string>;
@@ -310,6 +313,7 @@ function createPluginServerStart(plugin: ActivePluginServer): PluginServerStart 
     );
     return {
         serverHash: plugin.serverHash,
+        manifest: plugin.manifest,
         dependencies: [
             ...plugin.dependencies,
             ...plugin.optionalDependencies,
@@ -538,9 +542,12 @@ function readPluginStartup(pluginId: string) {
     if (sync === idlePluginSync) {
         return readRunningPlugin(pluginId);
     }
-    const pendingById = Object.hasOwn(pluginServers.starts, pluginId)
-        ? getOrSetFromMap(pluginStartupReadsBySync, sync, () => new Map())
-        : undefined;
+    const isRegistered = Object.hasOwn(pluginServers.starts, pluginId);
+    let pendingById = isRegistered ? pluginStartupReadsBySync.get(sync) : undefined;
+    if (isRegistered && !pendingById) {
+        pendingById = new Map();
+        pluginStartupReadsBySync.set(sync, pendingById);
+    }
     const pending = pendingById?.get(pluginId);
     if (pending) {
         return pending;
@@ -548,6 +555,13 @@ function readPluginStartup(pluginId: string) {
     const reading = sync.then(() => readRunningPlugin(pluginId));
     pendingById?.set(pluginId, reading);
     return reading;
+}
+
+export function canUsePlugin(pluginId: string, user: Readonly<PublicUser> | undefined) {
+    return isPluginAllowed({
+        manifest: pluginServers.starts[pluginId]?.manifest,
+        access: getMemberAccess(user),
+    });
 }
 
 /** Answers one call of a plugin's API, checking the request and the response against its shapes. */
@@ -590,6 +604,16 @@ export async function callPluginServer({
         throw new Error('Only an admin can do that.');
     }
     assertValidShape(request, callDefinition.requestShape);
+    if (
+        !canUsePlugin(pluginId, user) ||
+        !isRequestAllowed({
+            user,
+            data: request,
+            findFolderRepoPath: pluginServerHost.findFolderRepoPath,
+        })
+    ) {
+        throw new Error('You do not have access to this plugin or folder.');
+    }
     const response = await runAsUser(user, handler, request);
     traceSyncPerfSpan(
         'check response shape',

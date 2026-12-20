@@ -18,7 +18,7 @@ async function loadPreview({path, name, isImage, isPastedText}: Readonly<Message
         };
     }
     const {dataBase64} = await buildClient.call('readUpload', {
-        path,
+        uploadPath: path,
         isTextPreview: !isImage,
     });
     const blob = await (await fetch(`data:application/octet-stream;base64,${dataBase64}`)).blob();

@@ -1,4 +1,4 @@
-import {type NotifyParams, PrStatus} from '@agent-storm/common';
+import {aiChatPaneId, botsPluginId, type NotifyParams, PrStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {selectFrom, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
@@ -44,6 +44,29 @@ function findTypeId(params: Readonly<{previous: NotifierThread; thread: Notifier
 }
 
 describe(findThreadNotification.name, () => {
+    it("opens the exact AI Chat thread that asked a bot's question", () => {
+        const botThread = {
+            ...runningThread,
+            origin: ThreadOrigin.Bot,
+        };
+        assert.deepEquals(
+            findThreadNotification({
+                previous: botThread,
+                thread: {
+                    ...botThread,
+                    status: ThreadStatus.NeedsApproval,
+                    isAskingQuestion: true,
+                },
+                threads: new Map(),
+            })?.paths,
+            [
+                botsPluginId,
+                botThread.id,
+                aiChatPaneId,
+            ],
+        );
+    });
+
     it('picks the finish type by priority and skips a thread whose background tasks still work', () => {
         assert.deepEquals(
             [

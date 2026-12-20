@@ -12,11 +12,9 @@ import {
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {VirReviewFolderTrust} from '@agent-storm/plugin-review';
-import {check} from '@augment-vir/assert';
 import {
     createCuid2,
     extractErrorMessage,
-    filterMap,
     getOrSetFromMap,
     mapEnumToObject,
     mapObjectValues,
@@ -205,16 +203,13 @@ function readComposerAuthCandidates({
     return candidateIds;
 }
 
-const composerHistoryByItems = new WeakMap<
+const composerSummaryByItems = new WeakMap<
     ReadonlyArray<Readonly<ThreadItem>>,
-    ReadonlyArray<string>
+    Readonly<{history: ReadonlyArray<string>; hasReply: boolean}>
 >();
 const composerHistoryTextByItem = new WeakMap<Readonly<ThreadItem>, string>();
 
-function readComposerHistoryItem(item: Readonly<ThreadItem>) {
-    if (item.kind !== ThreadItemKind.UserMessage) {
-        return item.kind === ThreadItemKind.ShellCommand ? `!${item.title}` : undefined;
-    }
+function readComposerHistoryText(item: Readonly<ThreadItem>) {
     const cached = composerHistoryTextByItem.get(item);
     if (cached != undefined) {
         return cached;
@@ -224,7 +219,34 @@ function readComposerHistoryItem(item: Readonly<ThreadItem>) {
     return text;
 }
 
-const replyPresenceByItems = new WeakMap<ReadonlyArray<Readonly<ThreadItem>>, boolean>();
+function readComposerSummary(items: ReadonlyArray<Readonly<ThreadItem>>) {
+    const cached = composerSummaryByItems.get(items);
+    if (cached) {
+        return cached;
+    }
+    const history: string[] = [];
+    let hasReply = false;
+    items.forEach((item) => {
+        const kind = item.kind;
+        hasReply ||= kind === ThreadItemKind.AssistantMessage;
+        const text =
+            kind === ThreadItemKind.UserMessage
+                ? readComposerHistoryText(item)
+                : kind === ThreadItemKind.ShellCommand
+                  ? `!${item.title}`
+                  : undefined;
+        if (text) {
+            history.push(text);
+        }
+    });
+    const summary = {
+        history,
+        hasReply,
+    };
+    composerSummaryByItems.set(items, summary);
+    return summary;
+}
+
 const minimapTurnsByItems = new WeakMap<
     Parameters<typeof buildMinimapTurns>[0],
     Readonly<ReturnType<typeof buildMinimapTurns>>
@@ -321,7 +343,7 @@ async function loadComposerCommands({
                 return (
                     await buildClient.call('listCommands', {
                         provider,
-                        cwd,
+                        folder: cwd,
                     })
                 ).commands;
             },
@@ -687,17 +709,13 @@ export const VirAiChat = defineAppElement<{
                     if (delta.threadId === threadId) {
                         const previousItems = host.instanceState.items;
                         const {items, updatedItemKind} = applyItemDelta(previousItems, delta);
-                        const hasReply = replyPresenceByItems.get(previousItems);
-                        if (items !== previousItems && hasReply != undefined) {
-                            replyPresenceByItems.set(items, hasReply);
-                        }
                         if (
                             updatedItemKind != undefined &&
                             updatedItemKind !== ThreadItemKind.UserMessage
                         ) {
-                            const history = composerHistoryByItems.get(previousItems);
-                            if (history) {
-                                composerHistoryByItems.set(items, history);
+                            const summary = composerSummaryByItems.get(previousItems);
+                            if (summary) {
+                                composerSummaryByItems.set(items, summary);
                             }
                             const previousTurns = minimapTurnsByItems.get(previousItems);
                             if (previousTurns) {
@@ -745,19 +763,29 @@ export const VirAiChat = defineAppElement<{
                 if (pendingRead.removedItemIds !== removedItemIds) {
                     return;
                 }
+                const pageStart = loaded.items[0]?.order;
                 const loadedItems = removedItemIds.size
                     ? loaded.items.filter(({id}) => !removedItemIds.has(id))
                     : loaded.items;
-                const pageStart = loadedItems[0]?.order;
+                const previousLastItem = itemsBeforeRead.at(-1);
                 /**
                  * Pages the user scrolled up to before a reconnect stay loaded, unless more than a
                  * page arrived while disconnected: keeping them then would leave a gap that loading
                  * earlier items can't fill.
                  */
                 const earlierItems =
-                    pageStart != undefined && itemsBeforeRead.some(({order}) => order >= pageStart)
-                        ? itemsBeforeRead.filter(({order}) => order < pageStart)
-                        : [];
+                    pageStart != undefined &&
+                    previousLastItem &&
+                    previousLastItem.order >= pageStart
+                        ? removedItemIds.size
+                            ? itemsBeforeRead.filter(
+                                  ({id, order}) => order < pageStart && !removedItemIds.has(id),
+                              )
+                            : itemsBeforeRead.slice(
+                                  0,
+                                  itemsBeforeRead.findLastIndex(({order}) => order < pageStart) + 1,
+                              )
+                        : undefined;
                 const thread =
                     host.instanceState.thread && host.instanceState.thread !== threadBeforeRead
                         ? host.instanceState.thread
@@ -766,24 +794,25 @@ export const VirAiChat = defineAppElement<{
                     host.instanceState.items === itemsBeforeRead
                         ? undefined
                         : new Set(itemsBeforeRead);
+                /** Items an event delivered while the read was in flight are newer. */
+                const changedItems = previousItems
+                    ? host.instanceState.items.filter((item) => {
+                          return (
+                              !previousItems.has(item) &&
+                              (pageStart == undefined || item.order >= pageStart)
+                          );
+                      })
+                    : undefined;
+                const items = changedItems?.length
+                    ? upsertItems({
+                          items: loadedItems,
+                          changedItems,
+                      })
+                    : loadedItems;
                 updateState({
                     thread,
-                    items: [
-                        ...earlierItems,
-                        /** Items an event delivered while the read was in flight are newer. */
-                        ...(previousItems
-                            ? upsertItems({
-                                  items: loadedItems,
-                                  changedItems: host.instanceState.items.filter((item) => {
-                                      return (
-                                          !previousItems.has(item) &&
-                                          (pageStart == undefined || item.order >= pageStart)
-                                      );
-                                  }),
-                              })
-                            : loadedItems),
-                    ],
-                    hasEarlierItems: earlierItems.length
+                    items: earlierItems?.length ? earlierItems.concat(items) : items,
+                    hasEarlierItems: earlierItems?.length
                         ? host.instanceState.hasEarlierItems
                         : loaded.hasEarlierItems,
                     requests:
@@ -1695,7 +1724,7 @@ export const VirAiChat = defineAppElement<{
                         });
                         const creation = buildClient.call('createThread', {
                             id,
-                            repoPath: inputs.repoPath,
+                            folder: inputs.repoPath,
                             provider: draftSelection.provider,
                             customProviderId: draftSelection.customProviderId,
                             model: draftSelection.model,
@@ -2058,14 +2087,13 @@ export const VirAiChat = defineAppElement<{
         });
         /** A list for another provider or folder stays out, and the menu shows it loading. */
         const commands = state.composerCommands.get(commandListKey);
+        const composerSummary = readComposerSummary(state.items);
 
         const composer = html`
             <${VirAiChatComposer.assign({
                 hourCycle: inputs.context.hourCycle,
                 text: activeAnswer ? activeAnswer.customAnswer : state.composerText,
-                history: getOrSetFromMap(composerHistoryByItems, state.items, () => {
-                    return filterMap(state.items, readComposerHistoryItem, check.isTruthy);
-                }),
+                history: composerSummary.history,
                 placeholder: activeAnswer
                     ? 'Type your own answer, or leave this blank to use the selected option'
                     : isDraft
@@ -2073,13 +2101,7 @@ export const VirAiChat = defineAppElement<{
                       : 'Ask for follow-up changes…',
                 isRunning,
                 isBusy: isSendBusy(),
-                hasReply:
-                    !!inputs.threadId &&
-                    getOrSetFromMap(replyPresenceByItems, state.items, () => {
-                        return state.items.some(
-                            (item) => item.kind === ThreadItemKind.AssistantMessage,
-                        );
-                    }),
+                hasReply: !!inputs.threadId && composerSummary.hasReply,
                 canSendInWorktree: isDraft && canCreateWorktree,
                 attachments: activeAnswer ? activeAnswer.attachments : state.attachments,
                 provider: state.thread?.provider || draftSelection.provider,
@@ -2102,7 +2124,7 @@ export const VirAiChat = defineAppElement<{
                 mcpTarget: isDraft
                     ? {
                           provider: commandProvider,
-                          cwd,
+                          folder: cwd,
                       }
                     : state.thread && {
                           threadId: state.thread.id,
@@ -2161,8 +2183,8 @@ export const VirAiChat = defineAppElement<{
                         async () => {
                             return (
                                 await buildClient.call('listPathEntries', {
-                                    cwd,
-                                    folder: event.detail,
+                                    folder: cwd,
+                                    path: event.detail,
                                 })
                             ).entries;
                         },
@@ -2310,7 +2332,7 @@ export const VirAiChat = defineAppElement<{
                 ${listen(VirAiChatComposer.events.attachmentExpanded, async (event) => {
                     await runAction(async () => {
                         const {dataBase64} = await buildClient.call('readUpload', {
-                            path: event.detail.path,
+                            uploadPath: event.detail.path,
                         });
                         const pasted = decodeBase64Text(dataBase64);
                         /** Read live, since the box can change while the upload is read. */
@@ -2745,6 +2767,7 @@ export const VirAiChat = defineAppElement<{
                                                       await runAction(async () => {
                                                           await buildClient.call('showThreadFile', {
                                                               threadId,
+                                                              folder: cwd,
                                                               path: event.detail,
                                                           });
                                                       });

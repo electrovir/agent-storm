@@ -107,7 +107,7 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
             try {
                 const page = await buildClient.call('listArchivedThreads', {
                     searchQuery: host.instanceState.searchQuery,
-                    repoPath: host.instanceState.folderFilter,
+                    folder: host.instanceState.folderFilter,
                     afterThreadId: previousEntries.at(-1)?.thread.id,
                 });
                 if (host.instanceState.pageRequest === pageRequest) {
@@ -301,9 +301,11 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
     `,
     render({inputs, state, updateState, dispatch, events}) {
         const searchTerms = splitSearchTerms(state.searchQuery);
-        const formatArchiveDate = createArchiveDateFormatter(getNowInUserTimezone());
+        const formatArchiveDate = state.entries.length
+            ? createArchiveDateFormatter(getNowInUserTimezone())
+            : undefined;
         const archiveDates = state.entries.map(({thread: {archivedAt}}) => {
-            return archivedAt == undefined ? undefined : formatArchiveDate(archivedAt);
+            return archivedAt == undefined ? undefined : formatArchiveDate?.(archivedAt);
         });
         const folderInfo = inputs.context.folderData.value.folderInfo;
         const previewEntry = state.previewEntry;

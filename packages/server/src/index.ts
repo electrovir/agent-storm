@@ -9,6 +9,8 @@ import {
     authLogoutEndpoint,
     authSetupEndpoint,
     authStatusEndpoint,
+    canAccessFolder,
+    canAccessPane,
     changePasswordEndpoint,
     checkPathEndpoint,
     clientDebugLogEndpoint,
@@ -25,6 +27,7 @@ import {
     folderSettingsOpenEndpoint,
     FolderTrustDecision,
     folderTrustEndpoint,
+    getMemberAccess,
     githubLoginEndpoint,
     hideRepoEndpoint,
     installUpdateEndpoint,
@@ -32,6 +35,8 @@ import {
     notificationsWebSocket,
     onboardingEndpoint,
     paneInputEndpoint,
+    PaneKind,
+    parsePaneGroupKey,
     pluginCallEndpoint,
     pluginCodeEndpoint,
     pluginDecisionEndpoint,
@@ -65,16 +70,18 @@ import {
     updateUserEndpoint,
     userInputEndpoint,
     usersEndpoint,
-    type PaneKind,
     type PublicUser,
+    type Settings,
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
     convertByteSize,
     extractErrorMessage,
+    getObjectTypedEntries,
     HttpMethod,
     HttpStatus,
     log,
+    typedObjectFromEntries,
 } from '@augment-vir/common';
 import {type WebSocketHostMessageType} from '@rest-vir/api';
 import {
@@ -105,7 +112,7 @@ import {getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import fastify, {type FastifyInstance} from 'fastify';
 import {appendFileSync, renameSync, statSync} from 'node:fs';
 import {appendFile, mkdir, stat} from 'node:fs/promises';
-import {EndpointAccess, findRouteAccess, isRouteAllowed} from './access.js';
+import {EndpointAccess, findRouteAccess, isRequestAllowed, isRouteAllowed} from './access.js';
 import {addSavedRepo, hasSavedRepoPath, loadAppStateSnapshot, updateAppState} from './app-state.js';
 import {initAuth, removeSetupCode, verifySetupCode} from './auth.js';
 import {startConfigBackupLoop} from './config-backup.js';
@@ -144,6 +151,7 @@ import {
     recordActivity,
 } from './folder-activity.js';
 import {
+    findFolderRepoPath,
     findParentRepoPath,
     getCachedFolders,
     refreshFolderInfoNow,
@@ -183,7 +191,12 @@ import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
 import {readPluginWatchMode} from './plugin-folder-hooks.js';
-import {callPluginServer, readPluginStartupStatuses, startPluginServers} from './plugin-servers.js';
+import {
+    callPluginServer,
+    canUsePlugin,
+    readPluginStartupStatuses,
+    startPluginServers,
+} from './plugin-servers.js';
 import {
     readActivePluginCode,
     readPlugins,
@@ -372,6 +385,7 @@ if (startupAdmin) {
 await startPluginServers(({message, audience}) => {
     pluginEventSockets.forEach((user, socket) => {
         if (
+            canUsePlugin(message.pluginId, user) &&
             isInAudience({
                 audience,
                 user,
@@ -620,6 +634,19 @@ const createUserImplementation = implementor.implementEndpoint(createUserEndpoin
 });
 
 const updateUserImplementation = implementor.implementEndpoint(updateUserEndpoint, {
+    async [HttpMethod.Patch]({requestData}) {
+        return await answerUserInputErrors(async () => {
+            const user = await (await getUserStore()).setFolderAccess(requestData);
+            closeUserSockets(user.id);
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        user,
+                    },
+                },
+            };
+        });
+    },
     async [HttpMethod.Post]({requestData}) {
         return await answerUserInputErrors(async () => {
             const user = await (await getUserStore()).updateUser(requestData);
@@ -678,11 +705,43 @@ const deleteUserImplementation = implementor.implementEndpoint(deleteUserEndpoin
     },
 });
 
+function visibleSettings(settings: Readonly<Settings>, user: Readonly<PublicUser>) {
+    const access = getMemberAccess(user);
+    if (!access) {
+        return settings;
+    }
+    function isShared(folder: string) {
+        return canAccessFolder({
+            access,
+            repoPath: findFolderRepoPath(folder) || folder,
+        });
+    }
+    function isSharedEntry({folder}: Readonly<{folder: string}>) {
+        return isShared(folder);
+    }
+    return {
+        ...settings,
+        folderPostWorktreeCmds: settings.folderPostWorktreeCmds.filter(isSharedEntry),
+        folderReviewSkills: settings.folderReviewSkills.filter(isSharedEntry),
+        folderNotifications: settings.folderNotifications?.filter(isSharedEntry),
+        sidebarFolderOrder: settings.sidebarFolderOrder?.filter(isShared),
+        sidebarFolderGroups: settings.sidebarFolderGroups
+            ?.map((group) => {
+                return {
+                    ...group,
+                    folders: group.folders.filter(isShared),
+                };
+            })
+            .filter((group) => group.folders.length),
+    };
+}
+
 const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
     async [HttpMethod.Get]({context}) {
+        const user = requireUser(context);
         return {
             [HttpStatus.Ok]: {
-                responseData: await loadUserSettings(requireUser(context).id),
+                responseData: visibleSettings(await loadUserSettings(user.id), user),
             },
         };
     },
@@ -710,7 +769,7 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
         await refreshFolderInfoNow();
         return {
             [HttpStatus.Ok]: {
-                responseData: settings,
+                responseData: visibleSettings(settings, requireUser(context)),
             },
         };
     },
@@ -1029,9 +1088,29 @@ const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
 
 const uiLayoutImplementation = implementor.implementEndpoint(uiLayoutEndpoint, {
     async [HttpMethod.Get]({context}) {
+        const user = requireUser(context);
+        const layout = await loadUiLayout(user.id);
+        const access = getMemberAccess(user);
+        function visibleTabs<Value>(tabs: Readonly<Record<string, Value>>) {
+            return typedObjectFromEntries(
+                getObjectTypedEntries(tabs).filter(([key]) => {
+                    const {folder} = parsePaneGroupKey(key);
+                    return canAccessFolder({
+                        access,
+                        repoPath: findFolderRepoPath(folder) || folder,
+                    });
+                }),
+            );
+        }
         return {
             [HttpStatus.Ok]: {
-                responseData: await loadUiLayout(requireUser(context).id),
+                responseData: access
+                    ? {
+                          ...layout,
+                          tabLayouts: visibleTabs(layout.tabLayouts),
+                          tabSelections: visibleTabs(layout.tabSelections),
+                      }
+                    : layout,
             },
         };
     },
@@ -1096,6 +1175,7 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
             readFrontendBuildId(),
             readFolderTrustLists(),
         ]);
+        const access = getMemberAccess(context.user);
         const reviewFileRead = createSingleFlight(() => {
             return readManualReviewFileSnapshot(manualReviewStatePath);
         });
@@ -1105,6 +1185,7 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
         return {
             [HttpStatus.Ok]: {
                 responseData: {
+                    user: requireUser(context),
                     folders: await Promise.all(
                         folders.map(async (folder, index) => {
                             const trustedFolder = await findFolderTrust({
@@ -1118,17 +1199,26 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                                 watchMode: readPluginWatchMode(folder.path) || folder.watchMode,
                                 hasUnapprovedSettings: unapprovedSettingsByIndex[index],
                                 trustedFolder,
-                                refusedFolder: findFolderRefusal({
-                                    folder: folder.path,
-                                    trustedFolder,
-                                    refusedFolders,
-                                }),
+                                refusedFolder: refusedFolders.length
+                                    ? findFolderRefusal({
+                                          folder: folder.path,
+                                          trustedFolder,
+                                          refusedFolders,
+                                      })
+                                    : undefined,
                             };
                         }),
                     ),
                     ...settingsRevisions,
                     repos: addRepoActivity({
-                        repos,
+                        repos: access
+                            ? repos.filter(({path}) => {
+                                  return canAccessFolder({
+                                      access,
+                                      repoPath: path,
+                                  });
+                              })
+                            : repos,
                         user: context.user,
                     }),
                     uiLayoutRevision: readUiLayoutRevision(),
@@ -1240,6 +1330,20 @@ const startAtLoginImplementation = implementor.implementEndpoint(startAtLoginEnd
 const sessionListImplementation = implementor.implementEndpoint(sessionListEndpoint, {
     async [HttpMethod.Post]({requestData, context}) {
         const folder = normalizePath(requestData.folder);
+        if (
+            !canAccessPane({
+                access: getMemberAccess(context.user),
+                paneId: PaneKind.Shell,
+            })
+        ) {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        [PaneKind.Shell]: [],
+                    },
+                },
+            };
+        }
         return {
             [HttpStatus.Ok]: {
                 responseData: await runAsUser(context.user, async () => {
@@ -1769,6 +1873,8 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         requestHeaders,
         endpointDefinition,
         webSocketDefinition,
+        requestData,
+        searchParams,
         request,
         response,
     }) {
@@ -1801,6 +1907,11 @@ const implementation = implementApi<HostContext>()(agentStormService, {
             !isRouteAllowed({
                 access,
                 user: session?.user,
+            }) ||
+            !isRequestAllowed({
+                user: session?.user,
+                data: webSocketDefinition ? searchParams : requestData,
+                findFolderRepoPath,
             })
         ) {
             return {

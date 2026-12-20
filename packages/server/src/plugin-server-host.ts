@@ -1,3 +1,4 @@
+import {canAccessFolder, getMemberAccess, type PublicUser} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {wait} from '@augment-vir/common';
 import {
@@ -87,7 +88,18 @@ export const pluginServerHost: PluginServerHost = {
     loadSettings: loadRequestUserSettings,
     loadFolderSettings,
     listFolders: getCachedFolders,
-    listFolderPrStatuses,
+    listFolderPrStatuses() {
+        const access = getMemberAccess(findRequestUser());
+        const rows = listFolderPrStatuses();
+        return access
+            ? rows.filter(({path}) => {
+                  return canAccessFolder({
+                      access,
+                      repoPath: findFolderRepoPath(path) || path,
+                  });
+              })
+            : rows;
+    },
     findFolderRepoPath,
     resolveCheckoutPath,
     listenToNewFolderPrs,
@@ -132,6 +144,11 @@ export const pluginServerHost: PluginServerHost = {
     readLastUserInputAt,
     listenToUserInput,
     findRequestUser,
+    async readAiPrompt(ownerUserId) {
+        return await (
+            await getUserStore()
+        ).readAiPrompt(ownerUserId satisfies string as PublicUser['id']);
+    },
     async runAsOwner(ownerUserId, callback) {
         const userStore = await getUserStore();
         const owner = await userStore.findOwner(ownerUserId);

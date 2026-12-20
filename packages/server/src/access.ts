@@ -1,7 +1,18 @@
-import {type agentStormService, type PublicUser, UserRole} from '@agent-storm/common';
+import {
+    type agentStormService,
+    canAccessFolder,
+    canAccessPane,
+    findContainingRepoPath,
+    getMemberAccess,
+    PaneKind,
+    type PublicUser,
+    UserRole,
+} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
+import {homedir} from 'node:os';
+import {isAbsolute, resolve} from 'node:path';
 
 /** Who may call an endpoint or open a WebSocket. */
 export enum EndpointAccess {
@@ -31,8 +42,8 @@ export const routeAccess: Readonly<
         [HttpMethod.Patch]: EndpointAccess.AnyUser,
     },
     '/settings/folder': EndpointAccess.AnyUser,
-    '/settings/folder/approval': EndpointAccess.AnyUser,
-    '/settings/folder/open': EndpointAccess.AnyUser,
+    '/settings/folder/approval': EndpointAccess.Admin,
+    '/settings/folder/open': EndpointAccess.Admin,
     '/plugins': EndpointAccess.AnyUser,
     '/plugins/decision': EndpointAccess.Admin,
     '/plugins/code': EndpointAccess.AnyUser,
@@ -69,12 +80,12 @@ export const routeAccess: Readonly<
     '/daemon/restart': EndpointAccess.Admin,
     '/user-input': EndpointAccess.AnyUser,
     '/repos/touch': EndpointAccess.AnyUser,
-    '/repos/add': EndpointAccess.AnyUser,
+    '/repos/add': EndpointAccess.Admin,
     '/repos/hide': EndpointAccess.AnyUser,
     '/repos/unhide': EndpointAccess.AnyUser,
     '/repos/remove': EndpointAccess.Admin,
-    '/paths/check': EndpointAccess.AnyUser,
-    '/paths/create': EndpointAccess.AnyUser,
+    '/paths/check': EndpointAccess.Admin,
+    '/paths/create': EndpointAccess.Admin,
     '/pty': EndpointAccess.AnyUser,
     '/auth/status': EndpointAccess.Public,
     '/auth/setup': EndpointAccess.Public,
@@ -106,6 +117,73 @@ export function findRouteAccess({
         : check.isEnumValue(method, HttpMethod)
           ? access[method]
           : undefined;
+}
+
+/**
+ * Whether the user may make a request. A member's request is confined only through its `kind` (the
+ * pane must be enabled for them), its `folder` and `target.folder` (each must belong to one of
+ * their folders), and its `path` (relative to `folder`, absolute, or starting with `~/`, and inside
+ * one of their folders).
+ */
+export function isRequestAllowed({
+    user,
+    data,
+    findFolderRepoPath,
+}: Readonly<{
+    user: Readonly<SelectFrom<PublicUser, {role: true; access: true}>> | undefined;
+    data: unknown;
+    findFolderRepoPath: (folder: string) => string | undefined;
+}>) {
+    const access = getMemberAccess(user);
+    if (!access || !check.isPlainObject(data)) {
+        return true;
+    } else if (
+        check.isEnumValue(data.kind, PaneKind) &&
+        !canAccessPane({
+            access,
+            paneId: data.kind,
+        })
+    ) {
+        return false;
+    }
+    const {folder, path, target} = data;
+    if (
+        ![
+            folder,
+            check.isPlainObject(target) ? target.folder : undefined,
+        ].every((requestedFolder) => {
+            if (!check.isString(requestedFolder)) {
+                return true;
+            }
+            const repoPath = findFolderRepoPath(requestedFolder);
+            return (
+                !!repoPath &&
+                canAccessFolder({
+                    access,
+                    repoPath,
+                })
+            );
+        })
+    ) {
+        return false;
+    } else if (!check.isString(path)) {
+        return true;
+    }
+    const expandedPath = path.trim().replace(/^~(?=\/|$)/, homedir());
+    if (!isAbsolute(expandedPath) && !check.isString(folder)) {
+        return false;
+    }
+    const repoPath = findContainingRepoPath({
+        path: resolve(check.isString(folder) ? folder : '/', expandedPath),
+        findFolderRepoPath,
+    });
+    return (
+        !!repoPath &&
+        canAccessFolder({
+            access,
+            repoPath,
+        })
+    );
 }
 
 type RouteUser = Readonly<SelectFrom<PublicUser, {role: true}>>;

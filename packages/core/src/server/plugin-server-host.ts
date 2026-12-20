@@ -331,6 +331,7 @@ export type PluginServerHost = Readonly<{
      * such as watch mode or a timer, even when a user's call started it.
      */
     findRequestUser(): PublicUser | undefined;
+    readAiPrompt(ownerUserId: string): Promise<string | undefined>;
     /**
      * Runs `callback` as the account that owns a record, such as the thread whose agent called a
      * tool, so it sees only what that account can. An ownerless record's work runs as the admin

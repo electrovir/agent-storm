@@ -18,6 +18,7 @@ import {HttpMethod} from '@rest-vir/api';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
+import {readLoginState} from './auth.js';
 import {reloadOnce} from './backend-watchdog.js';
 import {setDebugLogEnabled} from './debug-log.js';
 import {localStorageClient, type SidebarSnapshot} from './local-storage-client.js';
@@ -33,69 +34,64 @@ type FolderSettingsSnapshot = Readonly<
 
 const sidebarKeysByRow = new WeakMap<object, ReadonlyArray<PropertyKey>>();
 
-function areSidebarRowsEqual<Row extends object>({
+/** The return type is explicit because comparisons recurse into nested JSON. */
+function areSidebarValuesEqual({
     previous,
     next,
 }: Readonly<{
-    previous: Readonly<Row> | undefined;
-    next: Readonly<Row> | undefined;
-}>) {
-    if (previous === next) {
+    previous: unknown;
+    next: unknown;
+}>): boolean {
+    if (Object.is(previous, next)) {
         return true;
-    } else if (!previous || !next) {
-        return false;
-    }
-    const cachedKeys = sidebarKeysByRow.get(previous);
-    const previousKeys = cachedKeys || getObjectTypedKeys(previous);
-    if (!cachedKeys) {
-        sidebarKeysByRow.set(previous, previousKeys);
-    }
-    const nextKeys = getObjectTypedKeys(next);
-    return (
-        previousKeys.length === nextKeys.length &&
-        nextKeys.every((key, index) => {
-            if (key !== previousKeys[index] && !Object.hasOwn(previous, key)) {
-                return false;
-            }
-            const previousValue: unknown = previous[key];
-            const nextValue: unknown = next[key];
-            return (
-                Object.is(previousValue, nextValue) ||
-                (check.isArray(previousValue) &&
-                    !previousValue.length &&
-                    check.isArray(nextValue) &&
-                    !nextValue.length) ||
-                check.deepEquals(previousValue, nextValue)
-            );
-        })
-    );
-}
-
-function areRepoListsEqual({
-    previous,
-    next,
-}: Readonly<{
-    previous: Readonly<FolderListing['repos']>;
-    next: Readonly<FolderListing['repos']>;
-}>) {
-    if (previous.length !== next.length) {
-        return false;
-    }
-    /**
-     * Runs on every folder listing, so it exits on the first changed row without a callback per
-     * row.
-     */
-    for (const index of next.keys()) {
-        if (
-            !areSidebarRowsEqual({
-                previous: previous[index],
-                next: next[index],
-            })
-        ) {
+    } else if (check.isArray(previous) && check.isArray(next)) {
+        if (previous.length !== next.length) {
             return false;
         }
+        let index = 0;
+        while (index < next.length) {
+            if (
+                !areSidebarValuesEqual({
+                    previous: previous[index],
+                    next: next[index],
+                })
+            ) {
+                return false;
+            }
+            index++;
+        }
+        return true;
+    } else if (check.isPlainObject(previous) && check.isPlainObject(next)) {
+        const cachedKeys = sidebarKeysByRow.get(previous);
+        const previousKeys = cachedKeys || getObjectTypedKeys(previous);
+        if (!cachedKeys) {
+            sidebarKeysByRow.set(previous, previousKeys);
+        }
+        const nextKeys = getObjectTypedKeys(next);
+        if (previousKeys.length !== nextKeys.length) {
+            return false;
+        }
+        let index = 0;
+        for (const key of nextKeys) {
+            if (key !== previousKeys[index++] && !Object.hasOwn(previous, key)) {
+                return false;
+            }
+            const previousValue = previous[key];
+            const nextValue = next[key];
+            if (
+                !Object.is(previousValue, nextValue) &&
+                !areSidebarValuesEqual({
+                    previous: previousValue,
+                    next: nextValue,
+                })
+            ) {
+                return false;
+            }
+        }
+        return true;
+    } else {
+        return check.deepEquals(previous, next);
     }
-    return true;
 }
 
 export type FolderData = PartialWithUndefined<{
@@ -143,10 +139,12 @@ const updateCheckInterval = {
  * result supersedes any pending results from earlier requests.
  */
 export function createFolderData() {
+    const user = readLoginState().user;
+    const saved = user && localStorageClient.sidebarSnapshot.read();
     const observable = new Observable<FolderData>({
         equalityCheck: undefined,
         defaultValue: {
-            snapshot: localStorageClient.sidebarSnapshot.read(),
+            snapshot: saved && check.deepEquals(saved.user, user) ? saved : undefined,
             folderInfo: new Map(),
         },
     });
@@ -252,8 +250,10 @@ export function createFolderData() {
             if (isStale(refreshNumber)) {
                 return;
             } else if (
-                listing.frontendBuildId &&
-                listing.frontendBuildId !== getOrSet(ownFrontendBuild, 'id', readOwnFrontendBuildId)
+                (listing.user && !check.deepEquals(readLoginState().user, listing.user)) ||
+                (listing.frontendBuildId &&
+                    listing.frontendBuildId !==
+                        getOrSet(ownFrontendBuild, 'id', readOwnFrontendBuildId))
             ) {
                 lastHandledRefresh = refreshNumber;
                 reloadOnce();
@@ -275,7 +275,7 @@ export function createFolderData() {
             const firstChangedFolderIndex =
                 previousSnapshot?.folders.length === listing.folders.length
                     ? listing.folders.findIndex((folder, index) => {
-                          return !areSidebarRowsEqual({
+                          return !areSidebarValuesEqual({
                               previous: previousSnapshot.folders[index],
                               next: folder,
                           });
@@ -285,7 +285,7 @@ export function createFolderData() {
                 check.isDefined(previousSnapshot) && firstChangedFolderIndex === -1;
             const isRepoListUnchanged =
                 check.isDefined(previousSnapshot) &&
-                areRepoListsEqual({
+                areSidebarValuesEqual({
                     previous: previousSnapshot.repos,
                     next: listing.repos,
                 });
@@ -295,6 +295,7 @@ export function createFolderData() {
                 previousSnapshot.settings === settings
                     ? previousSnapshot
                     : {
+                          user: listing.user,
                           folders: isFolderListUnchanged
                               ? previousSnapshot.folders
                               : listing.folders,
@@ -326,7 +327,7 @@ export function createFolderData() {
                               previousFolder &&
                                   ((hasCompletePreviousFolderInfo &&
                                       index < firstChangedFolderIndex) ||
-                                      areSidebarRowsEqual({
+                                      areSidebarValuesEqual({
                                           previous: previousFolder,
                                           next: folder,
                                       }))

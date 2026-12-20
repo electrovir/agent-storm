@@ -1,7 +1,11 @@
 // cspell:words unarchived unarchiving
 import {
+    allowedThreadOrigins,
+    getMemberAccess,
+    isInAudience,
     isOwnedByUser,
     sidebarThreadOrigins,
+    toOwnerAudience,
     type PluginCallRequest,
     type PluginThread,
     type PluginThreadsTarget,
@@ -115,6 +119,12 @@ const shellCommandRowsShape = defineShape([
     }),
 ]);
 
+const threadAudienceSelect = {
+    ownerUserId: true,
+    repoPath: true,
+    origin: true,
+} satisfies Prisma.ThreadSelect;
+
 const threadAuthSelect = {
     provider: true,
     origin: true,
@@ -184,10 +194,11 @@ const userMessageFilter = {
     kind: ThreadItemKind.UserMessage,
 } satisfies Prisma.ThreadItemWhereInput;
 
-const pageStartOrderRowsShape = defineShape([
-    pickShape(threadItemShape, {
-        order: true,
-    }),
+const pageBoundaryRowsShape = defineShape([
+    {
+        order: threadItemShape.default.order,
+        hasEarlierItems: 0n,
+    },
 ]);
 
 const threadSelect = {
@@ -449,19 +460,27 @@ export function createThreadStore({
      * The account whose request is being handled, which only sees its own threads. Undefined for
      * the server's own work, which sees every thread.
      */
-    findRequestUser: () => Readonly<SelectFrom<PublicUser, {id: true; role: true}>> | undefined;
+    findRequestUser: () =>
+        | Readonly<SelectFrom<PublicUser, {id: true; role: true; access: true}>>
+        | undefined;
 }>) {
     const otherAccountMessage = 'That thread belongs to another account.';
 
     function isVisibleToRequestUser({
         ownerUserId,
-    }: Readonly<SelectFrom<Thread, {ownerUserId: true}>>) {
+        repoPath,
+        origin,
+    }: Readonly<Prisma.ThreadGetPayload<{select: typeof threadAudienceSelect}>>) {
         const user = findRequestUser();
         return (
             !user ||
-            isOwnedByUser({
-                ownerUserId: ownerUserId || undefined,
+            isInAudience({
                 user,
+                audience: toOwnerAudience({
+                    ownerUserId,
+                    repoPath,
+                    origin,
+                }),
             })
         );
     }
@@ -472,10 +491,22 @@ export function createThreadStore({
             return {};
         }
         /**
-         * Mirrors `isOwnedByUser`: an empty owner counts as ownerless, which only admins own, so an
-         * empty owner is never matched as a user's own and is added for admins below.
+         * Mirrors `isInAudience` (owner, allowed origins, and member folders). An empty owner
+         * counts as ownerless, which only admins own, so an empty owner is never matched as a
+         * user's own and is added for admins below.
          */
+        const access = getMemberAccess(user);
         const owned = {
+            ...(access
+                ? {
+                      origin: {
+                          in: allowedThreadOrigins(access),
+                      },
+                      repoPath: {
+                          in: access.folders,
+                      },
+                  }
+                : {}),
             ownerUserId: {
                 equals: user.id,
                 not: '',
@@ -496,7 +527,13 @@ export function createThreadStore({
                       },
                   ],
               }
-            : owned;
+            : {
+                  /**
+                   * Nested so the member's origin and folder restrictions are not overwritten when
+                   * a caller spreads this filter beside its own `origin` or `repoPath` keys.
+                   */
+                  OR: [owned],
+              };
     }
 
     async function createThreadSummaryMapper(
@@ -600,9 +637,7 @@ export function createThreadStore({
             where: {
                 id: threadId,
             },
-            select: {
-                ownerUserId: true,
-            },
+            select: threadAudienceSelect,
         });
         if (thread && !isVisibleToRequestUser(thread)) {
             throw new Error(otherAccountMessage);
@@ -697,7 +732,9 @@ export function createThreadStore({
      * With `itemLimit`, reads only the latest items before `beforeOrder`: at least `itemLimit` of
      * them, back to the user message that starts their turn.
      */
-    async function readThreadPage<ThreadRow extends SelectFrom<Thread, {ownerUserId: true}>>({
+    async function readThreadPage<
+        ThreadRow extends Prisma.ThreadGetPayload<{select: typeof threadAudienceSelect}>,
+    >({
         threadId,
         itemLimit,
         beforeOrder,
@@ -709,17 +746,21 @@ export function createThreadStore({
                 : {
                       lt: Math.trunc(beforeOrder),
                   };
-        async function findPageStartOrder(limit: number) {
+        async function findPageBoundary(limit: number) {
             const offset = Math.trunc(limit - 1);
             if (offset < 0) {
                 throw new Error('The thread page item limit cannot be negative.');
             }
             const rows = await prismaClient.$queryRaw`
-                SELECT "order"
-                FROM "ThreadItem"
-                WHERE "threadId" = ${threadId}
-                  AND "kind" = ${userMessageFilter.kind}
-                  AND "order" <= (
+                SELECT "pageStart"."order", EXISTS (
+                    SELECT 1 FROM "ThreadItem"
+                    WHERE "threadId" = "pageStart"."threadId"
+                      AND "order" < "pageStart"."order"
+                ) AS "hasEarlierItems"
+                FROM "ThreadItem" AS "pageStart"
+                WHERE "pageStart"."threadId" = ${threadId}
+                  AND "pageStart"."kind" = ${userMessageFilter.kind}
+                  AND "pageStart"."order" <= (
                       SELECT "order"
                       FROM "ThreadItem"
                       WHERE "threadId" = ${threadId}
@@ -731,57 +772,37 @@ export function createThreadStore({
                       ORDER BY "order" DESC
                       LIMIT 1 OFFSET ${offset}
                   )
-                ORDER BY "order" DESC
+                ORDER BY "pageStart"."order" DESC
                 LIMIT 1
             `;
-            assertValidShape(rows, pageStartOrderRowsShape);
-            return rows[0]?.order;
+            assertValidShape(rows, pageBoundaryRowsShape);
+            return rows[0];
         }
         const [
             threadRow,
-            startOrder,
+            pageBoundary,
         ] = await Promise.all([
             threadRead,
-            itemLimit ? findPageStartOrder(itemLimit) : undefined,
+            itemLimit ? findPageBoundary(itemLimit) : undefined,
         ]);
         if (!isVisibleToRequestUser(threadRow)) {
             throw new Error(otherAccountMessage);
         }
-        const [
-            itemRows,
-            earlierItem,
-        ] = await Promise.all([
-            prismaClient.threadItem.findMany({
-                where: {
-                    threadId,
-                    order: {
-                        ...beforeFilter,
-                        ...(startOrder == undefined
-                            ? {}
-                            : {
-                                  gte: startOrder,
-                              }),
-                    },
-                },
-                orderBy: {
-                    order: 'asc',
-                },
-                select: itemSelect,
-            }),
-            startOrder == undefined
-                ? undefined
-                : prismaClient.threadItem.findFirst({
-                      where: {
-                          threadId,
-                          order: {
-                              lt: startOrder,
-                          },
-                      },
-                      select: {
-                          id: true,
-                      },
-                  }),
-        ]);
+        const itemRows = await prismaClient.threadItem.findMany({
+            where: {
+                threadId,
+                order: pageBoundary
+                    ? {
+                          ...beforeFilter,
+                          gte: pageBoundary.order,
+                      }
+                    : beforeFilter,
+            },
+            orderBy: {
+                order: 'asc',
+            },
+            select: itemSelect,
+        });
         const streamedTexts = streamingItems.get(threadId)?.textsByItemId;
         return {
             threadRow,
@@ -796,7 +817,7 @@ export function createThreadStore({
                           },
                 );
             }),
-            hasEarlierItems: !!earlierItem,
+            hasEarlierItems: !!pageBoundary?.hasEarlierItems,
         };
     }
 
@@ -986,20 +1007,24 @@ export function createThreadStore({
                 select: notificationThreadSelect,
             });
             const groups = groupActiveThreads(rows);
-            return [
-                ...groups.threads,
-                ...groups.sideChats,
-                ...groups.paneThreads,
-            ].map((row) => {
-                return {
-                    ...omitObjectKeys(row, [
-                        'requests',
-                        'status',
-                        'origin',
-                    ]),
-                    ...toThreadNotificationState(row),
-                } satisfies NotifierThread;
-            });
+            const threads: NotifierThread[] = [];
+            for (const group of [
+                groups.threads,
+                groups.sideChats,
+                groups.paneThreads,
+            ]) {
+                for (const row of group) {
+                    threads.push({
+                        ...omitObjectKeys(row, [
+                            'requests',
+                            'status',
+                            'origin',
+                        ]),
+                        ...toThreadNotificationState(row),
+                    });
+                }
+            }
+            return threads;
         },
         async listThreadsForDeletedFolderCheck() {
             const groups = groupActiveThreads(
@@ -1301,7 +1326,7 @@ export function createThreadStore({
                 },
             });
             return {
-                cwd,
+                folder: cwd,
                 provider: assertWrap.isEnumValue(provider, AiProvider),
             };
         },
@@ -1431,13 +1456,13 @@ export function createThreadStore({
             return await prismaClient.thread.findMany({
                 select: {
                     id: true,
-                    ownerUserId: true,
+                    ...threadAudienceSelect,
                 },
             });
         },
         async listArchivedThreads({
             searchQuery,
-            repoPath,
+            folder,
             afterThreadId,
         }: Readonly<(typeof buildApi.calls.listArchivedThreads.requestShape)['runtimeType']>) {
             const pageSize = 50;
@@ -1450,12 +1475,12 @@ export function createThreadStore({
                     origin: {
                         in: sidebarThreadOrigins,
                     },
-                    ...(repoPath
+                    ...getThreadVisibilityFilter(),
+                    ...(folder
                         ? {
-                              repoPath,
+                              repoPath: folder,
                           }
                         : {}),
-                    ...getThreadVisibilityFilter(),
                     /** SQLite's `LIKE`, which `contains` becomes, ignores ASCII case. */
                     AND: searchTerms.map((term) => {
                         return {
@@ -1634,9 +1659,7 @@ export function createThreadStore({
                     where: {
                         id: threadId,
                     },
-                    select: {
-                        ownerUserId: true,
-                    },
+                    select: threadAudienceSelect,
                 }),
             });
             return {
@@ -2209,7 +2232,8 @@ export function createThreadStore({
             /** IDs of surviving provider processes. `undefined` if the process list failed. */
             liveThreadIds: ReadonlyArray<string> | undefined;
         }>) {
-            const knownLiveThreadIds = [...(liveThreadIds || [])];
+            const liveThreadIdSet = liveThreadIds && new Set(liveThreadIds);
+            const knownLiveThreadIds = liveThreadIdSet ? [...liveThreadIdSet] : [];
             const declineInterruptedRequests = prismaClient.approvalRequest.updateMany({
                 where: {
                     resolvedAt: null,
@@ -2222,7 +2246,7 @@ export function createThreadStore({
                         {
                             providerRequestId: '',
                         },
-                        ...(liveThreadIds
+                        ...(liveThreadIdSet
                             ? [
                                   {
                                       threadId: {
@@ -2238,7 +2262,7 @@ export function createThreadStore({
                     decision: ApprovalDecision.Decline,
                 },
             });
-            if (liveThreadIds == undefined) {
+            if (!liveThreadIdSet) {
                 await declineInterruptedRequests;
                 return [];
             }
@@ -2343,7 +2367,7 @@ export function createThreadStore({
                 },
             );
             return await awaitedBlockingMap(busyTurns, async ({threadId, turnId}) => {
-                const isLive = knownLiveThreadIds.includes(threadId);
+                const isLive = liveThreadIdSet.has(threadId);
                 if (!isLive) {
                     await this.putItem(
                         this.notice({

@@ -1,12 +1,17 @@
 // cspell:word cwds
 import {parseCodexRateLimits} from '@agent-storm/plugin-usage/src/server/codex-plan-limits.js';
-import {UsageAuthMethod, type PlanLimitWindow} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {
+    UsageAuthMethod,
+    type PlanLimits,
+    type PlanLimitWindow,
+} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
 import {
     awaitedForEach,
     getObjectTypedValues,
     removeDuplicates,
     wrapInTry,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {sep} from 'node:path';
@@ -137,10 +142,24 @@ export function isCodexLimitError(info: unknown) {
     );
 }
 
-export function findSpentCodexWindow(windows: ReadonlyArray<PlanLimitWindow>) {
+function findSpentCodexWindow(windows: ReadonlyArray<PlanLimitWindow>) {
     return windows
         .filter(({usedPercent}) => usedPercent >= 100)
         .toSorted((first, second) => (second.resetsAt ?? 0) - (first.resetsAt ?? 0))[0];
+}
+
+export function resolveCodexPlanLimit(
+    {windows, problem}: Readonly<SelectFrom<PlanLimits, {windows: true; problem: true}>>,
+    previousReset: number | null | undefined,
+) {
+    if (problem || !windows.length) {
+        return previousReset;
+    }
+    const spent = findSpentCodexWindow(windows);
+    if (!spent) {
+        return undefined;
+    }
+    return spent.resetsAt && spent.resetsAt > Date.now() ? spent.resetsAt : previousReset;
 }
 
 export function readSpentCodexWindow(params: unknown) {
@@ -1021,7 +1040,8 @@ export const codexProvider: ProviderAdapter = {
                     rpc,
                     threadId: codexThreadId,
                 }),
-                async send({text}) {
+                async send({text, userTextStart}) {
+                    const userText = text.slice(userTextStart);
                     const turnModel = await resolveTurnModel();
                     /**
                      * Codex runs a `$name` mention only when one skill has that name, so each
@@ -1029,7 +1049,7 @@ export const codexProvider: ProviderAdapter = {
                      * skill's own name, the only one Codex knows.
                      */
                     const mentionedNames = [
-                        ...text.matchAll(skillMentionPattern),
+                        ...userText.matchAll(skillMentionPattern),
                     ].map((match) => match[2]);
                     const mentionedSkills = mentionedNames.length
                         ? (
@@ -1041,7 +1061,7 @@ export const codexProvider: ProviderAdapter = {
                               return mentionedNames.includes(command.name);
                           })
                         : [];
-                    const turnText = text.replaceAll(
+                    const turnText = userText.replaceAll(
                         skillMentionPattern,
                         (match, space: string, name: string) => {
                             const skill = mentionedSkills.find(({command}) => {
@@ -1078,7 +1098,7 @@ export const codexProvider: ProviderAdapter = {
                         input: [
                             {
                                 type: 'text',
-                                text: turnText,
+                                text: text.slice(0, userTextStart) + turnText,
                                 text_elements: [],
                             },
                             ...mentionedSkills.map((skill) => {

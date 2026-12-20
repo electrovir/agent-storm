@@ -330,7 +330,7 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
                 };
             const {thread} = await context.calls.createThread({
                 id: undefined,
-                repoPath: folder.path,
+                folder: folder.path,
                 provider: modelDefault.provider,
                 model: modelDefault.model,
                 effort: modelDefault.effort,

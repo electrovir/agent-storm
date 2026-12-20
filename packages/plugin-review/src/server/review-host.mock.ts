@@ -18,6 +18,7 @@ export const testReviewHost: PluginServerHost = {
     findFolderRepoPath: throwUnmocked,
     resolveCheckoutPath: throwUnmocked,
     findRequestUser: throwUnmocked,
+    readAiPrompt: throwUnmocked,
     runAsOwner: throwUnmocked,
     isFolderBusyInPlugins: throwUnmocked,
     setWatchMode: throwUnmocked,

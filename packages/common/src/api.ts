@@ -29,6 +29,7 @@ import {
     changePasswordEndpoint,
     createUserEndpoint,
     deleteUserEndpoint,
+    publicUserShape,
     resetUserPasswordEndpoint,
     updateUserEndpoint,
     usersEndpoint,
@@ -254,6 +255,13 @@ export const settingsJsonSchema = {
             title: 'Allow worktrees of plain checkouts',
             description:
                 'Create worktrees beside a plain checkout. Otherwise, only worktree roots and their worktrees can create them.',
+        },
+        askToPushPrChanges: {
+            type: 'boolean',
+            default: true,
+            title: 'Ask to commit and push to an open PR',
+            description:
+                'When an agent finishes changes in a worktree with an open PR, ask whether to commit and push them. Applies to chats you start, even when watch mode is on. Bots, AI Review and AI Watch follow their own instructions.',
         },
         reviewSkill: {
             type: 'string',
@@ -734,6 +742,7 @@ export const settingsJsonSchema = {
         'postWorktreeCmd',
         'folderPostWorktreeCmds',
         'allowPlainCheckoutWorktrees',
+        'askToPushPrChanges',
         'reviewSkill',
         'folderReviewSkills',
         'review',
@@ -892,6 +901,9 @@ export const folderInfoShape = defineShape({
 });
 
 const foldersResponseShape = defineShape({
+    user: optionalShape(publicUserShape, {
+        alsoUndefined: true,
+    }),
     folders: [folderInfoShape],
     /** Changes when the shared settings file changes. */
     settingsRevision: 0,

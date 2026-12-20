@@ -1,23 +1,57 @@
+import {assertWrap} from '@augment-vir/assert';
 import {type SelectFrom} from '@augment-vir/common';
 import {defineEndpoint, HttpMethod, HttpStatus} from '@rest-vir/api';
 import {type CsrfHeaderNameOption} from 'auth-vir';
-import {defineShape, enumShape, optionalShape, pickShape, unionShape} from 'object-shape-tester';
+import {defineShape, enumShape, optionalShape, unionShape} from 'object-shape-tester';
+import {allowedThreadOrigins, ThreadOrigin} from './build-threads.js';
 import {UserRole} from './generated/enums.js';
-import {UserIdShape, UserShape} from './generated/shapes.gen.js';
+import {UserIdShape} from './generated/shapes.gen.js';
+import {canAccessActivity, canAccessFolder} from './member-access.js';
 
 /** How the server and the browser name auth-vir's CSRF header. */
 export const authCsrfOption = {
     csrfHeaderPrefix: 'agent-storm',
 } as const satisfies CsrfHeaderNameOption;
 
-/** A user account as the browser sees it: everything but the password hash and timestamps. */
-export const publicUserShape = pickShape(UserShape, {
-    id: true,
-    username: true,
-    role: true,
+export const userAccessShape = defineShape({
+    folders: [''],
+    /** An omitted list allows all contributions of this kind. */
+    panes: optionalShape([''], {
+        alsoUndefined: true,
+    }),
+    activities: optionalShape([''], {
+        alsoUndefined: true,
+    }),
 });
 
+export type UserAccess = typeof userAccessShape.runtimeType;
+
+const userAccessFields = {
+    role: enumShape(UserRole),
+    access: optionalShape(userAccessShape, {
+        alsoUndefined: true,
+    }),
+};
+
+const publicUserFields = {
+    id: UserIdShape,
+    username: '',
+    ...userAccessFields,
+};
+
+export const publicUserShape = defineShape(publicUserFields);
+
 export type PublicUser = typeof publicUserShape.runtimeType;
+
+export function getMemberAccess(
+    user: Readonly<SelectFrom<PublicUser, {role: true; access: true}>> | undefined,
+): UserAccess | undefined {
+    return user?.role === UserRole.Restricted
+        ? user.access || {
+              folders: [],
+          }
+        : undefined;
+}
 
 /**
  * Whether `user` sees a tab, Build thread, or other record that `ownerUserId` started. Records with
@@ -37,6 +71,14 @@ export function isOwnedByUser({
 
 /** The account that data about one of its records goes to, such as a Build thread's events. */
 export const ownerAudienceShape = defineShape({
+    /** Restricted members only get data from origins their activities and panes allow. */
+    threadOrigin: optionalShape(enumShape(ThreadOrigin), {
+        alsoUndefined: true,
+    }),
+    /** Restricted members only get data from folders in their access. */
+    repoPath: optionalShape('', {
+        alsoUndefined: true,
+    }),
     /** Missing sends it to admins, as they own ownerless records. */
     ownerUserId: optionalShape('', {
         alsoUndefined: true,
@@ -45,14 +87,63 @@ export const ownerAudienceShape = defineShape({
 
 export type OwnerAudience = Readonly<typeof ownerAudienceShape.runtimeType>;
 
-/** Whether `user` gets data sent to `audience`. Everyone does when there's no audience. */
+/**
+ * Builds an {@link OwnerAudience} from a stored record, whose `origin` is a bare string and whose
+ * empty owner means none.
+ */
+export function toOwnerAudience({
+    ownerUserId,
+    repoPath,
+    origin,
+}: Readonly<{
+    ownerUserId: string | null | undefined;
+    repoPath: string;
+    origin: string;
+}>) {
+    return {
+        ownerUserId: ownerUserId || undefined,
+        repoPath,
+        threadOrigin: assertWrap.isEnumValue(origin, ThreadOrigin),
+    } satisfies OwnerAudience;
+}
+
+/**
+ * Whether `user` gets data sent to `audience`. A restricted member is first filtered by the
+ * audience's thread origin, then by `repoPath` and `activity` (even when there is no audience),
+ * against their access. Past that, everyone gets data with no audience, and otherwise only its
+ * owner does (see {@link isOwnedByUser}).
+ *
+ * `repoPath` defaults to the audience's. `activity` is the id of the activity the data belongs to.
+ */
 export function isInAudience({
     audience,
     user,
+    repoPath = audience?.repoPath,
+    activity,
 }: Readonly<{
+    repoPath?: string | undefined;
+    activity?: string | undefined;
     audience: OwnerAudience | undefined;
-    user: Readonly<SelectFrom<PublicUser, {id: true; role: true}>>;
+    user: Readonly<SelectFrom<PublicUser, {id: true; role: true; access: true}>>;
 }>) {
+    const access = getMemberAccess(user);
+    if (
+        (audience?.threadOrigin &&
+            access &&
+            !allowedThreadOrigins(access).includes(audience.threadOrigin)) ||
+        (repoPath &&
+            !canAccessFolder({
+                access,
+                repoPath,
+            })) ||
+        (activity &&
+            !canAccessActivity({
+                access,
+                activityId: activity,
+            }))
+    ) {
+        return false;
+    }
     return (
         !audience ||
         isOwnedByUser({
@@ -172,6 +263,13 @@ export const changePasswordEndpoint = defineEndpoint({
     },
 });
 
+const managedUserShape = defineShape({
+    ...publicUserFields,
+    aiPrompt: '',
+});
+
+export type ManagedUser = typeof managedUserShape.runtimeType;
+
 export const usersEndpoint = defineEndpoint({
     path: '/users',
     requests: {
@@ -180,7 +278,7 @@ export const usersEndpoint = defineEndpoint({
                 [HttpStatus.Ok]: {
                     responseData: defineShape({
                         users: [
-                            publicUserShape,
+                            managedUserShape,
                         ],
                     }),
                 },
@@ -190,7 +288,10 @@ export const usersEndpoint = defineEndpoint({
 });
 
 const userSettingsFields = {
-    role: enumShape(UserRole),
+    ...userAccessFields,
+    aiPrompt: optionalShape('', {
+        alsoUndefined: true,
+    }),
 };
 
 /** The account settings an admin chooses. */
@@ -219,6 +320,18 @@ export const createUserEndpoint = defineEndpoint({
 export const updateUserEndpoint = defineEndpoint({
     path: '/users/update',
     requests: {
+        [HttpMethod.Patch]: {
+            requestData: defineShape({
+                userId: UserIdShape,
+                folder: '',
+                isAllowed: false,
+            }),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: userOrErrorShape,
+                },
+            },
+        },
         [HttpMethod.Post]: {
             requestData: defineShape({
                 ...userSettingsFields,

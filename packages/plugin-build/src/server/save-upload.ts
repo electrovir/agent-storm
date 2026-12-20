@@ -44,20 +44,20 @@ const maxTextPreviewBytes = 4 * (attachmentPreviewLength + 1);
 
 /** Reads a file `saveUpload` wrote, as base64. Rejects any path outside `uploadsDir`. */
 export async function readUpload({
-    path,
+    uploadPath,
     uploadsDir,
     isTextPreview,
-}: Readonly<{path: string; uploadsDir: string; isTextPreview?: boolean | undefined}>) {
-    const filePath = resolve(path);
+}: Readonly<{uploadPath: string; uploadsDir: string; isTextPreview?: boolean | undefined}>) {
+    const filePath = resolve(uploadPath);
     if (dirname(filePath) !== resolve(uploadsDir)) {
-        throw new Error(`Not an uploaded file: '${path}'.`);
+        throw new Error(`Not an uploaded file: '${uploadPath}'.`);
     } else if (
         (await stat(filePath)).size >
         convertByteSize(maxReadUploadSize, {
             bytes: true,
         }).bytes
     ) {
-        throw new Error(`Uploaded file is too large to preview: '${path}'.`);
+        throw new Error(`Uploaded file is too large to preview: '${uploadPath}'.`);
     }
     const contents = isTextPreview
         ? await readStreamBuffer(

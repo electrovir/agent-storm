@@ -3,6 +3,9 @@ import {
     folderSettingsApprovalEndpoint,
     FolderSettingsDecision,
     folderSettingsEndpoint,
+    updateUserEndpoint,
+    UserRole,
+    usersEndpoint,
     type FolderInfo,
     type Settings,
 } from '@agent-storm/common';
@@ -18,7 +21,7 @@ import {check} from '@augment-vir/assert';
 import {extractErrorMessage} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
-import {ViraButton, ViraColorVariant, ViraEmphasis, ViraInput, ViraSize} from 'vira';
+import {ViraButton, ViraCheckbox, ViraColorVariant, ViraEmphasis, ViraInput, ViraSize} from 'vira';
 
 const approvalLabels: Readonly<Record<FolderSettingsApproval, string>> = {
     [FolderSettingsApproval.NotNeeded]: '',
@@ -63,9 +66,21 @@ export const VirSettingsFolders = defineAppElement<{
                     ).files;
                 },
             }),
+            members: asyncProp({
+                async updateCallback() {
+                    return (await fetchApi(usersEndpoint, HttpMethod.Get)).users.filter(
+                        (user) => user.role === UserRole.Restricted,
+                    );
+                },
+            }),
+            isSavingAccess: false,
+            accessError: '',
             approvalError: '',
             isSavingApproval: false,
         };
+    },
+    init({state}) {
+        state.members.update();
     },
     styles: css`
         ${settingsCardCss}
@@ -240,6 +255,74 @@ export const VirSettingsFolders = defineAppElement<{
         const repoPath = folder.parentRepoPath || folder.path;
         const repoName =
             repoPath === folder.path ? undefined : folderInfo.get(repoPath)?.name || repoPath;
+        function renderMembers() {
+            const members = state.members.value;
+            if (!check.isArray(members)) {
+                return html`
+                    <div class="card-hint">
+                        ${members instanceof Error ? members.message : 'Loading members…'}
+                    </div>
+                `;
+            } else if (members.length) {
+                return members.map((member) => {
+                    return html`
+                        <${VirSettingsRow.assign({
+                            rowTitle: member.username,
+                        })}>
+                            <${ViraCheckbox.assign({
+                                attributePassthrough: {
+                                    'custom-checkbox': {
+                                        'aria-label': member.username,
+                                    },
+                                },
+                                value: !!member.access?.folders.includes(repoPath),
+                                isDisabled: state.isSavingAccess,
+                                fillWhenChecked: true,
+                            })}
+                                ${listen(ViraCheckbox.events.valueChange, async (event) => {
+                                    updateState({
+                                        isSavingAccess: true,
+                                        accessError: '',
+                                    });
+                                    try {
+                                        const result = await fetchApi(
+                                            updateUserEndpoint,
+                                            HttpMethod.Patch,
+                                            {
+                                                requestData: {
+                                                    userId: member.id,
+                                                    folder: repoPath,
+                                                    isAllowed: event.detail,
+                                                },
+                                            },
+                                        );
+                                        if ('errorMessage' in result) {
+                                            updateState({
+                                                accessError: result.errorMessage,
+                                            });
+                                        }
+                                        state.members.forceUpdate();
+                                    } catch (error) {
+                                        updateState({
+                                            accessError: extractErrorMessage(error),
+                                        });
+                                    } finally {
+                                        updateState({
+                                            isSavingAccess: false,
+                                        });
+                                    }
+                                })}
+                            ></${ViraCheckbox}>
+                        </${VirSettingsRow}>
+                    `;
+                });
+            } else {
+                return html`
+                    <div class="card-hint">Add a member in Users to share this folder.</div>
+                `;
+            }
+        }
+
         const initCommand =
             settings.folderPostWorktreeCmds.find((entry) => entry.folder === repoPath)
                 ?.postWorktreeCmd || '';
@@ -291,6 +374,21 @@ export const VirSettingsFolders = defineAppElement<{
         }
 
         return html`
+            <span class="card-title">
+                Folder access
+                <small>Admins always have access</small>
+            </span>
+            <div class="card">
+                <div class="card-hint">
+                    Share ${repoName || folder.name} and its worktrees with these members.
+                </div>
+                ${renderMembers()}
+                ${state.accessError
+                    ? html`
+                          <div class="card-hint">${state.accessError}</div>
+                      `
+                    : nothing}
+            </div>
             <span class="card-title">
                 New worktrees
                 <small>Everyone using this repo</small>

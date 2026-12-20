@@ -39,6 +39,9 @@ model User {
     /// The auth-vir password hash.
     password           String
     role               UserRole
+    /// JSON of the permissions an admin grants a member.
+    access             String?
+    aiPrompt           String?
     /// Logins that started before this are logged out. Set whenever the password changes.
     sessionsResetAt    DateTime?
     /// JSON of the settings each account sets for itself, minus defaults.

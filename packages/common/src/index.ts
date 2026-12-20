@@ -9,6 +9,7 @@ export * from './generated/shapes.gen.js';
 export * from './github-pr-status.js';
 export * from './github-raw-enums.js';
 export * from './https-setup-api.js';
+export * from './member-access.js';
 export * from './notifications.js';
 export * from './perf-timing.js';
 export * from './plugin-api-definition.js';

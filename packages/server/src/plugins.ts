@@ -625,6 +625,7 @@ export async function readActivePluginServers() {
             }
             return {
                 pluginId: plugin.id,
+                manifest: plugin.manifest,
                 ...server,
                 dependencies: plugin.manifest?.dependencies || [],
                 optionalDependencies: plugin.manifest?.optionalDependencies || [],

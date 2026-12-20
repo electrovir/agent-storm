@@ -24,7 +24,7 @@ function loadImageUrl(path: string) {
     }
     const loading = buildClient
         .call('readImage', {
-            path,
+            imagePath: path,
         })
         .then(({mimeType, dataBase64}) => {
             const imageUrl = `data:${mimeType};base64,${dataBase64}`;

@@ -12,7 +12,7 @@ async function loadContent({path, isImage}: Readonly<MessageAttachment>) {
     /** `readUpload` only reads uploads, and an image can also be one a chat message shows. */
     if (isImage) {
         const {mimeType, dataBase64} = await buildClient.call('readImage', {
-            path,
+            imagePath: path,
         });
         return {
             imageUrl: `data:${mimeType};base64,${dataBase64}`,
@@ -21,7 +21,7 @@ async function loadContent({path, isImage}: Readonly<MessageAttachment>) {
     }
 
     const {dataBase64} = await buildClient.call('readUpload', {
-        path,
+        uploadPath: path,
     });
     const text = await (await fetch(`data:text/plain;base64,${dataBase64}`)).text();
     return {

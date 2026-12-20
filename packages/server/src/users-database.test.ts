@@ -1,4 +1,4 @@
-import {UserRole} from '@agent-storm/common';
+import {getMemberAccess, PaneKind, UserRole} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {startPerfTrace} from 'agent-storm-util';
@@ -109,6 +109,125 @@ describe(createUserStore.name, () => {
                     'Alice',
                     'bob',
                 ],
+            );
+        });
+    });
+
+    it('keeps AI prompts per account and out of login responses', async () => {
+        await withUserStore(async (store) => {
+            const admin = await store.createFirstAdmin(adminLogin);
+            const aiPrompt = 'Only edit requested files.';
+            await store.updateUser({
+                userId: admin.id,
+                role: admin.role,
+                aiPrompt,
+            });
+            const member = await store.createUser({
+                username: 'member',
+                password: adminLogin.password,
+                settingsSourceUserId: admin.id,
+                role: UserRole.Restricted,
+                aiPrompt: '  Ask before editing.  ',
+            });
+            await store.setFolderAccess({
+                userId: member.id,
+                folder: '/project',
+                isAllowed: true,
+            });
+            assert.deepEquals(
+                {
+                    listed: (await store.listActiveUsers()).map((user) => user.aiPrompt),
+                    loggedIn: await store.verifyLogin(adminLogin),
+                    memberPrompt: await store.readAiPrompt(member.id),
+                },
+                {
+                    listed: [
+                        aiPrompt,
+                        'Ask before editing.',
+                    ],
+                    loggedIn: admin,
+                    memberPrompt: 'Ask before editing.',
+                },
+            );
+            await store.updateUser({
+                userId: member.id,
+                role: member.role,
+                aiPrompt: '  ',
+            });
+            assert.deepEquals(
+                await Promise.all([
+                    store.readAiPrompt(admin.id),
+                    store.readAiPrompt(member.id),
+                ]),
+                [
+                    aiPrompt,
+                    undefined,
+                ],
+            );
+        });
+    });
+
+    it('keeps member permissions separate from preferences and shares folder edits across screens', async () => {
+        await withUserStore(async (store) => {
+            const admin = await store.createFirstAdmin(adminLogin);
+            const member = await store.createUser({
+                username: 'member',
+                password: adminLogin.password,
+                settingsSourceUserId: admin.id,
+                role: UserRole.Restricted,
+            });
+            assert.deepEquals(getMemberAccess(member)?.folders, []);
+            const access = {
+                folders: ['/first'],
+                panes: [PaneKind.Shell],
+                activities: [],
+            };
+            await store.updateUser({
+                userId: member.id,
+                role: UserRole.Restricted,
+                access,
+            });
+            await store.setFolderAccess({
+                userId: member.id,
+                folder: '/second',
+                isAllowed: true,
+            });
+            await store.setFolderAccess({
+                userId: member.id,
+                folder: '/first',
+                isAllowed: false,
+            });
+            await store.writeAccountSettings({
+                userId: member.id,
+                savedSettings: {
+                    access,
+                },
+            });
+            const session = await store.findSessionUser({
+                userId: member.id,
+                readSessionStartedAt: Date.now,
+            });
+            assert.deepEquals(session?.access, {
+                ...access,
+                folders: ['/second'],
+            });
+            await assert.throws(
+                store.setFolderAccess({
+                    userId: admin.id,
+                    folder: '/second',
+                    isAllowed: false,
+                }),
+                {
+                    matchConstructor: UserInputError,
+                },
+            );
+            assert.isUndefined(
+                getMemberAccess(
+                    await store.updateUser({
+                        userId: member.id,
+                        role: UserRole.Admin,
+                    }),
+                ),
             );
         });
     });

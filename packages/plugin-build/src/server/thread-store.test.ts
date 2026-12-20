@@ -281,6 +281,9 @@ describe(createThreadStore.name, () => {
                     return {
                         id: ownerUserId,
                         role: UserRole.Restricted,
+                        access: {
+                            folders: [testThread.repoPath],
+                        },
                     };
                 },
                 emit() {},
@@ -517,7 +520,7 @@ describe(createThreadStore.name, () => {
         });
     });
 
-    it('reads pending questions for notifications without reading thread items', async () => {
+    it('reads ordered notification groups and pending questions without reading thread items', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({
                 prismaClient,
@@ -527,6 +530,33 @@ describe(createThreadStore.name, () => {
                 emit() {},
             });
             const thread = await store.createThread(testThread);
+            const companionThread = {
+                ...testThread,
+                cwd: testThread.repoPath,
+                status: ThreadStatus.Idle,
+            };
+            await prismaClient.thread.createMany({
+                data: [
+                    {
+                        ...companionThread,
+                        id: 'older-side-chat',
+                        origin: ThreadOrigin.SideChat,
+                        updatedAt: '1970-01-01T00:00:00.001Z',
+                    },
+                    {
+                        ...companionThread,
+                        id: 'newer-side-chat',
+                        origin: ThreadOrigin.SideChat,
+                        updatedAt: '1970-01-01T00:00:00.002Z',
+                    },
+                    {
+                        ...companionThread,
+                        id: 'pane-chat',
+                        origin: ThreadOrigin.PaneChat,
+                        updatedAt: '1970-01-01T00:00:00.003Z',
+                    },
+                ],
+            });
             await prismaClient.approvalRequest.create({
                 data: {
                     threadId: thread.id,
@@ -553,6 +583,18 @@ describe(createThreadStore.name, () => {
                         {
                             id: thread.id,
                             isAskingQuestion: true,
+                        },
+                        {
+                            id: 'newer-side-chat',
+                            isAskingQuestion: false,
+                        },
+                        {
+                            id: 'older-side-chat',
+                            isAskingQuestion: false,
+                        },
+                        {
+                            id: 'pane-chat',
+                            isAskingQuestion: false,
                         },
                     ],
                 );
@@ -1001,7 +1043,7 @@ describe(createThreadStore.name, () => {
                         });
                         assert.isLengthExactly(
                             spans.filter(({name}) => name === 'sqlite SELECT ThreadItem'),
-                            4,
+                            3,
                         );
                         return page;
                     }),
@@ -1080,7 +1122,6 @@ describe(createThreadStore.name, () => {
                         .toSorted(),
                     [
                         'sqlite SELECT Thread',
-                        'sqlite SELECT ThreadItem',
                         'sqlite SELECT ThreadItem',
                         'sqlite SELECT ThreadItem',
                     ],
@@ -1779,7 +1820,9 @@ describe(createThreadStore.name, () => {
     it('shows an account only its own threads, and admins the unowned ones too', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const viewer: {
-                user: Readonly<SelectFrom<PublicUser, {id: true; role: true}>> | undefined;
+                user:
+                    | Readonly<SelectFrom<PublicUser, {id: true; role: true; access: true}>>
+                    | undefined;
             } = {
                 user: undefined,
             };
@@ -1792,6 +1835,9 @@ describe(createThreadStore.name, () => {
             });
             const member = {
                 id: 'member-1' satisfies string as PublicUser['id'],
+                access: {
+                    folders: [testThread.repoPath],
+                },
                 role: UserRole.Restricted,
             };
             const admin = {
@@ -1858,6 +1904,28 @@ describe(createThreadStore.name, () => {
                 },
                 visibleThreadIds,
             );
+            assert.deepEquals(
+                await listThreadIds({
+                    ...member,
+                    access: {
+                        folders: [],
+                    },
+                }),
+                [],
+            );
+            await assert.throws(store.assertThreadVisible('member-thread'));
+            await assert.throws(store.readThread('member-thread'));
+            assert.deepEquals(
+                await listThreadIds({
+                    ...member,
+                    access: {
+                        ...member.access,
+                        activities: [],
+                    },
+                }),
+                [],
+            );
+            await assert.throws(store.assertThreadVisible('member-thread'));
             viewer.user = member;
             await assert.throws(store.readThread('unowned'), {
                 matchMessage: 'That thread belongs to another account.',
@@ -1885,7 +1953,7 @@ describe(createThreadStore.name, () => {
             async function listArchivedThreadIds(user: typeof viewer.user) {
                 viewer.user = user;
                 const page = await store.listArchivedThreads({
-                    repoPath: testThread.repoPath,
+                    folder: testThread.repoPath,
                     searchQuery: testThread.title,
                 });
                 return page.threads.map(({thread}) => thread.id).toSorted();
@@ -1951,10 +2019,14 @@ describe(createThreadStore.name, () => {
                     owners: [
                         {
                             id: 'member-thread',
+                            repoPath: testThread.repoPath,
+                            origin: ThreadOrigin.User,
                             ownerUserId: 'member-1',
                         },
                         {
                             id: 'unowned',
+                            repoPath: testThread.repoPath,
+                            origin: ThreadOrigin.User,
                             ownerUserId: 'admin-1',
                         },
                     ],
