@@ -1,10 +1,9 @@
-import {defineAppElement} from '@agent-storm/core/frontend';
+import {defineAppElement, VirImageZoom} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
 import {asyncProp, css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
 import {createSizedIcon, LucideXIcon, ViraButton, ViraColorVariant, viraThemeByKeys} from 'vira';
 import {buildClient} from '../../util/build-client.js';
 import {type AttachmentGallery, type MessageAttachment} from '../../util/message-attachments.js';
-import {VirAiChatImageZoom} from './vir-ai-chat-image-zoom.element.js';
 
 const closeIcon = createSizedIcon(LucideXIcon, 16);
 
@@ -100,6 +99,11 @@ export const VirAiChatAttachmentViewer = defineAppElement<{
             overflow: auto;
         }
 
+        ${VirImageZoom} {
+            position: absolute;
+            inset: 0;
+        }
+
         pre {
             margin: 0;
             white-space: pre-wrap;
@@ -144,12 +148,11 @@ export const VirAiChatAttachmentViewer = defineAppElement<{
                 `;
             } else if (state.content.value.imageUrl) {
                 return html`
-                    <${VirAiChatImageZoom.assign({
-                        imageUrl: state.content.value.imageUrl,
-                        alt: attachment.name,
-                    })}
-                        ${listen(VirAiChatImageZoom.events.outsideClicked, close)}
-                    ></${VirAiChatImageZoom}>
+                    <${VirImageZoom.assign({})}
+                        ${listen(VirImageZoom.events.outsideClicked, close)}
+                    >
+                        <img src=${state.content.value.imageUrl} alt=${attachment.name} />
+                    </${VirImageZoom}>
                 `;
             } else if (state.content.value.text == undefined) {
                 return html`

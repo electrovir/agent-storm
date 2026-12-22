@@ -1,5 +1,5 @@
-import {defineAppElement} from '@agent-storm/core/frontend';
-import {getObjectTypedValues, omitObjectKeys} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {getObjectTypedValues, omitObjectKeys, type PartialWithUndefined} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {classMap, css, defineElementEvent, html, listen} from 'element-vir';
 import {
@@ -9,6 +9,7 @@ import {
     type ImageView,
     type Point,
 } from '../../util/image-zoom.js';
+import {defineAppElement} from '../define-app-element.js';
 
 /** Pointer travel, in pixels, past which a press is a drag instead of a click. */
 const dragThreshold = 4;
@@ -16,21 +17,30 @@ const dragThreshold = 4;
 function readViewport(event: Event) {
     const viewport = extractEventTarget(event, HTMLElement);
     const rect = viewport.getBoundingClientRect();
-    const image = viewport.querySelector('img');
+    const content = viewport
+        .querySelector('slot')
+        ?.assignedElements()
+        .find((element) => check.instanceOf(element, HTMLElement));
+    const images = content
+        ? [
+              content,
+              ...content.querySelectorAll('img'),
+          ].filter((element) => check.instanceOf(element, HTMLImageElement))
+        : [];
 
     return {
         viewport,
-        image,
+        content,
         center: {
             x: rect.left + rect.width / 2,
             y: rect.top + rect.height / 2,
         },
-        naturalWidth: image?.naturalWidth || 0,
+        naturalWidth: Math.max(0, ...images.map((image) => image.naturalWidth)),
         bounds: {
             /** `offsetWidth` ignores the zoom transform, so this is the fitted size. */
             imageSize: {
-                width: image?.offsetWidth || 0,
-                height: image?.offsetHeight || 0,
+                width: content?.offsetWidth || 0,
+                height: content?.offsetHeight || 0,
             },
             viewportSize: {
                 width: rect.width,
@@ -66,15 +76,21 @@ function findMidpoint([
 }
 
 /**
- * An image shrunk to fit its parent but never stretched past its natural size, like a chat app's
- * image viewer: click to zoom in, option/alt-click to zoom out, scroll or pinch to zoom, drag to
- * pan. A click outside the image emits `outsideClicked` instead of zooming.
+ * Zooms and pans its one slotted element, an image or a stack of them, like a chat app's image
+ * viewer: click to zoom in, option/alt-click to zoom out, scroll or pinch to zoom, drag to pan. The
+ * image is shrunk to fit but never stretched past its natural size. A click outside it emits
+ * `outsideClicked` instead of zooming.
  */
-export const VirAiChatImageZoom = defineAppElement<{
-    imageUrl: string;
-    alt: string;
-}>()({
-    tagName: 'vir-ai-chat-image-zoom',
+export const VirImageZoom = defineAppElement<
+    PartialWithUndefined<{
+        /**
+         * For an image inside a scrolling page: a plain scroll, or a one-finger swipe over an image
+         * that isn't zoomed in, scrolls the page. Pinching and ctrl/cmd+scroll still zoom.
+         */
+        isInScrollingPage: boolean;
+    }>
+>()({
+    tagName: 'vir-image-zoom',
     events: {
         outsideClicked: defineElementEvent<void>(),
     },
@@ -108,51 +124,68 @@ export const VirAiChatImageZoom = defineAppElement<{
     cleanup({state}) {
         state.removeKeyListeners?.();
     },
-    styles: css`
-        :host {
-            position: absolute;
-            inset: 0;
-            display: flex;
-        }
+    cssVars: {
+        /** The current zoom, for slotted content that must keep its size on screen. */
+        'vir-image-zoom-scale': '1',
+        'vir-image-zoom-translate': '0 0',
+    },
+    styles({cssVars}) {
+        return css`
+            :host {
+                display: flex;
+            }
 
-        .viewport {
-            display: flex;
-            flex-grow: 1;
-            align-items: center;
-            justify-content: center;
-            min-width: 0;
-            min-height: 0;
-            box-sizing: border-box;
-            padding: 16px;
-            overflow: hidden;
-            touch-action: none;
-            user-select: none;
+            .viewport {
+                display: flex;
+                flex-grow: 1;
+                align-items: center;
+                justify-content: center;
+                min-width: 0;
+                min-height: 0;
+                box-sizing: border-box;
+                padding: 16px;
+                overflow: hidden;
+                touch-action: none;
+                user-select: none;
 
-            &.zoom-out img {
+                &.page-scrolls {
+                    touch-action: pan-x pan-y;
+                }
+
+                &.dragging {
+                    cursor: grabbing;
+                }
+            }
+
+            ::slotted(*) {
+                max-width: 100%;
+                max-height: 100%;
+                object-fit: contain;
+                cursor: zoom-in;
+                translate: ${cssVars['vir-image-zoom-translate'].value};
+                scale: ${cssVars['vir-image-zoom-scale'].value};
+            }
+
+            .zoom-out ::slotted(*) {
                 cursor: zoom-out;
             }
 
-            &.dragging,
-            &.dragging img {
+            .dragging ::slotted(*) {
                 cursor: grabbing;
             }
-        }
+        `;
+    },
+    render({inputs, state, updateState, host, dispatch, events, cssVars}) {
+        const isPageScrolledByTouch =
+            !!inputs.isInScrollingPage && state.view.zoom === fittedImageView.zoom;
 
-        img {
-            max-width: 100%;
-            max-height: 100%;
-            object-fit: contain;
-            cursor: zoom-in;
-        }
-    `,
-    render({inputs, state, updateState, host, dispatch, events}) {
         function endPress(event: PointerEvent) {
             if (!host.instanceState.pointers[event.pointerId]) {
                 return;
             }
-            const {center, bounds, naturalWidth, image} = readViewport(event);
+            const {center, bounds, naturalWidth, content} = readViewport(event);
             const isClick = event.type === 'pointerup' && !!host.instanceState.pressStart;
-            const imageRect = image?.getBoundingClientRect();
+            const imageRect = content?.getBoundingClientRect();
             const isOutsideClick =
                 isClick &&
                 (!imageRect ||
@@ -201,7 +234,23 @@ export const VirAiChatImageZoom = defineAppElement<{
                 class=${classMap({
                     viewport: true,
                     'zoom-out': state.isAltPressed,
+                    'page-scrolls': isPageScrolledByTouch,
                     dragging: !!getObjectTypedValues(state.pointers).length && !state.pressStart,
+                })}
+                style=${css`
+                    ${cssVars['vir-image-zoom-translate'].name}: ${state.view.x}px ${state.view
+                        .y}px;
+                    ${cssVars['vir-image-zoom-scale'].name}: ${state.view.zoom};
+                `}
+                ${listen('touchstart', (event) => {
+                    /** Otherwise the browser can take a pinch as a scroll and cancel its pointers. */
+                    if (event.touches.length > 1) {
+                        event.preventDefault();
+                    }
+                })}
+                ${listen('dragstart', (event) => {
+                    /** The browser's own image drag would cancel the pan after its first move. */
+                    event.preventDefault();
                 })}
                 ${listen('pointerdown', (event) => {
                     if (event.pointerType === 'mouse' && event.button !== 0) {
@@ -291,7 +340,7 @@ export const VirAiChatImageZoom = defineAppElement<{
                                       ]),
                                   }),
                               })
-                            : pressStart
+                            : pressStart || (event.pointerType === 'touch' && isPageScrolledByTouch)
                               ? host.instanceState.view
                               : panImageView({
                                     ...bounds,
@@ -311,6 +360,9 @@ export const VirAiChatImageZoom = defineAppElement<{
                 ${listen('pointerup', endPress)}
                 ${listen('pointercancel', endPress)}
                 ${listen('wheel', (event) => {
+                    if (inputs.isInScrollingPage && !event.ctrlKey && !event.metaKey) {
+                        return;
+                    }
                     event.preventDefault();
                     const {center, bounds} = readViewport(event);
                     updateState({
@@ -335,15 +387,7 @@ export const VirAiChatImageZoom = defineAppElement<{
                     });
                 })}
             >
-                <img
-                    src=${inputs.imageUrl}
-                    alt=${inputs.alt}
-                    draggable="false"
-                    style=${css`
-                        transform: translate(${state.view.x}px, ${state.view.y}px)
-                            scale(${state.view.zoom});
-                    `}
-                />
+                <slot></slot>
             </div>
         `;
     },

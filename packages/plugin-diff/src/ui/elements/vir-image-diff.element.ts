@@ -1,7 +1,7 @@
-import {defineAppElement} from '@agent-storm/core/frontend';
+import {defineAppElement, VirImageZoom} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractExtension, getEnumValues, getOrSetFromMap} from '@augment-vir/common';
-import {css, guard, html, listen, nothing} from 'element-vir';
+import {css, guard, html, keyed, listen, nothing} from 'element-vir';
 import {ViraDropdown, ViraSlider, viraThemeByKeys} from 'vira';
 import {type GitDiffFileContents} from '../../diff-api.js';
 import {diffMemory, ImageDiffMode} from '../../util/diff-memory.js';
@@ -162,8 +162,8 @@ export const VirImageDiff = defineAppElement<{
             align-items: center;
             justify-content: center;
             width: 100%;
-            padding: 8px;
             box-sizing: border-box;
+            overflow: hidden;
             border-radius: 4px;
             border: 1px solid ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
             background-image: linear-gradient(
@@ -189,6 +189,12 @@ export const VirImageDiff = defineAppElement<{
         /* Nothing to see through, so the checkerboard would only read as a second empty image. */
         .image-frame[data-empty] {
             background-image: none;
+        }
+
+        /* The frame clips the zoomed image, so an icon needs a frame bigger than itself to zoom in. */
+        ${VirImageZoom}.image-frame {
+            align-items: stretch;
+            min-height: 160px;
         }
 
         /*
@@ -235,8 +241,8 @@ export const VirImageDiff = defineAppElement<{
             position: absolute;
             top: 0;
             bottom: 0;
-            width: 2px;
-            transform: translateX(-1px);
+            width: calc(2px / ${VirImageZoom.cssVars['vir-image-zoom-scale'].value});
+            transform: translateX(-50%);
             background-color: ${viraThemeByKeys.blue.foreground['non-body'].foreground.value};
         }
 
@@ -254,7 +260,7 @@ export const VirImageDiff = defineAppElement<{
         }
 
         .image-empty-note {
-            padding: 8px;
+            padding: 16px;
             font-size: 11px;
             color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
         }
@@ -343,17 +349,26 @@ export const VirImageDiff = defineAppElement<{
                         return html`
                             <div class="image-side">
                                 <span class="image-side-label">${side.label}</span>
-                                <div class="image-frame" ?data-empty=${!side.image}>
-                                    ${side.image
-                                        ? html`
-                                              <img src=${side.image} alt=${side.label} />
-                                          `
-                                        : html`
+                                ${side.image
+                                    ? keyed(
+                                          side.image,
+                                          html`
+                                              <${VirImageZoom.assign({
+                                                  isInScrollingPage: true,
+                                              })}
+                                                  class="image-frame"
+                                              >
+                                                  <img src=${side.image} alt=${side.label} />
+                                              </${VirImageZoom}>
+                                          `,
+                                      )
+                                    : html`
+                                          <div class="image-frame" data-empty>
                                               <span class="image-empty-note">
                                                   ${side.emptyNote}
                                               </span>
-                                          `}
-                                </div>
+                                          </div>
+                                      `}
                             </div>
                         `;
                     })}
@@ -365,28 +380,40 @@ export const VirImageDiff = defineAppElement<{
             <div class="image-diff">
                 ${modeBarTemplate}
                 <div class="overlay-group">
-                    <div class="image-frame">
-                        <div class="overlay-stack">
-                            <div class="layer">
-                                <img src=${oldImage} alt="Before" />
-                            </div>
-                            <div class="layer" style=${afterLayerStyles[mode](state.position)}>
-                                <img src=${newImage} alt="After" />
-                            </div>
-                            ${mode === ImageDiffMode.Swipe
-                                ? html`
-                                      <div class="swipe-line-layer">
-                                          <div
-                                              class="swipe-line"
-                                              style=${css`
-                                                  left: ${state.position}%;
-                                              `}
-                                          ></div>
-                                      </div>
-                                  `
-                                : nothing}
-                        </div>
-                    </div>
+                    ${keyed(
+                        newImage,
+                        html`
+                            <${VirImageZoom.assign({
+                                isInScrollingPage: true,
+                            })}
+                                class="image-frame"
+                            >
+                                <div class="overlay-stack">
+                                    <div class="layer">
+                                        <img src=${oldImage} alt="Before" />
+                                    </div>
+                                    <div
+                                        class="layer"
+                                        style=${afterLayerStyles[mode](state.position)}
+                                    >
+                                        <img src=${newImage} alt="After" />
+                                    </div>
+                                    ${mode === ImageDiffMode.Swipe
+                                        ? html`
+                                              <div class="swipe-line-layer">
+                                                  <div
+                                                      class="swipe-line"
+                                                      style=${css`
+                                                          left: ${state.position}%;
+                                                      `}
+                                                  ></div>
+                                              </div>
+                                          `
+                                        : nothing}
+                                </div>
+                            </${VirImageZoom}>
+                        `,
+                    )}
                     <div class="slider-row">
                         <span class="image-side-label">Before</span>
                         <${ViraSlider.assign({
