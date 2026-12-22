@@ -59,6 +59,15 @@ const approvalCountsByThreadList = new WeakMap<
     NonNullable<BuildState['threads']['value']>,
     number
 >();
+const defaultTabsByBuildState = new WeakMap<
+    Readonly<BuildState>,
+    Readonly<{
+        threadId: string | undefined;
+        sideChats: BuildState['sideChats']['value'] | undefined;
+        isReviewWanted: boolean;
+        tabs: NonNullable<typeof VirPaneGroup.InputsType.defaultTabs>;
+    }>
+>();
 
 /** An AI Chat tab showing the side chat `threadId` in `parentThreadId`'s tabs. */
 function createSideChatTab({
@@ -69,13 +78,82 @@ function createSideChatTab({
     parentThreadId: string;
 }>) {
     return {
-        id: createTabId(aiChatPane.id),
         kind: aiChatPane.id,
         state: {
             threadId,
             parentThreadId,
         },
     };
+}
+
+function readDefaultTabs({
+    state,
+    threadId,
+    isReviewWanted,
+}: Readonly<{
+    state: Readonly<BuildState>;
+    threadId: string | undefined;
+    isReviewWanted: boolean;
+}>) {
+    const sideChats = threadId ? state.sideChats.value : undefined;
+    const cached = defaultTabsByBuildState.get(state);
+    if (
+        cached &&
+        cached.threadId === threadId &&
+        cached.sideChats === sideChats &&
+        cached.isReviewWanted === isReviewWanted
+    ) {
+        return cached.tabs;
+    }
+    /** A PR waiting on the viewer opens on its diff, with the Review tab beside it. */
+    const firstGroupTabs = [
+        ...(isReviewWanted
+            ? [
+                  {
+                      kind: diffPaneId,
+                  },
+              ]
+            : []),
+        {
+            kind: aiChatPane.id,
+            state: {
+                threadId: threadId || '',
+            },
+        },
+        ...(threadId && sideChats
+            ? filterMap(
+                  sideChats,
+                  (sideChat) => {
+                      return sideChat.parentThreadId === threadId
+                          ? createSideChatTab({
+                                threadId: sideChat.id,
+                                parentThreadId: threadId,
+                            })
+                          : undefined;
+                  },
+                  check.isDefined,
+              )
+            : []),
+    ];
+    const tabs = isReviewWanted
+        ? [
+              firstGroupTabs,
+              [
+                  {
+                      kind: reviewPaneId,
+                  },
+              ],
+          ]
+        : [
+              firstGroupTabs,
+          ];
+    defaultTabsByBuildState.set(state, {
+        threadId,
+        sideChats,
+        isReviewWanted,
+        tabs,
+    });
+    return tabs;
 }
 
 /**
@@ -209,7 +287,7 @@ export const buildActivity = defineActivity({
          * them.
          */
         if (context.uiLayout.value.layout) {
-            const openedReviewTabs = buildMemory.reviewTabsPrUrl.read();
+            let openedReviewTabs: ReturnType<typeof buildMemory.reviewTabsPrUrl.read> | undefined;
             state.threads.value?.forEach((sidebarThread) => {
                 if (sidebarThread.id === threadId) {
                     return;
@@ -221,9 +299,12 @@ export const buildActivity = defineActivity({
                     !isReviewTabsWanted({
                         thread: sidebarThread,
                         folder: threadPr,
-                    }) ||
-                    openedReviewTabs[sidebarThread.id] === threadPr.prUrl
+                    })
                 ) {
+                    return;
+                }
+                openedReviewTabs ||= buildMemory.reviewTabsPrUrl.read();
+                if (openedReviewTabs[sidebarThread.id] === threadPr.prUrl) {
                     return;
                 }
                 const threadLayoutKey = toPaneGroupKey({
@@ -436,42 +517,11 @@ export const buildActivity = defineActivity({
                 value: folderPr.prUrl,
             });
         }
-        const chatTabs = [
-            {
-                kind: aiChatPane.id,
-                state: {
-                    threadId: threadId || '',
-                },
-            },
-            ...(threadId
-                ? state.sideChats.value
-                      .filter((sideChat) => sideChat.parentThreadId === threadId)
-                      .map((sideChat) => {
-                          return createSideChatTab({
-                              threadId: sideChat.id,
-                              parentThreadId: threadId,
-                          });
-                      })
-                : []),
-        ];
-        /** A PR waiting on the viewer opens on its diff, with the Review tab beside it. */
-        const defaultTabs = isReviewWanted
-            ? [
-                  [
-                      {
-                          kind: diffPaneId,
-                      },
-                      ...chatTabs,
-                  ],
-                  [
-                      {
-                          kind: reviewPaneId,
-                      },
-                  ],
-              ]
-            : [
-                  chatTabs,
-              ];
+        const defaultTabs = readDefaultTabs({
+            state,
+            threadId,
+            isReviewWanted,
+        });
 
         return keyed(
             `${scope}:${folder}`,
@@ -673,10 +723,13 @@ export const buildActivity = defineActivity({
                             const groupId = findTabGroupId(current, chat.tabId);
                             const group = groupId && current.groups[groupId];
                             return addTab(current, {
-                                tab: createSideChatTab({
-                                    threadId,
-                                    parentThreadId,
-                                }),
+                                tab: {
+                                    id: createTabId(aiChatPane.id),
+                                    ...createSideChatTab({
+                                        threadId,
+                                        parentThreadId,
+                                    }),
+                                },
                                 groupId,
                                 index: group ? group.tabIds.indexOf(chat.tabId) + 1 : undefined,
                             });

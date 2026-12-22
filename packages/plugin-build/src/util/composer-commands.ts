@@ -498,16 +498,9 @@ export function splitComposerCommandMentions({
             },
         ];
     }
-    return Array.from(readComposerMentionParts(text, commands));
-}
-
-function* readComposerMentionParts(
-    text: string,
-    commands: ReadonlyArray<Readonly<ComposerCommand>>,
-) {
+    const parts = [];
     let plainTextStart = 0;
     let commandsByName: ReturnType<typeof commandNameIndexes.get>;
-    /** Walks the lazy `matchAll` and yields parts, so no array of every word match is built. */
     for (const {0: word, 1: sign, index} of text.matchAll(mentionWordPattern)) {
         if (!sign) {
             continue;
@@ -530,23 +523,24 @@ function* readComposerMentionParts(
          * wraps.
          */
         if (index > plainTextStart) {
-            yield {
+            parts.push({
                 text: text.slice(plainTextStart, index),
                 command: undefined,
-            };
+            });
         }
-        yield {
+        parts.push({
             text: word,
             command,
-        };
+        });
         plainTextStart = index + word.length;
     }
     if (plainTextStart < text.length) {
-        yield {
+        parts.push({
             text: text.slice(plainTextStart),
             command: undefined,
-        };
+        });
     }
+    return parts;
 }
 
 /**

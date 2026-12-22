@@ -219,14 +219,17 @@ function toPathMenuRow(entry: Readonly<ComposerPathEntry>): ComposerMenuRow {
 const readCommandMenu = createMenuReader(toCommandMenuRow);
 const readPathMenu = createMenuReader(toPathMenuRow);
 
-function renderShortcutTooltip(label: string, shortcuts: ReadonlyArray<KeyboardShortcut>) {
+function renderActionTooltip(
+    label: string,
+    shortcuts?: ReadonlyArray<KeyboardShortcut> | undefined,
+) {
     return guard(
         [
             label,
             shortcuts,
         ],
         () => {
-            return tooltip(withShortcutHint(label, shortcuts));
+            return tooltip(shortcuts ? withShortcutHint(label, shortcuts) : label);
         },
     );
 }
@@ -860,10 +863,9 @@ export const VirAiChatComposer = defineAppElement<{
                   })
                 : undefined;
         /** A listing of another folder stays out, and the menu shows it loading. */
+        const pathListing = pathTrigger && inputs.pathListing;
         const pathEntries =
-            inputs.pathListing?.folder === pathTrigger?.folder
-                ? inputs.pathListing?.entries
-                : undefined;
+            pathListing?.folder === pathTrigger?.folder ? pathListing?.entries : undefined;
         const pathMenu =
             pathTrigger && pathEntries
                 ? readPathMenu({
@@ -1603,7 +1605,7 @@ export const VirAiChatComposer = defineAppElement<{
                             buttonEmphasis: ViraEmphasis.Subtle,
                         })}
                             class="action"
-                            ${tooltip('Attach files')}
+                            ${renderActionTooltip('Attach files')}
                             aria-label="Attach files"
                             ${listen('click', () => {
                                 host.shadowRoot
@@ -1685,7 +1687,7 @@ export const VirAiChatComposer = defineAppElement<{
                                           : ViraEmphasis.Subtle,
                                   })}
                                       class="action"
-                                      ${tooltip(
+                                      ${renderActionTooltip(
                                           inputs.isPriority
                                               ? 'Remove priority'
                                               : 'Mark as priority',
@@ -1712,7 +1714,7 @@ export const VirAiChatComposer = defineAppElement<{
                                       isDisabled: !canSend,
                                   })}
                                       class="action"
-                                      ${renderShortcutTooltip(
+                                      ${renderActionTooltip(
                                           'Open a new worktree and send',
                                           inputs.shortcuts.sendInWorktree,
                                       )}
@@ -1734,7 +1736,7 @@ export const VirAiChatComposer = defineAppElement<{
                                       isDisabled: inputs.isBusy || inputs.isRunning,
                                   })}
                                       class="action"
-                                      ${tooltip('Fork conversation')}
+                                      ${renderActionTooltip('Fork conversation')}
                                       aria-label="Fork conversation"
                                       ${listen('click', fork)}
                                   ></${ViraButton}>
@@ -1745,7 +1747,7 @@ export const VirAiChatComposer = defineAppElement<{
                                       isDisabled: inputs.isBusy,
                                   })}
                                       class="action"
-                                      ${renderShortcutTooltip(
+                                      ${renderActionTooltip(
                                           'Archive thread',
                                           inputs.shortcuts.archive,
                                       )}
@@ -1762,7 +1764,7 @@ export const VirAiChatComposer = defineAppElement<{
                                       isDisabled: inputs.isBusy,
                                   })}
                                       class="action stop"
-                                      ${renderShortcutTooltip(
+                                      ${renderActionTooltip(
                                           'Interrupt',
                                           inputs.shortcuts.interrupt,
                                       )}
@@ -1792,7 +1794,7 @@ export const VirAiChatComposer = defineAppElement<{
                                         isDisabled: !canSend,
                                     })}
                                         class="action"
-                                        ${renderShortcutTooltip(
+                                        ${renderActionTooltip(
                                             'Submit message',
                                             inputs.shortcuts.send,
                                         )}

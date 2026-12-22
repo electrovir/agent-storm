@@ -1,6 +1,7 @@
 // cspell:words menuitemradio
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {getEnumValues} from '@augment-vir/common';
+import {css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LucideLockIcon,
@@ -50,6 +51,7 @@ const runtimeModeDisplays: Readonly<
 };
 
 const permissionsTitle = 'Permissions';
+const runtimeModes = getEnumValues(RuntimeMode);
 
 /**
  * The composer chip that shows and picks a thread's runtime mode. Its menu is one row of mode
@@ -202,11 +204,10 @@ export const VirAiChatPermissions = defineAppElement<{
     render({inputs, state, updateState, dispatch, events, host}) {
         const shown = runtimeModeDisplays[inputs.runtimeMode];
         const describedMode = state.previewMode || inputs.runtimeMode;
-        const modes = Object.values(RuntimeMode);
 
         function pick(runtimeMode: RuntimeMode) {
-            state.menuControls?.hide();
-            if (runtimeMode !== inputs.runtimeMode) {
+            host.instanceState.menuControls?.hide();
+            if (runtimeMode !== host.instanceInputs.runtimeMode) {
                 dispatch(
                     new events.runtimeModeChange({
                         detail: runtimeMode,
@@ -221,6 +222,36 @@ export const VirAiChatPermissions = defineAppElement<{
                     .querySelector<HTMLButtonElement>(`[data-mode="${runtimeMode}"]`)
                     ?.focus();
             });
+        }
+
+        function renderModeButton(runtimeMode: RuntimeMode) {
+            const display = runtimeModeDisplays[runtimeMode];
+            return html`
+                <button
+                    type="button"
+                    role="menuitemradio"
+                    data-mode=${runtimeMode}
+                    aria-label=${display.label}
+                    aria-checked=${runtimeMode === inputs.runtimeMode}
+                    ${listen('click', () => {
+                        pick(runtimeMode);
+                    })}
+                    ${listen('mouseenter', () => {
+                        updateState({
+                            previewMode: runtimeMode,
+                        });
+                    })}
+                    ${listen('focus', () => {
+                        updateState({
+                            previewMode: runtimeMode,
+                        });
+                    })}
+                >
+                    <${ViraIcon.assign({
+                        icon: display.icon,
+                    })}></${ViraIcon}>
+                </button>
+            `;
         }
 
         return html`
@@ -268,10 +299,12 @@ export const VirAiChatPermissions = defineAppElement<{
                                           : event.key === 'ArrowLeft'
                                             ? -1
                                             : undefined;
-                                  const focused = modes.indexOf(
+                                  const focused = runtimeModes.indexOf(
                                       state.previewMode || inputs.runtimeMode,
                                   );
-                                  const next = direction ? modes[focused + direction] : undefined;
+                                  const next = direction
+                                      ? runtimeModes[focused + direction]
+                                      : undefined;
                                   if (next) {
                                       event.preventDefault();
                                       focusMode(next);
@@ -284,38 +317,12 @@ export const VirAiChatPermissions = defineAppElement<{
                                         <div class="heading">${permissionsTitle}</div>
                                     `}
                               <div class="modes" role="group">
-                                  ${modes.map((runtimeMode) => {
-                                      const display = runtimeModeDisplays[runtimeMode];
-                                      return html`
-                                          <button
-                                              type="button"
-                                              role="menuitemradio"
-                                              data-mode=${runtimeMode}
-                                              aria-label=${display.label}
-                                              aria-checked=${runtimeMode === inputs.runtimeMode}
-                                              ${listen('click', () => {
-                                                  pick(runtimeMode);
-                                              })}
-                                              ${listen('mouseenter', () => {
-                                                  updateState({
-                                                      previewMode: runtimeMode,
-                                                  });
-                                              })}
-                                              ${listen('focus', () => {
-                                                  updateState({
-                                                      previewMode: runtimeMode,
-                                                  });
-                                              })}
-                                          >
-                                              <${ViraIcon.assign({
-                                                  icon: display.icon,
-                                              })}></${ViraIcon}>
-                                          </button>
-                                      `;
+                                  ${guard([inputs.runtimeMode], () => {
+                                      return runtimeModes.map(renderModeButton);
                                   })}
                               </div>
                               <div class="descriptions">
-                                  ${modes.map((runtimeMode) => {
+                                  ${runtimeModes.map((runtimeMode) => {
                                       const display = runtimeModeDisplays[runtimeMode];
                                       return html`
                                           <div

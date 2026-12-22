@@ -195,7 +195,8 @@ export function upsertItems({
         if (order <= followingOrder) {
             followingOrder = order;
         } else {
-            return mergedItems.sort((first, second) => first.order - second.order);
+            mergedItems.sort((first, second) => first.order - second.order);
+            break;
         }
     }
     orderedItemLists.add(mergedItems);
@@ -250,10 +251,16 @@ export function applyItemDelta(
         turnTimingsByItems.set(nextItems, timings);
     }
     const layout = timelineLayoutsByItems.get(items);
-    if (layout && (layout.changedItemIndex == undefined || layout.changedItemIndex === itemIndex)) {
+    if (layout && layout.changedRowIndex != undefined) {
+        const rowStart = assertWrap.isDefined(layout.rowStarts[layout.changedRowIndex]);
+        const rowEnd = layout.rowStarts[layout.changedRowIndex + 1] ?? items.length;
+        if (itemIndex >= rowStart && itemIndex < rowEnd) {
+            timelineLayoutsByItems.set(nextItems, layout);
+        }
+    } else if (layout) {
         timelineLayoutsByItems.set(nextItems, {
             ...layout,
-            changedItemIndex: itemIndex,
+            changedRowIndex: findTimelineRowIndex(layout.rowStarts, itemIndex),
         });
     }
     return {
@@ -308,7 +315,7 @@ const timelineLayoutsByItems = new WeakMap<
     {
         timeline: TimelineEntry[];
         rowStarts: ReadonlyArray<number>;
-        changedItemIndex: number | undefined;
+        changedRowIndex: number | undefined;
     }
 >();
 
@@ -356,11 +363,10 @@ function findTimelineRowIndex(rowStarts: ReadonlyArray<number>, itemIndex: numbe
 export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): TimelineEntry[] {
     const layout = timelineLayoutsByItems.get(items);
     if (layout) {
-        const changedItemIndex = layout.changedItemIndex;
-        if (changedItemIndex == undefined) {
+        const rowIndex = layout.changedRowIndex;
+        if (rowIndex == undefined) {
             return layout.timeline;
         }
-        const rowIndex = findTimelineRowIndex(layout.rowStarts, changedItemIndex);
         const rowStart = assertWrap.isDefined(layout.rowStarts[rowIndex]);
         const oldEntry = assertWrap.isDefined(layout.timeline[rowIndex]);
         const entry: TimelineEntry = {
@@ -386,7 +392,7 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
         timelineLayoutsByItems.set(items, {
             ...layout,
             timeline,
-            changedItemIndex: undefined,
+            changedRowIndex: undefined,
         });
         return timeline;
     }
@@ -444,7 +450,7 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
         timelineLayoutsByItems.set(items, {
             timeline,
             rowStarts,
-            changedItemIndex: undefined,
+            changedRowIndex: undefined,
         });
     }
     return timeline;

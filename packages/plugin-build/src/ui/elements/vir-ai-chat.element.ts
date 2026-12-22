@@ -890,6 +890,11 @@ export const VirAiChat = defineAppElement<{
             ) {
                 return;
             }
+            const scroller = host.shadowRoot.querySelector('.scroller');
+            const isNearTop = scroller && scroller.scrollTop < scroller.clientHeight;
+            if (!isNearTop) {
+                return;
+            }
             updateState({
                 isLoadingEarlierItems: true,
             });
@@ -921,11 +926,11 @@ export const VirAiChat = defineAppElement<{
             }
         }
         function loadEarlierItemsNearTop(threadId: string) {
+            if (!host.instanceState.hasEarlierItems) {
+                return;
+            }
             requestAnimationFrame(async () => {
-                const scroller = host.shadowRoot.querySelector('.scroller');
-                if (scroller && scroller.scrollTop < scroller.clientHeight) {
-                    await loadEarlierItems(threadId);
-                }
+                await loadEarlierItems(threadId);
             });
         }
         void readThread(threadId);

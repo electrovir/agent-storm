@@ -85,6 +85,19 @@ function renderStatusTag(serverState: McpServerState, isChanging: boolean) {
 }
 
 const mcpServersTitle = 'MCP servers';
+const mcpMenuInputs = {
+    menuTitle: mcpServersTitle,
+    useInsideFocus: true,
+};
+const mcpPopoverMenu = VirAiChatChipMenu.assign({
+    ...mcpMenuInputs,
+    isMobile: false,
+});
+const mcpModalMenu = VirAiChatChipMenu.assign({
+    ...mcpMenuInputs,
+    isMobile: true,
+});
+const mountsWithPendingMenuSync = new WeakSet<AbortSignal>();
 
 const emptyServerListSummary = {
     triggerLabel: mcpServersTitle,
@@ -691,6 +704,7 @@ export const VirAiChatMcp = defineAppElement<{
         }: Readonly<{server: Readonly<McpServer>; signIn: typeof state.signIn}>) {
             const isBusy = !!state.busyServerName;
             const isEnabled = server.state !== McpServerState.Disabled;
+            const toggleLabel = isEnabled ? `Turn off ${server.name}` : `Turn on ${server.name}`;
             const isConnected = server.state === McpServerState.Connected;
             const scopeLabel = isConnected && server.scope ? `${server.scope} · ` : server.scope;
             const isSignInForced = server.state !== McpServerState.NeedsAuth;
@@ -704,7 +718,7 @@ export const VirAiChatMcp = defineAppElement<{
                         isDisabled: isBusy,
                         fillWhenUnchecked: true,
                     })}
-                        ${tooltip(isEnabled ? `Turn off ${server.name}` : `Turn on ${server.name}`)}
+                        ${guard([toggleLabel], () => tooltip(toggleLabel))}
                         ${listen(ViraCheckbox.events.valueChange, async (event) => {
                             if (isBusy) {
                                 return;
@@ -816,7 +830,7 @@ export const VirAiChatMcp = defineAppElement<{
                                   buttonSize: ViraSize.Small,
                                   isDisabled: isBusy,
                               })}
-                                  ${tooltip(signInLabel)}
+                                  ${guard([signInLabel], () => tooltip(signInLabel))}
                                   aria-label=${signInLabel}
                                   ${listen('click', async () => {
                                       if (isBusy) {
@@ -853,7 +867,9 @@ export const VirAiChatMcp = defineAppElement<{
                                   buttonSize: ViraSize.Small,
                                   isDisabled: isBusy,
                               })}
-                                  ${tooltip(`Reconnect ${server.name}`)}
+                                  ${guard([server.name], () => {
+                                      return tooltip(`Reconnect ${server.name}`);
+                                  })}
                                   aria-label=${`Reconnect ${server.name}`}
                                   ${listen('click', async () => {
                                       if (isBusy) {
@@ -881,7 +897,9 @@ export const VirAiChatMcp = defineAppElement<{
                                   buttonSize: ViraSize.Small,
                                   isDisabled: isBusy,
                               })}
-                                  ${tooltip(`Remove ${server.name}`)}
+                                  ${guard([server.name], () => {
+                                      return tooltip(`Remove ${server.name}`);
+                                  })}
                                   aria-label=${`Remove ${server.name}`}
                                   ${listen('click', async () => {
                                       if (isBusy) {
@@ -985,85 +1003,108 @@ export const VirAiChatMcp = defineAppElement<{
 
         /** Opens or closes the menu when the chat changes `isOpen`, such as for `/mcp`. */
         const menuControls = state.menuControls;
-        if (menuControls && menuControls.isOpen() !== inputs.isOpen) {
+        if (
+            menuControls &&
+            menuControls.isOpen() !== inputs.isOpen &&
+            !mountsWithPendingMenuSync.has(mountSignal)
+        ) {
+            mountsWithPendingMenuSync.add(mountSignal);
             /** Waits for the trigger to render, since a popover that isn't in the page can't open. */
             queueMicrotask(() => {
+                mountsWithPendingMenuSync.delete(mountSignal);
+                if (mountSignal.aborted) {
+                    return;
+                }
+                const currentControls = state.menuControls;
+                if (!currentControls || currentControls.isOpen() === inputs.isOpen) {
+                    return;
+                }
                 if (inputs.isOpen) {
-                    menuControls.show();
+                    currentControls.show();
                 } else {
-                    menuControls.hide();
+                    currentControls.hide();
                 }
             });
         }
 
-        return html`
-            <${VirAiChatChipMenu.assign({
-                isMobile: inputs.isMobile,
-                menuTitle: mcpServersTitle,
-                useInsideFocus: true,
-            })}
-                ${listen(VirAiChatChipMenu.events.init, (event) => {
-                    updateState({
-                        menuControls: event.detail,
-                    });
-                })}
-                ${listen(VirAiChatChipMenu.events.openChange, (event) => {
-                    dispatch(
-                        new events.openChange({
-                            detail: event.detail,
-                        }),
-                    );
-                })}
-            >
-                <span
-                    class="chip ${inputs.isOpen ? 'open' : ''}"
-                    slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
-                    aria-label=${triggerLabel}
-                    ${guard([triggerLabel], () => tooltip(triggerLabel))}
+        function renderMenu() {
+            return html`
+                <${inputs.isMobile ? mcpModalMenu : mcpPopoverMenu}
+                    ${listen(VirAiChatChipMenu.events.init, (event) => {
+                        updateState({
+                            menuControls: event.detail,
+                        });
+                    })}
+                    ${listen(VirAiChatChipMenu.events.openChange, (event) => {
+                        dispatch(
+                            new events.openChange({
+                                detail: event.detail,
+                            }),
+                        );
+                    })}
                 >
-                    <${plugIconBinding}></${ViraIcon}>
-                </span>
-                ${inputs.isOpen
-                    ? html`
-                          <div
-                              class="popover"
-                              slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-menu']}
-                              role="dialog"
-                              aria-label=${mcpServersTitle}
-                          >
-                              ${inputs.isMobile
-                                  ? nothing
-                                  : html`
-                                        <div class="heading">${mcpServersTitle}</div>
-                                    `}
-                              ${state.error
-                                  ? html`
-                                        <span class="error">${state.error}</span>
-                                    `
-                                  : nothing}
-                              ${servers
-                                  ? servers.length
-                                      ? html`
-                                            <div class="servers">${renderServerRows(servers)}</div>
-                                        `
+                    <span
+                        class="chip ${inputs.isOpen ? 'open' : ''}"
+                        slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
+                        aria-label=${triggerLabel}
+                        ${guard([triggerLabel], () => tooltip(triggerLabel))}
+                    >
+                        <${plugIconBinding}></${ViraIcon}>
+                    </span>
+                    ${inputs.isOpen
+                        ? html`
+                              <div
+                                  class="popover"
+                                  slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-menu']}
+                                  role="dialog"
+                                  aria-label=${mcpServersTitle}
+                              >
+                                  ${inputs.isMobile
+                                      ? nothing
                                       : html`
-                                            <span class="muted">
-                                                No MCP servers are set up here.
-                                            </span>
+                                            <div class="heading">${mcpServersTitle}</div>
+                                        `}
+                                  ${state.error
+                                      ? html`
+                                            <span class="error">${state.error}</span>
                                         `
-                                  : html`
-                                        <span class="muted">Connecting to MCP servers…</span>
-                                    `}
-                              ${renderAddForm()}
-                              <span class="muted">
-                                  Turning off an Agent Storm server turns it off in every chat. A
-                                  Codex server turns off in every Codex chat, and any other in new
-                                  chats in this folder.
-                              </span>
-                          </div>
-                      `
-                    : nothing}
-            </${VirAiChatChipMenu}>
-        `;
+                                      : nothing}
+                                  ${servers
+                                      ? servers.length
+                                          ? html`
+                                                <div class="servers">
+                                                    ${renderServerRows(servers)}
+                                                </div>
+                                            `
+                                          : html`
+                                                <span class="muted">
+                                                    No MCP servers are set up here.
+                                                </span>
+                                            `
+                                      : html`
+                                            <span class="muted">Connecting to MCP servers…</span>
+                                        `}
+                                  ${renderAddForm()}
+                                  <span class="muted">
+                                      Turning off an Agent Storm server turns it off in every chat.
+                                      A Codex server turns off in every Codex chat, and any other in
+                                      new chats in this folder.
+                                  </span>
+                              </div>
+                          `
+                        : nothing}
+                </${VirAiChatChipMenu}>
+            `;
+        }
+
+        return inputs.isOpen
+            ? renderMenu()
+            : guard(
+                  [
+                      inputs.isMobile,
+                      triggerLabel,
+                  ],
+                  renderMenu,
+              );
     },
 });

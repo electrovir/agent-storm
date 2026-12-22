@@ -299,6 +299,71 @@ describe(upsertItems.name, () => {
             ],
         );
     });
+
+    it('reuses timeline order after sorting a replacement for an older item', () => {
+        const reads = {
+            firstOrder: 0,
+        };
+        const first = new Proxy(
+            createItem({
+                id: 'first',
+                order: 1,
+            }),
+            {
+                get(target, key, receiver) {
+                    if (key === 'order') {
+                        reads.firstOrder++;
+                    }
+                    return Reflect.get(target, key, receiver);
+                },
+            },
+        );
+        const second = createItem({
+            id: 'second',
+            order: 2,
+        });
+        const third = createItem({
+            id: 'third',
+            order: 3,
+        });
+        const items = upsertItems({
+            items: [],
+            changedItems: [
+                first,
+                second,
+                third,
+            ],
+        });
+        const updated = {
+            ...second,
+            text: 'Updated output.',
+        };
+        const reordered = upsertItems({
+            items,
+            changedItems: [
+                updated,
+            ],
+        });
+        const fourth = createItem({
+            id: 'fourth',
+            order: 4,
+        });
+        const readsBeforeAppend = reads.firstOrder;
+        const appended = upsertItems({
+            items: reordered,
+            changedItems: [
+                fourth,
+            ],
+        });
+
+        assert.strictEquals(reads.firstOrder, readsBeforeAppend);
+        assert.deepEquals(appended, [
+            first,
+            updated,
+            third,
+            fourth,
+        ]);
+    });
 });
 
 describe(applyItemDelta.name, () => {
@@ -491,6 +556,74 @@ describe(buildTimeline.name, () => {
                 ],
                 reply: 'Answer',
             },
+        );
+    });
+
+    it('reuses row groupings when two items in one work log stream before rendering', () => {
+        let promptKindReads = 0;
+        const items = [
+            {
+                ...createItem({
+                    id: 'prompt',
+                }),
+                get kind() {
+                    promptKindReads++;
+                    return ThreadItemKind.UserMessage;
+                },
+            },
+            createItem({
+                id: 'thinking',
+                kind: ThreadItemKind.Reasoning,
+            }),
+            createItem({
+                id: 'running',
+            }),
+        ];
+        const previous = buildTimeline(items);
+        const afterThinking = applyItemDelta(items, {
+            itemId: 'thinking',
+            delta: 'Reviewing the change.',
+        }).items;
+        const afterRunning = applyItemDelta(afterThinking, {
+            itemId: 'running',
+            delta: 'Running checks.',
+        }).items;
+        const timeline = buildTimeline(afterRunning);
+        assert.strictEquals(promptKindReads, 1);
+        assert.strictEquals(timeline[0], assertWrap.isDefined(previous[0]));
+        assert.deepEquals(
+            timeline[1]?.items.map(({text}) => text),
+            [
+                'Reviewing the change.',
+                'Running checks.',
+            ],
+        );
+    });
+    it('rebuilds every row when two rows stream before rendering', () => {
+        const items = [
+            createItem({
+                id: 'running',
+            }),
+            createItem({
+                id: 'reply',
+                kind: ThreadItemKind.AssistantMessage,
+            }),
+        ];
+        buildTimeline(items);
+        const afterWork = applyItemDelta(items, {
+            itemId: 'running',
+            delta: 'Running checks.',
+        }).items;
+        const afterReply = applyItemDelta(afterWork, {
+            itemId: 'reply',
+            delta: 'Answer',
+        }).items;
+        assert.deepEquals(
+            buildTimeline(afterReply).map((entry) => entry.items[0]?.text),
+            [
+                'Running checks.',
+                'Answer',
+            ],
         );
     });
 });

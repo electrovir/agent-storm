@@ -1,6 +1,5 @@
 import {type SelectFrom} from '@augment-vir/common';
 
-/** Recursive, so its return type can't be inferred. */
 function findDeepestElementAt({
     root,
     x,
@@ -9,22 +8,21 @@ function findDeepestElementAt({
     root: Readonly<SelectFrom<DocumentOrShadowRoot, {elementFromPoint: true}>>;
     x: number;
     y: number;
-}>): Element | undefined {
-    const element = root.elementFromPoint(x, y) || undefined;
-    const inner = element?.shadowRoot?.elementFromPoint(x, y);
-    /** Stops if a shadow root hands back its own host, so this can't recurse forever. */
-    return element?.shadowRoot && inner && inner !== element
-        ? findDeepestElementAt({
-              root: element.shadowRoot,
-              x,
-              y,
-          })
-        : element;
+}>) {
+    let element = root.elementFromPoint(x, y) || undefined;
+    while (element) {
+        const inner = element.shadowRoot?.elementFromPoint(x, y);
+        if (!inner || inner === element) {
+            break;
+        }
+        element = inner;
+    }
+    return element;
 }
 
 /**
  * `element` and its ancestors below `stopAt`, crossing out of shadow roots, or `undefined` when
- * `stopAt` doesn't hold `element`. Recursive, so its return type can't be inferred.
+ * `stopAt` doesn't hold `element`.
  */
 function listAncestorsWithin({
     element,
@@ -32,25 +30,16 @@ function listAncestorsWithin({
 }: Readonly<{
     element: Element;
     stopAt: Element;
-}>): Element[] | undefined {
-    if (element === stopAt) {
-        return [];
+}>) {
+    const ancestors: Element[] = [];
+    let current: Element | undefined = element;
+    while (current && current !== stopAt) {
+        ancestors.push(current);
+        const parent: Element | null = current.parentElement;
+        const rootNode: Node | undefined = parent ? undefined : current.getRootNode();
+        current = parent || (rootNode instanceof ShadowRoot ? rootNode.host : undefined);
     }
-    const rootNode = element.getRootNode();
-    const parent =
-        element.parentElement || (rootNode instanceof ShadowRoot ? rootNode.host : undefined);
-    const rest = parent
-        ? listAncestorsWithin({
-              element: parent,
-              stopAt,
-          })
-        : undefined;
-    return (
-        rest && [
-            element,
-            ...rest,
-        ]
-    );
+    return current === stopAt ? ancestors : undefined;
 }
 
 /**
@@ -74,6 +63,7 @@ export function stickToBottom(scroller: HTMLElement) {
     /** Elements in view, deepest first, with where they sit now. */
     function findAnchors() {
         const bounds = scroller.getBoundingClientRect();
+        const measuredAncestors = new Set<Element>();
         return [
             0.1,
             0.5,
@@ -92,6 +82,10 @@ export function stickToBottom(scroller: HTMLElement) {
                       }) || []
                     : []
             ).flatMap((ancestor) => {
+                if (measuredAncestors.has(ancestor)) {
+                    return [];
+                }
+                measuredAncestors.add(ancestor);
                 const rect = ancestor.getBoundingClientRect();
                 /**
                  * An element as tall as the view, such as the whole timeline, stays put when

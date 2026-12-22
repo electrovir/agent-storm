@@ -132,16 +132,31 @@ function renderNotices({items}: Readonly<TimelineEntry>) {
     return notices;
 }
 
+function findTrimmedTextEnd(text: string) {
+    const whitespace = /\s/;
+    let end = text.length;
+    while (whitespace.test(text.charAt(end - 1))) {
+        end--;
+    }
+    return end;
+}
+
+function readFirstReasoningLine(text: string) {
+    const start = text.search(/\S/);
+    if (start < 0) {
+        return '';
+    }
+    const end = findTrimmedTextEnd(text);
+    const lineBreak = text.indexOf('\n', start);
+    return text.slice(start, lineBreak < 0 ? end : Math.min(lineBreak, end));
+}
+
 function describeLiveWorkItem(item: Readonly<ThreadItem>) {
     if (item.kind === ThreadItemKind.Reasoning) {
         const text = item.text;
         const start = text.search(/\S/);
         if (start >= 0) {
-            const whitespace = /\s/;
-            let end = text.length;
-            while (whitespace.test(text.charAt(end - 1))) {
-                end--;
-            }
+            const end = findTrimmedTextEnd(text);
             return text.slice(Math.max(start, text.lastIndexOf('\n', end - 1) + 1), end);
         }
     }
@@ -1065,7 +1080,7 @@ export const VirAiChatTimeline = defineAppElement<{
             /** The user ran a shell command to see its output. */
             const wantsExpanded = state.expandedItems[item.id] ?? display.isOpenByDefault;
             const reasoningPreview =
-                isReasoning && !wantsExpanded ? item.text.trim().split('\n', 1)[0] : undefined;
+                isReasoning && !wantsExpanded ? readFirstReasoningLine(item.text) : undefined;
             const canExpand =
                 reasoningPreview == undefined ? /\S/.test(item.text) : !!reasoningPreview;
             const isOpen = canExpand && wantsExpanded;
@@ -1176,79 +1191,91 @@ export const VirAiChatTimeline = defineAppElement<{
              * closing it between steps makes the whole timeline jump.
              */
             const isOpen = state.expandedWorkLogs[entry.key] ?? false;
+            const isWorking = !!liveItem || (isLastEntry && isLastEntryWorking);
 
-            const header = html`
-                <button
-                    type="button"
-                    class="button-reset row interactive"
-                    aria-expanded=${String(isOpen)}
-                    ${listen('click', () => {
-                        updateState({
-                            expandedWorkLogs: {
-                                ...state.expandedWorkLogs,
-                                [entry.key]: !isOpen,
-                            },
-                        });
-                    })}
-                >
-                    ${liveItem || (isLastEntry && isLastEntryWorking)
-                        ? html`
-                              <div class="live-row">
-                                  ${renderWorkLogLine({
-                                      icon: renderIcon({
-                                          icon: workItemDisplays[
-                                              liveItem?.kind ||
-                                                  entry.items[0]?.kind ||
-                                                  ThreadItemKind.ToolCall
-                                          ].icon,
-                                      }),
-                                      label: html`
-                                          <span class="live-label">
-                                              ${liveItem
-                                                  ? describeLiveWorkItem(liveItem)
-                                                  : 'Working...'}
-                                          </span>
-                                      `,
-                                      trailing: nothing,
-                                      isWorking: true,
-                                  })}
-                              </div>
-                          `
-                        : readWorkSummaryMarkup(entry.items)}
-                </button>
-            `;
+            return guard(
+                [
+                    entry,
+                    isOpen,
+                    liveItem,
+                    isWorking,
+                    isOpen ? state.expandedItems : undefined,
+                ],
+                () => {
+                    const header = html`
+                        <button
+                            type="button"
+                            class="button-reset row interactive"
+                            aria-expanded=${String(isOpen)}
+                            ${listen('click', () => {
+                                updateState({
+                                    expandedWorkLogs: {
+                                        ...host.instanceState.expandedWorkLogs,
+                                        [entry.key]: !isOpen,
+                                    },
+                                });
+                            })}
+                        >
+                            ${isWorking
+                                ? html`
+                                      <div class="live-row">
+                                          ${renderWorkLogLine({
+                                              icon: renderIcon({
+                                                  icon: workItemDisplays[
+                                                      liveItem?.kind ||
+                                                          entry.items[0]?.kind ||
+                                                          ThreadItemKind.ToolCall
+                                                  ].icon,
+                                              }),
+                                              label: html`
+                                                  <span class="live-label">
+                                                      ${liveItem
+                                                          ? describeLiveWorkItem(liveItem)
+                                                          : 'Working...'}
+                                                  </span>
+                                              `,
+                                              trailing: nothing,
+                                              isWorking: true,
+                                          })}
+                                      </div>
+                                  `
+                                : readWorkSummaryMarkup(entry.items)}
+                        </button>
+                    `;
 
-            return html`
-                ${renderWorkImages(entry.items)}
-                <div
-                    class=${classMap({
-                        'work-group-header': true,
-                        open: isOpen,
-                    })}
-                >
-                    ${header}
-                </div>
-                ${isOpen
-                    ? html`
-                          <div class="tool-calls-wrapper">
-                              <div
-                                  class="tool-calls"
-                                  tabindex="0"
-                                  role="region"
-                                  aria-label="Tool calls"
-                              >
-                                  ${guard(
-                                      [
-                                          entry.items,
-                                          state.expandedItems,
-                                      ],
-                                      () => entry.items.map(renderGuardedWorkItem),
-                                  )}
-                              </div>
-                          </div>
-                      `
-                    : nothing}
-            `;
+                    return html`
+                        ${renderWorkImages(entry.items)}
+                        <div
+                            class=${classMap({
+                                'work-group-header': true,
+                                open: isOpen,
+                            })}
+                        >
+                            ${header}
+                        </div>
+                        ${isOpen
+                            ? html`
+                                  <div class="tool-calls-wrapper">
+                                      <div
+                                          class="tool-calls"
+                                          tabindex="0"
+                                          role="region"
+                                          aria-label="Tool calls"
+                                      >
+                                          ${guard(
+                                              [
+                                                  entry.items,
+                                                  state.expandedItems,
+                                              ],
+                                              () => entry.items.map(renderGuardedWorkItem),
+                                          )}
+                                      </div>
+                                  </div>
+                              `
+                            : nothing}
+                    `;
+                },
+            );
         }
 
         function renderUserMessageBody(textWithAttachments: string) {
@@ -1318,13 +1345,22 @@ export const VirAiChatTimeline = defineAppElement<{
             [TimelineEntryKind.QuestionAnswer]({items}) {
                 return renderQuestionAnswers(items, inputs.hourCycle);
             },
-            [TimelineEntryKind.ShellCommand](entry) {
-                return entry.items.map((item) => {
-                    return html`
-                        ${renderShellCommandHeader(item, inputs.hourCycle)}
-                        ${renderGuardedWorkItem(item)}
-                    `;
-                });
+            [TimelineEntryKind.ShellCommand]({items}) {
+                return guard(
+                    [
+                        items,
+                        inputs.hourCycle,
+                        state.expandedItems,
+                    ],
+                    () => {
+                        return items.map((item) => {
+                            return html`
+                                ${renderShellCommandHeader(item, inputs.hourCycle)}
+                                ${renderGuardedWorkItem(item)}
+                            `;
+                        });
+                    },
+                );
             },
             [TimelineEntryKind.Work]: renderWork,
             [TimelineEntryKind.Notice]: renderNotices,
@@ -1358,7 +1394,7 @@ export const VirAiChatTimeline = defineAppElement<{
              */
             return repeat(
                 timeline,
-                (entry) => entry.items[0]?.id,
+                (entry) => entry.key,
                 (entry, entryIndex) => {
                     const entryTimings = readEntryTimings(entry);
                     return html`

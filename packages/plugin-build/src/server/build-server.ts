@@ -2200,8 +2200,8 @@ export default definePluginServer({
             use: (control: McpControl, isNewSession: boolean) => Promise<Result>;
         }>) {
             /** Shadows the caller's `use`, so no path can leave out the hub's servers. */
-            async function use(control: McpControl | undefined, isNewSession: boolean) {
-                return await useHubControl(mcpHub.wrapMcpControl(control), isNewSession);
+            function use(control: McpControl | undefined, isNewSession: boolean) {
+                return useHubControl(mcpHub.wrapMcpControl(control), isNewSession);
             }
             const running =
                 'threadId' in target
@@ -2246,18 +2246,18 @@ export default definePluginServer({
         }
 
         /** Makes `change` to the MCP servers of the target's session, and lists them after. */
-        async function changeMcpServers({
+        function changeMcpServers({
             target,
             change,
         }: Readonly<{
             target: Readonly<McpTarget>;
             change: ((control: McpControl) => Promise<void>) | undefined;
         }>) {
-            return await useMcpControl({
+            return useMcpControl({
                 target,
                 isSignIn: false,
-                async use(control, isNewSession) {
-                    return await applyMcpChange({
+                use(control, isNewSession) {
+                    return applyMcpChange({
                         control,
                         change,
                         isConnectAwaited: isNewSession,
@@ -3539,8 +3539,8 @@ export default definePluginServer({
                     }),
                 };
             },
-            async listMcpServers({target, isNewServerLoadEnabled}) {
-                return await changeMcpServers({
+            listMcpServers({target, isNewServerLoadEnabled}) {
+                return changeMcpServers({
                     target,
                     change: isNewServerLoadEnabled
                         ? async (control) => {
