@@ -4,10 +4,20 @@ import {check} from '@augment-vir/assert';
 import {extractErrorMessage, PromiseQueue} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {checkValidShape} from 'object-shape-tester';
-import {ViraDropdown, ViraForm, ViraJsonForm, type ViraJsonSchema} from 'vira';
-import {type BotSettings, type BotsState} from '../../bots-api.js';
+import {
+    ViraButton,
+    ViraDropdown,
+    ViraEmphasis,
+    ViraForm,
+    ViraFormFieldType,
+    ViraJsonForm,
+    ViraSize,
+    type ViraJsonSchema,
+} from 'vira';
+import {BotInstallAction, type BotSettings, type BotsState} from '../../bots-api.js';
 import {setBotArgValue} from '../../util/bot-args.js';
 import {botsClient} from '../../util/bots-client.js';
+import {createBusyAction} from '../../util/busy-action.js';
 import {
     BotSettingsField,
     createBotArgFields,
@@ -41,6 +51,7 @@ export const VirBotsSettings = defineAppElement<{
             editedEnv: undefined as Readonly<Record<string, string>> | undefined,
             /** The arg values as the user changed them. */
             editedArgValues: undefined as BotSettings['argValues'],
+            isBusy: false,
             error: undefined as string | undefined,
             removers: [] as ReadonlyArray<() => void>,
         };
@@ -91,7 +102,7 @@ export const VirBotsSettings = defineAppElement<{
             gap: 4px;
         }
     `,
-    render({inputs, state, updateState, dispatch, events}) {
+    render({inputs, state, updateState, dispatch, events, host}) {
         const bots = (state.botsState?.repos || []).flatMap((repo) => {
             return repo.bots.map((bot) => {
                 return {
@@ -100,7 +111,12 @@ export const VirBotsSettings = defineAppElement<{
                 };
             });
         });
-        const bot = (bots.find((entry) => entry.bot.botId === inputs.botId) || bots[0])?.bot;
+        const {bot, repo} = bots.find((entry) => entry.bot.botId === inputs.botId) || bots[0] || {};
+        const isUpdateDisabled = state.isBusy || !!repo?.updateStep;
+        const act = createBusyAction({
+            host,
+            updateState,
+        });
         const edits =
             bot && state.editedBotId === bot.botId
                 ? {
@@ -194,9 +210,55 @@ export const VirBotsSettings = defineAppElement<{
                       <div class="error">${state.error}</div>
                   `
                 : nothing}
-            ${bot && fields
+            ${bot && repo && fields
                 ? html`
                       <div class="card">
+                          <div class="view">
+                              <div class="actions">
+                                  <${ViraForm.assign({
+                                      fields: {
+                                          isAutoUpdateEnabled: {
+                                              type: ViraFormFieldType.Checkbox,
+                                              label: 'Update daily for all bots in this repo',
+                                              value: repo.isAutoUpdateEnabled,
+                                          },
+                                      },
+                                      horizontalCheckboxes: true,
+                                      isDisabled: isUpdateDisabled,
+                                  })}
+                                      ${listen(ViraForm.events.valueChange, async (event) => {
+                                          await act(async () => {
+                                              await botsClient.call('setAutoUpdate', {
+                                                  folder: repo.repoPath,
+                                                  isEnabled: event.detail.value === true,
+                                              });
+                                          });
+                                      })}
+                                  ></${ViraForm}>
+                                  <${ViraButton.assign({
+                                      text: repo.updateStep ? 'Updating…' : 'Update now',
+                                      buttonSize: ViraSize.Small,
+                                      buttonEmphasis: ViraEmphasis.Subtle,
+                                      isDisabled: isUpdateDisabled,
+                                  })}
+                                      ${listen('click', async () => {
+                                          if (isUpdateDisabled) {
+                                              return;
+                                          }
+                                          await act(async () => {
+                                              await botsClient.call('changeInstallation', {
+                                                  folder: repo.repoPath,
+                                                  action: BotInstallAction.Update,
+                                              });
+                                          });
+                                      })}
+                                  ></${ViraButton}>
+                              </div>
+                              <div class="faint">
+                                  Updates pull the default branch and rerun worktree setup in
+                                  ${repo.checkout}.
+                              </div>
+                          </div>
                           <div class="view">
                               <${ViraForm.assign({
                                   fields,

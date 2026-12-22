@@ -14,7 +14,7 @@ import {
     ViraSize,
     viraThemeByKeys,
 } from 'vira';
-import {BotInstallAction, type BotRepo} from '../../bots-api.js';
+import {BotInstallAction, BotUpdateStep, type BotRepo} from '../../bots-api.js';
 import {botsClient} from '../../util/bots-client.js';
 import {createBusyAction} from '../../util/busy-action.js';
 import {botViewStyles} from './bots-styles.js';
@@ -24,6 +24,14 @@ const installActionColors: Readonly<Record<BotInstallAction, ViraColorVariant>> 
     [BotInstallAction.Dismiss]: ViraColorVariant.Danger,
     [BotInstallAction.Uninstall]: ViraColorVariant.Danger,
     [BotInstallAction.Update]: ViraColorVariant.Danger,
+};
+
+const updateStepLabels: Readonly<Record<BotUpdateStep, string>> = {
+    [BotUpdateStep.Waiting]: 'Waiting…',
+    [BotUpdateStep.Cloning]: 'Cloning the default branch…',
+    [BotUpdateStep.Pulling]: 'Pulling the latest changes…',
+    [BotUpdateStep.RunningSetup]: 'Running the setup command…',
+    [BotUpdateStep.ListingBots]: 'Listing bots…',
 };
 
 const loadingIcon = ViraIcon.assign({
@@ -64,6 +72,11 @@ export const VirBotsInstall = defineAppElement<{
         .status {
             padding: 4px 8px 4px var(--bot-indent, 20px);
         }
+        .updating {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
     `,
     render({inputs, state, updateState, host}) {
         if (!isAdminLoggedIn()) {
@@ -87,10 +100,10 @@ export const VirBotsInstall = defineAppElement<{
                     text,
                     buttonSize: ViraSize.Small,
                     color: installActionColors[action],
-                    isDisabled: state.isBusy || inputs.repo.isUpdating,
+                    isDisabled: state.isBusy || !!inputs.repo.updateStep,
                 })}
                     ${listen('click', async () => {
-                        if (inputs.repo.isUpdating || host.instanceState.isBusy) {
+                        if (inputs.repo.updateStep || host.instanceState.isBusy) {
                             return;
                         }
                         await act(async () => {
@@ -128,14 +141,15 @@ export const VirBotsInstall = defineAppElement<{
                       </div>
                   `
                 : nothing}
-            ${inputs.repo.isUpdating
+            ${inputs.repo.updateStep
                 ? html`
-                      <div class="status" role="status" aria-label="Setting up bots">
+                      <div class="status updating" role="status">
                           <${loadingIcon} class="spinner"></${ViraIcon}>
+                          ${updateStepLabels[inputs.repo.updateStep]}
                       </div>
                   `
                 : nothing}
-            ${!inputs.repo.isUpdating && (inputs.repo.listError || state.error)
+            ${!inputs.repo.updateStep && (inputs.repo.listError || state.error)
                 ? html`
                       <div class="status error">${inputs.repo.listError || state.error}</div>
                   `
@@ -162,7 +176,7 @@ export const VirBotsInstall = defineAppElement<{
                 return html`
                     <div class="pending">
                         <span>${name || 'List bots'}</span>
-                        ${error && !inputs.repo.isUpdating && !state.error
+                        ${error && !inputs.repo.updateStep && !state.error
                             ? html`
                                   <div class="error" role="alert">${error}</div>
                               `

@@ -49,6 +49,7 @@ import {
     botsApi,
     botsPluginId,
     BotState,
+    BotUpdateStep,
     toBotScope,
     type BotQuestion,
     type BotRun,
@@ -370,7 +371,7 @@ export default definePluginServer({
             return state.botEnvs.bots.find((stored) => stored.botId === botId)?.env || {};
         }
 
-        const updating = new Set<string>();
+        const updating = new Map<string, BotUpdateStep>();
         const discovery = new PromiseQueue();
 
         function installationFor(repoPath: string): BotInstallation {
@@ -799,8 +800,11 @@ export default definePluginServer({
             ) {
                 throw new Error('Wait for the current run or update to finish.');
             }
-            updating.add(repo.repoPath);
-            emitStateChanged();
+            function setUpdateStep(step: BotUpdateStep) {
+                updating.set(repo.repoPath, step);
+                emitStateChanged();
+            }
+            setUpdateStep(BotUpdateStep.Waiting);
             try {
                 await queueDiscovery(false, async () => {
                     const installation = installationFor(repo.repoPath);
@@ -821,6 +825,7 @@ export default definePluginServer({
                             loadSettings: host.loadSettings,
                             readConfigFileFresh: host.readConfigFileFresh,
                             isInstall,
+                            onStep: setUpdateStep,
                         });
                     } catch (error) {
                         if (
@@ -844,6 +849,7 @@ export default definePluginServer({
                         lastAttemptAt,
                         setupError: undefined,
                     });
+                    setUpdateStep(BotUpdateStep.ListingBots);
                 });
             } finally {
                 updating.delete(repo.repoPath);
@@ -1784,7 +1790,7 @@ export default definePluginServer({
                             checkout: repo.checkout,
                             isInstalled: !!installation.lastAttemptAt,
                             isAutoUpdateEnabled: installation.isAutoUpdateEnabled,
-                            isUpdating: updating.has(repo.repoPath),
+                            updateStep: updating.get(repo.repoPath),
                             dismissed: installation.dismissed,
                             needsInstall: !installation.lastAttemptAt && !pendingBots.length,
                             pendingBots,

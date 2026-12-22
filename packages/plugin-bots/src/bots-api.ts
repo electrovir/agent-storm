@@ -53,6 +53,16 @@ export enum BotRunStatus {
     Interrupted = 'interrupted',
 }
 
+/** What a repo's bot checkout update is doing, in the order it happens. */
+export enum BotUpdateStep {
+    /** Waits for a bot listing already in progress. */
+    Waiting = 'waiting',
+    Cloning = 'cloning',
+    Pulling = 'pulling',
+    RunningSetup = 'running-setup',
+    ListingBots = 'listing-bots',
+}
+
 export enum BotInstallAction {
     Install = 'install',
     Dismiss = 'dismiss',
@@ -171,7 +181,8 @@ export const botRepoShape = defineShape({
     checkout: '',
     isInstalled: false,
     isAutoUpdateEnabled: false,
-    isUpdating: false,
+    /** Set only while the repo's bot checkout is updating. */
+    updateStep: nullableShape(enumShape(BotUpdateStep)),
     dismissed: [''],
     pendingBots: [
         {

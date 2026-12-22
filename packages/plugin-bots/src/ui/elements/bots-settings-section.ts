@@ -18,6 +18,7 @@ export const botsSettingsSection = defineSettingsSection<
     label: 'Bots',
     coreSection: SettingsSection.Bots,
     searchTerms: [
+        'update daily',
         'interval',
         'limit',
         'spend',

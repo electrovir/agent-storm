@@ -7,6 +7,7 @@ import {convertDuration} from 'date-vir';
 import {stat} from 'node:fs/promises';
 import {basename, join, resolve} from 'node:path';
 import {assertValidShape} from 'object-shape-tester';
+import {BotUpdateStep} from '../bots-api.js';
 import {readRepoConfig} from './bot-discovery.js';
 import {type BotInstallation} from './bots-storage.js';
 
@@ -131,6 +132,7 @@ export async function prepareBotCheckout({
     loadSettings,
     readConfigFileFresh,
     isInstall,
+    onStep,
 }: Readonly<{
     repoPath: string;
     sourcePath: string;
@@ -138,6 +140,7 @@ export async function prepareBotCheckout({
     loadSettings: PluginServerHost['loadSettings'];
     readConfigFileFresh: PluginServerHost['readConfigFileFresh'];
     isInstall: boolean;
+    onStep: (step: BotUpdateStep) => void;
 }>) {
     await assertFolderTrusted(repoPath);
     const options = {
@@ -153,6 +156,7 @@ export async function prepareBotCheckout({
         if (!isInstall) {
             await assertFolderTrusted(checkout);
         }
+        onStep(BotUpdateStep.Pulling);
         try {
             await runCommand(
                 'git',
@@ -175,6 +179,7 @@ export async function prepareBotCheckout({
             throw new Error('The bot checkout is missing. Install it again.');
         }
         await assertFolderTrusted(sourcePath);
+        onStep(BotUpdateStep.Cloning);
         try {
             await runCommand(
                 'git',
@@ -219,6 +224,7 @@ export async function prepareBotCheckout({
         (await readSetupCommand()) ||
         settings.postWorktreeCmd;
     if (command) {
+        onStep(BotUpdateStep.RunningSetup);
         try {
             await runCommand(
                 process.env.SHELL || '/bin/sh',

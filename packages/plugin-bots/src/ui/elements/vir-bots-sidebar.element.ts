@@ -197,7 +197,7 @@ export const VirBotsSidebar = defineAppElement<{
                     bots.length ||
                     repo.pendingBots.length ||
                     repo.needsInstall ||
-                    repo.isUpdating
+                    repo.updateStep
                 );
             });
         const firstResult = shownRepos.find(({hasConfigRow, bots}) => hasConfigRow || bots.length);
