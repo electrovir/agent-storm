@@ -8,6 +8,7 @@ import {defineAppElement, type ScreenSize} from '@agent-storm/core/frontend';
 import {
     ManualReviewAction,
     canPostVerdict,
+    isReviewBusy,
     type PaneReviewObservable,
 } from '@agent-storm/plugin-review';
 import {
@@ -122,21 +123,22 @@ export const VirPaneDiff = defineAppElement<{
             `;
         });
         const staleFileCount = inputs.paneReview.value.staleReviewFiles.length;
-        const isResetDisabled = inputs.paneReview.value.isActionRunning;
+        const isUpdateDisabled = isReviewBusy(inputs.paneReview.value);
         const staleBanner = staleFileCount
             ? html`
                   <span>
-                      This manual review is stale: it shows ${staleFileCount} files this PR doesn't
-                      change. Reset rebuilds it from the PR.
+                      This manual review is stale: it shows ${staleFileCount}
+                      ${staleFileCount === 1 ? 'file' : 'files'} this PR doesn't change. Update
+                      brings it up to date with the PR.
                   </span>
                   <${ViraButton.assign({
-                      text: 'Reset',
+                      text: 'Update',
                       buttonSize: ViraSize.Small,
-                      isDisabled: isResetDisabled,
+                      isDisabled: isUpdateDisabled,
                   })}
                       ${listen('click', async () => {
-                          if (!isResetDisabled) {
-                              await inputs.paneReview.runManualReview(ManualReviewAction.Reset);
+                          if (!isUpdateDisabled) {
+                              await inputs.paneReview.runManualReview(ManualReviewAction.Start);
                           }
                       })}
                   ></${ViraButton}>

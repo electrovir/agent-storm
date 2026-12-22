@@ -40,7 +40,7 @@ import {
     type ManualReviewWorkerMessage,
 } from './manual-review-worker-call.js';
 import {writeReviewExplanations} from './review-explanations.js';
-import {findStaleReviewFiles} from './stale-review-files.js';
+import {dropStaleReviewFiles} from './stale-review-files.js';
 
 /**
  * A failed start puts back whatever the review was before it, or counts as aborted when it had
@@ -380,21 +380,10 @@ export async function runManualReview({
                     });
                     const copyFolder = copyPath || reviewFolder;
                     const headSha = (await findReviewEntry(params))?.headSha;
-                    const staleFiles = headSha
-                        ? await findStaleReviewFiles({
-                              folder: copyFolder,
-                              headSha,
-                          })
-                        : [];
-                    if (staleFiles.length) {
-                        log.warning(
-                            `Resetting the manual review of ${params.owner}/${params.repoName}#${params.number}: its refresh left ${staleFiles.length} files the PR doesn't change.`,
-                        );
-                        await runInWorker({
-                            repoDir: copyFolder,
-                            call: {
-                                method: ManualReviewWorkerMethod.Reset,
-                            },
+                    if (headSha) {
+                        await dropStaleReviewFiles({
+                            folder: copyFolder,
+                            headSha,
                         });
                     }
                     await runReviewInitCmd({

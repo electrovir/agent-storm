@@ -6,7 +6,7 @@ import {mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
-import {findStaleReviewFiles} from './stale-review-files.js';
+import {dropStaleReviewFiles, findStaleReviewFiles} from './stale-review-files.js';
 
 const exec = promisify(execFile);
 
@@ -121,6 +121,44 @@ describe(findStaleReviewFiles.name, () => {
             );
         });
     });
+    it('keeps a file the PR only changes in a merge commit', async () => {
+        await withReviewRepo(async (folder) => {
+            await git(folder, [
+                'checkout',
+                '--quiet',
+                'main',
+            ]);
+            await commitFiles(folder, {
+                'd.txt': 'd',
+            });
+            await git(folder, [
+                'checkout',
+                '--quiet',
+                'feature',
+            ]);
+            await git(folder, [
+                'merge',
+                '--quiet',
+                '--no-commit',
+                'main',
+            ]);
+            const headSha = await commitFiles(folder, {
+                'b.txt': 'b2',
+            });
+            await git(folder, [
+                'checkout',
+                '--quiet',
+                'review__feature',
+            ]);
+            assert.deepEquals(
+                await findStaleReviewFiles({
+                    folder,
+                    headSha,
+                }),
+                [],
+            );
+        });
+    });
     it('is empty when the PR head commit is missing', async () => {
         await withReviewRepo(async (folder) => {
             assert.deepEquals(
@@ -129,6 +167,55 @@ describe(findStaleReviewFiles.name, () => {
                     headSha: '0000000000000000000000000000000000000000',
                 }),
                 [],
+            );
+        });
+    });
+});
+
+describe(dropStaleReviewFiles.name, () => {
+    it('drops only the stale files and keeps the reviewed commits', async () => {
+        await withReviewRepo(async (folder, headSha) => {
+            await git(folder, [
+                'config',
+                'user.name',
+                'Test',
+            ]);
+            await git(folder, [
+                'config',
+                'user.email',
+                'test@example.com',
+            ]);
+            /** A reviewed new file that the PR has since renamed away. */
+            const reviewedTip = await commitFiles(folder, {
+                '[old].txt': '',
+            });
+            await dropStaleReviewFiles({
+                folder,
+                headSha,
+            });
+            assert.deepEquals(
+                {
+                    staleFiles: await findStaleReviewFiles({
+                        folder,
+                        headSha,
+                    }),
+                    droppedFiles: await git(folder, [
+                        'diff',
+                        '--name-only',
+                        '--no-renames',
+                        reviewedTip,
+                        'HEAD',
+                    ]),
+                    reviewedTip: await git(folder, [
+                        'rev-parse',
+                        'HEAD~1',
+                    ]),
+                },
+                {
+                    staleFiles: [],
+                    droppedFiles: '[old].txt\nb.txt',
+                    reviewedTip,
+                },
             );
         });
     });

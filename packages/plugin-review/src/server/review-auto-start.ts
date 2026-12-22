@@ -267,7 +267,7 @@ async function findOutdatedReviewFolder(pullRequest: Readonly<ReviewQueuePr>) {
 /**
  * Starts an outdated in-progress review over, once per head commit. Plain `start`, not `reset`: it
  * moves every file read since the last posted review back to unstaged but keeps that review's
- * commits, and stored comments survive it. A start that leaves stale files resets the review.
+ * commits, and stored comments survive it.
  */
 async function restartOutdatedReview(pullRequest: Readonly<ReviewQueuePr>) {
     const restartKey = `${pullRequest.url}@${pullRequest.headSha}`;
