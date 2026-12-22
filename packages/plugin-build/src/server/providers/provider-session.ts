@@ -137,7 +137,7 @@ export type ProviderSink = Readonly<{
         params: Readonly<{
             /** When the limit resets, in epoch milliseconds. Unset when the provider didn't say. */
             resetsAt: number | undefined;
-            /** A completed reply switches on the next message. A failed reply resumes immediately. */
+            /** A completed reply switches at the next turn. A failed reply resumes immediately. */
             didFinishReply: boolean;
         }>,
     ): void;

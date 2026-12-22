@@ -2354,7 +2354,7 @@ export default definePluginServer({
         }
 
         /**
-         * The plan limit each thread last got a "next message switches" notice for, by thread id.
+         * The plan limit each thread last got a notice for after a finished reply, by thread id.
          * Mutated in place.
          */
         const switchNoticeLimits = new Map<string, string>();
@@ -2362,7 +2362,8 @@ export default definePluginServer({
          * Marks the plan login the thread's process logs in with spent until `resetsAt`. When the
          * thread's fallback chain has a plan that isn't spent, a reply that failed at the limit
          * restarts on that plan and continues, and one that finished switches at the thread's next
-         * message.
+         * turn. The plan it switches to can also be the thread's own pick, whose limit has reset
+         * since the process started on a fallback.
          */
         async function fallBackFromSpentPlan({
             threadId,
@@ -2407,7 +2408,7 @@ export default definePluginServer({
                 return;
             }
             const limitText = [
-                `${spent.name} hit its limit`,
+                `${spent.name}, which hit its limit`,
                 resetsAt
                     ? ` until ${toLocaleString(createFullDateInUserTimezone(resetsAt), {
                           weekday: 'short',
@@ -2426,7 +2427,7 @@ export default definePluginServer({
                     switchNoticeLimits.set(threadId, limitKey);
                     await addNotice({
                         threadId,
-                        text: `${limitText}, so this thread's next message switches to ${fallback.name}.`,
+                        text: `This thread is logged in with ${limitText}. The next message you send while it's idle switches it to ${fallback.name}.`,
                     });
                 }
                 return;
@@ -2434,7 +2435,7 @@ export default definePluginServer({
             await releaseSession(threadId);
             await addNotice({
                 threadId,
-                text: `${limitText}, so this thread switched to ${fallback.name}.`,
+                text: `This thread was logged in with ${limitText}. It switched to ${fallback.name}.`,
             });
             await sendMessage({
                 threadId,
