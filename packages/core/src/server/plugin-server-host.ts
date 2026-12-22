@@ -277,9 +277,9 @@ export type PluginServerHost = Readonly<{
      */
     canCreateWorktree(folder: string): Promise<boolean>;
     /**
-     * Creates a worktree named `name`, branched from the checkout at `folder`, beside the repo's
-     * other worktrees, then runs the post-worktree command in it the way the app's own "new
-     * worktree" does.
+     * Creates a worktree named `name` beside the repo's other worktrees, branched from the checkout
+     * at `folder`, or from origin's default branch when `folder` is a worktree root, then runs the
+     * post-worktree command in it the way the app's own "new worktree" does.
      */
     createWorktree(
         params: Readonly<{

@@ -360,10 +360,21 @@ async function findChildCheckouts(folder: string) {
     return checkoutReads.length ? (await Promise.all(checkoutReads)).filter(check.isTruthy) : [];
 }
 
+async function findBareRepo(folder: string) {
+    const path = join(folder, `${basename(folder)}.git`);
+    if (
+        !(await lstat(path).catch(() => undefined))?.isDirectory() ||
+        !(await isBareGitRepo(path))
+    ) {
+        return undefined;
+    }
+    return (await lstat(join(folder, '.git')).catch(() => undefined)) ? undefined : path;
+}
+
 async function findWorktreeRootCheckouts(folder: string) {
     const checkouts = await findChildCheckouts(folder);
     if (!checkouts.length) {
-        return undefined;
+        return (await findBareRepo(folder)) ? checkouts : undefined;
     } else if (checkouts.some(({dotGitStat}) => dotGitStat.isFile())) {
         return checkouts;
     }
@@ -426,9 +437,50 @@ async function isBareGitRepo(folder: string): Promise<boolean> {
 }
 
 /**
+ * Fetches the branch `origin/HEAD` points to.
+ *
+ * @returns Its remote-tracking name, such as `origin/dev`, even when the fetch fails (offline,
+ *   say). Undefined in a repo without `origin/HEAD`, such as one without a remote.
+ */
+async function fetchOriginDefaultBranch(checkout: string) {
+    const originHead = (
+        await tryGit(checkout, [
+            'symbolic-ref',
+            '--short',
+            'refs/remotes/origin/HEAD',
+        ])
+    )?.trim();
+    if (!originHead) {
+        return undefined;
+    }
+    try {
+        await runCommand(
+            'git',
+            [
+                'fetch',
+                '--quiet',
+                'origin',
+                originHead.replace(/^origin\//, ''),
+            ],
+            {
+                cwd: checkout,
+                timeout: gitTimeout,
+            },
+        );
+    } catch (error) {
+        log.warning(
+            `Fetching ${originHead} failed, so a new worktree starts from its last fetched commit: ${extractCommandStderr(error)}`,
+        );
+    }
+    return originHead;
+}
+
+/**
  * Create `name` as a sibling of the repo's existing worktrees, branched from `baseCheckout` when
- * given, else from any of them. A worktree left behind by an earlier attempt (the server restarted
- * mid-checkout, say) is adopted instead of failing on "already exists".
+ * given, else from the latest commit of origin's default branch, else (without `origin/HEAD`) from
+ * any existing worktree. An existing branch called `name` is checked out as it is. A worktree left
+ * behind by an earlier attempt (the server restarted mid-checkout, say) is adopted instead of
+ * failing on "already exists".
  */
 export async function addWorktree({
     repoPath,
@@ -442,7 +494,8 @@ export async function addWorktree({
     /** Skip the target itself, which an earlier attempt may have already created. */
     const sourceCheckout =
         baseCheckout ||
-        (await listWorktreeChildren(repoPath)).find((child) => basename(child) !== name);
+        (await listWorktreeChildren(repoPath)).find((child) => basename(child) !== name) ||
+        (await findBareRepo(repoPath));
     if (!sourceCheckout) {
         throw new Error(`No existing worktree found in ${repoPath} to base a new worktree on.`);
     }
@@ -456,12 +509,30 @@ export async function addWorktree({
             `${worktreePath} is still being checked out by an earlier attempt. Try again once it finishes.`,
         );
     } else if (!existing) {
+        const hasBranch =
+            (await tryGit(sourceCheckout, [
+                'rev-parse',
+                '--verify',
+                '--quiet',
+                `refs/heads/${name}`,
+            ])) != undefined;
+        const originBase =
+            baseCheckout || hasBranch ? undefined : await fetchOriginDefaultBranch(sourceCheckout);
         await runCommand(
             'git',
             [
                 'worktree',
                 'add',
-                `../${name}`,
+                ...(originBase
+                    ? [
+                          /** Git otherwise makes the default branch the new branch's upstream. */
+                          '--no-track',
+                          '-b',
+                          name,
+                          `../${name}`,
+                          originBase,
+                      ]
+                    : [`../${name}`]),
             ],
             {
                 cwd: sourceCheckout,

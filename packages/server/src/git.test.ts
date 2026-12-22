@@ -7,11 +7,12 @@ import {describe, it} from '@augment-vir/test';
 import {runCommand, startPerfTrace} from 'agent-storm-util';
 import {calculateRelativeDate, getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import {execFile} from 'node:child_process';
-import {mkdir, mkdtemp, rm, stat, symlink, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {
+    addWorktree,
     buildPrsByBranch,
     forgetGitInfo,
     getCurrentBranch,
@@ -659,7 +660,7 @@ describe(listWorktreeChildren.name, () => {
     });
 });
 
-describe(removeWorktree.name, () => {
+describe('worktrees', () => {
     async function initRepo({
         parent,
         mainPath,
@@ -707,6 +708,191 @@ describe(removeWorktree.name, () => {
             ],
         });
     }
+
+    it('creates the first checkout beside a matching bare repo', async () => {
+        const parent = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
+        const repoPath = join(parent, 'project');
+        try {
+            await initRepo({
+                parent,
+                mainPath: join(parent, 'main'),
+            });
+            await git({
+                cwd: parent,
+                args: [
+                    'clone',
+                    '--bare',
+                    'main',
+                    join(repoPath, 'project.git'),
+                ],
+            });
+
+            assert.isTrue(await isWorktreeRoot(repoPath));
+            assert.deepEquals(await listWorktreeRootChildren(repoPath), []);
+            const {worktreePath} = await addWorktree({
+                repoPath,
+                name: 'feature',
+            });
+            assert.deepEquals(await listWorktreeRootChildren(repoPath), [
+                join(repoPath, 'feature'),
+            ]);
+            assert.isTrue((await stat(join(worktreePath, 'tracked.txt'))).isFile());
+        } finally {
+            await rm(parent, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    async function commitFile({cwd, fileName}: Readonly<{cwd: string; fileName: string}>) {
+        await writeFile(join(cwd, fileName), 'content\n');
+        await git({
+            cwd,
+            args: [
+                'add',
+                fileName,
+            ],
+        });
+        await git({
+            cwd,
+            args: [
+                '-c',
+                'user.name=Test User',
+                '-c',
+                'user.email=test@example.com',
+                'commit',
+                '-m',
+                fileName,
+            ],
+        });
+    }
+
+    async function listFiles(folder: string) {
+        return (await readdir(folder)).filter((fileName) => fileName !== '.git').toSorted();
+    }
+
+    /** `sibling` has a commit of its own, and `origin` has one that the repo hasn't fetched. */
+    async function withStaleRepo(
+        callback: (
+            params: Readonly<{repoPath: string; siblingPath: string; originPath: string}>,
+        ) => Promise<void>,
+    ) {
+        const parent = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
+        const originPath = join(parent, 'main');
+        const repoPath = join(parent, 'project');
+        const siblingPath = join(repoPath, 'sibling');
+        try {
+            await initRepo({
+                parent,
+                mainPath: originPath,
+            });
+            await git({
+                cwd: parent,
+                args: [
+                    'clone',
+                    originPath,
+                    siblingPath,
+                ],
+            });
+            await commitFile({
+                cwd: siblingPath,
+                fileName: 'sibling.txt',
+            });
+            await commitFile({
+                cwd: originPath,
+                fileName: 'latest.txt',
+            });
+            await callback({
+                repoPath,
+                siblingPath,
+                originPath,
+            });
+        } finally {
+            await rm(parent, {
+                recursive: true,
+                force: true,
+            });
+        }
+    }
+
+    it("branches from origin's latest default branch without tracking it", async () => {
+        await withStaleRepo(async ({repoPath}) => {
+            const {worktreePath} = await addWorktree({
+                repoPath,
+                name: 'feature',
+            });
+            assert.deepEquals(await listFiles(worktreePath), [
+                'latest.txt',
+                'tracked.txt',
+            ]);
+            await assert.throws(
+                git({
+                    cwd: worktreePath,
+                    args: [
+                        'rev-parse',
+                        '@{upstream}',
+                    ],
+                }),
+            );
+        });
+    });
+
+    it('branches from the last fetched default branch when the fetch fails', async () => {
+        await withStaleRepo(async ({repoPath, originPath}) => {
+            await rm(originPath, {
+                recursive: true,
+            });
+            const {worktreePath} = await addWorktree({
+                repoPath,
+                name: 'feature',
+            });
+            assert.deepEquals(await listFiles(worktreePath), ['tracked.txt']);
+        });
+    });
+
+    it('keeps the commits of a base checkout', async () => {
+        await withStaleRepo(async ({repoPath, siblingPath}) => {
+            const {worktreePath} = await addWorktree({
+                repoPath,
+                name: 'stacked',
+                baseCheckout: siblingPath,
+            });
+            assert.deepEquals(await listFiles(worktreePath), [
+                'sibling.txt',
+                'tracked.txt',
+            ]);
+        });
+    });
+
+    it('checks out an existing branch as it is', async () => {
+        await withStaleRepo(async ({repoPath, siblingPath}) => {
+            await git({
+                cwd: siblingPath,
+                args: [
+                    'branch',
+                    'archived',
+                ],
+            });
+            const {worktreePath} = await addWorktree({
+                repoPath,
+                name: 'archived',
+            });
+            assert.deepEquals(
+                {
+                    branch: await getCurrentBranch(worktreePath),
+                    files: await listFiles(worktreePath),
+                },
+                {
+                    branch: 'archived',
+                    files: [
+                        'sibling.txt',
+                        'tracked.txt',
+                    ],
+                },
+            );
+        });
+    });
 
     it('removes dirty locked worktrees', async () => {
         const parent = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
