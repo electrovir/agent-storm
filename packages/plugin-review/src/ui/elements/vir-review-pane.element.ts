@@ -181,7 +181,7 @@ export const VirReviewPane = defineAppElement<{
             })}></${VirReviewPaneReviewers}>
             <${VirReviewPaneActions.assign({
                 review: inputs.review,
-                isLocked: inputs.isBusy || !!inputs.review?.isPending,
+                isLocked: inputs.isBusy,
             })}
                 ${listen(VirReviewPaneActions.events.actionClicked, (event) => {
                     actionHandlers[event.detail]();

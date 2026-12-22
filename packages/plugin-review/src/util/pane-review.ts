@@ -108,6 +108,8 @@ type PaneReviewState = {
     threadPollHandle: ReturnType<typeof setInterval> | undefined;
     /** A start, reset, or abort clicked here is still running. */
     isActionRunning: boolean;
+    /** The server is running an action on the review, whether or not it was clicked here. */
+    isReviewRunning: boolean;
     /**
      * A start, reset, or abort clicked while `pullRequest`'s source or author wasn't trusted. The
      * trust dialog shows while this is set.
@@ -119,21 +121,40 @@ type PaneReviewState = {
     isReviewFolder: boolean;
 };
 
+/** Whether every review button is disabled because an action or verdict is still running. */
+export function isReviewBusy({
+    review,
+    verdictSentAt,
+    isActionRunning,
+    isReviewRunning,
+}: Readonly<
+    SelectFrom<
+        PaneReviewState,
+        {review: true; verdictSentAt: true; isActionRunning: true; isReviewRunning: true}
+    >
+>) {
+    return (
+        isActionRunning ||
+        isReviewRunning ||
+        !!review?.isPending ||
+        (verdictSentAt != undefined && verdictSentAt === review?.lastUpdatedAt)
+    );
+}
+
 /**
  * Whether Approve and Request Changes can be clicked. A Build folder's review can show before its
  * PR loads, and a verdict needs the PR.
  */
 export function canPostVerdict({
-    review,
-    verdictSentAt,
     pullRequest,
-}: Readonly<SelectFrom<PaneReviewState, {review: true; verdictSentAt: true; pullRequest: true}>>) {
+    ...state
+}: Parameters<typeof isReviewBusy>[0] &
+    Readonly<SelectFrom<PaneReviewState, {pullRequest: true}>>) {
     return (
         !!pullRequest &&
-        !!review &&
-        canPostVerdictByStatus[review.status] &&
-        !review.isPending &&
-        verdictSentAt !== review.lastUpdatedAt
+        !!state.review &&
+        canPostVerdictByStatus[state.review.status] &&
+        !isReviewBusy(state)
     );
 }
 
@@ -207,6 +228,7 @@ export function createPaneReview({
             reviewCopyPollHandle: undefined,
             threadPollHandle: undefined,
             isActionRunning: false,
+            isReviewRunning: false,
             actionAwaitingTrust: undefined,
             isManualReviewStarting: false,
             isReviewFolder: false,
@@ -303,7 +325,7 @@ export function createPaneReview({
         }
         const requestNumber = reviewPollOrder.startRequest();
         try {
-            const {review, staleFiles} = await reviewClient.call(
+            const {review, isRunning, staleFiles} = await reviewClient.call(
                 'readManualReviewState',
                 reviewTarget,
             );
@@ -313,6 +335,7 @@ export function createPaneReview({
             ) {
                 update({
                     review: review || undefined,
+                    isReviewRunning: isRunning,
                     staleReviewFiles: staleFiles,
                 });
             }
@@ -438,7 +461,7 @@ export function createPaneReview({
      */
     async function runManualReview(action: ManualReviewAction) {
         const {pullRequest} = observable.value;
-        if (!pullRequest || observable.value.isActionRunning) {
+        if (!pullRequest || isReviewBusy(observable.value)) {
             return;
         }
         update({
@@ -447,10 +470,16 @@ export function createPaneReview({
         try {
             const trust = await reviewClient.call('readReviewTrust', toReviewRequest(pullRequest));
             if (trust.isSourceTrusted && trust.isAuthorTrusted) {
-                await reviewClient.call('runManualReview', {
+                const {isAlreadyRunning} = await reviewClient.call('runManualReview', {
                     ...toReviewRequest(pullRequest),
                     action,
                 });
+                if (isAlreadyRunning) {
+                    /** The click beat the poll that disables the buttons. */
+                    update({
+                        isReviewRunning: true,
+                    });
+                }
             } else {
                 update({
                     actionAwaitingTrust: action,
@@ -555,6 +584,7 @@ export function createPaneReview({
                     ...(hasReviewTargetChanged && observable.value.reviewTarget
                         ? {
                               review: undefined,
+                              isReviewRunning: false,
                               staleReviewFiles: [],
                               reviewCopyFolder: undefined,
                               verdictSentAt: undefined,

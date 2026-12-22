@@ -1,5 +1,6 @@
 import {ManualReviewStatus} from '@agent-storm/common';
 import {assert, waitUntil} from '@augment-vir/assert';
+import {DeferredPromise} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
@@ -16,9 +17,14 @@ process.once('exit', () => {
     });
 });
 const {manualReviewStatePath} = await import('agent-storm-util');
-const {listenToManualReviewState, readManualReviewStateLookup, wasStartInterrupted} = await import(
-    './manual-review-state.js'
-);
+const {
+    isReviewRunning,
+    listenToManualReviewState,
+    readManualReviewStateLookup,
+    ReviewBusyError,
+    trackReviewRun,
+    wasStartInterrupted,
+} = await import('./manual-review-state.js');
 
 describe(readManualReviewStateLookup.name, () => {
     it('ignores reviews of a different PR on the same branch', async () => {
@@ -248,5 +254,34 @@ describe(wasStartInterrupted.name, () => {
         } finally {
             stopListening();
         }
+    });
+});
+
+describe(trackReviewRun.name, () => {
+    it('refuses a second action until the first one finishes', async () => {
+        const prUrl = 'https://github.com/owner/repo/pull/20';
+        const firstAction = new DeferredPromise();
+        const firstRun = trackReviewRun({
+            prUrl,
+            run() {
+                return firstAction.promise;
+            },
+        });
+        assert.isTrue(isReviewRunning(prUrl));
+        await assert.throws(
+            trackReviewRun({
+                prUrl,
+                run() {
+                    return Promise.resolve();
+                },
+            }),
+            {
+                matchConstructor: ReviewBusyError,
+            },
+        );
+        assert.isTrue(isReviewRunning(prUrl));
+        firstAction.resolve();
+        await firstRun;
+        assert.isFalse(isReviewRunning(prUrl));
     });
 });

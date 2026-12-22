@@ -76,6 +76,11 @@ const manualReviewRequestShape = defineShape({
 const manualReviewStateResponseShape = defineShape({
     /** Null when there's no review of the requested PR. */
     review: nullableShape(manualReviewStateShape),
+    /**
+     * Whether any action runs on the review, including one the server started on its own. No other
+     * action can run until it finishes.
+     */
+    isRunning: false,
     /** Files the review's diff shows that the PR doesn't change, left by a broken refresh. */
     staleFiles: [
         '',
@@ -227,7 +232,10 @@ export const reviewApi = definePluginApi({
                 ...manualReviewRequestShape.default,
                 action: enumShape(ManualReviewAction),
             }),
-            responseShape: okResponseShape,
+            responseShape: defineShape({
+                /** True when another action was running on the review, so this one didn't run. */
+                isAlreadyRunning: false,
+            }),
         },
         /**
          * Posts the review with `verdict`, along with the comments typed into its copy and those

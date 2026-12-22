@@ -2,7 +2,7 @@ import {defineAppElement} from '@agent-storm/core/frontend';
 import {pickObjectKeys} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {ViraModal} from 'vira';
-import {type PaneReviewObservable} from '../../util/pane-review.js';
+import {isReviewBusy, type PaneReviewObservable} from '../../util/pane-review.js';
 import {type PrReviewsObservable} from '../../util/pr-reviews.js';
 import {VirReviewFolderTrust} from './vir-review-folder-trust.element.js';
 import {VirReviewPane} from './vir-review-pane.element.js';
@@ -46,10 +46,7 @@ export const VirPaneReview = defineAppElement<{
             <${VirReviewPane.assign({
                 pullRequest,
                 review,
-                isBusy:
-                    inputs.paneReview.value.isActionRunning ||
-                    (inputs.paneReview.value.verdictSentAt != undefined &&
-                        inputs.paneReview.value.verdictSentAt === review?.lastUpdatedAt),
+                isBusy: isReviewBusy(inputs.paneReview.value),
                 prReviews: inputs.prReviews,
             })}
                 ${listen(VirReviewPane.events.manualReviewRequested, async (event) => {

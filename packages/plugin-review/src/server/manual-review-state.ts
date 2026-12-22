@@ -225,7 +225,19 @@ export function wasStartInterrupted(prUrl: string) {
     return interruptedStartUrls.has(prUrl);
 }
 
-/** Runs `run` as the only action on the review of the PR at `prUrl` until it settles. */
+/** Another action, such as an automatic start, is already running on the review. */
+export class ReviewBusyError extends Error {
+    public override readonly name = 'ReviewBusyError';
+
+    constructor(prUrl: string) {
+        super(`The review of ${prUrl} is already busy. Try again once it finishes.`);
+    }
+}
+
+/**
+ * Runs `run` as the only action on the review of the PR at `prUrl` until it settles. Throws a
+ * `ReviewBusyError` without running it while another action runs.
+ */
 export async function trackReviewRun<T>({
     prUrl,
     run,
@@ -234,7 +246,7 @@ export async function trackReviewRun<T>({
     run: () => Promise<T>;
 }>) {
     if (runningReviewUrls.has(prUrl)) {
-        throw new Error(`The review of ${prUrl} is already busy. Try again once it finishes.`);
+        throw new ReviewBusyError(prUrl);
     }
     runningReviewUrls.add(prUrl);
     try {

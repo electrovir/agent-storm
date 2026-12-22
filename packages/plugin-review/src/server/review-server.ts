@@ -33,7 +33,12 @@ import {
     runManualReview,
     submitManualReview,
 } from './manual-review-runner.js';
-import {listenToManualReviewState, readManualReviewState} from './manual-review-state.js';
+import {
+    isReviewRunning,
+    listenToManualReviewState,
+    readManualReviewState,
+    ReviewBusyError,
+} from './manual-review-state.js';
 import {startReviewAutoStart} from './review-auto-start.js';
 import {
     addReviewComment,
@@ -159,11 +164,22 @@ export default definePluginServer({
                     return await resolveReviewFolder(request);
                 },
                 async runManualReview({folder, ...request}) {
-                    await runManualReview({
-                        ...request,
-                        folder: normalizePath(folder),
-                    });
-                    return ok;
+                    try {
+                        await runManualReview({
+                            ...request,
+                            folder: normalizePath(folder),
+                        });
+                        return {
+                            isAlreadyRunning: false,
+                        };
+                    } catch (error) {
+                        if (error instanceof ReviewBusyError) {
+                            return {
+                                isAlreadyRunning: true,
+                            };
+                        }
+                        throw error;
+                    }
                 },
                 async submitManualReview({folder, ...request}) {
                     await submitManualReview({
@@ -249,6 +265,7 @@ export default definePluginServer({
                     const review = await readManualReviewState(request);
                     return {
                         review,
+                        isRunning: !!request.url && isReviewRunning(request.url),
                         staleFiles:
                             review?.folder && review.headSha && !review.isPending
                                 ? await findStaleReviewFiles({
