@@ -259,6 +259,7 @@ async function startAntigravity({
         command: 'agy',
         args: [
             'acp',
+            '--disable-telemetry',
             '--gemini-dir',
             login.home,
         ],
