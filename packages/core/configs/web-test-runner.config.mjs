@@ -11,6 +11,9 @@ const baseConfig = defineConfig({
 /** @type {import('@web/test-runner').TestRunnerConfig} */
 const webTestRunnerConfig = {
     ...baseConfig,
+    /** Each page has a fixed time to finish, and misses it when many load at once on a busy machine. */
+    concurrentBrowsers: 1,
+    concurrency: 1,
 };
 
 export default webTestRunnerConfig;

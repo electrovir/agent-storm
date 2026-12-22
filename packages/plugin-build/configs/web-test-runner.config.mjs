@@ -11,6 +11,9 @@ const baseConfig = defineConfig({
 /** @type {import('@web/test-runner').TestRunnerConfig} */
 const webTestRunnerConfig = {
     ...baseConfig,
+    /** Each page has a fixed time to finish, and misses it when many load at once on a busy machine. */
+    concurrentBrowsers: 1,
+    concurrency: 1,
     /**
      * `src/server/` runs in Node, so its tests run there through `virmator test node`. So does the
      * Viewer's Markdown test: the `development` build of micromark this runner resolves imports the
