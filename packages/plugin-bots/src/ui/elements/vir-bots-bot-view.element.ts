@@ -13,7 +13,12 @@ import {
     VirAiChatModelPicker,
 } from '@agent-storm/plugin-build';
 import {AuthScope} from '@agent-storm/plugin-build/src/build-api.js';
-import {extractErrorMessage, mapEnumToObject, omitObjectKeys} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    mapEnumToObject,
+    omitObjectKeys,
+    pickObjectKeys,
+} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -24,6 +29,7 @@ import {
     ViraCheckbox,
     ViraColorVariant,
     ViraEmphasis,
+    ViraForm,
     ViraInput,
     ViraSize,
     viraThemeByKeys,
@@ -37,9 +43,10 @@ import {
     type BotSettings,
 } from '../../bots-api.js';
 import {botEfforts, botProviders, buildEfforts, buildProviders} from '../../util/bot-ai-build.js';
-import {findMissingBotArgs} from '../../util/bot-args.js';
+import {findMissingBotArgs, setBotArgValue} from '../../util/bot-args.js';
 import {botsClient} from '../../util/bots-client.js';
 import {createBusyAction} from '../../util/busy-action.js';
+import {createBotArgFields} from './bot-settings-fields.js';
 import {botStateTags, renderTag, runStatusTags} from './bots-display.js';
 import {botsSettingsSection} from './bots-settings-section.js';
 import {botViewStyles} from './bots-styles.js';
@@ -91,6 +98,9 @@ export const VirBotsBotView = defineAppElement<{
     tagName: 'vir-bots-bot-view',
     state() {
         return {
+            draftArgs: {} satisfies BotSettings['argValues'] as NonNullable<
+                BotSettings['argValues']
+            >,
             runs: [] as ReadonlyArray<Readonly<BotRun>>,
             /** What the user typed as each question's answer, by question id. */
             answers: {} as Readonly<Record<string, string>>,
@@ -244,6 +254,26 @@ export const VirBotsBotView = defineAppElement<{
             });
         });
 
+        const missingArgs = findMissingBotArgs({
+            args: inputs.bot.args,
+            argValues: inputs.bot.settings.argValues,
+        });
+        const argValues = {
+            ...inputs.bot.settings.argValues,
+            ...pickObjectKeys(state.draftArgs, missingArgs),
+        };
+        const isSaveDisabled =
+            state.isBusy ||
+            !!findMissingBotArgs({
+                args: inputs.bot.args,
+                argValues,
+            }).length;
+        const isRunDisabled =
+            state.isBusy ||
+            !!inputs.bot.loadError ||
+            inputs.bot.state === BotState.Running ||
+            !!missingArgs.length;
+
         async function saveSettings(change: Readonly<Partial<BotSettings>>) {
             await act(async () => {
                 await botsClient.call('updateBotSettings', {
@@ -254,6 +284,11 @@ export const VirBotsBotView = defineAppElement<{
                     },
                     env: undefined,
                 });
+                if (change.argValues) {
+                    updateState({
+                        draftArgs: {},
+                    });
+                }
             });
         }
 
@@ -316,35 +351,57 @@ export const VirBotsBotView = defineAppElement<{
                           <div class="error">${inputs.bot.loadError}</div>
                       `
                     : nothing}
-                ${inputs.bot.state === BotState.NeedsSetup
+                ${missingArgs.length
                     ? html`
-                          <div class="error">
-                              Set the bot's
-                              ${findMissingBotArgs({
-                                  args: inputs.bot.args,
-                                  argValues: inputs.bot.settings.argValues,
-                              }).join(', ')}
-                              in its settings before it can run.
-                          </div>
+                          <h3>Required arguments</h3>
+                          <${ViraForm.assign({
+                              fields: pickObjectKeys(
+                                  createBotArgFields({
+                                      bot: inputs.bot,
+                                      argValues,
+                                  }),
+                                  missingArgs,
+                              ),
+                              isDisabled: state.isBusy,
+                          })}
+                              ${listen(ViraForm.events.valueChange, (event) => {
+                                  updateState({
+                                      draftArgs: setBotArgValue({
+                                          argValues: host.instanceState.draftArgs,
+                                          name: event.detail.key,
+                                          value: event.detail.value,
+                                      }),
+                                  });
+                              })}
+                          ></${ViraForm}>
                       `
                     : nothing}
                 <div class="actions">
+                    ${missingArgs.length
+                        ? html`
+                              <${ViraButton.assign({
+                                  text: 'Save arguments',
+                                  buttonSize: ViraSize.Small,
+                                  isDisabled: isSaveDisabled,
+                              })}
+                                  ${listen('click', async () => {
+                                      if (isSaveDisabled) {
+                                          return;
+                                      }
+                                      await saveSettings({
+                                          argValues,
+                                      });
+                                  })}
+                              ></${ViraButton}>
+                          `
+                        : nothing}
                     <${ViraButton.assign({
                         text: 'Run now',
                         buttonSize: ViraSize.Small,
-                        isDisabled:
-                            state.isBusy ||
-                            !!inputs.bot.loadError ||
-                            inputs.bot.state === BotState.Running ||
-                            inputs.bot.state === BotState.NeedsSetup,
+                        isDisabled: isRunDisabled,
                     })}
                         ${listen('click', async () => {
-                            if (
-                                host.instanceState.isBusy ||
-                                host.instanceInputs.bot.loadError ||
-                                host.instanceInputs.bot.state === BotState.Running ||
-                                host.instanceInputs.bot.state === BotState.NeedsSetup
-                            ) {
+                            if (isRunDisabled) {
                                 return;
                             }
                             await act(async () => {
