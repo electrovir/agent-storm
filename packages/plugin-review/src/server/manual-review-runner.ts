@@ -324,6 +324,7 @@ async function runTrustedReview<T>({
                         repoDir,
                         call,
                         reviewCopiesDir: manualReviewSkillDir,
+                        reviewFolder: subject.entry?.folder || toReviewFolder(ref),
                         async onReviewStateChange(state) {
                             await updateManualReviewEntry({
                                 repo: state.repo,

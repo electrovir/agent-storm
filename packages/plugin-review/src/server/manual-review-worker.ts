@@ -13,41 +13,33 @@ import {
     type ManualReviewWorkerData,
     type ManualReviewWorkerMessage,
 } from './manual-review-worker-call.js';
+import {runWithRulesConfigFallback} from './rules-config-fallback.js';
 
 const port = assertWrap.isDefined(parentPort);
-const {repoDir, reviewCopiesDir, call} = workerData as ManualReviewWorkerData;
-
-const review = new ManualReview({
-    repoDir,
-    reviewCopiesDir,
-    onReviewStateChange(state) {
-        port.postMessage({
-            state,
-        } satisfies ManualReviewWorkerMessage);
-    },
-});
+const {repoDir, reviewCopiesDir, reviewFolder, call} = workerData as ManualReviewWorkerData;
 
 const calls: {
     [Method in ManualReviewWorkerMethod]: (
+        review: Readonly<ManualReview>,
         call: Readonly<Extract<ManualReviewWorkerCall, {method: Method}>>,
     ) => Promise<string | undefined>;
 } = {
-    async [ManualReviewWorkerMethod.Start]({pr}) {
+    async [ManualReviewWorkerMethod.Start](review, {pr}) {
         return (
             await review.start({
                 pr,
             })
         ).copyPath;
     },
-    async [ManualReviewWorkerMethod.Reset]() {
+    async [ManualReviewWorkerMethod.Reset](review) {
         await review.reset();
         return undefined;
     },
-    async [ManualReviewWorkerMethod.Abort]() {
+    async [ManualReviewWorkerMethod.Abort](review) {
         await review.abort();
         return undefined;
     },
-    async [ManualReviewWorkerMethod.Submit]({options}) {
+    async [ManualReviewWorkerMethod.Submit](review, {options}) {
         await review.submit(options);
         return undefined;
     },
@@ -55,11 +47,32 @@ const calls: {
 
 try {
     port.postMessage({
-        copyPath: await (
-            calls[call.method] satisfies (call: any) => Promise<string | undefined> as (
-                call: Readonly<ManualReviewWorkerCall>,
-            ) => Promise<string | undefined>
-        )(call),
+        copyPath: await runWithRulesConfigFallback({
+            reviewFolder,
+            async run(rulesConfig) {
+                return await (
+                    calls[call.method] satisfies (
+                        review: Readonly<ManualReview>,
+                        call: any,
+                    ) => Promise<string | undefined> as (
+                        review: Readonly<ManualReview>,
+                        call: Readonly<ManualReviewWorkerCall>,
+                    ) => Promise<string | undefined>
+                )(
+                    new ManualReview({
+                        repoDir,
+                        reviewCopiesDir,
+                        rulesConfig,
+                        onReviewStateChange(state) {
+                            port.postMessage({
+                                state,
+                            } satisfies ManualReviewWorkerMessage);
+                        },
+                    }),
+                    call,
+                );
+            },
+        }),
     } satisfies ManualReviewWorkerMessage);
 } catch (error) {
     port.postMessage({

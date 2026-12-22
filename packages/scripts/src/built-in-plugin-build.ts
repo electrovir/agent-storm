@@ -32,6 +32,14 @@ export const sqliteWorkerSourcePath = resolve(
     'sqlite-worker.ts',
 );
 
+/**
+ * Bundled CommonJS dependencies `require` Node's built-ins, which ES modules lack. The import is
+ * renamed because bundled files declare their own top-level `createRequire`.
+ */
+export const nodeRequireBanner = {
+    js: "import {createRequire as createBannerRequire} from 'node:module'; const require = createBannerRequire(import.meta.url);",
+};
+
 /** Bundles the worker the server's users database runs its queries in to `outfile`. */
 export async function buildServerSqliteWorker(outfile: string) {
     await buildWithEsbuild({
@@ -43,9 +51,7 @@ export async function buildServerSqliteWorker(outfile: string) {
         external: [
             'better-sqlite3',
         ],
-        banner: {
-            js: "import {createRequire} from 'node:module'; const require = createRequire(import.meta.url);",
-        },
+        banner: nodeRequireBanner,
         entryPoints: [
             sqliteWorkerSourcePath,
         ],
@@ -255,14 +261,7 @@ async function createBuiltInPluginBuilds({
             'better-sqlite3',
             '@anthropic-ai/claude-agent-sdk',
         ],
-        banner: {
-            /**
-             * Bundled CommonJS dependencies `require` Node's built-ins, which ES modules lack. The
-             * import is renamed because bundled dependencies declare their own top-level
-             * `createRequire`.
-             */
-            js: "import {createRequire as createBannerRequire} from 'node:module'; const require = createBannerRequire(import.meta.url);",
-        },
+        banner: nodeRequireBanner,
     };
     return [
         {

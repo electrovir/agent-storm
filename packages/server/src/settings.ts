@@ -29,7 +29,7 @@ import {
     userDataDir,
     writeFileAtomically,
 } from 'agent-storm-util';
-import {findConfigFile, parseConfigContents} from 'config-vir';
+import {findConfigFile} from 'config-vir';
 import {type BigIntStats} from 'node:fs';
 import {mkdir, rename, stat} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -37,6 +37,7 @@ import {assertValidShape, checkValidShape} from 'object-shape-tester';
 import {configBackupDir, settingsJsonPath} from './file-paths.js';
 import {createQueuedFile} from './queued-file.js';
 import {findRequestUser} from './request-user.js';
+import {readSettingsFile} from './settings-file.js';
 import {unknownObjectShape} from './unknown-object-shape.js';
 import {getUserStore} from './users-database.js';
 
@@ -300,10 +301,15 @@ export async function loadSettings(): Promise<Settings> {
     if (!settingsPath) {
         return defaultSettings;
     }
+    const rawSettings = await readSettingsFile(settingsPath);
+    assertValidShape(
+        rawSettings,
+        unknownObjectShape,
+        {},
+        `Settings from ${settingsPath} are invalid.`,
+    );
     return parseSettings({
-        rawSettings: await parseConfigContents({
-            configPath: settingsPath,
-        }),
+        rawSettings,
         source: settingsPath,
     });
 }

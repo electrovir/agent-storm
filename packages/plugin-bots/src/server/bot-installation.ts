@@ -3,7 +3,6 @@ import {type PluginServerHost} from '@agent-storm/core/server';
 import {assertWrap, check} from '@augment-vir/assert';
 import {removeDuplicates, type PartialWithUndefined} from '@augment-vir/common';
 import {assertFolderTrusted, runCommand, saveFolderTrust} from 'agent-storm-util';
-import {parseConfigContents} from 'config-vir';
 import {convertDuration} from 'date-vir';
 import {stat} from 'node:fs/promises';
 import {basename, join, resolve} from 'node:path';
@@ -130,12 +129,14 @@ export async function prepareBotCheckout({
     sourcePath,
     checkout,
     loadSettings,
+    readConfigFileFresh,
     isInstall,
 }: Readonly<{
     repoPath: string;
     sourcePath: string;
     checkout: string;
     loadSettings: PluginServerHost['loadSettings'];
+    readConfigFileFresh: PluginServerHost['readConfigFileFresh'];
     isInstall: boolean;
 }>) {
     await assertFolderTrusted(repoPath);
@@ -208,9 +209,7 @@ export async function prepareBotCheckout({
         'No bot config on the default branch.',
     );
     async function readSetupCommand() {
-        const parsed: unknown = await parseConfigContents({
-            configPath: config.configPath,
-        });
+        const parsed: unknown = await readConfigFileFresh(config.configPath);
         assertValidShape(parsed, agentStormConfigShape);
         return parsed.postWorktreeCmd?.trim();
     }

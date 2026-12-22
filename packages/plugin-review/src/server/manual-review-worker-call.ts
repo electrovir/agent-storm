@@ -28,6 +28,8 @@ export type ManualReviewWorkerCall =
 export type ManualReviewWorkerData = {
     repoDir: string;
     reviewCopiesDir: string;
+    /** The PR's review copy, which may not exist until a start makes it. */
+    reviewFolder: string;
     call: ManualReviewWorkerCall;
 };
 

@@ -17,8 +17,8 @@ import {
     listCertificates,
     runCertVir,
 } from 'cert-vir';
+import certVirPackage from 'cert-vir/package.json' with {type: 'json'};
 import {readFile} from 'node:fs/promises';
-import {createRequire} from 'node:module';
 import {isIP} from 'node:net';
 import {hostname, networkInterfaces} from 'node:os';
 import {updateSettings} from './settings.js';
@@ -179,16 +179,13 @@ export async function runHttpsSetupStep(step: () => Promise<unknown>) {
  * root.
  */
 export async function installCertVir() {
-    const {version} = createRequire(import.meta.url)('cert-vir/package.json') as {
-        version: string;
-    };
     await runCommand(
         'npm',
         [
             'install',
             '--global',
             '--ignore-scripts',
-            `cert-vir@${version}`,
+            `cert-vir@${certVirPackage.version}`,
         ],
         {
             timeout: {

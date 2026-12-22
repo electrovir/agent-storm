@@ -90,6 +90,8 @@ export type PluginServerHost = Readonly<{
     loadSettings(): Promise<Settings>;
     /** The folder's settings files, nearest first. Only the ones the user approved. */
     loadFolderSettings(folder: string): Promise<AgentStormConfig[]>;
+    /** Runs a TS, JS, JSON, YAML, or TOML config file as it is now and returns its contents. */
+    readConfigFileFresh(path: string): Promise<unknown>;
     /** The sidebar's folders. */
     listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
     /** Cached branches and PR states for the sidebar's discovered folders. */

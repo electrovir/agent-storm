@@ -32,7 +32,7 @@
     "dependencies": {
         "@agent-storm/common": "^0.13.0",
         "@agent-storm/core": "^0.13.0",
-        "@augment-vir/common": "^32.9.0",
+        "@augment-vir/common": "^32.10.0",
         "@electrovir/color": "^2.0.0",
         "@rest-vir/api": "^2.5.0",
         "@xterm/addon-fit": "^0.11.0",

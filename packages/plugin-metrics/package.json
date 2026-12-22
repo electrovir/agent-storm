@@ -32,9 +32,9 @@
     "dependencies": {
         "@agent-storm/common": "^0.13.0",
         "@agent-storm/core": "^0.13.0",
-        "@augment-vir/assert": "^32.9.0",
-        "@augment-vir/common": "^32.9.0",
-        "@aws-sdk/client-cloudwatch": "^3.1189.0",
+        "@augment-vir/assert": "^32.10.0",
+        "@augment-vir/common": "^32.10.0",
+        "@aws-sdk/client-cloudwatch": "^3.1192.0",
         "@prisma/client": "7.10.1",
         "agent-storm-util": "^0.13.0",
         "better-sqlite3": "^13.2.0",
@@ -48,7 +48,7 @@
         "vira": "^33.20.0"
     },
     "devDependencies": {
-        "@augment-vir/test": "^32.9.0",
+        "@augment-vir/test": "^32.10.0",
         "@types/better-sqlite3": "^9.6.0",
         "istanbul-smart-text-reporter": "^1.1.5",
         "prisma": "7.10.1"

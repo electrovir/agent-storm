@@ -8,8 +8,9 @@ import {
     shellQuote,
     wait,
 } from '@augment-vir/common';
-import {askQuestion, runShellCommand} from '@augment-vir/node';
+import {runShellCommand} from '@augment-vir/node';
 import {type AnyDuration, convertDuration} from 'date-vir';
+import {createInterface} from 'node:readline/promises';
 import {assertValidShape} from 'object-shape-tester';
 import {buildUrl} from 'url-vir';
 import {createAiCommand, createAiText} from './ai-command.js';
@@ -445,6 +446,34 @@ async function runAiCli({
     return result.exitCode ? BotAiRunStatus.Failed : BotAiRunStatus.Finished;
 }
 
+async function askInTerminal(question: string) {
+    const terminal = createInterface({
+        input: process.stdin,
+        output: process.stdout,
+    });
+    /** Without a listener, Ctrl+C only rejects the question instead of ending the process. */
+    terminal.on('SIGINT', () => {
+        terminal.close();
+        process.kill(process.pid, 'SIGINT');
+    });
+    try {
+        return await terminal.question(question, {
+            signal: AbortSignal.timeout(
+                convertDuration(
+                    {
+                        minutes: 1,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds,
+            ),
+        });
+    } finally {
+        terminal.close();
+    }
+}
+
 /**
  * The host for a run outside Agent Storm: AI runs through its CLI here, and Agent Storm-only calls
  * follow the standalone policy.
@@ -487,7 +516,7 @@ export function createStandaloneHost({
                 return options[0];
             }
             const answer = (
-                await askQuestion(
+                await askInTerminal(
                     [
                         question,
                         ...options.map((option, index) => `  ${index + 1}. ${option}`),

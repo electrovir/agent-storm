@@ -38,13 +38,12 @@ import {
     type FindConfigFilesUpwardParams,
 } from 'config-vir';
 import {type AnyDuration} from 'date-vir';
-import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {dirname, extname, isAbsolute, join, resolve} from 'node:path';
-import {Worker} from 'node:worker_threads';
 import {assertValidShape, assertWrapValidShape} from 'object-shape-tester';
 import {loadAppStateSnapshot, updateAppState} from './app-state.js';
+import {hashText, parseExecutableSettingsFile} from './settings-file.js';
 
 type DecidedFolderSettings = ReadonlyDeep<typeof decidedFolderSettingsShape.runtimeType>;
 
@@ -76,10 +75,6 @@ const executableFileTypes: ReadonlyArray<ConfigFileType> = [
     ConfigFileType.Js,
 ];
 
-function hashText(text: string) {
-    return createHash('sha256').update(text).digest('hex');
-}
-
 /** Settings file reads still running, shared so concurrent callers read each file once. */
 const folderSettingsTextReads = new Map<
     string,
@@ -104,61 +99,6 @@ function readFolderSettingsText(path: string) {
             contentHash: text ? hashText(text) : '',
         };
     }
-}
-
-/**
- * Each TS or JS settings file is run once per text, so a change to a file it imports isn't seen
- * until its own text changes. A failed run is cached too, so it sticks until the file's text
- * changes.
- */
-const executableSettingsCache = new Map<
-    string,
-    {
-        contentHash: string;
-        parsed: Promise<unknown>;
-    }
->();
-
-function parseExecutableSettingsFile({
-    path,
-    contentHash,
-}: Readonly<{
-    path: string;
-    contentHash: string;
-}>) {
-    const cached = executableSettingsCache.get(path);
-    if (cached?.contentHash === contentHash) {
-        return cached.parsed;
-    }
-    const parsed = runSettingsFileInWorker(path);
-    executableSettingsCache.set(path, {
-        contentHash,
-        parsed,
-    });
-    return parsed;
-}
-
-/**
- * Runs a TS or JS settings file in a worker thread rather than the server's own. `tsx watch`
- * restarts the dev server whenever a file the server imported changes, and a settings file imports
- * files from its repo, so running one in the server restarted it on every edit in a watched repo.
- */
-function runSettingsFileInWorker(path: string) {
-    return new Promise<unknown>((resolvePromise, reject) => {
-        const worker = new Worker(resolve(import.meta.dirname, 'settings-file-worker.js'), {
-            workerData: path,
-        });
-        worker.once('message', async (parsed: unknown) => {
-            resolvePromise(parsed);
-            await worker.terminate();
-        });
-        worker.once('error', reject);
-        worker.once('exit', (exitCode) => {
-            reject(
-                new Error(`The settings file worker exited with code ${exitCode} before posting.`),
-            );
-        });
-    });
 }
 
 const pendingFolderRemoteUrls = new Map<string, Promise<string>>();

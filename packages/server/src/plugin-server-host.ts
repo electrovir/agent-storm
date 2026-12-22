@@ -66,6 +66,7 @@ import {
     renameFolderSession,
     scopeFolderSessions,
 } from './sessions.js';
+import {runSettingsFileInWorker} from './settings-file.js';
 import {loadRequestUserSettings, loadSettings} from './settings.js';
 import {deleteFolderState, moveFolderState} from './ui-layout.js';
 import {listenToUserInput, readLastUserInputAt} from './user-input.js';
@@ -87,6 +88,7 @@ export const pluginServerHost: PluginServerHost = {
     },
     loadSettings: loadRequestUserSettings,
     loadFolderSettings,
+    readConfigFileFresh: runSettingsFileInWorker,
     listFolders: getCachedFolders,
     listFolderPrStatuses() {
         const access = getMemberAccess(findRequestUser());

@@ -1,3 +1,5 @@
+// cspell:words userconfig
+
 import {daemonProtocolVersion} from '@agent-storm/server/src/daemon/protocol.js';
 import {daemonScriptPath, monorepoRoot} from '@agent-storm/server/src/file-paths.js';
 import {releaseBuildGlobalName} from '@agent-storm/server/src/release-build.js';
@@ -9,11 +11,15 @@ import {
     writeReleaseCoreVersion,
     writeReleaseDaemonProtocolVersion,
 } from 'agent-storm';
-import {build} from 'esbuild';
+import {build, type Plugin} from 'esbuild';
 import {cp, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {assertValidShape, defineShape} from 'object-shape-tester';
-import {buildBuiltInPlugins, sqliteWorkerSourcePath} from './built-in-plugin-build.js';
+import {
+    buildBuiltInPlugins,
+    nodeRequireBanner,
+    sqliteWorkerSourcePath,
+} from './built-in-plugin-build.js';
 
 /**
  * Builds a release into `dist-release/`: the frontend, the server and the scripts it spawns bundled
@@ -59,6 +65,62 @@ async function readReleaseBuild() {
         version: versionOutput.stdout.trim(),
         commit: commitOutput.stdout.trim(),
     };
+}
+
+/**
+ * Keeps `forge-adapter`'s index in the bundle by ignoring its package's `sideEffects: false`.
+ * Esbuild wraps a module that a dynamic `import()` reaches in a function that runs on first use,
+ * and calls it from each file that imports the module. `forge-adapter` imports its token readers
+ * dynamically, and they import its `ForgeType`, so `ForgeType` is wrapped. `update-vir` imports it
+ * through `forge-adapter`'s index, which esbuild drops as unused along with the only call, leaving
+ * `ForgeType` undefined when `update-vir` reads it at startup.
+ */
+function createForgeAdapterIndexPlugin(): Plugin {
+    const ownResolve = Symbol.for('agent-storm-forge-adapter-index');
+    return {
+        name: 'agent-storm-forge-adapter-index',
+        setup(pluginBuild) {
+            pluginBuild.onResolve(
+                {
+                    filter: /^forge-adapter$/,
+                },
+                async ({path, kind, importer, resolveDir, pluginData}) => {
+                    if (pluginData === ownResolve) {
+                        return undefined;
+                    }
+                    return {
+                        ...(await pluginBuild.resolve(path, {
+                            kind,
+                            importer,
+                            resolveDir,
+                            pluginData: ownResolve,
+                        })),
+                        sideEffects: true,
+                    };
+                },
+            );
+        },
+    };
+}
+
+/**
+ * Throws when Node can't parse the bundle, or when the bundle never calls one of the functions that
+ * esbuild wraps its lazily loaded modules in, which leaves that module's exports `undefined`.
+ */
+async function assertValidBundle(bundlePath: string) {
+    await runShellCommand(`node --check ${JSON.stringify(bundlePath)}`, {
+        rejectOnError: true,
+    });
+    const bundle = await readFile(bundlePath, 'utf8');
+    const calledNames = new Set(bundle.match(/\binit_[\w$]+(?=\(\))/g));
+    const neverCalledNames = (bundle.match(/(?<=^var )init_[\w$]+(?= = __esm\()/gm) || []).filter(
+        (initName) => !calledNames.has(initName),
+    );
+    if (neverCalledNames.length) {
+        throw new Error(
+            `${bundlePath} never loads these modules: ${neverCalledNames.join(', ')}. Esbuild leaves out a lazily loaded module's call when the module is only imported through a 'sideEffects: false' package's index. Keep that index in the bundle, as ${createForgeAdapterIndexPlugin.name} does.`,
+        );
+    }
 }
 
 const [
@@ -139,11 +201,16 @@ await build({
     ],
     entryNames: '[name]',
     outdir: serverOutDir,
-    banner: {
-        /** Bundled CommonJS dependencies `require` Node's built-ins, which ES modules lack. */
-        js: "import {createRequire} from 'node:module'; const require = createRequire(import.meta.url);",
-    },
+    banner: nodeRequireBanner,
+    plugins: [
+        createForgeAdapterIndexPlugin(),
+    ],
 });
+await Promise.all(
+    (await readdir(serverOutDir)).map(async (fileName) => {
+        await assertValidBundle(resolve(serverOutDir, fileName));
+    }),
+);
 if (
     !(await buildBuiltInPlugins({
         findOutDir(pluginId) {
@@ -194,11 +261,15 @@ await Promise.all([
     ),
 ]);
 
-await runShellCommand('npm install --package-lock-only --ignore-scripts', {
-    cwd: releaseDir,
-    rejectOnError: true,
-    hookUpToConsole: true,
-});
+/** The release folder is its own npm project, so npm doesn't read this repo's `.npmrc` there. */
+await runShellCommand(
+    `npm install --package-lock-only --ignore-scripts --userconfig=${JSON.stringify(resolve(monorepoRoot, '.npmrc'))}`,
+    {
+        cwd: releaseDir,
+        rejectOnError: true,
+        hookUpToConsole: true,
+    },
+);
 
 await mkdir(assetDir);
 await runShellCommand(

@@ -13,6 +13,7 @@ export const testReviewHost: PluginServerHost = {
     readAgentStormCheckoutPath: throwUnmocked,
     loadSettings: throwUnmocked,
     loadFolderSettings: throwUnmocked,
+    readConfigFileFresh: throwUnmocked,
     listFolders: throwUnmocked,
     listFolderPrStatuses: throwUnmocked,
     findFolderRepoPath: throwUnmocked,

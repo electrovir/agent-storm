@@ -819,6 +819,7 @@ export default definePluginServer({
                         await prepareBotCheckout({
                             ...repo,
                             loadSettings: host.loadSettings,
+                            readConfigFileFresh: host.readConfigFileFresh,
                             isInstall,
                         });
                     } catch (error) {
