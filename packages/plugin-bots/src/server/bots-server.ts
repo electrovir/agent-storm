@@ -58,7 +58,12 @@ import {
 import {BotsNotificationName, botsNotificationTypes} from '../notification-types.js';
 import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
 import {findMissingBotArgs, toBotArgv} from '../util/bot-args.js';
-import {findLaneThread, pruneAiThreads, splitRunEnv} from './bot-ai-threads.js';
+import {
+    findLaneThread,
+    pruneAiThreads,
+    resolveThreadLocation,
+    splitRunEnv,
+} from './bot-ai-threads.js';
 import {startBotCallServer, type BotCallHandlers} from './bot-call-server.js';
 import {createBotId, createRepoId, listRepoBots, readRepoConfig} from './bot-discovery.js';
 import {
@@ -1177,6 +1182,7 @@ export default definePluginServer({
             run,
             ai,
             threadEnv,
+            workingDirectory,
             ...params
         }: Readonly<
             SelectFrom<
@@ -1197,6 +1203,13 @@ export default definePluginServer({
             }
         >) {
             const runSettings = readSettings(run.botId);
+            const location = await resolveThreadLocation({
+                repoPath: run.repoPath,
+                workingDirectory,
+                origin: params.origin,
+                findFolderRepoPath: host.findFolderRepoPath,
+                assertTrusted: assertFolderTrusted,
+            });
             const threadId = createCuid2();
             state.runThreadEnvs.set(threadId, threadEnv);
             return await (
@@ -1204,7 +1217,7 @@ export default definePluginServer({
             ).startPluginThread({
                 ...params,
                 threadId,
-                cwd: run.repoPath,
+                ...location,
                 provider: buildProviders[ai.provider],
                 model: ai.model,
                 effort: ai.effort ? buildEfforts[ai.effort] : undefined,

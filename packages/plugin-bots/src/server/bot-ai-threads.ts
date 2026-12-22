@@ -1,6 +1,35 @@
 import {type BotCallRequest} from '@agent-storm/bot/src/protocol.js';
+import {ThreadOrigin} from '@agent-storm/common';
+import {type PluginServerHost} from '@agent-storm/core/server';
 import {mapObjectValues, omitObjectKeys, type SelectFrom} from '@augment-vir/common';
+import {type assertFolderTrusted} from 'agent-storm-util';
 import {type StoredAiThreads} from './bots-storage.js';
+
+export async function resolveThreadLocation({
+    repoPath,
+    workingDirectory,
+    origin,
+    findFolderRepoPath,
+    assertTrusted,
+}: Readonly<{
+    repoPath: string;
+    workingDirectory: string | undefined;
+    origin: ThreadOrigin;
+    findFolderRepoPath: PluginServerHost['findFolderRepoPath'];
+    assertTrusted: typeof assertFolderTrusted;
+}>) {
+    if (origin === ThreadOrigin.User && workingDirectory && findFolderRepoPath(workingDirectory)) {
+        await assertTrusted(workingDirectory);
+        return {
+            cwd: workingDirectory,
+            workingDirectory: undefined,
+        };
+    }
+    return {
+        cwd: repoPath,
+        workingDirectory,
+    };
+}
 
 type StoredAiThread = StoredAiThreads['threads'][number];
 
