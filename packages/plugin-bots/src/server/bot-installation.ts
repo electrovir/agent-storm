@@ -50,18 +50,19 @@ export function findBotCandidates({
         configured: ReadonlyArray<string>;
     }>
 >) {
-    return removeDuplicates([
-        ...(listed || []),
-        ...discovered,
-    ]).map((name) => {
+    const candidates = listed
+        ? [
+              ...listed,
+              ...discovered.filter((name) => configured && !configured.includes(name)),
+          ]
+        : discovered;
+    return removeDuplicates(candidates).map((name) => {
         return {
             name,
             error:
-                !listed || listed.includes(name)
-                    ? undefined
-                    : configured?.includes(name)
-                      ? 'The bot’s availability check excluded it from this checkout.'
-                      : 'The default branch did not list this bot.',
+                listed && !listed.includes(name)
+                    ? 'The default branch did not list this bot.'
+                    : undefined,
         };
     });
 }

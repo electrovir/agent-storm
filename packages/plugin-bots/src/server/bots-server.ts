@@ -523,27 +523,19 @@ export default definePluginServer({
             if (!(await isFolderTrusted(repoPath)) || !(await isFolderTrusted(folder))) {
                 return undefined;
             }
-            const config = await readRepoConfig(folder);
-            if (!config) {
-                return undefined;
-            }
-            const names = config.botNames.length
-                ? config.botNames
-                : getObjectTypedKeys((await host.loadFolderSettings(folder))[0]?.bots || {}).filter(
-                      check.isString,
-                  );
+            const config = await readRepoConfig(folder, host.loadFolderSettings);
             /**
              * A TS or JS config isn't run before approval, so its bot names are unknown and a text
              * match for a `bots` key stands in.
              */
-            if (!names.length && !/\bbots['"]?\s*:/.test(config.contents)) {
+            if (!config || (!config.botNames?.length && !/\bbots['"]?\s*:/.test(config.contents))) {
                 return undefined;
             }
             return {
                 folder,
                 repoPath,
                 remote: await readBotRemote(folder),
-                names,
+                names: config.botNames || [],
                 configPath: config.configPath,
             };
         }
@@ -587,7 +579,7 @@ export default definePluginServer({
             try {
                 await assertFolderTrusted(checkout);
                 const config = assertWrap.isDefined(
-                    await readRepoConfig(checkout),
+                    await readRepoConfig(checkout, host.loadFolderSettings),
                     'No bot config in the bot checkout.',
                 );
                 const repo = {

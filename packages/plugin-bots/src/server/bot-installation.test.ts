@@ -27,7 +27,7 @@ describe(findBotCandidates.name, () => {
         );
     });
 
-    it('distinguishes a filtered bot from a missing bot after setup', () => {
+    it('hides unavailable bots but flags bots missing from the default branch', () => {
         const candidates = findBotCandidates({
             discovered: [
                 'available',
@@ -61,16 +61,21 @@ describe(findBotCandidates.name, () => {
                     false,
                 ],
                 [
-                    'filtered',
-                    true,
-                ],
-                [
                     'missing',
                     true,
                 ],
             ],
         );
-        assert.notStrictEquals(candidates[2]?.error, candidates[3]?.error);
+    });
+
+    it('trusts an empty list when the configured names are unknown', () => {
+        assert.deepEquals(
+            findBotCandidates({
+                discovered: ['filtered'],
+                listed: [],
+            }),
+            [],
+        );
     });
 });
 
