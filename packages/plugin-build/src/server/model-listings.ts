@@ -1,5 +1,6 @@
-import {type SelectFrom} from '@augment-vir/common';
-import {type AiProvider, type ProviderModel} from '../build-api.js';
+import {check} from '@augment-vir/assert';
+import {awaitedForEach, wait, wrapPromiseInTimeout, type SelectFrom} from '@augment-vir/common';
+import {AiProvider, type ProviderModel} from '../build-api.js';
 import {type openListingCache} from './listing-cache.js';
 
 /** Whose models to list: a provider logged in with an auth method, or with the server's own login. */
@@ -9,24 +10,29 @@ export type ModelListingTarget = Readonly<{
     authMethodId: string;
 }>;
 
-/**
- * Lists each provider's models once per process for each auth method, keeping each listing in the
- * listing cache under `provider:authMethodId`. Reads answer from that cache while a listing runs. A
- * failed listing is dropped so the next read retries.
- */
+/** Reads keep showing the last successful listing while a refresh runs. */
 export function createModelListings({
     listModels,
     listingCache,
+    onChange,
 }: Readonly<{
-    listModels(target: ModelListingTarget): Promise<ProviderModel[]>;
+    listModels(
+        target: ModelListingTarget,
+        previousModels: ReadonlyArray<Readonly<ProviderModel>> | undefined,
+    ): Promise<ProviderModel[]>;
     listingCache: SelectFrom<
         Awaited<ReturnType<typeof openListingCache>>,
         {readModels: true; saveModels: true}
     >;
+    onChange(target: ModelListingTarget, models: ProviderModel[]): void;
 }>) {
     const listings = new Map<
         string,
-        ModelListingTarget & Readonly<{listing: Promise<ProviderModel[]>}>
+        {
+            target: ModelListingTarget;
+            listing: Promise<ProviderModel[]> | undefined;
+            isPending: boolean;
+        }
     >();
 
     function toKey({provider, authMethodId}: ModelListingTarget) {
@@ -35,24 +41,41 @@ export function createModelListings({
 
     function list(target: ModelListingTarget) {
         const key = toKey(target);
-        const existing = listings.get(key);
-        if (existing) {
-            return existing.listing;
-        }
-        const listing = listModels(target);
-        listings.set(key, {
-            ...target,
+        const previous = listings.get(key);
+        const listing = wrapPromiseInTimeout(
+            {
+                minutes: 2,
+            },
+            listModels(target, listingCache.readModels(key)),
+        );
+        const entry = {
+            target,
             listing,
-        });
+            isPending: true,
+        };
+        listings.set(key, entry);
         void listing.then(
             (models) => {
-                if (listings.get(key)?.listing === listing) {
+                if (listings.get(key) !== entry) {
+                    return;
+                }
+                entry.isPending = false;
+                const cached = listingCache.readModels(key);
+                const isRefresh = !!cached || !!previous;
+                if (!check.deepEquals(cached, models)) {
                     listingCache.saveModels(key, models);
+                    if (isRefresh) {
+                        onChange(target, models);
+                    }
                 }
             },
             () => {
-                if (listings.get(key)?.listing === listing) {
-                    listings.delete(key);
+                if (listings.get(key) === entry) {
+                    listings.set(key, {
+                        target,
+                        listing: undefined,
+                        isPending: false,
+                    });
                 }
             },
         );
@@ -61,34 +84,57 @@ export function createModelListings({
 
     return {
         async read(target: ModelListingTarget) {
-            const listing = list(target);
-            return listingCache.readModels(toKey(target)) || (await listing);
+            const key = toKey(target);
+            const listing = listings.get(key)?.listing || list(target);
+            const cached = listingCache.readModels(key);
+            if (
+                target.provider === AiProvider.Claude &&
+                !cached?.some((model) => model.resolvedId)
+            ) {
+                try {
+                    return await listing;
+                } catch (error) {
+                    if (cached) {
+                        return cached;
+                    }
+                    throw error;
+                }
+            }
+            return cached || (await listing);
+        },
+        forget(authMethodId: string) {
+            listings.forEach(({target}, key) => {
+                if (target.authMethodId === authMethodId) {
+                    listings.delete(key);
+                }
+            });
         },
         /**
-         * Lists the provider's models again for the server's own login and every auth method listed
-         * so far, as after its CLI updated.
+         * Lists again every login listed so far, one at a time, swallowing failures. With
+         * `provider`, as after its CLI or SDK updated, this also covers the server login and
+         * supersedes listings still running. Without it, running listings are left alone.
          */
-        relist(provider: AiProvider) {
-            const authMethodIds = new Set([
-                '',
-                ...[...listings.values()]
-                    .filter((entry) => entry.provider === provider)
-                    .map((entry) => entry.authMethodId),
-            ]);
-            return [...authMethodIds].map((authMethodId) => {
-                listings.delete(
-                    toKey({
-                        provider,
-                        authMethodId,
-                    }),
-                );
-                return {
-                    authMethodId,
-                    listing: list({
-                        provider,
-                        authMethodId,
-                    }),
-                };
+        async relist(this: void, provider?: AiProvider) {
+            const targets = [...listings.values()]
+                .map(({target}) => target)
+                .filter((target) => !provider || target.provider === provider);
+            if (provider && !targets.some((target) => !target.authMethodId)) {
+                targets.unshift({
+                    provider,
+                    authMethodId: '',
+                });
+            }
+            await awaitedForEach(targets, async (target, index) => {
+                if (index) {
+                    await wait({
+                        milliseconds: 500,
+                    });
+                }
+                const entry = listings.get(toKey(target));
+                if ((!entry && target.authMethodId) || (!provider && entry?.isPending)) {
+                    return;
+                }
+                await list(target).catch(() => undefined);
             });
         },
     };

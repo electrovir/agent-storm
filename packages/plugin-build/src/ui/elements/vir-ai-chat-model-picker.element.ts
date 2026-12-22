@@ -47,6 +47,7 @@ import {
     listenToSpeedTierProblems,
 } from '../../util/build-client.js';
 import {indexFirstById} from '../../util/index-first-by-id.js';
+import {findListedModel, readPickedModelId} from '../../util/provider-model.js';
 import {readEffectiveEffort, reasoningEffortLabels} from '../../util/reasoning-effort.js';
 import {VirAiChatChipMenu, type ChipMenuControls} from './vir-ai-chat-chip-menu.element.js';
 import {VirAiChatCustomProviderForm} from './vir-ai-chat-custom-provider-form.element.js';
@@ -194,30 +195,6 @@ function groupModelListings(listings: ReadonlyArray<ModelListing>) {
     });
 }
 
-const selectedModelByList = new WeakMap<
-    ReadonlyArray<Readonly<ProviderModel>>,
-    Readonly<{
-        modelId: string;
-        model: Readonly<ProviderModel> | undefined;
-    }>
->();
-
-function findListedModel(models: ReadonlyArray<Readonly<ProviderModel>>, modelId: string) {
-    if (!models.length) {
-        return undefined;
-    }
-    const cached = selectedModelByList.get(models);
-    if (cached && cached.modelId === modelId) {
-        return cached.model;
-    }
-    const model = models.find(({id, isDefault}) => (modelId ? id === modelId : isDefault));
-    selectedModelByList.set(models, {
-        modelId,
-        model,
-    });
-    return model;
-}
-
 const searchTextByModel = new WeakMap<
     Readonly<ProviderModel>,
     Readonly<
@@ -226,6 +203,7 @@ const searchTextByModel = new WeakMap<
             {
                 name: true;
                 id: true;
+                resolvedId: true;
                 description: true;
             }
         >
@@ -236,6 +214,7 @@ function cacheModelSearchText(model: Readonly<ProviderModel>) {
     const searchText = {
         name: model.name.toLowerCase(),
         id: model.id.toLowerCase(),
+        resolvedId: model.resolvedId?.toLowerCase(),
         description: model.description.toLowerCase(),
     };
     searchTextByModel.set(model, searchText);
@@ -274,6 +253,7 @@ function readMatchingRows(
                   return (
                       searchText.name.includes(query) ||
                       searchText.id.includes(query) ||
+                      searchText.resolvedId?.includes(query) ||
                       searchText.description.includes(query)
                   );
               },
@@ -1075,7 +1055,11 @@ export const VirAiChatModelPicker = defineAppElement<
                     detail: {
                         provider: row.provider,
                         customProviderId: row.customProviderId,
-                        model: row.model.id,
+                        model: readPickedModelId({
+                            model: row.model,
+                            selectedModel: selectedRow?.model,
+                            currentModelId: inputs.model,
+                        }),
                         effort:
                             effort && row.model.supportedEfforts.includes(effort)
                                 ? effort
@@ -1125,7 +1109,11 @@ export const VirAiChatModelPicker = defineAppElement<
                 const {problem} = await buildClient.call('checkSpeedTier', {
                     provider: row.provider,
                     authMethodId: checkedAuthMethodId,
-                    model: row.model.id,
+                    model: readPickedModelId({
+                        model: row.model,
+                        selectedModel: selectedRow?.model,
+                        currentModelId: inputs.model,
+                    }),
                     speedTier,
                     threadId: inputs.threadId,
                 });

@@ -263,6 +263,8 @@ export type ProviderAdapter = Readonly<{
              * models for. Unset inherits the server's.
              */
             env: Record<string, string> | undefined;
+            /** The same login's last listing, for a provider that stops listing replaced models. */
+            previousModels?: ReadonlyArray<Readonly<ProviderModel>> | undefined;
         }>,
     ): Promise<ProviderModel[]>;
     /**

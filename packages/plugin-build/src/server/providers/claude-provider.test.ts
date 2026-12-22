@@ -1,14 +1,29 @@
 import {InMemorySessionStore, query} from '@anthropic-ai/claude-agent-sdk';
 import {assert, assertWrap} from '@augment-vir/assert';
+import {selectFrom, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile} from 'node:fs/promises';
+import {
+    cp,
+    mkdir,
+    mkdtemp,
+    readdir,
+    readFile,
+    realpath,
+    rm,
+    utimes,
+    writeFile,
+} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {type ProviderModel} from '../../build-api.js';
+import {findListedModel, readPickedModelId} from '../../util/provider-model.js';
 import {claudePluginDir, claudePluginName} from '../agent-storm-skills.js';
 import {
     createClaudeProvider,
     findClaudeExecutable,
+    listClaudeModels,
     parseClaudeModelName,
+    waitForClaudeExecutable,
 } from './claude-provider.js';
 
 const installedCopyDescription = 'The installed marketplace copy.';
@@ -122,9 +137,10 @@ describe('claude provider plugins', () => {
                 installedOnlyQuery.close();
             }
 
+            const provider = await createClaudeProvider(new InMemorySessionStore());
             assert.deepEquals(
                 selectPluginSkills(
-                    await createClaudeProvider(new InMemorySessionStore()).listCommands({
+                    await provider.listCommands({
                         cwd: root,
                     }),
                 ),
@@ -170,6 +186,48 @@ describe(findClaudeExecutable.name, () => {
     });
 });
 
+describe(waitForClaudeExecutable.name, () => {
+    it('waits until a reinstalled binary is fully written', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'claude-executable-'));
+        const executablePath = join(root, 'claude');
+        const progress = {
+            isReady: false,
+        };
+        try {
+            const waiting = waitForClaudeExecutable(executablePath).then(() => {
+                progress.isReady = true;
+            });
+            await wait({
+                milliseconds: 700,
+            });
+            assert.isFalse(progress.isReady, 'Missing binary.');
+            await writeFile(executablePath, '', {
+                mode: 0o755,
+            });
+            await wait({
+                milliseconds: 1200,
+            });
+            assert.isFalse(progress.isReady, 'Binary still being written.');
+            await utimes(executablePath, 0, 0);
+            await waiting;
+            assert.isTrue(progress.isReady);
+        } finally {
+            await rm(root, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('gives up quietly on a binary that never appears', async () => {
+        assert.isUndefined(
+            await waitForClaudeExecutable(join(tmpdir(), 'missing-claude-executable'), {
+                milliseconds: 100,
+            }),
+        );
+    });
+});
+
 describe(parseClaudeModelName.name, () => {
     it('splits a name into its lowercase variant and numeric version', () => {
         assert.deepEquals(parseClaudeModelName('Opus 5.5'), {
@@ -182,5 +240,141 @@ describe(parseClaudeModelName.name, () => {
     });
     it('gives undefined for a name without a version', () => {
         assert.isUndefined(parseClaudeModelName('Default (recommended)'));
+    });
+});
+
+describe(listClaudeModels.name, () => {
+    const opus = {
+        value: 'opus',
+        resolvedModel: 'claude-opus-5-5',
+        displayName: 'Opus',
+        description: 'Opus 5.5 · Complex tasks',
+    };
+    const models = listClaudeModels([
+        {
+            ...opus,
+            value: 'default',
+        },
+        opus,
+        {
+            value: 'sonnet',
+            resolvedModel: 'claude-sonnet-5-5',
+            displayName: 'Sonnet',
+            description: 'Sonnet 5.5 · Everyday tasks',
+        },
+    ]);
+
+    it('selects the same row for a pin and its alias, including the default', () => {
+        assert.deepEquals(
+            models.filter((model) => !model.isLegacy).map((model) => model.id),
+            [
+                'opus',
+                'sonnet',
+            ],
+        );
+        assert.deepEquals(
+            [
+                '',
+                'opus',
+                'claude-opus-5-5',
+                'sonnet',
+                'claude-sonnet-5-5',
+                'claude-sonnet-9',
+            ].map((id) => findListedModel(models, id)?.name),
+            [
+                'Opus 5.5',
+                'Opus 5.5',
+                'Opus 5.5',
+                'Sonnet 5.5',
+                'Sonnet 5.5',
+                undefined,
+            ],
+        );
+    });
+
+    it('keeps a pin for settings changes and uses the new alias when switching models', () => {
+        const modelId = 'claude-sonnet-5-5';
+        const selectedModel = assertWrap.isDefined(findListedModel(models, modelId));
+        assert.deepEquals(
+            models
+                .filter((model) => !model.isLegacy)
+                .map((model) => {
+                    return readPickedModelId({
+                        model,
+                        selectedModel,
+                        currentModelId: modelId,
+                    });
+                }),
+            [
+                'opus',
+                modelId,
+            ],
+        );
+    });
+
+    it('follows the reported target when an alias moves to a new version', () => {
+        const listing = listClaudeModels([
+            {
+                ...opus,
+                resolvedModel: 'future-model',
+            },
+        ]);
+        assert.strictEquals(findListedModel(listing, 'future-model')?.id, 'opus');
+        assert.isUndefined(findListedModel(listing, 'unlisted-model'));
+    });
+
+    it('keeps a replaced version as an older model through later listings', () => {
+        function listOpus(version: string, previousModels?: ReadonlyArray<ProviderModel>) {
+            return listClaudeModels(
+                [
+                    {
+                        ...opus,
+                        resolvedModel: `claude-opus-${version}`,
+                        description: `Opus ${version} · Complex tasks`,
+                        supportsFastMode: version === '97',
+                    },
+                ],
+                previousModels,
+            );
+        }
+        const listing = listOpus('99', listOpus('98', listOpus('97')));
+        assert.deepEquals(
+            listing
+                .filter((model) => model.name.startsWith('Opus 9'))
+                .map((model) => {
+                    return {
+                        ...selectFrom(model, {
+                            id: true,
+                            name: true,
+                            isDefault: true,
+                            isLegacy: true,
+                        }),
+                        hasFastMode: !!model.speedTiers.length,
+                    };
+                }),
+            [
+                {
+                    id: 'opus',
+                    name: 'Opus 99',
+                    isDefault: false,
+                    isLegacy: false,
+                    hasFastMode: false,
+                },
+                {
+                    id: 'claude-opus-98',
+                    name: 'Opus 98',
+                    isDefault: false,
+                    isLegacy: true,
+                    hasFastMode: false,
+                },
+                {
+                    id: 'claude-opus-97',
+                    name: 'Opus 97',
+                    isDefault: false,
+                    isLegacy: true,
+                    hasFastMode: true,
+                },
+            ],
+        );
     });
 });

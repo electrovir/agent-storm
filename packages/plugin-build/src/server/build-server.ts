@@ -157,7 +157,7 @@ import {createModelListings} from './model-listings.js';
 import {readPathEntries} from './path-entries.js';
 import {assertPluginLaunchOwner, type PluginLaunch} from './plugin-launch.js';
 import {createAntigravityProvider} from './providers/antigravity-provider.js';
-import {createClaudeProvider} from './providers/claude-provider.js';
+import {openClaudeSdk} from './providers/claude-sdk.js';
 import {
     codexCustomProvider,
     codexProvider,
@@ -474,8 +474,13 @@ export default definePluginServer({
             log.warning(`Converting Build v1 worktrees failed: ${extractErrorMessage(error)}`);
         });
 
-        const providers: Readonly<Record<AiProvider, ProviderAdapter>> = {
-            [AiProvider.Claude]: createClaudeProvider(createClaudeSessionStore(prismaClient)),
+        const claudeSdk = await openClaudeSdk({
+            dataDir,
+            sessionStore: createClaudeSessionStore(prismaClient),
+            tempDir,
+        });
+        const providers: Record<AiProvider, ProviderAdapter> = {
+            [AiProvider.Claude]: claudeSdk.provider,
             [AiProvider.Codex]: codexProvider,
             [AiProvider.Antigravity]: createAntigravityProvider({
                 dataDir,
@@ -1009,7 +1014,14 @@ export default definePluginServer({
         >();
         const modelListings = createModelListings({
             listingCache,
-            listModels({provider, authMethodId}) {
+            onChange({provider, authMethodId}, models) {
+                emit('modelsChanged', {
+                    provider,
+                    authMethodId: authMethodId || undefined,
+                    models,
+                });
+            },
+            listModels({provider, authMethodId}, previousModels) {
                 return tracePerfSpan(`${provider} listModels`, async () => {
                     const authMethod = authMethodId
                         ? await authMethodStore.findWithSecret(authMethodId)
@@ -1028,6 +1040,7 @@ export default definePluginServer({
                                 provider,
                                 authEnv: toAuthEnv(authMethod),
                             }),
+                        previousModels,
                     });
                 });
             },
@@ -1088,25 +1101,7 @@ export default definePluginServer({
                     cliUpdates,
                 });
             },
-            async onUpdated(provider) {
-                /** The saved listings came from the CLI before it updated. */
-                await Promise.all(
-                    modelListings.relist(provider).map(async ({authMethodId, listing}) => {
-                        /**
-                         * A login that can't list, such as a since-deleted auth method, doesn't
-                         * fail the update.
-                         */
-                        const models = await listing.catch(() => undefined);
-                        if (models) {
-                            emit('modelsChanged', {
-                                provider,
-                                authMethodId: authMethodId || undefined,
-                                models,
-                            });
-                        }
-                    }),
-                );
-            },
+            onUpdated: modelListings.relist,
         });
         /**
          * Each provider's commands and skills in each folder, by `provider:cwd`. Kept only briefly,
@@ -4003,6 +3998,7 @@ export default definePluginServer({
             },
             async deleteAuthMethod({id}) {
                 const deleted = await authMethodStore.remove(id);
+                modelListings.forget(id);
                 forgetPlanLoginLimits(id);
                 if (await speedTierProblemStore.forgetAuthMethod(id)) {
                     emitSpeedTierProblems();
@@ -4810,6 +4806,34 @@ export default definePluginServer({
         const archivedOnStartThreadIds = new Set(await archiveThreadsWithDeletedFolders());
         await createWorktreeThreads();
 
+        const updateClaudeSdk = skipWhileRunning(async () => {
+            const updated = await claudeSdk.update().catch((error: unknown) => {
+                log.warning(`Updating the Claude SDK failed: ${extractErrorMessage(error)}`);
+                return undefined;
+            });
+            if (updated) {
+                providers[AiProvider.Claude] = updated;
+                await modelListings.relist(AiProvider.Claude);
+            }
+        });
+        void updateClaudeSdk();
+        const modelRefreshInterval = setInterval(
+            skipWhileRunning(async () => {
+                await Promise.all([
+                    updateClaudeSdk(),
+                    modelListings.relist(),
+                ]);
+            }),
+            convertDuration(
+                {
+                    minutes: 30,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds,
+        );
+
         const idleSessionSweep = setInterval(
             () => {
                 void releaseIdleSessions();
@@ -5085,6 +5109,7 @@ export default definePluginServer({
                 clearInterval(deletedWorktreeSweep);
                 clearInterval(archivedThreadTrimSweep);
                 clearInterval(idleSessionSweep);
+                clearInterval(modelRefreshInterval);
                 stopFolderPrListener();
                 stopFirstAdminListener();
                 /**

@@ -551,8 +551,11 @@ export const approvalRequestShape = defineShape({
 export type ApprovalRequest = typeof approvalRequestShape.runtimeType;
 
 export const providerModelShape = defineShape({
-    /** What a thread's `model` holds to use this model. */
     id: '',
+    /** The provider's current target for this alias. A thread can pin it directly. */
+    resolvedId: optionalShape('', {
+        alsoUndefined: true,
+    }),
     name: '',
     description: '',
     /** The model a thread with an empty `model` uses. */

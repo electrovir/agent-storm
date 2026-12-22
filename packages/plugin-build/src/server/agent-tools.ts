@@ -27,6 +27,7 @@ import {
     type UserQuestion,
     usesCustomProvider,
 } from '../build-api.js';
+import {findListedModel} from '../util/provider-model.js';
 import {resolveReviewSkill} from './review-skill.js';
 import {createWorktreeName} from './thread-names.js';
 import {type ThreadStore} from './thread-store.js';
@@ -369,9 +370,7 @@ async function assertUltracodeSupported({
     const {models} = await calls.listModels({
         provider,
     });
-    const selectedModel = models.find((candidate) => {
-        return model ? candidate.id === model : candidate.isDefault;
-    });
+    const selectedModel = findListedModel(models, model);
     if (!selectedModel?.supportsUltracode) {
         const modelLabel = model || `The default ${provider} model`;
         throw new Error(
