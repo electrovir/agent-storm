@@ -1300,15 +1300,19 @@ describe('move_to_worktree', () => {
         assert.isEmpty(afterTurnActions);
     });
 
-    it("checks a worktree root's branch names from one of its worktrees", async () => {
-        const {context} = createTestContext();
+    it('checks the branch and moves from a worktree root when isFreshThread is omitted', async () => {
+        const {context, requests, afterTurnActions} = createTestContext([
+            {
+                ...baseThread,
+                userMessageCount: 2,
+            },
+        ]);
         const checkedFolders: string[] = [];
         await runTool({
             name: 'move_to_worktree',
             input: {
-                isFreshThread: true,
-                isRequestedByUser: true,
                 branchName: 'eng-12-fix-login',
+                continuationPrompt: 'Fix the login page.',
             },
             context: {
                 ...context,
@@ -1338,6 +1342,15 @@ describe('move_to_worktree', () => {
         assert.deepEquals(checkedFolders, [
             `${baseThread.cwd}/dev`,
         ]);
+        await Promise.all(afterTurnActions.map(async (action) => await action()));
+        assert.deepEquals(
+            requests.map(({call}) => call),
+            [
+                'requestApproval',
+                'moveToWorktree',
+                'sendMessage',
+            ],
+        );
     });
 
     it('switches a worktree on the default branch to a new branch and stays in it', async () => {
@@ -1664,6 +1677,25 @@ describe('move_to_worktree', () => {
                 MoveToWorktreeOutcome.StaysInWorktree,
                 MoveToWorktreeOutcome.StaysInWorktree,
             ]);
+        });
+
+        it('leaves an existing worktree alone when isFreshThread is omitted', async () => {
+            const {context, requests} = createWorktreeContext();
+            await runTool({
+                name: 'move_to_worktree',
+                input: {
+                    branchName: 'eng-12-fix-login',
+                    continuationPrompt: 'Fix the login page.',
+                },
+                context,
+            });
+            assert.deepEquals(
+                requests.map(({call}) => call),
+                [
+                    'requestApproval',
+                    'createThread',
+                ],
+            );
         });
 
         it('requires a continuation prompt to start a new thread', async () => {

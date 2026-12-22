@@ -854,7 +854,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'move_to_worktree',
         description: [
-            "Starts this thread's work in a new git worktree, on a new branch, and runs the repo's post-worktree command there. Returns `outcome`, saying which of four cases happened, and a `message` to follow. isFreshThread decides between keeping the work in this thread and handing it to a new one, never the folder's git state.",
+            "Starts this thread's work in a new git worktree, on a new branch, and runs the repo's post-worktree command there. Returns `outcome`, saying which of four cases happened, and a `message` to follow. Pass isFreshThread to decide whether this thread keeps the work or hands it to a new one.",
             `${MoveToWorktreeOutcome.MovesAfterTurn}: a fresh thread in a checkout or a worktree root moves into the new worktree when your turn ends, then gets continuationPrompt, so call this last and then end your turn.`,
             `${MoveToWorktreeOutcome.StaysInWorktree}: a fresh thread already in a worktree stays there, keeping every change and commit in it, so keep working right here in this same turn. A worktree on the default branch first switches to a new branch that keeps its uncommitted changes. With baseFolder, this thread's branch first moves to baseFolder's commit.`,
             `${MoveToWorktreeOutcome.StartedNewThread}: for a thread that isn't fresh, from any folder, a new thread starts in a new worktree with continuationPrompt as its first message, which this case requires, and this thread stays where it is. Returns its threadId and folder. End your turn.`,
@@ -870,7 +870,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 isFreshThread: {
                     type: 'boolean',
                     description:
-                        "True when the request for this work is this thread's first message, not counting messages Agent Storm or a skill run sent it, such as a continuation prompt. False when the thread talked about or did anything else before that request. Changes this thread made for the request itself never make it stale.",
+                        "True when this work continues the thread's first request, including follow-up discussion and edits. Ignore messages from Agent Storm or a skill run. False when the thread discussed or did other work first. If omitted, the tool moves this thread from a checkout or worktree root and starts a separate thread from an existing worktree.",
                 },
                 continuationPrompt: {
                     type: 'string',
@@ -893,9 +893,6 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                         "A worktree of this thread's repo, from list_folders, whose checked-out commit the new branch starts from. Use it to stack this work on that worktree's branch.",
                 },
             },
-            required: [
-                'isFreshThread',
-            ],
         },
         async run({callerId, input, context, signal}) {
             const thread = await context.findThread(callerId);
@@ -922,13 +919,14 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                           thread,
                           folders,
                       });
+            const keepThread = input.isFreshThread ?? !isThreadInWorktree;
             if (!isThreadInWorktree && !(await context.canCreateWorktree(thread.cwd))) {
                 return {
                     outcome: MoveToWorktreeOutcome.StaysInCheckout,
                     folder: thread.cwd,
                     message: `${thread.cwd} is a plain checkout and the "Allow worktrees of plain checkouts" setting is off, so no worktree was made. Do the work right here in this same turn: don't end your turn, and don't start another thread for it.`,
                 };
-            } else if (input.isFreshThread && isThreadInWorktree) {
+            } else if (keepThread && isThreadInWorktree) {
                 if (checkout?.isOnDefaultBranch) {
                     const branch = input.branchName || createWorktreeName(thread.title);
                     await context.createBranch({
@@ -985,9 +983,9 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                         .filter(Boolean)
                         .join(' '),
                 };
-            } else if (!input.isFreshThread && !input.continuationPrompt) {
+            } else if (!keepThread && !input.continuationPrompt) {
                 throw new Error(
-                    "This thread isn't fresh, so the new work goes to a new thread in a new worktree. Call move_to_worktree again with continuationPrompt set to that work, as the new thread's first message.",
+                    "Call move_to_worktree again with continuationPrompt describing the work to do. It becomes the new thread's first message.",
                 );
             } else if (
                 input.branchName &&
@@ -1017,26 +1015,24 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     ? ApprovalDecision.Approve
                     : await context.requestApproval({
                           threadId: callerId,
-                          title: input.isFreshThread
+                          title: keepThread
                               ? 'Move this thread to a new worktree'
                               : 'Start a new thread in a new worktree',
                           detail: [
-                              input.isFreshThread
-                                  ? thread.cwd
-                                  : input.baseFolder || thread.repoPath,
-                              input.isFreshThread && input.baseFolder
+                              keepThread ? thread.cwd : input.baseFolder || thread.repoPath,
+                              keepThread && input.baseFolder
                                   ? `, branched from ${input.baseFolder}`
                                   : '',
                               input.branchName ? `, on branch ${input.branchName}` : '',
                           ].join(''),
-                          reason: input.isFreshThread
+                          reason: keepThread
                               ? 'Makes a new git worktree of this folder, on a new branch, and moves this thread into it.'
-                              : 'This thread did other work before this request, so this makes a new git worktree, on a new branch, and starts a new thread in it for the new work.',
+                              : 'Leaves this thread where it is and starts a new thread in a new git worktree on a new branch.',
                           signal,
                       });
                 if (decision === ApprovalDecision.Decline) {
                     throw new Error('The user declined making a new worktree.');
-                } else if (input.isFreshThread) {
+                } else if (keepThread) {
                     context.runAfterTurn(callerId, async () => {
                         const {thread} = await context.calls.moveToWorktree({
                             threadId: callerId,
@@ -1080,8 +1076,8 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                         threadId: newThread.id,
                         folder: newThread.cwd,
                         message: newThread.worktreeBranch
-                            ? `This thread isn't fresh, so thread ${newThread.id} started in a new worktree at ${newThread.cwd} with continuationPrompt as its first message, and does the work there. End your turn now.`
-                            : `This thread isn't fresh, so thread ${newThread.id} started with continuationPrompt as its first message, but making its worktree failed, so it works in ${newThread.cwd}. Tell the user, then end your turn.`,
+                            ? `Thread ${newThread.id} started in a new worktree at ${newThread.cwd} with continuationPrompt as its first message, and does the work there. End your turn now.`
+                            : `Thread ${newThread.id} started with continuationPrompt as its first message, but making its worktree failed, so it works in ${newThread.cwd}. Tell the user, then end your turn.`,
                     };
                 }
             }

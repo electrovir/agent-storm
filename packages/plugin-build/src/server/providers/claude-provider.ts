@@ -97,7 +97,7 @@ export const bundledSdkUrl = import.meta.resolve(sdkPackage);
 /**
  * How long a working session may send nothing before it counts as stalled. Claude Code streams
  * every reply and reports a running command's progress, so a healthy session is never this quiet.
- * It outlasts `agentToolTimeout`, the longest an Agent Storm tool call can keep it waiting.
+ * It outlasts an Agent Storm tool call's own work. Time spent waiting on the user doesn't count.
  */
 const stallTimeout = {
     minutes: 15,
@@ -1172,8 +1172,6 @@ export async function createClaudeProvider(
                 isSettled: true,
                 /** Epoch milliseconds of the latest message from Claude Code or the user. */
                 lastActivityAt: Date.now(),
-                /** Approvals and questions waiting on the user, which no stall timeout applies to. */
-                userRequestCount: 0,
                 /** Cron and `/loop` tasks scheduled as of the latest reply's end. */
                 sessionCronCount: 0,
                 /** Settles once every earlier `send` has queued its message. */
@@ -1215,16 +1213,6 @@ export async function createClaudeProvider(
                 );
             };
 
-            async function waitForUser<Answer>(request: Promise<Answer>) {
-                state.userRequestCount++;
-                try {
-                    return await request;
-                } finally {
-                    state.userRequestCount--;
-                    state.lastActivityAt = Date.now();
-                }
-            }
-
             const canUseTool: CanUseTool = async (toolName, input, {signal, toolUseID, title}) => {
                 const approvalKey = createApprovalKey(toolName, input);
                 const allowed = {
@@ -1247,21 +1235,19 @@ export async function createClaudeProvider(
                         name: toolName,
                         input,
                     });
-                    const decision = await waitForUser(
-                        sink.requestApproval(
-                            {
-                                kind: claudeApprovalKinds[tool.kind],
-                                title: tool.title || toolName,
-                                detail: tool.text,
-                                /** Claude writes a plain-words summary of what each command does. */
-                                reason:
-                                    (check.isString(input.description) && input.description) ||
-                                    title ||
-                                    '',
-                                providerRequestId: toolUseID,
-                            },
-                            signal,
-                        ),
+                    const decision = await sink.requestApproval(
+                        {
+                            kind: claudeApprovalKinds[tool.kind],
+                            title: tool.title || toolName,
+                            detail: tool.text,
+                            /** Claude writes a plain-words summary of what each command does. */
+                            reason:
+                                (check.isString(input.description) && input.description) ||
+                                title ||
+                                '',
+                            providerRequestId: toolUseID,
+                        },
+                        signal,
                     );
                     const results: Readonly<Record<ApprovalDecision, () => PermissionResult>> = {
                         [ApprovalDecision.Approve]() {
@@ -1751,9 +1737,15 @@ export async function createClaudeProvider(
 
             const stallCheck = setInterval(
                 () => {
+                    /**
+                     * An Agent Storm tool that asks the user keeps its call open, with Claude Code
+                     * sending nothing, until they answer.
+                     */
+                    if (sink.isWaitingOnUser()) {
+                        state.lastActivityAt = Date.now();
+                    }
                     if (
                         (!state.isReplying && !state.backgroundTaskIds.length) ||
-                        state.userRequestCount ||
                         Date.now() - state.lastActivityAt <
                             convertDuration(stallTimeout, {
                                 milliseconds: true,

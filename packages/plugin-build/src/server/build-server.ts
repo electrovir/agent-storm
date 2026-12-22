@@ -1607,6 +1607,13 @@ export default definePluginServer({
                         });
                     }
                 },
+                isWaitingOnUser() {
+                    return [
+                        ...pendingApprovals.values(),
+                    ].some((pending) => {
+                        return pending.threadId === threadId && !pending.isAskUser;
+                    });
+                },
                 async reportStall() {
                     if (isCurrent()) {
                         await recoverStalledThread(threadId);

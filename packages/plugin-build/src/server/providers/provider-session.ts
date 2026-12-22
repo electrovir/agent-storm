@@ -102,6 +102,11 @@ export type ProviderSink = Readonly<{
     setStatus(status: ThreadStatus): MaybePromise<void>;
     setBackgroundTaskCount(count: number): MaybePromise<void>;
     /**
+     * Whether the thread has a request the user hasn't answered, from the provider or from one of
+     * Agent Storm's tools, that holds up the session's work. `ask_user` questions don't.
+     */
+    isWaitingOnUser(): boolean;
+    /**
      * The provider's process stopped responding mid-work. Kills it and has the agent continue in a
      * new one.
      */
