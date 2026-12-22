@@ -1,6 +1,8 @@
 import {
     defineAppElement,
+    groupPaneAttentionScopes,
     isAdminLoggedIn,
+    paneAttentionDisplays,
     SettingsSection,
     VirSidebarOptionsMenu,
     VirSidebarSearch,
@@ -8,8 +10,8 @@ import {
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {css, html, listen, nothing} from 'element-vir';
-import {viraThemeByKeys} from 'vira';
-import {BotState} from '../../bots-api.js';
+import {ViraIcon, viraThemeByKeys} from 'vira';
+import {BotState, isBotsScope, toBotsConfigScope, toBotScope} from '../../bots-api.js';
 import {type BotsSnapshot} from '../../util/bots-state.js';
 import {findSelectedBotsTarget} from '../../util/bots-targets.js';
 import {botStateTags, listErrorTag, renderTag} from './bots-display.js';
@@ -91,6 +93,7 @@ export const VirBotsSidebar = defineAppElement<{
             }
 
             .row {
+                position: relative;
                 display: flex;
                 align-items: center;
                 gap: 6px;
@@ -110,6 +113,14 @@ export const VirBotsSidebar = defineAppElement<{
                     background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
                         .value};
                 }
+            }
+
+            .attention {
+                position: absolute;
+                left: 0;
+                display: flex;
+                justify-content: center;
+                width: var(--bot-indent, 20px);
             }
 
             .row-name {
@@ -161,6 +172,25 @@ export const VirBotsSidebar = defineAppElement<{
         });
         const activeId = target?.bot?.botId || target?.repo.repoId;
         const query = state.searchQuery.trim().toLowerCase();
+
+        const paneAttentionScopes = groupPaneAttentionScopes(inputs.context, isBotsScope);
+
+        function renderAttention(scope: string) {
+            const attention = paneAttentionScopes?.find(({scopes}) => scopes.has(scope))?.attention;
+            return attention
+                ? html`
+                      <span
+                          class="attention"
+                          role="img"
+                          aria-label=${paneAttentionDisplays[attention].label}
+                      >
+                          <${ViraIcon.assign({
+                              icon: paneAttentionDisplays[attention].icon,
+                          })}></${ViraIcon}>
+                      </span>
+                  `
+                : nothing;
+        }
 
         function isMatch(text: string) {
             return text.toLowerCase().includes(query);
@@ -239,6 +269,7 @@ export const VirBotsSidebar = defineAppElement<{
                                               ]);
                                           })}
                                       >
+                                          ${renderAttention(toBotsConfigScope(repo.repoId))}
                                           <span class="row-name">${configRowName}</span>
                                           ${renderTag(listErrorTag)}
                                       </div>
@@ -256,6 +287,7 @@ export const VirBotsSidebar = defineAppElement<{
                                             ]);
                                         })}
                                     >
+                                        ${renderAttention(toBotScope(bot.botId))}
                                         <span class="row-name">${bot.name}</span>
                                         ${bot.nextRunAt
                                             ? html`

@@ -27,6 +27,7 @@ export * from './util/folder-sessions.js';
 export * from './util/keyboard-shortcuts.js';
 export * from './util/local-storage-client.js';
 export * from './util/local-time.js';
+export * from './util/pane-attention.js';
 export * from './util/pane-layout.js';
 export * from './util/pane-restarts.js';
 export * from './util/plugin-api-client.js';

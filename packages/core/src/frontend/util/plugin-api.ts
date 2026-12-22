@@ -658,8 +658,8 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
             }>,
         ): HtmlInterpolation;
         /**
-         * Marks the tab's activity in the strip left of the sidebar, whether or not the tab is
-         * open.
+         * Marks what the tab waits on the user for, such as on its activity in the strip left of
+         * the sidebar, whether or not the tab is open.
          */
         findAttention(
             params: Readonly<{
