@@ -3,8 +3,17 @@ import {
     createSqliteWorkerAdapter,
     sqliteWorkerFileName,
 } from 'agent-storm-util';
+import {type AnyDuration} from 'date-vir';
 import {resolve} from 'node:path';
 import {PrismaClient} from './generated/client.js';
+
+/**
+ * Prisma's own limits are a few seconds, which a busy computer exceeds while the server starts. A
+ * transaction that fails then keeps the whole plugin from starting.
+ */
+const transactionLimit = {
+    milliseconds: 60_000,
+} as const satisfies AnyDuration;
 
 /**
  * Opens the plugin's database in `dataDir`, first applying the migrations the plugin build copies
@@ -28,5 +37,9 @@ export async function openUsageDatabase(
             databasePath,
             workerPath,
         }),
+        transactionOptions: {
+            maxWait: transactionLimit.milliseconds,
+            timeout: transactionLimit.milliseconds,
+        },
     });
 }
