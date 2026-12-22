@@ -24,7 +24,11 @@ import {
     type PluginCallHandlers,
 } from '@agent-storm/core/server';
 import {readClaudePlanLimits} from '@agent-storm/plugin-usage/src/server/claude-plan-limits.js';
-import {type PlanLimits, UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {
+    type PlanLimits,
+    UsageAuthMethod,
+    UsageProvider,
+} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
 import {assertWrap, check, waitUntil} from '@augment-vir/assert';
 import {
@@ -699,6 +703,25 @@ export default definePluginServer({
         const planLoginReadIds = {
             lastStarted: 0,
         };
+
+        /** So a failed or skipped reading after a restart still has the numbers from before it. */
+        async function loadSavedPlanLimits() {
+            try {
+                const usageExports = await waitForPlugin(usageExportsKey);
+                usageExports?.listLatestPlanLimits().forEach((planLimits) => {
+                    planLoginLimits.set(planLimits.authMethodKey, {
+                        readId: 0,
+                        planLimits,
+                    });
+                });
+            } catch (error) {
+                log.warning(
+                    `Loading the saved plan limits from the Usage plugin failed: ${extractErrorMessage(error)}`,
+                );
+            }
+        }
+
+        const savedPlanLimitsLoad = loadSavedPlanLimits();
         /** Each plan login's reading in progress, by auth method id. Mutated in place. */
         const planLoginReads = new Map<string, Promise<PlanLimits>>();
         /**
@@ -807,16 +830,35 @@ export default definePluginServer({
             return planLimits;
         }
 
+        /** How old a plan login's latest reading, failed ones included, gets before a new one. */
+        const planLoginMaxAges: Readonly<Record<UsageProvider, AnyDuration>> = {
+            /** Claude refuses a login's usage requests with a 429 when they come too often. */
+            [UsageProvider.Claude]: {
+                minutes: 30,
+            },
+            [UsageProvider.Codex]: {
+                minutes: 4,
+            },
+            [UsageProvider.Antigravity]: {
+                minutes: 4,
+            },
+            [UsageProvider.Custom]: {
+                minutes: 4,
+            },
+        };
+
         /**
-         * Answers from the plan login's latest reading while it is younger than `maxAge`, and joins
-         * a reading in progress instead of starting another.
+         * Answers from the plan login's latest reading while it is younger than `maxAge`, or than
+         * its provider's `planLoginMaxAges` without one, and joins a reading in progress instead of
+         * starting another.
          */
-        async function readPlanLoginLimits(authMethodId: string, maxAge: Readonly<AnyDuration>) {
+        async function readPlanLoginLimits(authMethodId: string, maxAge?: Readonly<AnyDuration>) {
+            await savedPlanLimitsLoad;
             const latest = planLoginLimits.get(authMethodId)?.planLimits;
             if (
                 latest &&
                 Date.now() - latest.checkedAt <
-                    convertDuration(maxAge, {
+                    convertDuration(maxAge || planLoginMaxAges[latest.provider], {
                         milliseconds: true,
                     }).milliseconds
             ) {
@@ -879,9 +921,7 @@ export default definePluginServer({
                 authMethods
                     .filter(({kind, isDisabled}) => savedPlanLimitReaders[kind] && !isDisabled)
                     .map(async ({id}) => {
-                        await readPlanLoginLimits(id, {
-                            minutes: 4,
-                        }).catch((error: unknown) => {
+                        await readPlanLoginLimits(id).catch((error: unknown) => {
                             log.warning(
                                 `Reading a saved plan login's usage failed: ${extractErrorMessage(error)}`,
                             );
@@ -4060,9 +4100,7 @@ export default definePluginServer({
                 };
             },
             async readAuthPlanLimits({authMethodId}) {
-                return await readPlanLoginLimits(authMethodId, {
-                    minutes: 4,
-                });
+                return await readPlanLoginLimits(authMethodId);
             },
             async readAuthPlanLimitHistory({authMethodId, since}) {
                 const usageExports = await waitForPlugin(usageExportsKey);

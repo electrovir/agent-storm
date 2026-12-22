@@ -105,6 +105,8 @@ export type UsageServerExports = Readonly<{
     readThreadsCost(
         params: Readonly<{threadIds: ReadonlyArray<string>; since: number}>,
     ): Promise<{costUsd: number; hasUnpricedTokens: boolean}>;
+    /** Every plan's latest limits, including the ones last read before a restart. */
+    listLatestPlanLimits(): PlanLimits[];
     /** One plan's limit readings since `since` (epoch milliseconds), oldest first. */
     readPlanLimitHistory(
         params: Readonly<{authMethodKey: string; since: number}>,

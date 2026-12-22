@@ -1450,7 +1450,11 @@ export async function createClaudeProvider(
                         message.rate_limit_info.isUsingOverage
                             ? message.rate_limit_info.resetsAt
                             : undefined;
-                    sink.reportRateLimitsChanged();
+                    /**
+                     * Doesn't call `sink.reportRateLimitsChanged`: these events come so often while
+                     * threads run that reading the plan's usage for them gets the login's usage
+                     * requests refused with a 429, for up to an hour.
+                     */
                 }
                 if ('parent_tool_use_id' in message && message.parent_tool_use_id) {
                     /** A sub-agent's own steps, which its `Task` tool call already stands for. */

@@ -1,5 +1,5 @@
 import {query, type SDKControlGetUsageResponse} from '@anthropic-ai/claude-agent-sdk';
-import {getObjectTypedEntries, wrapPromiseInTimeout} from '@augment-vir/common';
+import {getObjectTypedEntries, omitObjectKeys, wrapPromiseInTimeout} from '@augment-vir/common';
 import {type PlanLimitWindow} from '../usage-api.js';
 
 /** The windows of `rate_limits` worth showing, by their key there. */
@@ -78,9 +78,10 @@ export async function readClaudePlanLimits({
         prompt: createNeverEndingPrompt(abortController.signal),
         options: {
             cwd,
-            env: {
-                ...env,
-            },
+            /** With this variable set, Claude Code never requests the plan's usage. */
+            env: omitObjectKeys(env, [
+                'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+            ]),
             abortController,
             /**
              * Skips connecting MCP servers. This process closes right after reading the limits, and
@@ -108,9 +109,13 @@ export async function readClaudePlanLimits({
                 });
             }),
         );
-        if (!usage.rate_limits_available || !usage.rate_limits) {
+        if (!usage.rate_limits_available) {
             throw new Error(
-                'Claude has no plan limits to show: it is signed in with an API key or the limits are unavailable.',
+                'Claude has no plan limits to show, such as when it is signed in with an API key.',
+            );
+        } else if (!usage.rate_limits) {
+            throw new Error(
+                'Claude failed to load the plan limits. It may be refusing requests that come too often.',
             );
         }
         const extraUsage = usage.rate_limits.extra_usage;
