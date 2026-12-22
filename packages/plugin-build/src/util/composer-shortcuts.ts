@@ -13,6 +13,10 @@ export const composerShortcutActions = {
                 {
                     code: 'Enter',
                 },
+                {
+                    code: 'Enter',
+                    metaKey: true,
+                },
             ],
             [KeyboardPlatform.Other]: [
                 {

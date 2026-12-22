@@ -61,12 +61,18 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
     const isSidebarThread = params.scope === newThreadScope;
     const buildState = findBuildState(params.context);
     const scopeThreadId = parseThreadScope(params.scope);
+    /**
+     * The new-thread screen's tab stores the thread it creates until the handoff to that thread
+     * resets the draft. A reload in between leaves the id behind, which would reopen that thread on
+     * every later new thread.
+     */
+    const threadId = (!isSidebarThread && params.tabState.threadId) || undefined;
     return keyed(
-        params.tabState.threadId || `draft:${params.tabId}`,
+        threadId || `draft:${params.tabId}`,
         html`
             <${VirAiChat.assign({
                 context: params.context,
-                threadId: params.tabState.threadId || undefined,
+                threadId,
                 repoPath: params.folder,
                 draftTabId: isSidebarThread ? undefined : params.tabId,
                 isShown: params.isDisplayed && params.isActive,

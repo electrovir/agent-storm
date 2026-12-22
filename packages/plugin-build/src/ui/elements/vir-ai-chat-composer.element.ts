@@ -1505,8 +1505,14 @@ export const VirAiChatComposer = defineAppElement<{
                             }
                             const hasModifier =
                                 event.shiftKey || event.metaKey || event.ctrlKey || event.altKey;
+                            const isSendShortcut = matchesShortcut({
+                                event,
+                                shortcuts: inputs.shortcuts.send,
+                            });
                             const menuKeyAction =
-                                menuTrigger && !hasModifier ? menuKeyActions[event.key] : undefined;
+                                menuTrigger && (!hasModifier || isSendShortcut)
+                                    ? menuKeyActions[event.key]
+                                    : undefined;
                             if (menuKeyAction) {
                                 event.preventDefault();
                                 event.stopPropagation();
@@ -1557,13 +1563,7 @@ export const VirAiChatComposer = defineAppElement<{
                                 submit({
                                     isInWorktree: true,
                                 });
-                            } else if (
-                                isWorktreeShortcut ||
-                                matchesShortcut({
-                                    event,
-                                    shortcuts: inputs.shortcuts.send,
-                                })
-                            ) {
+                            } else if (isWorktreeShortcut || isSendShortcut) {
                                 event.preventDefault();
                                 submit({
                                     isInWorktree: false,
