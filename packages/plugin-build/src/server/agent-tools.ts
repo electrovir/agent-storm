@@ -752,7 +752,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 context.loadSettings().catch(() => undefined),
             ]);
             const isUserChat =
-                !caller.pluginLaunch &&
+                !caller.pluginLaunch?.isUnattended &&
                 [
                     ThreadOrigin.User,
                     ThreadOrigin.SideChat,

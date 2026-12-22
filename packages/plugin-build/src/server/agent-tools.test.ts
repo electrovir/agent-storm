@@ -412,7 +412,21 @@ describe('list_folders', () => {
         assert.isFalse(instructions.includes('ask_user'));
     });
 
-    it('skips finished PRs and automation including bot-started sidebar chats', async () => {
+    it('prompts in a sidebar chat a bot opened for the user', async () => {
+        const prompts = await readInstructions({
+            session: {
+                pluginLaunch: {
+                    pluginId: botsPluginId,
+                    ownerId: 'example',
+                    isUnattended: false,
+                },
+            },
+        });
+        assert.isLengthExactly(prompts, 1);
+        assert.isTrue(assertWrap.isString(prompts[0]).includes('ask_user'));
+    });
+
+    it('skips finished PRs, automation, and unattended chats', async () => {
         await Promise.all(
             [
                 {
@@ -431,7 +445,7 @@ describe('list_folders', () => {
                     pluginLaunch: {
                         pluginId: botsPluginId,
                         ownerId: 'example',
-                        isUnattended: false,
+                        isUnattended: true,
                     },
                 },
             ].map(async (session) => {

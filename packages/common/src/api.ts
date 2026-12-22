@@ -261,7 +261,7 @@ export const settingsJsonSchema = {
             default: true,
             title: 'Ask to commit and push to an open PR',
             description:
-                'When an agent finishes changes in a worktree with an open PR, ask whether to commit and push them. Applies to chats you start, even when watch mode is on. Bots, AI Review and AI Watch follow their own instructions.',
+                'When an agent finishes changes in a worktree with an open PR, ask whether to commit and push them. Applies to chats you start and chats bots open in your sidebar, even when watch mode is on. Other bot chats, AI Review and AI Watch follow their own instructions.',
         },
         reviewSkill: {
             type: 'string',
