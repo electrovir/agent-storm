@@ -862,6 +862,21 @@ function readFolderPlaceholder(target: RefreshTarget) {
     return placeholder;
 }
 
+/** Exported for tests. */
+export function filterVisibleTargets(
+    targets: ReadonlyArray<RefreshTarget>,
+    access: ReturnType<typeof getMemberAccess>,
+) {
+    return access
+        ? targets.filter((target) => {
+              return canAccessFolder({
+                  access,
+                  repoPath: repoActivityKey(target),
+              });
+          })
+        : targets;
+}
+
 /**
  * Pane status changes (Busy ↔ Idle) need to surface within a frontend poll, not within the slow
  * git-driven sweep cycle. Overlay live statuses from the daemon (briefly cached in
@@ -870,30 +885,36 @@ function readFolderPlaceholder(target: RefreshTarget) {
  * new status into the cache.
  */
 export async function getCachedFolders(): Promise<FolderInfo[]> {
-    if (!refreshState.layout.targets.length) {
+    const listedTargets = refreshState.layout.targets;
+    if (!listedTargets.length) {
         return [];
     }
-    const access = getMemberAccess(findRequestUser());
+    const user = findRequestUser();
+    const access = getMemberAccess(user);
+    const visibleTargets = filterVisibleTargets(listedTargets, access);
+    if (!visibleTargets.length) {
+        return [];
+    }
     const paneStatusLookup = canAccessPane({
         access,
         paneId: PaneKind.Shell,
     })
         ? await getPaneStatusLookup()
         : undefined;
+    const layout = refreshState.layout;
+    const targets =
+        layout.targets === listedTargets
+            ? visibleTargets
+            : filterVisibleTargets(layout.targets, access);
+    if (!targets.length) {
+        return [];
+    }
     const activityLookup = getActivityLookup({
-        user: findRequestUser(),
+        user,
         kind: ActivityKind.Folder,
         fallbackKind: ActivityKind.Repo,
-        normalizedPaths: refreshState.layout.targetsByNormalizedPath,
+        normalizedPaths: layout.targetsByNormalizedPath,
     });
-    const targets = access
-        ? refreshState.layout.targets.filter((target) => {
-              return canAccessFolder({
-                  access,
-                  repoPath: repoActivityKey(target),
-              });
-          })
-        : refreshState.layout.targets;
     return targets.map((target) => {
         const path = target.folder;
         const base = cache.get(path) || readFolderPlaceholder(target);

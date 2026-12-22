@@ -10,6 +10,7 @@ import {
     settingsEndpoint,
     settingsJsonSchema,
     startAtLoginEndpoint,
+    type FolderInfo,
     type Settings,
 } from '@agent-storm/common';
 import {
@@ -36,6 +37,7 @@ import {
     filterMap,
     getEnumValues,
     getObjectTypedEntries,
+    getOrSetFromMap,
     pickObjectKeys,
     typedObjectFromEntries,
     type JsonValue,
@@ -47,6 +49,7 @@ import {HttpMethod} from '@rest-vir/api';
 import {
     asyncProp,
     css,
+    guard,
     html,
     keyed,
     listen,
@@ -71,12 +74,14 @@ import {
     ViraSize,
     viraThemeByKeys,
     ViraThemeSwitcher,
+    type ViraDropdownOption,
 } from 'vira';
 import {listActivityToggles, setActivityEnabled} from '../../util/activity-toggles.js';
 import {createBatchedWriter} from '../../util/batched-writer.js';
 import {
     findSettingsPage,
     listSettingsPages,
+    type SettingsPage,
     type SettingsPageSection,
 } from '../../util/settings-sections.js';
 import {VirSettingsAccount} from './vir-settings-account.element.js';
@@ -87,6 +92,30 @@ import {VirSettingsPlugins} from './vir-settings-plugins.element.js';
 import {VirSettingsSchemaRow, type SettingSchema} from './vir-settings-schema-row.element.js';
 import {VirSettingsTypography} from './vir-settings-typography.element.js';
 import {VirSettingsUsers} from './vir-settings-users.element.js';
+
+const folderPickerOptionsBySnapshot = new WeakMap<
+    ReadonlyMap<FolderInfo['path'], FolderInfo>,
+    ReadonlyArray<Readonly<ViraDropdownOption>>
+>();
+const searchIndexesByPages = new WeakMap<
+    ReadonlyArray<SettingsPage>,
+    ReturnType<typeof createSettingsSearchIndex>
+>();
+
+function createSettingsSearchIndex(pages: ReadonlyArray<SettingsPage>) {
+    const sections: SettingsPageSection[] = [];
+    const pageBySectionId = new Map<string, SettingsPage>();
+    pages.forEach((page) => {
+        page.sections.forEach((section) => {
+            sections.push(section);
+            pageBySectionId.set(section.id, page);
+        });
+    });
+    return {
+        sections,
+        pageBySectionId,
+    };
+}
 
 /** Each forge with settings to show. A forge with none gets no card. */
 const forgeCards = getEnumValues(ForgeType)
@@ -473,7 +502,6 @@ export const VirSettingsModal = defineAppElement<{
         const target = inputs.settingsTarget.value;
         const isAdmin = isAdminLoggedIn();
         const pages = listSettingsPages(inputs.context.settingsSections, isAdmin);
-        const sections = pages.flatMap((page) => page.sections);
         const isOpen = inputs.isSettingsOpen.value;
         if (isOpen !== state.wasOpen) {
             updateState({
@@ -704,8 +732,10 @@ export const VirSettingsModal = defineAppElement<{
             });
         }
 
-        /** Every row the modal renders itself, so search can show each one outside its section. */
-        function buildEntries(settings: Readonly<Settings>): ReadonlyArray<SettingsEntry> {
+        function buildEntries(
+            settings: Readonly<Settings>,
+            sections: ReadonlyArray<SettingsPageSection>,
+        ): ReadonlyArray<SettingsEntry> {
             const onboardingStatus = state.onboardingStatus.lastResolvedValue;
             const isScrollbackDraftValid =
                 state.scrollbackDraft == undefined ||
@@ -813,48 +843,50 @@ export const VirSettingsModal = defineAppElement<{
                         </${VirSettingsRow}>
                     `,
                 },
-                ...listActivityToggles({
-                    context: inputs.context,
-                    activities: inputs.context.activities,
-                }).map(({activity, isEnabled, isLastEnabled}): SettingsEntry => {
-                    const rowTitle = activity.label;
-                    return {
-                        sectionId: SettingsSection.Activities,
-                        cardTitle: undefined,
-                        searchText: [
-                            rowTitle,
-                        ],
-                        template: html`
-                            <${VirSettingsRow.assign({
-                                rowTitle,
-                                description: '',
-                                isModified: isEnabled !== activity.isEnabledByDefault,
-                                isResetDisabled: isLastEnabled,
-                            })}
-                                ${listen(VirSettingsRow.events.reset, () => {
-                                    setActivityEnabled({
-                                        context: inputs.context,
-                                        activity,
-                                        isEnabled: activity.isEnabledByDefault,
-                                    });
-                                })}
-                            >
-                                <${ViraCheckbox.assign({
-                                    value: isEnabled,
-                                    isDisabled: isLastEnabled,
-                                })}
-                                    ${listen(ViraCheckbox.events.valueChange, (event) => {
-                                        setActivityEnabled({
-                                            context: inputs.context,
-                                            activity,
-                                            isEnabled: event.detail,
-                                        });
-                                    })}
-                                ></${ViraCheckbox}>
-                            </${VirSettingsRow}>
-                        `,
-                    };
-                }),
+                ...(sections.some(({id}) => id === SettingsSection.Activities)
+                    ? listActivityToggles({
+                          context: inputs.context,
+                          activities: inputs.context.activities,
+                      }).map(({activity, isEnabled, isLastEnabled}): SettingsEntry => {
+                          const rowTitle = activity.label;
+                          return {
+                              sectionId: SettingsSection.Activities,
+                              cardTitle: undefined,
+                              searchText: [
+                                  rowTitle,
+                              ],
+                              template: html`
+                                  <${VirSettingsRow.assign({
+                                      rowTitle,
+                                      description: '',
+                                      isModified: isEnabled !== activity.isEnabledByDefault,
+                                      isResetDisabled: isLastEnabled,
+                                  })}
+                                      ${listen(VirSettingsRow.events.reset, () => {
+                                          setActivityEnabled({
+                                              context: inputs.context,
+                                              activity,
+                                              isEnabled: activity.isEnabledByDefault,
+                                          });
+                                      })}
+                                  >
+                                      <${ViraCheckbox.assign({
+                                          value: isEnabled,
+                                          isDisabled: isLastEnabled,
+                                      })}
+                                          ${listen(ViraCheckbox.events.valueChange, (event) => {
+                                              setActivityEnabled({
+                                                  context: inputs.context,
+                                                  activity,
+                                                  isEnabled: event.detail,
+                                              });
+                                          })}
+                                      ></${ViraCheckbox}>
+                                  </${VirSettingsRow}>
+                              `,
+                          };
+                      })
+                    : []),
                 ...sections.flatMap((section) => {
                     return (section.schemaKeys || [])
                         .filter((key) => isAdmin || check.isIn(key, accountSettingKeys))
@@ -1117,7 +1149,23 @@ export const VirSettingsModal = defineAppElement<{
             },
         };
 
-        function renderSearchResults(entries: ReadonlyArray<SettingsEntry>) {
+        function renderSearchResults(
+            entries: ReadonlyArray<SettingsEntry>,
+            pageBySectionId: ReadonlyMap<string, SettingsPage>,
+        ) {
+            const matchingEntriesByPage = new Map<SettingsPage, SettingsEntry[]>();
+            entries.forEach((entry) => {
+                const page = pageBySectionId.get(entry.sectionId);
+                if (
+                    page &&
+                    matchesSearch([
+                        entry.cardTitle,
+                        ...entry.searchText,
+                    ])
+                ) {
+                    getOrSetFromMap(matchingEntriesByPage, page, () => []).push(entry);
+                }
+            });
             const results = pages
                 .map((page) => {
                     /**
@@ -1129,15 +1177,6 @@ export const VirSettingsModal = defineAppElement<{
                             section.label,
                             ...section.searchTerms,
                         ]);
-                    });
-                    const matches = entries.filter((entry) => {
-                        return (
-                            page.sections.some((section) => section.id === entry.sectionId) &&
-                            matchesSearch([
-                                entry.cardTitle,
-                                ...entry.searchText,
-                            ])
-                        );
                     });
                     const isPageMatch = matchesSearch([
                         page.label,
@@ -1153,7 +1192,7 @@ export const VirSettingsModal = defineAppElement<{
                         page,
                         label,
                         isShown: isPageMatch || !!matchingSections.length,
-                        matches,
+                        matches: matchingEntriesByPage.get(page) || [],
                     };
                 })
                 .filter(({isShown, matches}) => isShown || matches.length);
@@ -1189,11 +1228,9 @@ export const VirSettingsModal = defineAppElement<{
         function renderSection(
             section: SettingsPageSection,
             settings: Readonly<Settings>,
-            entries: ReadonlyArray<SettingsEntry>,
+            sectionEntries: ReadonlyArray<SettingsEntry>,
         ) {
-            const schemaRows = renderEntries(
-                entries.filter((entry) => entry.sectionId === section.id),
-            );
+            const schemaRows = renderEntries(sectionEntries);
             if (section.pluginId != undefined) {
                 return section.render
                     ? section.render({
@@ -1214,31 +1251,32 @@ export const VirSettingsModal = defineAppElement<{
 
         function renderFolderPicker() {
             const folders = inputs.context.folderData.value.folderInfo;
-            const options = [...folders.values()]
-                .map((folder) => {
-                    return {
-                        value: folder.path,
-                        label: toFolderLabel(folder, folders),
-                    };
-                })
-                .toSorted((first, second) => first.label.localeCompare(second.label));
+            const options = getOrSetFromMap(folderPickerOptionsBySnapshot, folders, () => {
+                return [
+                    {
+                        value: '',
+                        label: 'All folders · Defaults',
+                    },
+                    ...Array.from(folders.values(), (folder) => {
+                        return {
+                            value: folder.path,
+                            label: toFolderLabel(folder, folders),
+                        };
+                    }).toSorted((first, second) => first.label.localeCompare(second.label)),
+                ];
+            });
             return html`
                 <${ViraDropdown.assign({
-                    options: [
-                        {
-                            value: '',
-                            label: 'All folders · Defaults',
-                        },
-                        ...options,
-                        ...(target.folder && !folders.has(target.folder)
+                    options:
+                        target.folder && !folders.has(target.folder)
                             ? [
+                                  ...options,
                                   {
                                       value: target.folder,
                                       label: target.folder,
                                   },
                               ]
-                            : []),
-                    ],
+                            : options,
                     selected: [target.folder || ''],
                     isSearchable: true,
                 })}
@@ -1262,10 +1300,16 @@ export const VirSettingsModal = defineAppElement<{
                           <span class="muted">Loading...</span>
                       `;
             }
-            const entries = buildEntries(settings);
-            if (isSearching) {
-                return renderSearchResults(entries);
+            const searchIndex = isSearching
+                ? getOrSetFromMap(searchIndexesByPages, pages, () => {
+                      return createSettingsSearchIndex(pages);
+                  })
+                : undefined;
+            const entries = buildEntries(settings, searchIndex?.sections || shownSections);
+            if (searchIndex) {
+                return renderSearchResults(entries, searchIndex.pageBySectionId);
             }
+            const entriesBySectionId = Map.groupBy(entries, ({sectionId}) => sectionId);
             const folder =
                 isAdmin && shownPage.id === SettingsSection.Folders ? selectedFolder : undefined;
             return html`
@@ -1282,7 +1326,13 @@ export const VirSettingsModal = defineAppElement<{
                           ></${ViraButton}>
                       `
                     : nothing}
-                ${shownSections.map((section) => renderSection(section, settings, entries))}
+                ${shownSections.map((section) => {
+                    return renderSection(
+                        section,
+                        settings,
+                        entriesBySectionId.get(section.id) || [],
+                    );
+                })}
                 ${folder
                     ? html`
                           <${VirSettingsFolders.assign({
@@ -1309,16 +1359,12 @@ export const VirSettingsModal = defineAppElement<{
                                   <section>
                                       <h3>${group}</h3>
                                       ${items.map((page) => {
-                                          const active =
-                                              !isSearching &&
-                                              page.id ===
-                                                  (shownPage.navigation
-                                                      ? shownPage.id
-                                                      : SettingsSection.Plugins);
                                           return html`
                                               <button
                                                   type="button"
-                                                  aria-current=${active ? 'page' : 'false'}
+                                                  aria-current=${page.id === activeNavigationPageId
+                                                      ? 'page'
+                                                      : 'false'}
                                                   ${listen('click', () => openPage(page.id))}
                                               >
                                                   <${ViraIcon.assign({
@@ -1340,7 +1386,11 @@ export const VirSettingsModal = defineAppElement<{
             `;
         }
 
-        function renderBody() {
+        function renderResetButton() {
+            const settings = state.settings;
+            if (isSearching || !settings) {
+                return nothing;
+            }
             const sectionDefaults = shownSections.flatMap((section) => {
                 const defaults =
                     section.defaults ||
@@ -1355,15 +1405,41 @@ export const VirSettingsModal = defineAppElement<{
                       ]
                     : [];
             });
-            const settings = state.settings;
-            const canReset =
-                !isSearching &&
-                settings &&
-                sectionDefaults.some(({defaults}) => defaults.isModified(settings));
+            if (!sectionDefaults.some(({defaults}) => defaults.isModified(settings))) {
+                return nothing;
+            }
+            return html`
+                <${ViraButton.assign({
+                    text: sectionDefaults.every(({id}) => id === SettingsSection.Typography)
+                        ? 'Reset fonts'
+                        : 'Restore defaults',
+                    buttonSize: ViraSize.Small,
+                    buttonEmphasis: ViraEmphasis.Subtle,
+                    color: ViraColorVariant.Neutral,
+                })}
+                    ${listen('click', () => {
+                        changeSettings((current) => {
+                            return sectionDefaults.reduce((value, {defaults}) => {
+                                return defaults.restore(value);
+                            }, current);
+                        });
+                    })}
+                ></${ViraButton}>
+            `;
+        }
 
+        function renderBody() {
             return html`
                 <div class="body ${isMobile ? 'mobile' : ''}">
-                    ${!isMobile || showIndex ? renderNavigation() : nothing}
+                    ${!isMobile || showIndex
+                        ? guard(
+                              [
+                                  pages,
+                                  activeNavigationPageId,
+                              ],
+                              renderNavigation,
+                          )
+                        : nothing}
                     ${showIndex
                         ? nothing
                         : keyed(
@@ -1396,35 +1472,7 @@ export const VirSettingsModal = defineAppElement<{
                                           ${!isSearching && shownPage.id === SettingsSection.Folders
                                               ? renderFolderPicker()
                                               : nothing}
-                                          ${canReset
-                                              ? html`
-                                                    <${ViraButton.assign({
-                                                        text: sectionDefaults.every(({id}) => {
-                                                            return (
-                                                                id === SettingsSection.Typography
-                                                            );
-                                                        })
-                                                            ? 'Reset fonts'
-                                                            : 'Restore defaults',
-                                                        buttonSize: ViraSize.Small,
-                                                        buttonEmphasis: ViraEmphasis.Subtle,
-                                                        color: ViraColorVariant.Neutral,
-                                                    })}
-                                                        ${listen('click', () => {
-                                                            changeSettings((current) => {
-                                                                return sectionDefaults.reduce(
-                                                                    (value, {defaults}) => {
-                                                                        return defaults.restore(
-                                                                            value,
-                                                                        );
-                                                                    },
-                                                                    current,
-                                                                );
-                                                            });
-                                                        })}
-                                                    ></${ViraButton}>
-                                                `
-                                              : nothing}
+                                          ${renderResetButton()}
                                       </div>
                                       ${[
                                           state.loadError,
@@ -1453,6 +1501,11 @@ export const VirSettingsModal = defineAppElement<{
         );
         const searchText = state.search.trim().toLowerCase();
         const isSearching = !!searchText;
+        const activeNavigationPageId = isSearching
+            ? undefined
+            : shownPage.navigation
+              ? shownPage.id
+              : SettingsSection.Plugins;
         const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
         const showIndex = isMobile && state.isIndex && !isSearching;
 

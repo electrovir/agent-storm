@@ -8,6 +8,7 @@ import {
     type PaneTab,
     type PluginPaneContribution,
     type SharedTabLayout,
+    type TabState,
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
@@ -187,6 +188,27 @@ const sessionStatusesBySnapshot = new WeakMap<
 const sessionMenusByGroup = new WeakMap<
     FolderSessionsObservable,
     WeakMap<SessionTab, Readonly<{label: string; entries: ReadonlyArray<ViraMenuItemEntry>}>>
+>();
+const defaultPaneMenusByTab = new WeakMap<
+    Readonly<PaneTab>,
+    Readonly<{
+        label: string;
+        definition: AnyPaneDefinition;
+        tabState: Readonly<TabState>;
+        confirmCloseContext: AppContext | undefined;
+        uiLayout: AppContext['uiLayout'];
+        layoutKey: string;
+        entries: ReadonlyArray<ViraMenuItemEntry>;
+    }>
+>();
+const missingPaneDisplaysByTab = new WeakMap<
+    Readonly<PaneTab>,
+    Readonly<{
+        label: string;
+        uiLayout: AppContext['uiLayout'];
+        layoutKey: string;
+        display: TabHostTab;
+    }>
 >();
 type PaneTabLabelInputs = Readonly<
     SelectFrom<
@@ -943,14 +965,97 @@ export const VirPaneGroup = defineAppElement<{
             return entries;
         }
 
+        function readPaneMenu({
+            tab,
+            definition,
+            tabState,
+            label,
+        }: Readonly<{
+            tab: Readonly<PaneTab>;
+            definition: AnyPaneDefinition;
+            tabState: Readonly<TabState>;
+            label: string;
+        }>) {
+            const extraEntries = definition.menuEntries?.({
+                tabState,
+                context: inputs.context,
+            });
+            const hasExtraEntries = !!extraEntries?.length;
+            const confirmCloseContext = definition.confirmClose ? inputs.context : undefined;
+            const cached = hasExtraEntries ? undefined : defaultPaneMenusByTab.get(tab);
+            if (
+                cached?.label === label &&
+                cached.definition === definition &&
+                cached.tabState === tabState &&
+                cached.confirmCloseContext === confirmCloseContext &&
+                cached.uiLayout === uiLayout &&
+                cached.layoutKey === layoutKey
+            ) {
+                return cached.entries;
+            }
+            const entries: ViraMenuItemEntry[] = [
+                {
+                    content: 'Rename…',
+                    onClick() {
+                        const name = promptTabName(label);
+                        if (name != undefined) {
+                            writeLayout((current) => {
+                                return renameTab(current, {
+                                    tabId: tab.id,
+                                    name,
+                                });
+                            });
+                        }
+                    },
+                },
+                ...(extraEntries || []),
+                {
+                    content: 'Close',
+                    onClick() {
+                        if (
+                            definition.confirmClose?.({
+                                tabId: tab.id,
+                                tabState,
+                                context: inputs.context,
+                            }) === false
+                        ) {
+                            return;
+                        }
+                        writeLayout((current) => closeTab(current, tab.id));
+                    },
+                },
+            ];
+            if (!hasExtraEntries) {
+                defaultPaneMenusByTab.set(tab, {
+                    label,
+                    definition,
+                    tabState,
+                    confirmCloseContext,
+                    uiLayout,
+                    layoutKey,
+                    entries,
+                });
+            }
+            return entries;
+        }
+
         function describeTab(tab: Readonly<PaneTab>): TabHostTab {
             const definition = panesById[tab.kind];
             /** A tab whose pane isn't registered can only be closed. */
             if (!definition) {
-                return {
+                const label = tab.name || tab.kind;
+                const cached = missingPaneDisplaysByTab.get(tab);
+                if (
+                    cached?.label === label &&
+                    cached.uiLayout === uiLayout &&
+                    cached.layoutKey === layoutKey
+                ) {
+                    return cached.display;
+                }
+                const display = {
                     label: html`
                         <${VirPaneTabLabel.assign({
-                            label: tab.name || tab.kind,
+                            label,
                             icon: missingPaneIcon,
                         })}></${VirPaneTabLabel}>
                     `,
@@ -963,7 +1068,14 @@ export const VirPaneGroup = defineAppElement<{
                             },
                         },
                     ],
-                };
+                } satisfies TabHostTab;
+                missingPaneDisplaysByTab.set(tab, {
+                    label,
+                    uiLayout,
+                    layoutKey,
+                    display,
+                });
+                return display;
             }
             const tabState = resolvePaneTabState({
                 tab,
@@ -1048,41 +1160,12 @@ export const VirPaneGroup = defineAppElement<{
                     tooltipLabel: name ? kindLabel : undefined,
                 }),
                 isAvailable: isKnownTabAvailable(tab, definition),
-                menuEntries: [
-                    {
-                        content: 'Rename…',
-                        onClick() {
-                            const name = promptTabName(label);
-                            if (name != undefined) {
-                                writeLayout((current) => {
-                                    return renameTab(current, {
-                                        tabId: tab.id,
-                                        name,
-                                    });
-                                });
-                            }
-                        },
-                    },
-                    ...(definition.menuEntries?.({
-                        tabState,
-                        context: inputs.context,
-                    }) || []),
-                    {
-                        content: 'Close',
-                        onClick() {
-                            if (
-                                definition.confirmClose?.({
-                                    tabId: tab.id,
-                                    tabState,
-                                    context: inputs.context,
-                                }) === false
-                            ) {
-                                return;
-                            }
-                            writeLayout((current) => closeTab(current, tab.id));
-                        },
-                    },
-                ],
+                menuEntries: readPaneMenu({
+                    tab,
+                    definition,
+                    tabState,
+                    label,
+                }),
             };
         }
 

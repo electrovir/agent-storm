@@ -3,6 +3,7 @@ import {describe, it} from '@augment-vir/test';
 import {
     coldRepoPrTtl,
     computeRepoPrRefreshTtlByRepo,
+    filterVisibleTargets,
     hotRepoPrTtl,
     isFolderRefreshDue,
 } from './folder-info.js';
@@ -194,5 +195,40 @@ describe(computeRepoPrRefreshTtlByRepo.name, () => {
             nowMs,
         });
         assert.isUndefined(ttlByRepo.get(repoPath));
+    });
+});
+
+describe(filterVisibleTargets.name, () => {
+    const targets = [
+        soloRepoTarget(),
+        ...worktreeTargets(),
+    ];
+
+    it('limits a restricted member to the folders of their repos', () => {
+        assert.deepEquals(
+            [
+                undefined,
+                {
+                    folders: [rootPath],
+                },
+                {
+                    folders: [],
+                },
+            ].map((access) => {
+                return filterVisibleTargets(targets, access).map((target) => target.folder);
+            }),
+            [
+                [
+                    repoPath,
+                    rootPath,
+                    worktreePath,
+                ],
+                [
+                    rootPath,
+                    worktreePath,
+                ],
+                [],
+            ],
+        );
     });
 });

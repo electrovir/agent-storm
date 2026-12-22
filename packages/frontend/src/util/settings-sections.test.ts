@@ -32,18 +32,16 @@ const personal = defineSettingsSection({
 
 describe(listSettingsPages.name, () => {
     it('shows only the editable contributions on a shared page', () => {
+        const pluginSections = [
+            hosted,
+            personal,
+        ];
         assert.deepEquals(
             [
                 true,
                 false,
             ].map((isAdmin) => {
-                return listSettingsPages(
-                    [
-                        hosted,
-                        personal,
-                    ],
-                    isAdmin,
-                )
+                return listSettingsPages(pluginSections, isAdmin)
                     .find((page) => page.id === SettingsSection.Ai)
                     ?.sections.map((entry) => entry.id);
             }),

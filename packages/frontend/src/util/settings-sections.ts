@@ -271,6 +271,14 @@ export type SettingsPage = Readonly<{
     sections: ReadonlyArray<SettingsPageSection>;
 }>;
 
+const settingsPagesByPluginSections = new WeakMap<
+    ReadonlyArray<AnySettingsSectionContribution>,
+    Readonly<{
+        isAdmin: boolean;
+        pages: ReadonlyArray<SettingsPage>;
+    }>
+>();
+
 /**
  * Returns the pages the settings modal shows. A section with a `coreSection` is folded into that
  * page instead of getting its own, and a page with no visible sections is omitted.
@@ -279,6 +287,10 @@ export function listSettingsPages(
     pluginSections: ReadonlyArray<AnySettingsSectionContribution>,
     isAdmin: boolean,
 ) {
+    const cached = settingsPagesByPluginSections.get(pluginSections);
+    if (cached && cached.isAdmin === isAdmin) {
+        return cached.pages;
+    }
     const sections = [
         ...coreSections,
         ...pluginSections,
@@ -287,29 +299,32 @@ export function listSettingsPages(
     const needsDirectory = pluginSections.some((section) => {
         return section.isPerAccount && !section.coreSection && !section.navigation;
     });
-    const visible = sections.filter((section) => {
-        return (
-            isAdmin ||
-            section.isPerAccount ||
-            (section.id === SettingsSection.Plugins && needsDirectory)
-        );
-    });
-    return sections.flatMap((page) => {
+    const visibleSectionsByPage = Map.groupBy(
+        sections.filter((section) => {
+            return (
+                isAdmin ||
+                section.isPerAccount ||
+                (section.id === SettingsSection.Plugins && needsDirectory)
+            );
+        }),
+        ({id, coreSection}) => {
+            /** A core section hosted by another core section (Typography) belongs to the outer host. */
+            return coreSection
+                ? coreSectionDefinitions[coreSection].coreSection || coreSection
+                : id;
+        },
+    );
+    const pages = sections.flatMap((page) => {
         if (page.coreSection || (!isAdmin && page.id === SettingsSection.Users)) {
             return [];
         }
-        const content = visible.filter((section) => {
+        const content = visibleSectionsByPage.get(page.id)?.filter((section) => {
             if (section === page) {
                 return section.pluginId != undefined || !section.requiresPlugin;
             }
-            /** A core section hosted by another core section (Typography) belongs to the outer host. */
-            return (
-                section.coreSection &&
-                (coreSectionDefinitions[section.coreSection].coreSection || section.coreSection) ===
-                    page.id
-            );
+            return section.coreSection != undefined;
         });
-        if (!content.length) {
+        if (!content?.length) {
             return [];
         }
         return [
@@ -322,6 +337,11 @@ export function listSettingsPages(
             },
         ];
     });
+    settingsPagesByPluginSections.set(pluginSections, {
+        isAdmin,
+        pages,
+    });
+    return pages;
 }
 
 /** Accepts a page id or any section id. Falls back to the first page when none match. */

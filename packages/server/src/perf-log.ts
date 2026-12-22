@@ -1,6 +1,10 @@
-import {listSlowestEntries, type PerfTiming} from '@agent-storm/common';
+import {
+    createLogTimestampFormatter,
+    listSlowestEntries,
+    type PerfTiming,
+} from '@agent-storm/common';
 import {PromiseQueue, type SelectFrom} from '@augment-vir/common';
-import {convertDuration, getNowInUtcTimezone, toUtcIsoString, type AnyDuration} from 'date-vir';
+import {convertDuration, type AnyDuration} from 'date-vir';
 import {type FastifyInstance, type FastifyRequest} from 'fastify';
 import {appendFile, rename, stat} from 'node:fs/promises';
 import {monitorEventLoopDelay, performance} from 'node:perf_hooks';
@@ -14,6 +18,7 @@ const heartbeatWindowCount = 30;
 const listedEntryCount = 15;
 
 const perfLogWrites = new PromiseQueue();
+const formatPerfLogTime = createLogTimestampFormatter();
 
 const slowRequestThreshold = {
     milliseconds: 2000,
@@ -42,7 +47,7 @@ export function appendPerfLog(entry: Readonly<Record<string, unknown>>) {
             await appendFile(
                 perfLogPath,
                 `${JSON.stringify({
-                    at: toUtcIsoString(getNowInUtcTimezone()),
+                    at: formatPerfLogTime(Date.now()),
                     ...entry,
                 })}\n`,
             );

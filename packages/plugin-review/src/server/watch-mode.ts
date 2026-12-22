@@ -1470,20 +1470,12 @@ const passResults: Readonly<
 };
 
 /** Undefined while the pass is still running. */
-async function readPassResult({
-    folder,
-    entry,
-}: Readonly<{folder: string; entry: Readonly<WatchEntry>}>) {
-    if (!entry.pass) {
-        return undefined;
-    } else if (entry.pass.result) {
-        return entry.pass.result;
-    }
+async function readPassResult({folder, sentAt}: Readonly<{folder: string; sentAt: number}>) {
     const status = await readReviewThreadStatus({
         folder,
         origin: ThreadOrigin.Watch,
     });
-    return passResults[status](entry.pass.sentAt);
+    return passResults[status](sentAt);
 }
 
 /**
@@ -2257,10 +2249,13 @@ async function runFolder(
         if (watchState.entries[folder] !== entry) {
             return;
         }
-        const passResult = await readPassResult({
-            folder,
-            entry,
-        }).catch(ensureError);
+        const passResult =
+            entry.pass &&
+            (entry.pass.result ||
+                (await readPassResult({
+                    folder,
+                    sentAt: entry.pass.sentAt,
+                }).catch(ensureError)));
         if (watchState.entries[folder] !== entry) {
             return;
         } else if (passResult instanceof Error) {
@@ -2273,7 +2268,7 @@ async function runFolder(
                   minute: '2-digit',
               })}: ${gitHubPauseReasons[gitHubPause.reason]}.`
             : '';
-        const isNewPassResult = !!passResult && !entry.pass?.result;
+        const isNewPassResult = !!passResult && !entry.pass.result;
         if (entry.pass && !passResult) {
             return;
         } else if (isNewPassResult && passResult.isExited && entry.exitedPassCount) {
@@ -2316,7 +2311,7 @@ async function runFolder(
             return;
         } else if (watchState.entries[folder] !== entry) {
             return;
-        } else if (isNewPassResult && entry.pass) {
+        } else if (isNewPassResult) {
             const entryAfterPass = await updateEntry(folder, {
                 pass: {
                     ...entry.pass,

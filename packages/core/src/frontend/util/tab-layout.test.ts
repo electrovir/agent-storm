@@ -207,6 +207,13 @@ describe(createDefaultTabLayout.name, () => {
     });
 });
 
+describe(selectTab.name, () => {
+    it('keeps the layout when selecting the active tab in the active group', () => {
+        const layout = createTwoGroups();
+        assert.strictEquals(selectTab(layout, 'a'), layout);
+    });
+});
+
 describe(addTab.name, () => {
     it('adds to the active group and shows the tab', () => {
         const layout = addTab(createTwoGroups(), {

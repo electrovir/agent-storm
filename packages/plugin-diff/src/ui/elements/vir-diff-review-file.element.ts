@@ -333,9 +333,9 @@ export const VirDiffReviewFile = defineAppElement<{
             }
         `;
     },
-    init({inputs, host, state, updateState}) {
-        const observeFile = getOrSetFromMap(fileObserversByScrollRoot, inputs.scrollRoot, () => {
-            return createReviewFileObserver(inputs.scrollRoot);
+    init({inputs: {scrollRoot}, host, state, updateState}) {
+        const observeFile = getOrSetFromMap(fileObserversByScrollRoot, scrollRoot, () => {
+            return createReviewFileObserver(scrollRoot);
         });
         updateState({
             stopObserving: observeFile(host, (isNear) => {

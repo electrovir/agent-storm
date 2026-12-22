@@ -506,7 +506,7 @@ export function createDefaultTabLayout({
 export function selectTab(layout: Readonly<TabLayout>, tabId: string): TabLayout {
     const groupId = findTabGroupId(layout, tabId);
     const group = groupId && layout.groups[groupId];
-    if (!groupId || !group) {
+    if (!groupId || !group || (groupId === layout.activeGroupId && group.activeTabId === tabId)) {
         return layout;
     }
     return {

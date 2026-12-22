@@ -1024,7 +1024,7 @@ describe(classifyThread.name, () => {
     it('leaves any thread to a human after an AI reply that says so, until they answer', () => {
         const mergeGuard: ReadonlyArray<TestComment> = [
             {
-                login: 'flax-bot',
+                login: 'my-bot',
                 body: 'AI: Do not merge until #12 deploys.',
                 actorType: RawActorType.Bot,
             },

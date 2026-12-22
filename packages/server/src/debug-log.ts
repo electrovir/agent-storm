@@ -7,7 +7,7 @@ import {
     type PerfTiming,
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
-import {type SelectFrom} from '@augment-vir/common';
+import {PromiseQueue, type SelectFrom} from '@augment-vir/common';
 import {
     hasErrorCode,
     setGhCallLogger,
@@ -33,14 +33,15 @@ const pruneInterval = {
 
 const formatDebugLogTime = createLogTimestampFormatter();
 
+/** Node appends large batches in chunks, so overlapping writes can break a JSON line. */
+const debugLogWrites = new PromiseQueue();
+
 const tracking: {
     lastPrunedAt: number;
     logFile: Readonly<{hour: number; path: string}> | undefined;
-    creatingDirectory: Promise<string | undefined> | undefined;
 } = {
     lastPrunedAt: 0,
     logFile: undefined,
-    creatingDirectory: undefined,
 };
 /** Spans listed per entry, the ones that took the most time. */
 const listedSpanCount = 12;
@@ -107,24 +108,20 @@ export async function appendDebugLog({
                 ...entry,
             })}\n`;
         }, '');
-        try {
-            await appendFile(logFile.path, contents);
-        } catch (error) {
-            if (!hasErrorCode(error, 'ENOENT')) {
-                return;
+        await debugLogWrites.add(async () => {
+            try {
+                await appendFile(logFile.path, contents);
+            } catch (error) {
+                if (!hasErrorCode(error, 'ENOENT')) {
+                    throw error;
+                }
+                await mkdir(debugLogDir, {
+                    recursive: true,
+                });
+                await appendFile(logFile.path, contents);
             }
-            const creatingDirectory = (tracking.creatingDirectory ||= mkdir(debugLogDir, {
-                recursive: true,
-            }).finally(() => {
-                tracking.creatingDirectory = undefined;
-            }));
-            await creatingDirectory;
-            await appendFile(logFile.path, contents);
-        }
-        const pruning = pruneDebugLogs();
-        if (pruning) {
-            await pruning;
-        }
+        });
+        void pruneDebugLogs()?.catch(() => undefined);
     } catch {
         /* ignore debug log failures */
     }

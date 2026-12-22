@@ -585,6 +585,7 @@ export const VirTabHost = defineAppElement<{
                 return undefined;
             }
             const inlineTabs = queryInlineTabElements(stripElement.querySelector(ViraTabs.tagName));
+            const tabDisplays = host.instanceInputs.tabs;
             const others: {tabId: string; rect: DOMRect}[] = [];
             /**
              * Counted while collecting `others`, so the insertion point needs no second pass over
@@ -596,7 +597,7 @@ export const VirTabHost = defineAppElement<{
                 if (inlineIndex >= inlineTabs.length) {
                     break;
                 }
-                if (!isAvailable(otherTabId)) {
+                if (!tabDisplays[otherTabId]?.isAvailable) {
                     continue;
                 }
                 const element = inlineTabs[inlineIndex];
@@ -800,7 +801,13 @@ export const VirTabHost = defineAppElement<{
                             clientX: previewFrame.clientX,
                             clientY: previewFrame.clientY,
                         })?.preview;
-                        if (!check.deepEquals(host.instanceState.dropPreview, dropPreview)) {
+                        const previousPreview = host.instanceState.dropPreview;
+                        if (
+                            !Object.is(previousPreview?.left, dropPreview?.left) ||
+                            !Object.is(previousPreview?.top, dropPreview?.top) ||
+                            !Object.is(previousPreview?.width, dropPreview?.width) ||
+                            !Object.is(previousPreview?.height, dropPreview?.height)
+                        ) {
                             updateState({
                                 dropPreview,
                             });
@@ -1046,17 +1053,19 @@ export const VirTabHost = defineAppElement<{
         }
 
         function renderBody(displayedTabId: string | undefined) {
-            return html`
-                <div class="body">
-                    ${displayedTabId
-                        ? html`
-                              <slot name=${`tab-${displayedTabId}`}></slot>
-                          `
-                        : html`
-                              <div class="empty-message">No tabs open. Open one with +.</div>
-                          `}
-                </div>
-            `;
+            return guard([displayedTabId], () => {
+                return html`
+                    <div class="body">
+                        ${displayedTabId
+                            ? html`
+                                  <slot name=${`tab-${displayedTabId}`}></slot>
+                              `
+                            : html`
+                                  <div class="empty-message">No tabs open. Open one with +.</div>
+                              `}
+                    </div>
+                `;
+            });
         }
 
         const focusedGroupId =

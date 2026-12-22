@@ -1,9 +1,16 @@
 import {type PullRequestBranch} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
-import {check} from '@augment-vir/assert';
-import {filterMap, type SelectFrom} from '@augment-vir/common';
+import {type SelectFrom} from '@augment-vir/common';
 import {isReviewFolder} from 'agent-storm-util';
+import {isAbsolute} from 'node:path';
 import {readReviewHost} from './review-host.js';
+
+type CheckoutFolders = ReturnType<PluginServerHost['listFolderPrStatuses']>;
+
+const candidatesByFolders = new WeakMap<
+    CheckoutFolders,
+    Readonly<{branchNames: ReadonlySet<string>; folders: CheckoutFolders}>
+>();
 
 export function toReviewedCheckoutKey({owner, repoName, branchName}: Readonly<PullRequestBranch>) {
     return JSON.stringify([
@@ -11,6 +18,41 @@ export function toReviewedCheckoutKey({owner, repoName, branchName}: Readonly<Pu
         repoName.toLowerCase(),
         branchName,
     ]);
+}
+
+function findCandidateFolders(
+    folders: CheckoutFolders,
+    branches: ReadonlyArray<Readonly<PullRequestBranch>>,
+) {
+    const branchNames = new Set<string>();
+    branches.forEach(({branchName}) => {
+        branchNames.add(branchName);
+    });
+    /**
+     * Cached by array identity, so only a frozen snapshot can be cached. A relative path would make
+     * `isReviewFolder` depend on the working directory. An existing entry already passed this.
+     */
+    const cached = candidatesByFolders.get(folders);
+    if (
+        cached?.branchNames.size === branchNames.size &&
+        branches.every(({branchName}) => cached.branchNames.has(branchName))
+    ) {
+        return cached.folders;
+    }
+    const candidates = folders.filter(({branch, path}) => {
+        return branch != undefined && branchNames.has(branch) && !isReviewFolder(path);
+    });
+    if (
+        cached ||
+        (Object.isFrozen(folders) &&
+            folders.every((folder) => Object.isFrozen(folder) && isAbsolute(folder.path)))
+    ) {
+        candidatesByFolders.set(folders, {
+            branchNames,
+            folders: candidates,
+        });
+    }
+    return candidates;
 }
 
 export async function findReviewedCheckouts({
@@ -23,31 +65,12 @@ export async function findReviewedCheckouts({
     if (!branches.length) {
         return [];
     }
-    const branchNames = new Set<string>();
-    branches.forEach(({branchName}) => {
-        branchNames.add(branchName);
-    });
-    async function readCheckoutSlug(
-        folder: ReturnType<PluginServerHost['listFolderPrStatuses']>[number],
-    ) {
-        return {
-            folder,
-            slug: await readReviewHost().getRepoSlug(folder.path),
-        };
+    const folders = findCandidateFolders(deps.listFolderPrStatuses(), branches);
+    if (!folders.length) {
+        return branches.map(() => undefined);
     }
-
-    const candidates = await Promise.all(
-        filterMap(
-            deps.listFolderPrStatuses(),
-            (folder) => {
-                return folder.branch != undefined &&
-                    branchNames.has(folder.branch) &&
-                    !isReviewFolder(folder.path)
-                    ? readCheckoutSlug(folder)
-                    : undefined;
-            },
-            check.isDefined,
-        ),
+    const slugs = await Promise.all(
+        folders.map(async ({path}) => await readReviewHost().getRepoSlug(path)),
     );
     const remainingKeys = new Set<string>();
     const branchKeys = branches.map((branch) => {
@@ -57,7 +80,11 @@ export async function findReviewedCheckouts({
     });
     const checkoutsByBranch = new Map<string, string>();
     /** Stops scanning once every branch has its checkout; the first folder for a branch wins. */
-    for (const {folder, slug} of candidates) {
+    for (const [
+        index,
+        folder,
+    ] of folders.entries()) {
+        const slug = slugs[index];
         if (!slug || folder.branch == undefined) {
             continue;
         }

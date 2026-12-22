@@ -3,19 +3,14 @@ import {type SelectFrom} from '@augment-vir/common';
 /** How far the pointer moves before a press becomes a drag, so a plain click still clicks. */
 const dragThresholdPx = 5;
 
-/** A static DOM list of the visible tabs, or an empty array if there is no shadow root. */
+/**
+ * The tabs a `ViraTabs` shows in its bar, in order, as a static DOM list, or an empty array if
+ * there is no shadow root. Tabs it hid or collapsed into its overflow menu aren't among them.
+ */
 export function queryInlineTabElements(viraTabs: Element | null | undefined) {
     return (
         viraTabs?.shadowRoot?.querySelectorAll('.tabs-container:not(.tabs-measure) .tab-item') || []
     );
-}
-
-/**
- * The tabs a `ViraTabs` shows in its bar, in order. Tabs it hid or collapsed into its overflow menu
- * aren't among them.
- */
-export function listInlineTabElements(viraTabs: Element | null | undefined) {
-    return Array.from(queryInlineTabElements(viraTabs));
 }
 
 /**

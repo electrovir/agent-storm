@@ -8,12 +8,7 @@ import {
     type SessionMeta,
     sessionRenameEndpoint,
 } from '@agent-storm/common';
-import {
-    extractErrorMessage,
-    getOrSetFromMap,
-    mapEnumToObject,
-    PromiseQueue,
-} from '@augment-vir/common';
+import {extractErrorMessage, mapEnumToObject, PromiseQueue} from '@augment-vir/common';
 import {type EndpointRequestType, HttpMethod} from '@rest-vir/api';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
@@ -28,9 +23,13 @@ export type FolderSessionsObservable = ReturnType<typeof createFolderSessions>;
  * newer sessions.
  */
 const queuedSessionReads = new Map<string, Promise<FolderSessions>>();
-const sessionIdsBySnapshot = new WeakMap<
+const sessionDiscoveryBySnapshot = new WeakMap<
     Readonly<FolderSessions>,
-    Readonly<Record<PaneKind, ReadonlySet<string>>>
+    Readonly<{
+        idsByKind: Readonly<Record<PaneKind, ReadonlySet<string>>>;
+        statuses: ReadonlyArray<Readonly<PaneSessionStatus>>;
+        missingIds: ReadonlyArray<string> | undefined;
+    }>
 >();
 /**
  * Most folders are read by one pane group, so a list first caches only the scope read first. A
@@ -63,6 +62,42 @@ function readScopedSessions({
         sessionScopesByList.set(sessions, byScope);
         return byScope.get(scope)?.slice() || [];
     }
+}
+
+function readMissingSessionIds({
+    sessions,
+    statuses,
+}: Readonly<{
+    sessions: Readonly<FolderSessions>;
+    statuses: ReadonlyArray<Readonly<PaneSessionStatus>>;
+}>) {
+    const cached = sessionDiscoveryBySnapshot.get(sessions);
+    if (cached?.statuses === statuses) {
+        return cached.missingIds;
+    }
+    const idsByKind =
+        cached?.idsByKind ||
+        mapEnumToObject(PaneKind, (kind) => {
+            /** Adds straight into the set, without an id array built first. */
+            const ids = new Set<string>();
+            sessions[kind].forEach(({id}) => {
+                ids.add(id);
+            });
+            return ids;
+        });
+    let missingIds: string[] | undefined;
+    statuses.forEach(({kind, sessionId}) => {
+        if (sessionId && !idsByKind[kind].has(sessionId)) {
+            missingIds ||= [];
+            missingIds.push(sessionId);
+        }
+    });
+    sessionDiscoveryBySnapshot.set(sessions, {
+        idsByKind,
+        statuses,
+        missingIds,
+    });
+    return missingIds;
 }
 
 function readFolderSessions(folder: string) {
@@ -259,33 +294,19 @@ export function createFolderSessions({
             if (discoverySnapshots.has(discoverySnapshot)) {
                 return;
             }
-            const idsByKind = getOrSetFromMap(sessionIdsBySnapshot, sessions.all, () => {
-                return mapEnumToObject(PaneKind, (kind) => {
-                    /** Adds straight into the set, without an id array built first. */
-                    const ids = new Set<string>();
-                    sessions.all[kind].forEach(({id}) => {
-                        ids.add(id);
-                    });
-                    return ids;
-                });
-            });
             /**
              * A tab the server opened on its own, like watch mode's, appears as a live session
              * first.
              */
-            let unlistedSessionIds: string[] | undefined;
-            sessionStatuses.forEach(({kind, sessionId}) => {
-                if (
-                    sessionId &&
-                    !idsByKind[kind].has(sessionId) &&
-                    !folderWide.reloadedSessionIds.has(sessionId)
-                ) {
-                    unlistedSessionIds ||= [];
-                    unlistedSessionIds.push(sessionId);
-                }
+            const missingIds = readMissingSessionIds({
+                sessions: sessions.all,
+                statuses: sessionStatuses,
             });
+            const unlistedSessionIds = folderWide.reloadedSessionIds.size
+                ? missingIds?.filter((id) => !folderWide.reloadedSessionIds.has(id))
+                : missingIds;
             sessions.lastScannedStatuses = sessionStatuses;
-            if (!unlistedSessionIds) {
+            if (!unlistedSessionIds?.length) {
                 return;
             }
             discoverySnapshots.add(discoverySnapshot);

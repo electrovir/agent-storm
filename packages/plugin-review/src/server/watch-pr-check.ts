@@ -1251,7 +1251,7 @@ const singlePageCheckContexts = new WeakMap<
     ReadonlyArray<RawStatusCheck>
 >();
 
-async function readCheckContexts({
+function readCheckContexts({
     state,
     ...params
 }: Readonly<Parameters<typeof fetchCheckContexts>[0] & {state: RawCheckResult}>) {
@@ -1271,15 +1271,15 @@ async function readCheckContexts({
     ]);
     const pending = pendingCheckContextReads.get(key);
     if (pending) {
-        return await pending;
+        return pending;
     }
     const fetching = fetchCheckContexts(params);
     pendingCheckContextReads.set(key, fetching);
-    try {
-        return await fetching;
-    } finally {
+    function clearPendingRead() {
         pendingCheckContextReads.delete(key);
     }
+    void fetching.then(clearPendingRead, clearPendingRead);
+    return fetching;
 }
 
 /**
