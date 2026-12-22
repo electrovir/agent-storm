@@ -55,12 +55,11 @@ export type AttachmentGallery = {
 /** Reads an upload's name and kind back out of its path. */
 export function toMessageAttachment(path: string): MessageAttachment {
     const name = path.replace(uploadPathRegExp, '$1');
-    const fileExtension = extractExtension(name);
     return {
         path,
         name,
         tag: toAttachmentTag(name),
-        isImage: imageExtensions.includes(fileExtension.extension.toLowerCase()),
+        isImage: imageExtensions.includes(extractExtension(name).extension.toLowerCase()),
         isPastedText: name === pastedTextFilename,
     };
 }
@@ -109,5 +108,20 @@ export function splitMessageAttachments(message: string) {
                       .slice(textEnd + 1)
                       .split(attachmentSeparatorRegExp)
                       .map(toMessageAttachment),
+    };
+}
+
+export function splitQuestionAnswerAttachments(answer: string) {
+    const attachments: MessageAttachment[] = [];
+    const text = answer.replace(/(?:^|\n)(\/[^\n]*)/g, (line: string, path: string) => {
+        if (!isUploadPath(path)) {
+            return line;
+        }
+        attachments.push(toMessageAttachment(path));
+        return '';
+    });
+    return {
+        text: text.startsWith('\n') && !answer.startsWith('\n') ? text.slice(1) : text,
+        attachments,
     };
 }

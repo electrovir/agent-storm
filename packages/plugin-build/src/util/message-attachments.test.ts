@@ -1,6 +1,10 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {splitMessageAttachments, toMessageAttachment} from './message-attachments.js';
+import {
+    splitMessageAttachments,
+    splitQuestionAnswerAttachments,
+    toMessageAttachment,
+} from './message-attachments.js';
 
 const uploadsDir = '/var/folders/xy/T/agent-storm-plugins/build';
 
@@ -105,5 +109,45 @@ describe(splitMessageAttachments.name, () => {
                 },
             ],
         );
+    });
+});
+
+describe(splitQuestionAnswerAttachments.name, () => {
+    const image = `${uploadsDir}/1763500000000-a12345678901234567890123-a.png`;
+    const paste = `${uploadsDir}/1763500000001-b12345678901234567890123-pasted-text.txt`;
+
+    it('collects uploads between answers and preserves the other lines', () => {
+        const inlinePath = `See ${image} for the original.`;
+        const checkoutPath = '/repos/app/src/index.ts';
+        assert.deepEquals(
+            splitQuestionAnswerAttachments(
+                [
+                    image,
+                    '',
+                    inlinePath,
+                    paste,
+                    checkoutPath,
+                    image,
+                ].join('\n'),
+            ),
+            {
+                text: `\n${inlinePath}\n${checkoutPath}`,
+                attachments: [
+                    image,
+                    paste,
+                    image,
+                ].map(toMessageAttachment),
+            },
+        );
+    });
+
+    it('leaves no text for an answer containing only uploads', () => {
+        assert.deepEquals(splitQuestionAnswerAttachments(`${image}\n${paste}`), {
+            text: '',
+            attachments: [
+                image,
+                paste,
+            ].map(toMessageAttachment),
+        });
     });
 });

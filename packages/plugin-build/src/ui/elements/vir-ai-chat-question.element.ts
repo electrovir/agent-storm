@@ -26,6 +26,9 @@ const backIcon = createSizedIcon(LucideChevronLeftIcon, 14);
 const dismissIcon = createSizedIcon(LucideXIcon, 14);
 const checkIcon = createSizedIcon(LucideCheckIcon, 12);
 
+/** The links, copy buttons, and images in an option's preview, which act on their own clicks. */
+const previewControlSelector = 'a, button, [role="button"]';
+
 /** What the user picked or typed for one question so far. */
 export type QuestionAnswerDraft = Readonly<{
     selectedLabels: ReadonlyArray<string>;
@@ -249,6 +252,19 @@ export const VirAiChatQuestion = defineAppElement<{
             margin: 6px 0 0 -8px;
         }
 
+        .option-row {
+            border-radius: 6px;
+
+            &:hover:not(:has(> .option:disabled)) {
+                background-color: ${viraThemeByKeys.brand['behind-fg']['small-body'].background
+                    .value};
+
+                & .preview {
+                    cursor: pointer;
+                }
+            }
+        }
+
         .option {
             display: flex;
             align-items: flex-start;
@@ -262,11 +278,6 @@ export const VirAiChatQuestion = defineAppElement<{
             text-align: left;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
             cursor: pointer;
-
-            &:hover:not(:disabled) {
-                background-color: ${viraThemeByKeys.brand['behind-fg']['small-body'].background
-                    .value};
-            }
 
             &.selected {
                 color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
@@ -385,57 +396,75 @@ export const VirAiChatQuestion = defineAppElement<{
             return options.map((option, index) => {
                 const isSelected = !!selectedLabels?.includes(option.label);
                 return html`
-                    <button
-                        type="button"
-                        class=${classMap({
-                            option: true,
-                            selected: isSelected,
-                        })}
-                        role=${isMultiSelect ? 'checkbox' : 'radio'}
-                        aria-checked=${isSelected}
-                        ?disabled=${isDisabled}
-                        ${listen('click', () => {
-                            toggleOption(option.label);
-                        })}
-                    >
-                        <span class="slot">
-                            <span class=${isMultiSelect ? 'checkbox' : 'radio'}>
-                                ${isMultiSelect && isSelected
+                    <div class="option-row">
+                        <button
+                            type="button"
+                            class=${classMap({
+                                option: true,
+                                selected: isSelected,
+                            })}
+                            role=${isMultiSelect ? 'checkbox' : 'radio'}
+                            aria-checked=${isSelected}
+                            ?disabled=${isDisabled}
+                            ${listen('click', () => {
+                                toggleOption(option.label);
+                            })}
+                        >
+                            <span class="slot">
+                                <span class=${isMultiSelect ? 'checkbox' : 'radio'}>
+                                    ${isMultiSelect && isSelected
+                                        ? html`
+                                              <${ViraIcon.assign({
+                                                  icon: checkIcon,
+                                              })}></${ViraIcon}>
+                                          `
+                                        : nothing}
+                                </span>
+                            </span>
+                            <span class="option-text">
+                                <span class="label">${option.label}</span>
+                                ${option.description && option.description !== option.label
                                     ? html`
-                                          <${ViraIcon.assign({
-                                              icon: checkIcon,
-                                          })}></${ViraIcon}>
+                                          <span class="description">${option.description}</span>
                                       `
                                     : nothing}
                             </span>
-                        </span>
-                        <span class="option-text">
-                            <span class="label">${option.label}</span>
-                            ${option.description && option.description !== option.label
+                            ${index < 9
                                 ? html`
-                                      <span class="description">${option.description}</span>
+                                      <span class="slot">
+                                          <kbd>${index + 1}</kbd>
+                                      </span>
                                   `
                                 : nothing}
-                        </span>
-                        ${index < 9
+                        </button>
+                        ${option.preview
                             ? html`
-                                  <span class="slot">
-                                      <kbd>${index + 1}</kbd>
-                                  </span>
+                                  <div
+                                      class="preview"
+                                      ${listen('click', (event) => {
+                                          if (
+                                              getSelection()?.toString() ||
+                                              event.composedPath().some((target) => {
+                                                  return (
+                                                      target instanceof Element &&
+                                                      target.matches(previewControlSelector)
+                                                  );
+                                              })
+                                          ) {
+                                              return;
+                                          }
+                                          toggleOption(option.label);
+                                      })}
+                                  >
+                                      ${renderChatMarkdown({
+                                          hasLocalImages: true,
+                                          text: option.preview,
+                                          hasLineBreaks: true,
+                                      })}
+                                  </div>
                               `
                             : nothing}
-                    </button>
-                    ${option.preview
-                        ? html`
-                              <div class="preview">
-                                  ${renderChatMarkdown({
-                                      hasLocalImages: true,
-                                      text: option.preview,
-                                      hasLineBreaks: true,
-                                  })}
-                              </div>
-                          `
-                        : nothing}
+                    </div>
                 `;
             });
         }

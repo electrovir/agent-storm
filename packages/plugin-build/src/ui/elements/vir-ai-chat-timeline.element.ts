@@ -37,9 +37,8 @@ import {
 import {splitComposerCommandMentions} from '../../util/composer-commands.js';
 import {readFileLinkPath} from '../../util/file-link.js';
 import {
-    isUploadPath,
     splitMessageAttachments,
-    toMessageAttachment,
+    splitQuestionAnswerAttachments,
     type AttachmentGallery,
     type MessageAttachment,
 } from '../../util/message-attachments.js';
@@ -387,21 +386,13 @@ function renderQuestionAnswers(items: TimelineEntry['items'], hourCycle: HourCyc
                         <h3 hidden>You</h3>
                         ${guard([item.text], () => {
                             /** Each question's answer ends with its own upload paths. */
-                            const attachments: MessageAttachment[] = [];
-                            const textLines: string[] = [];
-                            item.text.split('\n').forEach((line) => {
-                                if (isUploadPath(line)) {
-                                    attachments.push(toMessageAttachment(line));
-                                } else {
-                                    textLines.push(line);
-                                }
-                            });
+                            const {attachments, text} = splitQuestionAnswerAttachments(item.text);
                             return html`
                                 ${renderSentAttachments(attachments)}
                                 <div class="user-bubble">
                                     ${renderChatMarkdown({
                                         hasLocalImages: true,
-                                        text: textLines.join('\n'),
+                                        text,
                                         hasLineBreaks: true,
                                     })}
                                 </div>
