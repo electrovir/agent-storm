@@ -190,7 +190,7 @@ import {
 import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
-import {readPluginWatchMode} from './plugin-folder-hooks.js';
+import {archiveRepoThreads, readPluginWatchMode} from './plugin-folder-hooks.js';
 import {
     callPluginServer,
     canUsePlugin,
@@ -1665,10 +1665,12 @@ const hideRepoImplementation = implementor.implementEndpoint(hideRepoEndpoint, {
     async [HttpMethod.Post]({requestData, context}) {
         const repoPath = await findOwningRepo(requestData.folder);
         if (repoPath) {
+            const user = requireUser(context);
+            await runAsUser(user, archiveRepoThreads, repoPath);
             recordActivity({
                 kind: ActivityKind.Hidden,
                 path: repoPath,
-                user: context.user,
+                user,
             });
         }
         return {

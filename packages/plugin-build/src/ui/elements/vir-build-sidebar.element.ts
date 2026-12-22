@@ -1270,6 +1270,34 @@ export const VirBuildSidebar = defineAppElement<{
                       {
                           content: isHidden ? 'Unhide folder' : 'Hide folder',
                           async onClick() {
+                              const openThreads = [
+                                  ...threadList,
+                                  ...sideChats,
+                                  ...paneThreads,
+                              ];
+                              /**
+                               * Archiving a thread leaves its side chats open, and nothing shows
+                               * them after that, so they don't count as open here.
+                               */
+                              const repoThreads = isHidden
+                                  ? []
+                                  : openThreads.filter((thread) => {
+                                        return (
+                                            thread.repoPath === group.repo.path &&
+                                            (!thread.parentThreadId ||
+                                                openThreads.some(
+                                                    ({id}) => id === thread.parentThreadId,
+                                                ))
+                                        );
+                                    });
+                              if (
+                                  repoThreads.length &&
+                                  !globalThis.confirm(
+                                      `Hide ${group.repo.name}? All open threads in this folder and its worktrees will be stopped and archived, including side chats and automated work. Files and worktrees will be kept.`,
+                                  )
+                              ) {
+                                  return;
+                              }
                               await runAction(async () => {
                                   await fetchApi(
                                       isHidden ? unhideRepoEndpoint : hideRepoEndpoint,
@@ -1281,6 +1309,9 @@ export const VirBuildSidebar = defineAppElement<{
                                       },
                                   );
                                   await inputs.context.folderData.refresh();
+                                  if (repoThreads.some(({id}) => id === inputs.route.subPaths[0])) {
+                                      inputs.route.navigate([]);
+                                  }
                               });
                           },
                       },

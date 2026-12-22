@@ -15,6 +15,7 @@ export const testReviewHost: PluginServerHost = {
     loadFolderSettings: throwUnmocked,
     readConfigFileFresh: throwUnmocked,
     listFolders: throwUnmocked,
+    unhideThreadRepos: throwUnmocked,
     listFolderPrStatuses: throwUnmocked,
     findFolderRepoPath: throwUnmocked,
     resolveCheckoutPath: throwUnmocked,

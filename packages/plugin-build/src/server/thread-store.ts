@@ -24,6 +24,7 @@ import {
     PromiseQueue,
     removeDuplicates,
     selectFrom,
+    type MaybePromise,
     type PartialWithUndefined,
     type SelectFrom,
 } from '@augment-vir/common';
@@ -453,8 +454,10 @@ export function createThreadStore({
     prismaClient,
     emit,
     findRequestUser,
+    onThreadOpened,
 }: Readonly<{
     prismaClient: PrismaClient;
+    onThreadOpened?: ((thread: Readonly<Thread>) => MaybePromise<void>) | undefined;
     emit: PluginServerContext<typeof buildApi>['emit'];
     /**
      * The account whose request is being handled, which only sees its own threads. Undefined for
@@ -680,6 +683,9 @@ export function createThreadStore({
                 select: threadSelect,
             }),
         );
+        if (data.repoPath && thread.archivedAt == undefined) {
+            await onThreadOpened?.(thread);
+        }
         emit('threadChanged', thread);
         return thread;
     }
@@ -975,6 +981,23 @@ export function createThreadStore({
             assertValidShape(rows, sidebarThreadFolderRowsShape);
             return new Set(rows.map(({cwd}) => cwd));
         },
+        async listActiveRepoThreads(repoPath?: string) {
+            return await prismaClient.thread.findMany({
+                where: {
+                    deactivatedAt: null,
+                    ...(repoPath == undefined
+                        ? {}
+                        : {
+                              repoPath,
+                          }),
+                    ...getThreadVisibilityFilter(),
+                },
+                select: {
+                    id: true,
+                    ...threadAudienceSelect,
+                },
+            });
+        },
         async listActiveThreadGroups(this: void) {
             const rows = await prismaClient.thread.findMany({
                 where: {
@@ -1125,6 +1148,7 @@ export function createThreadStore({
                     select: threadSelect,
                 }),
             );
+            await onThreadOpened?.(thread);
             emit('threadChanged', thread);
             return thread;
         },
@@ -1600,6 +1624,7 @@ export function createThreadStore({
                     select: threadSelect,
                 }),
             );
+            await onThreadOpened?.(thread);
             emit('threadChanged', thread);
             return thread;
         },

@@ -23,6 +23,7 @@ const pluginFolderHooks: {
         readWatchMode: [],
         setWatchMode: [],
         isFolderBusy: [],
+        archiveRepoThreads: [],
     },
 };
 
@@ -117,6 +118,14 @@ export function isFolderBusyInPlugins(folder: string) {
         return Promise.all(pendingChecks).then((results) => results.some(Boolean) || isBusy);
     }
     return isBusy ? Promise.resolve(true) : idleFolderResult;
+}
+
+export async function archiveRepoThreads(repoPath: string) {
+    const hooks = pluginFolderHooks.byMethod.archiveRepoThreads;
+    if (!hooks.length) {
+        throw new Error('The Build plugin must be running to hide a folder.');
+    }
+    await Promise.all(hooks.map(async (hook) => await hook.archiveRepoThreads?.(repoPath)));
 }
 
 /** Turns the folder's watch mode on or off through the first running plugin that has it. */

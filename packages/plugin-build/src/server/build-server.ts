@@ -337,8 +337,18 @@ export default definePluginServer({
          * events.
          */
         const threadAudiences = new Map<string, OwnerAudience>();
+        async function onThreadOpened({ownerUserId, repoPath, origin}: Readonly<Thread>) {
+            await host.unhideThreadRepos([
+                toOwnerAudience({
+                    ownerUserId,
+                    repoPath,
+                    origin,
+                }),
+            ]);
+        }
         const store = createThreadStore({
             prismaClient,
+            onThreadOpened,
             findRequestUser: host.findRequestUser,
             emit(event, data) {
                 const thread =
@@ -466,7 +476,9 @@ export default definePluginServer({
             dataDir,
             async onThreadCreated(threadId) {
                 /** A converted thread predates accounts, so it belongs to admins. */
-                emit('threadChanged', await store.findThread(threadId), {
+                const thread = await store.findThread(threadId);
+                await onThreadOpened(thread);
+                emit('threadChanged', thread, {
                     ownerUserId: undefined,
                 });
             },
@@ -4804,6 +4816,7 @@ export default definePluginServer({
         }
 
         const archivedOnStartThreadIds = new Set(await archiveThreadsWithDeletedFolders());
+        await host.unhideThreadRepos((await store.listActiveRepoThreads()).map(toOwnerAudience));
         await createWorktreeThreads();
 
         const updateClaudeSdk = skipWhileRunning(async () => {
@@ -5078,6 +5091,23 @@ export default definePluginServer({
         return {
             calls,
             exports: pluginExports,
+            folderHooks: {
+                async archiveRepoThreads(repoPath) {
+                    const threads = await store.listActiveRepoThreads(repoPath);
+                    await Promise.all(
+                        threads.map(async ({id}) => {
+                            await calls.archiveThread({
+                                threadId: id,
+                            });
+                        }),
+                    );
+                    if (threads.length && (await store.listActiveRepoThreads(repoPath)).length) {
+                        throw new Error(
+                            'A thread opened while archiving. The folder is still visible.',
+                        );
+                    }
+                },
+            },
             onboardingSteps: {
                 [BuildOnboardingStep.AuthMethods]: {
                     async isDone() {

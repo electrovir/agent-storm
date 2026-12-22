@@ -60,6 +60,74 @@ async function withThreadDatabase(callback: (prismaClient: PrismaClient) => Prom
 }
 
 describe(createThreadStore.name, () => {
+    it('reports new and restored threads and selects only open threads in the account and repo', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const owner = {
+                id: 'owner' satisfies string as PublicUser['id'],
+                role: UserRole.Admin,
+            };
+            const opened: string[] = [];
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return owner;
+                },
+                onThreadOpened({id}) {
+                    opened.push(id);
+                },
+                emit() {},
+            });
+            const thread = await store.createThread({
+                ...testThread,
+                ownerUserId: owner.id,
+            });
+            await store.archiveThread(thread.id);
+            await store.createThread({
+                ...testThread,
+                id: 'side',
+                origin: ThreadOrigin.SideChat,
+                cwd: '/worktree',
+                ownerUserId: owner.id,
+            });
+            await store.createThread({
+                ...testThread,
+                id: 'watch',
+                origin: ThreadOrigin.Watch,
+            });
+            await store.createThread({
+                ...testThread,
+                id: 'other-owner',
+                ownerUserId: 'other',
+            });
+            await store.createThread({
+                ...testThread,
+                id: 'other-repo',
+                repoPath: '/other',
+            });
+            assert.deepEquals(
+                (await store.listActiveRepoThreads(testThread.repoPath))
+                    .map(({id}) => id)
+                    .toSorted(),
+                [
+                    'side',
+                    'watch',
+                ],
+            );
+            await store.unarchiveThread({
+                threadId: thread.id,
+                cwd: undefined,
+            });
+            assert.deepEquals(opened, [
+                thread.id,
+                'side',
+                'watch',
+                'other-owner',
+                'other-repo',
+                thread.id,
+            ]);
+        });
+    });
+
     it('reads the title and provider details in a single query', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({

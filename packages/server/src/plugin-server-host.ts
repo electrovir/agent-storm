@@ -1,4 +1,4 @@
-import {canAccessFolder, getMemberAccess, type PublicUser} from '@agent-storm/common';
+import {canAccessFolder, getMemberAccess, isInAudience, type PublicUser} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {wait} from '@augment-vir/common';
 import {
@@ -19,7 +19,7 @@ import {
     listHostedProcessIds,
 } from './daemon/daemon-client.js';
 import {monorepoRoot} from './file-paths.js';
-import {ActivityKind, forgetActivity} from './folder-activity.js';
+import {ActivityKind, forgetActivity, getActivityLookup} from './folder-activity.js';
 import {
     findFolderRepoPath,
     findParentRepoPath,
@@ -90,6 +90,34 @@ export const pluginServerHost: PluginServerHost = {
     loadFolderSettings,
     readConfigFileFresh: runSettingsFileInWorker,
     listFolders: getCachedFolders,
+    async unhideThreadRepos(threads) {
+        const isHidden = getActivityLookup({
+            kind: ActivityKind.Hidden,
+            user: undefined,
+        });
+        const hidden = threads.filter(({repoPath}) => repoPath && isHidden(repoPath));
+        if (!hidden.length) {
+            return;
+        }
+        const users = await (await getUserStore()).listActiveUsers();
+        users.forEach((user) => {
+            hidden.forEach((audience) => {
+                if (
+                    audience.repoPath &&
+                    isInAudience({
+                        user,
+                        audience,
+                    })
+                ) {
+                    forgetActivity({
+                        kind: ActivityKind.Hidden,
+                        path: audience.repoPath,
+                        user,
+                    });
+                }
+            });
+        });
+    },
     listFolderPrStatuses() {
         const access = getMemberAccess(findRequestUser());
         const rows = listFolderPrStatuses();

@@ -2592,10 +2592,9 @@ export const addRepoEndpoint = defineEndpoint({
 });
 
 /**
- * Hides the folder's owning repo from the logged-in account's sidebar until
- * {@link touchRepoEndpoint} or {@link unhideRepoEndpoint} undoes it. The sidebar still shows it in
- * search and while hidden folders are shown. Same payload and owning-repo resolution as
- * {@link touchRepoEndpoint}.
+ * Stops and archives the account's open threads in the folder's owning repo and hides it from the
+ * sidebar. Opening a new thread, restoring one, {@link touchRepoEndpoint}, or
+ * {@link unhideRepoEndpoint} shows it again. Search still includes hidden folders.
  */
 export const hideRepoEndpoint = defineEndpoint({
     path: '/repos/hide',

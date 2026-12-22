@@ -20,6 +20,9 @@ process.once('exit', () => {
 });
 const {isFolderTrusted, runCommand, saveFolderTrust} = await import('agent-storm-util');
 const {pluginServerHost} = await import('./plugin-server-host.js');
+const {ActivityKind, recordActivity, getActivityLookup, forgetActivity} = await import(
+    './folder-activity.js'
+);
 const {findRequestUser} = await import('./request-user.js');
 const {loadSettings, saveSettings} = await import('./settings.js');
 const {withTestUserStore} = await import('./users-database.mock.js');
@@ -29,6 +32,67 @@ const memberLogin = {
     password: 'correct horse',
     role: UserRole.Restricted,
 };
+
+describe('unhideThreadRepos', () => {
+    it('reveals a hidden folder only to the account with an open thread', async () => {
+        await withTestUserStore(async (store) => {
+            const admin = await store.createFirstAdmin({
+                username: 'alice',
+                password: 'correct horse',
+            });
+            const path = join(dataDir, 'hidden');
+            const member = await store.createUser({
+                ...memberLogin,
+                settingsSourceUserId: admin.id,
+                access: {
+                    folders: [path],
+                },
+            });
+            const hidden = {
+                kind: ActivityKind.Hidden,
+                path,
+            };
+            const accounts = [
+                admin,
+                member,
+            ];
+            accounts.forEach((user) => {
+                return recordActivity({
+                    ...hidden,
+                    user,
+                });
+            });
+            function hiddenAccounts() {
+                return accounts.filter((user) => {
+                    return getActivityLookup({
+                        kind: ActivityKind.Hidden,
+                        user,
+                    })(path);
+                });
+            }
+            try {
+                await pluginServerHost.unhideThreadRepos([
+                    {
+                        repoPath: path,
+                        ownerUserId: member.id,
+                    },
+                ]);
+                assert.deepEquals(hiddenAccounts(), [admin]);
+                await pluginServerHost.unhideThreadRepos([
+                    {
+                        repoPath: path,
+                    },
+                ]);
+                assert.isEmpty(hiddenAccounts());
+            } finally {
+                forgetActivity({
+                    ...hidden,
+                    user: undefined,
+                });
+            }
+        });
+    });
+});
 
 describe('runAsOwner', () => {
     it('runs ownerless work as the oldest admin and owned work as its owner', async () => {

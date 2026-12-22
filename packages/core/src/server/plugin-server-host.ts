@@ -3,6 +3,7 @@ import {
     type FolderSessions,
     type GitHubPollingDisableReason,
     type NotifyParams,
+    type OwnerAudience,
     type PaneKind,
     type PaneSessionStatus,
     type PrStatus,
@@ -94,6 +95,8 @@ export type PluginServerHost = Readonly<{
     readConfigFileFresh(path: string): Promise<unknown>;
     /** The sidebar's folders. */
     listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
+    /** Clears each repo's hidden mark for the accounts that can see its open threads. */
+    unhideThreadRepos(threads: ReadonlyArray<OwnerAudience>): Promise<void>;
     /** Cached branches and PR states for the sidebar's discovered folders. */
     listFolderPrStatuses(): ReadonlyArray<
         Readonly<
@@ -362,6 +365,8 @@ export type PluginServerHost = Readonly<{
 
 /** What a plugin's server part adds to the app's own folder info. */
 export type PluginFolderHooks = Readonly<{
+    /** Stops and archives the requesting account's threads across the repo's worktrees. */
+    archiveRepoThreads?: ((repoPath: string) => Promise<void>) | undefined;
     /** Changes the PR status the app shows for a branch, such as to mark a review in progress. */
     overridePrStatus?:
         | ((
