@@ -1094,10 +1094,13 @@ const uiLayoutImplementation = implementor.implementEndpoint(uiLayoutEndpoint, {
             return typedObjectFromEntries(
                 getObjectTypedEntries(tabs).filter(([key]) => {
                     const {folder} = parsePaneGroupKey(key);
-                    return canAccessFolder({
-                        access,
-                        repoPath: findFolderRepoPath(folder) || folder,
-                    });
+                    return (
+                        !folder ||
+                        canAccessFolder({
+                            access,
+                            repoPath: findFolderRepoPath(folder) || folder,
+                        })
+                    );
                 }),
             );
         }

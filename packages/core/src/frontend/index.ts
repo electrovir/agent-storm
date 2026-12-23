@@ -37,6 +37,7 @@ export * from './util/plugin-api.js';
 export * from './util/plugin-registry.js';
 export * from './util/plugin-settings-section.js';
 export * from './util/plugin-settings.js';
+export * from './util/prompt-tab-name.js';
 export * from './util/restart-folder-panes.js';
 export * from './util/screen-size.js';
 export * from './util/service-origin.js';

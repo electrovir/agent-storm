@@ -15,7 +15,15 @@ import {
     omitObjectKeys,
 } from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
-import {css, html, type HtmlInterpolation, listen, nothing, repeat} from 'element-vir';
+import {
+    css,
+    defineElementEvent,
+    html,
+    type HtmlInterpolation,
+    listen,
+    nothing,
+    repeat,
+} from 'element-vir';
 import {
     LucideChartLineIcon,
     LucideImportIcon,
@@ -50,7 +58,6 @@ import {
 } from '../../graphs-api.js';
 import {findOpenLayout} from '../../util/dashboard-layout.js';
 import {graphsClient} from '../../util/graphs-client.js';
-import {selectedDashboardSetting, timeRangeSetting} from '../../util/graphs-memory.js';
 import {GraphsTimeRange, graphsTimeRanges} from '../../util/graphs-time.js';
 import {VirGraphsDashboardModal} from './vir-graphs-dashboard-modal.element.js';
 import {VirGraphsImportModal} from './vir-graphs-import-modal.element.js';
@@ -69,12 +76,8 @@ enum GraphsModal {
 
 function createGraphsViewState() {
     return {
-        dashboards: [] as ReadonlyArray<Readonly<GraphsDashboard>>,
         sources: [] as ReadonlyArray<Readonly<GraphsSource>>,
         apiKeys: [] as ReadonlyArray<Readonly<ApiKey>>,
-        isLoaded: false,
-        selectedDashboardId: selectedDashboardSetting.read(),
-        timeRange: timeRangeSetting.read(),
         /** Epoch milliseconds the charts end at. Moving it reloads every panel. */
         endAt: Date.now(),
         error: undefined as string | undefined,
@@ -124,51 +127,6 @@ async function loadSources({updateState}: Readonly<{updateState: UpdateGraphsVie
     } catch (error) {
         updateState({
             error: extractErrorMessage(error),
-        });
-    }
-}
-
-async function loadDashboards({updateState}: Readonly<{updateState: UpdateGraphsViewState}>) {
-    try {
-        const {dashboards} = await graphsClient.call('readDashboards', {});
-        updateState({
-            dashboards,
-            isLoaded: true,
-        });
-    } catch (error) {
-        updateState({
-            error: extractErrorMessage(error),
-            isLoaded: true,
-        });
-    }
-}
-
-/** Shows `dashboards` right away, then saves them. */
-async function saveDashboards({
-    dashboards,
-    updateState,
-}: Readonly<{
-    dashboards: ReadonlyArray<Readonly<GraphsDashboard>>;
-    updateState: UpdateGraphsViewState;
-}>) {
-    updateState({
-        dashboards,
-    });
-    try {
-        const saved = await graphsClient.call('saveDashboards', {
-            dashboards: [
-                ...dashboards,
-            ],
-        });
-        updateState({
-            dashboards: saved.dashboards,
-        });
-    } catch (error) {
-        updateState({
-            error: extractErrorMessage(error),
-        });
-        await loadDashboards({
-            updateState,
         });
     }
 }
@@ -229,11 +187,21 @@ function renderBanner({
     `;
 }
 
-/** Dashboards of CloudWatch metrics and API key usage. */
+/** One dashboard's charts, with the controls to pick, edit, and add dashboards. */
 export const VirGraphsView = defineAppElement<{
+    dashboards: ReadonlyArray<Readonly<GraphsDashboard>>;
+    /** The one of `dashboards` to show. Undefined when there are none. */
+    dashboard: Readonly<GraphsDashboard> | undefined;
+    timeRange: GraphsTimeRange;
     hourCycle: HourCycle | undefined;
 }>()({
     tagName: 'vir-graphs-view',
+    events: {
+        dashboardsChange: defineElementEvent<ReadonlyArray<Readonly<GraphsDashboard>>>(),
+        /** Undefined when the shown dashboard is being deleted. */
+        dashboardIdChange: defineElementEvent<string | undefined>(),
+        timeRangeChange: defineElementEvent<GraphsTimeRange>(),
+    },
     styles: css`
         :host {
             display: flex;
@@ -368,9 +336,6 @@ export const VirGraphsView = defineAppElement<{
         void loadSources({
             updateState,
         });
-        void loadDashboards({
-            updateState,
-        });
         const removers = [
             graphsClient.listen('sourcesChanged', async () => {
                 await loadSources({
@@ -380,11 +345,6 @@ export const VirGraphsView = defineAppElement<{
             graphsClient.listen('keyUsageSynced', () => {
                 updateState({
                     endAt: Date.now(),
-                });
-            }),
-            graphsClient.listen('dashboardsChanged', async () => {
-                await loadDashboards({
-                    updateState,
                 });
             }),
             graphsClient.listen('awsSignInEnded', () => {
@@ -398,14 +358,9 @@ export const VirGraphsView = defineAppElement<{
             updateState({
                 endAt: Date.now(),
             });
-            await Promise.all([
-                loadSources({
-                    updateState,
-                }),
-                loadDashboards({
-                    updateState,
-                }),
-            ]);
+            await loadSources({
+                updateState,
+            });
         });
         /** CloudWatch panels read live, so they only move forward when asked again. */
         const refreshInterval = globalThis.setInterval(
@@ -441,21 +396,27 @@ export const VirGraphsView = defineAppElement<{
     cleanup({state}) {
         state.stopListening?.();
     },
-    render({inputs, state, updateState}) {
-        const dashboard =
-            state.dashboards.find((entry) => entry.id === state.selectedDashboardId) ||
-            state.dashboards[0];
+    render({inputs, state, updateState, dispatch, events}) {
         const startAt =
             state.endAt -
-            convertDuration(graphsTimeRanges[state.timeRange].duration, {
+            convertDuration(graphsTimeRanges[inputs.timeRange].duration, {
                 milliseconds: true,
             }).milliseconds;
 
-        function selectDashboard(id: string) {
-            selectedDashboardSetting.write(id);
-            updateState({
-                selectedDashboardId: id,
-            });
+        function selectDashboard(id: string | undefined) {
+            dispatch(
+                new events.dashboardIdChange({
+                    detail: id,
+                }),
+            );
+        }
+
+        function changeDashboards(dashboards: ReadonlyArray<Readonly<GraphsDashboard>>) {
+            dispatch(
+                new events.dashboardsChange({
+                    detail: dashboards,
+                }),
+            );
         }
 
         function openModal(modal: GraphsModal) {
@@ -471,13 +432,10 @@ export const VirGraphsView = defineAppElement<{
             });
         }
 
-        async function savePanels(panels: ReadonlyArray<Readonly<GraphsPanel>>) {
-            if (!dashboard) {
-                return;
-            }
-            await saveDashboards({
-                dashboards: state.dashboards.map((entry) => {
-                    return entry.id === dashboard.id
+        function savePanels(panels: ReadonlyArray<Readonly<GraphsPanel>>) {
+            changeDashboards(
+                inputs.dashboards.map((entry) => {
+                    return entry.id === inputs.dashboard?.id
                         ? {
                               ...entry,
                               panels: [
@@ -486,8 +444,7 @@ export const VirGraphsView = defineAppElement<{
                           }
                         : entry;
                 }),
-                updateState,
-            });
+            );
         }
 
         const modalRenderers: Readonly<Record<GraphsModal, () => HtmlInterpolation>> = {
@@ -497,21 +454,18 @@ export const VirGraphsView = defineAppElement<{
                         dashboard: undefined,
                     })}
                         ${listen(VirGraphsDashboardModal.events.close, closeModal)}
-                        ${listen(VirGraphsDashboardModal.events.save, async (event) => {
+                        ${listen(VirGraphsDashboardModal.events.save, (event) => {
                             const id = createCuid2();
                             closeModal();
                             selectDashboard(id);
-                            await saveDashboards({
-                                dashboards: [
-                                    ...state.dashboards,
-                                    {
-                                        id,
-                                        name: event.detail,
-                                        panels: [],
-                                    },
-                                ],
-                                updateState,
-                            });
+                            changeDashboards([
+                                ...inputs.dashboards,
+                                {
+                                    id,
+                                    name: event.detail,
+                                    panels: [],
+                                },
+                            ]);
                         })}
                     ></${VirGraphsDashboardModal}>
                 `;
@@ -519,38 +473,36 @@ export const VirGraphsView = defineAppElement<{
             [GraphsModal.EditDashboard]() {
                 return html`
                     <${VirGraphsDashboardModal.assign({
-                        dashboard,
+                        dashboard: inputs.dashboard,
                     })}
                         ${listen(VirGraphsDashboardModal.events.close, closeModal)}
-                        ${listen(VirGraphsDashboardModal.events.save, async (event) => {
+                        ${listen(VirGraphsDashboardModal.events.save, (event) => {
                             closeModal();
-                            await saveDashboards({
-                                dashboards: state.dashboards.map((entry) => {
-                                    return entry.id === dashboard?.id
+                            changeDashboards(
+                                inputs.dashboards.map((entry) => {
+                                    return entry.id === inputs.dashboard?.id
                                         ? {
                                               ...entry,
                                               name: event.detail,
                                           }
                                         : entry;
                                 }),
-                                updateState,
-                            });
+                            );
                         })}
-                        ${listen(VirGraphsDashboardModal.events.remove, async () => {
+                        ${listen(VirGraphsDashboardModal.events.remove, () => {
                             closeModal();
-                            selectDashboard('');
-                            await saveDashboards({
-                                dashboards: state.dashboards.filter((entry) => {
-                                    return entry.id !== dashboard?.id;
+                            selectDashboard(undefined);
+                            changeDashboards(
+                                inputs.dashboards.filter((entry) => {
+                                    return entry.id !== inputs.dashboard?.id;
                                 }),
-                                updateState,
-                            });
+                            );
                         })}
                     ></${VirGraphsDashboardModal}>
                 `;
             },
             [GraphsModal.PanelEditor]() {
-                const panels = dashboard?.panels || [];
+                const panels = inputs.dashboard?.panels || [];
                 const editingPanel = state.editingPanel;
                 return html`
                     <${VirGraphsPanelEditor.assign({
@@ -564,9 +516,9 @@ export const VirGraphsView = defineAppElement<{
                         apiKeys: state.apiKeys,
                     })}
                         ${listen(VirGraphsPanelEditor.events.close, closeModal)}
-                        ${listen(VirGraphsPanelEditor.events.save, async (event) => {
+                        ${listen(VirGraphsPanelEditor.events.save, (event) => {
                             closeModal();
-                            await savePanels(
+                            savePanels(
                                 editingPanel
                                     ? panels.map((panel) => {
                                           return panel.id === event.detail.id
@@ -602,14 +554,11 @@ export const VirGraphsView = defineAppElement<{
                         }),
                     })}
                         ${listen(VirGraphsImportModal.events.close, closeModal)}
-                        ${listen(VirGraphsImportModal.events.imported, async (event) => {
+                        ${listen(VirGraphsImportModal.events.imported, (event) => {
                             closeModal();
                             selectDashboard(event.detail.dashboard.id);
                             updateState({
                                 notice: describeImport(event.detail),
-                            });
-                            await loadDashboards({
-                                updateState,
                             });
                         })}
                     ></${VirGraphsImportModal}>
@@ -617,16 +566,16 @@ export const VirGraphsView = defineAppElement<{
             },
         };
 
-        async function removePanel({
+        function removePanel({
             panel,
             confirmText,
         }: Readonly<{
             panel: Readonly<GraphsPanel>;
             confirmText: string;
         }>) {
-            if (dashboard && globalThis.confirm(confirmText)) {
-                await savePanels(
-                    dashboard.panels.filter((entry) => {
+            if (inputs.dashboard && globalThis.confirm(confirmText)) {
+                savePanels(
+                    inputs.dashboard.panels.filter((entry) => {
                         return entry.id !== panel.id;
                     }),
                 );
@@ -648,8 +597,8 @@ export const VirGraphsView = defineAppElement<{
                             editingPanel: panel,
                         });
                     })}
-                    ${listen(VirGraphsPanel.events.removeClick, async () => {
-                        await removePanel({
+                    ${listen(VirGraphsPanel.events.removeClick, () => {
+                        removePanel({
                             panel,
                             confirmText: `Remove the chart "${panel.title}"?`,
                         });
@@ -799,8 +748,8 @@ export const VirGraphsView = defineAppElement<{
                                         color: ViraColorVariant.Neutral,
                                     })}
                                         ${tooltip('Remove chart')}
-                                        ${listen('click', async () => {
-                                            await removePanel({
+                                        ${listen('click', () => {
+                                            removePanel({
                                                 panel,
                                                 confirmText: `Remove the chart "${panel.title}"?`,
                                             });
@@ -819,8 +768,8 @@ export const VirGraphsView = defineAppElement<{
                 <${VirGraphsTextPanel.assign({
                     panel,
                 })}
-                    ${listen(VirGraphsTextPanel.events.removeClick, async () => {
-                        await removePanel({
+                    ${listen(VirGraphsTextPanel.events.removeClick, () => {
+                        removePanel({
                             panel,
                             confirmText: 'Remove this text?',
                         });
@@ -863,22 +812,18 @@ export const VirGraphsView = defineAppElement<{
                           something to chart.
                       </p>
                   `;
-            if (!state.isLoaded) {
-                return html`
-                    <p class="muted">Loading…</p>
-                `;
-            } else if (!dashboard) {
+            if (!inputs.dashboard) {
                 return html`
                     <div class="empty">
                         <p>Import a CloudWatch dashboard, or create one to chart API key usage.</p>
                         ${addSourceHint}
                     </div>
                 `;
-            } else if (dashboard.panels.length) {
+            } else if (inputs.dashboard.panels.length) {
                 return html`
                     <div class="panels">
                         ${repeat(
-                            dashboard.panels.toSorted((first, second) => {
+                            inputs.dashboard.panels.toSorted((first, second) => {
                                 return (
                                     first.layout.y - second.layout.y ||
                                     first.layout.x - second.layout.x
@@ -920,17 +865,17 @@ export const VirGraphsView = defineAppElement<{
             <div class="content">
                 <div class="toolbar">
                     <div class="group">
-                        ${dashboard
+                        ${inputs.dashboard
                             ? html`
                                   <${ViraDropdown.assign({
-                                      options: state.dashboards.map((entry) => {
+                                      options: inputs.dashboards.map((entry) => {
                                           return {
                                               value: entry.id,
                                               label: entry.name,
                                           };
                                       }),
                                       selected: [
-                                          dashboard.id,
+                                          inputs.dashboard.id,
                                       ],
                                   })}
                                       ${listen(
@@ -976,17 +921,20 @@ export const VirGraphsView = defineAppElement<{
                                 };
                             }),
                             selected: [
-                                state.timeRange,
+                                inputs.timeRange,
                             ],
                         })}
                             ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
                                 const timeRange = event.detail[0];
                                 if (check.isEnumValue(timeRange, GraphsTimeRange)) {
-                                    timeRangeSetting.write(timeRange);
                                     updateState({
-                                        timeRange,
                                         endAt: Date.now(),
                                     });
+                                    dispatch(
+                                        new events.timeRangeChange({
+                                            detail: timeRange,
+                                        }),
+                                    );
                                 }
                             })}
                         ></${ViraDropdown}>
@@ -1009,10 +957,10 @@ export const VirGraphsView = defineAppElement<{
                             text: 'Add chart',
                             icon: LucideChartLineIcon,
                             buttonSize: ViraSize.Small,
-                            isDisabled: !dashboard,
+                            isDisabled: !inputs.dashboard,
                         })}
                             ${listen('click', () => {
-                                if (dashboard) {
+                                if (inputs.dashboard) {
                                     openModal(GraphsModal.PanelEditor);
                                 }
                             })}
@@ -1066,7 +1014,7 @@ export const VirGraphsView = defineAppElement<{
                     .filter((source) => {
                         return (
                             source.isSignedOut &&
-                            dashboard?.panels.some((panel) => {
+                            inputs.dashboard?.panels.some((panel) => {
                                 return isCloudWatchPanelOf({
                                     panel,
                                     source,
@@ -1077,7 +1025,7 @@ export const VirGraphsView = defineAppElement<{
                     .map(renderSignInBanner)}
                 ${getObjectTypedEntries(
                     groupArrayBy(
-                        (dashboard?.panels || [])
+                        (inputs.dashboard?.panels || [])
                             .filter((panel) => panel.kind !== GraphsPanelKind.Text)
                             .filter((panel) => {
                                 return (

@@ -44,6 +44,7 @@ import {
     type PaneGroupView,
     type SessionTab,
 } from '../../util/plugin-api.js';
+import {promptTabName} from '../../util/prompt-tab-name.js';
 import {ScreenSize} from '../../util/screen-size.js';
 import {
     addTab,
@@ -53,7 +54,6 @@ import {
     createTabLayout,
     extractTabSelection,
     findSessionPaneKind,
-    findTabGroupId,
     isTabLayoutConsistent,
     listDisplayedTabIds,
     moveTab,
@@ -856,14 +856,9 @@ export const VirPaneGroup = defineAppElement<{
                               tab,
                               groupId,
                           });
-                if (!splitEdge) {
-                    return added;
-                }
-                const addedGroupId = findTabGroupId(added, tab.id);
-                return addedGroupId
+                return splitEdge
                     ? splitTab(added, {
                           tabId: tab.id,
-                          groupId: addedGroupId,
                           edge: splitEdge,
                       })
                     : added;
@@ -898,15 +893,6 @@ export const VirPaneGroup = defineAppElement<{
                     kind,
                 });
             });
-        }
-
-        /**
-         * A native prompt rather than a modal: it's the smallest thing that does the job, and
-         * `vir-terminal` already uses `window.prompt` for its paste fallback.
-         */
-        function promptTabName(label: string) {
-            const name = window.prompt('Tab name (empty to use its type):', label);
-            return check.isDefined(name) ? name : undefined;
         }
 
         const sessionMenus = getOrSetFromMap(

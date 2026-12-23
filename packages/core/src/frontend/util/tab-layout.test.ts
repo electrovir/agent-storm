@@ -444,6 +444,27 @@ describe(splitTab.name, () => {
             },
         );
     });
+    it("splits a tab off its own group when there's no other", () => {
+        assert.deepEquals(
+            listGroupTabs(
+                splitTab(createTwoGroups(), {
+                    tabId: 'b',
+                    edge: SplitEdge.Right,
+                }),
+            ),
+            [
+                [
+                    'a',
+                ],
+                [
+                    'b',
+                ],
+                [
+                    'c',
+                ],
+            ],
+        );
+    });
     it("ignores splitting a group's only tab off itself", () => {
         const start = createTwoGroups();
         const groupId = assertWrap.isDefined(findTabGroupId(start, 'c'));

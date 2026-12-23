@@ -698,23 +698,30 @@ export function moveTab(
     };
 }
 
-/** Splits `groupId` on `edge` and moves the tab into the new half, which becomes active. */
+/**
+ * Splits `groupId` (the tab's own group by default) on `edge` and moves the tab into the new half,
+ * which becomes active.
+ */
 export function splitTab(
     layout: Readonly<TabLayout>,
     {
         tabId,
         groupId,
         edge,
-    }: Readonly<{
-        tabId: string;
-        groupId: string;
-        edge: SplitEdge;
-    }>,
+    }: Readonly<
+        {
+            tabId: string;
+            edge: SplitEdge;
+        } & PartialWithUndefined<{
+            groupId: string;
+        }>
+    >,
 ): TabLayout {
     const sourceGroupId = findTabGroupId(layout, tabId);
-    const target = layout.groups[groupId];
+    const targetId = groupId || sourceGroupId;
+    const target = targetId && layout.groups[targetId];
     /** Splitting a group off from itself with its only tab would leave the original empty. */
-    if (!sourceGroupId || !target || (sourceGroupId === groupId && target.tabIds.length === 1)) {
+    if (!sourceGroupId || !target || (sourceGroupId === targetId && target.tabIds.length === 1)) {
         return layout;
     }
     const detached = detachTab(layout, {
@@ -738,7 +745,7 @@ export function splitTab(
             nextNodeId: detached.nextNodeId + 1,
         },
         {
-            targetId: groupId,
+            targetId,
             newId: newGroupId,
             ...splitEdgePlacements[edge],
         },

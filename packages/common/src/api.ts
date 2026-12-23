@@ -1935,16 +1935,16 @@ const paneGroupKeySeparator = '\0';
 /**
  * Keys a pane group's tab layout. A folder's own pane group is keyed by its path. A scoped one,
  * such as a Build thread's, shares the folder's terminals' working directory but keeps its own
- * tabs.
+ * tabs. One whose tabs belong to a page instead of a folder has only a scope.
  */
 export function toPaneGroupKey({
     folder,
     scope,
 }: Readonly<{
-    folder: string;
+    folder: string | undefined;
     scope?: string | undefined;
 }>) {
-    return scope ? `${folder}${paneGroupKeySeparator}${scope}` : folder;
+    return scope ? `${folder || ''}${paneGroupKeySeparator}${scope}` : folder || '';
 }
 
 /** Reverses {@link toPaneGroupKey}. */
@@ -1956,7 +1956,7 @@ export function parsePaneGroupKey(key: string) {
               scope: undefined,
           }
         : {
-              folder: key.slice(0, separatorIndex),
+              folder: key.slice(0, separatorIndex) || undefined,
               scope: key.slice(separatorIndex + paneGroupKeySeparator.length),
           };
 }
@@ -2017,7 +2017,10 @@ export const tabLayoutSaveEndpoint = defineEndpoint({
     requests: {
         [HttpMethod.Put]: {
             requestData: defineShape({
-                folder: '',
+                /** Omitted for a page's pane group, which has only a `scope`. */
+                folder: optionalShape('', {
+                    alsoUndefined: true,
+                }),
                 /** Empty for the folder's own pane group. See {@link toPaneGroupKey}. */
                 scope: optionalShape('', {
                     alsoUndefined: true,

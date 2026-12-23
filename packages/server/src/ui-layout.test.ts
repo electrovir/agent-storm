@@ -86,7 +86,60 @@ describe(loadUiLayout.name, () => {
     });
 });
 
+const layout = {
+    rootId: 'main',
+    nextNodeId: 1,
+    tabs: {
+        visible: {
+            id: 'visible',
+            kind: PaneKind.Shell,
+        },
+    },
+    groups: {
+        main: {
+            tabIds: [
+                'visible',
+            ],
+        },
+    },
+    splits: {},
+};
+const selection = {
+    activeGroupId: 'main',
+    activeTabIdByGroup: {
+        main: 'visible',
+    },
+};
+
 describe(pruneFolderStates.name, () => {
+    it("keeps a page's layout, which has no folder", async () => {
+        await saveTabLayout({
+            userId: laterAdminId,
+            folder: undefined,
+            scope: 'page',
+            layout,
+            selection,
+        });
+        await pruneFolderStates();
+        assert.deepEquals((await loadUiLayout(laterAdminId)).tabLayouts, {
+            [toPaneGroupKey({
+                folder: undefined,
+                scope: 'page',
+            })]: layout,
+        });
+    });
+
+    it('saves nothing for a layout with neither a folder nor a page', async () => {
+        const {tabLayouts} = await loadUiLayout(laterAdminId);
+        const saved = await saveTabLayout({
+            userId: laterAdminId,
+            folder: undefined,
+            layout,
+            selection,
+        });
+        assert.deepEquals(saved.tabLayouts, tabLayouts);
+    });
+
     it('prunes missing checkouts across accounts in one revision and keeps live groups', async () => {
         const root = await mkdtemp(join(tmpdir(), 'agent-storm-ui-checkouts-'));
         try {
@@ -100,30 +153,6 @@ describe(pruneFolderStates.name, () => {
                     otherMissingFolder,
                 ].map((folder) => mkdir(folder)),
             );
-            const layout = {
-                rootId: 'main',
-                nextNodeId: 1,
-                tabs: {
-                    visible: {
-                        id: 'visible',
-                        kind: PaneKind.Shell,
-                    },
-                },
-                groups: {
-                    main: {
-                        tabIds: [
-                            'visible',
-                        ],
-                    },
-                },
-                splits: {},
-            };
-            const selection = {
-                activeGroupId: 'main',
-                activeTabIdByGroup: {
-                    main: 'visible',
-                },
-            };
             const scope = 'review';
             await Promise.all(
                 [

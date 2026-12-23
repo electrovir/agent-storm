@@ -47,8 +47,13 @@ const appLayoutShape = defineShape({
 });
 
 const folderStateShape = defineShape({
-    /** The directory name is only a readable, collision-free key, so the path is kept here. */
-    folder: '',
+    /**
+     * The directory name is only a readable, collision-free key, so the path is kept here. Missing
+     * for a page's pane group, which has only a scope.
+     */
+    folder: optionalShape('', {
+        alsoUndefined: true,
+    }),
     /** Missing for the folder's own pane group. See {@link toPaneGroupKey}. */
     scope: optionalShape('', {
         alsoUndefined: true,
@@ -82,7 +87,7 @@ function toFolderStateDir({
 }: Readonly<{
     /** The account's `folderStatesDir` from {@link getUiLayoutPaths}. */
     statesDir: string;
-    folder: string;
+    folder?: string | undefined;
     scope?: string | undefined;
 }>) {
     const hash = createHash('sha256')
@@ -94,7 +99,7 @@ function toFolderStateDir({
         )
         .digest('hex')
         .slice(0, 12);
-    return join(statesDir, `${basename(folder)}-${hash}`);
+    return join(statesDir, `${basename(folder || scope || '')}-${hash}`);
 }
 
 async function doesPathExist(path: string) {
@@ -204,7 +209,10 @@ async function readUiLayout(userId: PublicUser['id']) {
         tabLayouts: typedObjectFromEntries(
             folderStates.map((state) => {
                 return [
-                    toPaneGroupKey(state),
+                    toPaneGroupKey({
+                        folder: state.folder,
+                        scope: state.scope,
+                    }),
                     state.tabLayout,
                 ];
             }),
@@ -214,7 +222,10 @@ async function readUiLayout(userId: PublicUser['id']) {
                 return state.tabSelection
                     ? [
                           [
-                              toPaneGroupKey(state),
+                              toPaneGroupKey({
+                                  folder: state.folder,
+                                  scope: state.scope,
+                              }),
                               state.tabSelection,
                           ],
                       ]
@@ -247,17 +258,17 @@ export async function saveTabLayout({
     selection,
 }: Readonly<
     PartialWithUndefined<{
+        folder: string;
         scope: string;
         layout: Readonly<SharedTabLayout>;
         selection: Readonly<TabSelection>;
     }> & {
         userId: PublicUser['id'];
-        folder: string;
     }
 >) {
     await changeUiLayout(async () => {
         /** A window that hasn't seen the folder's deletion yet mustn't bring its state back. */
-        if (!(await doesPathExist(folder))) {
+        if (folder ? !(await doesPathExist(folder)) : !scope) {
             return;
         }
         const statesDir = getUiLayoutPaths(userId).folderStatesDir;
@@ -395,7 +406,7 @@ function listFolderStateDirsToRemove({
     folders,
 }: Readonly<{
     statesDir: string;
-    states: ReadonlyArray<Readonly<{folder: string; scope?: string | undefined}>>;
+    states: ReadonlyArray<Readonly<PartialWithUndefined<{folder: string; scope: string}>>>;
     folders: ReadonlySet<string>;
 }>) {
     return removeDuplicates([
@@ -406,7 +417,7 @@ function listFolderStateDirsToRemove({
             });
         }),
         ...states.flatMap(({folder, scope}) => {
-            return scope && folders.has(folder)
+            return folder && scope && folders.has(folder)
                 ? [
                       toFolderStateDir({
                           statesDir,
@@ -433,7 +444,7 @@ export async function pruneFolderStates() {
         );
         const folders = removeDuplicates(
             snapshots.flatMap(({states}) => states.map(({folder}) => folder)),
-        );
+        ).filter((folder) => folder != undefined);
         const missingFolders = new Set(
             await awaitedFilter(folders, async (folder) => !(await doesPathExist(folder))),
         );
