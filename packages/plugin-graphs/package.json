@@ -1,6 +1,6 @@
 {
     "name": "@agent-storm/plugin-graphs",
-    "version": "0.13.0",
+    "version": "0.14.0",
     "private": true,
     "description": "",
     "keywords": [],
@@ -30,13 +30,13 @@
         "test:update": "npm test update"
     },
     "dependencies": {
-        "@agent-storm/common": "^0.13.0",
-        "@agent-storm/core": "^0.13.0",
+        "@agent-storm/common": "^0.14.0",
+        "@agent-storm/core": "^0.14.0",
         "@augment-vir/assert": "^32.10.0",
         "@augment-vir/common": "^32.10.0",
         "@aws-sdk/client-cloudwatch": "^3.1192.0",
         "@prisma/client": "7.10.1",
-        "agent-storm-util": "^0.13.0",
+        "agent-storm-util": "^0.14.0",
         "better-sqlite3": "^13.2.0",
         "chart.js": "^4.6.3",
         "date-vir": "^9.4.1",

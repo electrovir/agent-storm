@@ -1,6 +1,6 @@
 {
     "name": "@agent-storm/plugin-files",
-    "version": "0.13.0",
+    "version": "0.14.0",
     "private": true,
     "description": "",
     "keywords": [],
@@ -30,10 +30,10 @@
         "test:update": "npm test update"
     },
     "dependencies": {
-        "@agent-storm/common": "^0.13.0",
-        "@agent-storm/core": "^0.13.0",
-        "@agent-storm/plugin-build": "^0.13.0",
-        "@agent-storm/plugin-diff": "^0.13.0",
+        "@agent-storm/common": "^0.14.0",
+        "@agent-storm/core": "^0.14.0",
+        "@agent-storm/plugin-build": "^0.14.0",
+        "@agent-storm/plugin-diff": "^0.14.0",
         "@augment-vir/assert": "^32.10.0",
         "@augment-vir/common": "^32.10.0",
         "@augment-vir/node": "^32.10.0",
@@ -42,7 +42,7 @@
         "@codemirror/search": "^6.7.3",
         "@codemirror/state": "^6.7.6",
         "@codemirror/view": "^6.44.3",
-        "agent-storm-util": "^0.13.0",
+        "agent-storm-util": "^0.14.0",
         "date-vir": "^9.4.1",
         "element-vir": "^27.0.2",
         "object-shape-tester": "^6.15.3",

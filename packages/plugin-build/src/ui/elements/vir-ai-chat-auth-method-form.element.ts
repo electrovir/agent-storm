@@ -1,6 +1,11 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {AuthMethodColor} from '@agent-storm/plugin-usage/src/usage-api.js';
-import {extractErrorMessage, getEnumValues, getObjectTypedKeys} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getEnumValues,
+    getObjectTypedKeys,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
     ViraButton,
@@ -152,9 +157,26 @@ export function renderColorDropdown({
     `;
 }
 
+/** Asks the user to confirm first, and does nothing when they decline. */
+export async function confirmAuthMethodDelete({
+    id,
+    name,
+}: Readonly<SelectFrom<AuthMethod, {id: true; name: true}>>) {
+    if (
+        globalThis.confirm(
+            `Delete '${name}'? Threads and defaults that use it fall back to the next default.`,
+        )
+    ) {
+        await buildClient.call('deleteAuthMethod', {
+            id,
+        });
+    }
+}
+
 /**
- * Adds an auth method, or renames one, recolors it, and replaces its secret or signs it in again.
- * Saves through the server.
+ * Adds an auth method, or renames one, recolors it, replaces its secret or signs it in again, or
+ * deletes it. Saves through the server. A deleted method leaves the saved list without an event
+ * from here.
  */
 export const VirAiChatAuthMethodForm = defineAppElement<{
     /** The kinds a new method can be, the first one picked to start. */
@@ -281,6 +303,11 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
             display: flex;
             justify-content: flex-end;
             gap: 8px;
+
+            & .delete {
+                display: flex;
+                flex-grow: 1;
+            }
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
@@ -381,6 +408,27 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                         }),
                     );
                 }
+            } catch (error) {
+                updateState({
+                    error: extractErrorMessage(error),
+                });
+            } finally {
+                updateState({
+                    isSaving: false,
+                });
+            }
+        }
+
+        async function deleteAuthMethod(authMethod: Readonly<AuthMethod>) {
+            if (state.isSaving) {
+                return;
+            }
+            updateState({
+                isSaving: true,
+                error: undefined,
+            });
+            try {
+                await confirmAuthMethodDelete(authMethod);
             } catch (error) {
                 updateState({
                     error: extractErrorMessage(error),
@@ -726,6 +774,24 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                   `
                 : nothing}
             <div class="buttons">
+                ${inputs.authMethod
+                    ? html`
+                          <div class="delete">
+                              <${ViraButton.assign({
+                                  text: 'Delete',
+                                  color: ViraColorVariant.Danger,
+                                  buttonEmphasis: ViraEmphasis.Subtle,
+                                  isDisabled: state.isSaving,
+                              })}
+                                  ${listen('click', async () => {
+                                      if (inputs.authMethod) {
+                                          await deleteAuthMethod(inputs.authMethod);
+                                      }
+                                  })}
+                              ></${ViraButton}>
+                          </div>
+                      `
+                    : nothing}
                 ${inputs.isCancelable || state.signIn
                     ? html`
                           <${ViraButton.assign({

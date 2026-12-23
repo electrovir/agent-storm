@@ -23,12 +23,9 @@ import {
     type CustomProvider,
     type CustomProviderSummary,
 } from '../../build-api.js';
+import {listenToAuthMethods, listenToCustomProviders} from '../../util/build-client.js';
 import {
-    buildClient,
-    listenToAuthMethods,
-    listenToCustomProviders,
-} from '../../util/build-client.js';
-import {
+    confirmAuthMethodDelete,
     getAuthMethodColor,
     standaloneAuthMethodKinds,
     VirAiChatAuthMethodForm,
@@ -136,20 +133,11 @@ export const VirAiChatAuthMethods = defineAppElement()({
         }
 
         async function deleteAuthMethod(authMethod: Readonly<AuthMethod>) {
-            if (
-                !globalThis.confirm(
-                    `Delete '${authMethod.name}'? Threads and defaults that use it fall back to the next default.`,
-                )
-            ) {
-                return;
-            }
             updateState({
                 error: undefined,
             });
             try {
-                await buildClient.call('deleteAuthMethod', {
-                    id: authMethod.id,
-                });
+                await confirmAuthMethodDelete(authMethod);
             } catch (error) {
                 updateState({
                     error: extractErrorMessage(error),
