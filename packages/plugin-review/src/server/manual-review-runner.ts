@@ -28,6 +28,7 @@ import {checkValidShape} from 'object-shape-tester';
 import {ManualReviewAction} from '../review-api.js';
 import {fetchFolderPr} from './github-pr.js';
 import {resolveReviewFolder, runReviewInitCmd} from './github-review-queue.js';
+import {detachInterruptedReview} from './interrupted-refresh.js';
 import {
     manualReviewEntryShape,
     toReviewFolder,
@@ -370,6 +371,9 @@ export async function runManualReview({
             const reviewFolder = entry?.folder || toReviewFolder(params);
             const actions = {
                 async [ManualReviewAction.Start]() {
+                    if (entry?.status === ManualReviewStatus.Aborted) {
+                        await detachInterruptedReview(reviewFolder);
+                    }
                     const copyPath = await runInWorker({
                         /** Without a checkout of the PR's repo, the review copy comes from a clone. */
                         repoDir: originFolder || manualReviewSkillDir,
