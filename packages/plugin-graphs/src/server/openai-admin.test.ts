@@ -79,6 +79,7 @@ describe(mapOpenAiProjectKey.name, () => {
                 id: 'key_test_3',
                 name: null,
                 redacted_value: 'sk-...abcd',
+                status: 'active',
             }),
             {
                 apiKeyId: 'key_test_3',
@@ -86,6 +87,16 @@ describe(mapOpenAiProjectKey.name, () => {
                 hint: 'sk-...abcd',
                 isActive: true,
             },
+        );
+    });
+    it('marks an expired key inactive', () => {
+        assert.isFalse(
+            mapOpenAiProjectKey({
+                id: 'key_test_4',
+                name: 'Expired key',
+                redacted_value: null,
+                status: 'inactive',
+            }).isActive,
         );
     });
 });

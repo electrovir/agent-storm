@@ -116,7 +116,7 @@ describe(createKeyUsageSync.name, () => {
                     changes,
                 },
                 {
-                    apiKeyReads: 1,
+                    apiKeyReads: 2,
                     usageReadCount: 5,
                     oldestRead: keptFrom,
                     changes: [

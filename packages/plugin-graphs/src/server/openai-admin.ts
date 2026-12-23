@@ -78,6 +78,7 @@ const openAiProjectKeysPageShape = defineShape({
             id: '',
             name: nullableShape(''),
             redacted_value: nullableShape(''),
+            status: '',
         },
     ],
 });
@@ -128,7 +129,7 @@ export function mapOpenAiProjectKey(apiKey: Readonly<OpenAiProjectKey>) {
         apiKeyId: apiKey.id,
         name: apiKey.name || '',
         hint: apiKey.redacted_value || null,
-        isActive: true,
+        isActive: apiKey.status === 'active',
     };
 }
 

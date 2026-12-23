@@ -11,8 +11,8 @@ import {type createKeyUsageStore} from './key-usage-store.js';
 
 /**
  * Syncs key-usage sources into `store`, one sync per source at a time. A sync first replaces the
- * last few days of usage, then once a day re-reads all kept history, newest first, since services
- * revise past usage and a full pass can outlast an app restart.
+ * API keys and the last few days of usage, then once a day re-reads all kept history, newest first,
+ * since services revise past usage and a full pass can outlast an app restart.
  */
 export function createKeyUsageSync({
     store,
@@ -98,16 +98,17 @@ export function createKeyUsageSync({
             const isFullSyncDue =
                 syncState?.fullSyncStartedAt == undefined ||
                 now - syncState.fullSyncStartedAt >= dayMs;
+            const apiKeys = await target.provider.readApiKeys({
+                secret: target.secret,
+                signal,
+            });
+            signal.throwIfAborted();
+            await store.saveApiKeys({
+                sourceId,
+                apiKeys,
+            });
+            signal.throwIfAborted();
             if (isFullSyncDue) {
-                const apiKeys = await target.provider.readApiKeys({
-                    secret: target.secret,
-                    signal,
-                });
-                signal.throwIfAborted();
-                await store.saveApiKeys({
-                    sourceId,
-                    apiKeys,
-                });
                 await store.saveSyncState({
                     sourceId,
                     changes: {

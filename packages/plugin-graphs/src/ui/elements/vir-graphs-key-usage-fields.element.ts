@@ -6,23 +6,15 @@ import {ViraForm, type ViraFormField, ViraFormFieldType, viraThemeByKeys} from '
 import {
     type ApiKey,
     type GraphsSource,
-    type KeyRef,
     KeyUsageMeasure,
     keyUsageMeasures,
     type KeyUsagePanel,
 } from '../../graphs-api.js';
+import {listSelectableKeys, toKeyOptionValue} from '../../util/key-options.js';
 
 enum KeyUsageField {
     Keys = 'keys',
     Measure = 'measure',
-}
-
-/** A dropdown option value that tells keys of different sources apart. */
-function toKeyOptionValue(keyRef: Readonly<KeyRef>) {
-    return JSON.stringify([
-        keyRef.sourceId,
-        keyRef.apiKeyId,
-    ]);
 }
 
 /** The keys and measure of a key-usage panel being edited. */
@@ -61,17 +53,28 @@ export const VirGraphsKeyUsageFields = defineAppElement<{
             );
         }
 
+        const listedKeys = listSelectableKeys({
+            apiKeys: inputs.apiKeys,
+            pickedKeys: inputs.draft.keys,
+        });
+        const hasManySources = listedKeys.some((apiKey) => {
+            return apiKey.sourceId !== listedKeys[0]?.sourceId;
+        });
+
         const fields: Readonly<Record<KeyUsageField, ViraFormField>> = {
             [KeyUsageField.Keys]: {
                 type: ViraFormFieldType.MultiSelect,
                 label: 'API keys',
                 value: inputs.draft.keys.map((keyRef) => toKeyOptionValue(keyRef)),
-                options: inputs.apiKeys.map((apiKey) => {
+                options: listedKeys.map((apiKey) => {
                     return {
                         value: toKeyOptionValue(apiKey),
                         label: [
                             apiKey.name,
-                            inputs.sources.find((source) => source.id === apiKey.sourceId)?.label,
+                            hasManySources
+                                ? inputs.sources.find((source) => source.id === apiKey.sourceId)
+                                      ?.label
+                                : undefined,
                             apiKey.isActive ? undefined : 'inactive',
                         ]
                             .filter(check.isTruthy)
@@ -136,10 +139,12 @@ export const VirGraphsKeyUsageFields = defineAppElement<{
                     }
                 })}
             ></${ViraForm}>
-            ${inputs.apiKeys.length
+            ${listedKeys.length
                 ? nothing
                 : html`
-                      <p class="muted">No API keys yet. They appear once the source has synced.</p>
+                      <p class="muted">
+                          No active API keys. New ones appear once the source has synced.
+                      </p>
                   `}
         `;
     },
