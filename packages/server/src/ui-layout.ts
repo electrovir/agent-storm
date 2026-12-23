@@ -138,16 +138,18 @@ async function readFolderStates(statesDir: string) {
     return states.filter((state) => state != undefined);
 }
 
-/**
- * Every account's directory of folder states, and the one kept from before accounts existed, for
- * changes that follow a folder rather than an account.
- */
-async function listFolderStatesDirs() {
+/** Every account with a layout, and undefined for the one kept from before accounts existed. */
+export async function listUiLayoutOwners() {
     const userIds = await readdir(uiLayoutsDir).catch((): string[] => []);
     return [
         undefined,
-        ...userIds,
-    ].map((userId) => getUiLayoutPaths(userId).folderStatesDir);
+        ...userIds.map((userId) => userId satisfies string as PublicUser['id']),
+    ];
+}
+
+/** For changes that follow a folder rather than an account. */
+async function listFolderStatesDirs() {
+    return (await listUiLayoutOwners()).map((userId) => getUiLayoutPaths(userId).folderStatesDir);
 }
 
 /** Undefined `userId` reads the layout kept from before accounts existed. */

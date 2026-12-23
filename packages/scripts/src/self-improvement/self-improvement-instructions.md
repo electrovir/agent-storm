@@ -70,7 +70,7 @@ These edits are part of the run's changes, so later runs follow them only after 
 
 ## Keep the AWS region list current
 
-`packages/plugin-metrics/src/util/aws-regions.ts` copies AWS's public region list by hand. Once per run, compare it with the `aws` partition's regions in the installed AWS SDK (`partitionsInfo` in `node_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js`, without `aws-global`), and add, rename, or remove regions to match.
+`packages/plugin-graphs/src/util/aws-regions.ts` copies AWS's public region list by hand. Once per run, compare it with the `aws` partition's regions in the installed AWS SDK (`partitionsInfo` in `node_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js`, without `aws-global`), and add, rename, or remove regions to match.
 
 ## How to work
 

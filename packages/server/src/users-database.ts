@@ -1,6 +1,8 @@
 import {userAccessShape, UserRole, type PublicUser, type UserSettings} from '@agent-storm/common';
 import {Prisma, PrismaClient} from '@agent-storm/common/src/generated/client.js';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
+    awaitedForEach,
     omitObjectKeys,
     randomString,
     type MaybePromise,
@@ -495,6 +497,47 @@ export function createUserStore(database: Readonly<PrismaClient>) {
                     select: publicUserSelect,
                 }),
             );
+        },
+        /**
+         * Renames the activities restricted members are limited to as `renameActivity` returns
+         * them, for a plugin whose id changed.
+         */
+        async renameAccessActivities(renameActivity: (activityId: string) => string) {
+            const users = await database.user.findMany({
+                where: {
+                    access: {
+                        not: null,
+                    },
+                },
+                select: {
+                    id: true,
+                    access: true,
+                },
+            });
+            await awaitedForEach(users, async (user) => {
+                const access = parseJsonWithShape(
+                    assertWrap.isDefined(user.access),
+                    userAccessShape,
+                );
+                const activities = access.activities?.map(renameActivity);
+                if (check.deepEquals(activities, access.activities)) {
+                    return;
+                }
+                await database.user.update({
+                    where: {
+                        id: user.id,
+                    },
+                    data: {
+                        access: JSON.stringify({
+                            ...access,
+                            activities,
+                        }),
+                    },
+                    select: {
+                        id: true,
+                    },
+                });
+            });
         },
         async updateUser({
             userId,

@@ -167,7 +167,7 @@ import {readGitHubLogin, startGitHubLogin} from './github-login.js';
 import {readTlsOptionsOrServeSetup} from './https-setup-server.js';
 import {startLivePaneTracking} from './live-panes.js';
 import {createLoginThrottle, readClientAddress} from './login-throttle.js';
-import {migrateBuildPluginId} from './migrate-build-plugin-id.js';
+import {migratePluginIds} from './migrate-plugin-ids.js';
 import {migrateReviewFolders} from './migrate-review-folders.js';
 import {
     addPushSubscription,
@@ -358,7 +358,7 @@ await migrateReviewFolders({
 });
 /** Before anything saves the app state, which drops the repo activity this migrates. */
 await loadFolderActivity();
-await migrateBuildPluginId();
+await migratePluginIds();
 await updateAppState(migrateOnboardingState);
 void pruneFolderStates();
 

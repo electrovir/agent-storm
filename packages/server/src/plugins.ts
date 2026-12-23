@@ -25,6 +25,7 @@ import {parseJsonWithShape} from 'object-shape-tester';
 import {loadAppStateSnapshot, updateAppState} from './app-state.js';
 import {readRunningCoreVersion} from './core-version.js';
 import {findBuiltInPluginDir, pluginsDir} from './file-paths.js';
+import {pluginIdRenames} from './migrate-plugin-ids.js';
 import {isCoreVersionInRange, isValidCoreVersionRange} from './plugin-compat.js';
 
 /** One plugin folder as read from disk. */
@@ -132,6 +133,11 @@ async function readPluginFolderContents({
         if (!/^[a-z\d][\w.-]*$/i.test(manifest.id)) {
             throw new Error(
                 `Its ${pluginManifestFileName} id '${manifest.id}' must start with a letter or digit and hold only letters, digits, '.', '_', and '-'.`,
+            );
+        } else if (pluginIdRenames.some(({legacyId}) => legacyId === manifest.id)) {
+            /** Every start moves what's saved under a legacy id to the plugin that had it. */
+            throw new Error(
+                `Its ${pluginManifestFileName} id '${manifest.id}' is reserved: a built-in plugin used it before.`,
             );
         } else if (!isValidCoreVersionRange(manifest.coreVersionRange)) {
             throw new Error(
@@ -466,7 +472,13 @@ function forgetPlugins() {
 
 function createWatcher(dir: string) {
     try {
-        return watch(dir, forgetPlugins).on('error', forgetPlugins);
+        return watch(
+            dir,
+            {
+                persistent: false,
+            },
+            forgetPlugins,
+        ).on('error', forgetPlugins);
     } catch (error) {
         log.warning(`Can't watch ${dir} for plugin changes: ${extractErrorMessage(error)}`);
         return undefined;
