@@ -24,7 +24,12 @@ async function withTempDir(test: (tempDirPath: string) => Promise<void>) {
     try {
         await test(tempDirPath);
     } finally {
-        process.env.TMPDIR = originalTempDir;
+        /** Assigning `undefined` would store the string `"undefined"`. */
+        if (originalTempDir == undefined) {
+            delete process.env.TMPDIR;
+        } else {
+            process.env.TMPDIR = originalTempDir;
+        }
         await rm(tempDirPath, {
             recursive: true,
             force: true,
