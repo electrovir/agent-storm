@@ -12,7 +12,7 @@ export function fileToBase64(file: File): Promise<string> {
             resolve(comma >= 0 ? result.slice(comma + 1) : '');
         });
         reader.addEventListener('error', () => {
-            return reject(reader.error ?? new Error('FileReader failed.'));
+            return reject(reader.error || new Error('FileReader failed.'));
         });
         reader.readAsDataURL(file);
     });

@@ -7,11 +7,18 @@ import {
     type UpdateStatus,
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    getObjectTypedKeys,
+    getOrSet,
+    type PartialWithUndefined,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
+import {readLoginState} from './auth.js';
 import {reloadOnce} from './backend-watchdog.js';
 import {setDebugLogEnabled} from './debug-log.js';
 import {localStorageClient, type SidebarSnapshot} from './local-storage-client.js';
@@ -20,10 +27,72 @@ type FolderListing = Awaited<
     ReturnType<typeof fetchApi<typeof foldersEndpoint, typeof HttpMethod.Get>>
 >;
 type FolderSettingsSnapshot = Readonly<
-    Pick<FolderListing, 'settingsRevision' | 'accountSettingsRevision'> & {
+    SelectFrom<FolderListing, {settingsRevision: true; accountSettingsRevision: true}> & {
         value: Settings;
     }
 >;
+
+const sidebarKeysByRow = new WeakMap<object, ReadonlyArray<PropertyKey>>();
+
+/** The return type is explicit because comparisons recurse into nested JSON. */
+function areSidebarValuesEqual({
+    previous,
+    next,
+}: Readonly<{
+    previous: unknown;
+    next: unknown;
+}>): boolean {
+    if (Object.is(previous, next)) {
+        return true;
+    } else if (check.isArray(previous) && check.isArray(next)) {
+        if (previous.length !== next.length) {
+            return false;
+        }
+        let index = 0;
+        while (index < next.length) {
+            if (
+                !areSidebarValuesEqual({
+                    previous: previous[index],
+                    next: next[index],
+                })
+            ) {
+                return false;
+            }
+            index++;
+        }
+        return true;
+    } else if (check.isPlainObject(previous) && check.isPlainObject(next)) {
+        const cachedKeys = sidebarKeysByRow.get(previous);
+        const previousKeys = cachedKeys || getObjectTypedKeys(previous);
+        if (!cachedKeys) {
+            sidebarKeysByRow.set(previous, previousKeys);
+        }
+        const nextKeys = getObjectTypedKeys(next);
+        if (previousKeys.length !== nextKeys.length) {
+            return false;
+        }
+        let index = 0;
+        for (const key of nextKeys) {
+            if (key !== previousKeys[index++] && !Object.hasOwn(previous, key)) {
+                return false;
+            }
+            const previousValue = previous[key];
+            const nextValue = next[key];
+            if (
+                !Object.is(previousValue, nextValue) &&
+                !areSidebarValuesEqual({
+                    previous: previousValue,
+                    next: nextValue,
+                })
+            ) {
+                return false;
+            }
+        }
+        return true;
+    } else {
+        return check.deepEquals(previous, next);
+    }
+}
 
 export type FolderData = PartialWithUndefined<{
     /** The server's answers from this page load. */
@@ -70,25 +139,25 @@ const updateCheckInterval = {
  * result supersedes any pending results from earlier requests.
  */
 export function createFolderData() {
+    const user = readLoginState().user;
+    const saved = user && localStorageClient.sidebarSnapshot.read();
     const observable = new Observable<FolderData>({
         equalityCheck: undefined,
         defaultValue: {
-            snapshot: localStorageClient.sidebarSnapshot.read(),
+            snapshot: saved && check.deepEquals(saved.user, user) ? saved : undefined,
             folderInfo: new Map(),
         },
     });
     const destroyObservable = observable.destroy.bind(observable);
-    const ownFrontendBuild: {id: string | undefined} = {
-        id: undefined,
-    };
+    const ownFrontendBuild: {id?: string | undefined} = {};
     const fetched: {
         settings: FolderSettingsSnapshot | undefined;
         updateStatus: UpdateStatus | undefined;
-        updateCheckedAtMs: number;
+        lastUpdateCheck: Readonly<{startedAtMs: number}> | undefined;
     } = {
         settings: undefined,
         updateStatus: undefined,
-        updateCheckedAtMs: 0,
+        lastUpdateCheck: undefined,
     };
     const pendingSettings = new Map<string, Promise<FolderSettingsSnapshot>>();
     let startedRefreshCount = 0;
@@ -96,11 +165,14 @@ export function createFolderData() {
     let isDestroyed = false;
 
     async function refreshUpdateStatus(checkedAtMs: number) {
-        fetched.updateCheckedAtMs = checkedAtMs;
+        const updateCheck = {
+            startedAtMs: checkedAtMs,
+        };
+        fetched.lastUpdateCheck = updateCheck;
         const updateStatus = await fetchApi(updateCheckEndpoint, HttpMethod.Get).catch(
             () => undefined,
         );
-        if (checkedAtMs !== fetched.updateCheckedAtMs || isDestroyed) {
+        if (updateCheck !== fetched.lastUpdateCheck || isDestroyed) {
             return;
         }
         const {live} = observable.value;
@@ -121,7 +193,9 @@ export function createFolderData() {
     function readSettings({
         settingsRevision,
         accountSettingsRevision,
-    }: Readonly<Pick<FolderListing, 'settingsRevision' | 'accountSettingsRevision'>>) {
+    }: Readonly<
+        SelectFrom<FolderListing, {settingsRevision: true; accountSettingsRevision: true}>
+    >) {
         const accountRevision = accountSettingsRevision ?? undefined;
         if (
             fetched.settings?.settingsRevision === settingsRevision &&
@@ -164,15 +238,22 @@ export function createFolderData() {
         try {
             const listingRead = fetchApi(foldersEndpoint, HttpMethod.Get);
             const checkedAtMs = Date.now();
-            if (checkedAtMs - fetched.updateCheckedAtMs >= updateCheckInterval.milliseconds) {
+            const previousCheckAtMs = fetched.lastUpdateCheck?.startedAtMs;
+            if (
+                previousCheckAtMs == undefined ||
+                checkedAtMs < previousCheckAtMs ||
+                checkedAtMs - previousCheckAtMs >= updateCheckInterval.milliseconds
+            ) {
                 void refreshUpdateStatus(checkedAtMs);
             }
             const listing = await listingRead;
             if (isStale(refreshNumber)) {
                 return;
             } else if (
-                listing.frontendBuildId &&
-                listing.frontendBuildId !== (ownFrontendBuild.id ??= readOwnFrontendBuildId())
+                (listing.user && !check.deepEquals(readLoginState().user, listing.user)) ||
+                (listing.frontendBuildId &&
+                    listing.frontendBuildId !==
+                        getOrSet(ownFrontendBuild, 'id', readOwnFrontendBuildId))
             ) {
                 lastHandledRefresh = refreshNumber;
                 reloadOnce();
@@ -194,20 +275,27 @@ export function createFolderData() {
             const firstChangedFolderIndex =
                 previousSnapshot?.folders.length === listing.folders.length
                     ? listing.folders.findIndex((folder, index) => {
-                          return !check.deepEquals(previousSnapshot.folders[index], folder);
+                          return !areSidebarValuesEqual({
+                              previous: previousSnapshot.folders[index],
+                              next: folder,
+                          });
                       })
                     : 0;
             const isFolderListUnchanged =
                 check.isDefined(previousSnapshot) && firstChangedFolderIndex === -1;
             const isRepoListUnchanged =
                 check.isDefined(previousSnapshot) &&
-                check.deepEquals(previousSnapshot.repos, listing.repos);
+                areSidebarValuesEqual({
+                    previous: previousSnapshot.repos,
+                    next: listing.repos,
+                });
             const snapshot =
                 isFolderListUnchanged &&
                 isRepoListUnchanged &&
                 previousSnapshot.settings === settings
                     ? previousSnapshot
                     : {
+                          user: listing.user,
                           folders: isFolderListUnchanged
                               ? previousSnapshot.folders
                               : listing.folders,
@@ -218,23 +306,31 @@ export function createFolderData() {
                 snapshot !== previousSnapshot &&
                 (!isFolderListUnchanged ||
                     !isRepoListUnchanged ||
-                    !check.deepEquals(previousSnapshot, snapshot))
+                    !(previous.live
+                        ? check.deepEquals(previousSnapshot.settings, settings)
+                        : check.deepEquals(previousSnapshot, snapshot)))
             ) {
                 localStorageClient.sidebarSnapshot.write(snapshot);
             }
             const hasCompletePreviousFolderInfo =
                 previous.folderInfo.size === previousSnapshot?.folders.length;
+            const previousFoldersByPath = previous.folderInfo.size
+                ? previous.folderInfo
+                : undefined;
             const folderInfo =
                 isFolderListUnchanged && previous.folderInfo.size === listing.folders.length
                     ? previous.folderInfo
                     : listing.folders.reduce((folderInfoByPath, folder, index) => {
-                          const previousFolder = previous.folderInfo.get(folder.path);
+                          const previousFolder = previousFoldersByPath?.get(folder.path);
                           return folderInfoByPath.set(
                               folder.path,
                               previousFolder &&
                                   ((hasCompletePreviousFolderInfo &&
                                       index < firstChangedFolderIndex) ||
-                                      check.deepEquals(previousFolder, folder))
+                                      areSidebarValuesEqual({
+                                          previous: previousFolder,
+                                          next: folder,
+                                      }))
                                   ? previousFolder
                                   : folder,
                           );

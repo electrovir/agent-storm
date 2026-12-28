@@ -13,12 +13,9 @@ const imageReuseDuration = {
     milliseconds: 30_000,
 } as const satisfies AnyDuration;
 
-const recentImages = new Map<string, Readonly<{imageUrl: string; loadedAt: number}>>();
+const recentImages = new Map<string, Readonly<{imageUrl: string; expiresAt: number}>>();
 const pendingImageLoads = new Map<string, Promise<string>>();
-
-function isRecent(loadedAt: number) {
-    return Date.now() - loadedAt < imageReuseDuration.milliseconds;
-}
+let earliestImageExpiry = Infinity;
 
 function loadImageUrl(path: string) {
     const pending = pendingImageLoads.get(path);
@@ -27,19 +24,27 @@ function loadImageUrl(path: string) {
     }
     const loading = buildClient
         .call('readImage', {
-            path,
+            imagePath: path,
         })
         .then(({mimeType, dataBase64}) => {
             const imageUrl = `data:${mimeType};base64,${dataBase64}`;
-            recentImages.forEach(({loadedAt}, recentPath) => {
-                if (!isRecent(loadedAt)) {
-                    recentImages.delete(recentPath);
-                }
-            });
+            const now = Date.now();
+            if (now >= earliestImageExpiry) {
+                earliestImageExpiry = Infinity;
+                recentImages.forEach(({expiresAt}, recentPath) => {
+                    if (now >= expiresAt) {
+                        recentImages.delete(recentPath);
+                    } else {
+                        earliestImageExpiry = Math.min(earliestImageExpiry, expiresAt);
+                    }
+                });
+            }
+            const expiresAt = now + imageReuseDuration.milliseconds;
             recentImages.set(path, {
                 imageUrl,
-                loadedAt: Date.now(),
+                expiresAt,
             });
+            earliestImageExpiry = Math.min(earliestImageExpiry, expiresAt);
             return imageUrl;
         })
         .finally(() => {
@@ -47,6 +52,18 @@ function loadImageUrl(path: string) {
         });
     pendingImageLoads.set(path, loading);
     return loading;
+}
+
+/** The attachment a `VirAiChatLocalImage` shows, read from its attributes. */
+export function toLocalImageAttachment(element: Readonly<Element>) {
+    const path = element.getAttribute('path') || '';
+    return {
+        path,
+        name: element.getAttribute('alt') || path.slice(path.lastIndexOf('/') + 1),
+        tag: '',
+        isImage: true,
+        isPastedText: false,
+    };
 }
 
 /**
@@ -92,7 +109,7 @@ export const VirAiChatLocalImage = defineAppElement()({
         const path = host.getAttribute('path') || '';
         const alt = host.getAttribute('alt') || '';
         const recent = recentImages.get(path);
-        const recentUrl = recent && isRecent(recent.loadedAt) ? recent.imageUrl : undefined;
+        const recentUrl = recent && Date.now() < recent.expiresAt ? recent.imageUrl : undefined;
         if (!recentUrl) {
             state.image.update(path);
         }
@@ -100,16 +117,9 @@ export const VirAiChatLocalImage = defineAppElement()({
         const imageUrl = recentUrl || (state.image.isResolved() ? state.image.value : undefined);
 
         function open() {
-            const name = alt || path.slice(path.lastIndexOf('/') + 1);
             dispatch(
                 new events.opened({
-                    detail: {
-                        path,
-                        name,
-                        tag: '',
-                        isImage: true,
-                        isPastedText: false,
-                    },
+                    detail: toLocalImageAttachment(host),
                 }),
             );
         }

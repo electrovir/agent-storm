@@ -1,5 +1,6 @@
 import {defaultSettings} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     currentKeyboardPlatform,
@@ -16,7 +17,7 @@ const otherPlatform =
         ? KeyboardPlatform.Other
         : KeyboardPlatform.Mac;
 
-const action: Pick<ShortcutAction, 'id' | 'defaults'> = {
+const action: SelectFrom<ShortcutAction, {id: true; defaults: true}> = {
     id: 'test-plugin:archive',
     defaults: {
         [KeyboardPlatform.Mac]: [

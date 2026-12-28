@@ -1,4 +1,4 @@
-import {type PartialWithUndefined} from '@augment-vir/common';
+import {type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 import {defineShape, optionalShape} from 'object-shape-tester';
 import {type Settings} from './api.js';
 import {type OwnerAudience} from './auth-api.js';
@@ -108,7 +108,10 @@ export function isNotificationRouteShown({
 }
 
 const defaultChoices: Readonly<
-    Record<NotificationDelivery, (type: Readonly<Pick<NotificationType, 'isOptIn'>>) => boolean>
+    Record<
+        NotificationDelivery,
+        (type: Readonly<SelectFrom<NotificationType, {isOptIn: true}>>) => boolean
+    >
 > = {
     [NotificationDelivery.InApp](type) {
         return !type.isOptIn;
@@ -126,7 +129,7 @@ export function isNotificationOnByDefault({
     type,
     delivery,
 }: Readonly<{
-    type: Readonly<Pick<NotificationType, 'isOptIn'>>;
+    type: Readonly<SelectFrom<NotificationType, {isOptIn: true}>>;
     delivery: NotificationDelivery;
 }>) {
     return defaultChoices[delivery](type);
@@ -143,8 +146,8 @@ export function isNotificationEnabled({
     delivery,
     folders,
 }: Readonly<{
-    settings: Readonly<Pick<Settings, 'notifications' | 'folderNotifications'>>;
-    type: Readonly<Pick<NotificationType, 'id' | 'isOptIn'>>;
+    settings: Readonly<SelectFrom<Settings, {notifications: true; folderNotifications: true}>>;
+    type: Readonly<SelectFrom<NotificationType, {id: true; isOptIn: true}>>;
     delivery: NotificationDelivery;
     folders: ReadonlyArray<string>;
 }>) {

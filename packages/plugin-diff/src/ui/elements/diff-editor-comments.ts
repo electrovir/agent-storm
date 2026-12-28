@@ -97,12 +97,14 @@ const hoveredLineTracker = ViewPlugin.define((view) => {
         marker: undefined as Element | undefined,
     };
     function setHoveredLine(lineStart: number | undefined) {
-        const marker =
+        const selector =
             lineStart == undefined
                 ? undefined
-                : view.dom.querySelector(
-                      `.agent-storm-comment-gutter [data-line-start="${lineStart}"]`,
-                  ) || undefined;
+                : `.agent-storm-comment-gutter [data-line-start="${lineStart}"]`;
+        if (selector && hovered.marker?.matches(selector) && view.dom.contains(hovered.marker)) {
+            return;
+        }
+        const marker = selector ? view.dom.querySelector(selector) || undefined : undefined;
         if (marker === hovered.marker) {
             return;
         }

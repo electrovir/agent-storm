@@ -1,7 +1,7 @@
 // cspell:words dont
 import {assert} from '@augment-vir/assert';
-import {getObjectTypedEntries, shellQuote} from '@augment-vir/common';
-import {type BotAi, BotAiProvider} from './bot-ai.js';
+import {getObjectTypedEntries, shellQuote, type SelectFrom} from '@augment-vir/common';
+import {BotAiProvider, type BotAi} from './bot-ai.js';
 import {type BotExecute} from './bot-definition.js';
 
 /**
@@ -27,7 +27,7 @@ export function createAiText({
     execute,
     provider,
 }: Readonly<{
-    execute: Readonly<Pick<BotExecute, 'prompt' | 'skill'>>;
+    execute: Readonly<SelectFrom<BotExecute, {prompt: true; skill: true}>>;
     provider: BotAiProvider;
 }>) {
     return execute.prompt || skillInvocations[provider](execute.skill || '');

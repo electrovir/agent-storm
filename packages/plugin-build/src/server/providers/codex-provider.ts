@@ -1,6 +1,18 @@
 // cspell:word cwds
-import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
-import {awaitedForEach, removeDuplicates, wrapInTry} from '@augment-vir/common';
+import {parseCodexRateLimits} from '@agent-storm/plugin-usage/src/server/codex-plan-limits.js';
+import {
+    UsageAuthMethod,
+    type PlanLimits,
+    type PlanLimitWindow,
+} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {check} from '@augment-vir/assert';
+import {
+    awaitedForEach,
+    getObjectTypedValues,
+    removeDuplicates,
+    wrapInTry,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {sep} from 'node:path';
 import {
@@ -9,6 +21,7 @@ import {
     defineShape,
     nullableShape,
     optionalShape,
+    recordShape,
     unknownShape,
 } from 'object-shape-tester';
 import {
@@ -23,7 +36,7 @@ import {
 } from '../../build-api.js';
 import {parseReasoningEffort, parseReasoningEfforts} from '../../util/reasoning-effort.js';
 import {agentStormSkillsDir, claudePluginName} from '../agent-storm-skills.js';
-import {syncedSkillsFolder} from './claude-commands.js';
+import {skillMentionPattern, syncedSkillsFolder} from './claude-commands.js';
 import {codexCliUpdater} from './codex-cli-updater.js';
 import {codexDecisions, describeCodexItem, readCodexTokenUsage} from './codex-items.js';
 import {createCodexMcpConfig, createCodexMcpControl} from './codex-mcp.js';
@@ -85,6 +98,9 @@ const turnNotificationShape = defineShape({
             nullableShape(
                 defineShape({
                     message: '',
+                    codexErrorInfo: optionalShape(unknownShape(), {
+                        alsoUndefined: true,
+                    }),
                 }),
             ),
             {
@@ -103,22 +119,63 @@ const accountResponseShape = defineShape({
     ),
 });
 
-const rateLimitWindowShape = nullableShape(
-    defineShape({
-        usedPercent: 0,
-    }),
-);
-
-const rateLimitsNotificationShape = defineShape({
-    rateLimits: {
-        primary: rateLimitWindowShape,
-        secondary: rateLimitWindowShape,
+const codexHttpErrorShape = recordShape({
+    keys: '',
+    values: {
+        httpStatusCode: nullableShape(0),
     },
 });
+
+const codexLimitErrorNames = [
+    'usageLimitExceeded',
+    'rateLimitExceeded',
+    'apiKeySpendLimitExceeded',
+    'projectSpendLimitExceeded',
+    'organizationSpendLimitExceeded',
+];
+
+export function isCodexLimitError(info: unknown) {
+    return (
+        check.isIn(info, codexLimitErrorNames) ||
+        (checkValidShape(info, codexHttpErrorShape) &&
+            getObjectTypedValues(info).some((detail) => detail.httpStatusCode === 429))
+    );
+}
+
+function findSpentCodexWindow(windows: ReadonlyArray<PlanLimitWindow>) {
+    return windows
+        .filter(({usedPercent}) => usedPercent >= 100)
+        .toSorted((first, second) => (second.resetsAt ?? 0) - (first.resetsAt ?? 0))[0];
+}
+
+export function resolveCodexPlanLimit(
+    {windows, problem}: Readonly<SelectFrom<PlanLimits, {windows: true; problem: true}>>,
+    previousReset: number | null | undefined,
+) {
+    if (problem || !windows.length) {
+        return previousReset;
+    }
+    const spent = findSpentCodexWindow(windows);
+    if (!spent) {
+        return undefined;
+    }
+    return spent.resetsAt && spent.resetsAt > Date.now() ? spent.resetsAt : previousReset;
+}
+
+export function readSpentCodexWindow(params: unknown) {
+    return wrapInTry(() => findSpentCodexWindow(parseCodexRateLimits(params).windows), {
+        fallbackValue: undefined,
+    });
+}
 
 /** The turn an item or delta notification belongs to. */
 const turnIdParamsShape = defineShape({
     turnId: '',
+});
+
+/** The Codex thread a notification is about. */
+const threadIdParamsShape = defineShape({
+    threadId: '',
 });
 
 const approvalRequestShape = defineShape({
@@ -213,6 +270,55 @@ const codexSkillSources: Readonly<Record<string, ComposerCommandSource>> = {
     user: ComposerCommandSource.Personal,
     system: ComposerCommandSource.BuiltIn,
 };
+
+/**
+ * Codex's enabled skills as composer commands, each with the `SKILL.md` it runs. When several share
+ * a name, the personal one keeps it and the others are qualified with their source, such as
+ * `repo:review`, so the composer can tell them apart.
+ */
+async function listCodexSkills({cwd, rpc}: Readonly<{cwd: string; rpc: Readonly<CodexRpc>}>) {
+    const response = await rpc.request('skills/list', {
+        cwds: [
+            cwd,
+        ],
+    });
+    assertValidShape(response, skillListResponseShape);
+    /** Codex lists a skill once per folder it finds a copy in. */
+    const skills = removeDuplicates(
+        response.data.flatMap((entry) => entry.skills),
+        ({path}) => path,
+    ).filter(({enabled}) => enabled);
+    const skillsByName = Map.groupBy(skills, ({name}) => name);
+    return skills.map((skill) => {
+        /**
+         * Codex qualifies Agent Storm's skills with the name in the `plugin.json` beside their
+         * folder, and lists them with the user's.
+         */
+        const source = skill.name.startsWith(`${claudePluginName}:`)
+            ? ComposerCommandSource.AgentStorm
+            : skill.pluginId
+              ? ComposerCommandSource.Plugin
+              : skill.path.includes(`${sep}skills${sep}${syncedSkillsFolder}${sep}`)
+                ? ComposerCommandSource.Synced
+                : codexSkillSources[skill.scope] || ComposerCommandSource.Other;
+        const sameNamed = skillsByName.get(skill.name) || [];
+        const plainNamed =
+            sameNamed.find(({scope}) => {
+                return codexSkillSources[scope] === ComposerCommandSource.Personal;
+            }) || sameNamed[0];
+        return {
+            skillName: skill.name,
+            path: skill.path,
+            command: {
+                name: skill === plainNamed ? skill.name : `${source}:${skill.name}`,
+                description: skill.shortDescription || skill.description,
+                argumentHint: '',
+                kind: ComposerCommandKind.Skill,
+                source,
+            },
+        };
+    });
+}
 
 /** Codex's visible model list, with the model it marks as its default. */
 async function readCodexModels(rpc: Readonly<CodexRpc>) {
@@ -385,37 +491,12 @@ export const codexProvider: ProviderAdapter = {
         });
         try {
             await initializeCodexRpc(rpc);
-            const response = await rpc.request('skills/list', {
-                cwds: [
+            return (
+                await listCodexSkills({
+                    rpc,
                     cwd,
-                ],
-            });
-            assertValidShape(response, skillListResponseShape);
-            /** Codex lists a skill once per folder it finds a copy in. */
-            return removeDuplicates(
-                response.data.flatMap(({skills}) => skills),
-                ({name}) => name,
-            )
-                .filter(({enabled}) => enabled)
-                .map((skill) => {
-                    return {
-                        name: skill.name,
-                        description: skill.shortDescription || skill.description,
-                        argumentHint: '',
-                        kind: ComposerCommandKind.Skill,
-                        /**
-                         * Codex qualifies Agent Storm's skills with the name in the `plugin.json`
-                         * beside their folder, and lists them with the user's.
-                         */
-                        source: skill.name.startsWith(`${claudePluginName}:`)
-                            ? ComposerCommandSource.AgentStorm
-                            : skill.pluginId
-                              ? ComposerCommandSource.Plugin
-                              : skill.path.includes(`${sep}skills${sep}${syncedSkillsFolder}${sep}`)
-                                ? ComposerCommandSource.Synced
-                                : codexSkillSources[skill.scope] || ComposerCommandSource.Other,
-                    };
-                });
+                })
+            ).map(({command}) => command);
         } finally {
             rpc.stop();
         }
@@ -560,6 +641,8 @@ export const codexProvider: ProviderAdapter = {
     }) {
         const state: {
             runtimeMode: RuntimeMode;
+            /** Unset until Codex starts a new thread. */
+            codexThreadId: string | undefined;
             turnId: string | undefined;
             isStopped: boolean;
             /** The latest description of each item, which a file change's approval shows. */
@@ -577,7 +660,7 @@ export const codexProvider: ProviderAdapter = {
             /** Codex is signed in with a ChatGPT plan, which pays for its tokens. */
             isPlanLogin: boolean;
             /** One of the plan's windows is used up, so what Codex still spends isn't covered. */
-            isPlanLimitReached: boolean;
+            spentWindow: ReturnType<typeof readSpentCodexWindow>;
             /**
              * Token usage Codex sent while the session was still reading its model and login,
              * recorded once it has them.
@@ -591,13 +674,14 @@ export const codexProvider: ProviderAdapter = {
                 speedTier,
                 isUltracodeEnabled: false,
             },
+            codexThreadId: providerSessionId || undefined,
             turnId: undefined,
             isStopped: false,
             items: new Map(),
             startedModel: '',
             turnModel: '',
             isPlanLogin: false,
-            isPlanLimitReached: false,
+            spentWindow: undefined,
             earlyUsageParams: [],
         };
         const notificationHandlers: Readonly<
@@ -609,9 +693,11 @@ export const codexProvider: ProviderAdapter = {
             async 'item/completed'(params) {
                 await putItem(params, true);
             },
-            'turn/started'(params) {
+            async 'turn/started'(params) {
                 if (checkValidShape(params, turnNotificationShape)) {
                     state.turnId = params.turn.id;
+                    /** A goal starts its next turn itself, with no message from Agent Storm. */
+                    await sink.setStatus(ThreadStatus.Running);
                 }
             },
             async 'turn/completed'(params) {
@@ -626,6 +712,21 @@ export const codexProvider: ProviderAdapter = {
                     await sink.setStatus(ThreadStatus.Failed);
                 } else {
                     await sink.setStatus(ThreadStatus.Idle);
+                }
+                const didFinishReply = params.turn.status === 'completed';
+                const resetsAt = state.spentWindow?.resetsAt;
+                if (
+                    (params.turn.status === 'failed' &&
+                        isCodexLimitError(params.turn.error?.codexErrorInfo)) ||
+                    (didFinishReply &&
+                        state.isPlanLogin &&
+                        state.spentWindow &&
+                        (resetsAt == undefined || resetsAt > Date.now()))
+                ) {
+                    sink.reportPlanLimitReached({
+                        resetsAt: resetsAt && resetsAt > Date.now() ? resetsAt : undefined,
+                        didFinishReply,
+                    });
                 }
             },
             async 'thread/tokenUsage/updated'(params) {
@@ -644,12 +745,7 @@ export const codexProvider: ProviderAdapter = {
                 await recordTokenUsage(params);
             },
             'account/rateLimits/updated'(params) {
-                if (checkValidShape(params, rateLimitsNotificationShape)) {
-                    state.isPlanLimitReached = [
-                        params.rateLimits.primary,
-                        params.rateLimits.secondary,
-                    ].some((window) => (window?.usedPercent ?? 0) >= 100);
-                }
+                state.spentWindow = readSpentCodexWindow(params);
                 sink.reportRateLimitsChanged();
             },
             'item/agentMessage/delta': appendDelta,
@@ -746,8 +842,23 @@ export const codexProvider: ProviderAdapter = {
             isAuthEphemeral: !!apiKey,
             processHost,
             async onNotification(method, params) {
+                /**
+                 * A subagent is a Codex thread of its own in this process, and its turns start and
+                 * end while this thread's turn is still running.
+                 */
+                const isSubagentNotification =
+                    !!state.codexThreadId &&
+                    checkValidShape(params, threadIdParamsShape) &&
+                    params.threadId !== state.codexThreadId;
+                if (
+                    isSubagentNotification &&
+                    (method === 'turn/started' || method === 'turn/completed')
+                ) {
+                    return;
+                }
                 /** Codex taken over mid-turn only names the turn in what it sends next. */
                 if (
+                    !isSubagentNotification &&
                     !state.turnId &&
                     method !== 'turn/completed' &&
                     checkValidShape(params, turnIdParamsShape)
@@ -838,11 +949,17 @@ export const codexProvider: ProviderAdapter = {
                     ? {
                           ...threadOptions,
                           threadId: providerSessionId,
+                          /**
+                           * Codex otherwise answers with the thread's whole history on one stdout
+                           * line, which a long thread grows past the pty daemon's line limit.
+                           */
+                          excludeTurns: true,
                       }
                     : threadOptions,
             );
             assertValidShape(threadResponse, threadResponseShape);
             state.startedModel = threadResponse.model || '';
+            state.codexThreadId = threadResponse.thread.id;
             await recordEarlyUsage();
             await sink.setProviderSessionId(threadResponse.thread.id);
             return createSession(threadResponse.thread.id);
@@ -861,7 +978,7 @@ export const codexProvider: ProviderAdapter = {
             if (usage) {
                 await sink.recordUsage({
                     ...usage,
-                    isPlanCovered: state.isPlanLogin && !state.isPlanLimitReached,
+                    isPlanCovered: state.isPlanLogin && !state.spentWindow,
                     authMethod: state.isPlanLogin ? UsageAuthMethod.Plan : UsageAuthMethod.ApiKey,
                 });
             }
@@ -923,8 +1040,36 @@ export const codexProvider: ProviderAdapter = {
                     rpc,
                     threadId: codexThreadId,
                 }),
-                async send({text}) {
+                async send({text, userTextStart}) {
+                    const userText = text.slice(userTextStart);
                     const turnModel = await resolveTurnModel();
+                    /**
+                     * Codex runs a `$name` mention only when one skill has that name, so each
+                     * mention also names its skill's file. A qualified name goes back to the
+                     * skill's own name, the only one Codex knows.
+                     */
+                    const mentionedNames = [
+                        ...userText.matchAll(skillMentionPattern),
+                    ].map((match) => match[2]);
+                    const mentionedSkills = mentionedNames.length
+                        ? (
+                              await listCodexSkills({
+                                  rpc,
+                                  cwd,
+                              })
+                          ).filter(({command}) => {
+                              return mentionedNames.includes(command.name);
+                          })
+                        : [];
+                    const turnText = userText.replaceAll(
+                        skillMentionPattern,
+                        (match, space: string, name: string) => {
+                            const skill = mentionedSkills.find(({command}) => {
+                                return command.name === name;
+                            });
+                            return skill ? `${space}$${skill.skillName}` : match;
+                        },
+                    );
                     const turnResponse = await rpc.request('turn/start', {
                         threadId: codexThreadId,
                         cwd,
@@ -953,9 +1098,16 @@ export const codexProvider: ProviderAdapter = {
                         input: [
                             {
                                 type: 'text',
-                                text,
+                                text: text.slice(0, userTextStart) + turnText,
                                 text_elements: [],
                             },
+                            ...mentionedSkills.map((skill) => {
+                                return {
+                                    type: 'skill',
+                                    name: skill.skillName,
+                                    path: skill.path,
+                                };
+                            }),
                         ],
                     });
                     assertValidShape(turnResponse, turnResponseShape);

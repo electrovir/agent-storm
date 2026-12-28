@@ -1,6 +1,9 @@
 import {convertByteSize, createCuid2, type AnyByteSize} from '@augment-vir/common';
+import {createReadStream} from 'node:fs';
 import {mkdir, readFile, stat, writeFile} from 'node:fs/promises';
 import {dirname, extname, join, resolve} from 'node:path';
+import {buffer as readStreamBuffer} from 'node:stream/consumers';
+import {attachmentPreviewLength} from '../util/message-attachments.js';
 
 function safeFilename(input: string): string {
     const trimmed = input.trim() || 'upload';
@@ -36,19 +39,32 @@ const maxReadUploadSize = {
     megabytes: 20,
 } as const satisfies AnyByteSize;
 
+/** Allow four UTF-8 bytes per displayed character and room for a leading BOM. */
+const maxTextPreviewBytes = 4 * (attachmentPreviewLength + 1);
+
 /** Reads a file `saveUpload` wrote, as base64. Rejects any path outside `uploadsDir`. */
-export async function readUpload({path, uploadsDir}: Readonly<{path: string; uploadsDir: string}>) {
-    const filePath = resolve(path);
+export async function readUpload({
+    uploadPath,
+    uploadsDir,
+    isTextPreview,
+}: Readonly<{uploadPath: string; uploadsDir: string; isTextPreview?: boolean | undefined}>) {
+    const filePath = resolve(uploadPath);
     if (dirname(filePath) !== resolve(uploadsDir)) {
-        throw new Error(`Not an uploaded file: '${path}'.`);
+        throw new Error(`Not an uploaded file: '${uploadPath}'.`);
     } else if (
         (await stat(filePath)).size >
         convertByteSize(maxReadUploadSize, {
             bytes: true,
         }).bytes
     ) {
-        throw new Error(`Uploaded file is too large to preview: '${path}'.`);
-    } else {
-        return (await readFile(filePath)).toString('base64');
+        throw new Error(`Uploaded file is too large to preview: '${uploadPath}'.`);
     }
+    const contents = isTextPreview
+        ? await readStreamBuffer(
+              createReadStream(filePath, {
+                  end: maxTextPreviewBytes - 1,
+              }),
+          )
+        : await readFile(filePath);
+    return contents.toString('base64');
 }

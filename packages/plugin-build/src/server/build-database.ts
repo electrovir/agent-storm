@@ -1,12 +1,13 @@
 import {awaitedForEach} from '@augment-vir/common';
 import {
-    applySqliteMigrations,
+    applySqliteMigrationsInWorker,
     createSqliteWorkerAdapter,
     hasErrorCode,
     sqliteWorkerFileName,
 } from 'agent-storm-util';
 import {readdir, rename, stat} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
+import {backfillAttachmentHashes} from './claude-session-store.js';
 import {PrismaClient} from './generated/client.js';
 
 const databaseFileName = 'build.db';
@@ -60,19 +61,31 @@ async function renameLegacyDatabase(dataDir: string) {
 
 /**
  * Opens the plugin's database in `dataDir`, first applying the migrations the plugin build copies
- * beside the server bundle. Its queries run in the worker thread the build bundles there too.
+ * beside the server bundle. Its queries, and the migrations, run in the worker thread the build
+ * bundles there too. `onMigrating` runs when an existing database has migrations to apply.
  */
-export async function openBuildDatabase(dataDir: string) {
+export async function openBuildDatabase({
+    dataDir,
+    onMigrating,
+}: Readonly<{
+    dataDir: string;
+    onMigrating(): void;
+}>) {
     await renameLegacyDatabase(dataDir);
     const databasePath = resolve(dataDir, databaseFileName);
-    await applySqliteMigrations({
+    const workerPath = resolve(import.meta.dirname, sqliteWorkerFileName);
+    await applySqliteMigrationsInWorker({
         databasePath,
         migrationsDir: resolve(import.meta.dirname, 'migrations'),
+        workerPath,
+        onMigrating,
     });
-    return new PrismaClient({
+    const prismaClient = new PrismaClient({
         adapter: createSqliteWorkerAdapter({
             databasePath,
-            workerPath: resolve(import.meta.dirname, sqliteWorkerFileName),
+            workerPath,
         }),
     });
+    await backfillAttachmentHashes(prismaClient);
+    return prismaClient;
 }

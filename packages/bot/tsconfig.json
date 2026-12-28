@@ -16,6 +16,9 @@
     "extends": "../../configs/tsconfig.base.json",
     "references": [
         {
+            "path": "../bot-memory"
+        },
+        {
             "path": "../config"
         }
     ]

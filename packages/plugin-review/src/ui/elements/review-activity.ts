@@ -74,19 +74,11 @@ export const reviewActivity = defineActivity({
         if (!reviewablePrs?.size) {
             return undefined;
         }
-        /**
-         * A loop instead of `.map().find()` so it stops at the first remembered key that still
-         * matches.
-         */
-        for (const rememberedKey of context.uiLayout.readRemembered(
+        const pullRequest = context.uiLayout.findRemembered(
             reviewMemory.selectedPullRequest,
-        )) {
-            const pullRequest = reviewablePrs.get(rememberedKey);
-            if (pullRequest) {
-                return subPathsForPullRequest(pullRequest);
-            }
-        }
-        return undefined;
+            (key) => reviewablePrs.get(key),
+        );
+        return pullRequest && subPathsForPullRequest(pullRequest);
     },
     findRedirect({subPaths}) {
         return subPaths.length && subPaths.length !== 3 ? [] : undefined;

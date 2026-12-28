@@ -1,13 +1,14 @@
 // cspell:words meslo menlo
 
 import {GitDiffSide, GitFileChange, splitFilePath} from '@agent-storm/common';
+import {mapObjectValuesSync} from '@augment-vir/common';
 import {css, html, type CSSResult} from 'element-vir';
 import {LucideFileStackIcon, createSizedIcon, viraThemeByKeys} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
 import {toFileIconUrl} from '../../util/file-icon.js';
 
 /** Single-letter badge on each file row, matching git's own status letters. */
-export const changeBadges: Readonly<Record<GitFileChange, string>> = {
+const changeBadges: Readonly<Record<GitFileChange, string>> = {
     [GitFileChange.Added]: 'A',
     [GitFileChange.Modified]: 'M',
     [GitFileChange.Deleted]: 'D',
@@ -50,8 +51,8 @@ export function reviewButtonTitle({
 
 /**
  * One file's icon, name, and dimmed folder path (like VS Code's SCM list), shared by the desktop
- * file list and the mobile dropdown. Follow it with {@link fileRowBadge}. Style both with
- * {@link fileRowStyles}.
+ * file list and the mobile dropdown. Follow it with a badge from {@link fileRowBadges}. Style both
+ * with {@link fileRowStyles}.
  */
 export function fileRowContents(file: Readonly<GitDiffFile>) {
     const pathParts = splitFilePath(file.path);
@@ -64,19 +65,19 @@ export function fileRowContents(file: Readonly<GitDiffFile>) {
     `;
 }
 
-/** The file's change letter, for the row's right edge. */
-export function fileRowBadge(file: Readonly<GitDiffFile>) {
+/** Each change's letter badge for a file row's right edge, built once and shared by every row. */
+export const fileRowBadges = mapObjectValuesSync(changeBadges, (change, letter) => {
     return html`
         <span
             class="badge"
             style=${css`
-                color: ${changeBadgeColors[file.change]};
+                color: ${changeBadgeColors[change]};
             `}
         >
-            ${changeBadges[file.change]}
+            ${letter}
         </span>
     `;
-}
+});
 
 export const fileRowStyles = css`
     .file-basename {

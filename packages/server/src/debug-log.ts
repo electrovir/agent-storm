@@ -1,18 +1,22 @@
 import {
     clientDebugLogEndpoint,
+    createLogTimestampFormatter,
     listSlowestEntries,
     TimedDebugLogEvent,
     type clientDebugLogRequestShape,
     type PerfTiming,
 } from '@agent-storm/common';
+import {assertWrap, check} from '@augment-vir/assert';
+import {PromiseQueue, type SelectFrom} from '@augment-vir/common';
 import {
     hasErrorCode,
     setGhCallLogger,
     startPerfTrace,
     takePerfTrace,
+    type PerfSpan,
     type PerfTrace,
 } from 'agent-storm-util';
-import {convertDuration, createUtcIsoString, type AnyDuration} from 'date-vir';
+import {convertDuration, type AnyDuration} from 'date-vir';
 import {type FastifyInstance, type FastifyRequest} from 'fastify';
 import {appendFile, mkdir, readdir, rm, stat} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -27,29 +31,20 @@ const pruneInterval = {
     milliseconds: 60 * 60_000,
 } as const satisfies AnyDuration;
 
+const formatDebugLogTime = createLogTimestampFormatter();
+
+/** Node appends large batches in chunks, so overlapping writes can break a JSON line. */
+const debugLogWrites = new PromiseQueue();
+
 const tracking: {
     lastPrunedAt: number;
-    lastLogTime: Readonly<{atMs: number; isoString: string}> | undefined;
     logFile: Readonly<{hour: number; path: string}> | undefined;
-    creatingDirectory: Promise<string | undefined> | undefined;
 } = {
     lastPrunedAt: 0,
-    lastLogTime: undefined,
     logFile: undefined,
-    creatingDirectory: undefined,
 };
 /** Spans listed per entry, the ones that took the most time. */
 const listedSpanCount = 12;
-
-function formatDebugLogTime(atMs: number) {
-    if (tracking.lastLogTime?.atMs !== atMs) {
-        tracking.lastLogTime = {
-            atMs,
-            isoString: createUtcIsoString(atMs),
-        };
-    }
-    return tracking.lastLogTime.isoString;
-}
 
 /** Deletes debug log files older than a day. Runs at most once an hour; later calls return early. */
 export function pruneDebugLogs() {
@@ -113,24 +108,20 @@ export async function appendDebugLog({
                 ...entry,
             })}\n`;
         }, '');
-        try {
-            await appendFile(logFile.path, contents);
-        } catch (error) {
-            if (!hasErrorCode(error, 'ENOENT')) {
-                return;
+        await debugLogWrites.add(async () => {
+            try {
+                await appendFile(logFile.path, contents);
+            } catch (error) {
+                if (!hasErrorCode(error, 'ENOENT')) {
+                    throw error;
+                }
+                await mkdir(debugLogDir, {
+                    recursive: true,
+                });
+                await appendFile(logFile.path, contents);
             }
-            const creatingDirectory = (tracking.creatingDirectory ??= mkdir(debugLogDir, {
-                recursive: true,
-            }).finally(() => {
-                tracking.creatingDirectory = undefined;
-            }));
-            await creatingDirectory;
-            await appendFile(logFile.path, contents);
-        }
-        const pruning = pruneDebugLogs();
-        if (pruning) {
-            await pruning;
-        }
+        });
+        void pruneDebugLogs()?.catch(() => undefined);
     } catch {
         /* ignore debug log failures */
     }
@@ -233,6 +224,35 @@ function roundTiming(timing: Readonly<PerfTiming>): PerfTiming {
     };
 }
 
+function addSpanTiming(
+    name: PerfSpan['name'],
+    milliseconds: PerfSpan['milliseconds'],
+    total: PerfTiming = {
+        name,
+        count: 0,
+        totalMilliseconds: 0,
+        maxMilliseconds: 0,
+    },
+) {
+    total.count++;
+    total.totalMilliseconds = total.totalMilliseconds + milliseconds;
+    total.maxMilliseconds = Math.max(total.maxMilliseconds, milliseconds);
+    return total;
+}
+
+function formatLoggedSpan(span: Readonly<PerfSpan>) {
+    return {
+        name: span.name,
+        startMilliseconds: Math.round(span.startMilliseconds),
+        milliseconds: Math.round(span.milliseconds),
+        ...(span.isFailed
+            ? {
+                  isFailed: true,
+              }
+            : {}),
+    };
+}
+
 /**
  * What a request's time went to: each span name's summed time, and the slowest spans with when they
  * started. Spans that ran at once overlap, so the totals can add up past the request's time.
@@ -241,38 +261,47 @@ function summarizePerfTrace(trace: Readonly<PerfTrace> | undefined) {
     if (!trace?.spans.length) {
         return {};
     }
-    const totals = trace.spans.reduce((summed, span) => {
-        const existing = summed.get(span.name);
-        return summed.set(span.name, {
-            name: span.name,
-            count: (existing?.count || 0) + 1,
-            totalMilliseconds: (existing?.totalMilliseconds || 0) + span.milliseconds,
-            maxMilliseconds: Math.max(existing?.maxMilliseconds || 0, span.milliseconds),
-        });
-    }, new Map<string, PerfTiming>());
+    const spanCount = trace.spans.length + trace.droppedSpanCount;
+    /** Fast path for the common single-span request. It must return what the general path would. */
+    if (check.isLengthExactly(trace.spans, 1)) {
+        const [span] = trace.spans;
+        return {
+            spanCount,
+            spanTotals: [
+                roundTiming(addSpanTiming(span.name, span.milliseconds)),
+            ],
+            slowestSpans: [
+                formatLoggedSpan(span),
+            ],
+        };
+    }
+    const totals = new Map<string, PerfTiming>();
+    const slowestSpans = listSlowestEntries(
+        trace.spans,
+        ({name, milliseconds}) => {
+            const total = totals.get(name);
+            if (total) {
+                addSpanTiming(name, milliseconds, total);
+            } else {
+                totals.set(name, addSpanTiming(name, milliseconds));
+            }
+            return milliseconds;
+        },
+        listedSpanCount,
+    );
     return {
-        spanCount: trace.spans.length + trace.droppedSpanCount,
-        spanTotals: listSlowestEntries(
-            totals.values(),
-            (total) => total.totalMilliseconds,
-            listedSpanCount,
-        ).map(roundTiming),
-        slowestSpans: listSlowestEntries(
-            trace.spans,
-            (span) => span.milliseconds,
-            listedSpanCount,
-        ).map((span) => {
-            return {
-                name: span.name,
-                startMilliseconds: Math.round(span.startMilliseconds),
-                milliseconds: Math.round(span.milliseconds),
-                ...(span.isFailed
-                    ? {
-                          isFailed: true,
-                      }
-                    : {}),
-            };
-        }),
+        spanCount,
+        spanTotals:
+            totals.size === trace.spans.length
+                ? slowestSpans.map(({name}) => {
+                      return roundTiming(assertWrap.isDefined(totals.get(name)));
+                  })
+                : listSlowestEntries(
+                      totals.values(),
+                      (total) => total.totalMilliseconds,
+                      listedSpanCount,
+                  ).map(roundTiming),
+        slowestSpans: slowestSpans.map(formatLoggedSpan),
     };
 }
 
@@ -286,7 +315,9 @@ const requestTraces = new WeakMap<FastifyRequest, PerfTrace>();
  * Logs request timing and trace spans while `enableDebugLogs` is on. {@link logPluginCallDebug}
  * names each plugin call in its log entry. Call before the API attaches to cover its routes.
  */
-export function startRequestDebugLog(server: Readonly<Pick<FastifyInstance, 'addHook'>>) {
+export function startRequestDebugLog(
+    server: Readonly<SelectFrom<FastifyInstance, {addHook: true}>>,
+) {
     server.addHook('onRequest', (request, reply, done) => {
         /**
          * A WebSocket's request lasts as long as the socket, which isn't request time. Logging the

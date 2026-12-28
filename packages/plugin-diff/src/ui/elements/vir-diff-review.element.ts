@@ -1,16 +1,54 @@
 import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {getObjectTypedKeys, getOrSetFromMap, pickObjectKeys} from '@augment-vir/common';
-import {css, guard, html, keyed, repeat, type HtmlInterpolation} from 'element-vir';
+import {getObjectTypedKeys, pickObjectKeys} from '@augment-vir/common';
+import {css, guard, html, keyed, nothing, ref, repeat, type HtmlInterpolation} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type GitDiffFile} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {blurDiffEditorOnScroll} from './diff-editor.js';
-import {getReviewCommentLookup} from './diff-pane-comments.js';
+import {emptyReviewComments, getReviewCommentLookup} from './diff-pane-comments.js';
 import {probeScrollJumps} from './diff-scroll-probe.js';
 import {VirDiffReviewFile} from './vir-diff-review-file.element.js';
 
-const fileKeys = new WeakMap<Readonly<GitDiffFile>, string>();
+/**
+ * Files the review mounts before the user scrolls near its end. Each file is cheap until it scrolls
+ * into view, but a working tree with thousands of untracked files still froze the page just
+ * creating one element per file.
+ */
+const reviewPageSize = 100;
+
+const shownFilesBySnapshot = new WeakMap<ReadonlyArray<GitDiffFile>, ReadonlyArray<GitDiffFile>>();
+
+function readShownReviewFiles(files: ReadonlyArray<GitDiffFile>, shownFileCount: number) {
+    if (files.length <= shownFileCount) {
+        return files;
+    }
+    const cached = shownFilesBySnapshot.get(files);
+    if (cached?.length === shownFileCount) {
+        return cached;
+    }
+    const shownFiles = files.slice(0, shownFileCount);
+    shownFilesBySnapshot.set(files, shownFiles);
+    return shownFiles;
+}
+
+const renamedFileKeys = new WeakMap<Readonly<GitDiffFile>, string>();
+
+function readFileKey(file: Readonly<GitDiffFile>) {
+    const oldPath = file.oldPath;
+    if (oldPath == undefined) {
+        return file.path;
+    }
+    const cached = renamedFileKeys.get(file);
+    if (cached != undefined) {
+        return cached;
+    }
+    /** Git file paths cannot contain NUL. */
+    const key = `${file.path}\0${oldPath}`;
+    renamedFileKeys.set(file, key);
+    return key;
+}
+
 type ReviewFileInputs = Readonly<typeof VirDiffReviewFile.InputsType>;
 type SharedFileInputs = Omit<
     ReviewFileInputs,
@@ -111,10 +149,13 @@ export const VirDiffReview = defineAppElement<{
              * is scrolled to the top so the next thing to read is right there.
              */
             pendingScroll: undefined as PendingStageScroll | undefined,
+            shownFileCount: reviewPageSize,
+            /** Mounts the next page of files once the marker after the last one nears the screen. */
+            setLoadMoreMarker: undefined as ((element: Element | undefined) => void) | undefined,
             disposeReview: undefined as (() => void) | undefined,
         };
     },
-    init({host, inputs, updateState}) {
+    init({host, inputs, state, updateState}) {
         blurDiffEditorOnScroll(host);
         probeScrollJumps(host, 'review');
         const resizeObserver = new ResizeObserver((entries) => {
@@ -124,6 +165,38 @@ export const VirDiffReview = defineAppElement<{
             }
         });
         resizeObserver.observe(host);
+        let loadMoreMarker: Element | undefined;
+        let loadMoreObserver: IntersectionObserver | undefined = new IntersectionObserver(
+            (entries) => {
+                if (
+                    entries.some(
+                        ({target, isIntersecting}) => target === loadMoreMarker && isIntersecting,
+                    )
+                ) {
+                    setLoadMoreMarker(undefined);
+                    updateState({
+                        shownFileCount: state.shownFileCount + reviewPageSize,
+                    });
+                }
+            },
+            {
+                root: host,
+                rootMargin: '1000px 0px',
+            },
+        );
+
+        function setLoadMoreMarker(element: Element | undefined) {
+            if (!loadMoreObserver || element === loadMoreMarker) {
+                return;
+            }
+            if (loadMoreMarker) {
+                loadMoreObserver.unobserve(loadMoreMarker);
+            }
+            loadMoreMarker = element;
+            if (element) {
+                loadMoreObserver.observe(element);
+            }
+        }
 
         function recordStageScroll(event: Event) {
             if (!(event instanceof VirDiffReviewFile.events.stageFile)) {
@@ -145,8 +218,12 @@ export const VirDiffReview = defineAppElement<{
             recordStageScroll,
         );
         updateState({
+            setLoadMoreMarker,
             disposeReview() {
                 resizeObserver.disconnect();
+                loadMoreObserver?.disconnect();
+                loadMoreObserver = undefined;
+                loadMoreMarker = undefined;
                 host.shadowRoot.removeEventListener(
                     VirDiffReviewFile.events.stageFile.type,
                     recordStageScroll,
@@ -194,15 +271,12 @@ export const VirDiffReview = defineAppElement<{
                 updateState({
                     pendingScroll: undefined,
                 });
-                for (const element of host.shadowRoot.querySelectorAll(VirDiffReviewFile.tagName)) {
-                    if (
-                        element instanceof HTMLElement &&
-                        element.dataset.path === pendingScroll.nextPath
-                    ) {
-                        host.scrollTop +=
-                            element.getBoundingClientRect().top - host.getBoundingClientRect().top;
-                        break;
-                    }
+                const element = host.shadowRoot.querySelector(
+                    `${VirDiffReviewFile.tagName}[data-path="${CSS.escape(pendingScroll.nextPath)}"]`,
+                );
+                if (element instanceof HTMLElement) {
+                    host.scrollTop +=
+                        element.getBoundingClientRect().top - host.getBoundingClientRect().top;
                 }
             });
         }
@@ -211,7 +285,9 @@ export const VirDiffReview = defineAppElement<{
                 <div class="note">Nothing to review on this side.</div>
             `;
         }
-        const findFileComments = getReviewCommentLookup(inputs.reviewComments);
+        const findFileComments = inputs.reviewComments.length
+            ? getReviewCommentLookup(inputs.reviewComments)
+            : undefined;
         const isExplanationShown = !!inputs.fileExplanations;
         const cachedSharedFileInputs = sharedFileInputsByHost.get(host);
         const shared =
@@ -242,34 +318,29 @@ export const VirDiffReview = defineAppElement<{
         if (shared !== cachedSharedFileInputs) {
             sharedFileInputsByHost.set(host, shared);
         }
+        const commentingPath =
+            inputs.commentingLine == undefined ? undefined : inputs.commentingPath;
         const rows = guard(
             [
                 inputs.files,
                 shared,
                 findFileComments,
-                inputs.commentingPath,
+                commentingPath,
                 inputs.commentingLine,
                 inputs.fileExplanations,
+                state.shownFileCount,
             ],
             () => {
                 return keyed(
                     shared.scope,
                     repeat(
-                        inputs.files,
+                        readShownReviewFiles(inputs.files, state.shownFileCount),
+                        readFileKey,
                         (file) => {
-                            return getOrSetFromMap(fileKeys, file, () => {
-                                return JSON.stringify([
-                                    file.path,
-                                    file.oldPath,
-                                ]);
-                            });
-                        },
-                        (file) => {
-                            const reviewComments = findFileComments(file.path);
+                            const reviewComments =
+                                findFileComments?.(file.path) || emptyReviewComments;
                             const commentingLine =
-                                inputs.commentingPath === file.path
-                                    ? inputs.commentingLine
-                                    : undefined;
+                                commentingPath === file.path ? inputs.commentingLine : undefined;
                             const explanation = inputs.fileExplanations?.[file.path];
                             const cached = shared.rowsByFile.get(file);
                             if (
@@ -303,8 +374,20 @@ export const VirDiffReview = defineAppElement<{
                 );
             },
         );
+        const hiddenFileCount = inputs.files.length - state.shownFileCount;
         return html`
             ${rows}
+            ${hiddenFileCount > 0
+                ? keyed(
+                      /** A fresh marker per page, so one already on screen reports again. */
+                      state.shownFileCount,
+                      html`
+                          <div class="note" ${ref(state.setLoadMoreMarker)}>
+                              ${hiddenFileCount} more files load as you scroll.
+                          </div>
+                      `,
+                  )
+                : nothing}
         `;
     },
 });

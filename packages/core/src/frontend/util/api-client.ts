@@ -1,5 +1,5 @@
 import {agentStormService, clientDebugLogEndpoint, pluginCallEndpoint} from '@agent-storm/common';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {type BivariantFunction, HttpStatus, mapObjectValuesSync} from '@augment-vir/common';
 import {
     type ClientFetch,
@@ -11,7 +11,7 @@ import {
     HttpMethod,
     RestVirClient,
 } from '@rest-vir/api';
-import {csrfHeaderName, ensureLoggedIn, recheckLogin} from './auth.js';
+import {csrfHeaderName, readLoginCsrfToken, recheckLogin} from './auth.js';
 import {notifyBackendFailure, notifyBackendSuccess} from './backend-watchdog.js';
 import {isDebugLogEnabled, logRequestTiming, setDebugLogSender} from './debug-log.js';
 import {PerfCategory, recordPerf} from './perf-stats.js';
@@ -24,7 +24,8 @@ import {getBackendBaseUrl} from './service-origin.js';
  */
 const authFetch: ClientFetch = async (url, requestInit) => {
     const headers = new Headers(requestInit.headers);
-    headers.set(csrfHeaderName, await ensureLoggedIn());
+    const csrfToken = readLoginCsrfToken();
+    headers.set(csrfHeaderName, check.isString(csrfToken) ? csrfToken : await csrfToken);
     const pendingResponse = fetch(url, {
         ...requestInit,
         headers,
@@ -106,7 +107,7 @@ export async function fetchApi<
      * allocate.
      */
     const {methods, isTimingLogged} =
-        requestsByEndpoint.get(endpoint) ?? cacheEndpointRequests(endpoint);
+        requestsByEndpoint.get(endpoint) || cacheEndpointRequests(endpoint);
     const request = assertWrap.isDefined(methods[method]);
     const runFetch = request.fetch satisfies BivariantFunction<any, Promise<unknown>> as (
         ...fetchParams: typeof params
@@ -118,11 +119,13 @@ export async function fetchApi<
     try {
         result = await pendingResult;
     } finally {
-        recordPerf(request, performance.now() - startedAt);
+        const respondedAt = performance.now();
+        recordPerf(request, respondedAt - startedAt);
         if (isTimingLogged && isDebugLogEnabled()) {
             logRequestTiming({
                 name: request.name,
                 startedAt,
+                respondedAt,
             });
         }
     }

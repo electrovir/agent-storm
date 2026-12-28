@@ -18,7 +18,7 @@ import {
     planLimitsShape,
     UsageProvider,
 } from '@agent-storm/plugin-usage/src/usage-api.js';
-import {selectFrom} from '@augment-vir/common';
+import {selectFrom, type SelectFrom} from '@augment-vir/common';
 import {
     defineShape,
     enumShape,
@@ -30,6 +30,7 @@ import {
 
 export {
     aiChatPaneId,
+    aiChatTabLabel,
     AiProvider,
     buildPluginId,
     ReasoningEffort,
@@ -38,12 +39,9 @@ export {
     ThreadStatus,
 } from '@agent-storm/common';
 
-/** An AI Chat tab's label, and a side chat's title until it gets a generated one. */
-export const aiChatTabLabel = 'AI Chat';
-
 /** Whether a side chat's title is short enough to name its tab. */
 export function isTabName(title: string) {
-    return !!title.trim() && title.trim().split(/\s+/).length <= 2;
+    return /^\s*\S+(?:\s+\S+)?\s*$/.test(title);
 }
 
 const threadScopePrefix = 'build:';
@@ -118,7 +116,7 @@ export function selectVisibleCustomProviders({
 }: Readonly<{
     customProviders: ReadonlyArray<CustomProvider>;
     /** Undefined for the server's own calls. */
-    user: Readonly<Pick<PublicUser, 'role'>> | undefined;
+    user: Readonly<SelectFrom<PublicUser, {role: true}>> | undefined;
 }>) {
     return customProviders.map((customProvider) => {
         return user && user.role !== UserRole.Admin
@@ -336,10 +334,7 @@ export const authMethodShape = defineShape({
     kind: enumShape(AuthMethodKind),
     /** Unset shows it in the usual text color. */
     color: nullableShape(enumShape(AuthMethodColor)),
-    /**
-     * Another Claude plan login's id, which a thread logging in with this one switches to when this
-     * plan's limit is reached, until the limit resets.
-     */
+    /** The method on the same provider to use while this one's limit is reached. */
     fallbackAuthMethodId: nullableShape(''),
     /**
      * The tabs whose threads may log in with it. Unset for every tab. Elsewhere, it isn't offered,
@@ -365,6 +360,11 @@ export const authMethodShape = defineShape({
      * `AGENT_STORM_ALLOWS_RESTRICTED_DATA` tells the agent of a thread logging in with it.
      */
     allowsRestrictedData: nullableShape(false),
+    /**
+     * The provider refused the last login a thread made with it. Unset once a thread logs in with
+     * it again or its secret is replaced.
+     */
+    isLoginRefused: nullableShape(false),
 });
 
 export type AuthMethod = typeof authMethodShape.runtimeType;
@@ -551,8 +551,11 @@ export const approvalRequestShape = defineShape({
 export type ApprovalRequest = typeof approvalRequestShape.runtimeType;
 
 export const providerModelShape = defineShape({
-    /** What a thread's `model` holds to use this model. */
     id: '',
+    /** The provider's current target for this alias. A thread can pin it directly. */
+    resolvedId: optionalShape('', {
+        alsoUndefined: true,
+    }),
     name: '',
     description: '',
     /** The model a thread with an empty `model` uses. */
@@ -694,7 +697,7 @@ const mcpTargetShape = defineShape(
         },
         {
             provider: enumShape(AiProvider),
-            cwd: '',
+            folder: '',
         },
     ),
 );
@@ -703,7 +706,7 @@ export type McpTarget = typeof mcpTargetShape.runtimeType;
 
 /** Tells two targets apart, such as to key what is kept per target. */
 export function findMcpTargetKey(target: Readonly<McpTarget>) {
-    return 'threadId' in target ? target.threadId : `${target.provider}:${target.cwd}`;
+    return 'threadId' in target ? target.threadId : `${target.provider}:${target.folder}`;
 }
 
 export function isFolderMcpTargetKey(key: string) {
@@ -744,6 +747,30 @@ const okResponseShape = defineShape({
 
 const threadResponseShape = defineShape({
     thread: threadShape,
+});
+
+const threadPageRequestShape = defineShape({
+    threadId: '',
+    /**
+     * Sends only the latest items: at least this many, back to the user message that starts their
+     * turn. Unset sends all of them.
+     */
+    itemLimit: nullableShape(0),
+    /** Leaves out the item at this `order` and every later one. */
+    beforeOrder: nullableShape(0),
+});
+
+const readThreadResponseShape = defineShape({
+    thread: threadShape,
+    /** In ascending timeline order. */
+    items: [
+        threadItemShape,
+    ],
+    requests: [
+        approvalRequestShape,
+    ],
+    /** Whether the thread has items before the sent ones, which `itemLimit` left out. */
+    hasEarlierItems: false,
 });
 
 const authMethodsResponseShape = defineShape({
@@ -800,7 +827,7 @@ export const buildApi = definePluginApi({
             requestShape: defineShape({
                 searchQuery: '',
                 /** Only threads from this folder. Unset for every folder. */
-                repoPath: nullableShape(''),
+                folder: nullableShape(''),
                 /** The last thread of the previous page. Unset for the first page. */
                 afterThreadId: nullableShape(''),
             }),
@@ -861,11 +888,11 @@ export const buildApi = definePluginApi({
             }),
             responseShape: okResponseShape,
         },
-        /** The commands and skills a thread of `provider` running in `cwd` can use. */
+        /** The commands and skills a thread of `provider` running in `folder` can use. */
         listCommands: {
             requestShape: defineShape({
                 provider: enumShape(AiProvider),
-                cwd: '',
+                folder: '',
             }),
             responseShape: defineShape({
                 commands: [
@@ -874,15 +901,15 @@ export const buildApi = definePluginApi({
             }),
         },
         /**
-         * The files and folders in `folder`, for the composer's `@` menu. A relative `folder`
-         * starts from `cwd`, and a leading `~` is the home folder. Empty when `folder` can't be
-         * read, or is outside the `composerPathRoot` setting's folder and isn't inside a `cwd` the
+         * The files and folders in `path`, for the composer's `@` menu. A relative `path` starts
+         * from `folder`, and a leading `~` is the home folder. Empty when `path` can't be read, or
+         * is outside the `composerPathRoot` setting's folder and isn't inside a `folder` the
          * sidebar lists.
          */
         listPathEntries: {
             requestShape: defineShape({
-                cwd: '',
                 folder: '',
+                path: '',
             }),
             responseShape: defineShape({
                 entries: [
@@ -984,7 +1011,7 @@ export const buildApi = definePluginApi({
                  * when unset.
                  */
                 id: nullableShape(''),
-                repoPath: '',
+                folder: '',
                 provider: enumShape(AiProvider),
                 model: '',
                 effort: nullableShape(enumShape(ReasoningEffort)),
@@ -1045,16 +1072,14 @@ export const buildApi = definePluginApi({
             responseShape: threadResponseShape,
         },
         readThread: {
-            requestShape: threadRequestShape,
-            responseShape: defineShape({
-                thread: threadShape,
-                /** In ascending timeline order. */
-                items: [
-                    threadItemShape,
-                ],
-                requests: [
-                    approvalRequestShape,
-                ],
+            requestShape: threadPageRequestShape,
+            responseShape: readThreadResponseShape,
+        },
+        readThreadItems: {
+            requestShape: threadPageRequestShape,
+            responseShape: pickShape(readThreadResponseShape, {
+                items: true,
+                hasEarlierItems: true,
             }),
         },
         /** Saves a file dropped onto a chat, so a message can name its path for the agent to read. */
@@ -1070,19 +1095,22 @@ export const buildApi = definePluginApi({
         /** Reads back a file saved by `uploadFile`, to preview it in a sent message. */
         readUpload: {
             requestShape: defineShape({
-                path: '',
+                uploadPath: '',
+                isTextPreview: optionalShape(false, {
+                    alsoUndefined: true,
+                }),
             }),
             responseShape: defineShape({
                 dataBase64: '',
             }),
         },
         /**
-         * Reads an image file for the chat to show, from any absolute path the user's account can
-         * read. Rejects anything but an image file.
+         * Reads an image file for the chat to show, from an absolute path. Rejects anything but an
+         * image file. A member can read only uploads and images inside their folders.
          */
         readImage: {
             requestShape: defineShape({
-                path: '',
+                imagePath: '',
             }),
             responseShape: defineShape({
                 mimeType: '',
@@ -1169,7 +1197,7 @@ export const buildApi = definePluginApi({
                  * A worktree of the same repo to branch from instead of the thread's checkout, so
                  * the new branch stacks on that worktree's branch.
                  */
-                baseFolder: nullableShape(''),
+                folder: nullableShape(''),
                 /** Names the new worktree's folder and branch instead of a name made from the title. */
                 branchName: nullableShape(''),
             }),
@@ -1302,7 +1330,7 @@ export const buildApi = definePluginApi({
         /**
          * Renames an auth method and sets its color, fallback, scopes, whether it's disabled, and
          * whether it allows restricted data, unset for none (every tab for scopes, enabled for
-         * `isDisabled`), and replaces its secret when `secret` is set.
+         * `isDisabled`), and replaces its secret when `secret` or `planSignInSessionId` is set.
          */
         updateAuthMethod: {
             isAdminOnly: true,
@@ -1310,6 +1338,8 @@ export const buildApi = definePluginApi({
                 id: '',
                 name: '',
                 secret: nullableShape(''),
+                /** A finished `startPlanSignIn` of the method's kind, whose login replaces its own. */
+                planSignInSessionId: nullableShape(''),
                 /** As on {@link authMethodShape}. */
                 color: nullableShape(enumShape(AuthMethodColor)),
                 /** As on {@link authMethodShape}. */
@@ -1374,9 +1404,10 @@ export const buildApi = definePluginApi({
             responseShape: okResponseShape,
         },
         /**
-         * Signs in for a new auth method of a kind with `signIn` set. The user signs in at
-         * `signInUrl`, `planSignInDone` says how sign-in ended, and `addPlanSignIn` saves it. The
-         * secret never leaves the server.
+         * Signs in for an auth method of a kind with `signIn` set. The user signs in at
+         * `signInUrl`, `planSignInDone` says how sign-in ended, and `addPlanSignIn` saves it as a
+         * new method or `updateAuthMethod` swaps it in for a saved one's login. The secret never
+         * leaves the server.
          */
         startPlanSignIn: {
             isAdminOnly: true,
@@ -1531,6 +1562,11 @@ export const buildApi = definePluginApi({
                 modifiedAtMs: 0,
                 /** The file's bytes, base64-encoded. Empty unless `status` is `Loaded`. */
                 contentBase64: '',
+                /**
+                 * The URL path a loaded HTML file's frame loads it from, where its relative links
+                 * reach the files in its folder and beneath it. Empty otherwise.
+                 */
+                pageUrl: '',
                 /** What the server machine's file manager is called, such as Finder. */
                 fileManagerName: '',
             }),
@@ -1539,6 +1575,17 @@ export const buildApi = definePluginApi({
         revealViewerFile: {
             requestShape: defineShape({
                 /** The tab's folder, which a relative `path` resolves against. */
+                folder: '',
+                /** Relative to `folder`, absolute, or starting with `~/`. */
+                path: '',
+            }),
+            responseShape: okResponseShape,
+        },
+        /** Shows a file in a Viewer tab beside a thread's chat, as its agent's `show_file` does. */
+        showThreadFile: {
+            requestShape: defineShape({
+                threadId: '',
+                /** The thread's folder, which a relative `path` resolves against. */
                 folder: '',
                 /** Relative to `folder`, absolute, or starting with `~/`. */
                 path: '',
@@ -1631,6 +1678,11 @@ export const buildApi = definePluginApi({
             threadId: '',
             /** Absolute. */
             path: '',
+        }),
+        /** A thread's agent started a side chat, which opens as a tab beside its parent's chat. */
+        showSideChat: defineShape({
+            threadId: '',
+            parentThreadId: '',
         }),
     },
 });

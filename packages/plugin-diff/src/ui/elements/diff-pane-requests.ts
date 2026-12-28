@@ -119,7 +119,7 @@ export async function readDiffFile({
     const request = {
         folder,
         path: selected.file.path,
-        oldPath: selected.file.oldPath ?? undefined,
+        oldPath: selected.file.oldPath || undefined,
         side: selected.side,
         baseCommit,
         headCommit,
@@ -268,7 +268,7 @@ function toHunkRequest({
         to: selection.chunk.toA,
     });
     const newLines =
-        selection.newLines ??
+        selection.newLines ||
         toLineRange({
             text: menu.newText,
             from: selection.chunk.fromB,
@@ -277,7 +277,7 @@ function toHunkRequest({
     return {
         folder,
         path: menu.target.file.path,
-        oldPath: menu.target.file.oldPath ?? undefined,
+        oldPath: menu.target.file.oldPath || undefined,
         side: menu.target.side,
         fromOldLine: oldLines.from,
         toOldLine: oldLines.to,

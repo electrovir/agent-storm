@@ -5,12 +5,15 @@ import {
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {html} from 'element-vir';
 import {orderMainTabs, resolveActivityRoute} from './activity-route.js';
 
 function createActivity(
-    overrides: Readonly<Pick<AnyActivityDefinition, 'id'> & Partial<AnyActivityDefinition>>,
+    overrides: Readonly<
+        SelectFrom<AnyActivityDefinition, {id: true}> & Partial<AnyActivityDefinition>
+    >,
 ) {
     return defineActivity({
         label: overrides.id,
@@ -70,10 +73,10 @@ function createContext({
                 selections: {},
             },
         },
-    } satisfies Pick<AppContext, 'activities' | 'activityStates'> & {
-        uiLayout: Pick<AppContext['uiLayout'], 'value'>;
+    } satisfies SelectFrom<AppContext, {activities: true; activityStates: true}> & {
+        uiLayout: SelectFrom<AppContext['uiLayout'], {value: true}>;
         plugins: {
-            value: Pick<AppContext['plugins']['value'], 'isLoading'>;
+            value: SelectFrom<AppContext['plugins']['value'], {isLoading: true}>;
         };
     } as unknown as AppContext;
 }

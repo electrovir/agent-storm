@@ -1,13 +1,6 @@
 import {SplitDirection, SplitEdge, type PaneTab, type TabState} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {
-    clamp,
-    filterMap,
-    getEnumValues,
-    getObjectTypedValues,
-    getOrSetFromMap,
-    type PartialWithUndefined,
-} from '@augment-vir/common';
+import {clamp, filterMap, getObjectTypedKeys, type PartialWithUndefined} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {convertDuration} from 'date-vir';
 import {
@@ -45,7 +38,12 @@ import {
 import {isDebugLogEnabled, logDebug} from '../../util/debug-log.js';
 import {type NewTabRequest} from '../../util/plugin-api.js';
 import {staticTabRouter, toStaticTabRoute} from '../../util/static-tab-router.js';
-import {findElementIndexAt, queryInlineTabElements, trackPointerDrag} from '../../util/tab-drag.js';
+import {
+    findElementIndexAt,
+    isPointerDragPress,
+    queryInlineTabElements,
+    trackPointerDrag,
+} from '../../util/tab-drag.js';
 import {
     extractTabSelection,
     findDisplayedTabId,
@@ -85,14 +83,27 @@ const newTabButton = renderNewTabButton(LucidePlusIcon, 'New tab');
 const splitTabButton = renderNewTabButton(LucidePanelRightIcon, 'New tab in right split');
 /** Whether a splits table has a row split, so renders scan each table once. */
 const hasRowSplitByTable = new WeakMap<Readonly<TabLayout['splits']>, boolean>();
+
+function hasRowSplit(splits: Readonly<TabLayout['splits']>) {
+    const cached = hasRowSplitByTable.get(splits);
+    if (cached != undefined) {
+        return cached;
+    }
+    const hasRow = getObjectTypedKeys(splits).some(
+        (splitId) => splits[splitId]?.direction === SplitDirection.Row,
+    );
+    hasRowSplitByTable.set(splits, hasRow);
+    return hasRow;
+}
+
 const tabPathsByTab = new WeakMap<Readonly<PaneTab>, ViraTab['paths']>();
-const mobileTabIdsByLayout = new WeakMap<Readonly<TabLayout>, ReadonlyArray<PaneTab['id']>>();
 const dropOrdersByTabIds = new WeakMap<
     ReadonlyArray<string>,
     Readonly<{
         tabId: string;
         originalIndex: number;
-        remainingTabIds: ReadonlyArray<string>;
+        remainingTabIndexes: ReadonlyMap<string, number>;
+        remainingTabCount: number;
     }>
 >();
 
@@ -102,10 +113,21 @@ function readDropOrder(tabIds: ReadonlyArray<string>, tabId: string) {
         return cached;
     }
     const originalIndex = tabIds.indexOf(tabId);
+    const remainingTabIndexes = new Map<string, number>();
+    let remainingTabCount = 0;
+    tabIds.forEach((id, index) => {
+        if (id !== tabId) {
+            if (!remainingTabIndexes.has(id)) {
+                remainingTabIndexes.set(id, originalIndex < 0 ? index : remainingTabCount);
+            }
+            remainingTabCount++;
+        }
+    });
     const order = {
         tabId,
         originalIndex,
-        remainingTabIds: originalIndex < 0 ? tabIds : tabIds.filter((id) => id !== tabId),
+        remainingTabIndexes,
+        remainingTabCount: originalIndex < 0 ? tabIds.length : remainingTabCount,
     };
     dropOrdersByTabIds.set(tabIds, order);
     return order;
@@ -140,6 +162,60 @@ export type TabHostTab = {
 } & PartialWithUndefined<{
     icon: ViraIconSvg;
 }>;
+
+type TabHostDisplays = Readonly<Record<string, Readonly<TabHostTab>>>;
+
+const stripTabsByDisplays = new WeakMap<
+    TabHostDisplays,
+    WeakMap<
+        ReadonlyArray<string>,
+        Readonly<{
+            layoutTabs: Readonly<TabLayout['tabs']>;
+            tabs: ReadonlyArray<Readonly<ViraTab>>;
+        }>
+    >
+>();
+
+function readStripTabs({
+    tabIds,
+    tabDisplays,
+    layoutTabs,
+}: Readonly<{
+    tabIds: ReadonlyArray<string>;
+    tabDisplays: TabHostDisplays;
+    layoutTabs: Readonly<TabLayout['tabs']>;
+}>) {
+    let tabsByIds = stripTabsByDisplays.get(tabDisplays);
+    if (!tabsByIds) {
+        tabsByIds = new WeakMap();
+        stripTabsByDisplays.set(tabDisplays, tabsByIds);
+    }
+    const cached = tabsByIds.get(tabIds);
+    if (cached?.layoutTabs === layoutTabs) {
+        return cached.tabs;
+    }
+    const tabs = filterMap(
+        tabIds,
+        (tabId): ViraTab | undefined => {
+            const tab = tabDisplays[tabId];
+            if (!tab?.isAvailable) {
+                return undefined;
+            }
+            return {
+                label: tab.label,
+                icon: tab.icon,
+                contextMenuEntries: tab.menuEntries,
+                paths: getTabPaths(layoutTabs[tabId], tabId),
+            };
+        },
+        check.isDefined,
+    );
+    tabsByIds.set(tabIds, {
+        layoutTabs,
+        tabs,
+    });
+    return tabs;
+}
 
 export type TabHostNewTabOption = {
     label: HtmlInterpolation;
@@ -244,18 +320,22 @@ function findDropEdge({
     clientX: number;
     clientY: number;
 }>) {
-    const x = rect.width ? (clientX - rect.left) / rect.width : 0.5;
-    const y = rect.height ? (clientY - rect.top) / rect.height : 0.5;
-    const distances: Readonly<Record<SplitEdge, number>> = {
-        [SplitEdge.Left]: x,
-        [SplitEdge.Right]: 1 - x,
-        [SplitEdge.Top]: y,
-        [SplitEdge.Bottom]: 1 - y,
-    };
-    const nearest = getEnumValues(SplitEdge).reduce((closest, edge) => {
-        return distances[edge] < distances[closest] ? edge : closest;
-    }, SplitEdge.Left);
-    return distances[nearest] < splitEdgeShare ? nearest : undefined;
+    const left = rect.width ? (clientX - rect.left) / rect.width : 0.5;
+    const top = rect.height ? (clientY - rect.top) / rect.height : 0.5;
+    const right = 1 - left;
+    const bottom = 1 - top;
+    const isRightCloser = right < left;
+    const isBottomCloser = bottom < top;
+    const horizontal = isRightCloser ? right : left;
+    const vertical = isBottomCloser ? bottom : top;
+    const isVerticalCloser = vertical < horizontal;
+    if ((isVerticalCloser ? vertical : horizontal) < splitEdgeShare) {
+        if (isVerticalCloser) {
+            return isBottomCloser ? SplitEdge.Bottom : SplitEdge.Top;
+        }
+        return isRightCloser ? SplitEdge.Right : SplitEdge.Left;
+    }
+    return undefined;
 }
 
 /** The half of a group's body a tab dropped on each edge takes over. */
@@ -300,7 +380,7 @@ const splitPreviewByEdge: Readonly<Record<SplitEdge, (rect: PixelRect) => PixelR
  */
 export const VirTabHost = defineAppElement<{
     layout: Readonly<TabLayout>;
-    tabs: Readonly<Record<string, Readonly<TabHostTab>>>;
+    tabs: TabHostDisplays;
     newTabOptions: ReadonlyArray<Readonly<TabHostNewTabOption>>;
     isMobile: boolean;
 }>()({
@@ -505,6 +585,7 @@ export const VirTabHost = defineAppElement<{
                 return undefined;
             }
             const inlineTabs = queryInlineTabElements(stripElement.querySelector(ViraTabs.tagName));
+            const tabDisplays = host.instanceInputs.tabs;
             const others: {tabId: string; rect: DOMRect}[] = [];
             /**
              * Counted while collecting `others`, so the insertion point needs no second pass over
@@ -512,14 +593,17 @@ export const VirTabHost = defineAppElement<{
              */
             let inlineIndex = 0;
             let insertBefore = 0;
-            group.tabIds.forEach((otherTabId) => {
-                if (!isAvailable(otherTabId)) {
-                    return;
+            for (const otherTabId of group.tabIds) {
+                if (inlineIndex >= inlineTabs.length) {
+                    break;
+                }
+                if (!tabDisplays[otherTabId]?.isAvailable) {
+                    continue;
                 }
                 const element = inlineTabs[inlineIndex];
                 inlineIndex++;
                 if (!element || !otherTabId || otherTabId === tabId) {
-                    return;
+                    continue;
                 }
                 const rect = element.getBoundingClientRect();
                 others.push({
@@ -529,15 +613,18 @@ export const VirTabHost = defineAppElement<{
                 if (rect.left + rect.width / 2 < clientX) {
                     insertBefore++;
                 }
-            });
-            const {originalIndex, remainingTabIds} = readDropOrder(group.tabIds, tabId);
+            }
+            const {originalIndex, remainingTabIndexes, remainingTabCount} = readDropOrder(
+                group.tabIds,
+                tabId,
+            );
             const nextEntry = others[insertBefore];
             const previousEntry = others[insertBefore - 1];
             const index = nextEntry
-                ? remainingTabIds.indexOf(nextEntry.tabId)
+                ? (remainingTabIndexes.get(nextEntry.tabId) ?? -1)
                 : previousEntry
-                  ? remainingTabIds.indexOf(previousEntry.tabId) + 1
-                  : remainingTabIds.length;
+                  ? (remainingTabIndexes.get(previousEntry.tabId) ?? -1) + 1
+                  : remainingTabCount;
             if (originalIndex >= 0 && originalIndex === index) {
                 return undefined;
             }
@@ -583,10 +670,9 @@ export const VirTabHost = defineAppElement<{
                 clientX,
                 clientY,
             });
-            const isOwnGroup = group.tabIds.includes(tabId);
             if (edge) {
                 /** Splitting a group's only tab off itself changes nothing. */
-                return isOwnGroup && group.tabIds.length === 1
+                return group.tabIds.length === 1 && group.tabIds[0] === tabId
                     ? undefined
                     : {
                           apply(layoutToChange) {
@@ -599,7 +685,7 @@ export const VirTabHost = defineAppElement<{
                           preview: splitPreviewByEdge[edge](toHostRect(rect)),
                       };
             }
-            return isOwnGroup
+            return group.tabIds.includes(tabId)
                 ? undefined
                 : {
                       apply(layoutToChange) {
@@ -657,10 +743,6 @@ export const VirTabHost = defineAppElement<{
                   });
         }
 
-        /**
-         * Notes which tab a press landed on, for the context menu, and starts dragging it. Tabs are
-         * found by position, since `ViraTabs` doesn't put the tab on the event.
-         */
         function onStripPointerDown({
             event,
             stripTabs,
@@ -674,13 +756,18 @@ export const VirTabHost = defineAppElement<{
             if (!check.instanceOf(stripTabsElement, HTMLElement)) {
                 return;
             }
+            const canDrag = isDraggable && isPointerDragPress(event);
+            const isDebugging = isDebugLogEnabled();
+            if (!canDrag && !isDebugging) {
+                return;
+            }
             const tabIndex = findElementIndexAt({
                 elements: queryInlineTabElements(stripTabsElement.querySelector(ViraTabs.tagName)),
                 clientX: event.clientX,
                 clientY: event.clientY,
             });
             const tabId = stripTabs[tabIndex]?.paths.path;
-            if (isDebugLogEnabled()) {
+            if (isDebugging) {
                 logTabDebug('strip pointerdown', {
                     tabIndex,
                     tabId,
@@ -688,7 +775,7 @@ export const VirTabHost = defineAppElement<{
                     target: describeElement(event.composedPath()[0]),
                 });
             }
-            if (!tabId || !isDraggable) {
+            if (!tabId || !canDrag) {
                 return;
             }
             const previewFrame: {
@@ -714,7 +801,13 @@ export const VirTabHost = defineAppElement<{
                             clientX: previewFrame.clientX,
                             clientY: previewFrame.clientY,
                         })?.preview;
-                        if (!check.deepEquals(host.instanceState.dropPreview, dropPreview)) {
+                        const previousPreview = host.instanceState.dropPreview;
+                        if (
+                            !Object.is(previousPreview?.left, dropPreview?.left) ||
+                            !Object.is(previousPreview?.top, dropPreview?.top) ||
+                            !Object.is(previousPreview?.width, dropPreview?.width) ||
+                            !Object.is(previousPreview?.height, dropPreview?.height)
+                        ) {
                             updateState({
                                 dropPreview,
                             });
@@ -742,13 +835,7 @@ export const VirTabHost = defineAppElement<{
             });
         }
 
-        const showSplitTabButton =
-            !inputs.isMobile &&
-            !getOrSetFromMap(hasRowSplitByTable, layout.splits, () => {
-                return getObjectTypedValues(layout.splits).some(
-                    (split) => split.direction === SplitDirection.Row,
-                );
-            });
+        const showSplitTabButton = !inputs.isMobile && !hasRowSplit(layout.splits);
 
         function renderStrip({
             tabIds,
@@ -788,7 +875,7 @@ export const VirTabHost = defineAppElement<{
             ];
             let newTabMenuItems: ReturnType<typeof renderMenuItemEntries> | undefined;
             const newTabMenu = guard(newTabMenuKey, () => {
-                newTabMenuItems ??= renderMenuItemEntries(buildNewTabEntries(undefined));
+                newTabMenuItems ||= renderMenuItemEntries(buildNewTabEntries(undefined));
                 return newTabMenuItems;
             });
             /**
@@ -830,22 +917,11 @@ export const VirTabHost = defineAppElement<{
                 });
             }
             function renderTabs() {
-                const viraTabs = filterMap(
+                const viraTabs = readStripTabs({
                     tabIds,
-                    (tabId): ViraTab | undefined => {
-                        const tab = inputs.tabs[tabId];
-                        if (!tab?.isAvailable) {
-                            return undefined;
-                        }
-                        return {
-                            label: tab.label,
-                            icon: tab.icon,
-                            contextMenuEntries: tab.menuEntries,
-                            paths: getTabPaths(layout.tabs[tabId], tabId),
-                        };
-                    },
-                    check.isDefined,
-                );
+                    tabDisplays: inputs.tabs,
+                    layoutTabs: layout.tabs,
+                });
                 return html`
                     <div
                         class="strip-tabs"
@@ -977,17 +1053,19 @@ export const VirTabHost = defineAppElement<{
         }
 
         function renderBody(displayedTabId: string | undefined) {
-            return html`
-                <div class="body">
-                    ${displayedTabId
-                        ? html`
-                              <slot name=${`tab-${displayedTabId}`}></slot>
-                          `
-                        : html`
-                              <div class="empty-message">No tabs open. Open one with +.</div>
-                          `}
-                </div>
-            `;
+            return guard([displayedTabId], () => {
+                return html`
+                    <div class="body">
+                        ${displayedTabId
+                            ? html`
+                                  <slot name=${`tab-${displayedTabId}`}></slot>
+                              `
+                            : html`
+                                  <div class="empty-message">No tabs open. Open one with +.</div>
+                              `}
+                    </div>
+                `;
+            });
         }
 
         const focusedGroupId =
@@ -1188,9 +1266,7 @@ export const VirTabHost = defineAppElement<{
                           `}
                       >
                           ${renderStrip({
-                              tabIds: getOrSetFromMap(mobileTabIdsByLayout, layout, () => {
-                                  return listTabIds(layout);
-                              }),
+                              tabIds: listTabIds(layout),
                               displayedTabId: mobileDisplayedTabId,
                               groupId: undefined,
                           })}

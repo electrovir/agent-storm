@@ -138,6 +138,7 @@ export function runAntigravityPlanSignIn({
             'agy',
             [
                 'acp',
+                '--disable-telemetry',
                 '--gemini-dir',
                 login.home,
                 '--login',

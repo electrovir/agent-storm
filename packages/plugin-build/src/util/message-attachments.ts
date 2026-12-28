@@ -46,6 +46,12 @@ export type MessageAttachment = {
     isPastedText: boolean;
 };
 
+/** Attachments the viewer steps through with the arrow keys, and which of them it shows. */
+export type AttachmentGallery = {
+    attachments: ReadonlyArray<Readonly<MessageAttachment>>;
+    index: number;
+};
+
 /** Reads an upload's name and kind back out of its path. */
 export function toMessageAttachment(path: string): MessageAttachment {
     const name = path.replace(uploadPathRegExp, '$1');
@@ -70,14 +76,18 @@ function findMessageTextEnd(message: string) {
     /** Walks back from the end instead of splitting, so a large message isn't copied line by line. */
     let textEnd = message.length;
     while (textEnd > 0) {
-        const separator = Math.max(
-            message.lastIndexOf('\n', textEnd - 1),
-            message.lastIndexOf(' ', textEnd - 1),
-        );
-        if (!isUploadPath(message.slice(separator + 1, textEnd))) {
+        let start = textEnd;
+        while (start > 0) {
+            const character = message.charAt(start - 1);
+            if (character === '\n' || character === ' ') {
+                break;
+            }
+            start--;
+        }
+        if (message[start] !== '/' || !isUploadPath(message.slice(start, textEnd))) {
             break;
         }
-        textEnd = separator;
+        textEnd = start - 1;
     }
     return textEnd;
 }
@@ -98,5 +108,20 @@ export function splitMessageAttachments(message: string) {
                       .slice(textEnd + 1)
                       .split(attachmentSeparatorRegExp)
                       .map(toMessageAttachment),
+    };
+}
+
+export function splitQuestionAnswerAttachments(answer: string) {
+    const attachments: MessageAttachment[] = [];
+    const text = answer.replace(/(?:^|\n)(\/[^\n]*)/g, (line: string, path: string) => {
+        if (!isUploadPath(path)) {
+            return line;
+        }
+        attachments.push(toMessageAttachment(path));
+        return '';
+    });
+    return {
+        text: text.startsWith('\n') && !answer.startsWith('\n') ? text.slice(1) : text,
+        attachments,
     };
 }

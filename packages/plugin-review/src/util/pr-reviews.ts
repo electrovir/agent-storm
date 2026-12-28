@@ -1,14 +1,18 @@
-import {GitHubReviewState, PrStatus, type ReviewPr, type ReviewQueuePr} from '@agent-storm/common';
+import {
+    GitHubReviewState,
+    ManualReviewVerdict,
+    PrStatus,
+    type ReviewPr,
+    type ReviewQueuePr,
+} from '@agent-storm/common';
 import {reportClientError} from '@agent-storm/core/frontend';
-import {extractErrorMessage, omitObjectKeys} from '@augment-vir/common';
+import {extractErrorMessage, omitObjectKeys, type SelectFrom} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {reviewClient} from './review-client.js';
 
-export enum ReviewVerdict {
-    Approve = 'approve',
-    RequestChanges = 'request-changes',
-}
+/** The verdicts the Review pane's buttons send. */
+export type ReviewVerdict = Exclude<ManualReviewVerdict, ManualReviewVerdict.Comment>;
 
 export const reviewVerdicts: Record<
     ReviewVerdict,
@@ -19,11 +23,11 @@ export const reviewVerdicts: Record<
         reviewState: GitHubReviewState;
     }
 > = {
-    [ReviewVerdict.Approve]: {
+    [ManualReviewVerdict.Approve]: {
         prStatus: PrStatus.Approved,
         reviewState: GitHubReviewState.Approved,
     },
-    [ReviewVerdict.RequestChanges]: {
+    [ManualReviewVerdict.RequestChanges]: {
         prStatus: PrStatus.ChangesRequested,
         reviewState: GitHubReviewState.ChangesRequested,
     },
@@ -34,13 +38,13 @@ const verdictOverrideDuration: AnyDuration = {
     minutes: 2,
 };
 
-export type ReviewedRepo = Pick<ReviewQueuePr, 'owner' | 'repoName'>;
+export type ReviewedRepo = SelectFrom<ReviewQueuePr, {owner: true; repoName: true}>;
 
 export function toRepoKey({owner, repoName}: Readonly<ReviewedRepo>) {
     return `${owner}/${repoName}`;
 }
 
-type ReviewedBranch = Pick<ReviewQueuePr, 'owner' | 'repoName' | 'branchName'>;
+type ReviewedBranch = SelectFrom<ReviewQueuePr, {owner: true; repoName: true; branchName: true}>;
 
 /**
  * Keys {@link PrReviews.reviewPrs} by branch, so a Build folder and its PR's review share one entry.
@@ -212,7 +216,7 @@ export function createPrReviews() {
         verdict,
         refreshFolders,
     }: Readonly<{
-        pullRequest: Readonly<ReviewedBranch & Pick<ReviewQueuePr, 'url'>>;
+        pullRequest: Readonly<ReviewedBranch & SelectFrom<ReviewQueuePr, {url: true}>>;
         verdict: ReviewVerdict;
         /** Fetches the app's folder list, which carries each folder's PR status. */
         refreshFolders: () => Promise<void>;
@@ -299,22 +303,18 @@ export function createPrReviews() {
             }
         },
         /**
-         * Hands the verdict's prompt to `sendPrompt`, which sends it to the PR's review thread for
-         * the manual-review skill to post. Meanwhile shows the verdict's status everywhere the PR
-         * is listed, and closes the editor window the review was read in, without waiting for the
-         * skill. A prompt that fails to send clears the verdict again. Resolves to whether the
-         * prompt was sent.
+         * Posts the verdict through `sendVerdict`. Meanwhile shows the verdict's status everywhere
+         * the PR is listed, and closes the editor window the review was read in, without waiting
+         * for the post. A verdict that fails to send clears its status again. Resolves to whether
+         * it was sent.
          */
         async requestVerdict({
-            sendVerdictPrompt,
+            sendVerdict,
             ...verdictRequest
         }: Readonly<
             Parameters<typeof recordVerdict>[0] & {
-                /**
-                 * Sends the review thread the prompt that has the manual-review skill post the
-                 * review.
-                 */
-                sendVerdictPrompt: () => Promise<boolean>;
+                /** Has the manual review post the review, resolving to whether it was sent. */
+                sendVerdict: () => Promise<boolean>;
             }
         >) {
             const [
@@ -322,7 +322,7 @@ export function createPrReviews() {
                 isSent,
             ] = await Promise.all([
                 recordVerdict(verdictRequest),
-                sendVerdictPrompt(),
+                sendVerdict(),
             ]);
             if (!isSent) {
                 clearVerdict(verdictRequest.pullRequest.url);
@@ -334,7 +334,7 @@ export function createPrReviews() {
             }
             return isSent;
         },
-        /** For a verdict the skill failed to post. */
+        /** For a verdict that failed to post. */
         clearVerdict,
     });
 }

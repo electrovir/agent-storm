@@ -41,6 +41,31 @@ describe(buildContextHandoff.name, () => {
         );
     });
 
+    it('keeps account instructions before the current message with or without a handoff', () => {
+        const aiPrompt = 'Keep the answer short.\nOnly edit requested files.';
+        const text = 'Fix the build.';
+        const message = buildContextHandoff({
+            aiPrompt,
+            items: [],
+            text,
+        });
+        assert.strictEquals(
+            message,
+            `Account instructions:\n${aiPrompt}\n\nUser message:\n${text}`,
+        );
+        const handoff = buildContextHandoff({
+            aiPrompt,
+            items: [
+                {
+                    kind: ThreadItemKind.AssistantMessage,
+                    text: 'Earlier reply.',
+                },
+            ],
+            text,
+        });
+        assert.isTrue(handoff.endsWith(`[Assistant]\nEarlier reply.\n\n${message}`));
+    });
+
     it('leaves out the oldest messages past the limit', () => {
         const handoff = buildContextHandoff({
             items: [

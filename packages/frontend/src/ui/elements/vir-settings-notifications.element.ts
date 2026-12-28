@@ -14,7 +14,7 @@ import {
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
+import {extractErrorMessage, getEnumValues, type SelectFrom} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing, unsafeCSS} from 'element-vir';
 import {
     tooltip,
@@ -124,7 +124,7 @@ export const VirSettingsNotifications = defineAppElement<{
     settings: Readonly<Settings>;
     folderInfo: ReadonlyMap<string, FolderInfo>;
     notificationTypes: ReadonlyArray<NotificationType>;
-    plugins: ReadonlyArray<Readonly<Pick<PluginDefinition, 'id' | 'name'>>>;
+    plugins: ReadonlyArray<Readonly<SelectFrom<PluginDefinition, {id: true; name: true}>>>;
 }>()({
     tagName: 'vir-settings-notifications',
     events: {

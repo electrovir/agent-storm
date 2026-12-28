@@ -28,9 +28,9 @@ import {
     type TerminalColors,
 } from './protocol.js';
 
-function connect(): Promise<Socket> {
+function connect(socketPath = daemonSocket.path): Promise<Socket> {
     return new Promise((resolve, reject) => {
-        const socket = createConnection(daemonSocket.path);
+        const socket = createConnection(socketPath);
         socket.once('connect', () => resolve(socket));
         socket.once('error', reject);
     });
@@ -105,9 +105,12 @@ async function readDaemonReply<Response extends {ok: true}>({
     }
 }
 
-async function singleShot<Response extends {ok: true}>(handshake: Readonly<ClientHandshake>) {
+async function singleShot<Response extends {ok: true}>(
+    handshake: Readonly<ClientHandshake>,
+    socketPath?: string,
+) {
     return await requestDaemonReply<Response>({
-        socket: await connect(),
+        socket: await connect(socketPath),
         handshake,
         timeout: daemonReplyTimeout,
     });
@@ -328,10 +331,13 @@ export async function attachHostedProcess({
     };
 }
 
-export async function shutdownDaemon(): Promise<void> {
-    await singleShot<SimpleResponse>({
-        action: DaemonAction.Shutdown,
-    });
+export async function shutdownDaemon(socketPath?: string): Promise<void> {
+    await singleShot<SimpleResponse>(
+        {
+            action: DaemonAction.Shutdown,
+        },
+        socketPath,
+    );
 }
 
 export type PaneAttachment = Awaited<ReturnType<typeof attachPane>>;

@@ -6,6 +6,7 @@ import {
     type HourCycle,
     OpenAiLogoIcon,
 } from '@agent-storm/core/frontend';
+import {assertWrap} from '@augment-vir/assert';
 import {getOrSetFromMap} from '@augment-vir/common';
 import {createFullDateInUserTimezone} from 'date-vir';
 import {css, html, type HtmlInterpolation, listen, nothing, unsafeCSS} from 'element-vir';
@@ -21,13 +22,25 @@ import {
 import {
     type AuthMethodColor,
     type AuthMethodInfo,
+    type DailyUsage,
     type PlanLimitPoint,
     type PlanLimits,
     UsageProvider,
     usageProviderLabels,
     UsageSpeed,
 } from '../../usage-api.js';
-import {providerColors} from '../../util/usage-chart.js';
+import {
+    findAuthMethodChartColor,
+    formatDays,
+    formatUsd,
+    groupDailyByAuthMethod,
+    providerColors,
+    sumTotals,
+    toAuthMethodDailyValues,
+    UsageMeasure,
+} from '../../util/usage-chart.js';
+import {VirUsageBarChart} from './vir-usage-bar-chart.element.js';
+import {renderCost} from './vir-usage-breakdown.element.js';
 import {VirUsageLineChart} from './vir-usage-line-chart.element.js';
 
 type PlanHistory = ReadonlyArray<Readonly<PlanLimitPoint>>;
@@ -94,6 +107,20 @@ export const usageCardStyles = css`
         font-size: 12px;
         color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
     }
+
+    .total {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+
+        & .cost {
+            font-size: 14px;
+            font-weight: bold;
+            font-variant-numeric: tabular-nums;
+        }
+    }
 `;
 
 /** A card's provider logo and name, in the auth method's color, with `details` under the name. */
@@ -141,12 +168,16 @@ export function renderUsageCardHeader({
 
 /**
  * Each plan's limit windows: how much is used and when it resets. Clicking a plan's card shows or
- * hides its windows' history. Its cards are laid out by the parent's grid.
+ * hides its windows' history. A plan that billed usage beyond its limits over `days` also charts
+ * that cost, on one scale across the plans. Its cards are laid out by the parent's grid.
  */
 export const VirUsagePlanLimits = defineAppElement<{
     planLimits: ReadonlyArray<Readonly<PlanLimits>>;
     /** Names the plans. */
     authMethods: ReadonlyArray<Readonly<AuthMethodInfo>>;
+    daily: ReadonlyArray<Readonly<DailyUsage>>;
+    /** Local days as YYYY-MM-DD, oldest first. */
+    days: ReadonlyArray<string>;
     history: PlanHistory;
     /** Epoch milliseconds the history charts start at. */
     historyStartAt: number;
@@ -196,6 +227,14 @@ export const VirUsagePlanLimits = defineAppElement<{
             }
         }
 
+        .overage {
+            display: flex;
+            flex-direction: column;
+            flex-grow: 1;
+            justify-content: flex-end;
+            gap: 8px;
+        }
+
         .meter {
             height: 6px;
             border-radius: 3px;
@@ -222,6 +261,16 @@ export const VirUsagePlanLimits = defineAppElement<{
             return firstMethodByKey;
         });
         const now = Date.now();
+        const dailyByAuthMethod = groupDailyByAuthMethod(inputs.daily);
+        const overageCosts = toAuthMethodDailyValues({
+            daily: inputs.daily,
+            days: inputs.days,
+            measure: UsageMeasure.RealCost,
+            authMethodKeys: inputs.planLimits.map(({authMethodKey}) => authMethodKey),
+        });
+        const overageAxisMax = overageCosts.reduce((maximum, {values}) => {
+            return values.reduce((seriesMaximum, value) => Math.max(seriesMaximum, value), maximum);
+        }, 0);
         const historyByAuthMethod = inputs.planLimits.some(({authMethodKey}) => {
             return state.expandedKeys.includes(authMethodKey);
         })
@@ -229,8 +278,10 @@ export const VirUsagePlanLimits = defineAppElement<{
                   return Map.groupBy(inputs.history, ({authMethodKey}) => authMethodKey);
               })
             : undefined;
-        return inputs.planLimits.map((limits) => {
+        return inputs.planLimits.map((limits, index) => {
             const authMethod = authMethodsByKey.get(limits.authMethodKey);
+            const name = authMethod?.label || usageProviderLabels[limits.provider];
+            const overageTotals = sumTotals(dailyByAuthMethod.get(limits.authMethodKey) || []);
             const isExpanded = state.expandedKeys.includes(limits.authMethodKey);
             const planHistory = isExpanded
                 ? historyByAuthMethod?.get(limits.authMethodKey)
@@ -261,7 +312,7 @@ export const VirUsagePlanLimits = defineAppElement<{
                     ${renderUsageCardHeader({
                         provider: limits.provider,
                         logoDataUrl: authMethod?.customProviderLogoDataUrl,
-                        name: authMethod?.label || usageProviderLabels[limits.provider],
+                        name,
                         color: authMethod?.color,
                         details: html`
                             ${limits.planName
@@ -327,7 +378,7 @@ export const VirUsagePlanLimits = defineAppElement<{
                                 ${isExpanded
                                     ? html`
                                           <${VirUsageLineChart.assign({
-                                              points: historyByWindow?.get(window.windowId) ?? [],
+                                              points: historyByWindow?.get(window.windowId) || [],
                                               startAt: inputs.historyStartAt,
                                               endAt: now,
                                               color,
@@ -346,6 +397,38 @@ export const VirUsagePlanLimits = defineAppElement<{
                             </div>
                         `;
                     })}
+                    ${overageTotals.realCostUsd > 0
+                        ? html`
+                              <div class="overage">
+                                  <div class="total">
+                                      <span>Beyond the plan, last ${inputs.days.length} days</span>
+                                      <span class="cost">
+                                          ${renderCost(overageTotals, UsageMeasure.RealCost)}
+                                      </span>
+                                  </div>
+                                  <${VirUsageBarChart.assign({
+                                      columnLabels: formatDays(inputs.days),
+                                      series: [
+                                          {
+                                              label: name,
+                                              color: authMethod
+                                                  ? findAuthMethodChartColor({
+                                                        authMethod,
+                                                        authMethods: inputs.authMethods,
+                                                        isDark: inputs.isDark,
+                                                    })
+                                                  : color,
+                                              values: assertWrap.isDefined(overageCosts[index])
+                                                  .values,
+                                          },
+                                      ],
+                                      formatValue: formatUsd,
+                                      plotHeight: 80,
+                                      valueAxisMax: overageAxisMax,
+                                  })}></${VirUsageBarChart}>
+                              </div>
+                          `
+                        : nothing}
                 </section>
             `;
         });

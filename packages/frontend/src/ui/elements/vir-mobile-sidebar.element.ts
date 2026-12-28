@@ -1,8 +1,10 @@
 import {type AppContext, defineAppElement} from '@agent-storm/core/frontend';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
+import {filterMap} from '@augment-vir/common';
+import {queryThroughShadow} from '@augment-vir/web';
 import {colorCss} from '@electrovir/color';
 import {type AnyDuration} from 'date-vir';
-import {css, html, listen, nothing, onDomCreated} from 'element-vir';
+import {css, html, listen, nothing, onDomCreated, repeat} from 'element-vir';
 import {themeDefaultKey} from 'theme-vir';
 import {
     createSizedIcon,
@@ -27,6 +29,7 @@ const slideDuration = {
     milliseconds: 250,
 } as const satisfies AnyDuration;
 const closedTransform = 'translateX(-100%)';
+const closeTimersByDrawer = new WeakMap<HTMLDialogElement, ReturnType<typeof setTimeout>>();
 /** Paired with `ViraSize.Large` so the tap target lands near Apple's recommended 44px. */
 const closeIcon = createSizedIcon(LucideXIcon, 24);
 const settingsIcon = createSizedIcon(LucideSettingsIcon, 24);
@@ -35,21 +38,39 @@ function findPanel(dialog: Readonly<HTMLDialogElement>) {
     return assertWrap.instanceOf(dialog.firstElementChild, HTMLElement);
 }
 
+function cancelDrawerClose(dialog: Readonly<HTMLDialogElement>) {
+    const timer = closeTimersByDrawer.get(dialog);
+    if (timer != undefined) {
+        clearTimeout(timer);
+        closeTimersByDrawer.delete(dialog);
+    }
+}
+
 /** Pins the drawer with `visibleWidth` pixels on screen, following a finger instead of animating. */
 function holdDrawer({
     dialog,
     visibleWidth,
 }: Readonly<{dialog: HTMLDialogElement; visibleWidth: number}>) {
+    cancelDrawerClose(dialog);
     const panel = findPanel(dialog);
     panel.style.transition = 'none';
     panel.style.transform = `translateX(calc(${visibleWidth}px - 100%))`;
     if (!dialog.open) {
         dialog.showModal();
+        const sidebar = panel.querySelector('.sidebar:not([data-hidden])');
+        if (sidebar) {
+            queryThroughShadow(sidebar, '[aria-current="page"]')?.scrollIntoView({
+                block: 'center',
+            });
+        }
     }
 }
 
 /** Slides the drawer fully open or closed from wherever it sits now. */
 function slideDrawer({dialog, isOpen}: Readonly<{dialog: HTMLDialogElement; isOpen: boolean}>) {
+    if (!isOpen && (!dialog.open || closeTimersByDrawer.has(dialog))) {
+        return;
+    }
     const panel = findPanel(dialog);
     if (isOpen && !dialog.open) {
         holdDrawer({
@@ -58,25 +79,29 @@ function slideDrawer({dialog, isOpen}: Readonly<{dialog: HTMLDialogElement; isOp
         });
         /** Forces a layout so the drawer slides in from off screen instead of appearing in place. */
         panel.getBoundingClientRect();
+    } else if (isOpen) {
+        cancelDrawerClose(dialog);
     }
     panel.style.transition = '';
     panel.style.transform = isOpen ? '' : closedTransform;
     if (!isOpen) {
-        setTimeout(() => {
-            /** A tap or swipe may have pulled it back out mid-slide. */
-            if (panel.style.transform === closedTransform) {
+        closeTimersByDrawer.set(
+            dialog,
+            setTimeout(() => {
+                closeTimersByDrawer.delete(dialog);
                 dialog.close();
-            }
-        }, slideDuration.milliseconds);
+            }, slideDuration.milliseconds),
+        );
     }
 }
 
 /**
  * Mobile's stand-in for the docked tab strip and sidebar: a hamburger button that opens them in a
  * full-screen drawer, beside a gear button that opens Settings. The drawer also follows a swipe in
- * from the screen's left edge, and a leftward swipe closes it. Picking a folder or pull request, or
- * opening Settings, closes the drawer. While the route selects nothing in an activity with a
- * sidebar, the drawer's contents fill the screen in place of the stage, with no way to close them.
+ * from the screen's left edge, and a leftward swipe closes it. Opening it scrolls the sidebar to
+ * its `aria-current="page"` row. Picking a folder or pull request, or opening Settings, closes the
+ * drawer. While the route selects nothing in an activity with a sidebar, the drawer's contents fill
+ * the screen in place of the stage, with no way to close them.
  */
 export const VirMobileSidebar = defineAppElement<{
     context: AppContext;
@@ -91,7 +116,7 @@ export const VirMobileSidebar = defineAppElement<{
             dialogElement: undefined as HTMLDialogElement | undefined,
             removeSwipeListeners: undefined as (() => void) | undefined,
             /** Activities shown so far, so each sidebar only loads once it's needed. */
-            shownActivityIds: [] as ReadonlyArray<string>,
+            shownActivityIds: new Set<string>(),
         };
     },
     cleanup({state}) {
@@ -122,15 +147,20 @@ export const VirMobileSidebar = defineAppElement<{
             margin: 0;
             padding: 0;
             border: none;
+            display: flex;
             overflow: hidden;
             background: transparent;
             color: inherit;
             /* Safari focuses the dialog itself when it opens. */
             outline: none;
 
-            &[open],
-            &[data-inline] {
-                display: flex;
+            /*
+             * Hidden rather than the browser's default display: none, which collapses every
+             * ViraCollapsibleWrapper to zero height until it re-measures after opening, too late to
+             * scroll to the current row.
+             */
+            &:not([open], [data-inline]) {
+                visibility: hidden;
             }
 
             /* Closing the drawer leaves its off-screen transform inline on the panel. */
@@ -198,12 +228,9 @@ export const VirMobileSidebar = defineAppElement<{
     `,
     render({inputs, state, updateState}) {
         const activityId = inputs.activityId;
-        if (!state.shownActivityIds.includes(activityId)) {
+        if (!state.shownActivityIds.has(activityId)) {
             updateState({
-                shownActivityIds: [
-                    ...state.shownActivityIds,
-                    activityId,
-                ],
+                shownActivityIds: new Set(state.shownActivityIds).add(activityId),
             });
         }
         const currentActivity = findActivityById(inputs.context.activities, activityId);
@@ -336,39 +363,51 @@ export const VirMobileSidebar = defineAppElement<{
                         activityId,
                         isHorizontal: true,
                     })}></${VirMainTabs}>
-                    ${context.activities.map((activity) => {
-                        const isCurrent = activity.id === activityId;
-                        if (
-                            !activity.sidebar ||
-                            !(isCurrent || state.shownActivityIds.includes(activity.id))
-                        ) {
-                            return nothing;
-                        }
-                        return html`
-                            <div class="sidebar" ?data-hidden=${!isCurrent}>
-                                ${activity.sidebar.render({
-                                    context,
-                                    state: context.activityStates[activity.id],
-                                    route: {
-                                        subPaths: isCurrent ? inputs.subPaths : [],
-                                        navigate(subPaths, options) {
-                                            context.navigate(
-                                                [
-                                                    activity.id,
-                                                    ...subPaths,
-                                                ],
-                                                options,
-                                            );
+                    ${repeat(
+                        filterMap(
+                            context.activities,
+                            (activity) => {
+                                const isCurrent = activity.id === activityId;
+                                const sidebar = activity.sidebar;
+                                return sidebar &&
+                                    (isCurrent || state.shownActivityIds.has(activity.id))
+                                    ? {
+                                          activity,
+                                          isCurrent,
+                                          sidebar,
+                                      }
+                                    : undefined;
+                            },
+                            check.isDefined,
+                        ),
+                        ({activity}) => activity,
+                        ({activity, isCurrent, sidebar}) => {
+                            return html`
+                                <div class="sidebar" ?data-hidden=${!isCurrent}>
+                                    ${sidebar.render({
+                                        context,
+                                        state: context.activityStates[activity.id],
+                                        route: {
+                                            subPaths: isCurrent ? inputs.subPaths : [],
+                                            navigate(subPaths, options) {
+                                                context.navigate(
+                                                    [
+                                                        activity.id,
+                                                        ...subPaths,
+                                                    ],
+                                                    options,
+                                                );
+                                            },
                                         },
-                                    },
-                                })}
-                                ${renderUpdateBanner({
-                                    screenSize: context.screenSize,
-                                    updateStatus: context.folderData.value.live?.updateStatus,
-                                })}
-                            </div>
-                        `;
-                    })}
+                                    })}
+                                    ${renderUpdateBanner({
+                                        screenSize: context.screenSize,
+                                        updateStatus: context.folderData.value.live?.updateStatus,
+                                    })}
+                                </div>
+                            `;
+                        },
+                    )}
                 </div>
             </dialog>
         `;

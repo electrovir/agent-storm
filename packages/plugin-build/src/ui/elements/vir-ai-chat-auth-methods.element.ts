@@ -23,12 +23,9 @@ import {
     type CustomProvider,
     type CustomProviderSummary,
 } from '../../build-api.js';
+import {listenToAuthMethods, listenToCustomProviders} from '../../util/build-client.js';
 import {
-    buildClient,
-    listenToAuthMethods,
-    listenToCustomProviders,
-} from '../../util/build-client.js';
-import {
+    confirmAuthMethodDelete,
     getAuthMethodColor,
     standaloneAuthMethodKinds,
     VirAiChatAuthMethodForm,
@@ -136,20 +133,11 @@ export const VirAiChatAuthMethods = defineAppElement()({
         }
 
         async function deleteAuthMethod(authMethod: Readonly<AuthMethod>) {
-            if (
-                !globalThis.confirm(
-                    `Delete '${authMethod.name}'? Threads and defaults that use it fall back to the next default.`,
-                )
-            ) {
-                return;
-            }
             updateState({
                 error: undefined,
             });
             try {
-                await buildClient.call('deleteAuthMethod', {
-                    id: authMethod.id,
-                });
+                await confirmAuthMethodDelete(authMethod);
             } catch (error) {
                 updateState({
                     error: extractErrorMessage(error),
@@ -159,7 +147,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
 
         const errorMessage = state.error || state.loadError;
         return html`
-            <span class="card-title">Auth methods</span>
+            <span class="card-title">Saved sign-in methods</span>
             <div class="card">
                 ${(state.authMethods || []).map((authMethod) => {
                     const kind = authMethodKinds[authMethod.kind];
@@ -251,7 +239,7 @@ export const VirAiChatAuthMethods = defineAppElement()({
                     : isAdmin
                       ? html`
                             <${VirSettingsRow.assign({
-                                rowTitle: 'Add an auth method',
+                                rowTitle: 'Add a sign-in method',
                                 description:
                                     'An API key or plan login that threads, folders, or the defaults above can log in with.',
                             })}>

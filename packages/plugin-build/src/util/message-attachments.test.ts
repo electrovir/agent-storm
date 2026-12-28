@@ -1,6 +1,10 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {splitMessageAttachments, toMessageAttachment} from './message-attachments.js';
+import {
+    splitMessageAttachments,
+    splitQuestionAnswerAttachments,
+    toMessageAttachment,
+} from './message-attachments.js';
 
 const uploadsDir = '/var/folders/xy/T/agent-storm-plugins/build';
 
@@ -62,6 +66,18 @@ describe(splitMessageAttachments.name, () => {
         });
     });
 
+    it('keeps an upload path after a tab in the text when peeling off later attachments', () => {
+        const upload = `${uploadsDir}/1763500000000-a12345678901234567890123-a.png`;
+        const text = `keep\t${upload}`;
+
+        assert.deepEquals(splitMessageAttachments(`${text} ${upload}`), {
+            text,
+            attachments: [
+                toMessageAttachment(upload),
+            ],
+        });
+    });
+
     it('keeps the line breaks and upload paths inside the message text', () => {
         const upload = `${uploadsDir}/1763500000000-a12345678901234567890123-a.png`;
         const text = `\n${upload}\n\nKeep this line.\n`;
@@ -93,5 +109,45 @@ describe(splitMessageAttachments.name, () => {
                 },
             ],
         );
+    });
+});
+
+describe(splitQuestionAnswerAttachments.name, () => {
+    const image = `${uploadsDir}/1763500000000-a12345678901234567890123-a.png`;
+    const paste = `${uploadsDir}/1763500000001-b12345678901234567890123-pasted-text.txt`;
+
+    it('collects uploads between answers and preserves the other lines', () => {
+        const inlinePath = `See ${image} for the original.`;
+        const checkoutPath = '/repos/app/src/index.ts';
+        assert.deepEquals(
+            splitQuestionAnswerAttachments(
+                [
+                    image,
+                    '',
+                    inlinePath,
+                    paste,
+                    checkoutPath,
+                    image,
+                ].join('\n'),
+            ),
+            {
+                text: `\n${inlinePath}\n${checkoutPath}`,
+                attachments: [
+                    image,
+                    paste,
+                    image,
+                ].map(toMessageAttachment),
+            },
+        );
+    });
+
+    it('leaves no text for an answer containing only uploads', () => {
+        assert.deepEquals(splitQuestionAnswerAttachments(`${image}\n${paste}`), {
+            text: '',
+            attachments: [
+                image,
+                paste,
+            ].map(toMessageAttachment),
+        });
     });
 });

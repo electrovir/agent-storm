@@ -1,24 +1,32 @@
 // cspell:words unarchived unarchiving
 import {
+    allowedThreadOrigins,
+    getMemberAccess,
+    isInAudience,
     isOwnedByUser,
     sidebarThreadOrigins,
+    toOwnerAudience,
+    type PluginCallRequest,
     type PluginThread,
     type PluginThreadsTarget,
     type PublicUser,
 } from '@agent-storm/common';
 import {type PluginServerContext} from '@agent-storm/core/server';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     awaitedBlockingMap,
     awaitedForEach,
     chunkArray,
+    filterMap,
     getObjectTypedKeys,
     getOrSetFromMap,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
     selectFrom,
+    type MaybePromise,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {convertDuration, getNowInIsoString} from 'date-vir';
 import {assertValidShape, assertWrapValidShape, defineShape, pickShape} from 'object-shape-tester';
@@ -112,6 +120,12 @@ const shellCommandRowsShape = defineShape([
     }),
 ]);
 
+const threadAudienceSelect = {
+    ownerUserId: true,
+    repoPath: true,
+    origin: true,
+} satisfies Prisma.ThreadSelect;
+
 const threadAuthSelect = {
     provider: true,
     origin: true,
@@ -181,6 +195,13 @@ const userMessageFilter = {
     kind: ThreadItemKind.UserMessage,
 } satisfies Prisma.ThreadItemWhereInput;
 
+const pageBoundaryRowsShape = defineShape([
+    {
+        order: threadItemShape.default.order,
+        hasEarlierItems: 0n,
+    },
+]);
+
 const threadSelect = {
     ...threadFieldsSelect,
     items: {
@@ -202,9 +223,11 @@ const threadSelect = {
     },
 } satisfies Prisma.ThreadSelect;
 
-const readThreadSelect = omitObjectKeys(threadFieldsSelect, [
+const readThreadSelect = omitObjectKeys(threadSelect, [
     'requests',
 ]);
+
+type ThreadPageRequest = PluginCallRequest<typeof buildApi, 'readThreadItems'>;
 
 const itemSelect = {
     id: true,
@@ -231,6 +254,14 @@ const requestSelect = {
     questions: true,
 } satisfies Prisma.ApprovalRequestSelect;
 
+const pendingRequestSelection = {
+    where: notificationThreadSelect.requests.where,
+    orderBy: {
+        createdAt: 'asc',
+    },
+    select: requestSelect,
+} satisfies Prisma.Thread$requestsArgs;
+
 const storedQuestionsShape = defineShape([
     userQuestionShape,
 ]);
@@ -244,9 +275,9 @@ function toThreadNotificationState({
     origin,
     requests,
 }: Readonly<
-    Pick<
+    SelectFrom<
         Prisma.ThreadGetPayload<{select: typeof notificationThreadSelect}>,
-        'status' | 'origin' | 'requests'
+        {status: true; origin: true; requests: true}
     >
 >) {
     return {
@@ -301,7 +332,7 @@ function toThreadWithMessageStats({
             requests,
         }),
         userMessageCount,
-        lastUserMessageAt: (lastUserMessageAt ?? createdAt).getTime(),
+        lastUserMessageAt: (lastUserMessageAt || createdAt).getTime(),
         createdAt: createdAt.getTime(),
         updatedAt: updatedAt.getTime(),
         archivedAt: deactivatedAt?.getTime(),
@@ -403,7 +434,10 @@ export function toApprovalRequest({
 
 /** An item to create, or to replace when one with the same `providerItemId` exists. */
 export type ItemUpdate = Readonly<
-    Pick<ThreadItem, 'threadId' | 'turnId' | 'kind' | 'status' | 'title' | 'text'> &
+    SelectFrom<
+        ThreadItem,
+        {threadId: true; turnId: true; kind: true; status: true; title: true; text: true}
+    > &
         PartialWithUndefined<{
             /** The provider's own id for the item, which later updates to it reuse. */
             providerItemId: string;
@@ -420,24 +454,36 @@ export function createThreadStore({
     prismaClient,
     emit,
     findRequestUser,
+    onThreadOpened,
 }: Readonly<{
     prismaClient: PrismaClient;
+    onThreadOpened?: ((thread: Readonly<Thread>) => MaybePromise<void>) | undefined;
     emit: PluginServerContext<typeof buildApi>['emit'];
     /**
      * The account whose request is being handled, which only sees its own threads. Undefined for
      * the server's own work, which sees every thread.
      */
-    findRequestUser: () => Readonly<Pick<PublicUser, 'id' | 'role'>> | undefined;
+    findRequestUser: () =>
+        | Readonly<SelectFrom<PublicUser, {id: true; role: true; access: true}>>
+        | undefined;
 }>) {
     const otherAccountMessage = 'That thread belongs to another account.';
 
-    function isVisibleToRequestUser({ownerUserId}: Readonly<Pick<Thread, 'ownerUserId'>>) {
+    function isVisibleToRequestUser({
+        ownerUserId,
+        repoPath,
+        origin,
+    }: Readonly<Prisma.ThreadGetPayload<{select: typeof threadAudienceSelect}>>) {
         const user = findRequestUser();
         return (
             !user ||
-            isOwnedByUser({
-                ownerUserId: ownerUserId || undefined,
+            isInAudience({
                 user,
+                audience: toOwnerAudience({
+                    ownerUserId,
+                    repoPath,
+                    origin,
+                }),
             })
         );
     }
@@ -448,10 +494,22 @@ export function createThreadStore({
             return {};
         }
         /**
-         * Mirrors `isOwnedByUser`: an empty owner counts as ownerless, which only admins own, so an
-         * empty owner is never matched as a user's own and is added for admins below.
+         * Mirrors `isInAudience` (owner, allowed origins, and member folders). An empty owner
+         * counts as ownerless, which only admins own, so an empty owner is never matched as a
+         * user's own and is added for admins below.
          */
+        const access = getMemberAccess(user);
         const owned = {
+            ...(access
+                ? {
+                      origin: {
+                          in: allowedThreadOrigins(access),
+                      },
+                      repoPath: {
+                          in: access.folders,
+                      },
+                  }
+                : {}),
             ownerUserId: {
                 equals: user.id,
                 not: '',
@@ -472,10 +530,18 @@ export function createThreadStore({
                       },
                   ],
               }
-            : owned;
+            : {
+                  /**
+                   * Nested so the member's origin and folder restrictions are not overwritten when
+                   * a caller spreads this filter beside its own `origin` or `repoPath` keys.
+                   */
+                  OR: [owned],
+              };
     }
 
-    async function createThreadSummaryMapper(rows: ReadonlyArray<Readonly<Pick<Thread, 'id'>>>) {
+    async function createThreadSummaryMapper(
+        rows: ReadonlyArray<Readonly<SelectFrom<Thread, {id: true}>>>,
+    ) {
         const messageStats = await Promise.all(
             chunkArray(
                 rows.map(({id}) => id),
@@ -516,30 +582,23 @@ export function createThreadStore({
             return toThreadWithMessageStats({
                 ...row,
                 userMessageCount: stats?._count._all ?? 0,
-                lastUserMessageAt: stats?._max.createdAt ?? undefined,
+                lastUserMessageAt: stats?._max.createdAt || undefined,
             });
         };
     }
 
     /**
-     * The text streamed so far into each in-progress item, by `threadId` and provider item id. The
+     * Provider deltas name provider item IDs, while timeline reads use the saved item IDs. The
      * database only gets an item's text once the provider sends the whole item.
      */
-    const streamingItems = new Map<string, Map<string, {itemId: string; text: string}>>();
+    const streamingItems = new Map<
+        Thread['id'],
+        Readonly<{
+            itemIdsByProviderId: Map<string, ThreadItem['id']>;
+            textsByItemId: Map<ThreadItem['id'], ThreadItem['text']>;
+        }>
+    >();
     const itemWriteQueues = new Map<Thread['id'], PromiseQueue>();
-
-    function readStreamedTexts(threadId: Thread['id']) {
-        const threadItems = streamingItems.get(threadId);
-        if (!threadItems) {
-            return undefined;
-        }
-        /** Built per read of a streaming thread, without an intermediate entries array. */
-        const textsByItemId = new Map<ThreadItem['id'], ThreadItem['text']>();
-        threadItems.forEach(({itemId, text}) => {
-            textsByItemId.set(itemId, text);
-        });
-        return textsByItemId;
-    }
 
     async function findThread(threadId: string) {
         return toThread(
@@ -581,9 +640,7 @@ export function createThreadStore({
             where: {
                 id: threadId,
             },
-            select: {
-                ownerUserId: true,
-            },
+            select: threadAudienceSelect,
         });
         if (thread && !isVisibleToRequestUser(thread)) {
             throw new Error(otherAccountMessage);
@@ -593,25 +650,27 @@ export function createThreadStore({
     async function updateThread(
         threadId: string,
         data: Readonly<
-            Pick<
+            SelectFrom<
                 Prisma.ThreadUpdateInput,
-                | 'repoPath'
-                | 'cwd'
-                | 'worktreeBranch'
-                | 'provider'
-                | 'model'
-                | 'speedTier'
-                | 'isUltracodeEnabled'
-                | 'customProviderId'
-                | 'effort'
-                | 'runtimeMode'
-                | 'title'
-                | 'hasCustomTitle'
-                | 'status'
-                | 'backgroundTaskCount'
-                | 'providerSessionId'
-                | 'authMethodId'
-                | 'updatedAt'
+                {
+                    repoPath: true;
+                    cwd: true;
+                    worktreeBranch: true;
+                    provider: true;
+                    model: true;
+                    speedTier: true;
+                    isUltracodeEnabled: true;
+                    customProviderId: true;
+                    effort: true;
+                    runtimeMode: true;
+                    title: true;
+                    hasCustomTitle: true;
+                    status: true;
+                    backgroundTaskCount: true;
+                    providerSessionId: true;
+                    authMethodId: true;
+                    updatedAt: true;
+                }
             >
         >,
     ) {
@@ -624,6 +683,9 @@ export function createThreadStore({
                 select: threadSelect,
             }),
         );
+        if (data.repoPath && thread.archivedAt == undefined) {
+            await onThreadOpened?.(thread);
+        }
         emit('threadChanged', thread);
         return thread;
     }
@@ -663,16 +725,106 @@ export function createThreadStore({
     async function listPendingRequests(threadId: string) {
         return (
             await prismaClient.approvalRequest.findMany({
+                ...pendingRequestSelection,
                 where: {
+                    ...pendingRequestSelection.where,
                     threadId,
-                    resolvedAt: null,
                 },
-                orderBy: {
-                    createdAt: 'asc',
-                },
-                select: requestSelect,
             })
         ).map(toApprovalRequest);
+    }
+
+    /**
+     * With `itemLimit`, reads only the latest items before `beforeOrder`: at least `itemLimit` of
+     * them, back to the user message that starts their turn.
+     */
+    async function readThreadPage<
+        ThreadRow extends Prisma.ThreadGetPayload<{select: typeof threadAudienceSelect}>,
+    >({
+        threadId,
+        itemLimit,
+        beforeOrder,
+        threadRead,
+    }: Readonly<ThreadPageRequest & {threadRead: PromiseLike<ThreadRow>}>) {
+        const beforeFilter =
+            beforeOrder == undefined
+                ? {}
+                : {
+                      lt: Math.trunc(beforeOrder),
+                  };
+        async function findPageBoundary(limit: number) {
+            const offset = Math.trunc(limit - 1);
+            if (offset < 0) {
+                throw new Error('The thread page item limit cannot be negative.');
+            }
+            const rows = await prismaClient.$queryRaw`
+                SELECT "pageStart"."order", EXISTS (
+                    SELECT 1 FROM "ThreadItem"
+                    WHERE "threadId" = "pageStart"."threadId"
+                      AND "order" < "pageStart"."order"
+                ) AS "hasEarlierItems"
+                FROM "ThreadItem" AS "pageStart"
+                WHERE "pageStart"."threadId" = ${threadId}
+                  AND "pageStart"."kind" = ${userMessageFilter.kind}
+                  AND "pageStart"."order" <= (
+                      SELECT "order"
+                      FROM "ThreadItem"
+                      WHERE "threadId" = ${threadId}
+                      ${
+                          beforeFilter.lt == undefined
+                              ? Prisma.empty
+                              : Prisma.sql`AND "order" < ${beforeFilter.lt}`
+                      }
+                      ORDER BY "order" DESC
+                      LIMIT 1 OFFSET ${offset}
+                  )
+                ORDER BY "pageStart"."order" DESC
+                LIMIT 1
+            `;
+            assertValidShape(rows, pageBoundaryRowsShape);
+            return rows[0];
+        }
+        const [
+            threadRow,
+            pageBoundary,
+        ] = await Promise.all([
+            threadRead,
+            itemLimit ? findPageBoundary(itemLimit) : undefined,
+        ]);
+        if (!isVisibleToRequestUser(threadRow)) {
+            throw new Error(otherAccountMessage);
+        }
+        const itemRows = await prismaClient.threadItem.findMany({
+            where: {
+                threadId,
+                order: pageBoundary
+                    ? {
+                          ...beforeFilter,
+                          gte: pageBoundary.order,
+                      }
+                    : beforeFilter,
+            },
+            orderBy: {
+                order: 'asc',
+            },
+            select: itemSelect,
+        });
+        const streamedTexts = streamingItems.get(threadId)?.textsByItemId;
+        return {
+            threadRow,
+            items: itemRows.map((row) => {
+                const text = streamedTexts?.get(row.id);
+                return toThreadItem(
+                    text == undefined
+                        ? row
+                        : {
+                              ...row,
+                              text,
+                          },
+                );
+            }),
+            hasEarlierItems: !!pageBoundary?.hasEarlierItems,
+        };
     }
 
     async function findNextOrder(threadId: string) {
@@ -724,7 +876,6 @@ export function createThreadStore({
             const {updatedAt} = await prismaClient.thread.findUniqueOrThrow({
                 where: {
                     id: threadId,
-                    deactivatedAt: null,
                 },
                 select: {
                     updatedAt: true,
@@ -736,12 +887,22 @@ export function createThreadStore({
         assertThreadVisible,
         updateThread,
         /**
-         * The newest thread of `origin` in each of `folders` that isn't archived, in their order.
-         * An open request takes precedence over the stored status, which `ask_user` leaves alone.
+         * The newest non-archived thread for each requested folder or origin, in request order. An
+         * open request takes precedence over the stored status, which `ask_user` leaves alone.
          */
-        async findNewestThreads({folders, origin}: PluginThreadsTarget) {
-            const distinctFolders = removeDuplicates(folders);
-            if (!distinctFolders.length) {
+        async findNewestThreads({folders, origin, cwd, origins}: PluginThreadsTarget) {
+            const {values, groupColumn, filter} = folders
+                ? {
+                      values: folders,
+                      groupColumn: Prisma.sql`"cwd"`,
+                      filter: Prisma.sql`"origin" = ${origin}`,
+                  }
+                : {
+                      values: origins,
+                      groupColumn: Prisma.sql`"origin"`,
+                      filter: Prisma.sql`"cwd" = ${cwd}`,
+                  };
+            if (!values.length) {
                 return [];
             }
             /** SQLite selects the bare `id` from a row matching the group's `MAX(createdAt)`. */
@@ -750,11 +911,11 @@ export function createThreadStore({
                     SELECT "id", MAX("createdAt")
                     FROM "Thread"
                     WHERE "deactivatedAt" IS NULL
-                        AND "origin" = ${origin}
-                        AND "cwd" IN (
-                            SELECT "value" FROM json_each(${JSON.stringify(distinctFolders)})
+                        AND ${filter}
+                        AND ${groupColumn} IN (
+                            SELECT "value" FROM json_each(${JSON.stringify(removeDuplicates(values))})
                         )
-                    GROUP BY "cwd"
+                    GROUP BY ${groupColumn}
                 )
                 SELECT "Thread"."id", "Thread"."cwd",
                     CASE WHEN EXISTS (
@@ -768,11 +929,11 @@ export function createThreadStore({
             `;
             assertValidShape(rows, pluginThreadRowsShape);
             /** Filled in place to skip an intermediate entries array per call. */
-            const newestByFolder = new Map<string, PluginThread>();
+            const newestByTarget = new Map<string, PluginThread>();
             rows.forEach(({cwd, ...thread}) => {
-                newestByFolder.set(cwd, thread);
+                newestByTarget.set(folders ? cwd : thread.origin, thread);
             });
-            return folders.map((cwd) => newestByFolder.get(cwd));
+            return values.map((value) => newestByTarget.get(value));
         },
         /** Each visible sidebar checkout once, ordered by its latest thread update. */
         async listRecentSidebarThreadFolders(limit: number) {
@@ -820,6 +981,23 @@ export function createThreadStore({
             assertValidShape(rows, sidebarThreadFolderRowsShape);
             return new Set(rows.map(({cwd}) => cwd));
         },
+        async listActiveRepoThreads(repoPath?: string) {
+            return await prismaClient.thread.findMany({
+                where: {
+                    deactivatedAt: null,
+                    ...(repoPath == undefined
+                        ? {}
+                        : {
+                              repoPath,
+                          }),
+                    ...getThreadVisibilityFilter(),
+                },
+                select: {
+                    id: true,
+                    ...threadAudienceSelect,
+                },
+            });
+        },
         async listActiveThreadGroups(this: void) {
             const rows = await prismaClient.thread.findMany({
                 where: {
@@ -852,20 +1030,24 @@ export function createThreadStore({
                 select: notificationThreadSelect,
             });
             const groups = groupActiveThreads(rows);
-            return [
-                ...groups.threads,
-                ...groups.sideChats,
-                ...groups.paneThreads,
-            ].map((row) => {
-                return {
-                    ...omitObjectKeys(row, [
-                        'requests',
-                        'status',
-                        'origin',
-                    ]),
-                    ...toThreadNotificationState(row),
-                } satisfies NotifierThread;
-            });
+            const threads: NotifierThread[] = [];
+            for (const group of [
+                groups.threads,
+                groups.sideChats,
+                groups.paneThreads,
+            ]) {
+                for (const row of group) {
+                    threads.push({
+                        ...omitObjectKeys(row, [
+                            'requests',
+                            'status',
+                            'origin',
+                        ]),
+                        ...toThreadNotificationState(row),
+                    });
+                }
+            }
+            return threads;
         },
         async listThreadsForDeletedFolderCheck() {
             const groups = groupActiveThreads(
@@ -903,30 +1085,34 @@ export function createThreadStore({
         },
         async createThread(
             data: Readonly<
-                Pick<
+                SelectFrom<
                     Thread,
-                    | 'id'
-                    | 'repoPath'
-                    | 'provider'
-                    | 'model'
-                    | 'effort'
-                    | 'speedTier'
-                    | 'runtimeMode'
-                    | 'title'
+                    {
+                        id: true;
+                        repoPath: true;
+                        provider: true;
+                        model: true;
+                        effort: true;
+                        speedTier: true;
+                        runtimeMode: true;
+                        title: true;
+                    }
                 > &
                     PartialWithUndefined<
-                        Pick<
+                        SelectFrom<
                             Thread,
-                            | 'cwd'
-                            | 'worktreeBranch'
-                            | 'origin'
-                            | 'prUrl'
-                            | 'parentThreadId'
-                            | 'isPriority'
-                            | 'authMethodId'
-                            | 'ownerUserId'
-                            | 'isUltracodeEnabled'
-                            | 'customProviderId'
+                            {
+                                cwd: true;
+                                worktreeBranch: true;
+                                origin: true;
+                                prUrl: true;
+                                parentThreadId: true;
+                                isPriority: true;
+                                authMethodId: true;
+                                ownerUserId: true;
+                                isUltracodeEnabled: true;
+                                customProviderId: true;
+                            }
                         > & {
                             hasCustomTitle: boolean;
                             pluginLaunch: PluginLaunch;
@@ -940,7 +1126,7 @@ export function createThreadStore({
                 await prismaClient.thread.create({
                     data: {
                         ...data,
-                        effort: data.effort ?? null,
+                        effort: data.effort || null,
                         speedTier: data.speedTier || null,
                         isUltracodeEnabled: !!data.isUltracodeEnabled,
                         customProviderId: data.customProviderId || null,
@@ -962,6 +1148,7 @@ export function createThreadStore({
                     select: threadSelect,
                 }),
             );
+            await onThreadOpened?.(thread);
             emit('threadChanged', thread);
             return thread;
         },
@@ -1122,6 +1309,7 @@ export function createThreadStore({
                 },
                 select: {
                     ...threadAuthSelect,
+                    processAuthKey: true,
                     cwd: true,
                     prUrl: true,
                     title: true,
@@ -1162,7 +1350,7 @@ export function createThreadStore({
                 },
             });
             return {
-                cwd,
+                folder: cwd,
                 provider: assertWrap.isEnumValue(provider, AiProvider),
             };
         },
@@ -1287,26 +1475,18 @@ export function createThreadStore({
                 };
             });
         },
-        /** Every thread's owner, archived threads included, by thread id. */
+        /** Every thread's owner, archived threads included. */
         async listThreadOwners() {
-            const rows = await prismaClient.thread.findMany({
+            return await prismaClient.thread.findMany({
                 select: {
                     id: true,
-                    ownerUserId: true,
+                    ...threadAudienceSelect,
                 },
             });
-            return new Map(
-                rows.map(({id, ownerUserId}) => {
-                    return [
-                        id,
-                        ownerUserId || undefined,
-                    ];
-                }),
-            );
         },
         async listArchivedThreads({
             searchQuery,
-            repoPath,
+            folder,
             afterThreadId,
         }: Readonly<(typeof buildApi.calls.listArchivedThreads.requestShape)['runtimeType']>) {
             const pageSize = 50;
@@ -1319,12 +1499,12 @@ export function createThreadStore({
                     origin: {
                         in: sidebarThreadOrigins,
                     },
-                    ...(repoPath
+                    ...getThreadVisibilityFilter(),
+                    ...(folder
                         ? {
-                              repoPath,
+                              repoPath: folder,
                           }
                         : {}),
-                    ...getThreadVisibilityFilter(),
                     /** SQLite's `LIKE`, which `contains` becomes, ignores ASCII case. */
                     AND: searchTerms.map((term) => {
                         return {
@@ -1444,6 +1624,7 @@ export function createThreadStore({
                     select: threadSelect,
                 }),
             );
+            await onThreadOpened?.(thread);
             emit('threadChanged', thread);
             return thread;
         },
@@ -1461,67 +1642,54 @@ export function createThreadStore({
                 threadId,
             });
         },
-        async readThread(threadId: string) {
+        async readThread(
+            threadId: string,
+            page: Readonly<Omit<ThreadPageRequest, 'threadId'>> = {},
+        ) {
             const [
-                threadRow,
-                itemRows,
+                {threadRow, items, hasEarlierItems},
                 requests,
             ] = await Promise.all([
-                /** Archived threads included, since the user can open one without unarchiving it. */
-                prismaClient.thread.findUniqueOrThrow({
-                    where: {
-                        id: threadId,
-                    },
-                    select: readThreadSelect,
-                }),
-                prismaClient.threadItem.findMany({
-                    where: {
-                        threadId,
-                    },
-                    orderBy: {
-                        order: 'asc',
-                    },
-                    select: itemSelect,
+                readThreadPage({
+                    ...page,
+                    threadId,
+                    /**
+                     * Archived threads included, since the user can open one without unarchiving
+                     * it.
+                     */
+                    threadRead: prismaClient.thread.findUniqueOrThrow({
+                        where: {
+                            id: threadId,
+                        },
+                        select: readThreadSelect,
+                    }),
                 }),
                 listPendingRequests(threadId),
             ]);
-            if (!isVisibleToRequestUser(threadRow)) {
-                throw new Error(otherAccountMessage);
-            }
-            const streamedTexts = readStreamedTexts(threadId);
-            /**
-             * One pass over a long thread's items counts messages while converting them, with no
-             * stats object per message.
-             */
-            let userMessageCount = 0;
-            let lastUserMessageAt: ThreadMessageStats['lastUserMessageAt'];
-            const items = itemRows.map((row) => {
-                if (row.kind === userMessageFilter.kind) {
-                    userMessageCount++;
-                    lastUserMessageAt =
-                        lastUserMessageAt && lastUserMessageAt > row.createdAt
-                            ? lastUserMessageAt
-                            : row.createdAt;
-                }
-                const text = streamedTexts?.get(row.id);
-                return toThreadItem(
-                    text == undefined
-                        ? row
-                        : {
-                              ...row,
-                              text,
-                          },
-                );
-            });
             return {
-                thread: toThreadWithMessageStats({
+                thread: toThread({
                     ...threadRow,
                     requests,
-                    userMessageCount,
-                    lastUserMessageAt,
                 }),
                 items,
                 requests,
+                hasEarlierItems,
+            };
+        },
+        async readThreadItems({threadId, ...page}: Readonly<ThreadPageRequest>) {
+            const {items, hasEarlierItems} = await readThreadPage({
+                ...page,
+                threadId,
+                threadRead: prismaClient.thread.findUniqueOrThrow({
+                    where: {
+                        id: threadId,
+                    },
+                    select: threadAudienceSelect,
+                }),
+            });
+            return {
+                items,
+                hasEarlierItems,
             };
         },
         async readConversationMessages({
@@ -1556,11 +1724,12 @@ export function createThreadStore({
                     text: true,
                 },
             });
-            const streamedTexts = readStreamedTexts(threadId);
+            const streamedTexts = streamingItems.get(threadId)?.textsByItemId;
             return rows.map(({id, kind, text}) => {
+                const streamedText = streamedTexts?.get(id);
                 return {
                     kind: assertWrap.isEnumValue(kind, ThreadItemKind),
-                    text: streamedTexts?.get(id) ?? text,
+                    text: check.isDefined(streamedText) ? streamedText : text,
                 };
             });
         },
@@ -1593,11 +1762,12 @@ export function createThreadStore({
                 ORDER BY "item"."order" ASC
             `;
             assertValidShape(rows, shellCommandRowsShape);
-            const streamedTexts = readStreamedTexts(threadId);
+            const streamedTexts = streamingItems.get(threadId)?.textsByItemId;
             return rows.map(({id, title, text, status}) => {
+                const streamedText = streamedTexts?.get(id);
                 return {
                     title,
-                    text: streamedTexts?.get(id) ?? text,
+                    text: check.isDefined(streamedText) ? streamedText : text,
                     status,
                 };
             });
@@ -1700,7 +1870,7 @@ export function createThreadStore({
         async putItem({providerItemId, imagePaths, ...item}: ItemUpdate) {
             const queue = getOrSetFromMap(itemWriteQueues, item.threadId, () => new PromiseQueue());
             const write = queue.add(async () => {
-                const savedImagePaths = JSON.stringify(imagePaths ?? []);
+                const savedImagePaths = JSON.stringify(imagePaths || []);
                 const [existing] = providerItemId
                     ? await prismaClient.threadItem.updateManyAndReturn({
                           where: {
@@ -1718,29 +1888,39 @@ export function createThreadStore({
                       })
                     : [];
                 const row =
-                    existing ??
+                    existing ||
                     (await prismaClient.threadItem.create({
                         data: {
                             ...item,
                             imagePaths: savedImagePaths,
-                            providerItemId: providerItemId ?? null,
+                            providerItemId: providerItemId || null,
                             order: await findNextOrder(item.threadId),
                         },
                         select: itemSelect,
                     }));
                 if (providerItemId) {
                     if (item.status === ThreadItemStatus.InProgress) {
-                        getOrSetFromMap(streamingItems, item.threadId, () => new Map()).set(
-                            providerItemId,
-                            {
-                                itemId: row.id,
-                                text: row.text,
-                            },
-                        );
+                        const threadItems = getOrSetFromMap(streamingItems, item.threadId, () => {
+                            return {
+                                itemIdsByProviderId: new Map(),
+                                textsByItemId: new Map(),
+                            };
+                        });
+                        const previousId = threadItems.itemIdsByProviderId.get(providerItemId);
+                        if (previousId != undefined && previousId !== row.id) {
+                            threadItems.textsByItemId.delete(previousId);
+                        }
+                        threadItems.itemIdsByProviderId.set(providerItemId, row.id);
+                        threadItems.textsByItemId.set(row.id, row.text);
                     } else {
                         const threadItems = streamingItems.get(item.threadId);
-                        if (threadItems?.delete(providerItemId) && !threadItems.size) {
-                            streamingItems.delete(item.threadId);
+                        const itemId = threadItems?.itemIdsByProviderId.get(providerItemId);
+                        if (threadItems && itemId != undefined) {
+                            threadItems.itemIdsByProviderId.delete(providerItemId);
+                            threadItems.textsByItemId.delete(itemId);
+                            if (!threadItems.itemIdsByProviderId.size) {
+                                streamingItems.delete(item.threadId);
+                            }
                         }
                     }
                 }
@@ -1863,25 +2043,30 @@ export function createThreadStore({
             delta: string;
         }>) {
             const threadItems = streamingItems.get(threadId);
-            const streaming = threadItems?.get(providerItemId);
-            if (!threadItems || !streaming || !delta) {
+            const itemId = threadItems?.itemIdsByProviderId.get(providerItemId);
+            if (!threadItems || itemId == undefined || !delta) {
                 return;
             }
-            threadItems.set(providerItemId, {
-                ...streaming,
-                text: streaming.text + delta,
-            });
+            const text = assertWrap.isDefined(threadItems.textsByItemId.get(itemId));
+            threadItems.textsByItemId.set(itemId, text + delta);
             emit('itemDelta', {
                 threadId,
-                itemId: streaming.itemId,
+                itemId,
                 delta,
             });
         },
         async addRequest(
             request: Readonly<
-                Pick<
+                SelectFrom<
                     ApprovalRequest,
-                    'threadId' | 'kind' | 'title' | 'detail' | 'reason' | 'questions'
+                    {
+                        threadId: true;
+                        kind: true;
+                        title: true;
+                        detail: true;
+                        reason: true;
+                        questions: true;
+                    }
                 > &
                     ProviderRequestId
             >,
@@ -1946,16 +2131,26 @@ export function createThreadStore({
                     threadId: true,
                 },
             });
-            const requests = await listPendingRequests(threadId);
+            /**
+             * The thread keeps its status while requests remain, and an `ask_user` question never
+             * changed it, so nothing else re-sends the thread. Not `findThread`: archiving a thread
+             * declines its requests after the thread is already archived.
+             */
+            const thread = await prismaClient.thread.findUniqueOrThrow({
+                where: {
+                    id: threadId,
+                },
+                select: {
+                    ...threadSelect,
+                    requests: pendingRequestSelection,
+                },
+            });
+            const requests = thread.requests.map(toApprovalRequest);
             emit('requestsChanged', {
                 threadId,
                 requests,
             });
-            /**
-             * The thread keeps its status while requests remain, and an `ask_user` question never
-             * changed it, so nothing else re-sends the thread.
-             */
-            emit('threadChanged', await findThread(threadId));
+            emit('threadChanged', toThread(thread));
             return requests;
         },
         /**
@@ -1963,7 +2158,7 @@ export function createThreadStore({
          * stops.
          */
         async failUnfinishedItems(threadId: string) {
-            const streamedTexts = readStreamedTexts(threadId);
+            const streamedTexts = streamingItems.get(threadId)?.textsByItemId;
             streamingItems.delete(threadId);
             const unfinished = await prismaClient.threadItem.findMany({
                 where: {
@@ -1997,23 +2192,53 @@ export function createThreadStore({
                     select: itemSelect,
                 });
             }
-            const updates = streamedTexts
-                ? unfinished.map(({id}) => failItems(id, streamedTexts.get(id)))
-                : chunkArray(
-                      unfinished.map(({id}) => id),
-                      {
-                          chunkSize: sqliteIdBatchSize,
-                      },
-                  ).map((ids) => {
-                      return failItems({
-                          in: ids,
-                      });
-                  });
+            const updates: ReturnType<typeof failItems>[] = [];
+            const unbufferedIds: ThreadItem['id'][] = [];
+            unfinished.forEach(({id}) => {
+                const text = streamedTexts?.get(id);
+                if (text == undefined) {
+                    unbufferedIds.push(id);
+                } else {
+                    updates.push(failItems(id, text));
+                }
+            });
+            chunkArray(unbufferedIds, {
+                chunkSize: sqliteIdBatchSize,
+            }).forEach((ids) => {
+                updates.push(
+                    failItems({
+                        in: ids,
+                    }),
+                );
+            });
             const rows = (await prismaClient.$transaction(updates)).flat();
             if (rows.length) {
+                /**
+                 * The transaction returns rows grouped by update, so they're put back in
+                 * `unfinished` order: `upsertItems` skips its sort when changed items arrive in
+                 * order.
+                 */
+                const rowsById =
+                    streamedTexts && unbufferedIds.length
+                        ? new Map<ThreadItem['id'], (typeof rows)[number]>()
+                        : undefined;
+                if (rowsById) {
+                    rows.forEach((row) => {
+                        rowsById.set(row.id, row);
+                    });
+                }
                 emit('itemsChanged', {
                     threadId,
-                    items: rows.map(toThreadItem),
+                    items: rowsById
+                        ? filterMap(
+                              unfinished,
+                              ({id}) => {
+                                  const row = rowsById.get(id);
+                                  return row && toThreadItem(row);
+                              },
+                              check.isDefined,
+                          )
+                        : rows.map(toThreadItem),
                 });
             }
         },
@@ -2032,7 +2257,8 @@ export function createThreadStore({
             /** IDs of surviving provider processes. `undefined` if the process list failed. */
             liveThreadIds: ReadonlyArray<string> | undefined;
         }>) {
-            const knownLiveThreadIds = [...(liveThreadIds ?? [])];
+            const liveThreadIdSet = liveThreadIds && new Set(liveThreadIds);
+            const knownLiveThreadIds = liveThreadIdSet ? [...liveThreadIdSet] : [];
             const declineInterruptedRequests = prismaClient.approvalRequest.updateMany({
                 where: {
                     resolvedAt: null,
@@ -2045,7 +2271,7 @@ export function createThreadStore({
                         {
                             providerRequestId: '',
                         },
-                        ...(liveThreadIds
+                        ...(liveThreadIdSet
                             ? [
                                   {
                                       threadId: {
@@ -2061,7 +2287,7 @@ export function createThreadStore({
                     decision: ApprovalDecision.Decline,
                 },
             });
-            if (liveThreadIds == undefined) {
+            if (!liveThreadIdSet) {
                 await declineInterruptedRequests;
                 return [];
             }
@@ -2166,7 +2392,7 @@ export function createThreadStore({
                 },
             );
             return await awaitedBlockingMap(busyTurns, async ({threadId, turnId}) => {
-                const isLive = knownLiveThreadIds.includes(threadId);
+                const isLive = liveThreadIdSet.has(threadId);
                 if (!isLive) {
                     await this.putItem(
                         this.notice({

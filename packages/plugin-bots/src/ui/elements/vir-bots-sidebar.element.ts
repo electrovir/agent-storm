@@ -1,5 +1,8 @@
 import {
     defineAppElement,
+    groupPaneAttentionScopes,
+    isAdminLoggedIn,
+    paneAttentionDisplays,
     SettingsSection,
     VirSidebarOptionsMenu,
     VirSidebarSearch,
@@ -7,15 +10,16 @@ import {
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {css, html, listen, nothing} from 'element-vir';
-import {viraThemeByKeys} from 'vira';
-import {BotState} from '../../bots-api.js';
+import {ViraIcon, viraThemeByKeys} from 'vira';
+import {BotState, isBotsScope, toBotsConfigScope, toBotScope} from '../../bots-api.js';
 import {type BotsSnapshot} from '../../util/bots-state.js';
-import {filterApprovedRepos, findSelectedBotsTarget} from '../../util/bots-targets.js';
+import {findSelectedBotsTarget} from '../../util/bots-targets.js';
 import {botStateTags, listErrorTag, renderTag} from './bots-display.js';
+import {VirBotsInstall} from './vir-bots-install.element.js';
 import {VirBotsTimeUntil} from './vir-bots-time-until.element.js';
 
 /**
- * The Bots tab's sidebar: each repo with Allow Bots on and bots in its
+ * The Bots tab's sidebar: each repo with installed bots and bots in its
  * `.agent-storm/agent-storm.config` file.
  */
 export const VirBotsSidebar = defineAppElement<{
@@ -59,7 +63,7 @@ export const VirBotsSidebar = defineAppElement<{
             .list {
                 display: flex;
                 flex-direction: column;
-                gap: 12px;
+                gap: 4px;
                 flex-grow: 1;
                 min-height: 0;
                 overflow-y: auto;
@@ -84,15 +88,19 @@ export const VirBotsSidebar = defineAppElement<{
             }
 
             .repo-name {
-                padding: 0 12px;
+                padding: 6px 8px 2px;
                 font-weight: bold;
             }
 
             .row {
+                position: relative;
                 display: flex;
                 align-items: center;
                 gap: 6px;
-                padding: 4px 12px 4px 20px;
+                padding: 1px 5px 1px var(--bot-indent, 20px);
+                min-height: 22px;
+                box-sizing: border-box;
+                font-weight: 400;
                 cursor: pointer;
                 user-select: none;
 
@@ -105,6 +113,14 @@ export const VirBotsSidebar = defineAppElement<{
                     background-color: ${viraThemeByKeys.blue['behind-fg']['small-body'].background
                         .value};
                 }
+            }
+
+            .attention {
+                position: absolute;
+                left: 0;
+                display: flex;
+                justify-content: center;
+                width: var(--bot-indent, 20px);
             }
 
             .row-name {
@@ -121,6 +137,7 @@ export const VirBotsSidebar = defineAppElement<{
 
             ${hostClasses['vir-bots-sidebar-mobile'].selector} {
                 font-size: 16px;
+                --bot-indent: 32px;
 
                 & .header {
                     gap: 10px;
@@ -137,7 +154,7 @@ export const VirBotsSidebar = defineAppElement<{
                     min-height: 48px;
                     box-sizing: border-box;
                     gap: 10px;
-                    padding: 6px 16px 6px 28px;
+                    padding: 6px 16px 6px var(--bot-indent);
                 }
 
                 & .next-run {
@@ -147,14 +164,33 @@ export const VirBotsSidebar = defineAppElement<{
         `;
     },
     render({inputs, state, updateState}) {
-        const allRepos = inputs.snapshot.state?.repos || [];
-        const repos = filterApprovedRepos(allRepos);
+        const repos = inputs.snapshot.state?.repos || [];
+        const isAdmin = isAdminLoggedIn();
         const target = findSelectedBotsTarget({
             repos,
             selectedId: inputs.route.subPaths[0],
         });
         const activeId = target?.bot?.botId || target?.repo.repoId;
         const query = state.searchQuery.trim().toLowerCase();
+
+        const paneAttentionScopes = groupPaneAttentionScopes(inputs.context, isBotsScope);
+
+        function renderAttention(scope: string) {
+            const attention = paneAttentionScopes?.find(({scopes}) => scopes.has(scope))?.attention;
+            return attention
+                ? html`
+                      <span
+                          class="attention"
+                          role="img"
+                          aria-label=${paneAttentionDisplays[attention].label}
+                      >
+                          <${ViraIcon.assign({
+                              icon: paneAttentionDisplays[attention].icon,
+                          })}></${ViraIcon}>
+                      </span>
+                  `
+                : nothing;
+        }
 
         function isMatch(text: string) {
             return text.toLowerCase().includes(query);
@@ -165,13 +201,36 @@ export const VirBotsSidebar = defineAppElement<{
             .map((repo) => {
                 const isRepoMatch = !query || isMatch(repo.name);
                 return {
-                    repo,
+                    repo: {
+                        ...repo,
+                        pendingBots: isAdmin
+                            ? repo.pendingBots.filter(({name}) => {
+                                  return (
+                                      !repo.dismissed.includes(name) &&
+                                      (isRepoMatch || isMatch(name))
+                                  );
+                              })
+                            : [],
+                        needsInstall:
+                            isAdmin &&
+                            isRepoMatch &&
+                            repo.needsInstall &&
+                            !repo.dismissed.includes(''),
+                    },
                     hasConfigRow: !!repo.listError && (isRepoMatch || isMatch(configRowName)),
                     bots: isRepoMatch ? repo.bots : repo.bots.filter((bot) => isMatch(bot.name)),
                 };
             })
-            .filter(({hasConfigRow, bots}) => hasConfigRow || bots.length);
-        const firstResult = shownRepos[0];
+            .filter(({repo, hasConfigRow, bots}) => {
+                return (
+                    hasConfigRow ||
+                    bots.length ||
+                    repo.pendingBots.length ||
+                    repo.needsInstall ||
+                    repo.updateStep
+                );
+            });
+        const firstResult = shownRepos.find(({hasConfigRow, bots}) => hasConfigRow || bots.length);
         const firstResultId = firstResult?.hasConfigRow
             ? firstResult.repo.repoId
             : firstResult?.bots[0]?.botId;
@@ -185,18 +244,13 @@ export const VirBotsSidebar = defineAppElement<{
                     : html`
                           <div class="note">Loading…</div>
                       `;
-            } else if (!allRepos.length) {
-                return html`
-                    <div class="note">
-                        No repo in the sidebar lists bots in a .agent-storm/agent-storm.config file.
-                    </div>
-                `;
             } else if (!repos.length) {
                 return html`
-                    <div class="note">
-                        No repo allows bots. Right-click a repo's folder in the Build sidebar and
-                        pick Allow Bots.
-                    </div>
+                    <div class="note">No bots found in trusted repos.</div>
+                `;
+            } else if (!shownRepos.length && !query) {
+                return html`
+                    <div class="note">No bots installed.</div>
                 `;
             } else if (shownRepos.length) {
                 return shownRepos.map(({repo, hasConfigRow, bots}) => {
@@ -215,6 +269,7 @@ export const VirBotsSidebar = defineAppElement<{
                                               ]);
                                           })}
                                       >
+                                          ${renderAttention(toBotsConfigScope(repo.repoId))}
                                           <span class="row-name">${configRowName}</span>
                                           ${renderTag(listErrorTag)}
                                       </div>
@@ -232,6 +287,7 @@ export const VirBotsSidebar = defineAppElement<{
                                             ]);
                                         })}
                                     >
+                                        ${renderAttention(toBotScope(bot.botId))}
                                         <span class="row-name">${bot.name}</span>
                                         ${bot.nextRunAt
                                             ? html`
@@ -250,6 +306,9 @@ export const VirBotsSidebar = defineAppElement<{
                                     </div>
                                 `;
                             })}
+                            <${VirBotsInstall.assign({
+                                repo,
+                            })}></${VirBotsInstall}>
                         </div>
                     `;
                 });

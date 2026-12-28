@@ -1,12 +1,7 @@
-import {GitDiffSide, type ReviewComment} from '@agent-storm/common';
+import {type GitDiffSide, type ReviewComment} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {
-    extractErrorMessage,
-    getOrSetFromMap,
-    mapEnumToObject,
-    pickObjectKeys,
-} from '@augment-vir/common';
+import {extractErrorMessage, getOrSetFromMap, pickObjectKeys} from '@augment-vir/common';
 import {type Extension, type Text} from '@codemirror/state';
 import {
     css,
@@ -23,12 +18,12 @@ import {type GitDiffFile, type GitDiffFileContents} from '../../diff-api.js';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {hasCompleteCommittedDiff} from '../../util/diff-status.js';
 import {loadSyntaxExtensions} from '../../util/diff-syntax.js';
+import {toDisplayedOldContent} from '../../util/diff-whitespace.js';
 import {type AddCommentRequest, type EditCommentRequest} from './diff-editor-comments.js';
 import {
     createDiffCommentHandlers,
     remountChangedDiffEditor,
     syncDiffEditorComments,
-    toDisplayedOldContent,
     type RenderedDiff,
 } from './diff-editor.js';
 import {diffClient} from './diff-pane-requests.js';
@@ -43,24 +38,29 @@ import {
 import {VirFileComments} from './vir-file-comments.element.js';
 import {toSvgImageContent, VirImageDiff} from './vir-image-diff.element.js';
 
-const headerDependenciesBySide = mapEnumToObject(GitDiffSide, () => {
-    return new WeakMap<
-        Readonly<GitDiffFile>,
-        Array<GitDiffFile[(typeof diffFileHeaderFields)[number]] | GitDiffSide>
-    >();
-});
+const fileHeadersByHost = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        file: Readonly<GitDiffFile>;
+        headerInputs: Readonly<typeof VirDiffFileHeader.InputsType>;
+        binding: HtmlInterpolation;
+    }>
+>();
 
-function getHeaderDependencies(file: Readonly<GitDiffFile>, side: GitDiffSide) {
-    const dependencies = headerDependenciesBySide[side];
-    const cached = dependencies.get(file);
-    if (cached) {
-        return cached;
-    }
-    const values = diffFileHeaderFields.map((field) => file[field]);
-    values.push(side);
-    dependencies.set(file, values);
-    return values;
+enum ExplanationPlacement {
+    Beside = 'beside',
+    Inline = 'inline',
 }
+
+const fileExplanationsByHost = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        explanation: string | undefined;
+        placement: ExplanationPlacement;
+        binding: HtmlInterpolation;
+    }>
+>();
+const editorBindingsByHost = new WeakMap<HTMLElement, HtmlInterpolation>();
 
 /** Pixel height of one editor line, for sizing a file before its editor exists. */
 const estimatedLineHeight = 14;
@@ -75,38 +75,55 @@ const estimatedContextLines = 8;
 const maxPlaceholderHeight = 4000;
 
 const loadingNotesByHeight = new Map<number, HtmlInterpolation>();
+const fileCommentsByHost = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        path: string;
+        comments: ReadonlyArray<ReviewComment>;
+        binding: HtmlInterpolation;
+    }>
+>();
+const noLineChangesNote = html`
+    <div class="note">No line changes.</div>
+`;
+const whitespaceOnlyNote = html`
+    <div class="note">Only whitespace changed.</div>
+`;
 
-const svgPreviewsByContent = new WeakMap<
+const imagePreviewsByContent = new WeakMap<
     Readonly<GitDiffFileContents>,
-    Readonly<{path: string; preview: HtmlInterpolation}>
+    Readonly<{svgPath: string | undefined; preview: HtmlInterpolation}>
 >();
 
-function renderSvgPreview(path: string, content: Readonly<GitDiffFileContents>) {
-    const cached = svgPreviewsByContent.get(content);
-    if (cached?.path === path) {
+function renderImagePreview(content: Readonly<GitDiffFileContents>, svgPath?: string | undefined) {
+    const cached = imagePreviewsByContent.get(content);
+    if (cached && cached.svgPath === svgPath) {
         return cached.preview;
     }
-    const svgImageContent = toSvgImageContent({
-        path,
-        content,
-    });
-    const preview = svgImageContent
+    const imageContent =
+        svgPath == undefined
+            ? content
+            : toSvgImageContent({
+                  path: svgPath,
+                  content,
+              });
+    const preview = imageContent
         ? guard(
               [
-                  path,
                   content,
+                  svgPath,
               ],
               () => {
                   return html`
                       <${VirImageDiff.assign({
-                          content: svgImageContent,
+                          content: imageContent,
                       })}></${VirImageDiff}>
                   `;
               },
           )
         : nothing;
-    svgPreviewsByContent.set(content, {
-        path,
+    imagePreviewsByContent.set(content, {
+        svgPath,
         preview,
     });
     return preview;
@@ -125,6 +142,12 @@ function createReviewFileObserver(scrollRoot: Element) {
             return;
         } else if (check.isLengthExactly(entries, 1)) {
             listeners.get(entries[0].target)?.(entries[0].isIntersecting);
+            return;
+        } else if (check.isLengthExactly(entries, 2)) {
+            if (entries[0].target !== entries[1].target) {
+                listeners.get(entries[0].target)?.(entries[0].isIntersecting);
+            }
+            listeners.get(entries[1].target)?.(entries[1].isIntersecting);
             return;
         }
         const latestByTarget = new Map<Element, boolean>();
@@ -310,9 +333,9 @@ export const VirDiffReviewFile = defineAppElement<{
             }
         `;
     },
-    init({inputs, host, state, updateState}) {
-        const observeFile = getOrSetFromMap(fileObserversByScrollRoot, inputs.scrollRoot, () => {
-            return createReviewFileObserver(inputs.scrollRoot);
+    init({inputs: {scrollRoot}, host, state, updateState}) {
+        const observeFile = getOrSetFromMap(fileObserversByScrollRoot, scrollRoot, () => {
+            return createReviewFileObserver(scrollRoot);
         });
         updateState({
             stopObserving: observeFile(host, (isNear) => {
@@ -346,7 +369,7 @@ export const VirDiffReviewFile = defineAppElement<{
                 .call('readFile', {
                     folder: inputs.folder,
                     path: file.path,
-                    oldPath: file.oldPath ?? undefined,
+                    oldPath: file.oldPath || undefined,
                     side: inputs.side,
                     baseCommit: inputs.baseCommit,
                     headCommit: inputs.headCommit,
@@ -380,18 +403,22 @@ export const VirDiffReviewFile = defineAppElement<{
             !state.syntaxLoading
         ) {
             const path = inputs.file.path;
-            updateState({
-                syntaxLoading: true,
-            });
-            void loadSyntaxExtensions(path)
-                .catch(() => [])
-                .then((syntaxExtensions) => {
-                    updateState({
-                        syntaxExtensions,
-                        syntaxPath: path,
-                        syntaxLoading: false,
-                    });
+            const syntax = loadSyntaxExtensions(path);
+            function showSyntax(syntaxExtensions: ReadonlyArray<Extension>) {
+                updateState({
+                    syntaxExtensions,
+                    syntaxPath: path,
+                    syntaxLoading: false,
                 });
+            }
+            if (check.isPromise(syntax)) {
+                updateState({
+                    syntaxLoading: true,
+                });
+                void syntax.then(showSyntax);
+            } else {
+                showSyntax(syntax);
+            }
         }
 
         const isText = !!content && !content.isImage && !content.tooLargeOrBinary;
@@ -466,16 +493,22 @@ export const VirDiffReviewFile = defineAppElement<{
             if (!inputs.enableComments) {
                 return '';
             }
-            return guard(
+            const path = file.path;
+            const comments = inputs.reviewComments;
+            const cached = fileCommentsByHost.get(host);
+            if (cached?.path === path && cached.comments === comments) {
+                return cached.binding;
+            }
+            const binding = guard(
                 [
-                    inputs.file.path,
-                    inputs.reviewComments,
+                    path,
+                    comments,
                 ],
                 () => {
                     return html`
                         <${VirFileComments.assign({
-                            path: inputs.file.path,
-                            comments: inputs.reviewComments,
+                            path,
+                            comments,
                         })}
                             ${listen(VirFileComments.events.addCommentRequested, (event) => {
                                 dispatch(
@@ -502,6 +535,12 @@ export const VirDiffReviewFile = defineAppElement<{
                     `;
                 },
             );
+            fileCommentsByHost.set(host, {
+                path,
+                comments,
+                binding,
+            });
+            return binding;
         }
 
         const isDrawn = inputs.renderCodeView
@@ -522,30 +561,27 @@ export const VirDiffReviewFile = defineAppElement<{
                     (file.insertions + file.deletions + estimatedContextLines) *
                         estimatedLineHeight,
                 );
-                return getOrSetFromMap(loadingNotesByHeight, height, () => {
-                    return guard([height], () => {
-                        return html`
-                            <div
-                                class="note"
-                                style=${css`
-                                    min-height: ${height}px;
-                                `}
-                            >
-                                Loading…
-                            </div>
-                        `;
-                    });
+                const cached = loadingNotesByHeight.get(height);
+                if (cached) {
+                    return cached;
+                }
+                const note = guard([height], () => {
+                    return html`
+                        <div
+                            class="note"
+                            style=${css`
+                                min-height: ${height}px;
+                            `}
+                        >
+                            Loading…
+                        </div>
+                    `;
                 });
+                loadingNotesByHeight.set(height, note);
+                return note;
             } else if (content.isImage) {
                 return html`
-                    ${renderFileComments()}
-                    ${guard([content], () => {
-                        return html`
-                            <${VirImageDiff.assign({
-                                content,
-                            })}></${VirImageDiff}>
-                        `;
-                    })}
+                    ${renderFileComments()} ${renderImagePreview(content)}
                 `;
             } else if (content.tooLargeOrBinary) {
                 return html`
@@ -559,56 +595,145 @@ export const VirDiffReviewFile = defineAppElement<{
             } else if (drawnChunkCount) {
                 return '';
             } else {
-                return html`
-                    <div class="note">
-                        ${inputs.hideWhitespace && content.oldContent !== content.newContent
-                            ? 'Only whitespace changed.'
-                            : 'No line changes.'}
-                    </div>
-                `;
+                return inputs.hideWhitespace && content.oldContent !== content.newContent
+                    ? whitespaceOnlyNote
+                    : noLineChangesNote;
             }
         }
 
-        function renderExplanation(placement: 'beside' | 'inline') {
-            if (!inputs.isExplanationShown || (placement === 'inline') !== inputs.isMobile) {
+        function renderExplanation(placement: ExplanationPlacement) {
+            if (
+                !inputs.isExplanationShown ||
+                (placement === ExplanationPlacement.Inline) !== inputs.isMobile
+            ) {
                 return nothing;
             }
-            return guard(
+            const explanation = inputs.explanation;
+            const cached = fileExplanationsByHost.get(host);
+            if (cached?.placement === placement && cached.explanation === explanation) {
+                return cached.binding;
+            }
+            const binding = guard(
                 [
-                    inputs.explanation,
+                    explanation,
                     placement,
                 ],
                 () => {
                     return html`
                         <${VirDiffExplanation.assign({
-                            explanation: inputs.explanation,
+                            explanation,
                         })}
                             class=${placement}
                         ></${VirDiffExplanation}>
                     `;
                 },
             );
+            fileExplanationsByHost.set(host, {
+                explanation,
+                placement,
+                binding,
+            });
+            return binding;
+        }
+
+        function renderHeader() {
+            const cached = fileHeadersByHost.get(host);
+            const side = inputs.side;
+            if (cached?.headerInputs.side === side) {
+                if (cached.file === file) {
+                    return cached.binding;
+                } else if (
+                    diffFileHeaderFields.every(
+                        (field) => cached.headerInputs[field] === file[field],
+                    )
+                ) {
+                    fileHeadersByHost.set(host, {
+                        ...cached,
+                        file,
+                    });
+                    return cached.binding;
+                }
+            }
+            const headerInputs = {
+                ...pickObjectKeys(file, diffFileHeaderFields),
+                side,
+            };
+            const binding = guard([headerInputs], () => {
+                return html`
+                    <${VirDiffFileHeader.assign(headerInputs)}
+                        ${listen(VirDiffFileHeader.events.stageFile, () => {
+                            dispatch(
+                                new events.stageFile({
+                                    detail: host.instanceInputs.file,
+                                }),
+                            );
+                        })}
+                    ></${VirDiffFileHeader}>
+                `;
+            });
+            fileHeadersByHost.set(host, {
+                file,
+                headerInputs,
+                binding,
+            });
+            return binding;
+        }
+
+        function renderEditor() {
+            const cached = editorBindingsByHost.get(host);
+            if (cached) {
+                return cached;
+            }
+            const binding = guard([state], () => {
+                return html`
+                    <div
+                        class="editor"
+                        ${listen('contextmenu', (event) => {
+                            const rendered = state.rendered;
+                            const view = rendered?.editor?.view;
+                            if (!rendered || !view) {
+                                return;
+                            }
+                            const selections = chunkSelectionsAtPointer({
+                                view,
+                                chunks: rendered.chunks,
+                                event,
+                                oldText: rendered.oldText,
+                            });
+                            if (!selections.length) {
+                                return;
+                            }
+                            event.preventDefault();
+                            dispatch(
+                                new events.chunkMenuRequested({
+                                    detail: {
+                                        x: event.clientX,
+                                        y: event.clientY,
+                                        file: host.instanceInputs.file,
+                                        selections,
+                                        oldText: rendered.oldText,
+                                        newText: rendered.newText,
+                                    },
+                                }),
+                            );
+                        })}
+                        ${onDomCreated((element) => {
+                            if (element instanceof HTMLElement && !state.editorParent) {
+                                updateState({
+                                    editorParent: element,
+                                });
+                            }
+                        })}
+                    ></div>
+                `;
+            });
+            editorBindingsByHost.set(host, binding);
+            return binding;
         }
 
         return html`
             <div class="file-main">
-                ${guard(getHeaderDependencies(file, inputs.side), () => {
-                    return html`
-                        <${VirDiffFileHeader.assign({
-                            ...pickObjectKeys(file, diffFileHeaderFields),
-                            side: inputs.side,
-                        })}
-                            ${listen(VirDiffFileHeader.events.stageFile, () => {
-                                dispatch(
-                                    new events.stageFile({
-                                        detail: host.instanceInputs.file,
-                                    }),
-                                );
-                            })}
-                        ></${VirDiffFileHeader}>
-                    `;
-                })}
-                ${renderExplanation('inline')} ${renderNote()}
+                ${renderHeader()} ${renderExplanation(ExplanationPlacement.Inline)} ${renderNote()}
                 ${inputs.renderCodeView && content && isText
                     ? inputs.renderCodeView({
                           fileKey: file.path,
@@ -629,11 +754,8 @@ export const VirDiffReviewFile = defineAppElement<{
                           canStage: !!stageActionLabels[inputs.side],
                           requestHunkMenu({x, y, lineNumber, isRemovedLine}) {
                               const chunkSelection = chunkSelectionAtLine({
-                                  oldContent: toDisplayedOldContent({
-                                      content,
-                                      hideWhitespace: inputs.hideWhitespace,
-                                  }),
-                                  newContent: content.newContent,
+                                  content,
+                                  hideWhitespace: inputs.hideWhitespace,
                                   lineNumber,
                                   isRemovedLine,
                               });
@@ -651,53 +773,10 @@ export const VirDiffReviewFile = defineAppElement<{
                               }
                           },
                       })
-                    : state.loadedFile &&
-                      guard([state], () => {
-                          return html`
-                              <div
-                                  class="editor"
-                                  ${listen('contextmenu', (event) => {
-                                      const rendered = state.rendered;
-                                      const view = rendered?.editor?.view;
-                                      if (!rendered || !view) {
-                                          return;
-                                      }
-                                      const selections = chunkSelectionsAtPointer({
-                                          view,
-                                          chunks: rendered.chunks,
-                                          event,
-                                          oldText: rendered.oldText,
-                                      });
-                                      if (!selections.length) {
-                                          return;
-                                      }
-                                      event.preventDefault();
-                                      dispatch(
-                                          new events.chunkMenuRequested({
-                                              detail: {
-                                                  x: event.clientX,
-                                                  y: event.clientY,
-                                                  file: inputs.file,
-                                                  selections,
-                                                  oldText: rendered.oldText,
-                                                  newText: rendered.newText,
-                                              },
-                                          }),
-                                      );
-                                  })}
-                                  ${onDomCreated((element) => {
-                                      if (element instanceof HTMLElement && !state.editorParent) {
-                                          updateState({
-                                              editorParent: element,
-                                          });
-                                      }
-                                  })}
-                              ></div>
-                          `;
-                      })}
-                ${isText ? renderSvgPreview(file.path, content) : nothing}
+                    : state.loadedFile && renderEditor()}
+                ${isText ? renderImagePreview(content, file.path) : nothing}
             </div>
-            ${renderExplanation('beside')}
+            ${renderExplanation(ExplanationPlacement.Beside)}
         `;
     },
 });

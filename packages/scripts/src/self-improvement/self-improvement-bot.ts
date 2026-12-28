@@ -1,4 +1,5 @@
 import {
+    agentStormCheckoutEnvVar,
     BotAiEffort,
     BotAiProvider,
     BotAiRunStatus,
@@ -11,7 +12,7 @@ import {readFileIfExists} from '@augment-vir/node';
 import {hasErrorCode, userDataDir, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, getNowInIsoString} from 'date-vir';
 import {createHash} from 'node:crypto';
-import {lstat, mkdir, realpath, rm, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, rm, writeFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {defineShape, enumShape, nullableShape, parseJsonWithShape} from 'object-shape-tester';
 import {updateFixRequestDigest} from './fix-requests.js';
@@ -24,7 +25,6 @@ import {
     writeScratchPatch,
 } from './self-improvement-scratch.js';
 
-/** Read from the live checkout, so an edit reaches the next turn. */
 const instructionsPath = resolve(import.meta.dirname, 'self-improvement-instructions.md');
 
 /** Holds the scratch copy, the bot's state, and the proposals made to the user. */
@@ -248,7 +248,7 @@ async function wrapUp({
         ]
             .filter(Boolean)
             .join(' '),
-        `Reply with a very high level summary of this run's changes, which are all in ${patchPath}: a few short bullets grouped by goal (speed, token use, bugs, cleanup, GitHub rate limits), with no file-by-file detail. Tell the user to read the patch itself before approving, since the summary leaves out detail. Then ask whether to copy the changes into the live checkout at ${checkoutPath} by calling Agent Storm's \`ask_user\` tool, and end your turn. The user is here now, so this question is not declined, despite the instructions file saying not to ask. Never write the question or its options as text in your reply instead: only a tool call shows the user an answerable question and marks this chat as waiting on them.`,
+        `Reply with a very high level summary of this run's changes, which are all in ${patchPath}: a few short bullets grouped by goal (errors, rate limits, speed, token use, bugs, cleanup), with no file-by-file detail. List every change the patch makes to the bot's own instructions file, since those change what later runs do. Tell the user to read the patch itself before approving, since the summary leaves out detail. Then ask whether to copy the changes into the live checkout at ${checkoutPath} by calling Agent Storm's \`ask_user\` tool, and end your turn. The user is here now, so this question is not declined, despite the instructions file saying not to ask. Never write the question or its options as text in your reply instead: only a tool call shows the user an answerable question and marks this chat as waiting on them.`,
         `Do not touch the live checkout until the user approves here. If they decline, do nothing. Once they approve, copy the changes over with judgment rather than expecting the patch to apply as is: the live checkout has likely moved on since this run started, and its uncommitted changes are the user's and must survive. Run \`git -C ${shellQuote(checkoutPath)} apply --reject ${quotedPatchPath}\`, which applies every hunk that still fits and writes the rest to \`.rej\` files. Port each rejected hunk by hand to fit the live code as it is now, then delete the \`.rej\` files. Skip a change only when the live code already does it or has made it moot. Type check the packages you touched, then report what landed and what you skipped and why.`,
         `If the user asks for changes first, make them in this scratch copy, then rewrite the patch with \`git add --all && git diff ${scratchPatchDiffFlags.join(' ')} ${shellQuote(run.baselineCommit)} --output=${quotedPatchPath}\` before applying it.`,
     ].join('\n\n');
@@ -334,7 +334,7 @@ async function startRun({
  */
 export default defineBot({
     description:
-        "Improves agent-storm on a scratch copy of this checkout while you're away, then proposes its changes for you to approve once you're back.",
+        "Improves agent-storm on a scratch copy of the running app while you're away, then proposes its changes for you to approve once you're back.",
     interval: {
         minutes: 5,
     },
@@ -343,12 +343,8 @@ export default defineBot({
         model: 'gpt-6.2-sol',
         effort: BotAiEffort.Max,
     },
-    /** Its changes are for the live app, so it's only offered when the app runs from this checkout. */
-    async isAvailable({agentStormCheckoutPath}) {
-        return (
-            !!agentStormCheckoutPath &&
-            (await realpath(agentStormCheckoutPath)) === (await realpath(process.cwd()))
-        );
+    isAvailable({agentStormCheckoutPath}) {
+        return !!agentStormCheckoutPath;
     },
     limits: {
         maxSpendPerDayUsd: 200,
@@ -369,7 +365,12 @@ export default defineBot({
         if (lastUserInputAt == undefined) {
             return undefined;
         }
-        const checkoutPath = process.cwd();
+        const checkoutPath = process.env[agentStormCheckoutEnvVar];
+        if (!checkoutPath) {
+            throw new Error(
+                'Self-improvement requires a running Agent Storm development checkout.',
+            );
+        }
         const storedRun = await readRun();
         const current =
             storedRun?.phase === RunPhase.Working && storedRun.isTurnPending
@@ -428,6 +429,7 @@ export default defineBot({
                 ? {
                       prompt: wrapUpPrompt,
                       cwd: scratchPath,
+                      threadKey: `${preparedRun.startedAt}`,
                   }
                 : undefined;
         } else if (preparedRun.phase === RunPhase.Halted) {
@@ -440,6 +442,7 @@ export default defineBot({
             return {
                 prompt: preparedRun.nextPrompt,
                 cwd: scratchPath,
+                threadKey: `${preparedRun.startedAt}`,
                 isUnattended: true,
             };
         }

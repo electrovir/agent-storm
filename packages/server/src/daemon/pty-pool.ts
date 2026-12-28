@@ -230,7 +230,7 @@ function trackPrivateModes(entry: PaneEntry, data: string): void {
             });
         },
     );
-    entry.privateModeScanTail = partialPrivateModeRegExp.exec(scanned)?.[0] ?? '';
+    entry.privateModeScanTail = partialPrivateModeRegExp.exec(scanned)?.[0] || '';
 }
 
 function privateModesReplay(entry: PaneEntry): string {
@@ -590,25 +590,15 @@ function answerColorQueries(entry: PaneEntry, data: string) {
     if (!colors || !pty) {
         return;
     }
-    const replies = [
-        {
-            code: 10,
-            hex: colors.foreground,
-        },
-        {
-            code: 11,
-            hex: colors.background,
-        },
-    ]
-        .filter((query) => {
-            return data.includes(`]${query.code};?`);
-        })
-        .map((query) => {
-            /** `ESC ]` opens the OSC string and `ESC \` (ST) terminates it. */
-            return `\u001B]${query.code};${toOscColor(query.hex)}\u001B\\`;
-        });
-    if (replies.length) {
-        pty.write(replies.join(''));
+    /** `ESC ]` opens the OSC string and `ESC \` (ST) terminates it. */
+    const foregroundReply = data.includes(']10;?')
+        ? `\u001B]10;${toOscColor(colors.foreground)}\u001B\\`
+        : '';
+    const backgroundReply = data.includes(']11;?')
+        ? `\u001B]11;${toOscColor(colors.background)}\u001B\\`
+        : '';
+    if (foregroundReply || backgroundReply) {
+        pty.write(foregroundReply + backgroundReply);
     }
 }
 
@@ -752,7 +742,7 @@ export function attachPane({
      * Stored before the spawn below so the very first prompt's color queries — which codex fires
      * within milliseconds of starting — already have an answer waiting.
      */
-    entry.colors = parseTerminalColors(colors) ?? entry.colors;
+    entry.colors = parseTerminalColors(colors) || entry.colors;
     const isNew = !entry.pty;
     if (!entry.pty) {
         startPty({
@@ -799,7 +789,7 @@ export function attachPane({
             applyMinSize(entry);
         },
         setColors(updatedColors) {
-            entry.colors = parseTerminalColors(updatedColors) ?? entry.colors;
+            entry.colors = parseTerminalColors(updatedColors) || entry.colors;
         },
         detach() {
             entry.subscribers.delete(subscriber);

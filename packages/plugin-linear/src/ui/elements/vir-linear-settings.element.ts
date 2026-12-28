@@ -214,7 +214,7 @@ export const VirLinearSettings = defineAppElement<{
                           <${VirSettingsRow.assign({
                               rowTitle: 'Priority views',
                               description:
-                                  'Flags a Build thread as a priority when its title, folder, or branch names a ticket in one of these views.',
+                                  'Flags a Build thread as a priority when its title, folder, branch, or PR title names a ticket in one of these views.',
                           })}>
                               <span class="views">
                                   ${views.length

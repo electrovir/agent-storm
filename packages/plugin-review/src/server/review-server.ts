@@ -1,7 +1,13 @@
-import {buildExportsKey, ManualReviewStatus, ThreadOrigin} from '@agent-storm/common';
+import {
+    buildExportsKey,
+    ManualReviewStatus,
+    ThreadOrigin,
+    type ReviewTrustKind,
+} from '@agent-storm/common';
 import {definePluginServer} from '@agent-storm/core/server';
-import {check} from '@augment-vir/assert';
-import {instanceName, normalizePath} from 'agent-storm-util';
+import {assert, check} from '@augment-vir/assert';
+import {pickObjectKeys} from '@augment-vir/common';
+import {instanceName, normalizePath, saveReviewTrust, type ReviewTrustKey} from 'agent-storm-util';
 import {reviewApi} from '../review-api.js';
 import {
     editThreadComment,
@@ -14,15 +20,25 @@ import {
 import {
     applyManualReviewStatus,
     closeReviewWindow,
+    fetchPrAuthorProfile,
     readLocalQueue,
     readReviewPr,
     readReviewQueue,
     resolveReviewFolder,
-    runReviewInitCmd,
     startPostedVerdictWatch,
     stopPrQueues,
 } from './github-review-queue.js';
-import {listenToManualReviewState, readManualReviewState} from './manual-review-state.js';
+import {
+    readManualReviewTrust,
+    runManualReview,
+    submitManualReview,
+} from './manual-review-runner.js';
+import {
+    isReviewRunning,
+    listenToManualReviewState,
+    readManualReviewState,
+    ReviewBusyError,
+} from './manual-review-state.js';
 import {startReviewAutoStart} from './review-auto-start.js';
 import {
     addReviewComment,
@@ -35,6 +51,7 @@ import {findManualReviewCopy, sweepDeletingReviewFolders} from './review-folders
 import {readReviewBuild, readReviewHost, setReviewBuild, setReviewHost} from './review-host.js';
 import {startReviewNotifications} from './review-notifications.js';
 import {findReviewedCheckouts} from './reviewed-checkouts.js';
+import {findStaleReviewFiles} from './stale-review-files.js';
 import {
     getWatchModeInfo,
     isWatchModeBusy,
@@ -47,30 +64,14 @@ const ok = {
     ok: true,
 } as const;
 
+/** A trust kind added to the util's saved sources must also be added to `ReviewTrustKind`. */
+assert.tsType<`${ReviewTrustKind}`>().equals<ReviewTrustKey>();
+
 export default definePluginServer({
     api: reviewApi,
     async start({host, waitForPlugin}) {
         setReviewHost(host);
         setReviewBuild(async () => await waitForPlugin(buildExportsKey));
-
-        async function sendToReviewThread({
-            folder,
-            prompt,
-            prUrl,
-        }: Readonly<{
-            folder: string;
-            prompt: string;
-            prUrl: string;
-        }>) {
-            return await (
-                await readReviewBuild()
-            ).sendToPluginThread({
-                cwd: normalizePath(folder),
-                origin: ThreadOrigin.Review,
-                prUrl,
-                text: prompt,
-            });
-        }
 
         void sweepDeletingReviewFolders();
         const stops = [
@@ -98,10 +99,7 @@ export default definePluginServer({
             ...(instanceName
                 ? []
                 : [
-                      startReviewAutoStart({
-                          sendToReviewThread,
-                          runReviewInitCmd,
-                      }),
+                      startReviewAutoStart(),
                   ]),
         ];
         return {
@@ -165,8 +163,51 @@ export default definePluginServer({
                 async resolveReviewFolder(request) {
                     return await resolveReviewFolder(request);
                 },
-                async runReviewInit(request) {
-                    await runReviewInitCmd(request);
+                async runManualReview({folder, ...request}) {
+                    try {
+                        await runManualReview({
+                            ...request,
+                            folder: normalizePath(folder),
+                        });
+                        return {
+                            isAlreadyRunning: false,
+                        };
+                    } catch (error) {
+                        if (error instanceof ReviewBusyError) {
+                            return {
+                                isAlreadyRunning: true,
+                            };
+                        }
+                        throw error;
+                    }
+                },
+                async submitManualReview({folder, ...request}) {
+                    await submitManualReview({
+                        ...request,
+                        folder: normalizePath(folder),
+                    });
+                    return ok;
+                },
+                async readReviewTrust({folder, ...request}) {
+                    const trust = await readManualReviewTrust({
+                        ...request,
+                        folder: normalizePath(folder),
+                    });
+                    return {
+                        ...pickObjectKeys(trust, [
+                            'author',
+                            'isSourceTrusted',
+                            'isAuthorTrusted',
+                        ]),
+                        authorProfile:
+                            trust.isSourceTrusted && trust.isAuthorTrusted
+                                ? undefined
+                                : /** The profile only decorates the trust prompt. */
+                                  await fetchPrAuthorProfile(request).catch(() => undefined),
+                    };
+                },
+                async saveReviewTrust(request) {
+                    await saveReviewTrust(request);
                     return ok;
                 },
                 async readReviewPr(request) {
@@ -180,25 +221,15 @@ export default definePluginServer({
                         }),
                     };
                 },
-                async sendToReviewThread(request) {
-                    return {
-                        threadId: (await sendToReviewThread(request)).id,
-                    };
-                },
                 async readReviewThreads({folder}) {
                     const build = await readReviewBuild();
-                    const cwd = normalizePath(folder);
-                    const threads = await Promise.all(
-                        [
+                    const threads = await build.findPluginThreads({
+                        cwd: folder,
+                        origins: [
                             ThreadOrigin.Review,
                             ThreadOrigin.Watch,
-                        ].map((origin) => {
-                            return build.findPluginThread({
-                                cwd,
-                                origin,
-                            });
-                        }),
-                    );
+                        ],
+                    });
                     return {
                         threads: threads.filter(check.isDefined).map((thread) => {
                             return {
@@ -231,8 +262,17 @@ export default definePluginServer({
                     };
                 },
                 async readManualReviewState(request) {
+                    const review = await readManualReviewState(request);
                     return {
-                        review: await readManualReviewState(request),
+                        review,
+                        isRunning: !!request.url && isReviewRunning(request.url),
+                        staleFiles:
+                            review?.folder && review.headSha && !review.isPending
+                                ? await findStaleReviewFiles({
+                                      folder: review.folder,
+                                      headSha: review.headSha,
+                                  })
+                                : [],
                     };
                 },
                 async postGitHubComment(request) {
@@ -253,8 +293,8 @@ export default definePluginServer({
                 },
             },
             folderHooks: {
-                async overridePrStatus({folder, ...params}) {
-                    return await applyManualReviewStatus({
+                overridePrStatus({folder, ...params}) {
+                    return applyManualReviewStatus({
                         ...params,
                         isWatchModeBusy: isWatchModeBusy(folder),
                     });

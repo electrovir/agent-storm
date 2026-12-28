@@ -18,14 +18,13 @@ export const botsSettingsSection = defineSettingsSection<
     label: 'Bots',
     coreSection: SettingsSection.Bots,
     searchTerms: [
+        'update daily',
         'interval',
         'limit',
         'spend',
         'environment',
         'variable',
     ],
-    schemaCardTitle: undefined,
-    schemaKeys: [],
     render({context, details}) {
         return html`
             <${VirBotsSettings.assign({

@@ -6,6 +6,7 @@ import {
     extractErrorMessage,
     getObjectTypedEntries,
     wrapPromiseInTimeout,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {randomUUID} from 'node:crypto';
 import {readdir} from 'node:fs/promises';
@@ -53,6 +54,13 @@ import {
     type ProviderSession,
     type SessionModelSettings,
 } from './provider-session.js';
+
+/**
+ * `agy` reports quota exhaustion only as error message text, such as its `RESOURCE_EXHAUSTED`
+ * status.
+ */
+const quotaErrorPattern =
+    /RESOURCE_EXHAUSTED|exhausted your quota|quota (?:exceeded|exhausted)|(?:usage|rate) limit (?:reached|exceeded)/i;
 
 /** One of a session's settings, such as its model or thinking level, with the values it takes. */
 const acpConfigOptionShape = defineShape({
@@ -229,9 +237,16 @@ async function startAntigravity({
     env,
     ...params
 }: Readonly<
-    Pick<
+    SelectFrom<
         Parameters<typeof startJsonRpcProcess>[0],
-        'cwd' | 'processHost' | 'onNotification' | 'onRequest' | 'onUnmatchedResponse' | 'onExit'
+        {
+            cwd: true;
+            processHost: true;
+            onNotification: true;
+            onRequest: true;
+            onUnmatchedResponse: true;
+            onExit: true;
+        }
     > & {
         login: AntigravityLogin;
         /** Unset inherits the server's. */
@@ -244,6 +259,7 @@ async function startAntigravity({
         command: 'agy',
         args: [
             'acp',
+            '--disable-telemetry',
             '--gemini-dir',
             login.home,
         ],
@@ -717,8 +733,15 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
                 state.isTurnActive = false;
                 await finishStreamingText();
                 if (!state.isStopped) {
-                    await sink.addErrorNotice(extractErrorMessage(error));
+                    const message = extractErrorMessage(error);
+                    await sink.addErrorNotice(message);
                     await sink.setStatus(ThreadStatus.Failed);
+                    if (quotaErrorPattern.test(message)) {
+                        sink.reportPlanLimitReached({
+                            resetsAt: undefined,
+                            didFinishReply: false,
+                        });
+                    }
                 }
             }
 

@@ -1,45 +1,57 @@
-import {assert} from '@augment-vir/assert';
-import {getObjectTypedEntries} from '@augment-vir/common';
+import {assert, assertWrap, waitUntil} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {randomUUID} from 'node:crypto';
-import {mkdir, mkdtemp, readdir, rm, utimes, writeFile} from 'node:fs/promises';
+import {mkdtempSync, rmSync} from 'node:fs';
+import fsPromises, {
+    appendFile,
+    mkdir,
+    readFile,
+    readdir,
+    rm,
+    utimes,
+    writeFile,
+} from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {mock} from 'node:test';
+import {setImmediate as waitForImmediate} from 'node:timers/promises';
 
+/** The data folder is read when the modules load, so it's set before they're imported. */
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-debug-log-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
 const testInstance = `debug-log-test-${randomUUID()}`;
-/** Linux keeps the server's temp files in the data folder, so the test gets its own. */
-const testDataDir = await mkdtemp(join(tmpdir(), `agent-storm-${testInstance}-`));
-const previousEnv = {
-    AGENT_STORM_INSTANCE: process.env.AGENT_STORM_INSTANCE,
-    AGENT_STORM_DATA_DIR: process.env.AGENT_STORM_DATA_DIR,
-};
+const previousInstance = process.env.AGENT_STORM_INSTANCE;
 process.env.AGENT_STORM_INSTANCE = testInstance;
-process.env.AGENT_STORM_DATA_DIR = testDataDir;
-const {pruneDebugLogs} = await import('./debug-log.js');
-const {debugLogDir, userTempDir} = await import('./file-paths.js');
-getObjectTypedEntries(previousEnv).forEach(
-    ([
-        key,
-        value,
-    ]) => {
-        if (value == undefined) {
-            delete process.env[key];
-        } else {
-            process.env[key] = value;
-        }
-    },
-);
+const {appendDebugLog} = await import('./debug-log.js');
+const {debugLogDir} = await import('./file-paths.js');
+if (previousInstance == undefined) {
+    delete process.env.AGENT_STORM_INSTANCE;
+} else {
+    process.env.AGENT_STORM_INSTANCE = previousInstance;
+}
+assert.isTrue(debugLogDir.includes(testInstance));
 
-describe(pruneDebugLogs.name, () => {
-    it('prunes expired log files when the log directory contains an old subfolder', async () => {
-        assert.isTrue(debugLogDir.includes(testInstance));
+const entry = {
+    at: '2026-12-01T00:00:00.000Z',
+    event: 'test event',
+    details: {},
+};
+
+describe(appendDebugLog.name, () => {
+    it('writes the batch before pruning expired log files and leaving old subfolders alone', async () => {
         const expiredLog = join(debugLogDir, 'expired.jsonl');
         const archivedLogs = join(debugLogDir, 'archive');
-        /** The server makes its temp folder at startup, which the test skips. */
-        await mkdir(userTempDir, {
+        /** Its parent is created by the server's startup, and the test runs without one. */
+        await mkdir(debugLogDir, {
             recursive: true,
         });
-        await mkdir(debugLogDir);
         try {
             await Promise.all([
                 writeFile(expiredLog, ''),
@@ -51,24 +63,143 @@ describe(pruneDebugLogs.name, () => {
                 utimes(archivedLogs, 1, 1),
             ]);
 
-            await pruneDebugLogs();
-
-            assert.deepEquals((await readdir(debugLogDir)).toSorted(), [
+            const readDirectory = readdir;
+            const pruningStarted = Promise.withResolvers<void>();
+            const releasePruning = Promise.withResolvers<void>();
+            const readDirectoryMock = mock.method(
+                fsPromises,
+                'readdir',
+                (...args: Parameters<typeof readdir>) => {
+                    if (args[0] !== debugLogDir) {
+                        return readDirectory(...args);
+                    }
+                    pruningStarted.resolve();
+                    return releasePruning.promise.then(() => readDirectory(...args));
+                },
+            );
+            syncBuiltinESMExports();
+            const metadata = {
+                windowId: 'test-window',
+                pageUrl: '',
+            };
+            const written = appendDebugLog({
+                ...metadata,
+                entries: [
+                    entry,
+                ],
+            }).then(() => true);
+            try {
+                assert.isUndefined(
+                    await Promise.race([
+                        pruningStarted.promise,
+                        written,
+                    ]),
+                );
+                assert.isTrue(
+                    await Promise.race([
+                        written,
+                        waitForImmediate(false),
+                    ]),
+                );
+            } finally {
+                releasePruning.resolve();
+                await written;
+                readDirectoryMock.mock.restore();
+                syncBuiltinESMExports();
+            }
+            await waitUntil.isFalse(async () => {
+                return (await readDirectory(debugLogDir)).includes('expired.jsonl');
+            });
+            const files = (await readDirectory(debugLogDir)).toSorted();
+            const logFile = assertWrap.isDefined(files.find((name) => /^\d/.test(name)));
+            assert.deepEquals(files, [
+                logFile,
                 'archive',
                 'recent.jsonl',
             ]);
-        } finally {
-            await Promise.all(
-                [
-                    debugLogDir,
-                    testDataDir,
-                ].map((dir) => {
-                    return rm(dir, {
-                        recursive: true,
-                        force: true,
-                    });
-                }),
+            assert.strictEquals(
+                await readFile(join(debugLogDir, logFile), 'utf8'),
+                `${JSON.stringify({
+                    ...metadata,
+                    ...entry,
+                })}\n`,
             );
+        } finally {
+            await rm(debugLogDir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('waits for the previous batch before appending the next one', async () => {
+        await mkdir(debugLogDir, {
+            recursive: true,
+        });
+        const writeLog = appendFile;
+        const firstWriteStarted = Promise.withResolvers<void>();
+        const releaseFirstWrite = Promise.withResolvers<void>();
+        const writeMock = mock.method(
+            fsPromises,
+            'appendFile',
+            async (...args: Parameters<typeof appendFile>) => {
+                if (!writeMock.mock.callCount()) {
+                    firstWriteStarted.resolve();
+                    await releaseFirstWrite.promise;
+                }
+                await writeLog(...args);
+            },
+        );
+        syncBuiltinESMExports();
+        const windows = [
+            'first-window',
+            'second-window',
+        ];
+        const written = Promise.all(
+            windows.map((windowId) => {
+                return appendDebugLog({
+                    windowId,
+                    pageUrl: '',
+                    entries: [
+                        entry,
+                    ],
+                });
+            }),
+        );
+        try {
+            await Promise.race([
+                firstWriteStarted.promise,
+                written,
+            ]);
+            assert.strictEquals(writeMock.mock.callCount(), 1);
+            releaseFirstWrite.resolve();
+            await written;
+
+            const files = (await readdir(debugLogDir)).toSorted();
+            const contents = await Promise.all(
+                files.map((file) => readFile(join(debugLogDir, file), 'utf8')),
+            );
+            assert.strictEquals(
+                contents.join(''),
+                windows
+                    .map((windowId) => {
+                        return `${JSON.stringify({
+                            windowId,
+                            pageUrl: '',
+                            ...entry,
+                        })}\n`;
+                    })
+                    .join(''),
+            );
+        } finally {
+            releaseFirstWrite.resolve();
+            await written;
+            writeMock.mock.restore();
+            syncBuiltinESMExports();
+            await rm(debugLogDir, {
+                recursive: true,
+                force: true,
+            });
         }
     });
 });

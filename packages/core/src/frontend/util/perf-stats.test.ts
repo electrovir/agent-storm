@@ -17,14 +17,21 @@ describe(recordPerf.name, () => {
 
         recordPerf(render, 1);
         recordPerf(render, 5);
+        recordPerf(
+            {
+                category: PerfCategory.Render,
+                name: 'vir-second-test',
+            },
+            1,
+        );
         const finished = takePerfWindow();
         recordPerf(render, 7);
         assert.strictEquals(finished(PerfCategory.Render), read(PerfCategory.Render));
         assert.deepEquals(
             [
-                earlier[0],
-                finished(PerfCategory.Render)[0],
-                peekPerfWindow()(PerfCategory.Render)[0],
+                earlier.timings[0],
+                finished(PerfCategory.Render).timings[0],
+                peekPerfWindow()(PerfCategory.Render).timings[0],
             ],
             [
                 {
@@ -47,6 +54,18 @@ describe(recordPerf.name, () => {
                 },
             ],
         );
+        assert.deepEquals(
+            [
+                earlier.count,
+                finished(PerfCategory.Render).count,
+                peekPerfWindow()(PerfCategory.Render).count,
+            ],
+            [
+                2,
+                5,
+                1,
+            ],
+        );
         takePerfWindow();
     });
 
@@ -64,8 +83,9 @@ describe(recordPerf.name, () => {
         );
 
         assert.strictEquals(read(PerfCategory.Render), renders);
-        assert.isLengthExactly(requests, 0);
-        assert.isLengthExactly(read(PerfCategory.Request), 1);
+        assert.isLengthExactly(requests.timings, 0);
+        assert.isLengthExactly(read(PerfCategory.Request).timings, 1);
+        assert.strictEquals(requests.count, 0);
         takePerfWindow();
     });
 });

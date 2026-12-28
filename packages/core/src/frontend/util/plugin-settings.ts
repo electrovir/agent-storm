@@ -6,6 +6,7 @@ import {
     omitObjectKeys,
     typedObjectFromEntries,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 
@@ -192,7 +193,7 @@ function readStoredValues({
     settings,
 }: Readonly<{
     pluginId: string;
-    settings: Readonly<Pick<Settings, 'pluginSettings'>> | undefined;
+    settings: Readonly<SelectFrom<Settings, {pluginSettings: true}>> | undefined;
 }>): Readonly<Record<string, unknown>> {
     const stored = settings?.pluginSettings?.[pluginId];
     return checkValidShape(stored, objectShape) ? stored : {};
@@ -208,7 +209,7 @@ export function resolvePluginSettings<const Fields extends PluginSettingFields>(
     settings,
 }: Readonly<{
     plugin: PluginWithSettings<Fields>;
-    settings: Readonly<Pick<Settings, 'pluginSettings'>> | undefined;
+    settings: Readonly<SelectFrom<Settings, {pluginSettings: true}>> | undefined;
 }>) {
     const stored = readStoredValues({
         pluginId: plugin.id,
@@ -292,7 +293,7 @@ export function restorePluginSettings({
     plugin,
     settings,
 }: Readonly<{
-    plugin: Readonly<Pick<PluginWithSettings<PluginSettingFields>, 'id'>>;
+    plugin: Readonly<SelectFrom<PluginWithSettings<PluginSettingFields>, {id: true}>>;
     settings: Readonly<Settings>;
 }>): Settings {
     return {
@@ -307,7 +308,7 @@ export function isPluginSettingsModified<const Fields extends PluginSettingField
     settings,
 }: Readonly<{
     plugin: PluginWithSettings<Fields>;
-    settings: Readonly<Pick<Settings, 'pluginSettings'>>;
+    settings: Readonly<SelectFrom<Settings, {pluginSettings: true}>>;
 }>) {
     const resolved: Readonly<Record<string, unknown>> = resolvePluginSettings({
         plugin,

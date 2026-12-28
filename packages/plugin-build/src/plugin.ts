@@ -16,6 +16,7 @@ import {
     reviewModelSettingsSection,
 } from './ui/elements/build-settings-sections.js';
 import {viewerPane} from './ui/elements/viewer-pane.js';
+import {quickSearchShortcutAction} from './ui/elements/vir-build-quick-search-modal.element.js';
 import {voiceActivity} from './ui/elements/voice-activity.js';
 import {composerShortcutActions} from './util/composer-shortcuts.js';
 
@@ -43,6 +44,9 @@ export const buildPlugin = definePlugin({
         authMethodsOnboardingStep,
         backgroundAuthOnboardingStep,
     ],
-    shortcutActions: getObjectTypedValues(composerShortcutActions),
+    shortcutActions: [
+        ...getObjectTypedValues(composerShortcutActions),
+        quickSearchShortcutAction,
+    ],
     notificationTypes: getObjectTypedValues(buildNotificationTypes),
 });

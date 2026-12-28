@@ -1,5 +1,5 @@
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, log, type MaybePromise} from '@augment-vir/common';
+import {extractErrorMessage, log, type MaybePromise, type SelectFrom} from '@augment-vir/common';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {PassThrough} from 'node:stream';
@@ -32,7 +32,7 @@ const jsonRpcMessageShape = defineShape({
 
 /** A response to a request none of this connection's requests made. */
 export type UnmatchedJsonRpcResponse = Readonly<
-    Pick<typeof jsonRpcMessageShape.runtimeType, 'id' | 'result' | 'error'>
+    SelectFrom<typeof jsonRpcMessageShape.runtimeType, {id: true; result: true; error: true}>
 >;
 
 /** Same as the daemon-hosted process, but a child of this server that stops with it. */

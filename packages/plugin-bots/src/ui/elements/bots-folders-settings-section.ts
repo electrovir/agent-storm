@@ -1,27 +1,32 @@
-import {defineSettingsSection} from '@agent-storm/core/frontend';
+import {defineSettingsSection, SettingsSection} from '@agent-storm/core/frontend';
 import {html} from 'element-vir';
 import {botsPluginId} from '../../bots-api.js';
 import {findBotsState} from '../../util/bots-state.js';
-import {VirBotsFolders} from './vir-bots-folders.element.js';
+import {VirBotsInstall} from './vir-bots-install.element.js';
 
-/** Each repo whose config may list bots, whether Allow Bots is on for it, and its bots. */
+/** Each repo whose config may list bots, including dismissed bots. */
 export const botsFoldersSettingsSection = defineSettingsSection({
     pluginId: botsPluginId,
     name: 'folders',
-    label: 'Folders',
+    label: 'Bot installations',
+    coreSection: SettingsSection.Bots,
     searchTerms: [
         'enable',
-        'approve',
+        'install',
         'folder',
         'repo',
     ],
-    schemaCardTitle: undefined,
-    schemaKeys: [],
     render({context}) {
         return html`
-            <${VirBotsFolders.assign({
-                snapshot: findBotsState(context).snapshot.value,
-            })}></${VirBotsFolders}>
+            <span class="card-title">Bot installations</span>
+            ${findBotsState(context).snapshot.value.state?.repos.map((repo) => {
+                return html`
+                    <${VirBotsInstall.assign({
+                        repo,
+                        isListingInstalledBots: true,
+                    })}></${VirBotsInstall}>
+                `;
+            })}
         `;
     },
 });

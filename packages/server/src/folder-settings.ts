@@ -18,10 +18,11 @@ import {
     omitObjectKeys,
     type MaybePromise,
     type ReadonlyDeep,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {
-    findTrustingFolder,
+    findFolderTrust,
     isReviewFolder,
     normalizePath,
     readTrustedFolders,
@@ -29,21 +30,20 @@ import {
     tryGit,
 } from 'agent-storm-util';
 import {
+    configFileParsers,
     ConfigFileType,
     deduceFileType,
     findConfigFile,
     MultipleConfigFilesError,
-    parseConfigContents,
-    rawFileContentParsers,
     type FindConfigFilesUpwardParams,
 } from 'config-vir';
 import {type AnyDuration} from 'date-vir';
-import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {dirname, extname, isAbsolute, join, resolve} from 'node:path';
 import {assertValidShape, assertWrapValidShape} from 'object-shape-tester';
 import {loadAppStateSnapshot, updateAppState} from './app-state.js';
+import {hashText, parseExecutableSettingsFile} from './settings-file.js';
 
 type DecidedFolderSettings = ReadonlyDeep<typeof decidedFolderSettingsShape.runtimeType>;
 
@@ -75,14 +75,10 @@ const executableFileTypes: ReadonlyArray<ConfigFileType> = [
     ConfigFileType.Js,
 ];
 
-function hashText(text: string) {
-    return createHash('sha256').update(text).digest('hex');
-}
-
 /** Settings file reads still running, shared so concurrent callers read each file once. */
 const folderSettingsTextReads = new Map<
     string,
-    Promise<Pick<FolderSettingsFile, 'text' | 'contentHash'>>
+    Promise<SelectFrom<FolderSettingsFile, {text: true; contentHash: true}>>
 >();
 
 function readFolderSettingsText(path: string) {
@@ -90,58 +86,19 @@ function readFolderSettingsText(path: string) {
     if (pending) {
         return pending;
     }
-    const read = readFile(path, 'utf8')
-        .catch(() => '')
-        .then((text) => {
-            return {
-                text,
-                contentHash: text ? hashText(text) : '',
-            };
-        })
-        .finally(() => {
-            if (folderSettingsTextReads.get(path) === read) {
-                folderSettingsTextReads.delete(path);
-            }
-        });
+    const read = readFile(path, 'utf8').then(finishRead, () => finishRead(''));
     folderSettingsTextReads.set(path, read);
     return read;
-}
 
-/**
- * Each TS or JS settings file is run once per text, so a change to a file it imports isn't seen
- * until its own text changes. A failed run is cached too, so it sticks until the file's text
- * changes. `parseConfigContents` runs them with tsx's `tsImport`, which leaves its module hooks
- * installed after every call. Rerun on each folder sweep, the nested `require` hooks overflow the
- * stack of every later `require.resolve` in the server, which the Claude Agent SDK reports as its
- * binary not being installed.
- */
-const executableSettingsCache = new Map<
-    string,
-    {
-        contentHash: string;
-        parsed: Promise<unknown>;
+    function finishRead(text: string) {
+        if (folderSettingsTextReads.get(path) === read) {
+            folderSettingsTextReads.delete(path);
+        }
+        return {
+            text,
+            contentHash: text ? hashText(text) : '',
+        };
     }
->();
-
-function parseExecutableSettingsFile({
-    path,
-    contentHash,
-}: Readonly<{
-    path: string;
-    contentHash: string;
-}>) {
-    const cached = executableSettingsCache.get(path);
-    if (cached?.contentHash === contentHash) {
-        return cached.parsed;
-    }
-    const parsed = parseConfigContents({
-        configPath: path,
-    });
-    executableSettingsCache.set(path, {
-        contentHash,
-        parsed,
-    });
-    return parsed;
 }
 
 const pendingFolderRemoteUrls = new Map<string, Promise<string>>();
@@ -269,9 +226,11 @@ async function readFolderSettingsFile({
                   path,
                   contentHash,
               })
-            : assertWrap.isDefined(rawFileContentParsers[assertWrap.isDefined(fileType)])({
-                  rawContents: text,
-              });
+            : assertWrap
+                  .hasKey(configFileParsers[assertWrap.isDefined(fileType)], 'parseRawContents')
+                  .parseRawContents({
+                      rawContents: text,
+                  });
         assertValidShape(parsed, agentStormConfigShape, {}, 'Invalid Agent Storm config.');
         /** These fields run commands, so they're held back until the user approves the file. */
         const postWorktreeCommandField = parsed.postWorktreeCmd ? 'postWorktreeCmd' : '';
@@ -425,10 +384,10 @@ export async function readFolderSettingsFiles({
     readTrustedPaths?: typeof readTrustedFolders | undefined;
 }>): Promise<FolderSettingsFile[]> {
     if (
-        !findTrustingFolder({
+        !(await findFolderTrust({
             folder,
             trustedFolders: await readTrustedPaths(),
-        })
+        }))
     ) {
         return [];
     } else if (isReviewFolder(folder)) {
@@ -669,15 +628,15 @@ function createFolderSettingsBatchReaders() {
 
     return {
         findPaths(params: Readonly<FindConfigFilesUpwardParams>) {
-            reads.pathsByDirectory ??= new Map();
+            reads.pathsByDirectory ||= new Map();
             return findFolderSettingsPaths(params, reads.pathsByDirectory);
         },
         readDecisions() {
-            reads.decisions ??= loadFolderSettingsDecisions();
+            reads.decisions ||= loadFolderSettingsDecisions();
             return reads.decisions;
         },
         readTrustedPaths() {
-            reads.trustedPaths ??= readTrustedFolders();
+            reads.trustedPaths ||= readTrustedFolders();
             return reads.trustedPaths;
         },
     };
@@ -687,13 +646,15 @@ function createFolderSettingsBatchReaders() {
  * Returns approval flags in the same order as the folders. Shares settings searches for common
  * ancestor directories within one poll.
  */
-export async function readFoldersWithSettingsApproval<Folder extends Pick<FolderInfo, 'path'>>(
-    folders: ReadonlyArray<Readonly<Folder>>,
-) {
+export async function readFoldersWithSettingsApproval<
+    Folder extends SelectFrom<FolderInfo, {path: true}>,
+>(folders: ReadonlyArray<Readonly<Folder>>) {
+    const now = Date.now();
     let readOptions: ReturnType<typeof createFolderSettingsBatchReaders> | undefined;
-    const flags = folders.map(({path}) => {
+    let pending: {indexes: number[]; reads: Promise<boolean>[]} | undefined;
+    const unapprovedSettingsByIndex = folders.map(({path}, index) => {
         const entry = folderSettingsCache.get(path);
-        const cached = entry && readCachedFolderSettings(entry, Date.now());
+        const cached = readCachedFolderSettings(entry, now);
         if (cached && check.isNotPromise(cached)) {
             return cached.hasUnapprovedSettings;
         }
@@ -704,26 +665,37 @@ export async function readFoldersWithSettingsApproval<Folder extends Pick<Folder
         }
         if (!cached) {
             /** Created on the first cache miss, so an all-cached poll allocates none. */
-            readOptions ??= createFolderSettingsBatchReaders();
+            readOptions ||= createFolderSettingsBatchReaders();
         }
-        const snapshot = cached ?? loadFolderSettingsSnapshot(normalizedFolder, readOptions);
+        const snapshot = cached || loadFolderSettingsSnapshot(normalizedFolder, readOptions);
         if (!check.isPromise(snapshot)) {
             return snapshot.hasUnapprovedSettings;
         }
-        const pending = approvalFlagsByPendingSettings.get(snapshot);
-        if (pending) {
-            return pending;
+        const existingRead = approvalFlagsByPendingSettings.get(snapshot);
+        const approvalRead =
+            existingRead || snapshot.then(({hasUnapprovedSettings}) => hasUnapprovedSettings);
+        if (!existingRead) {
+            approvalFlagsByPendingSettings.set(snapshot, approvalRead);
         }
-        const approvalFlag = snapshot.then(({hasUnapprovedSettings}) => hasUnapprovedSettings);
-        approvalFlagsByPendingSettings.set(snapshot, approvalFlag);
-        return approvalFlag;
+        pending ||= {
+            indexes: [],
+            reads: [],
+        };
+        pending.indexes.push(index);
+        pending.reads.push(approvalRead);
+        return false;
     });
-    /** Awaiting only when a folder needs a read keeps the usual all-cached poll free of promises. */
+    if (pending) {
+        const resolvedFlags = await Promise.all(pending.reads);
+        pending.indexes.forEach((folderIndex, pendingIndex) => {
+            unapprovedSettingsByIndex[folderIndex] = assertWrap.isDefined(
+                resolvedFlags[pendingIndex],
+            );
+        });
+    }
     return {
         folders,
-        unapprovedSettingsByIndex: flags.every(check.isNotPromise)
-            ? flags
-            : await Promise.all(flags.map((flag) => Promise.resolve(flag))),
+        unapprovedSettingsByIndex,
     };
 }
 

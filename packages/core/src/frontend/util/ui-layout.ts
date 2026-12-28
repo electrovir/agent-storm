@@ -10,12 +10,12 @@ import {
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
-    filterMap,
+    getObjectTypedKeys,
     getOrSetFromMap,
     omitObjectKeys,
     PromiseQueue,
-    removeDuplicates,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {Observable} from 'element-vir';
@@ -39,7 +39,9 @@ export type UiLayoutObservable = ReturnType<typeof createUiLayout>;
  * from any window. Changes apply here right away and save in the background; the server's revision,
  * polled with the folder list, pulls in changes made in other windows.
  */
-export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, 'listen'>>) {
+export function createUiLayout(
+    folderData: Readonly<SelectFrom<FolderDataObservable, {listen: true}>>,
+) {
     const observable = new Observable<{
         /** Undefined until the first load answers. */
         layout: Readonly<UiLayout> | undefined;
@@ -95,34 +97,35 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
         previous: Readonly<UiLayout> | undefined,
         next: Readonly<UiLayout>,
     ) {
-        return filterMap(
-            removeDuplicates([
-                ...Object.keys(previous?.tabLayouts || {}),
-                ...Object.keys(next.tabLayouts),
-                ...Object.keys(next.tabSelections),
-            ]),
-            (folder) => {
-                const isSharedChanged = !check.deepEquals(
-                    previous?.tabLayouts[folder],
-                    next.tabLayouts[folder],
-                );
-                if (
-                    !isSharedChanged &&
-                    check.deepEquals(previous?.tabSelections[folder], next.tabSelections[folder])
-                ) {
-                    return undefined;
-                }
-                return {
-                    folder,
-                    isSharedChanged,
-                    groupIds: Object.keys(next.tabLayouts[folder]?.groups || {}),
-                    previousServerSelection: previous?.tabSelections[folder],
-                    serverSelection: next.tabSelections[folder],
-                    windowSelection: observable.value.selections[folder],
-                };
-            },
-            check.isDefined,
-        );
+        const folders = new Set(previous && getObjectTypedKeys(previous.tabLayouts));
+        getObjectTypedKeys(next.tabLayouts).forEach((folder) => {
+            folders.add(folder);
+        });
+        getObjectTypedKeys(next.tabSelections).forEach((folder) => {
+            folders.add(folder);
+        });
+        const changedFolders = [];
+        for (const folder of folders) {
+            const isSharedChanged = !check.deepEquals(
+                previous?.tabLayouts[folder],
+                next.tabLayouts[folder],
+            );
+            if (
+                !isSharedChanged &&
+                check.deepEquals(previous?.tabSelections[folder], next.tabSelections[folder])
+            ) {
+                continue;
+            }
+            changedFolders.push({
+                folder,
+                isSharedChanged,
+                groupIds: getObjectTypedKeys(next.tabLayouts[folder]?.groups || {}),
+                previousServerSelection: previous?.tabSelections[folder],
+                serverSelection: next.tabSelections[folder],
+                windowSelection: observable.value.selections[folder],
+            });
+        }
+        return changedFolders;
     }
 
     function setLayout(layout: Readonly<UiLayout>, source: string) {
@@ -355,6 +358,21 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
         });
     }
 
+    function* readRememberedValues({window, browser, key}: Readonly<RememberedSelection>) {
+        const windowValue = window.read();
+        if (windowValue) {
+            yield windowValue;
+        }
+        const browserValue = browser.read();
+        if (browserValue) {
+            yield browserValue;
+        }
+        const savedValue = observable.value.layout?.rememberedSelections[key];
+        if (savedValue) {
+            yield savedValue;
+        }
+    }
+
     return Object.assign(observable, {
         getTabLayout,
         updateTabLayout,
@@ -372,35 +390,35 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
             if (!current) {
                 return;
             }
-            const next = {
-                ...current,
-                mainTabOrder: [
-                    ...(order || current.mainTabOrder),
-                ],
-                enabledActivities: {
-                    ...(enabledActivities || current.enabledActivities),
-                },
-            };
+            const mainTabOrder =
+                order && !check.deepEquals(order, current.mainTabOrder)
+                    ? [...order]
+                    : current.mainTabOrder;
+            const nextEnabledActivities =
+                enabledActivities && !check.deepEquals(current.enabledActivities, enabledActivities)
+                    ? {
+                          ...enabledActivities,
+                      }
+                    : current.enabledActivities;
             if (
-                check.deepEquals(next.mainTabOrder, current.mainTabOrder) &&
-                check.deepEquals(next.enabledActivities, current.enabledActivities)
+                mainTabOrder === current.mainTabOrder &&
+                nextEnabledActivities === current.enabledActivities
             ) {
                 return;
             }
-            setLayout(next, 'setActivityBar');
+            setLayout(
+                {
+                    ...current,
+                    mainTabOrder,
+                    enabledActivities: nextEnabledActivities,
+                },
+                'setActivityBar',
+            );
             void save(() => {
                 return fetchApi(activityBarSaveEndpoint, HttpMethod.Put, {
                     requestData: {
-                        order: order
-                            ? [
-                                  ...order,
-                              ]
-                            : undefined,
-                        enabledActivities: enabledActivities
-                            ? {
-                                  ...enabledActivities,
-                              }
-                            : undefined,
+                        order: order ? mainTabOrder : undefined,
+                        enabledActivities: enabledActivities ? nextEnabledActivities : undefined,
                     },
                 });
             });
@@ -410,11 +428,19 @@ export function createUiLayout(folderData: Readonly<Pick<FolderDataObservable, '
          * then the server's. The caller uses the first one that still exists.
          */
         readRemembered(memory: Readonly<RememberedSelection>) {
-            return [
-                memory.window.read(),
-                memory.browser.read(),
-                observable.value.layout?.rememberedSelections[memory.key],
-            ].filter(check.isTruthy);
+            return [...readRememberedValues(memory)];
+        },
+        findRemembered<Result>(
+            memory: Readonly<RememberedSelection>,
+            select: (value: string) => Result | undefined,
+        ) {
+            for (const value of readRememberedValues(memory)) {
+                const result = select(value);
+                if (result != undefined) {
+                    return result;
+                }
+            }
+            return undefined;
         },
         /** Remembers `value` at every level of `memory`. `undefined` forgets it at every level. */
         rememberSelection({

@@ -31,13 +31,14 @@ const frontendIndexStatOptions = {
     bigint: true,
 } as const;
 
+/**
+ * Resolves `undefined` when the read was stale or failed, so the result isn't cached. Resolves `''`
+ * when `index.html` has no module script, which is cached like any other id.
+ */
 async function readBuildIdForRevision(revision: Readonly<BigIntStats>) {
     try {
         const indexHtml = await readFile(frontendIndexPath, 'utf8');
         const buildId = /<script type="module"[^>]*\ssrc="([^"]+)"/.exec(indexHtml)?.[1];
-        if (!buildId) {
-            return '';
-        }
         /** Checking after the read drops an id read while a build was rewriting `index.html`. */
         const current = await stat(frontendIndexPath, frontendIndexStatOptions);
         return current.isFile() &&
@@ -45,10 +46,10 @@ async function readBuildIdForRevision(revision: Readonly<BigIntStats>) {
                 current,
                 expected: revision,
             })
-            ? buildId
-            : '';
+            ? buildId || ''
+            : undefined;
     } catch {
-        return '';
+        return undefined;
     }
 }
 
@@ -57,7 +58,7 @@ async function readBuildIdForRevision(revision: Readonly<BigIntStats>) {
  * build changes any of its code. Empty while `index.html` is missing or half written.
  */
 export function readFrontendBuildId() {
-    frontendBuildCache.inFlightRead ??= readFrontendBuildIdNow();
+    frontendBuildCache.inFlightRead ||= readFrontendBuildIdNow();
     return frontendBuildCache.inFlightRead;
 }
 
@@ -85,17 +86,19 @@ async function readFrontendBuildIdNow() {
     }
     const pending = {
         revision,
-        buildId: readBuildIdForRevision(revision),
+        buildId: readBuildIdForRevision(revision).then((buildId) => {
+            if (frontendBuildCache.current === pending) {
+                frontendBuildCache.current =
+                    buildId == undefined
+                        ? undefined
+                        : {
+                              revision,
+                              buildId,
+                          };
+            }
+            return buildId || '';
+        }),
     };
     frontendBuildCache.current = pending;
-    const buildId = await pending.buildId;
-    if (frontendBuildCache.current === pending) {
-        frontendBuildCache.current = buildId
-            ? {
-                  revision,
-                  buildId,
-              }
-            : undefined;
-    }
-    return buildId;
+    return pending.buildId;
 }

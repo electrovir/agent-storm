@@ -2,7 +2,7 @@
 
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {editorSurfaceTheme} from '@agent-storm/plugin-diff/src/ui/elements/diff-editor-colors.js';
-import {loadSyntaxExtensions} from '@agent-storm/plugin-diff/src/util/diff-syntax.js';
+import {loadSyntaxExtensionsForAsyncProp} from '@agent-storm/plugin-diff/src/util/diff-syntax.js';
 import {defaultKeymap, history, historyKeymap, indentWithTab} from '@codemirror/commands';
 import {bracketMatching, foldGutter, foldKeymap, indentOnInput} from '@codemirror/language';
 import {highlightSelectionMatches, search, searchKeymap} from '@codemirror/search';
@@ -111,9 +111,8 @@ export const VirFilesEditor = defineAppElement<{
              * mounting again when it lands, which would lose the cursor and scroll position.
              */
             syntax: asyncProp({
-                async updateCallback({path}: Readonly<{path: string}>) {
-                    return await loadSyntaxExtensions(path).catch(() => []);
-                },
+                equalityCheck: Object.is,
+                updateCallback: loadSyntaxExtensionsForAsyncProp,
             }),
         };
     },
@@ -141,9 +140,7 @@ export const VirFilesEditor = defineAppElement<{
         });
     },
     render({inputs, state, updateState, host, dispatch, events}) {
-        state.syntax.update({
-            path: inputs.document.path,
-        });
+        state.syntax.update(inputs.document.path);
 
         if (state.editorParent && state.syntax.isResolved()) {
             const view = state.view;

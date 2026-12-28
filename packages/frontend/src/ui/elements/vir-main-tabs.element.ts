@@ -1,35 +1,26 @@
-import {parsePaneGroupKey, type UiLayout} from '@agent-storm/common';
+import {type UiLayout} from '@agent-storm/common';
 import {
     AgentStormMarkIcon,
     countElementsBefore,
     defineAppElement,
     findElementIndexAt,
-    indexContributionsById,
+    groupPaneAttentionScopes,
     isActivityEnabled,
-    listInlineTabElements,
-    PaneAttention,
-    paneAttentionPriority,
-    resolvePaneTabState,
+    isPointerDragPress,
+    paneAttentionDisplays,
+    queryInlineTabElements,
     sidebarContextMenuOffset,
     toStaticTabRoute,
     trackPointerDrag,
-    type AnyPaneDefinition,
     type AppContext,
+    type PaneAttention,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {
-    filterMap,
-    getObjectTypedKeys,
-    getObjectTypedValues,
-    getOrSetFromMap,
-} from '@augment-vir/common';
+import {type PartialWithUndefined} from '@augment-vir/common';
 import {css, guard, html, listen, nothing} from 'element-vir';
 import {type FullSpaRoute} from 'spa-router-vir';
 import {
-    createColoredIcon,
     createSizedIcon,
-    LucideCircleIcon,
-    LucideMessageCircleQuestionMarkIcon,
     LucideTriangleExclamationPointIcon,
     PopoverAnchor,
     PopoverTrigger,
@@ -40,11 +31,10 @@ import {
     ViraTabsBarDirection,
     viraThemeByKeys,
     ViraThemeColorName,
-    type ViraIconSvg,
     type ViraMenuItemEntry,
     type ViraTab,
 } from 'vira';
-import {findActivityById, orderMainTabs} from '../../util/activity-route.js';
+import {emptyActivitySubPaths, findActivityById, orderMainTabs} from '../../util/activity-route.js';
 import {
     getPendingActivityIdSet,
     listActivityToggles,
@@ -66,19 +56,6 @@ const mainTabMenuTrigger = ViraMenuTrigger.assign({
     popoverAnchor: PopoverAnchor.Mouse,
     popoverOffset: sidebarContextMenuOffset,
 });
-const attentionIcons: Record<PaneAttention, ViraIconSvg> = {
-    [PaneAttention.Question]: createColoredIcon(
-        createSizedIcon(LucideMessageCircleQuestionMarkIcon, 14),
-        {
-            'vira-icon-stroke-color': viraThemeByKeys.yellow.foreground.header.foreground.value,
-        },
-    ),
-    [PaneAttention.NewReply]: createColoredIcon(createSizedIcon(LucideCircleIcon, 10), {
-        'vira-icon-stroke-color': viraThemeByKeys.blue.foreground.body.foreground.value,
-        'vira-icon-fill-color': viraThemeByKeys.blue.foreground.body.foreground.value,
-    }),
-};
-
 /** The enabled tabs per tab order, until the enabled activities setting changes. */
 const shownTabsByOrder = new WeakMap<
     AppContext['activities'],
@@ -127,6 +104,77 @@ const mainTabDisplaysByActivity = new WeakMap<
 >();
 const currentMainTabRouteByHost = new WeakMap<HTMLElement, FullSpaRoute>();
 
+const tabUrlsByPaths = new WeakMap<
+    ReadonlyArray<string>,
+    Readonly<{
+        href: string;
+        basePath: typeof router.params.basePath;
+        sanitizeRoute: typeof router.params.sanitizeRoute;
+        destination: ReadonlyArray<string>;
+        result: ReturnType<typeof router.createRouteUrl>;
+    }>
+>();
+
+/**
+ * Reuses a tab's last URL while the location, router params, and destination are unchanged, so a
+ * render doesn't build a route URL for every tab. The destination is compared in place, without
+ * allocating, because every tab runs it on each render.
+ */
+function readTabUrl({
+    tabPaths,
+    activityId,
+    subPaths = emptyActivitySubPaths,
+}: Readonly<
+    {
+        tabPaths: ReadonlyArray<string> | undefined;
+    } & PartialWithUndefined<{
+        activityId: string;
+        subPaths: ReadonlyArray<string>;
+    }>
+>) {
+    const href = globalThis.location.href;
+    const {basePath, sanitizeRoute} = router.params;
+    const cached = tabPaths && tabUrlsByPaths.get(tabPaths);
+    if (
+        cached?.href === href &&
+        cached.basePath === basePath &&
+        cached.sanitizeRoute === sanitizeRoute &&
+        cached.destination.length === (activityId == undefined ? 0 : subPaths.length + 1) &&
+        cached.destination[0] === activityId
+    ) {
+        let matchedPathCount = 1;
+        while (
+            matchedPathCount < cached.destination.length &&
+            cached.destination[matchedPathCount] === subPaths[matchedPathCount - 1]
+        ) {
+            matchedPathCount++;
+        }
+        if (matchedPathCount >= cached.destination.length) {
+            return cached.result;
+        }
+    }
+    const destination =
+        activityId == undefined
+            ? emptyActivitySubPaths
+            : [
+                  activityId,
+                  ...subPaths,
+              ];
+    const result = router.createRouteUrl({
+        paths: destination,
+    });
+    if (tabPaths) {
+        tabUrlsByPaths.set(tabPaths, {
+            href,
+            basePath,
+            sanitizeRoute,
+            destination,
+            result,
+        });
+    }
+    return result;
+}
+
 function createMainTabPaths(activityId: string) {
     const fullPaths = [
         activityId,
@@ -138,131 +186,12 @@ function createMainTabPaths(activityId: string) {
     };
 }
 
-type SavedTabLayouts = Readonly<UiLayout['tabLayouts']>;
-type SavedPaneTabs = Readonly<SavedTabLayouts[string]['tabs']>;
-const paneAttentionReadersByList = new WeakMap<
-    AppContext['panes'],
-    ReturnType<typeof createPaneAttentionGroupReader>
->();
-
-function createTabAttentionSource(
-    tab: Readonly<SavedPaneTabs[string]>,
-    pane: Readonly<AnyPaneDefinition>,
-) {
-    return {
-        pane,
-        tabState: resolvePaneTabState({
-            tabStateShape: pane.tabStateShape,
-            tab,
-        }),
-    };
-}
-
-function createPaneAttentionGroupReader(panes: AppContext['panes']) {
-    if (!panes.some((pane) => 'findAttention' in pane)) {
-        return undefined;
-    }
-    const sourcesByTab = new WeakMap<
-        Readonly<SavedPaneTabs[string]>,
-        ReturnType<typeof createTabAttentionSource> | undefined
-    >();
-    const sourcesByTabs = new WeakMap<
-        SavedPaneTabs,
-        ReturnType<typeof collectTabAttentionSources>
-    >();
-    let panesById: ReadonlyMap<AnyPaneDefinition['id'], AnyPaneDefinition> | undefined;
-
-    function collectTabAttentionSources(tabs: SavedPaneTabs) {
-        const sources = [];
-        for (const tab of getObjectTypedValues(tabs)) {
-            const source = getOrSetFromMap(sourcesByTab, tab, () => {
-                panesById ??= indexContributionsById(panes);
-                const pane = panesById.get(tab.kind);
-                return pane?.findAttention ? createTabAttentionSource(tab, pane) : undefined;
-            });
-            if (source) {
-                sources.push(source);
-            }
-        }
-        return sources;
-    }
-
-    function collectGroups(tabLayouts: SavedTabLayouts) {
-        const groups = [];
-        for (const key of getObjectTypedKeys(tabLayouts)) {
-            const tabs = tabLayouts[key]?.tabs;
-            if (!tabs) {
-                continue;
-            }
-            const sources = getOrSetFromMap(sourcesByTabs, tabs, () => {
-                return collectTabAttentionSources(tabs);
-            });
-            if (sources.length) {
-                groups.push({
-                    scope: parsePaneGroupKey(key).scope,
-                    sources,
-                });
-            }
-        }
-        return groups;
-    }
-
-    const groupsByLayout = new WeakMap<SavedTabLayouts, ReturnType<typeof collectGroups>>();
-    return (tabLayouts: SavedTabLayouts) => {
-        return getOrSetFromMap(groupsByLayout, tabLayouts, () => collectGroups(tabLayouts));
-    };
-}
-
-function groupPaneAttentionScopes(context: AppContext) {
-    const tabLayouts = context.uiLayout.value.layout?.tabLayouts;
-    if (!tabLayouts) {
-        return undefined;
-    }
-    const readGroups = getOrSetFromMap(paneAttentionReadersByList, context.panes, () => {
-        return createPaneAttentionGroupReader(context.panes);
+function readRestoredSubPaths(context: Readonly<AppContext>, tabId: string) {
+    const tab = findActivityById(context.activities, tabId);
+    return tab?.findRestoredSubPaths?.({
+        context,
+        state: context.activityStates[tabId],
     });
-    if (!readGroups) {
-        return undefined;
-    }
-    const groups = readGroups(tabLayouts);
-    /** Stays undefined while no pane reports attention, so most renders allocate no sets. */
-    let scopesByAttention:
-        | Partial<Record<PaneAttention, Set<(typeof groups)[number]['scope']>>>
-        | undefined;
-    for (const {scope, sources} of groups) {
-        for (const {pane, tabState} of sources) {
-            const attention = pane.findAttention?.({
-                tabState,
-                context,
-            });
-            if (attention) {
-                scopesByAttention ??= {};
-                const scopes = (scopesByAttention[attention] ??= new Set());
-                scopes.add(scope);
-            }
-        }
-    }
-    if (!scopesByAttention) {
-        return undefined;
-    }
-    return filterMap(
-        paneAttentionPriority,
-        (attention, index) => {
-            const scopes = scopesByAttention[attention];
-            return (
-                scopes && {
-                    attention,
-                    scopes,
-                    laterScopes: filterMap(
-                        paneAttentionPriority.slice(index + 1),
-                        (laterAttention) => scopesByAttention[laterAttention],
-                        check.isDefined,
-                    ),
-                }
-            );
-        },
-        check.isDefined,
-    );
 }
 
 function findTabAttention(
@@ -276,16 +205,12 @@ function findTabAttention(
     for (const {attention, scopes, laterScopes} of paneAttentionScopes) {
         for (const scope of scopes) {
             const cached = shownAttentionsByScope?.get(scope);
-            const shownAttentions = cached ?? tab.findShownPaneAttentions(scope);
+            const shownAttentions = cached || tab.findShownPaneAttentions(scope);
             if (shownAttentions.includes(attention)) {
                 return attention;
             }
-            if (
-                !cached &&
-                laterScopes.length &&
-                laterScopes.some((candidate) => candidate.has(scope))
-            ) {
-                shownAttentionsByScope ??= new Map();
+            if (!cached && laterScopes?.some((candidate) => candidate.has(scope))) {
+                shownAttentionsByScope ||= new Map();
                 shownAttentionsByScope.set(scope, shownAttentions);
             }
         }
@@ -381,9 +306,11 @@ export const VirMainTabs = defineAppElement<{
         const pendingActivityIds = getPendingActivityIdSet(
             context.plugins.value.pendingActivityIds,
         );
-        const paneAttentionScopes = attentionTabIds.some((id) => !pendingActivityIds.has(id))
-            ? groupPaneAttentionScopes(context)
-            : undefined;
+        const paneAttentionScopes =
+            attentionTabIds.length &&
+            (!pendingActivityIds || attentionTabIds.some((id) => !pendingActivityIds.has(id)))
+                ? groupPaneAttentionScopes(context)
+                : undefined;
         function renderVisibilityMenu() {
             return renderMenuItemEntries(
                 listActivityToggles({
@@ -407,27 +334,24 @@ export const VirMainTabs = defineAppElement<{
             );
         }
 
-        function readRestoredSubPaths(tabId: string) {
-            const tab = findActivityById(host.instanceInputs.context.activities, tabId);
-            return tab?.findRestoredSubPaths?.({
-                context: host.instanceInputs.context,
-                state: host.instanceInputs.context.activityStates[tabId],
-            });
-        }
-
         /** A main tab returns to what it last had selected. */
         function toTargetRoute(tabId: string | undefined) {
             const targetId = tabId || host.instanceInputs.activityId;
             return {
                 paths: [
                     targetId,
-                    ...(readRestoredSubPaths(targetId) || []),
+                    ...(readRestoredSubPaths(host.instanceInputs.context, targetId) || []),
                 ],
             };
         }
 
         function onPointerDown(event: PointerEvent) {
-            const elements = listInlineTabElements(host.shadowRoot.querySelector(ViraTabs.tagName));
+            if (!isPointerDragPress(event)) {
+                return;
+            }
+            const elements = queryInlineTabElements(
+                host.shadowRoot.querySelector(ViraTabs.tagName),
+            );
             const draggedIndex = findElementIndexAt({
                 elements,
                 clientX: event.clientX,
@@ -437,49 +361,68 @@ export const VirMainTabs = defineAppElement<{
             if (!draggedTab) {
                 return;
             }
-            const dropTargets = elements.toSpliced(draggedIndex, 1);
             const dropLine = host.shadowRoot.querySelector<HTMLDivElement>('.drop-line');
-            const dropPreview: {position: number; frameId: number | undefined} = {
+            const dropPreview: {
+                position: number;
+                frameId: number | undefined;
+                lastBounds: Readonly<{offset: number; size: number}> | undefined;
+            } = {
                 position: 0,
                 frameId: undefined,
+                lastBounds: undefined,
             };
 
-            function findInsertIndex(position: number) {
-                return countElementsBefore({
-                    elements: dropTargets,
-                    position,
-                    isVertical,
-                });
+            let dropTargets: ReadonlyArray<Element> | undefined;
+            function readDropTargets() {
+                dropTargets ||= Array.from(elements).toSpliced(draggedIndex, 1);
+                return dropTargets;
             }
 
             function drawDropPreview(line: HTMLDivElement) {
-                const insertIndex = findInsertIndex(dropPreview.position);
+                const targets = readDropTargets();
+                const insertIndex = countElementsBefore({
+                    elements: targets,
+                    position: dropPreview.position,
+                    isVertical,
+                });
                 const hostRect = host.getBoundingClientRect();
                 const edge =
-                    dropTargets[insertIndex]?.getBoundingClientRect()[
-                        isVertical ? 'top' : 'left'
-                    ] ??
-                    dropTargets[insertIndex - 1]?.getBoundingClientRect()[
+                    targets[insertIndex]?.getBoundingClientRect()[isVertical ? 'top' : 'left'] ??
+                    targets[insertIndex - 1]?.getBoundingClientRect()[
                         isVertical ? 'bottom' : 'right'
                     ] ??
                     0;
+                const offset =
+                    edge - (isVertical ? hostRect.top : hostRect.left) - dropLineThicknessPx / 2;
+                const size = isVertical ? hostRect.width : hostRect.height;
+                if (
+                    dropPreview.lastBounds?.offset === offset &&
+                    dropPreview.lastBounds.size === size &&
+                    !line.hidden
+                ) {
+                    return;
+                }
                 Object.assign(
                     line.style,
                     isVertical
                         ? {
                               left: '0px',
-                              top: `${edge - hostRect.top - dropLineThicknessPx / 2}px`,
-                              width: `${hostRect.width}px`,
+                              top: `${offset}px`,
+                              width: `${size}px`,
                               height: `${dropLineThicknessPx}px`,
                           }
                         : {
-                              left: `${edge - hostRect.left - dropLineThicknessPx / 2}px`,
+                              left: `${offset}px`,
                               top: '0px',
                               width: `${dropLineThicknessPx}px`,
-                              height: `${hostRect.height}px`,
+                              height: `${size}px`,
                           },
                 );
                 line.hidden = false;
+                dropPreview.lastBounds = {
+                    offset,
+                    size,
+                };
             }
 
             trackPointerDrag({
@@ -505,9 +448,11 @@ export const VirMainTabs = defineAppElement<{
                     if (!endEvent) {
                         return;
                     }
-                    const insertIndex = findInsertIndex(
-                        isVertical ? endEvent.clientY : endEvent.clientX,
-                    );
+                    const insertIndex = countElementsBefore({
+                        elements: readDropTargets(),
+                        position: isVertical ? endEvent.clientY : endEvent.clientX,
+                        isVertical,
+                    });
                     const reorderedIds: string[] = [];
                     shownTabs.forEach((tab) => {
                         if (tab === draggedTab) {
@@ -542,10 +487,12 @@ export const VirMainTabs = defineAppElement<{
                 context,
                 state: context.activityStates[tab.id],
             });
-            const isPending = pendingActivityIds.has(tab.id);
+            const isPending = pendingActivityIds?.has(tab.id) ?? false;
             const label = tab.label;
             const attention = isPending ? undefined : findTabAttention(tab, paneAttentionScopes);
-            const icon = isPending ? pendingActivityIcon : attention && attentionIcons[attention];
+            const icon = isPending
+                ? pendingActivityIcon
+                : attention && paneAttentionDisplays[attention].icon;
             const cached = mainTabDisplaysByActivity.get(tab);
             if (
                 cached?.label === label &&
@@ -569,7 +516,7 @@ export const VirMainTabs = defineAppElement<{
                       `
                     : labelText,
                 icon,
-                paths: cached?.tab.paths ?? createMainTabPaths(tab.id),
+                paths: cached?.tab.paths || createMainTabPaths(tab.id),
             } satisfies ViraTab;
             mainTabDisplaysByActivity.set(tab, {
                 label,
@@ -583,7 +530,7 @@ export const VirMainTabs = defineAppElement<{
         tabDisplays.forEach((display) => {
             const tabId = display.paths.fullPaths[0];
             const destinationPaths = tabId
-                ? readRestoredSubPaths(tabId)
+                ? readRestoredSubPaths(context, tabId)
                 : toTargetRoute(tabId).paths;
             /** Lit compares a flat list, so include the length to keep each tab's paths distinct. */
             tabStripDependencies.push(display, destinationPaths?.length ?? 0);
@@ -594,9 +541,10 @@ export const VirMainTabs = defineAppElement<{
             }
         });
         tabStripDependencies.push(
-            router.createRouteUrl({
-                paths: [],
+            readTabUrl({
+                tabPaths: emptyActivitySubPaths,
             }).url,
+            router.params.sanitizeRoute,
             currentRoute,
             isVertical,
         );
@@ -630,7 +578,16 @@ export const VirMainTabs = defineAppElement<{
                                 tabs: tabDisplays,
                                 router: {
                                     createRouteUrl({paths}) {
-                                        return router.createRouteUrl(toTargetRoute(paths?.[0]));
+                                        const activityId =
+                                            paths?.[0] || host.instanceInputs.activityId;
+                                        return readTabUrl({
+                                            tabPaths: paths,
+                                            activityId,
+                                            subPaths: readRestoredSubPaths(
+                                                host.instanceInputs.context,
+                                                activityId,
+                                            ),
+                                        });
                                     },
                                     setRouteOnDirectNavigation({paths}, event) {
                                         return router.setRouteOnDirectNavigation(

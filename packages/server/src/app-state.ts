@@ -7,7 +7,7 @@ import {
     pushSubscriptionShape,
     savedRepoShape,
 } from '@agent-storm/common';
-import {getOrSetFromMap, type ReadonlyDeep} from '@augment-vir/common';
+import {type ReadonlyDeep} from '@augment-vir/common';
 import {normalizePath, readFileOrUndefined, writeFileAtomically} from 'agent-storm-util';
 import {
     defineShape,
@@ -96,6 +96,9 @@ const appStateShape = defineShape({
     notifications: optionalShape(
         [
             intersectShape(notificationShape, {
+                repoPath: optionalShape('', {
+                    alsoUndefined: true,
+                }),
                 /** The `audience` it was sent to. Missing when it went to everyone. */
                 audience: optionalShape(ownerAudienceShape, {
                     alsoUndefined: true,
@@ -126,7 +129,7 @@ const appStateRead: {
 };
 
 function readAppStateFile() {
-    const reading = (appStateRead.pending ??= {
+    const reading = (appStateRead.pending ||= {
         contents: readFileOrUndefined(appStatePath).finally(() => {
             if (appStateRead.pending === reading) {
                 appStateRead.pending = undefined;
@@ -156,7 +159,7 @@ export async function loadAppState(): Promise<AppState> {
 /** Reuses the last read-only snapshot when a fresh read finds the same contents. */
 export function loadAppStateSnapshot(): Promise<ReadonlyDeep<AppState>> {
     const reading = readAppStateFile();
-    reading.snapshot ??= reading.contents.then((contents) => {
+    reading.snapshot ||= reading.contents.then((contents) => {
         const cached = appStateRead.lastSnapshot;
         if (cached && cached.contents === contents) {
             return cached.value;
@@ -176,9 +179,15 @@ const savedRepoPathsByList = new WeakMap<ReadonlyDeep<AppState['repos']>, Readon
 /** Whether the current app-state file lists this exact repo path. */
 export async function hasSavedRepoPath(path: string) {
     const {repos} = await loadAppStateSnapshot();
-    const savedPaths = getOrSetFromMap(savedRepoPathsByList, repos, () => {
-        return new Set(repos.map(({path: repoPath}) => repoPath));
-    });
+    const cached = savedRepoPathsByList.get(repos);
+    if (cached) {
+        return cached.has(path);
+    }
+    const savedPaths = new Set<string>();
+    for (const repo of repos) {
+        savedPaths.add(repo.path);
+    }
+    savedRepoPathsByList.set(repos, savedPaths);
     return savedPaths.has(path);
 }
 

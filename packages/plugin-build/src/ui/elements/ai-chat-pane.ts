@@ -12,7 +12,7 @@ import {isReviewFolder} from '@agent-storm/plugin-review';
 import {extractErrorMessage} from '@augment-vir/common';
 import {html, keyed, listen} from 'element-vir';
 import {defineShape} from 'object-shape-tester';
-import {createSizedIcon, LucideMessageSquareIcon, ViraIcon} from 'vira';
+import {createSizedIcon, LucideMessageSquareIcon} from 'vira';
 import {aiChatPaneId, aiChatTabLabel, parseThreadScope} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 import {
@@ -21,6 +21,7 @@ import {
     newThreadScope,
     removeThread,
     storeThread,
+    type BuildState,
 } from '../../util/build-state.js';
 import {VirAiChatTabIcon} from './vir-ai-chat-tab-icon.element.js';
 import {VirAiChatTabTitle} from './vir-ai-chat-tab-title.element.js';
@@ -35,6 +36,15 @@ const aiChatTabStateShape = defineShape({
     /** Set on an extra tab in a thread's tabs, whose own thread stays out of the sidebar. */
     parentThreadId: '',
 });
+
+const chatTabIconBindings = new WeakMap<
+    Readonly<typeof aiChatTabStateShape.runtimeType>,
+    Readonly<{
+        state: BuildState;
+        threadId: string;
+        binding: ReturnType<typeof html>;
+    }>
+>();
 
 function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
     function setTabThread(threadId: string) {
@@ -51,12 +61,18 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
     const isSidebarThread = params.scope === newThreadScope;
     const buildState = findBuildState(params.context);
     const scopeThreadId = parseThreadScope(params.scope);
+    /**
+     * The new-thread screen's tab stores the thread it creates until the handoff to that thread
+     * resets the draft. A reload in between leaves the id behind, which would reopen that thread on
+     * every later new thread.
+     */
+    const threadId = (!isSidebarThread && params.tabState.threadId) || undefined;
     return keyed(
-        params.tabState.threadId || `draft:${params.tabId}`,
+        threadId || `draft:${params.tabId}`,
         html`
             <${VirAiChat.assign({
                 context: params.context,
-                threadId: params.tabState.threadId || undefined,
+                threadId,
                 repoPath: params.folder,
                 draftTabId: isSidebarThread ? undefined : params.tabId,
                 isShown: params.isDisplayed && params.isActive,
@@ -141,21 +157,28 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
     },
     renderTabIcon({tabState, context}) {
         const state = findBuildState(context);
-        return state && tabState.threadId
-            ? html`
-                  <${VirAiChatTabIcon.assign({
-                      threads: state.threads,
-                      sideChats: state.sideChats,
-                      paneThreads: state.paneThreads,
-                      threadId: tabState.threadId,
-                      icon: aiChatIcon,
-                  })}></${VirAiChatTabIcon}>
-              `
-            : html`
-                  <${ViraIcon.assign({
-                      icon: aiChatIcon,
-                  })}></${ViraIcon}>
-              `;
+        if (!state || !tabState.threadId) {
+            return undefined;
+        }
+        const cached = chatTabIconBindings.get(tabState);
+        if (cached?.state === state && cached.threadId === tabState.threadId) {
+            return cached.binding;
+        }
+        const binding = html`
+            <${VirAiChatTabIcon.assign({
+                threads: state.threads,
+                sideChats: state.sideChats,
+                paneThreads: state.paneThreads,
+                threadId: tabState.threadId,
+                icon: aiChatIcon,
+            })}></${VirAiChatTabIcon}>
+        `;
+        chatTabIconBindings.set(tabState, {
+            state,
+            threadId: tabState.threadId,
+            binding,
+        });
+        return binding;
     },
     findAttention({tabState, context}) {
         const state = findBuildState(context);

@@ -40,7 +40,7 @@ function containsProbedHost(node: unknown) {
                 return true;
             }
             cursor.node =
-                cursor.node.parentNode ??
+                cursor.node.parentNode ||
                 (cursor.node instanceof ShadowRoot ? cursor.node.host : null);
         }
         return false;
@@ -195,7 +195,7 @@ function describeFocus(root: DocumentOrShadowRoot) {
             break;
         }
         chain.push(describeElement(active));
-        cursor.root = active.shadowRoot ?? undefined;
+        cursor.root = active.shadowRoot || undefined;
     }
     return chain.join(' > ');
 }
@@ -261,7 +261,7 @@ export function probeScrollJumps(host: HTMLElement, viewName: string) {
         const previous = lastPositions.get(target);
         lastPositions.set(target, position);
         const now = performance.now();
-        const trail = scrollTrails.get(target) ?? [];
+        const trail = scrollTrails.get(target) || [];
         trail.push({
             at: now,
             ...position,

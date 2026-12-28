@@ -4,7 +4,10 @@ import {type Shape} from 'object-shape-tester';
 export type PluginCallDefinition = Readonly<{
     requestShape: Shape;
     responseShape: Shape;
-    /** Refuses the call from a member. The app's own calls still go through. */
+    /**
+     * Refuses the call from a member. The app's own calls still go through. Without it, a member's
+     * call is confined only through its request's `folder`, `path` and `target.folder` fields.
+     */
     isAdminOnly?: boolean | undefined;
 }>;
 

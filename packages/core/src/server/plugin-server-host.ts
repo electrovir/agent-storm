@@ -3,6 +3,7 @@ import {
     type FolderSessions,
     type GitHubPollingDisableReason,
     type NotifyParams,
+    type OwnerAudience,
     type PaneKind,
     type PaneSessionStatus,
     type PrStatus,
@@ -13,7 +14,7 @@ import {
     type TabSelection,
 } from '@agent-storm/common';
 import {type AgentStormConfig} from '@agent-storm/config';
-import {type MaybePromise, type PartialWithUndefined} from '@augment-vir/common';
+import {type MaybePromise, type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 
 /** A GitHub repo, as a checkout's `origin` remote names it. */
 export type RepoSlug = {
@@ -90,11 +91,20 @@ export type PluginServerHost = Readonly<{
     loadSettings(): Promise<Settings>;
     /** The folder's settings files, nearest first. Only the ones the user approved. */
     loadFolderSettings(folder: string): Promise<AgentStormConfig[]>;
+    /** Runs a TS, JS, JSON, YAML, or TOML config file as it is now and returns its contents. */
+    readConfigFileFresh(path: string): Promise<unknown>;
     /** The sidebar's folders. */
     listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
-    /** Cached PR states for the sidebar's discovered folders. */
+    /** Clears each repo's hidden mark for the accounts that can see its open threads. */
+    unhideThreadRepos(threads: ReadonlyArray<OwnerAudience>): Promise<void>;
+    /** Cached branches and PR states for the sidebar's discovered folders. */
     listFolderPrStatuses(): ReadonlyArray<
-        Readonly<Pick<FolderInfo, 'path' | 'prUrl' | 'prStatus' | 'prBaseBranch'>>
+        Readonly<
+            SelectFrom<
+                FolderInfo,
+                {path: true; branch: true; prUrl: true; prStatus: true; prBaseBranch: true}
+            >
+        >
     >;
     /** The repo a discovered folder belongs to. Undefined for an unlisted folder. */
     findFolderRepoPath(folder: string): string | undefined;
@@ -126,7 +136,10 @@ export type PluginServerHost = Readonly<{
     readBranchPrStatus(
         params: Readonly<
             RepoSlug &
-                Pick<BranchPrInfo, 'url' | 'baseBranch' | 'awaitedReviewerCount'> & {
+                SelectFrom<
+                    BranchPrInfo,
+                    {url: true; baseBranch: true; awaitedReviewerCount: true}
+                > & {
                     branchName: string;
                 }
         >,
@@ -258,9 +271,15 @@ export type PluginServerHost = Readonly<{
      */
     runInIdleFolderShell(params: Readonly<{folder: string; command: string}>): Promise<boolean>;
     /**
-     * Creates a worktree named `name`, branched from the checkout at `folder`, beside the repo's
-     * other worktrees, then runs the post-worktree command in it the way the app's own "new
-     * worktree" does.
+     * Whether `createWorktree` accepts `folder`: a worktree root or one of its worktrees, or a
+     * plain checkout while the "Allow worktrees of plain checkouts" setting is on. Doesn't check
+     * that the folder is trusted.
+     */
+    canCreateWorktree(folder: string): Promise<boolean>;
+    /**
+     * Creates a worktree named `name` beside the repo's other worktrees, branched from the checkout
+     * at `folder`, or from origin's default branch when `folder` is a worktree root, then runs the
+     * post-worktree command in it the way the app's own "new worktree" does.
      */
     createWorktree(
         params: Readonly<{
@@ -291,7 +310,9 @@ export type PluginServerHost = Readonly<{
      * Takes back the saved toasts of `type` that open `paths`, in every open window. A push
      * notification a device already shows stays.
      */
-    rescindNotifications(params: Readonly<Pick<NotifyParams, 'type' | 'paths'>>): Promise<void>;
+    rescindNotifications(
+        params: Readonly<SelectFrom<NotifyParams, {type: true; paths: true}>>,
+    ): Promise<void>;
     /** Calls `listener` whenever a read of a folder's git state finds it changed. */
     listenToGitInfoChanges(
         listener: (
@@ -315,6 +336,7 @@ export type PluginServerHost = Readonly<{
      * such as watch mode or a timer, even when a user's call started it.
      */
     findRequestUser(): PublicUser | undefined;
+    readAiPrompt(ownerUserId: string): Promise<string | undefined>;
     /**
      * Runs `callback` as the account that owns a record, such as the thread whose agent called a
      * tool, so it sees only what that account can. An ownerless record's work runs as the admin
@@ -331,10 +353,20 @@ export type PluginServerHost = Readonly<{
      * creates the first admin. A plugin gives that admin its own ownerless records from it.
      */
     listenToFirstAdmin(listener: (adminUserId: PublicUser['id']) => void): () => void;
+    /**
+     * Serves the file at `path`, and every other file in its folder or beneath it, at URLs that
+     * need no login but carry an unguessable token, so a page loaded from the returned URL path
+     * finds the files it links by relative path. The folder is the file's real one, after symlinks,
+     * and a path that resolves outside it, such as through a symlink, isn't served. Every page runs
+     * as in an `<iframe sandbox="allow-scripts">`, even when opened on its own.
+     */
+    serveSandboxedPage(path: string): Promise<string>;
 }>;
 
 /** What a plugin's server part adds to the app's own folder info. */
 export type PluginFolderHooks = Readonly<{
+    /** Stops and archives the requesting account's threads across the repo's worktrees. */
+    archiveRepoThreads?: ((repoPath: string) => Promise<void>) | undefined;
     /** Changes the PR status the app shows for a branch, such as to mark a review in progress. */
     overridePrStatus?:
         | ((

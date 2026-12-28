@@ -42,12 +42,10 @@ export const backgroundAuthOnboardingStep = defineOnboardingStep({
     doneText:
         'Manual reviews and watch mode have a model and auth method. Change them in Settings.',
     showsScreenWhenDone: true,
-    render({context, refreshStatus}) {
+    render({refreshStatus}) {
         return html`
             <p>Pick the model and auth method for manual reviews and for watch mode.</p>
-            <${VirBackgroundAuthSetup.assign({
-                context,
-            })}
+            <${VirBackgroundAuthSetup}
                 ${listen(VirBackgroundAuthSetup.events.settingsSaved, async () => {
                     await refreshStatus();
                 })}

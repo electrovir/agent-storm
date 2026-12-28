@@ -191,17 +191,39 @@ model ApprovalRequest {
 
 /// One line of a Claude session transcript, mirrored through the Agent SDK's session store.
 model ClaudeTranscriptEntry {
-  id        String   @id @default(cuid(2))
-  createdAt DateTime @default(now())
-  updatedAt DateTime @default(now()) @updatedAt
-  sessionId String
+  id           String   @id @default(cuid(2))
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @default(now()) @updatedAt
+  sessionId    String
   /// Empty for the main transcript, else the SDK's subagent subpath.
-  subpath   String
-  order     Int
+  subpath      String
+  order        Int
   /// The SDK's idempotency key for the entry, when it has one.
-  uuid      String?
-  entry     String
+  uuid         String?
+  /// The entry's JSON, without the fields stored in `attachmentRecord`.
+  entry        String
+  attachmentId String?
+
+  attachmentRecord ClaudeTranscriptAttachment? @relation(fields: [attachmentId], references: [id])
 
   @@unique([sessionId, subpath, uuid])
   @@index([sessionId, subpath, order])
+  @@index([attachmentId])
+}
+
+/// The `attachment` and `rendered` fields of a Claude transcript entry, stored once however many
+/// entries carry them. Claude Code re-attaches the same context, such as each CLAUDE.md, throughout
+/// a session.
+model ClaudeTranscriptAttachment {
+  id        String   @id @default(cuid(2))
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+  /// JSON of the entry's `attachment` and `rendered` fields.
+  content     String
+  /// SHA-256 of `content`, which attachments are deduped by. Unique on the hash rather than on
+  /// `content` so the index doesn't hold a second copy of every attachment. Null only for rows
+  /// stored before this column existed, until the database's next open fills it in.
+  contentHash String?  @unique
+
+  entries ClaudeTranscriptEntry[]
 }

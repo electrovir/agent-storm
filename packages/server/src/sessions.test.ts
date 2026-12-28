@@ -9,6 +9,7 @@ import {
     adoptOwnerlessSessionsInStore,
     assertSessionVisible,
     createFolderSession,
+    findFolderSession,
     findOrCreateFirstSession,
     forgetFolderSessions,
     getFolderSessions,
@@ -172,24 +173,29 @@ describe(findOrCreateFirstSession.name, () => {
 describe(renameFolderSession.name, () => {
     it('sets and clears a session name', async () => {
         await withTempFolder(async (folder) => {
-            const initial = await getFolderSessions(folder);
-            const sessionId = initial.shell[0]?.id || '';
-
-            const named = await renameFolderSession({
+            const kind = PaneKind.Shell;
+            const initial = await createFolderSession({
                 folder,
-                kind: PaneKind.Shell,
-                sessionId,
+                kind,
+            });
+            const target = {
+                folder,
+                kind,
+                sessionId: assertWrap.isDefined(initial[kind][1]).id,
+            };
+            assert.strictEquals((await findFolderSession(target))?.name, '');
+
+            await renameFolderSession({
+                ...target,
                 name: '  backend  ',
             });
-            const cleared = await renameFolderSession({
-                folder,
-                kind: PaneKind.Shell,
-                sessionId,
+            assert.strictEquals((await findFolderSession(target))?.name, 'backend');
+
+            await renameFolderSession({
+                ...target,
                 name: '',
             });
-
-            assert.strictEquals(named.shell[0]?.name, 'backend');
-            assert.strictEquals(cleared.shell[0]?.name, '');
+            assert.strictEquals((await findFolderSession(target))?.name, '');
         });
     });
 });

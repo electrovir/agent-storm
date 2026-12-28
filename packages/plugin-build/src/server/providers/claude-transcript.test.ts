@@ -13,7 +13,7 @@ function createStore(transcripts: Readonly<Record<string, SessionStoreEntry[]>>)
             return Promise.resolve();
         },
         load({subpath}) {
-            return Promise.resolve(transcripts[subpath || ''] ?? null);
+            return Promise.resolve(transcripts[subpath || ''] || null);
         },
         listSubkeys() {
             return Promise.resolve(Object.keys(transcripts).filter(Boolean));

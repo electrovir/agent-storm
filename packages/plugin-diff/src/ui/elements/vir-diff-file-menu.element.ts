@@ -15,9 +15,7 @@ import {type GitDiffStatus} from '../../diff-api.js';
 import {findSelected, hasDiffFiles, toMenuGroups, toSelectValue} from '../../util/diff-status.js';
 import {toFileIconUrl} from '../../util/file-icon.js';
 import {
-    changeBadgeColors,
-    changeBadges,
-    fileRowBadge,
+    fileRowBadges,
     fileRowContents,
     fileRowStyles,
     reviewButtonTitle,
@@ -127,8 +125,7 @@ export const VirDiffFileMenu = defineAppElement<{
     `,
     render({inputs, state, updateState, dispatch, events}) {
         const selected = findSelected(inputs.status, inputs.selectedValue)?.file;
-        const groups = state.isMenuOpen ? toMenuGroups(inputs.status) : undefined;
-        const hasFiles = groups ? groups.length > 0 : hasDiffFiles(inputs.status);
+        const hasFiles = hasDiffFiles(inputs.status);
 
         const triggerTemplate = guard(
             [
@@ -155,14 +152,7 @@ export const VirDiffFileMenu = defineAppElement<{
                                   <span class="trigger-name">
                                       ${splitFilePath(selected.path).name}
                                   </span>
-                                  <span
-                                      class="badge"
-                                      style=${css`
-                                          color: ${changeBadgeColors[selected.change]};
-                                      `}
-                                  >
-                                      ${changeBadges[selected.change]}
-                                  </span>
+                                  ${fileRowBadges[selected.change]}
                               `
                             : html`
                                   <span class="trigger-name empty">
@@ -179,59 +169,72 @@ export const VirDiffFileMenu = defineAppElement<{
             },
         );
 
-        const groupsTemplate = groups?.map((group) => {
-            return html`
-                <div class="menu-group-header">
-                    ${sideLabels[group.side]} (${group.files.length})
-                </div>
-                <${ViraMenuItem.assign({
-                    selected: inputs.reviewSide === group.side,
-                })}
-                    ${listen(ViraMenuItem.events.activate, () => {
-                        dispatch(
-                            new events.reviewToggle({
-                                detail: group.side,
-                            }),
-                        );
-                    })}
-                >
-                    <div
-                        class="menu-row"
-                        ${tooltip(
-                            reviewButtonTitle({
-                                side: group.side,
-                                reviewSide: inputs.reviewSide,
-                            }),
-                        )}
-                    >
-                        <${ViraIcon.assign({
-                            icon: reviewIcon,
-                        })}></${ViraIcon}>
-                        <span class="file-basename">Review all ${group.files.length}</span>
+        function renderGroups() {
+            return toMenuGroups(inputs.status).map((group) => {
+                return html`
+                    <div class="menu-group-header">
+                        ${sideLabels[group.side]} (${group.files.length})
                     </div>
-                </${ViraMenuItem}>
-                ${group.files.map((file) => {
-                    const value = toSelectValue(group.side, file.path);
-                    return html`
-                        <${ViraMenuItem.assign({
-                            selected: value === inputs.selectedValue,
+                    <${ViraMenuItem.assign({
+                        selected: inputs.reviewSide === group.side,
+                    })}
+                        ${listen(ViraMenuItem.events.activate, () => {
+                            dispatch(
+                                new events.reviewToggle({
+                                    detail: group.side,
+                                }),
+                            );
                         })}
-                            ${listen(ViraMenuItem.events.activate, () => {
-                                dispatch(
-                                    new events.fileSelect({
-                                        detail: value,
-                                    }),
-                                );
-                            })}
+                    >
+                        <div
+                            class="menu-row"
+                            ${tooltip(
+                                reviewButtonTitle({
+                                    side: group.side,
+                                    reviewSide: inputs.reviewSide,
+                                }),
+                            )}
                         >
-                            <div class="menu-row" ${tooltip(file.path)}>
-                                ${fileRowContents(file)} ${fileRowBadge(file)}
-                            </div>
-                        </${ViraMenuItem}>
-                    `;
-                })}
-            `;
-        });
+                            <${ViraIcon.assign({
+                                icon: reviewIcon,
+                            })}></${ViraIcon}>
+                            <span class="file-basename">Review all ${group.files.length}</span>
+                        </div>
+                    </${ViraMenuItem}>
+                    ${group.files.map((file) => {
+                        const value = toSelectValue(group.side, file.path);
+                        return html`
+                            <${ViraMenuItem.assign({
+                                selected: value === inputs.selectedValue,
+                            })}
+                                ${listen(ViraMenuItem.events.activate, () => {
+                                    dispatch(
+                                        new events.fileSelect({
+                                            detail: value,
+                                        }),
+                                    );
+                                })}
+                            >
+                                <div class="menu-row" ${tooltip(file.path)}>
+                                    ${fileRowContents(file)} ${fileRowBadges[file.change]}
+                                </div>
+                            </${ViraMenuItem}>
+                        `;
+                    })}
+                `;
+            });
+        }
+
+        const groupsTemplate = state.isMenuOpen
+            ? guard(
+                  [
+                      inputs.status,
+                      inputs.selectedValue,
+                      inputs.reviewSide,
+                  ],
+                  renderGroups,
+              )
+            : undefined;
 
         return html`
             <${ViraMenuTrigger.assign({

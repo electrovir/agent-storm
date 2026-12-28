@@ -4,6 +4,7 @@ import {
     RawActorType,
     RawAuthorAssociation,
     RawMergeState,
+    RawPrState,
     reviewQueuePrShape,
     reviewQueueResponseShape,
 } from '@agent-storm/common';
@@ -34,6 +35,30 @@ describe(toReviewers.name, () => {
         };
     }
 
+    it('shows each reviewer once even when GitHub repeats requests or verdicts', () => {
+        const request = {
+            reviewer: login,
+            reviewerAvatarUrl: 'https://example.com/reviewer.png',
+        };
+        const verdict = createVerdict('bob', GitHubReviewState.Approved);
+        assert.deepEquals(
+            toReviewers({
+                requests: [
+                    request,
+                    request,
+                ],
+                verdicts: [
+                    verdict,
+                    verdict,
+                ],
+            }).map(({login}) => login),
+            [
+                'bob',
+                login,
+            ],
+        );
+    });
+
     it('lets an outstanding request replace an earlier verdict and sorts by login', () => {
         assert.deepEquals(
             toReviewers({
@@ -44,7 +69,7 @@ describe(toReviewers.name, () => {
                     },
                 ],
                 verdicts: [
-                    createVerdict('carol', GitHubReviewState.ChangesRequested),
+                    createVerdict('Carol', GitHubReviewState.ChangesRequested),
                     createVerdict('bob', GitHubReviewState.Approved),
                 ],
             }).map((reviewer) => {
@@ -81,6 +106,7 @@ function createPr({
         bodyText: '',
         createdAt: '2026-01-01T00:00:00Z',
         isDraft: false,
+        state: RawPrState.Open,
         headRefOid: `sha-${number}`,
         reviewDecision: null,
         mergeStateStatus: RawMergeState.Blocked,
@@ -133,7 +159,6 @@ function createPr({
 
 function listedNumbers(prs: ReadonlyArray<RawReviewPr>) {
     return organizeReviewQueue({
-        trustedBotLogins: [],
         prs,
         login,
     }).map((pr) => pr.number);
@@ -143,7 +168,6 @@ describe(organizeReviewQueue.name, () => {
     it('lists the author as the assignee when there are none', () => {
         assert.deepEquals(
             organizeReviewQueue({
-                trustedBotLogins: [],
                 prs: [
                     createPr({
                         number: 1,
@@ -160,63 +184,23 @@ describe(organizeReviewQueue.name, () => {
         );
     });
 
-    it('trusts collaborators and trusted bots but not outsiders posing as a bot login', () => {
-        const botAuthor = {
-            login: 'copilot',
-            avatarUrl: 'https://example.com/copilot.png',
-        };
+    it('leaves out PRs that merged or closed while search still lists them as open', () => {
         assert.deepEquals(
-            organizeReviewQueue({
-                trustedBotLogins: [],
-                prs: [
-                    createPr({
-                        number: 1,
-                    }),
-                    createPr({
-                        number: 2,
-                        authorAssociation: RawAuthorAssociation.None,
-                        author: {
-                            ...botAuthor,
-                            __typename: RawActorType.Bot,
-                        },
-                    }),
-                    createPr({
-                        number: 3,
-                        authorAssociation: RawAuthorAssociation.None,
-                        author: {
-                            ...botAuthor,
-                            __typename: RawActorType.User,
-                        },
-                    }),
-                    createPr({
-                        number: 4,
-                        authorAssociation: RawAuthorAssociation.Contributor,
-                    }),
-                ],
-                login,
-            }).map((pr) => {
-                return {
-                    number: pr.number,
-                    isAuthorTrusted: pr.isAuthorTrusted,
-                };
-            }),
-            [
-                {
+            listedNumbers([
+                createPr({
                     number: 1,
-                    isAuthorTrusted: true,
-                },
-                {
+                }),
+                createPr({
                     number: 2,
-                    isAuthorTrusted: true,
-                },
-                {
+                    state: RawPrState.Merged,
+                }),
+                createPr({
                     number: 3,
-                    isAuthorTrusted: false,
-                },
-                {
-                    number: 4,
-                    isAuthorTrusted: false,
-                },
+                    state: RawPrState.Closed,
+                }),
+            ]),
+            [
+                1,
             ],
         );
     });
@@ -246,10 +230,49 @@ describe(organizeReviewQueue.name, () => {
         );
     });
 
+    it('ranks exact logins and gives the inserted code owner block precedence', () => {
+        assert.deepEquals(
+            listedNumbers([
+                createPr({
+                    number: 1,
+                    body: '<!-- code owners start --><!-- code owners end -->',
+                    bodyText: `Code owners: @${login}`,
+                }),
+                createPr({
+                    number: 2,
+                    bodyText: `Primary reviewers: @${login}-team`,
+                }),
+                createPr({
+                    number: 3,
+                    bodyText: `Code Owners: @other, @${login}`,
+                }),
+                createPr({
+                    number: 4,
+                    bodyText: `PRIMARY REVIEWERS: @other, @${login}`,
+                }),
+                createPr({
+                    number: 5,
+                    body: `<!-- code owners start -->@${login}<!-- code owners end -->`,
+                }),
+                createPr({
+                    number: 6,
+                    bodyText: 'Primary reviewer: @Reviewer',
+                }),
+            ]),
+            [
+                4,
+                3,
+                5,
+                1,
+                2,
+                6,
+            ],
+        );
+    });
+
     it('nests each stacked PR one level under its parent', () => {
         assert.deepEquals(
             organizeReviewQueue({
-                trustedBotLogins: [],
                 prs: [
                     createPr({
                         number: 1,
@@ -416,7 +439,6 @@ describe(organizeAssigneeQueue.name, () => {
     it('marks the PRs the viewer wrote', () => {
         assert.deepEquals(
             organizeAssigneeQueue({
-                trustedBotLogins: [],
                 login,
                 prs: [
                     createPr({
@@ -442,7 +464,6 @@ describe(organizeAssigneeQueue.name, () => {
     it('puts drafts after ready PRs', () => {
         assert.deepEquals(
             organizeAssigneeQueue({
-                trustedBotLogins: [],
                 login,
                 prs: [
                     createPr({
@@ -465,7 +486,6 @@ describe(organizeAssigneeQueue.name, () => {
     it('gives each PR the same status the Build tab gives it', () => {
         assert.deepEquals(
             organizeAssigneeQueue({
-                trustedBotLogins: [],
                 login,
                 prs: [
                     createPr({

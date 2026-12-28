@@ -1,11 +1,16 @@
 import {
     createUserEndpoint,
     deleteUserEndpoint,
+    PluginStatus,
     resetUserPasswordEndpoint,
     updateUserEndpoint,
     UserRole,
     usersEndpoint,
+    type FolderInfo,
+    type ManagedUser,
+    type PluginEntry,
     type PublicUser,
+    type UserAccess,
 } from '@agent-storm/common';
 import {
     defineAppElement,
@@ -19,12 +24,14 @@ import {HttpMethod} from '@rest-vir/api';
 import {css, html, listen, nothing} from 'element-vir';
 import {
     ViraButton,
+    ViraCheckbox,
     ViraColorVariant,
     ViraDropdown,
     ViraEmphasis,
     ViraInput,
     ViraInputType,
     ViraSize,
+    ViraTextArea,
     viraThemeByKeys,
 } from 'vira';
 
@@ -39,21 +46,30 @@ type UserDraft = Readonly<{
     username: string;
     password: string;
     role: UserRole;
+    access: UserAccess;
+    aiPrompt: string;
 }>;
 
 const newUserDraft: UserDraft = {
     userId: undefined,
     username: '',
     password: '',
+    aiPrompt: '',
     role: UserRole.Restricted,
+    access: {
+        folders: [],
+    },
 };
 
 /** The Settings modal's Users section, for admins: creating, editing, and deleting accounts. */
-export const VirSettingsUsers = defineAppElement()({
+export const VirSettingsUsers = defineAppElement<{
+    folderInfo: ReadonlyMap<string, FolderInfo>;
+    plugins: ReadonlyArray<PluginEntry>;
+}>()({
     tagName: 'vir-settings-users',
     state() {
         return {
-            users: undefined as ReadonlyArray<PublicUser> | undefined,
+            users: undefined as ReadonlyArray<ManagedUser> | undefined,
             draft: undefined as UserDraft | undefined,
             /** The account whose password is being set, and the new password. */
             passwordDraft: undefined as
@@ -89,6 +105,28 @@ export const VirSettingsUsers = defineAppElement()({
             padding: 12px 16px;
         }
 
+        fieldset {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px 16px;
+            min-width: 0;
+            max-height: 200px;
+            overflow: auto;
+            border: 0;
+            padding: 4px 0;
+            font-size: 13px;
+
+            & legend {
+                font-weight: bold;
+                padding: 0;
+            }
+
+            & ${ViraCheckbox} {
+                min-width: 0;
+                overflow-wrap: anywhere;
+            }
+        }
+
         .error {
             font-size: 12px;
             color: ${viraThemeByKeys.red.foreground.body.foreground.value};
@@ -114,7 +152,7 @@ export const VirSettingsUsers = defineAppElement()({
         }
         void loadUsers();
     },
-    render({state, updateState}) {
+    render({inputs, state, updateState}) {
         const currentUserId = readLoginState().user?.id;
 
         /**
@@ -196,7 +234,61 @@ export const VirSettingsUsers = defineAppElement()({
                 !state.isSaving && (!isNew || (!!draft.username.trim() && !!draft.password));
             const settings = {
                 role: draft.role,
+                aiPrompt: draft.aiPrompt,
+                access: draft.role === UserRole.Restricted ? draft.access : undefined,
             };
+            const activePlugins = inputs.plugins.filter(
+                (plugin) => plugin.status === PluginStatus.Active,
+            );
+
+            function renderChoices({
+                key,
+                title,
+                choices,
+            }: Readonly<{
+                key: keyof UserAccess;
+                title: string;
+                choices: ReadonlyArray<Readonly<{id: string; label: string}>>;
+            }>) {
+                /** An omitted list means everything of this kind is allowed. */
+                const selected = draft.access[key] || choices.map(({id}) => id);
+                return html`
+                    <fieldset ?disabled=${state.isSaving}>
+                        <legend>${title}</legend>
+                        ${choices.length
+                            ? choices.map(({id, label}) => {
+                                  return html`
+                                      <${ViraCheckbox.assign({
+                                          label,
+                                          isDisabled: state.isSaving,
+                                          useHorizontalLabel: true,
+                                          value: selected.includes(id),
+                                          fillWhenChecked: true,
+                                      })}
+                                          ${listen(ViraCheckbox.events.valueChange, (event) => {
+                                              changeDraft({
+                                                  access: {
+                                                      ...draft.access,
+                                                      [key]: event.detail
+                                                          ? [
+                                                                ...selected,
+                                                                id,
+                                                            ]
+                                                          : selected.filter(
+                                                                (value) => value !== id,
+                                                            ),
+                                                  },
+                                              });
+                                          })}
+                                      ></${ViraCheckbox}>
+                                  `;
+                              })
+                            : html`
+                                  <span class="card-hint">None available.</span>
+                              `}
+                    </fieldset>
+                `;
+            }
 
             return html`
                 <div class="form">
@@ -246,6 +338,55 @@ export const VirSettingsUsers = defineAppElement()({
                             }
                         })}
                     ></${ViraDropdown}>
+                    <${ViraTextArea.assign({
+                        label: 'AI prompt (optional)',
+                        value: draft.aiPrompt,
+                        disabled: state.isSaving,
+                        placeholder: "Instructions for this user's AI chats",
+                    })}
+                        ${listen(ViraTextArea.events.valueChange, (event) => {
+                            changeDraft({
+                                aiPrompt: event.detail,
+                            });
+                        })}
+                    ></${ViraTextArea}>
+                    <span class="card-hint">
+                        Sent to the AI with every message in new and existing chats.
+                    </span>
+                    ${draft.role === UserRole.Admin
+                        ? html`
+                              <span class="card-hint">
+                                  Admins can use all folders, panes, and views.
+                              </span>
+                          `
+                        : html`
+                              ${renderChoices({
+                                  title: 'Folders and their worktrees',
+                                  key: 'folders',
+                                  choices: [...inputs.folderInfo.values()]
+                                      .filter((folder) => !folder.parentRepoPath)
+                                      .map(({path}) => {
+                                          return {
+                                              id: path,
+                                              label: path,
+                                          };
+                                      }),
+                              })}
+                              ${renderChoices({
+                                  title: 'Panes',
+                                  key: 'panes',
+                                  choices: activePlugins.flatMap(
+                                      ({manifest}) => manifest?.panes || [],
+                                  ),
+                              })}
+                              ${renderChoices({
+                                  title: 'Views (activity tabs)',
+                                  key: 'activities',
+                                  choices: activePlugins.flatMap(
+                                      ({manifest}) => manifest?.activities || [],
+                                  ),
+                              })}
+                          `}
                     <div class="buttons">
                         <${ViraButton.assign({
                             text: isNew ? 'Create account' : 'Save',
@@ -344,7 +485,7 @@ export const VirSettingsUsers = defineAppElement()({
             `;
         }
 
-        function renderUser(user: PublicUser) {
+        function renderUser(user: ManagedUser) {
             const isDeleting = state.deletingUserId === user.id;
             const smallButton = {
                 buttonSize: ViraSize.Small,
@@ -368,6 +509,8 @@ export const VirSettingsUsers = defineAppElement()({
                                         userId: user.id,
                                         username: user.username,
                                         role: user.role,
+                                        aiPrompt: user.aiPrompt,
+                                        access: user.access || newUserDraft.access,
                                     },
                                     passwordDraft: undefined,
                                     errorMessage: '',
@@ -428,10 +571,9 @@ export const VirSettingsUsers = defineAppElement()({
 
         return html`
             <div class="warning">
-                Every account can use every folder and terminal in Agent Storm. Each one only sees
-                its own tabs, Build threads, and folder activity, which keeps people out of each
-                other's way but is not security. Only give accounts to people you would trust with
-                your whole computer.
+                Members start with no folders. Admins always have full access. Terminals and agents
+                run as the same operating system user and can reach files outside shared folders.
+                Only give accounts to people you trust with your computer.
             </div>
             ${state.errorMessage
                 ? html`

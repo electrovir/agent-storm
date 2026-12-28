@@ -363,7 +363,7 @@ export const VirDiffToolbar = defineAppElement<{
                             ? isShown
                                 ? 'AI explanations are shown beside each file. Click to hide them.'
                                 : 'AI explanations are hidden. Click to show them beside each file.'
-                            : 'The manual-review skill has not written AI explanations for this review.',
+                            : 'This review has no AI explanations.',
                     )}
                     ${listen('click', () => {
                         if (!hasAny) {

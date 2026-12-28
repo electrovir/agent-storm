@@ -5,6 +5,7 @@ import {
     getObjectTypedValues,
     mapObjectValues,
     selectFrom,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {DefaultTabPosition, type PaneGroupView} from './plugin-api.js';
@@ -72,7 +73,9 @@ const secondPaneId = 'second-pane';
 const testPanes = [
     {
         id: firstPaneId,
-        defaultPlacement({extensionInputs}: Readonly<Pick<PaneGroupView, 'extensionInputs'>>) {
+        defaultPlacement({
+            extensionInputs,
+        }: Readonly<SelectFrom<PaneGroupView, {extensionInputs: true}>>) {
             return {
                 group: PaneKind.Shell,
                 position: extensionInputs.isStartPlaced
@@ -83,7 +86,9 @@ const testPanes = [
     },
     {
         id: secondPaneId,
-        defaultPlacement({extensionInputs}: Readonly<Pick<PaneGroupView, 'extensionInputs'>>) {
+        defaultPlacement({
+            extensionInputs,
+        }: Readonly<SelectFrom<PaneGroupView, {extensionInputs: true}>>) {
             return {
                 group: PaneKind.Shell,
                 position: extensionInputs.isStartPlaced
@@ -199,6 +204,13 @@ describe(createDefaultTabLayout.name, () => {
                 'shell:sh2',
             ],
         ]);
+    });
+});
+
+describe(selectTab.name, () => {
+    it('keeps the layout when selecting the active tab in the active group', () => {
+        const layout = createTwoGroups();
+        assert.strictEquals(selectTab(layout, 'a'), layout);
     });
 });
 
@@ -432,6 +444,27 @@ describe(splitTab.name, () => {
             },
         );
     });
+    it("splits a tab off its own group when there's no other", () => {
+        assert.deepEquals(
+            listGroupTabs(
+                splitTab(createTwoGroups(), {
+                    tabId: 'b',
+                    edge: SplitEdge.Right,
+                }),
+            ),
+            [
+                [
+                    'a',
+                ],
+                [
+                    'b',
+                ],
+                [
+                    'c',
+                ],
+            ],
+        );
+    });
     it("ignores splitting a group's only tab off itself", () => {
         const start = createTwoGroups();
         const groupId = assertWrap.isDefined(findTabGroupId(start, 'c'));
@@ -447,6 +480,20 @@ describe(splitTab.name, () => {
 });
 
 describe(resizeSplit.name, () => {
+    it('keeps the layout when the split already has the requested proportions', () => {
+        const layout = createTwoGroups();
+        assert.strictEquals(
+            resizeSplit(layout, {
+                splitId: layout.rootId,
+                sizes: [
+                    4,
+                    4,
+                ],
+            }),
+            layout,
+        );
+    });
+
     it('normalizes sizes', () => {
         const start = createTwoGroups();
         const layout = resizeSplit(start, {
@@ -1032,6 +1079,43 @@ describe(isTabLayoutConsistent.name, () => {
 });
 
 describe(joinTabLayout.name, () => {
+    it('reuses groups whose selections stay the same', () => {
+        const start = createTwoGroups();
+        const {shared, selection} = splitTabLayout(selectTab(start, 'b'));
+        const original = joinTabLayout(shared, []);
+        const joined = joinTabLayout(shared, [
+            selection,
+        ]);
+        const unchangedGroupId = assertWrap.isDefined(listGroupIds(shared)[1]);
+
+        assert.strictEquals(joined.groups[unchangedGroupId], original.groups[unchangedGroupId]);
+        assert.deepEquals(
+            [
+                findActiveTabId(original),
+                findActiveTabId(joined),
+            ],
+            [
+                'a',
+                'b',
+            ],
+        );
+    });
+
+    it('shares tab order across selections and reads it again after a tab closes', () => {
+        const start = createTwoGroups();
+        const {shared, selection} = splitTabLayout(selectTab(start, 'c'));
+        const originalOrder = listTabIds(joinTabLayout(shared, []));
+        const joined = joinTabLayout(shared, [
+            selection,
+        ]);
+
+        assert.strictEquals(listTabIds(joined), originalOrder);
+        assert.deepEquals(listTabIds(closeTab(joined, 'b')), [
+            'a',
+            'c',
+        ]);
+    });
+
     it('restores the selection that was split off', () => {
         const start = selectTab(createTwoGroups(), 'b');
         const {shared, selection} = splitTabLayout(start);

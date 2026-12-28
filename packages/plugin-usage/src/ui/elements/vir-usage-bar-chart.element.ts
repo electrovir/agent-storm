@@ -145,7 +145,7 @@ export const VirUsageBarChart = defineAppElement<{
                             datasets: layers.map(({series, striped}) => {
                                 return {
                                     label: striped?.label || series.label,
-                                    data: [...(striped?.values ?? series.values)],
+                                    data: [...(striped?.values || series.values)],
                                     backgroundColor: striped
                                         ? getStripePattern(series.color)
                                         : series.color,

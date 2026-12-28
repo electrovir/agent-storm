@@ -5,7 +5,12 @@ import {
     folderSettingsEndpoint,
     folderSettingsOpenEndpoint,
 } from '@agent-storm/common';
-import {defineAppElement, fetchApi, type AppContext} from '@agent-storm/core/frontend';
+import {
+    defineAppElement,
+    fetchApi,
+    isAdminLoggedIn,
+    type AppContext,
+} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {awaitedForEach, extractErrorMessage} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
@@ -136,8 +141,9 @@ export const VirFolderSettingsModal = defineAppElement<{
             folder: inputs.folder,
         });
         const files = check.isArray(state.files.value) ? state.files.value : [];
+        const isAdmin = isAdminLoggedIn();
         const decidableFiles = files.filter((file) => {
-            return file.approval !== FolderSettingsApproval.NotNeeded;
+            return isAdmin && file.approval !== FolderSettingsApproval.NotNeeded;
         });
         const canDeny =
             !state.isSaving &&
@@ -253,7 +259,7 @@ export const VirFolderSettingsModal = defineAppElement<{
                           `
                         : nothing}
                     <div class="footer">
-                        ${files.length
+                        ${isAdmin && files.length
                             ? html`
                                   <${ViraButton.assign({
                                       text: 'Open in VS Code',

@@ -22,7 +22,14 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {manualReviewSkillDir, runCommand, saveFolderTrust} = await import('agent-storm-util');
+const {
+    gitTimeout,
+    manualReviewSkillDir,
+    manualReviewStatePath,
+    runCommand,
+    saveFolderTrust,
+    saveReviewTrust,
+} = await import('agent-storm-util');
 await saveFolderTrust({
     folder: dataDir,
     isTrusted: true,
@@ -68,9 +75,7 @@ async function readSettingsFile({
                 ],
                 {
                     cwd: folder,
-                    timeout: {
-                        seconds: 10,
-                    },
+                    timeout: gitTimeout,
                 },
             );
             await runCommand(
@@ -83,9 +88,7 @@ async function readSettingsFile({
                 ],
                 {
                     cwd: folder,
-                    timeout: {
-                        seconds: 10,
-                    },
+                    timeout: gitTimeout,
                 },
             );
         }
@@ -443,6 +446,25 @@ describe(readFolderSettingsFiles.name, () => {
             recursive: true,
         });
         await writeFile(
+            manualReviewStatePath,
+            JSON.stringify({
+                'owner/repo': {
+                    feature: {
+                        prNumber: 1,
+                        author: 'someone',
+                    },
+                },
+            }),
+        );
+        await saveReviewTrust({
+            kind: 'repo',
+            name: 'owner/repo',
+        });
+        await saveReviewTrust({
+            kind: 'author',
+            name: 'someone',
+        });
+        await writeFile(
             join(folder, '.agent-storm', 'agent-storm.config.json'),
             JSON.stringify({
                 reviewSkill: 'from-the-pr',
@@ -456,9 +478,7 @@ describe(readFolderSettingsFiles.name, () => {
             ],
             {
                 cwd: folder,
-                timeout: {
-                    seconds: 10,
-                },
+                timeout: gitTimeout,
             },
         );
         await runCommand(
@@ -471,9 +491,7 @@ describe(readFolderSettingsFiles.name, () => {
             ],
             {
                 cwd: folder,
-                timeout: {
-                    seconds: 10,
-                },
+                timeout: gitTimeout,
             },
         );
         function readCopy(remoteUrl: string) {
@@ -609,6 +627,11 @@ describe(readFoldersWithSettingsApproval.name, () => {
                 };
             });
             try {
+                await readFoldersWithSettingsApproval([
+                    {
+                        path: unrelated,
+                    },
+                ]);
                 const pending = await readFoldersWithSettingsApproval(folders);
                 const cached = await readFoldersWithSettingsApproval(folders);
                 assert.strictEquals(pending.folders, folders);

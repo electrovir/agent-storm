@@ -1,5 +1,6 @@
 import {SidebarGrouping, type Settings} from '@agent-storm/common';
-import {getObjectTypedEntries, groupArrayBy} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {filterMap, getOrSetFromMap} from '@augment-vir/common';
 import {findPathName, type ThreadRepoGroup} from './thread-timeline.js';
 
 /** One of the groups "manual" sidebar grouping shows. */
@@ -23,12 +24,31 @@ const groupNameCollator = new Intl.Collator(undefined, {
 
 /** Frontend code has no `node:path`, and every saved folder path is absolute. */
 function findParentPath(folderPath: string) {
-    return folderPath
-        .split('/')
-        .filter(Boolean)
-        .slice(0, -1)
-        .map((segment) => `/${segment}`)
-        .join('');
+    let nameEnd = folderPath.length;
+    while (nameEnd > 0 && folderPath.charAt(nameEnd - 1) === '/') {
+        nameEnd--;
+    }
+    let parentEnd = folderPath.lastIndexOf('/', nameEnd - 1);
+    while (parentEnd > 0 && folderPath.charAt(parentEnd - 1) === '/') {
+        parentEnd--;
+    }
+    if (parentEnd <= 0) {
+        return '';
+    }
+    const parent = folderPath.slice(0, parentEnd).replace(/\/{2,}/g, '/');
+    return parent.startsWith('/') ? parent : `/${parent}`;
+}
+
+const parentPathsByRepo = new WeakMap<ThreadRepoGroup['repo'], string>();
+
+function readParentPath(repo: ThreadRepoGroup['repo']) {
+    const cached = parentPathsByRepo.get(repo);
+    if (cached != undefined) {
+        return cached;
+    }
+    const parentPath = findParentPath(repo.path);
+    parentPathsByRepo.set(repo, parentPath);
+    return parentPath;
 }
 
 type FolderGroupingParams = Readonly<{
@@ -37,9 +57,18 @@ type FolderGroupingParams = Readonly<{
      * Every sidebar folder, shown or not, so a filter that hides one of a parent's two folders
      * doesn't break up their group.
      */
-    allFolderPaths: ReadonlyArray<string>;
+    allFolders: ReadonlyArray<ThreadRepoGroup>;
     manualGroups: ReadonlyArray<Readonly<ManualFolderGroup>> | undefined;
 }>;
+
+const parentCountsByFolderList = new WeakMap<
+    FolderGroupingParams['allFolders'],
+    ReadonlyMap<string, number>
+>();
+const manualGroupIndexesByList = new WeakMap<
+    NonNullable<FolderGroupingParams['manualGroups']>,
+    ReadonlyMap<string, number>
+>();
 
 const folderGroupers: Readonly<
     Record<
@@ -50,59 +79,95 @@ const folderGroupers: Readonly<
     [SidebarGrouping.Off]() {
         return undefined;
     },
-    [SidebarGrouping.Parent]({folders, allFolderPaths}) {
-        const pathsByParent = groupArrayBy(allFolderPaths, findParentPath);
-        function isInParentGroup(folder: Readonly<ThreadRepoGroup>) {
-            return (pathsByParent[findParentPath(folder.repo.path)]?.length ?? 0) > 1;
+    [SidebarGrouping.Parent]({folders, allFolders}) {
+        if (!folders.length) {
+            return undefined;
         }
+        const countsByParent = getOrSetFromMap(parentCountsByFolderList, allFolders, () => {
+            const counts = new Map<string, number>();
+            allFolders.forEach(({repo}) => {
+                const parentPath = readParentPath(repo);
+                counts.set(parentPath, (counts.get(parentPath) ?? 0) + 1);
+            });
+            return counts;
+        });
+        const foldersByParent = new Map<string, ThreadRepoGroup[]>();
+        const otherFolders: ThreadRepoGroup[] = [];
+        folders.forEach((folder) => {
+            const parentPath = readParentPath(folder.repo);
+            if ((countsByParent.get(parentPath) ?? 0) <= 1) {
+                otherFolders.push(folder);
+                return;
+            }
+            const groupFolders = foldersByParent.get(parentPath);
+            if (groupFolders) {
+                groupFolders.push(folder);
+            } else {
+                foldersByParent.set(parentPath, [
+                    folder,
+                ]);
+            }
+        });
         return finishGroups({
-            groups: getObjectTypedEntries(
-                groupArrayBy(folders.filter(isInParentGroup), (folder) => {
-                    return findParentPath(folder.repo.path);
-                }),
-            )
-                .map(
-                    ([
-                        parentPath,
-                        parentFolders,
-                    ]) => {
-                        return {
-                            key: `group:parent:${parentPath}`,
-                            name: findPathName(parentPath) || '/',
-                            manualGroup: undefined,
-                            folders: parentFolders,
-                        };
-                    },
-                )
-                .toSorted((first, second) => groupNameCollator.compare(first.name, second.name)),
-            otherFolders: folders.filter((folder) => !isInParentGroup(folder)),
+            groups: Array.from(
+                foldersByParent,
+                ([
+                    parentPath,
+                    parentFolders,
+                ]) => {
+                    return {
+                        key: `group:parent:${parentPath}`,
+                        name: findPathName(parentPath) || '/',
+                        manualGroup: undefined,
+                        folders: parentFolders,
+                    };
+                },
+            ).sort((first, second) => groupNameCollator.compare(first.name, second.name)),
+            otherFolders,
         });
     },
     [SidebarGrouping.Manual]({folders, manualGroups}) {
-        if (!manualGroups?.length) {
+        if (!manualGroups?.length || !folders.length) {
             return undefined;
         }
-        /** A folder saved in more than one group shows in the first. */
-        const groups = manualGroups.map((manualGroup, groupIndex) => {
-            return {
-                key: `group:manual:${manualGroup.id}`,
-                name: manualGroup.name,
-                manualGroup,
-                folders: folders.filter((folder) => {
-                    return (
-                        manualGroup.folders.includes(folder.repo.path) &&
-                        !manualGroups.slice(0, groupIndex).some((earlierGroup) => {
-                            return earlierGroup.folders.includes(folder.repo.path);
-                        })
-                    );
-                }),
-            };
+        const groupIndexByPath = getOrSetFromMap(manualGroupIndexesByList, manualGroups, () => {
+            const groupIndexByPath = new Map<string, number>();
+            manualGroups.forEach((group, index) => {
+                group.folders.forEach((path) => {
+                    /** A folder saved in more than one group shows in the first. */
+                    if (!groupIndexByPath.has(path)) {
+                        groupIndexByPath.set(path, index);
+                    }
+                });
+            });
+            return groupIndexByPath;
+        });
+        const foldersByGroup: (ThreadRepoGroup[] | undefined)[] = [];
+        const otherFolders: ThreadRepoGroup[] = [];
+        folders.forEach((folder) => {
+            const groupIndex = groupIndexByPath.get(folder.repo.path);
+            if (groupIndex == undefined) {
+                otherFolders.push(folder);
+            } else {
+                foldersByGroup[groupIndex] ||= [];
+                foldersByGroup[groupIndex].push(folder);
+            }
+        });
+        const groups: SidebarFolderGroup[] = [];
+        manualGroups.forEach((manualGroup, index) => {
+            const groupFolders = foldersByGroup[index];
+            if (groupFolders) {
+                groups.push({
+                    key: `group:manual:${manualGroup.id}`,
+                    name: manualGroup.name,
+                    manualGroup,
+                    folders: groupFolders,
+                });
+            }
         });
         return finishGroups({
-            groups: groups.filter((group) => group.folders.length),
-            otherFolders: folders.filter((folder) => {
-                return !manualGroups.some((group) => group.folders.includes(folder.repo.path));
-            }),
+            groups,
+            otherFolders,
         });
     },
 };
@@ -166,32 +231,28 @@ export function moveFolderToGroup({
           }>
         | undefined;
 }>) {
-    const newGroupFolders = target && 'newGroup' in target ? target.newGroup.folders : [];
-    const withoutFolder = manualGroups.map((group) => {
-        return {
-            ...group,
-            folders: group.folders.filter((path) => {
-                return path !== folder && !newGroupFolders.includes(path);
-            }),
-        };
-    });
-    const moved = target
-        ? 'newGroup' in target
-            ? [
-                  ...withoutFolder,
-                  target.newGroup,
-              ]
-            : withoutFolder.map((group) => {
-                  return group.id === target.groupId
-                      ? {
-                            ...group,
-                            folders: [
-                                ...group.folders,
-                                folder,
-                            ],
-                        }
-                      : group;
-              })
-        : withoutFolder;
-    return moved.filter((group) => group.folders.length);
+    const newGroup = target && 'newGroup' in target ? target.newGroup : undefined;
+    const targetGroupId = target && !('newGroup' in target) ? target.groupId : undefined;
+    const moved = filterMap(
+        manualGroups,
+        (group) => {
+            const folders = group.folders.filter((path) => {
+                return path !== folder && !newGroup?.folders.includes(path);
+            });
+            if (targetGroupId != undefined && group.id === targetGroupId) {
+                folders.push(folder);
+            }
+            return folders.length
+                ? {
+                      ...group,
+                      folders,
+                  }
+                : undefined;
+        },
+        check.isDefined,
+    );
+    if (newGroup?.folders.length) {
+        moved.push(newGroup);
+    }
+    return moved;
 }

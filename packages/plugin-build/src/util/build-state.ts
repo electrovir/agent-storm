@@ -1,8 +1,8 @@
 // cspell:words unpushed
 import {PrStatus, sidebarThreadOrigins, type PluginCallResponse} from '@agent-storm/common';
-import {indexContributionsById, type AppContext} from '@agent-storm/core/frontend';
+import {type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, filterMap, getOrSetFromMap} from '@augment-vir/common';
+import {extractErrorMessage, filterMap, type SelectFrom} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {
     buildPluginId,
@@ -77,10 +77,15 @@ export function createBuildState() {
 
 export type BuildState = ReturnType<typeof createBuildState>;
 
-export type ActiveThreadLists = Pick<BuildState, 'threads' | 'sideChats' | 'paneThreads'>;
+export type ActiveThreadLists = SelectFrom<
+    BuildState,
+    {threads: true; sideChats: true; paneThreads: true}
+>;
 
 /** The Build activity's state. Undefined while the plugin is off. */
-export function findBuildState({activityStates}: Readonly<Pick<AppContext, 'activityStates'>>) {
+export function findBuildState({
+    activityStates,
+}: Readonly<SelectFrom<AppContext, {activityStates: true}>>) {
     return activityStates[buildActivityId] satisfies unknown as BuildState | undefined;
 }
 
@@ -95,7 +100,7 @@ export function openThreadDraft({
     text,
     title,
 }: Readonly<{
-    context: Pick<AppContext, 'activityStates' | 'navigate'>;
+    context: SelectFrom<AppContext, {activityStates: true; navigate: true}>;
     repoPath: string;
     text: string;
     title: string;
@@ -179,7 +184,7 @@ export async function confirmThreadArchive({
     context,
     thread,
 }: Readonly<{
-    context: Pick<AppContext, 'activityStates' | 'folderData'>;
+    context: SelectFrom<AppContext, {activityStates: true; folderData: true}>;
     thread: Readonly<Thread>;
 }>) {
     if (!context.folderData.value.live) {
@@ -305,8 +310,16 @@ export async function loadThreads(state: Readonly<BuildState>) {
     }
 }
 
-/** Adds or replaces one thread in the state's list, such as one a call just returned. */
+/**
+ * Adds or replaces one thread in the state's list, such as one a call just returned. An archived
+ * thread is dropped instead, since the server keeps changing a thread while it stops it after
+ * archiving.
+ */
 export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread>) {
+    if (thread.archivedAt != undefined) {
+        removeThread(state, thread.id);
+        return;
+    }
     pendingThreadLoads.get(state)?.add(thread.id);
     const threadGroup =
         thread.origin === ThreadOrigin.SideChat
@@ -320,23 +333,49 @@ export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread
 /** Skips re-indexing a thread list by id on every lookup while the same list is current. */
 const threadIndexesByList = new WeakMap<
     ReadonlyArray<Readonly<Thread>>,
-    ReadonlyMap<Thread['id'], Readonly<Thread>>
+    {
+        byId: Map<Thread['id'], Readonly<Thread>>;
+        nextIndex: number;
+    }
 >();
 
-function findListedThread(
+export function findListedThread(
     threads: ReadonlyArray<Readonly<Thread>> | undefined,
-    threadId: Thread['id'],
+    threadId: Thread['id'] | undefined,
 ) {
-    if (!threads?.length) {
+    if (threadId == undefined || !threads?.length) {
         return undefined;
     }
-    const firstThread = threads[0];
+    const previous = threadIndexesByList.get(threads);
+    const firstThread = previous ? undefined : threads[0];
     if (firstThread?.id === threadId) {
         return firstThread;
     }
-    return getOrSetFromMap(threadIndexesByList, threads, () => {
-        return indexContributionsById(threads);
-    }).get(threadId);
+    const index = previous || {
+        byId: new Map<Thread['id'], Readonly<Thread>>(),
+        nextIndex: 0,
+    };
+    if (!previous) {
+        threadIndexesByList.set(threads, index);
+    }
+    const cached = index.byId.get(threadId);
+    if (cached) {
+        return cached;
+    }
+    while (index.nextIndex < threads.length) {
+        const thread = threads[index.nextIndex++];
+        if (!thread) {
+            continue;
+        }
+        const id = thread.id;
+        if (!index.byId.has(id)) {
+            index.byId.set(id, thread);
+            if (id === threadId) {
+                return thread;
+            }
+        }
+    }
+    return undefined;
 }
 
 export function findStateThread(state: Readonly<BuildState>, threadId: Thread['id']) {
@@ -416,7 +455,9 @@ const threadReposByFolderData = new WeakMap<
 >();
 
 /** The checkouts the sidebar lists: every top-level folder in the app's folder list. */
-export function findThreadRepos({folderData}: Readonly<Pick<AppContext, 'folderData'>>) {
+export function findThreadRepos({
+    folderData,
+}: Readonly<SelectFrom<AppContext, {folderData: true}>>) {
     const folderInfo = folderData.value.folderInfo;
     const cached = threadReposByFolderData.get(folderData);
     if (cached?.folderInfo === folderInfo) {
@@ -437,7 +478,7 @@ export function findThreadRepos({folderData}: Readonly<Pick<AppContext, 'folderD
         if (previousRepo?.path === folder.path && previousRepo.name === name) {
             changedRepos?.push(previousRepo);
         } else {
-            changedRepos ??= cached?.repos.slice(0, repoIndex) ?? [];
+            changedRepos ||= cached?.repos.slice(0, repoIndex) || [];
             changedRepos.push({
                 path: folder.path,
                 name,
@@ -450,8 +491,8 @@ export function findThreadRepos({folderData}: Readonly<Pick<AppContext, 'folderD
      * names are unchanged.
      */
     const repos =
-        changedRepos ??
-        (cached?.repos.length === repoIndex ? cached.repos : cached?.repos.slice(0, repoIndex)) ??
+        changedRepos ||
+        (cached?.repos.length === repoIndex ? cached.repos : cached?.repos.slice(0, repoIndex)) ||
         [];
     threadReposByFolderData.set(folderData, {
         folderInfo,

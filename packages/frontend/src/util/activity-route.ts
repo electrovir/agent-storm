@@ -4,7 +4,6 @@ import {
     type AnyActivityDefinition,
     type AppContext,
 } from '@agent-storm/core/frontend';
-import {getOrSetFromMap} from '@augment-vir/common';
 
 export const emptyActivitySubPaths: ReadonlyArray<string> = Object.freeze([]);
 
@@ -26,21 +25,27 @@ function readActivitySubPaths(paths: ReadonlyArray<string>) {
     return subPaths;
 }
 
+type ActivityListIndex = Readonly<{
+    byId: ReadonlyMap<string, AnyActivityDefinition>;
+    orders: WeakMap<ReadonlyArray<string>, ReadonlyArray<AnyActivityDefinition>>;
+}>;
+
 const indexesByActivityList = new WeakMap<
     ReadonlyArray<AnyActivityDefinition>,
-    Readonly<{
-        byId: ReadonlyMap<string, AnyActivityDefinition>;
-        orders: WeakMap<ReadonlyArray<string>, ReadonlyArray<AnyActivityDefinition>>;
-    }>
+    ActivityListIndex
 >();
 
 function getActivityListIndex(activities: ReadonlyArray<AnyActivityDefinition>) {
-    return getOrSetFromMap(indexesByActivityList, activities, () => {
-        return {
-            byId: indexContributionsById(activities),
-            orders: new WeakMap(),
-        };
-    });
+    const cached = indexesByActivityList.get(activities);
+    if (cached) {
+        return cached;
+    }
+    const index: ActivityListIndex = {
+        byId: indexContributionsById(activities),
+        orders: new WeakMap(),
+    };
+    indexesByActivityList.set(activities, index);
+    return index;
 }
 
 export function findActivityById(
@@ -59,22 +64,25 @@ export function orderMainTabs(
         return activities;
     }
     const {byId, orders} = getActivityListIndex(activities);
-    return getOrSetFromMap(orders, storedOrder, () => {
-        const listed = new Set<AnyActivityDefinition>();
-        storedOrder.forEach((id) => {
-            const activity = byId.get(id);
-            if (activity) {
-                listed.add(activity);
-            }
-        });
-        const ordered = [...listed];
-        activities.forEach((activity) => {
-            if (!listed.has(activity)) {
-                ordered.push(activity);
-            }
-        });
-        return ordered;
+    const cached = orders.get(storedOrder);
+    if (cached) {
+        return cached;
+    }
+    const listed = new Set<AnyActivityDefinition>();
+    storedOrder.forEach((id) => {
+        const activity = byId.get(id);
+        if (activity) {
+            listed.add(activity);
+        }
     });
+    const ordered = [...listed];
+    activities.forEach((activity) => {
+        if (!listed.has(activity)) {
+            ordered.push(activity);
+        }
+    });
+    orders.set(storedOrder, ordered);
+    return ordered;
 }
 
 /** The first enabled main tab, in the order the user arranged the tabs. */

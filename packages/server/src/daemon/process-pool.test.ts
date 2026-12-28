@@ -224,4 +224,45 @@ describe('JSON-RPC output', () => {
             killHostedProcess(processId);
         }
     });
+
+    it('kills a process whose stdout line grows too long', async () => {
+        const processId = 'test:long-line';
+        const exitMessages: string[] = [];
+        const recording = createRecordingClient();
+        const attachment = attachHostedProcess({
+            processId,
+            spawnOptions: spawnNode(
+                "process.stdout.write('x'.repeat(65 * 1024 * 1024)); setInterval(() => {}, 1000);",
+            ),
+            isJsonRpc: true,
+            client: {
+                ...recording.client,
+                onExit({stderr}) {
+                    exitMessages.push(stderr);
+                },
+            },
+        });
+        try {
+            assert.isDefined(attachment);
+            await waitUntil.isLengthAtLeast(1, () => exitMessages, {
+                timeout: {
+                    seconds: 20,
+                },
+            });
+            assert.deepEquals(
+                {
+                    exitMessages,
+                    output: recording.output.text,
+                },
+                {
+                    exitMessages: [
+                        'Wrote a stdout line too long to read.',
+                    ],
+                    output: '',
+                },
+            );
+        } finally {
+            killHostedProcess(processId);
+        }
+    });
 });

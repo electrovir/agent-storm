@@ -171,7 +171,7 @@ export function findModelPriceChange({
     }
 >) {
     const changes = findModelPriceChanges(params);
-    return changes?.findLast((change) => change.effectiveAt <= occurredAt) ?? changes?.[0];
+    return changes?.findLast((change) => change.effectiveAt <= occurredAt) || changes?.[0];
 }
 
 /**

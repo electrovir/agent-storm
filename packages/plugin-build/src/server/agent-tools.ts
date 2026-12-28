@@ -1,6 +1,17 @@
-import {type FolderInfo} from '@agent-storm/common';
+import {
+    findNearestFolderSetting,
+    finishedPrStatuses,
+    type FolderInfo,
+    sidebarThreadOrigins,
+} from '@agent-storm/common';
 import {type PluginCallHandlers, type PluginServerHost} from '@agent-storm/core/server';
-import {getEnumValues, type PartialWithUndefined, selectFrom} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {
+    getEnumValues,
+    type PartialWithUndefined,
+    selectFrom,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {assertValidShape} from 'object-shape-tester';
 import {type JSONSchema, mapSchemaToShape} from 'schema-vir';
 import {
@@ -12,9 +23,12 @@ import {
     RuntimeMode,
     type Thread,
     ThreadItemKind,
+    ThreadOrigin,
     type UserQuestion,
     usesCustomProvider,
 } from '../build-api.js';
+import {findListedModel} from '../util/provider-model.js';
+import {resolveReviewSkill} from './review-skill.js';
 import {createWorktreeName} from './thread-names.js';
 import {type ThreadStore} from './thread-store.js';
 
@@ -26,12 +40,25 @@ export type AgentToolContext = Readonly<{
     assertThreadVisible: ThreadStore['assertThreadVisible'];
     runAsOwner: PluginServerHost['runAsOwner'];
     setThreadKeywords: ThreadStore['setThreadKeywords'];
+    findSessionDetails: ThreadStore['findSessionDetails'];
+    loadSettings: PluginServerHost['loadSettings'];
+    loadFolderSettings: PluginServerHost['loadFolderSettings'];
     listFolders: PluginServerHost['listFolders'];
+    canCreateWorktree: PluginServerHost['canCreateWorktree'];
     setWatchMode: PluginServerHost['setWatchMode'];
+    /**
+     * The name of the saved auth method the thread's provider logs in with now, which is its plan
+     * login's fallback while that plan is spent. Empty when it logs in without a saved one. Never
+     * the method's secret.
+     */
+    findAuthMethodName(thread: Readonly<Thread>): Promise<string>;
     /** Asks the thread's user to approve something and waits, whatever the thread's runtime mode. */
     requestApproval(
         params: Readonly<
-            Pick<ApprovalRequest, 'threadId' | 'title' | 'detail' | 'reason'> & {
+            SelectFrom<
+                ApprovalRequest,
+                {threadId: true; title: true; detail: true; reason: true}
+            > & {
                 signal: AbortSignal | undefined;
             }
         >,
@@ -69,14 +96,13 @@ export type AgentToolContext = Readonly<{
             path: string;
         }>,
     ): Promise<string>;
-    /**
-     * The slash commands, with any arguments, that Agent Storm's worktree skills review and triage
-     * a folder's work with. Each is empty when there's none.
-     */
-    findFolderSkills(folder: Readonly<FolderInfo>): Promise<{
-        reviewSkill: string;
-        triageSkill: string;
-    }>;
+    /** Opens the side chat `threadId` as a tab beside its parent thread's chat in every open window. */
+    showSideChat(
+        params: Readonly<{
+            threadId: string;
+            parentThreadId: string;
+        }>,
+    ): void;
     /**
      * Reads git's own view of the checkout at `folder`, which covers worktrees the sidebar doesn't
      * list. Undefined when `folder` isn't inside a git work tree, such as a worktree root's own
@@ -157,7 +183,8 @@ function isInWorktree({
 
 /**
  * Which case `move_to_worktree` took. A fresh thread, one whose first message asked for the work,
- * always keeps the work, and any other thread hands it to a new thread.
+ * always keeps the work, and any other thread hands it to a new thread, unless no worktree can be
+ * made.
  */
 export enum MoveToWorktreeOutcome {
     /** A fresh thread in a checkout or a worktree root moves into a new worktree after its turn. */
@@ -169,6 +196,11 @@ export enum MoveToWorktreeOutcome {
     StaysInWorktree = 'staysInWorktree',
     /** A thread that isn't fresh stays put while a new thread does the work in a new worktree. */
     StartedNewThread = 'startedNewThread',
+    /**
+     * A thread in a plain checkout, which can't have worktrees while the setting for those is off,
+     * stays there and does the work itself.
+     */
+    StaysInCheckout = 'staysInCheckout',
 }
 
 /** One MCP tool, as the tool server lists and runs it. */
@@ -203,7 +235,10 @@ function defineAgentTool<const Schema extends AgentTool['inputSchema']>({
     run,
     ...tool
 }: Readonly<
-    Pick<AgentTool, 'name' | 'description' | 'isReadOnly' | 'asksForApproval'> & {
+    SelectFrom<
+        AgentTool,
+        {name: true; description: true; isReadOnly: true; asksForApproval: true}
+    > & {
         inputSchema: Schema;
         run(
             params: Readonly<{
@@ -256,6 +291,30 @@ function assertOtherThread({callerId, threadId}: Readonly<{callerId: string; thr
 }
 
 /**
+ * The sidebar thread whose tabs a side chat started from `threadId` joins: that thread, or the
+ * parent of a side chat.
+ */
+async function findSideChatParent({
+    threadId,
+    context,
+}: Readonly<{
+    threadId: string;
+    context: AgentToolContext;
+}>) {
+    await context.assertThreadVisible(threadId);
+    const thread = await context.findThread(threadId);
+    if (thread.parentThreadId) {
+        return await context.findThread(thread.parentThreadId);
+    } else if (sidebarThreadOrigins.includes(thread.origin)) {
+        return thread;
+    } else {
+        throw new Error(
+            `Thread ${threadId} isn't in the sidebar, so it has no tabs for a side chat. Pass a thread from list_threads as parentThreadId.`,
+        );
+    }
+}
+
+/**
  * Fills a tool's unset model settings from `base`. Keeps `base`'s model, effort, speed tier, and
  * ultracode only while the provider stays the same and no model is given, since they don't carry
  * across models.
@@ -267,7 +326,16 @@ function resolveModelSettings({
     base: Readonly<Thread>;
     input: Readonly<
         PartialWithUndefined<
-            Pick<Thread, 'provider' | 'model' | 'effort' | 'speedTier' | 'isUltracodeEnabled'>
+            SelectFrom<
+                Thread,
+                {
+                    provider: true;
+                    model: true;
+                    effort: true;
+                    speedTier: true;
+                    isUltracodeEnabled: true;
+                }
+            >
         >
     >;
 }>) {
@@ -279,7 +347,12 @@ function resolveModelSettings({
         customProviderId: provider === base.provider ? base.customProviderId : null,
         model: input.model || (isBaseModel ? base.model : ''),
         effort: input.effort || (isBaseModel ? base.effort : null),
-        speedTier: input.speedTier ?? (isBaseModel ? base.speedTier : null),
+        /** An empty speed tier is standard speed, so it must not fall back to the base's. */
+        speedTier: check.isDefined(input.speedTier)
+            ? input.speedTier
+            : isBaseModel
+              ? base.speedTier
+              : null,
         isUltracodeEnabled: input.isUltracodeEnabled ?? (isBaseModel && base.isUltracodeEnabled),
     };
 }
@@ -297,9 +370,7 @@ async function assertUltracodeSupported({
     const {models} = await calls.listModels({
         provider,
     });
-    const selectedModel = models.find((candidate) => {
-        return model ? candidate.id === model : candidate.isDefault;
-    });
+    const selectedModel = findListedModel(models, model);
     if (!selectedModel?.supportsUltracode) {
         const modelLabel = model || `The default ${provider} model`;
         throw new Error(
@@ -308,22 +379,31 @@ async function assertUltracodeSupported({
     }
 }
 
-function summarizeThread(thread: Readonly<Thread>) {
-    return selectFrom(thread, {
-        id: true,
-        title: true,
-        repoPath: true,
-        cwd: true,
-        worktreeBranch: true,
-        provider: true,
-        model: true,
-        effort: true,
-        speedTier: true,
-        isUltracodeEnabled: true,
-        runtimeMode: true,
-        status: true,
-        updatedAt: true,
-    });
+async function summarizeThread({
+    thread,
+    context,
+}: Readonly<{
+    thread: Readonly<Thread>;
+    context: AgentToolContext;
+}>) {
+    return {
+        ...selectFrom(thread, {
+            id: true,
+            title: true,
+            repoPath: true,
+            cwd: true,
+            worktreeBranch: true,
+            provider: true,
+            model: true,
+            effort: true,
+            speedTier: true,
+            isUltracodeEnabled: true,
+            runtimeMode: true,
+            status: true,
+            updatedAt: true,
+        }),
+        authMethodName: await context.findAuthMethodName(thread),
+    };
 }
 
 /** The item kinds `read_thread` returns unless asked for the thread's activity too. */
@@ -382,15 +462,14 @@ const ultracodeSchema = {
 /** What both providers show their agent about Agent Storm's tools as a whole. */
 export const agentToolInstructions = [
     'Agent Storm is the app running this chat. These tools act on its chat threads, this one included, and on the folders in its sidebar.',
-    "Before changing files, find this thread's folder with list_folders. In a plain checkout (isWorktreeRoot false and no parentRepoPath), change files right there, and use move_to_worktree only when the user asks for a worktree, which fails unless Agent Storm's settings allow worktrees of plain checkouts. In a worktree root (isWorktreeRoot true), call move_to_worktree first. To start work in a new worktree from any folder, call move_to_worktree once and follow what it returns: a fresh thread, one whose first message asked for this work, moves out of a checkout or worktree root, or stays in the worktree it is already in along with everything it changed there, while a thread that talked about or did anything else first stays put and a new thread does the work in a new worktree. A thread in a worktree never leaves it: work for an existing worktree goes to a new thread from create_thread with repoPath set to that worktree's folder. Separate work goes to a new thread from create_thread, which follows the same rule as this thread: from a plain checkout, leave isInWorktree unset so the new thread works in that checkout, unless the user asks for a worktree and Agent Storm's settings allow worktrees of plain checkouts; from a worktree root or one of its worktrees, set isInWorktree. Make worktrees only with move_to_worktree or create_thread, never with `git worktree add`, and change files only inside this thread's folder: the user finds a thread's changes through its folder.",
+    "Before changing files, find this thread's folder with list_folders. In a plain checkout (isWorktreeRoot false and no parentRepoPath), change files right there, and use move_to_worktree only when the user asks for a worktree, which makes none unless Agent Storm's settings allow worktrees of plain checkouts. In a worktree root (isWorktreeRoot true), call move_to_worktree first. To start work in a new worktree from any folder, call move_to_worktree once and follow what it returns: a fresh thread, one whose first message asked for this work, moves out of a checkout or worktree root, or stays in the worktree it is already in along with everything it changed there, while a thread that talked about or did anything else first stays put and a new thread does the work in a new worktree. Do a helper task for this thread's own work, such as reading or reviewing part of it, in your own subagents, never in a new thread, and in an AI Chat tab from create_thread with parentThreadId set to this thread only when you have no subagents. A thread in a worktree never leaves it: work for an existing worktree goes to an AI Chat tab in the thread that works there, from create_thread with parentThreadId set to that thread, or to a new thread from create_thread with repoPath set to that worktree's folder when no thread works there. Separate work goes to a new thread from create_thread, which follows the same rule as this thread: from a plain checkout, leave isInWorktree unset so the new thread works in that checkout, unless the user asks for a worktree and Agent Storm's settings allow worktrees of plain checkouts; from a worktree root or one of its worktrees, set isInWorktree. Make worktrees only with move_to_worktree or create_thread, never with `git worktree add`, and change files only inside this thread's folder: the user finds a thread's changes through its folder.",
     "A failed call to one of these tools doesn't mean they're unavailable: an error that says to retry, such as a hook error after Agent Storm reconnects, means call the same tool again. If a call keeps failing, tell the user and stop rather than doing its job some other way.",
     "Once this thread's main task is clear, and again if it changes, call set_thread_keywords with words the user might search for to find this thread after it's archived: the product areas, components, tickets, and problems the work is about, beyond the words already in its title.",
     "When this thread's first message refers to work described elsewhere instead of stating it, such as in a linked Slack thread, ticket, or document, call rename_thread with a 1 to 4 word title for the whole task as soon as you have read that description.",
     "Tools that restart or stop this thread's session (move_to_worktree when it moves this thread, archive_thread on this thread, and configure_thread changing this thread's model) take effect when your turn ends, so call them last and then end your turn.",
-    'The chat shows images inline: to show the user an image file, call show_image, or put a Markdown image with its absolute path in your reply, such as ![Chart](/tmp/chart.png).',
-    'To show the user a rendered HTML page, Markdown file, CSV or TSV table, or image in a tab beside the chat, call show_file.',
+    'Show local artifacts directly. Call show_image for inline images and show_file to open supported files in a Viewer tab. Never substitute Markdown links or file paths for showing the artifact, even in final replies.',
     'When you need the user to approve or decide something, ask through ask_user rather than ending your reply with a question: the sidebar shows a thread as waiting on the user only while its questions are open. If the user replies with a question or objection instead of a choice, answer it in chat and end your turn without asking again.',
-    "When you finish your work in a folder whose list_folders entry has an open PR (a prUrl, with a prStatus other than merged or closed) and watch mode off, and it has changes the PR doesn't have yet (git.dirty or git.notPushed), end your turn by asking through ask_user whether to push them to that PR. A yes is the user's request to commit those changes and push them to the PR's branch.",
+    "When finishing changes or pushing to a PR, follow your worktree's onWorkComplete instructions from list_folders. Call list_folders again if the user approves a push in a later turn.",
 ].join(' ');
 
 export const agentTools: ReadonlyArray<AgentTool> = [
@@ -434,7 +513,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'show_file',
         description:
-            "Opens an HTML, Markdown, CSV, TSV, or image file in a Viewer tab in the right column of this thread's tabs, beside the chat, adding that column when there is none. Use it for a report, mockup, diagram, data file, or anything else the user should see rendered rather than read as source. A CSV or TSV file shows as a table. The tab reloads the file while it's shown, so rewriting the file updates it. The page is loaded from its contents rather than its location, so inline its CSS, scripts, and images instead of linking files beside it. Scripts run in a sandbox that can't reach the app.",
+            "Opens an HTML, Markdown, CSV, TSV, or image file in a Viewer tab in the right column of this thread's tabs, beside the chat, adding that column when there is none. Use it for a report, mockup, diagram, data file, or anything else the user should see rendered rather than read as source. A CSV or TSV file shows as a table. The tab reloads the file while it's shown, so rewriting the file updates it. An HTML page can link CSS, scripts, images, and other files by relative path, as long as they're in its folder or beneath it. Scripts run in a sandbox that can't reach the app.",
         isReadOnly: true,
         inputSchema: {
             type: 'object',
@@ -556,7 +635,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'list_threads',
         description:
-            "Lists Agent Storm's chat threads that aren't archived, latest activity first, and says which one is this thread.",
+            "Lists Agent Storm's chat threads that aren't archived, latest activity first, and says which one is this thread. Each has its provider, model, and authMethodName: the name of the saved login its provider uses, empty for none.",
         isReadOnly: true,
         inputSchema: {
             type: 'object',
@@ -567,7 +646,14 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             const {threads} = await context.calls.listThreads({});
             return {
                 thisThreadId: callerId,
-                threads: threads.map(summarizeThread),
+                threads: await Promise.all(
+                    threads.map((thread) => {
+                        return summarizeThread({
+                            thread,
+                            context,
+                        });
+                    }),
+                ),
             };
         },
     }),
@@ -593,7 +679,10 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 threadId: input.threadId || callerId,
             });
             return {
-                thread: summarizeThread(thread),
+                thread: await summarizeThread({
+                    thread,
+                    context,
+                }),
                 items: items
                     .filter((item) => {
                         return input.includeActivity || conversationItemKinds.includes(item.kind);
@@ -653,8 +742,23 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             },
         },
         async run({callerId, input, context}) {
-            const repoPath = input.repoPath || (await context.findThread(callerId)).repoPath;
-            const folders = await context.listFolders();
+            const [
+                caller,
+                folders,
+                settings,
+            ] = await Promise.all([
+                context.findSessionDetails(callerId),
+                context.listFolders(),
+                context.loadSettings().catch(() => undefined),
+            ]);
+            const isUserChat =
+                !caller.pluginLaunch?.isUnattended &&
+                [
+                    ThreadOrigin.User,
+                    ThreadOrigin.SideChat,
+                    ThreadOrigin.PaneChat,
+                ].includes(caller.origin);
+            const repoPath = input.repoPath || caller.repoPath;
             const rootPath =
                 folders.find((folder) => folder.path === repoPath)?.parentRepoPath || repoPath;
             return {
@@ -664,6 +768,19 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                             return folder.path === rootPath || folder.parentRepoPath === rootPath;
                         })
                         .map(async (folder) => {
+                            const folderLayers = await context.loadFolderSettings(folder.path);
+                            const reviewSkill = resolveReviewSkill({
+                                folderLayers,
+                                settings,
+                                repoPath: folder.parentRepoPath || folder.path,
+                            });
+                            const includePushInstructions =
+                                isUserChat &&
+                                (settings?.askToPushPrChanges || reviewSkill) &&
+                                folder.path === caller.cwd &&
+                                folder.parentRepoPath &&
+                                folder.prUrl &&
+                                !finishedPrStatuses[folder.prStatus];
                             return {
                                 ...selectFrom(folder, {
                                     path: true,
@@ -677,7 +794,23 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                                     prStatus: true,
                                     watchMode: true,
                                 }),
-                                ...(await context.findFolderSkills(folder)),
+                                reviewSkill,
+                                triageSkill:
+                                    findNearestFolderSetting(
+                                        folderLayers,
+                                        (folderSettings) => folderSettings.triageSkill,
+                                    )?.trim() || '',
+                                onWorkComplete: includePushInstructions
+                                    ? [
+                                          settings?.askToPushPrChanges &&
+                                              'If your work on a direct user request leaves changes to push, use ask_user even with watch mode on. Ask whether to commit and push in one short question describing the main change in at most 15 words. Skip file lists and implementation details. Respect an answer already given.',
+                                          reviewSkill &&
+                                              'Once approved, run the reviewSkill for this worktree with its configured arguments before every push. Address every valid finding, fix validation failures and verify the fixes. If the review cannot run or anything remains unresolved, stop and explain without pushing.',
+                                          'Only with user approval, stage your own changes and their review fixes by path, commit if needed and push to the PR branch.',
+                                      ]
+                                          .filter(Boolean)
+                                          .join(' ')
+                                    : undefined,
                             };
                         }),
                 ),
@@ -721,10 +854,11 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'move_to_worktree',
         description: [
-            "Starts this thread's work in a new git worktree, on a new branch, and runs the repo's post-worktree command there. Returns `outcome`, saying which of three cases happened, and a `message` to follow. isFreshThread decides between keeping the work in this thread and handing it to a new one, never the folder's git state.",
+            "Starts this thread's work in a new git worktree, on a new branch, and runs the repo's post-worktree command there. Returns `outcome`, saying which of four cases happened, and a `message` to follow. Pass isFreshThread to decide whether this thread keeps the work or hands it to a new one.",
             `${MoveToWorktreeOutcome.MovesAfterTurn}: a fresh thread in a checkout or a worktree root moves into the new worktree when your turn ends, then gets continuationPrompt, so call this last and then end your turn.`,
             `${MoveToWorktreeOutcome.StaysInWorktree}: a fresh thread already in a worktree stays there, keeping every change and commit in it, so keep working right here in this same turn. A worktree on the default branch first switches to a new branch that keeps its uncommitted changes. With baseFolder, this thread's branch first moves to baseFolder's commit.`,
             `${MoveToWorktreeOutcome.StartedNewThread}: for a thread that isn't fresh, from any folder, a new thread starts in a new worktree with continuationPrompt as its first message, which this case requires, and this thread stays where it is. Returns its threadId and folder. End your turn.`,
+            `${MoveToWorktreeOutcome.StaysInCheckout}: a thread in a plain checkout, while Agent Storm's settings don't allow worktrees of plain checkouts, gets no worktree and does the work right there in this same turn.`,
             'Asks the user to approve making a worktree, unless they already asked for one, and fails if they decline.',
         ].join(' '),
         isReadOnly: false,
@@ -736,7 +870,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 isFreshThread: {
                     type: 'boolean',
                     description:
-                        "True when the request for this work is this thread's first message, not counting messages Agent Storm or a skill run sent it, such as a continuation prompt. False when the thread talked about or did anything else before that request. Changes this thread made for the request itself never make it stale.",
+                        "True when this work continues the thread's first request, including follow-up discussion and edits. Ignore messages from Agent Storm or a skill run. False when the thread discussed or did other work first. If omitted, the tool moves this thread from a checkout or worktree root and starts a separate thread from an existing worktree.",
                 },
                 continuationPrompt: {
                     type: 'string',
@@ -759,9 +893,6 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                         "A worktree of this thread's repo, from list_folders, whose checked-out commit the new branch starts from. Use it to stack this work on that worktree's branch.",
                 },
             },
-            required: [
-                'isFreshThread',
-            ],
         },
         async run({callerId, input, context, signal}) {
             const thread = await context.findThread(callerId);
@@ -788,7 +919,14 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                           thread,
                           folders,
                       });
-            if (input.isFreshThread && isThreadInWorktree) {
+            const keepThread = input.isFreshThread ?? !isThreadInWorktree;
+            if (!isThreadInWorktree && !(await context.canCreateWorktree(thread.cwd))) {
+                return {
+                    outcome: MoveToWorktreeOutcome.StaysInCheckout,
+                    folder: thread.cwd,
+                    message: `${thread.cwd} is a plain checkout and the "Allow worktrees of plain checkouts" setting is off, so no worktree was made. Do the work right here in this same turn: don't end your turn, and don't start another thread for it.`,
+                };
+            } else if (keepThread && isThreadInWorktree) {
                 if (checkout?.isOnDefaultBranch) {
                     const branch = input.branchName || createWorktreeName(thread.title);
                     await context.createBranch({
@@ -845,9 +983,9 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                         .filter(Boolean)
                         .join(' '),
                 };
-            } else if (!input.isFreshThread && !input.continuationPrompt) {
+            } else if (!keepThread && !input.continuationPrompt) {
                 throw new Error(
-                    "This thread isn't fresh, so the new work goes to a new thread in a new worktree. Call move_to_worktree again with continuationPrompt set to that work, as the new thread's first message.",
+                    "Call move_to_worktree again with continuationPrompt describing the work to do. It becomes the new thread's first message.",
                 );
             } else if (
                 input.branchName &&
@@ -877,30 +1015,28 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     ? ApprovalDecision.Approve
                     : await context.requestApproval({
                           threadId: callerId,
-                          title: input.isFreshThread
+                          title: keepThread
                               ? 'Move this thread to a new worktree'
                               : 'Start a new thread in a new worktree',
                           detail: [
-                              input.isFreshThread
-                                  ? thread.cwd
-                                  : input.baseFolder || thread.repoPath,
-                              input.isFreshThread && input.baseFolder
+                              keepThread ? thread.cwd : input.baseFolder || thread.repoPath,
+                              keepThread && input.baseFolder
                                   ? `, branched from ${input.baseFolder}`
                                   : '',
                               input.branchName ? `, on branch ${input.branchName}` : '',
                           ].join(''),
-                          reason: input.isFreshThread
+                          reason: keepThread
                               ? 'Makes a new git worktree of this folder, on a new branch, and moves this thread into it.'
-                              : 'This thread did other work before this request, so this makes a new git worktree, on a new branch, and starts a new thread in it for the new work.',
+                              : 'Leaves this thread where it is and starts a new thread in a new git worktree on a new branch.',
                           signal,
                       });
                 if (decision === ApprovalDecision.Decline) {
                     throw new Error('The user declined making a new worktree.');
-                } else if (input.isFreshThread) {
+                } else if (keepThread) {
                     context.runAfterTurn(callerId, async () => {
                         const {thread} = await context.calls.moveToWorktree({
                             threadId: callerId,
-                            baseFolder: input.baseFolder,
+                            folder: input.baseFolder,
                             branchName: input.branchName,
                         });
                         if (input.continuationPrompt) {
@@ -920,7 +1056,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     };
                 } else {
                     const {thread: newThread} = await context.calls.createThread({
-                        repoPath: input.baseFolder || thread.repoPath,
+                        folder: input.baseFolder || thread.repoPath,
                         provider: thread.provider,
                         customProviderId: thread.customProviderId,
                         model: thread.model,
@@ -940,8 +1076,8 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                         threadId: newThread.id,
                         folder: newThread.cwd,
                         message: newThread.worktreeBranch
-                            ? `This thread isn't fresh, so thread ${newThread.id} started in a new worktree at ${newThread.cwd} with continuationPrompt as its first message, and does the work there. End your turn now.`
-                            : `This thread isn't fresh, so thread ${newThread.id} started with continuationPrompt as its first message, but making its worktree failed, so it works in ${newThread.cwd}. Tell the user, then end your turn.`,
+                            ? `Thread ${newThread.id} started in a new worktree at ${newThread.cwd} with continuationPrompt as its first message, and does the work there. End your turn now.`
+                            : `Thread ${newThread.id} started with continuationPrompt as its first message, but making its worktree failed, so it works in ${newThread.cwd}. Tell the user, then end your turn.`,
                     };
                 }
             }
@@ -963,7 +1099,12 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 repoPath: {
                     type: 'string',
                     description:
-                        "The folder the thread works in, from list_folders: a checkout or one of its worktrees. Defaults to this thread's checkout.",
+                        "The folder the thread works in, from list_folders: a checkout or one of its worktrees. Defaults to this thread's checkout. This thread's own worktree starts the thread as an AI Chat tab in this thread's tabs, the same as parentThreadId set to this thread.",
+                },
+                parentThreadId: {
+                    type: 'string',
+                    description:
+                        "Starts the thread as an AI Chat tab in that thread's tabs instead of in the sidebar, working in that thread's folder. A thread from list_threads, or this one. Not with repoPath or isInWorktree.",
                 },
                 isInWorktree: {
                     type: 'boolean',
@@ -987,7 +1128,11 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             ],
         },
         async run({callerId, input, context}) {
-            if (
+            if (input.parentThreadId && (input.repoPath || input.isInWorktree)) {
+                throw new Error(
+                    "A side chat works in its parent thread's folder, so pass parentThreadId without repoPath or isInWorktree.",
+                );
+            } else if (
                 input.repoPath &&
                 !(await context.listFolders()).some((folder) => folder.path === input.repoPath)
             ) {
@@ -1012,8 +1157,26 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     ...modelSettings,
                 });
             }
+            /**
+             * A model that wants a helper for its own worktree's work tends to pass that worktree
+             * as `repoPath`, which would add a sidebar thread the user can't place. A thread there
+             * goes in this thread's tabs instead.
+             */
+            const parentThreadId =
+                input.parentThreadId ||
+                (!input.isInWorktree &&
+                caller.cwd !== caller.repoPath &&
+                input.repoPath === caller.cwd
+                    ? caller.id
+                    : undefined);
+            const parent = parentThreadId
+                ? await findSideChatParent({
+                      threadId: parentThreadId,
+                      context,
+                  })
+                : undefined;
             const {thread} = await context.calls.createThread({
-                repoPath: input.repoPath || caller.repoPath,
+                folder: parent ? parent.cwd || parent.repoPath : input.repoPath || caller.repoPath,
                 ...modelSettings,
                 /** Fast mode costs more, so it stays with the thread it was turned on in. */
                 speedTier: input.speedTier || null,
@@ -1028,17 +1191,27 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 isOpenWorktreeSkillUsed: false,
                 branchName: input.branchName,
                 isStartAwaited: true,
-                isSidebarThread: true,
+                parentThreadId: parent?.id,
+                isSidebarThread: !parent,
             });
+            if (parent) {
+                context.showSideChat({
+                    threadId: thread.id,
+                    parentThreadId: parent.id,
+                });
+            }
             return {
-                thread: summarizeThread(thread),
+                thread: await summarizeThread({
+                    thread,
+                    context,
+                }),
             };
         },
     }),
     defineAgentTool({
         name: 'send_to_thread',
         description:
-            "Sends a message to another thread, as if the user typed it. Starts the thread's agent if it isn't running.",
+            "Sends a message to another thread, whatever its provider or model, as if the user typed it, under a line naming this thread. Starts the thread's agent if it isn't running.",
         isReadOnly: false,
         inputSchema: {
             type: 'object',
@@ -1047,6 +1220,12 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 threadId: otherThreadIdSchema,
                 text: {
                     type: 'string',
+                },
+                data: {
+                    type: 'object',
+                    additionalProperties: true,
+                    description:
+                        "Structured data for the other thread's agent, which gets it as a JSON block below text.",
                 },
             },
             required: [
@@ -1059,11 +1238,27 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 callerId,
                 threadId: input.threadId,
             });
+            const caller = await context.findThread(callerId);
             assertWithinCallerMode({
-                caller: await context.findThread(callerId),
+                caller,
                 runtimeMode: (await context.findThread(input.threadId)).runtimeMode,
             });
-            return await context.calls.sendMessage(input);
+            return await context.calls.sendMessage({
+                threadId: input.threadId,
+                text: [
+                    `From thread ${caller.id}, "${caller.title}", which send_to_thread reaches.`,
+                    input.text,
+                    input.data
+                        ? [
+                              '```json',
+                              JSON.stringify(input.data, undefined, 4),
+                              '```',
+                          ].join('\n')
+                        : '',
+                ]
+                    .filter(Boolean)
+                    .join('\n\n'),
+            });
         },
     }),
     defineAgentTool({
@@ -1120,7 +1315,10 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 title: input.title,
             });
             return {
-                thread: summarizeThread(thread),
+                thread: await summarizeThread({
+                    thread,
+                    context,
+                }),
             };
         },
     }),
@@ -1254,7 +1452,10 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 input.isUltracodeEnabled == undefined
             ) {
                 return {
-                    thread: summarizeThread(await context.findThread(threadId)),
+                    thread: await summarizeThread({
+                        thread: await context.findThread(threadId),
+                        context,
+                    }),
                 };
             }
             const modelRequest = {
@@ -1280,7 +1481,10 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             }
             const {thread} = await context.calls.setThreadModel(modelRequest);
             return {
-                thread: summarizeThread(thread),
+                thread: await summarizeThread({
+                    thread,
+                    context,
+                }),
             };
         },
     }),

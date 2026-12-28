@@ -50,6 +50,7 @@ function getPerfTraceStorage() {
 }
 
 const perfTraceStorage = getPerfTraceStorage();
+const droppedSpanRecorders = new WeakMap<PerfTrace, () => void>();
 
 /**
  * Runs `callback` in a new trace: every {@link tracePerfSpan} its async work reaches, in this
@@ -109,18 +110,36 @@ export function tracePerfSpan<Result>(
  */
 export function tracePerfPromise<Result>(name: string, promise: Promise<Result>) {
     const recordSpan = beginPerfSpan(name);
-    return recordSpan ? runTracedSpan(recordSpan, () => promise) : Promise.resolve(promise);
+    const pending = Promise.resolve(promise);
+    if (!recordSpan) {
+        return pending;
+    }
+    return pending.then(
+        (result) => {
+            recordSpan(false);
+            return result;
+        },
+        (error: unknown) => {
+            recordSpan(true);
+            throw error;
+        },
+    );
 }
 
 /**
- * Synchronous counterpart of {@link tracePerfSpan}. Callback errors propagate immediately.
+ * Synchronous counterpart of {@link tracePerfSpan}. Forwards `args` to the callback and propagates
+ * callback errors immediately.
  *
  * @category Util
  */
-export function traceSyncPerfSpan<Result>(name: string, callback: () => Result) {
+export function traceSyncPerfSpan<Result, Args extends ReadonlyArray<unknown> = []>(
+    name: string,
+    callback: (...args: Args) => Result,
+    ...args: Args
+) {
     const recordSpan = beginPerfSpan(name);
     try {
-        const result = callback();
+        const result = callback(...args);
         recordSpan?.(false);
         return result;
     } catch (error) {
@@ -134,29 +153,36 @@ function beginPerfSpan(name: string | (() => string)) {
     if (!trace || trace.isEnded) {
         return undefined;
     } else if (trace.spans.length >= maxSpanCount) {
-        return () => {
+        const cached = droppedSpanRecorders.get(trace);
+        if (cached) {
+            return cached;
+        }
+        const recordDroppedSpan = function recordDroppedSpan() {
             if (!trace.isEnded) {
                 trace.droppedSpanCount++;
             }
         };
+        droppedSpanRecorders.set(trace, recordDroppedSpan);
+        return recordDroppedSpan;
+    } else {
+        const spanName = check.isFunction(name) ? name() : name;
+        const startedAt = performance.now();
+        return (isFailed: boolean) => {
+            if (trace.isEnded) {
+                return;
+            } else if (trace.spans.length >= maxSpanCount) {
+                trace.droppedSpanCount++;
+                return;
+            }
+            /** Mutated in place: a trace can collect thousands of spans, one per query. */
+            trace.spans.push({
+                name: spanName,
+                startMilliseconds: startedAt - trace.startedAt,
+                milliseconds: performance.now() - startedAt,
+                isFailed,
+            });
+        };
     }
-    const spanName = check.isFunction(name) ? name() : name;
-    const startedAt = performance.now();
-    return (isFailed: boolean) => {
-        if (trace.isEnded) {
-            return;
-        } else if (trace.spans.length >= maxSpanCount) {
-            trace.droppedSpanCount++;
-            return;
-        }
-        /** Mutated in place: a trace can collect thousands of spans, one per query. */
-        trace.spans.push({
-            name: spanName,
-            startMilliseconds: startedAt - trace.startedAt,
-            milliseconds: performance.now() - startedAt,
-            isFailed,
-        });
-    };
 }
 
 async function runTracedSpan<Result>(

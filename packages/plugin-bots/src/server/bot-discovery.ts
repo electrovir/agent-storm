@@ -4,10 +4,11 @@ import {
     botListShape,
 } from '@agent-storm/bot/src/protocol.js';
 import {agentStormConfigBaseName} from '@agent-storm/config';
+import {type PluginServerHost} from '@agent-storm/core/server';
 import {assert, assertWrap, check} from '@augment-vir/assert';
 import {getObjectTypedKeys, getObjectTypedValues} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
-import {deduceFileType, findConfigFile, rawFileContentParsers} from 'config-vir';
+import {configFileParsers, deduceFileType, findConfigFile} from 'config-vir';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
@@ -41,10 +42,13 @@ export function createRepoId(repoPath: string) {
 
 /**
  * Undefined when the repo has no `.agent-storm/agent-storm.config` file with bots. `hash` covers
- * the config and the bot files it names by path, but not what those import. `botNames` is empty for
- * a TS or JS config.
+ * the config and the bot files it names by path, but not what those import. A TS or JS config's bot
+ * names are unknown until its approved settings are available.
  */
-export async function readRepoConfig(repoPath: string) {
+export async function readRepoConfig(
+    repoPath: string,
+    loadFolderSettings?: PluginServerHost['loadFolderSettings'],
+) {
     const configPath = await findConfigFile({
         directory: repoPath,
         baseName: agentStormConfigBaseName,
@@ -57,7 +61,8 @@ export async function readRepoConfig(repoPath: string) {
      * The file also holds folder settings, so it may have no bots. Only a JSON, YAML, or TOML one
      * can be checked here: reading a TS or JS one runs it, which waits for the user's approval.
      */
-    const parseData = rawFileContentParsers[assertWrap.isDefined(deduceFileType(configPath))];
+    const parser = configFileParsers[assertWrap.isDefined(deduceFileType(configPath))];
+    const parseData = 'parseRawContents' in parser ? parser.parseRawContents : undefined;
     const data: unknown = parseData?.({
         rawContents: contents,
     });
@@ -76,7 +81,7 @@ export async function readRepoConfig(repoPath: string) {
             .map(async (botPath) => {
                 const path = resolve(dirname(configPath), botPath);
                 const read =
-                    botFileReads.get(path) ?? readFile(path, 'utf8').catch(() => undefined);
+                    botFileReads.get(path) || readFile(path, 'utf8').catch(() => undefined);
                 botFileReads.set(path, read);
                 return {
                     botPath,
@@ -84,10 +89,13 @@ export async function readRepoConfig(repoPath: string) {
                 };
             }),
     );
+    const configuredBots = parseData
+        ? listedBots
+        : (await loadFolderSettings?.(repoPath))?.[0]?.bots;
     return {
         configPath,
         contents,
-        botNames: getObjectTypedKeys(listedBots),
+        botNames: configuredBots && getObjectTypedKeys(configuredBots).filter(check.isString),
         hash: hashText(
             JSON.stringify({
                 contents,

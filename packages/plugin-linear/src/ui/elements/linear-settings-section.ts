@@ -1,5 +1,6 @@
-import {defineSettingsSection} from '@agent-storm/core/frontend';
+import {defineSettingsSection, SettingsGroup} from '@agent-storm/core/frontend';
 import {html} from 'element-vir';
+import {LucideCircleSlashIcon} from 'vira';
 import {linearPluginId} from '../../linear-api.js';
 import {findLinearState} from '../../util/linear-state.js';
 import {VirLinearSettings} from './vir-linear-settings.element.js';
@@ -8,6 +9,10 @@ import {VirLinearSettings} from './vir-linear-settings.element.js';
 export const linearSettingsSection = defineSettingsSection({
     pluginId: linearPluginId,
     name: 'settings',
+    navigation: {
+        group: SettingsGroup.Connections,
+        icon: LucideCircleSlashIcon,
+    },
     label: 'Linear',
     searchTerms: [
         'api key',
@@ -16,8 +21,6 @@ export const linearSettingsSection = defineSettingsSection({
         'priority',
         'views',
     ],
-    schemaCardTitle: undefined,
-    schemaKeys: [],
     render({context}) {
         const linearState = findLinearState(context);
         return linearState

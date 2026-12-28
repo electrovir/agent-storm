@@ -13,6 +13,7 @@ import {
 } from '../usage-api.js';
 import {
     authMethodColors,
+    countRangeDays,
     findAuthMethodChartColor,
     formatDays,
     listRecentDays,
@@ -21,6 +22,7 @@ import {
     toAuthMethodDailyValues,
     toSpeedDailyValues,
     UsageMeasure,
+    UsageRange,
 } from './usage-chart.js';
 
 const totals = {
@@ -74,6 +76,39 @@ describe(listRecentDays.name, () => {
                 '2026-02-27',
                 '2026-02-28',
                 '2026-03-01',
+            ],
+        );
+    });
+});
+
+describe(countRangeDays.name, () => {
+    it('counts each range by the calendar, today included', () => {
+        const today = createFullDateInUserTimezone({
+            year: 2026,
+            month: 3,
+            day: 31,
+            hour: 12,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+            timezone: 'America/Denver',
+        });
+        assert.deepEquals(
+            [
+                UsageRange.Week,
+                UsageRange.Month,
+                UsageRange.SixMonths,
+                UsageRange.YearToDate,
+                UsageRange.Year,
+                UsageRange.ThreeYears,
+            ].map((range) => countRangeDays(range, today)),
+            [
+                7,
+                31,
+                182,
+                90,
+                365,
+                1096,
             ],
         );
     });

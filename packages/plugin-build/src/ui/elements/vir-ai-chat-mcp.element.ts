@@ -1,6 +1,7 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {extractErrorMessage, wait} from '@augment-vir/common';
-import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
+import {check} from '@augment-vir/assert';
+import {extractErrorMessage, getObjectTypedKeys, wait} from '@augment-vir/common';
+import {css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
     LucideLogInIcon,
@@ -9,8 +10,6 @@ import {
     LucideRotateCcwKeyIcon,
     LucideRotateCwIcon,
     LucideTrashIcon,
-    PopoverAnchor,
-    PopoverTrigger,
     tooltip,
     ViraButton,
     ViraCheckbox,
@@ -19,16 +18,15 @@ import {
     ViraIcon,
     ViraInput,
     ViraLink,
-    ViraPopoverTrigger,
     viraShadows,
     ViraSize,
     ViraTag,
     viraThemeByKeys,
-    type PopoverManager,
     type ViraThemeColorName,
 } from 'vira';
 import {findMcpTargetKey, McpServerState, type McpServer, type McpTarget} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
+import {VirAiChatChipMenu, type ChipMenuControls} from './vir-ai-chat-chip-menu.element.js';
 
 /** Unset where the row's checkbox already says it all. */
 const mcpStateDisplays: Readonly<
@@ -60,7 +58,156 @@ const mcpStateDisplays: Readonly<
     [McpServerState.Disabled]: undefined,
 };
 
-const plugIcon = createSizedIcon(LucidePlugIcon, 14);
+const mcpStatusTags = {
+    normal: new Map<McpServerState, ReturnType<typeof html> | typeof nothing>(),
+    busy: new Map<McpServerState, ReturnType<typeof html> | typeof nothing>(),
+};
+
+function renderStatusTag(serverState: McpServerState, isChanging: boolean) {
+    const tags = isChanging ? mcpStatusTags.busy : mcpStatusTags.normal;
+    const cached = tags.get(serverState);
+    if (cached != undefined) {
+        return cached;
+    }
+    const display = mcpStateDisplays[serverState];
+    const label = isChanging ? 'Working…' : display?.label;
+    const tag = label
+        ? html`
+              <${ViraTag.assign({
+                  text: label,
+                  size: ViraSize.Small,
+                  color: display?.tagColor || 'grey',
+              })}></${ViraTag}>
+          `
+        : nothing;
+    tags.set(serverState, tag);
+    return tag;
+}
+
+const mcpServersTitle = 'MCP servers';
+const mcpMenuInputs = {
+    menuTitle: mcpServersTitle,
+    useInsideFocus: true,
+};
+const mcpPopoverMenu = VirAiChatChipMenu.assign({
+    ...mcpMenuInputs,
+    isMobile: false,
+});
+const mcpModalMenu = VirAiChatChipMenu.assign({
+    ...mcpMenuInputs,
+    isMobile: true,
+});
+const mountsWithPendingMenuSync = new WeakSet<AbortSignal>();
+
+const emptyServerListSummary = {
+    triggerLabel: mcpServersTitle,
+    hasPendingServer: false,
+};
+const serverListSummaries = new WeakMap<
+    ReadonlyArray<Readonly<McpServer>>,
+    Readonly<typeof emptyServerListSummary>
+>();
+const signInChecksByServerList = new WeakMap<
+    ReadonlyArray<Readonly<McpServer>>,
+    Readonly<{serverName: string; isAwaiting: boolean}>
+>();
+
+function readServerListSummary(servers: ReadonlyArray<Readonly<McpServer>> | undefined) {
+    if (!servers?.length) {
+        return emptyServerListSummary;
+    }
+    const cached = serverListSummaries.get(servers);
+    if (cached) {
+        return cached;
+    }
+    let connectedCount = 0;
+    let hasPendingServer = false;
+    servers.forEach(({state}) => {
+        if (state === McpServerState.Connected) {
+            connectedCount++;
+        } else {
+            hasPendingServer ||= state === McpServerState.Pending;
+        }
+    });
+    const summary = {
+        triggerLabel:
+            connectedCount < servers.length
+                ? `${mcpServersTitle}: ${connectedCount} of ${servers.length} connected`
+                : emptyServerListSummary.triggerLabel,
+        hasPendingServer,
+    };
+    serverListSummaries.set(servers, summary);
+    return summary;
+}
+
+const serverRowKeys = new WeakMap<Readonly<McpServer>, ReadonlyArray<keyof McpServer>>();
+
+function areServerRowsEqual({
+    previous,
+    next,
+}: Readonly<{
+    previous: Readonly<McpServer>;
+    next: Readonly<McpServer>;
+}>) {
+    if (previous === next) {
+        return true;
+    }
+    const cachedKeys = serverRowKeys.get(previous);
+    const previousKeys = cachedKeys || getObjectTypedKeys(previous);
+    if (!cachedKeys) {
+        serverRowKeys.set(previous, previousKeys);
+    }
+    const nextKeys = getObjectTypedKeys(next);
+    if (previousKeys.length !== nextKeys.length) {
+        return false;
+    }
+    let index = 0;
+    for (const key of nextKeys) {
+        /** A key in the same position skips the lookup, so a different key order still passes. */
+        if (key !== previousKeys[index++] && !Object.hasOwn(previous, key)) {
+            return false;
+        }
+        const previousValue = previous[key];
+        const nextValue = next[key];
+        if (!Object.is(previousValue, nextValue) && !check.deepEquals(previousValue, nextValue)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function reuseUnchangedServers({
+    previous,
+    next,
+}: Readonly<{
+    previous: ReadonlyArray<Readonly<McpServer>> | undefined;
+    next: ReadonlyArray<Readonly<McpServer>>;
+}>) {
+    if (!previous || previous === next) {
+        return next;
+    }
+    let updated: Readonly<McpServer>[] | undefined;
+    next.forEach((server, index) => {
+        const previousServer = previous[index];
+        if (
+            previousServer &&
+            areServerRowsEqual({
+                previous: previousServer,
+                next: server,
+            })
+        ) {
+            updated?.push(previousServer);
+        } else {
+            updated ||= previous.slice(0, index);
+            updated.push(server);
+        }
+    });
+    return updated || (previous.length === next.length ? previous : previous.slice(0, next.length));
+}
+
+const plugIconBinding = ViraIcon.assign({
+    icon: createSizedIcon(LucidePlugIcon, 14),
+});
 const reconnectIcon = createSizedIcon(LucideRotateCwIcon, 14);
 const signInIcon = createSizedIcon(LucideLogInIcon, 14);
 const forcedSignInIcon = createSizedIcon(LucideRotateCcwKeyIcon, 14);
@@ -77,6 +224,8 @@ const removeIcon = createSizedIcon(LucideTrashIcon, 14);
 export const VirAiChatMcp = defineAppElement<{
     target: McpTarget;
     isOpen: boolean;
+    /** Opens the list in a modal instead of a popover. */
+    isMobile: boolean;
 }>()({
     tagName: 'vir-ai-chat-mcp',
     events: {
@@ -86,7 +235,7 @@ export const VirAiChatMcp = defineAppElement<{
         return {
             wasOpen: false,
             /** Unset until the first list arrives. */
-            servers: undefined as McpServer[] | undefined,
+            servers: undefined as ReadonlyArray<Readonly<McpServer>> | undefined,
             error: '',
             /** The server whose change is in flight. Empty for none. */
             busyServerName: '',
@@ -108,8 +257,8 @@ export const VirAiChatMcp = defineAppElement<{
             isAddFormOpen: false,
             newServerName: '',
             newServerUrl: '',
-            /** Opens and closes the popover, once the popover trigger has started. */
-            popoverManager: undefined as PopoverManager | undefined,
+            /** Opens and closes the menu, once it has started. */
+            menuControls: undefined as ChipMenuControls | undefined,
         };
     },
     styles() {
@@ -149,7 +298,6 @@ export const VirAiChatMcp = defineAppElement<{
                 gap: 8px;
                 width: 340px;
                 max-width: calc(100vw - 32px);
-                max-height: min(420px, 60vh);
                 min-height: 0;
                 box-sizing: border-box;
                 padding: 8px;
@@ -278,21 +426,31 @@ export const VirAiChatMcp = defineAppElement<{
 
         /** Whether the user started signing in to one of `servers` that still needs it. */
         function isAwaitingSignIn(servers: ReadonlyArray<Readonly<McpServer>>) {
-            return (
-                state.signIn?.targetKey === findMcpTargetKey(inputs.target) &&
-                servers.some((server) => {
-                    return (
-                        server.name === state.signIn?.serverName &&
-                        /**
-                         * Claude Code marks a server it can't find in the folder's config, such as
-                         * a plugin's, as failed instead of needing sign-in once its saved sign-in
-                         * is forgotten.
-                         */
-                        (server.state === McpServerState.NeedsAuth ||
-                            server.state === McpServerState.Failed)
-                    );
-                })
-            );
+            const signIn = state.signIn;
+            if (!signIn || signIn.targetKey !== targetKey) {
+                return false;
+            }
+            const cached = signInChecksByServerList.get(servers);
+            if (cached?.serverName === signIn.serverName) {
+                return cached.isAwaiting;
+            }
+            const isAwaiting = servers.some((server) => {
+                return (
+                    server.name === signIn.serverName &&
+                    /**
+                     * Claude Code marks a server it can't find in the folder's config, such as a
+                     * plugin's, as failed instead of needing sign-in once its saved sign-in is
+                     * forgotten.
+                     */
+                    (server.state === McpServerState.NeedsAuth ||
+                        server.state === McpServerState.Failed)
+                );
+            });
+            signInChecksByServerList.set(servers, {
+                serverName: signIn.serverName,
+                isAwaiting,
+            });
+            return isAwaiting;
         }
 
         async function showReply(
@@ -309,17 +467,30 @@ export const VirAiChatMcp = defineAppElement<{
                 if (!isCurrentTarget() || !canShowReply()) {
                     return undefined;
                 }
-                updateState({
-                    servers: reply.servers,
-                    error: reply.error,
+                const previousServers = state.servers;
+                const servers = reuseUnchangedServers({
+                    previous: previousServers,
+                    next: reply.servers,
                 });
-                if (!isAwaitingSignIn(reply.servers)) {
+                const shouldClearSignIn =
+                    (state.signIn || state.callbackUrl) && !isAwaitingSignIn(servers);
+                if (
+                    servers !== previousServers ||
+                    reply.error !== state.error ||
+                    shouldClearSignIn
+                ) {
                     updateState({
-                        signIn: undefined,
-                        callbackUrl: '',
+                        servers,
+                        error: reply.error,
+                        ...(shouldClearSignIn
+                            ? {
+                                  signIn: undefined,
+                                  callbackUrl: '',
+                              }
+                            : {}),
                     });
                 }
-                return reply.servers;
+                return servers;
             } catch (error) {
                 if (isCurrentTarget() && canShowReply()) {
                     updateState({
@@ -358,31 +529,33 @@ export const VirAiChatMcp = defineAppElement<{
          * they're read until done.
          */
         async function pollWhilePending(servers: ReadonlyArray<Readonly<McpServer>> | undefined) {
-            if (
-                !isCurrentTarget() ||
-                state.isPolling ||
-                !servers ||
-                !(
-                    servers.some((server) => server.state === McpServerState.Pending) ||
-                    isAwaitingSignIn(servers)
-                )
+            let pendingServers = servers;
+            while (
+                isCurrentTarget() &&
+                !state.isPolling &&
+                pendingServers &&
+                (readServerListSummary(pendingServers).hasPendingServer ||
+                    isAwaitingSignIn(pendingServers))
             ) {
-                return;
+                updateState({
+                    isPolling: true,
+                });
+                await wait({
+                    seconds: 2,
+                });
+                pendingServers =
+                    isCurrentTarget() && inputs.isOpen
+                        ? state.busyServerName
+                            ? state.servers
+                            : await readServers(false)
+                        : undefined;
+                if (mountSignal.aborted) {
+                    return;
+                }
+                updateState({
+                    isPolling: false,
+                });
             }
-            updateState({
-                isPolling: true,
-            });
-            await wait({
-                seconds: 2,
-            });
-            const next = isCurrentTarget() && inputs.isOpen ? await readServers(false) : undefined;
-            if (mountSignal.aborted) {
-                return;
-            }
-            updateState({
-                isPolling: false,
-            });
-            await pollWhilePending(next);
         }
 
         async function changeServer({
@@ -484,21 +657,56 @@ export const VirAiChatMcp = defineAppElement<{
             }
         }
 
-        const serverRows = state.servers?.map((server) => {
-            const display = mcpStateDisplays[server.state];
-            const tag =
-                state.busyServerName === server.name
-                    ? {
-                          label: 'Working…',
-                          tagColor: display?.tagColor || 'grey',
-                      }
-                    : display;
+        function renderServerRows(servers: ReadonlyArray<Readonly<McpServer>>) {
+            const busyServerName = state.busyServerName;
+            const signIn = state.signIn;
+            const callbackUrl = state.callbackUrl;
+            return guard(
+                [
+                    servers,
+                    targetKey,
+                    mountSignal,
+                    busyServerName,
+                    signIn,
+                    callbackUrl,
+                ],
+                () => {
+                    const targetSignIn = signIn?.targetKey === targetKey ? signIn : undefined;
+                    return servers.map((server) => {
+                        const serverName = server.name;
+                        const rowSignIn =
+                            targetSignIn?.serverName === serverName ? targetSignIn : undefined;
+                        return guard(
+                            [
+                                server,
+                                targetKey,
+                                mountSignal,
+                                !!busyServerName,
+                                busyServerName === serverName,
+                                rowSignIn,
+                                rowSignIn?.isCallbackExpected ? callbackUrl : undefined,
+                            ],
+                            () => {
+                                return renderServerRowContents({
+                                    server,
+                                    signIn: rowSignIn,
+                                });
+                            },
+                        );
+                    });
+                },
+            );
+        }
+
+        function renderServerRowContents({
+            server,
+            signIn,
+        }: Readonly<{server: Readonly<McpServer>; signIn: typeof state.signIn}>) {
             const isBusy = !!state.busyServerName;
             const isEnabled = server.state !== McpServerState.Disabled;
-            const signIn =
-                state.signIn?.targetKey === targetKey && state.signIn.serverName === server.name
-                    ? state.signIn
-                    : undefined;
+            const toggleLabel = isEnabled ? `Turn off ${server.name}` : `Turn on ${server.name}`;
+            const isConnected = server.state === McpServerState.Connected;
+            const scopeLabel = isConnected && server.scope ? `${server.scope} · ` : server.scope;
             const isSignInForced = server.state !== McpServerState.NeedsAuth;
             const signInLabel = isSignInForced
                 ? `Sign in to ${server.name} again`
@@ -510,7 +718,7 @@ export const VirAiChatMcp = defineAppElement<{
                         isDisabled: isBusy,
                         fillWhenUnchecked: true,
                     })}
-                        ${tooltip(isEnabled ? `Turn off ${server.name}` : `Turn on ${server.name}`)}
+                        ${guard([toggleLabel], () => tooltip(toggleLabel))}
                         ${listen(ViraCheckbox.events.valueChange, async (event) => {
                             if (isBusy) {
                                 return;
@@ -530,25 +738,12 @@ export const VirAiChatMcp = defineAppElement<{
                     <div class="details">
                         <div class="name-row">
                             <span class="name">${server.name}</span>
-                            ${tag
-                                ? html`
-                                      <${ViraTag.assign({
-                                          text: tag.label,
-                                          size: ViraSize.Small,
-                                          color: tag.tagColor,
-                                      })}></${ViraTag}>
-                                  `
-                                : nothing}
+                            ${renderStatusTag(server.state, state.busyServerName === server.name)}
                         </div>
                         <span class="muted">
-                            ${[
-                                server.scope,
-                                server.state === McpServerState.Connected
-                                    ? `${server.toolCount} ${server.toolCount === 1 ? 'tool' : 'tools'}`
-                                    : '',
-                            ]
-                                .filter((part) => !!part)
-                                .join(' · ')}
+                            ${isConnected
+                                ? `${scopeLabel}${server.toolCount} ${server.toolCount === 1 ? 'tool' : 'tools'}`
+                                : scopeLabel}
                         </span>
                         ${server.error
                             ? html`
@@ -635,7 +830,7 @@ export const VirAiChatMcp = defineAppElement<{
                                   buttonSize: ViraSize.Small,
                                   isDisabled: isBusy,
                               })}
-                                  ${tooltip(signInLabel)}
+                                  ${guard([signInLabel], () => tooltip(signInLabel))}
                                   aria-label=${signInLabel}
                                   ${listen('click', async () => {
                                       if (isBusy) {
@@ -672,7 +867,9 @@ export const VirAiChatMcp = defineAppElement<{
                                   buttonSize: ViraSize.Small,
                                   isDisabled: isBusy,
                               })}
-                                  ${tooltip(`Reconnect ${server.name}`)}
+                                  ${guard([server.name], () => {
+                                      return tooltip(`Reconnect ${server.name}`);
+                                  })}
                                   aria-label=${`Reconnect ${server.name}`}
                                   ${listen('click', async () => {
                                       if (isBusy) {
@@ -700,7 +897,9 @@ export const VirAiChatMcp = defineAppElement<{
                                   buttonSize: ViraSize.Small,
                                   isDisabled: isBusy,
                               })}
-                                  ${tooltip(`Remove ${server.name}`)}
+                                  ${guard([server.name], () => {
+                                      return tooltip(`Remove ${server.name}`);
+                                  })}
                                   aria-label=${`Remove ${server.name}`}
                                   ${listen('click', async () => {
                                       if (isBusy) {
@@ -721,173 +920,191 @@ export const VirAiChatMcp = defineAppElement<{
                         : nothing}
                 </div>
             `;
-        });
+        }
 
-        const addForm = state.isAddFormOpen
-            ? html`
-                  <div class="add-form">
-                      <${ViraInput.assign({
-                          value: state.newServerName,
-                          placeholder: 'Name, such as linear',
-                          disableBrowserHelps: true,
-                          disabled: !!state.busyServerName,
-                      })}
-                          ${listen(ViraInput.events.valueChange, (event) => {
-                              updateState({
-                                  newServerName: event.detail,
-                              });
+        function renderAddForm() {
+            return state.isAddFormOpen
+                ? html`
+                      <div class="add-form">
+                          <${ViraInput.assign({
+                              value: state.newServerName,
+                              placeholder: 'Name, such as linear',
+                              disableBrowserHelps: true,
+                              disabled: !!state.busyServerName,
                           })}
-                      ></${ViraInput}>
-                      <${ViraInput.assign({
-                          value: state.newServerUrl,
-                          placeholder: 'https://…/mcp',
-                          disableBrowserHelps: true,
-                          disabled: !!state.busyServerName,
-                      })}
-                          ${listen(ViraInput.events.valueChange, (event) => {
-                              updateState({
-                                  newServerUrl: event.detail,
-                              });
-                          })}
-                      ></${ViraInput}>
-                      <span class="muted">
-                          Claude chats get it right away. Codex and Antigravity chats get it when
-                          they next start.
-                      </span>
-                      <div class="add-buttons">
-                          <${ViraButton.assign({
-                              text: 'Add and sign in',
-                              buttonSize: ViraSize.Small,
-                              isDisabled:
-                                  !!state.busyServerName ||
-                                  !state.newServerName.trim() ||
-                                  !state.newServerUrl.trim(),
-                          })}
-                              ${listen('click', addServer)}
-                          ></${ViraButton}>
-                          <${ViraButton.assign({
-                              text: 'Cancel',
-                              color: ViraColorVariant.Neutral,
-                              buttonEmphasis: ViraEmphasis.Subtle,
-                              buttonSize: ViraSize.Small,
-                          })}
-                              ${listen('click', () => {
+                              ${listen(ViraInput.events.valueChange, (event) => {
                                   updateState({
-                                      isAddFormOpen: false,
+                                      newServerName: event.detail,
                                   });
                               })}
-                          ></${ViraButton}>
+                          ></${ViraInput}>
+                          <${ViraInput.assign({
+                              value: state.newServerUrl,
+                              placeholder: 'https://…/mcp',
+                              disableBrowserHelps: true,
+                              disabled: !!state.busyServerName,
+                          })}
+                              ${listen(ViraInput.events.valueChange, (event) => {
+                                  updateState({
+                                      newServerUrl: event.detail,
+                                  });
+                              })}
+                          ></${ViraInput}>
+                          <span class="muted">
+                              Claude chats get it right away. Codex and Antigravity chats get it
+                              when they next start.
+                          </span>
+                          <div class="add-buttons">
+                              <${ViraButton.assign({
+                                  text: 'Add and sign in',
+                                  buttonSize: ViraSize.Small,
+                                  isDisabled:
+                                      !!state.busyServerName ||
+                                      !state.newServerName.trim() ||
+                                      !state.newServerUrl.trim(),
+                              })}
+                                  ${listen('click', addServer)}
+                              ></${ViraButton}>
+                              <${ViraButton.assign({
+                                  text: 'Cancel',
+                                  color: ViraColorVariant.Neutral,
+                                  buttonEmphasis: ViraEmphasis.Subtle,
+                                  buttonSize: ViraSize.Small,
+                              })}
+                                  ${listen('click', () => {
+                                      updateState({
+                                          isAddFormOpen: false,
+                                      });
+                                  })}
+                              ></${ViraButton}>
+                          </div>
                       </div>
-                  </div>
-              `
-            : html`
-                  <${ViraButton.assign({
-                      text: 'Add server',
-                      icon: addIcon,
-                      color: ViraColorVariant.Neutral,
-                      buttonEmphasis: ViraEmphasis.Subtle,
-                      buttonSize: ViraSize.Small,
-                  })}
-                      ${listen('click', () => {
-                          updateState({
-                              isAddFormOpen: true,
-                          });
+                  `
+                : html`
+                      <${ViraButton.assign({
+                          text: 'Add server',
+                          icon: addIcon,
+                          color: ViraColorVariant.Neutral,
+                          buttonEmphasis: ViraEmphasis.Subtle,
+                          buttonSize: ViraSize.Small,
                       })}
-                      class="add-button"
-                  ></${ViraButton}>
-              `;
+                          ${listen('click', () => {
+                              updateState({
+                                  isAddFormOpen: true,
+                              });
+                          })}
+                          class="add-button"
+                      ></${ViraButton}>
+                  `;
+        }
 
-        const connectedCount =
-            state.servers?.filter((server) => server.state === McpServerState.Connected).length ??
-            0;
-        const triggerLabel =
-            state.servers && connectedCount < state.servers.length
-                ? `MCP servers: ${connectedCount} of ${state.servers.length} connected`
-                : 'MCP servers';
+        const servers = state.servers;
+        const {triggerLabel} = readServerListSummary(servers);
 
-        /** Opens or closes the popover when the chat changes `isOpen`, such as for `/mcp`. */
-        const popoverManager = state.popoverManager;
-        if (popoverManager && popoverManager.isOpen() !== inputs.isOpen) {
+        /** Opens or closes the menu when the chat changes `isOpen`, such as for `/mcp`. */
+        const menuControls = state.menuControls;
+        if (
+            menuControls &&
+            menuControls.isOpen() !== inputs.isOpen &&
+            !mountsWithPendingMenuSync.has(mountSignal)
+        ) {
+            mountsWithPendingMenuSync.add(mountSignal);
             /** Waits for the trigger to render, since a popover that isn't in the page can't open. */
             queueMicrotask(() => {
+                mountsWithPendingMenuSync.delete(mountSignal);
+                if (mountSignal.aborted) {
+                    return;
+                }
+                const currentControls = state.menuControls;
+                if (!currentControls || currentControls.isOpen() === inputs.isOpen) {
+                    return;
+                }
                 if (inputs.isOpen) {
-                    popoverManager.show();
+                    currentControls.show();
                 } else {
-                    popoverManager.hide();
+                    currentControls.hide();
                 }
             });
         }
 
-        return html`
-            <${ViraPopoverTrigger.assign({
-                trigger: PopoverTrigger.Click,
-                popoverAnchor: PopoverAnchor.Left,
-                keepOpenAfterInteraction: true,
-                useInsideFocus: true,
-                popoverOffset: {
-                    vertical: 4,
-                },
-            })}
-                ${listen(ViraPopoverTrigger.events.init, (event) => {
-                    updateState({
-                        popoverManager: event.detail.popoverManager,
-                    });
-                })}
-                ${listen(ViraPopoverTrigger.events.openChange, (event) => {
-                    dispatch(
-                        new events.openChange({
-                            detail: event.detail,
-                        }),
-                    );
-                })}
-            >
-                <span
-                    class="chip ${inputs.isOpen ? 'open' : ''}"
-                    slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-trigger']}
-                    aria-label=${triggerLabel}
-                    ${tooltip(triggerLabel)}
+        function renderMenu() {
+            return html`
+                <${inputs.isMobile ? mcpModalMenu : mcpPopoverMenu}
+                    ${listen(VirAiChatChipMenu.events.init, (event) => {
+                        updateState({
+                            menuControls: event.detail,
+                        });
+                    })}
+                    ${listen(VirAiChatChipMenu.events.openChange, (event) => {
+                        dispatch(
+                            new events.openChange({
+                                detail: event.detail,
+                            }),
+                        );
+                    })}
                 >
-                    <${ViraIcon.assign({
-                        icon: plugIcon,
-                    })}></${ViraIcon}>
-                </span>
-                ${inputs.isOpen
-                    ? html`
-                          <div
-                              class="popover"
-                              slot=${ViraPopoverTrigger.slotNames['vira-popover-trigger-popover']}
-                              role="dialog"
-                              aria-label="MCP servers"
-                          >
-                              <div class="heading">MCP servers</div>
-                              ${state.error
-                                  ? html`
-                                        <span class="error">${state.error}</span>
-                                    `
-                                  : nothing}
-                              ${serverRows
-                                  ? serverRows.length
-                                      ? html`
-                                            <div class="servers">${serverRows}</div>
-                                        `
+                    <span
+                        class="chip ${inputs.isOpen ? 'open' : ''}"
+                        slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-trigger']}
+                        aria-label=${triggerLabel}
+                        ${guard([triggerLabel], () => tooltip(triggerLabel))}
+                    >
+                        <${plugIconBinding}></${ViraIcon}>
+                    </span>
+                    ${inputs.isOpen
+                        ? html`
+                              <div
+                                  class="popover"
+                                  slot=${VirAiChatChipMenu.slotNames['vir-ai-chat-chip-menu-menu']}
+                                  role="dialog"
+                                  aria-label=${mcpServersTitle}
+                              >
+                                  ${inputs.isMobile
+                                      ? nothing
                                       : html`
-                                            <span class="muted">
-                                                No MCP servers are set up here.
-                                            </span>
+                                            <div class="heading">${mcpServersTitle}</div>
+                                        `}
+                                  ${state.error
+                                      ? html`
+                                            <span class="error">${state.error}</span>
                                         `
-                                  : html`
-                                        <span class="muted">Connecting to MCP servers…</span>
-                                    `}
-                              ${addForm}
-                              <span class="muted">
-                                  Turning off an Agent Storm server turns it off in every chat. A
-                                  Codex server turns off in every Codex chat, and any other in new
-                                  chats in this folder.
-                              </span>
-                          </div>
-                      `
-                    : nothing}
-            </${ViraPopoverTrigger}>
-        `;
+                                      : nothing}
+                                  ${servers
+                                      ? servers.length
+                                          ? html`
+                                                <div class="servers">
+                                                    ${renderServerRows(servers)}
+                                                </div>
+                                            `
+                                          : html`
+                                                <span class="muted">
+                                                    No MCP servers are set up here.
+                                                </span>
+                                            `
+                                      : html`
+                                            <span class="muted">Connecting to MCP servers…</span>
+                                        `}
+                                  ${renderAddForm()}
+                                  <span class="muted">
+                                      Turning off an Agent Storm server turns it off in every chat.
+                                      A Codex server turns off in every Codex chat, and any other in
+                                      new chats in this folder.
+                                  </span>
+                              </div>
+                          `
+                        : nothing}
+                </${VirAiChatChipMenu}>
+            `;
+        }
+
+        return inputs.isOpen
+            ? renderMenu()
+            : guard(
+                  [
+                      inputs.isMobile,
+                      triggerLabel,
+                  ],
+                  renderMenu,
+              );
     },
 });

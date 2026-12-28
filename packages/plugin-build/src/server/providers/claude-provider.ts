@@ -1,14 +1,14 @@
 // cspell:words claudeai dont
 import {UsageAuthMethod, UsageSpeed} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {
-    forkSession,
-    query,
     type CanUseTool,
     type McpServerStatus as ClaudeMcpServerStatus,
+    type query as ClaudeQuery,
     type EffortLevel,
     type FastModeDisabledReason,
     type HookCallback,
     type McpServerConfig,
+    type ModelInfo,
     type PermissionMode,
     type PermissionResult,
     type Query,
@@ -17,11 +17,18 @@ import {
     type SDKUserMessage,
     type SessionStore,
 } from '@anthropic-ai/claude-agent-sdk';
-import {check} from '@augment-vir/assert';
-import {extractErrorMessage, mapObjectValues, wait, wrapInTry} from '@augment-vir/common';
+import {assert, check, waitUntil} from '@augment-vir/assert';
+import {
+    extractErrorMessage,
+    mapObjectValues,
+    removeDuplicates,
+    wait,
+    wrapInTry,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {access, constants, mkdtemp, rm, stat} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -46,6 +53,7 @@ import {
     ThreadStatus,
     type ProviderModel,
 } from '../../build-api.js';
+import {removeContextWindowSuffix} from '../../util/provider-model.js';
 import {parseReasoningEfforts} from '../../util/reasoning-effort.js';
 import {agentStormSkillsDir, claudePluginDir} from '../agent-storm-skills.js';
 import {
@@ -58,7 +66,9 @@ import {
     classifyClaudeCommands,
     dispatchClaudeSkillMentions,
     findClaudeConfigDir,
-    hasSkillMention,
+    findHiddenRepoSkills,
+    hasSkillOrRepoSkillMention,
+    pointToHiddenRepoSkills,
     readClaudeCommandOrigins,
 } from './claude-commands.js';
 import {
@@ -81,10 +91,13 @@ import {
     type SpeedTierCheck,
 } from './provider-session.js';
 
+export const sdkPackage = '@anthropic-ai/claude-agent-sdk';
+export const bundledSdkUrl = import.meta.resolve(sdkPackage);
+
 /**
  * How long a working session may send nothing before it counts as stalled. Claude Code streams
  * every reply and reports a running command's progress, so a healthy session is never this quiet.
- * It outlasts `agentToolTimeout`, the longest an Agent Storm tool call can keep it waiting.
+ * It outlasts an Agent Storm tool call's own work. Time spent waiting on the user doesn't count.
  */
 const stallTimeout = {
     minutes: 15,
@@ -194,7 +207,10 @@ function readClaudeFastModeCheck({
     fast_mode_state: fastModeState,
     fast_mode_disabled_reason: disabledReason,
 }: Readonly<
-    Pick<Extract<SDKMessage, {type: 'result'}>, 'fast_mode_state' | 'fast_mode_disabled_reason'>
+    SelectFrom<
+        Extract<SDKMessage, {type: 'result'}>,
+        {fast_mode_state: true; fast_mode_disabled_reason: true}
+    >
 >) {
     if (fastModeState == undefined || disabledReason === 'pending') {
         return undefined;
@@ -217,8 +233,8 @@ function readClaudeFastModeCheck({
 }
 
 /**
- * Older Claude versions. Claude Code lists only the current version of each family, so the version
- * it replaces goes here when a new one ships.
+ * Older Claude versions, which Claude Code doesn't list. A login that listed a version while it was
+ * current remembers it without an entry here, so these are for logins that never did.
  */
 const olderClaudeModels: ReadonlyArray<ProviderModel> = [
     {
@@ -244,6 +260,18 @@ const olderClaudeModels: ReadonlyArray<ProviderModel> = [
             ReasoningEffort.Max,
         ],
         speedTiers: [],
+    },
+    {
+        id: 'claude-opus-5-5',
+        name: 'Opus 5.5',
+        supportedEfforts: [
+            ReasoningEffort.Low,
+            ReasoningEffort.Medium,
+            ReasoningEffort.High,
+            ReasoningEffort.ExtraHigh,
+            ReasoningEffort.Max,
+        ],
+        speedTiers: claudeFastSpeedTiers,
     },
     {
         id: 'claude-opus-5',
@@ -304,6 +332,18 @@ const olderClaudeModels: ReadonlyArray<ProviderModel> = [
         speedTiers: claudeFastSpeedTiers,
     },
     {
+        id: 'claude-sonnet-5-5',
+        name: 'Sonnet 5.5',
+        supportedEfforts: [
+            ReasoningEffort.Low,
+            ReasoningEffort.Medium,
+            ReasoningEffort.High,
+            ReasoningEffort.ExtraHigh,
+            ReasoningEffort.Max,
+        ],
+        speedTiers: [],
+    },
+    {
         id: 'claude-sonnet-5',
         name: 'Sonnet 5',
         supportedEfforts: [
@@ -362,6 +402,79 @@ export function parseClaudeModelName(name: string) {
               version: match[2].split('.').map(Number),
           }
         : undefined;
+}
+
+export function listClaudeModels(
+    reportedModels: ReadonlyArray<Readonly<ModelInfo>>,
+    /** The same login's last listing, whose replaced versions stay listed as older models. */
+    previousModels: ReadonlyArray<Readonly<ProviderModel>> = [],
+) {
+    const reportedIds = reportedModels.flatMap(({value, resolvedModel = ''}) => {
+        return [
+            removeContextWindowSuffix(value),
+            removeContextWindowSuffix(resolvedModel),
+        ];
+    });
+    /**
+     * Claude Code lists its default model twice: under the value `default`, and under the model's
+     * own alias. The `default` row only stays when no other row covers it.
+     */
+    const defaultAliasModel = reportedModels.find((model) => {
+        return model.value === 'default';
+    });
+    const coveringModel = reportedModels.find((model) => {
+        return (
+            model !== defaultAliasModel &&
+            !!defaultAliasModel?.resolvedModel &&
+            model.resolvedModel === defaultAliasModel.resolvedModel
+        );
+    });
+    const defaultModel = coveringModel || defaultAliasModel;
+    const rememberedModels = previousModels.flatMap((model): ProviderModel[] => {
+        return model.resolvedId
+            ? [
+                  {
+                      ...model,
+                      id: model.resolvedId,
+                      description: '',
+                      isDefault: false,
+                      isLegacy: true,
+                  },
+              ]
+            : [];
+    });
+    return sortModelsByCapability({
+        models: [
+            ...reportedModels
+                .filter((model) => !coveringModel || model !== defaultAliasModel)
+                .map((model): ProviderModel => {
+                    const supportedEfforts = model.supportsEffort
+                        ? parseReasoningEfforts(model.supportedEffortLevels)
+                        : [];
+                    return {
+                        id: model.value,
+                        resolvedId: model.resolvedModel,
+                        ...splitClaudeModelVersion(model),
+                        isDefault: model === defaultModel,
+                        isLegacy: false,
+                        supportedEfforts,
+                        speedTiers: model.supportsFastMode ? claudeFastSpeedTiers : [],
+                        supportsUltracode: supportsClaudeUltracode(supportedEfforts),
+                    };
+                }),
+            ...removeDuplicates(
+                [
+                    ...olderClaudeModels,
+                    ...rememberedModels,
+                ],
+                (model) => removeContextWindowSuffix(model.id),
+            ).filter((model) => !reportedIds.includes(removeContextWindowSuffix(model.id))),
+        ],
+        variantsByCapability: claudeVariantsByCapability,
+        parseModel(model) {
+            return parseClaudeModelName(model.name);
+        },
+    });
 }
 
 /**
@@ -601,8 +714,8 @@ function createClaudeEnv(env: Readonly<Record<string, string>> | undefined) {
  * The Claude Code binary the Agent SDK ships for this machine, found the way the SDK finds it for a
  * query without `pathToClaudeCodeExecutable`. Undefined when none is installed.
  */
-export function findClaudeExecutable() {
-    const sdkRequire = createRequire(import.meta.resolve('@anthropic-ai/claude-agent-sdk'));
+export function findClaudeExecutable(sdkUrl = bundledSdkUrl) {
+    const sdkRequire = createRequire(sdkUrl);
     return [
         '',
         /** On Linux, npm installs only the package that matches this machine's C library. */
@@ -624,11 +737,46 @@ export function findClaudeExecutable() {
 }
 
 /**
- * Found once, as the server starts. The SDK otherwise looks again on every query, and Node fails
- * that lookup on any error reading a `package.json` along the way, such as running out of file
- * descriptors. The SDK reports that as the binary not being installed.
+ * Waits while an install such as `npm ci` is replacing the Claude Code binary. Returns once the
+ * timeout passes too, since a thread whose process is already running doesn't need the binary.
  */
-const claudeExecutable = findClaudeExecutable();
+export async function waitForClaudeExecutable(
+    executablePath: string,
+    timeout: Readonly<AnyDuration> = {
+        minutes: 5,
+    },
+) {
+    await wrapInTry(
+        async () => {
+            await waitUntil.isTrue(
+                async () => {
+                    await access(executablePath, constants.X_OK);
+                    /** Npm writes the binary in place, so it exists for seconds before it's whole. */
+                    return (
+                        Date.now() - (await stat(executablePath)).mtimeMs >
+                        convertDuration(
+                            {
+                                seconds: 3,
+                            },
+                            {
+                                milliseconds: true,
+                            },
+                        ).milliseconds
+                    );
+                },
+                {
+                    interval: {
+                        milliseconds: 500,
+                    },
+                    timeout,
+                },
+            );
+        },
+        {
+            fallbackValue: undefined,
+        },
+    );
+}
 
 /** How `claude auth status --json` says the CLI logs in. */
 enum ClaudeStatusAuthMethod {
@@ -660,9 +808,11 @@ const claudeAuthStatusShape = defineShape({
  * only reads when it starts. Leaves out the kinds `setMcpServers` can't take.
  */
 async function readConfiguredMcpServers({
+    query,
     cwd,
     env,
 }: Readonly<{
+    query: typeof ClaudeQuery;
     cwd: string;
     env: Readonly<Record<string, string>> | undefined;
 }>) {
@@ -730,7 +880,21 @@ function createApprovalKey(toolName: string, input: Readonly<Record<string, unkn
  * Runs Claude through the Agent SDK. The thread's runtime mode decides which tools ask the user
  * first. Supervised asks before every tool that isn't read-only.
  */
-export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapter {
+export async function createClaudeProvider(
+    sessionStore: SessionStore,
+    sdkUrl = bundledSdkUrl,
+): Promise<ProviderAdapter> {
+    const {query, forkSession}: typeof import('@anthropic-ai/claude-agent-sdk') = await import(
+        sdkUrl
+    );
+    assert.isFunction(query);
+    assert.isFunction(forkSession);
+    /**
+     * Found once, when loading each SDK. The SDK otherwise looks again on every query, and Node
+     * fails that lookup on any error reading a `package.json` along the way, such as running out of
+     * file descriptors. The SDK reports that as the binary not being installed.
+     */
+    const claudeExecutable = findClaudeExecutable(sdkUrl);
     return {
         async forkSession(providerSessionId) {
             const {sessionId} = await forkSession(providerSessionId, {
@@ -738,7 +902,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             });
             return sessionId;
         },
-        async listModels({cwd, env}) {
+        async listModels({cwd, env, previousModels}) {
             const prompt = createMessageQueue();
             const claudeQuery = query({
                 prompt,
@@ -750,48 +914,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 },
             });
             try {
-                const reportedModels = await claudeQuery.supportedModels();
-                const reportedIds = reportedModels.map((model) => model.resolvedModel);
-                /**
-                 * Claude Code lists its default model twice: under the value `default`, and under
-                 * the model's own alias. The `default` row only stays when no other row covers it.
-                 */
-                const defaultAliasModel = reportedModels.find((model) => {
-                    return model.value === 'default';
-                });
-                const coveringModel = reportedModels.find((model) => {
-                    return (
-                        model !== defaultAliasModel &&
-                        !!defaultAliasModel?.resolvedModel &&
-                        model.resolvedModel === defaultAliasModel.resolvedModel
-                    );
-                });
-                const defaultModel = coveringModel || defaultAliasModel;
-                return sortModelsByCapability({
-                    models: [
-                        ...reportedModels
-                            .filter((model) => !coveringModel || model !== defaultAliasModel)
-                            .map((model): ProviderModel => {
-                                const supportedEfforts = model.supportsEffort
-                                    ? parseReasoningEfforts(model.supportedEffortLevels)
-                                    : [];
-                                return {
-                                    id: model.value,
-                                    ...splitClaudeModelVersion(model),
-                                    isDefault: model === defaultModel,
-                                    isLegacy: false,
-                                    supportedEfforts,
-                                    speedTiers: model.supportsFastMode ? claudeFastSpeedTiers : [],
-                                    supportsUltracode: supportsClaudeUltracode(supportedEfforts),
-                                };
-                            }),
-                        ...olderClaudeModels.filter((model) => !reportedIds.includes(model.id)),
-                    ],
-                    variantsByCapability: claudeVariantsByCapability,
-                    parseModel(model) {
-                        return parseClaudeModelName(model.name);
-                    },
-                });
+                return listClaudeModels(await claudeQuery.supportedModels(), previousModels);
             } finally {
                 prompt.close();
                 claudeQuery.close();
@@ -824,7 +947,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 ]);
                 return classifyClaudeCommands({
                     commands,
-                    skillNames: skills.map((skill) => skill.name),
+                    skills,
                     origins,
                 });
             } finally {
@@ -996,6 +1119,9 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
             function toPermissionMode(mode: RuntimeMode) {
                 return tools?.allowedTools.length ? 'dontAsk' : claudePermissionModes[mode];
             }
+            if (claudeExecutable) {
+                await waitForClaudeExecutable(claudeExecutable);
+            }
             if (providerSessionId) {
                 await restoreClaudeTranscript({
                     sessionStore,
@@ -1046,8 +1172,6 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 isSettled: true,
                 /** Epoch milliseconds of the latest message from Claude Code or the user. */
                 lastActivityAt: Date.now(),
-                /** Approvals and questions waiting on the user, which no stall timeout applies to. */
-                userRequestCount: 0,
                 /** Cron and `/loop` tasks scheduled as of the latest reply's end. */
                 sessionCronCount: 0,
                 /** Settles once every earlier `send` has queued its message. */
@@ -1089,16 +1213,6 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 );
             };
 
-            async function waitForUser<Answer>(request: Promise<Answer>) {
-                state.userRequestCount++;
-                try {
-                    return await request;
-                } finally {
-                    state.userRequestCount--;
-                    state.lastActivityAt = Date.now();
-                }
-            }
-
             const canUseTool: CanUseTool = async (toolName, input, {signal, toolUseID, title}) => {
                 const approvalKey = createApprovalKey(toolName, input);
                 const allowed = {
@@ -1121,21 +1235,19 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         name: toolName,
                         input,
                     });
-                    const decision = await waitForUser(
-                        sink.requestApproval(
-                            {
-                                kind: claudeApprovalKinds[tool.kind],
-                                title: tool.title || toolName,
-                                detail: tool.text,
-                                /** Claude writes a plain-words summary of what each command does. */
-                                reason:
-                                    (check.isString(input.description) && input.description) ||
-                                    title ||
-                                    '',
-                                providerRequestId: toolUseID,
-                            },
-                            signal,
-                        ),
+                    const decision = await sink.requestApproval(
+                        {
+                            kind: claudeApprovalKinds[tool.kind],
+                            title: tool.title || toolName,
+                            detail: tool.text,
+                            /** Claude writes a plain-words summary of what each command does. */
+                            reason:
+                                (check.isString(input.description) && input.description) ||
+                                title ||
+                                '',
+                            providerRequestId: toolUseID,
+                        },
+                        signal,
                     );
                     const results: Readonly<Record<ApprovalDecision, () => PermissionResult>> = {
                         [ApprovalDecision.Approve]() {
@@ -1324,7 +1436,11 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                         message.rate_limit_info.isUsingOverage
                             ? message.rate_limit_info.resetsAt
                             : undefined;
-                    sink.reportRateLimitsChanged();
+                    /**
+                     * Doesn't call `sink.reportRateLimitsChanged`: these events come so often while
+                     * threads run that reading the plan's usage for them gets the login's usage
+                     * requests refused with a 429, for up to an hour.
+                     */
                 }
                 if ('parent_tool_use_id' in message && message.parent_tool_use_id) {
                     /** A sub-agent's own steps, which its `Task` tool call already stands for. */
@@ -1379,7 +1495,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                 } else if (message.type === 'assistant') {
                     if (message.error === 'authentication_failed') {
                         state.hasAuthFailed = true;
-                    } else if (message.error === 'rate_limit' && state.isPlanLogin) {
+                    } else if (message.error === 'rate_limit') {
                         state.isPlanLimitReached = true;
                     }
                     /** Claude Code sends a failed request's error as an assistant message. */
@@ -1430,16 +1546,19 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                                 state.planLimitResetsAt == undefined
                                     ? undefined
                                     : state.planLimitResetsAt * 1000,
-                            isOnExtraUsage: !state.isPlanLimitReached,
+                            didFinishReply: !state.isPlanLimitReached,
                         });
                         state.isPlanLimitReached = false;
                     }
                     if (state.hasAuthFailed) {
+                        sink.reportLoginCheck(true);
                         /**
                          * Claude Code keeps the credentials it started with, so a revoked token
                          * fails every later turn until a new process reads the user's new login.
                          */
                         sink.releaseSession();
+                    } else if (message.subtype === 'success' && !message.is_error) {
+                        sink.reportLoginCheck(false);
                     }
                 }
             }
@@ -1618,9 +1737,15 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
 
             const stallCheck = setInterval(
                 () => {
+                    /**
+                     * An Agent Storm tool that asks the user keeps its call open, with Claude Code
+                     * sending nothing, until they answer.
+                     */
+                    if (sink.isWaitingOnUser()) {
+                        state.lastActivityAt = Date.now();
+                    }
                     if (
                         (!state.isReplying && !state.backgroundTaskIds.length) ||
-                        state.userRequestCount ||
                         Date.now() - state.lastActivityAt <
                             convertDuration(stallTimeout, {
                                 milliseconds: true,
@@ -1700,6 +1825,7 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                             loaded,
                         ] = await Promise.all([
                             readConfiguredMcpServers({
+                                query,
                                 cwd,
                                 env,
                             }),
@@ -1719,15 +1845,31 @@ export function createClaudeProvider(sessionStore: SessionStore): ProviderAdapte
                     },
                 },
                 async send({text, userTextStart}) {
-                    /** Skips asking Claude Code for its commands when no `$` could start a mention. */
-                    const content = hasSkillMention(text.slice(userTextStart))
-                        ? claudeQuery.supportedCommands().then((commands) => {
-                              return dispatchClaudeSkillMentions({
-                                  text,
-                                  commandNames: commands.map((command) => command.name),
-                                  mentionsFrom: userTextStart,
-                              });
-                          })
+                    /** Skips asking Claude Code for its commands when no word could start a mention. */
+                    const content = hasSkillOrRepoSkillMention(text.slice(userTextStart))
+                        ? Promise.all([
+                              claudeQuery.supportedCommands(),
+                              findHiddenRepoSkills({
+                                  cwd,
+                                  configDir: env?.CLAUDE_CONFIG_DIR || findClaudeConfigDir(),
+                                  home: homedir(),
+                              }),
+                          ]).then(
+                              ([
+                                  commands,
+                                  hiddenRepoSkills,
+                              ]) => {
+                                  return dispatchClaudeSkillMentions({
+                                      text: pointToHiddenRepoSkills({
+                                          text,
+                                          hiddenRepoSkills,
+                                          mentionsFrom: userTextStart,
+                                      }),
+                                      commandNames: commands.map((command) => command.name),
+                                      mentionsFrom: userTextStart,
+                                  });
+                              },
+                          )
                         : text;
                     /**
                      * Looking up the commands takes a moment, so a later message without a mention

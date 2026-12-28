@@ -6,6 +6,7 @@ import {
     getOrSetFromMap,
     pickObjectKeys,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {type Thread} from '../build-api.js';
@@ -63,7 +64,7 @@ const visibleGroupsByList = new WeakMap<
 
 const sortedGroupsByList = new WeakMap<
     RepoGroupSortParams['groups'],
-    Pick<RepoGroupSortParams, 'groups' | 'sorting' | 'sortFolders'> &
+    SelectFrom<RepoGroupSortParams, {groups: true; sorting: true; sortFolders: true}> &
         Readonly<PartialWithUndefined<RepoGroupSortInputs>> &
         Readonly<{sortedGroups: ReturnType<typeof sortRepoGroups>}>
 >();
@@ -81,8 +82,14 @@ const searchMatchesByList = new WeakMap<
         groups: ReadonlyArray<ThreadRepoGroup>;
     }>
 >();
-const branchSearchTextByFolder = new WeakMap<Readonly<FolderInfo>, string>();
-const prSearchTextByFolder = new WeakMap<Readonly<FolderInfo>, string>();
+const searchNameByRepo = new WeakMap<ThreadRepoGroup['repo'], string>();
+const searchTextByFolder = new WeakMap<
+    Readonly<FolderInfo>,
+    Readonly<{
+        branch: string;
+        pullRequestText?: string | undefined;
+    }>
+>();
 const searchTextByThread = new WeakMap<
     Readonly<Thread>,
     Readonly<{
@@ -116,13 +123,16 @@ export function getSavedReposByPath(repos: RepoGroupVisibilityParams['repos']) {
 }
 
 function getOrderIndexes(order: ReadonlyArray<string>) {
-    return getOrSetFromMap(orderIndexesByList, order, () => {
-        const indexes = new Map<string, number>();
-        order.forEach((entry, index) => {
-            indexes.set(entry, index);
-        });
-        return indexes;
+    const cached = orderIndexesByList.get(order);
+    if (cached) {
+        return cached;
+    }
+    const indexes = new Map<string, number>();
+    order.forEach((entry, index) => {
+        indexes.set(entry, index);
     });
+    orderIndexesByList.set(order, indexes);
+    return indexes;
 }
 
 function defineRepoGroupSort<const InputKey extends keyof RepoGroupSortInputs>(
@@ -210,6 +220,52 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
     }),
 };
 
+/** Hand-written get and set because this runs for every group on each search keystroke. */
+function readRepoSearchName(repo: ThreadRepoGroup['repo']) {
+    const cached = searchNameByRepo.get(repo);
+    if (cached != undefined) {
+        return cached;
+    }
+    const normalized = repo.name.toLowerCase();
+    searchNameByRepo.set(repo, normalized);
+    return normalized;
+}
+
+function matchesFolderSearch(folder: Readonly<FolderInfo>, needle: string) {
+    const cached = searchTextByFolder.get(folder);
+    const branch = cached ? cached.branch : folder.branch?.toLowerCase() || '';
+    if (branch.includes(needle)) {
+        if (!cached) {
+            searchTextByFolder.set(folder, {
+                branch,
+            });
+        }
+        return true;
+    } else if (cached?.pullRequestText != undefined) {
+        return cached.pullRequestText.includes(needle);
+    }
+    const prNumber = folder.prUrl?.match(/\/pull\/(\d+)/)?.[1];
+    const pullRequestText = prNumber ? `#${prNumber}` : '';
+    searchTextByFolder.set(folder, {
+        branch,
+        pullRequestText,
+    });
+    return pullRequestText.includes(needle);
+}
+
+function readThreadSearchText(thread: Readonly<Thread>) {
+    const cached = searchTextByThread.get(thread);
+    if (cached) {
+        return cached;
+    }
+    const normalized = {
+        title: thread.title.toLowerCase(),
+        worktreeBranch: thread.worktreeBranch?.toLowerCase() || '',
+    };
+    searchTextByThread.set(thread, normalized);
+    return normalized;
+}
+
 /**
  * Keeps whole folders whose name, branch, or PR number matches, and otherwise the threads whose
  * title, branch, or working folder's branch or PR number matches, so an issue id in a branch name
@@ -228,29 +284,26 @@ function filterBySearch(
     }
     const candidates =
         reusableSearch && needle.includes(reusableSearch.needle) ? reusableSearch.groups : groups;
+    /**
+     * Hand-written get and set because this runs for every group and thread on each search
+     * keystroke.
+     */
     const folderMatchesByPath = new Map<string, boolean>();
     function folderMatchesNeedle(path: string) {
-        return getOrSetFromMap(folderMatchesByPath, path, () => {
-            const folder = folderInfo.get(path);
-            if (!folder) {
-                return false;
-            }
-            return (
-                getOrSetFromMap(branchSearchTextByFolder, folder, () => {
-                    return folder.branch?.toLowerCase() || '';
-                }).includes(needle) ||
-                getOrSetFromMap(prSearchTextByFolder, folder, () => {
-                    const prNumber = folder.prUrl?.match(/\/pull\/(\d+)/)?.[1];
-                    return prNumber ? `#${prNumber}` : '';
-                }).includes(needle)
-            );
-        });
+        const cachedMatch = folderMatchesByPath.get(path);
+        if (cachedMatch != undefined) {
+            return cachedMatch;
+        }
+        const folder = folderInfo.get(path);
+        const matches = !!folder && matchesFolderSearch(folder, needle);
+        folderMatchesByPath.set(path, matches);
+        return matches;
     }
     const matches = filterMap(
         candidates,
         (group) => {
             if (
-                group.repo.name.toLowerCase().includes(needle) ||
+                readRepoSearchName(group.repo).includes(needle) ||
                 folderMatchesNeedle(group.repo.path)
             ) {
                 return group;
@@ -259,31 +312,31 @@ function filterBySearch(
              * Runs for every group on each search keystroke, so a group with no match allocates no
              * array.
              */
+            let matchedPrefixLength = 0;
             let threads: Thread[] | undefined;
-            group.threads.forEach((thread) => {
-                const searchText = getOrSetFromMap(searchTextByThread, thread, () => {
-                    return {
-                        title: thread.title.toLowerCase(),
-                        worktreeBranch: thread.worktreeBranch?.toLowerCase() || '',
-                    };
-                });
+            group.threads.forEach((thread, index) => {
+                const searchText = readThreadSearchText(thread);
                 if (
                     searchText.title.includes(needle) ||
                     searchText.worktreeBranch.includes(needle) ||
                     (thread.cwd !== group.repo.path && folderMatchesNeedle(thread.cwd))
                 ) {
-                    threads ??= [];
-                    threads.push(thread);
+                    if (index === matchedPrefixLength) {
+                        matchedPrefixLength++;
+                    } else {
+                        threads ||= group.threads.slice(0, matchedPrefixLength);
+                        threads.push(thread);
+                    }
                 }
             });
-            if (!threads) {
+            if (!threads && !matchedPrefixLength) {
                 return undefined;
             }
-            return threads.length === group.threads.length
+            return matchedPrefixLength === group.threads.length
                 ? group
                 : {
                       ...group,
-                      threads,
+                      threads: threads || group.threads.slice(0, matchedPrefixLength),
                   };
         },
         check.isDefined,
@@ -335,7 +388,7 @@ function filterByVisibility({
     }
     const reposByPath = getSavedReposByPath(repos);
     let nextExpiryCutoffMs = Infinity;
-    const filteredGroups = groups.filter((group) => {
+    function isVisible(group: Readonly<ThreadRepoGroup>) {
         const repo = reposByPath.get(group.repo.path);
         if (repo?.hiddenAtMs) {
             return showHidden;
@@ -349,13 +402,26 @@ function filterByVisibility({
             nextExpiryCutoffMs = Math.min(nextExpiryCutoffMs, activityMs);
         }
         return isShown;
+    }
+    const previousGroups = cachedVisibility?.groups || groups;
+    let filteredGroups: ThreadRepoGroup[] | undefined;
+    let shownCount = 0;
+    groups.forEach((group) => {
+        if (!isVisible(group)) {
+            return;
+        }
+        if (!filteredGroups && group !== previousGroups[shownCount]) {
+            filteredGroups = previousGroups.slice(0, shownCount);
+        }
+        filteredGroups?.push(group);
+        shownCount++;
     });
-    const previousGroups = cachedVisibility?.groups;
+    /** Returns the cached array itself when the shown groups are an unchanged prefix of it. */
     const shownGroups =
-        previousGroups?.length === filteredGroups.length &&
-        filteredGroups.every((group, index) => group === previousGroups[index])
+        filteredGroups ||
+        (previousGroups.length === shownCount
             ? previousGroups
-            : filteredGroups;
+            : previousGroups.slice(0, shownCount));
     visibleGroupsByList.set(groups, {
         groups: shownGroups,
         repos,
@@ -384,15 +450,15 @@ export function arrangeRepoGroups({
     showHidden,
     searchQuery,
 }: RepoGroupVisibilityParams &
-    Pick<RepoGroupSortParams, 'folderInfo'> &
+    SelectFrom<RepoGroupSortParams, {folderInfo: true}> &
     Readonly<
         {
             sorting: SidebarSorting | undefined;
             searchQuery: string;
         } & PartialWithUndefined<
-            Pick<
+            SelectFrom<
                 RepoGroupSortParams,
-                'sortFolders' | 'folderOrder' | 'threadOrder' | 'sideChatMessageAt'
+                {sortFolders: true; folderOrder: true; threadOrder: true; sideChatMessageAt: true}
             >
         >
     >) {
@@ -405,7 +471,7 @@ export function arrangeRepoGroups({
               onlyShowRecent,
               showHidden,
           });
-    const requestedSorting = sorting ?? SidebarSorting.Name;
+    const requestedSorting = sorting || SidebarSorting.Name;
     /**
      * When the requested sorting cannot change the order (no folder sorting and no group with
      * several threads to rank), sort as Name so these inputs share its cache entry.

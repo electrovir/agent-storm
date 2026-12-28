@@ -11,6 +11,7 @@ import {
     VirSettingsRow,
     type ValueUpdate,
 } from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
 import {extractErrorMessage, getEnumValues} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing, unsafeCSS} from 'element-vir';
 import {
@@ -230,7 +231,7 @@ export const VirSettingsTypography = defineAppElement<{
             const hasError = !!draft && !(parsedDraft >= limits.min && parsedDraft <= limits.max);
             return html`
                 <${ViraInput.assign({
-                    value: draft ?? (size ? String(size) : ''),
+                    value: check.isDefined(draft) ? draft : size ? String(size) : '',
                     type: ViraInputType.Number,
                     placeholder: 'Default',
                     hasError,

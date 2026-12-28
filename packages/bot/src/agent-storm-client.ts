@@ -8,8 +8,9 @@ import {
     shellQuote,
     wait,
 } from '@augment-vir/common';
-import {askQuestion, runShellCommand} from '@augment-vir/node';
+import {runShellCommand} from '@augment-vir/node';
 import {type AnyDuration, convertDuration} from 'date-vir';
+import {createInterface} from 'node:readline/promises';
 import {assertValidShape} from 'object-shape-tester';
 import {buildUrl} from 'url-vir';
 import {createAiCommand, createAiText} from './ai-command.js';
@@ -77,6 +78,19 @@ export type AgentStormClient = Readonly<{
         }>
     >;
     /**
+     * Sends `text` to a thread this bot owns, such as one from its `startThread` in this run or an
+     * earlier one, as if the user typed it, starting the thread's agent if it isn't running. The
+     * thread keeps its own model and settings. Throws for any other thread, and when the bot's
+     * `maxSpendPerDayUsd` is spent. Outside Agent Storm, follows the same `standalone` policy as
+     * `startThread`.
+     */
+    sendToThread(
+        params: Readonly<{
+            threadId: string;
+            text: string;
+        }>,
+    ): Promise<void>;
+    /**
      * Makes a worktree of the repo on a new branch named `name`, beside the repo's checkout. Inside
      * Agent Storm, the repo's post-worktree command runs in it too.
      */
@@ -108,7 +122,7 @@ export type AgentStormClient = Readonly<{
  *
  * @category Internal
  */
-export type BotHost = Omit<AgentStormClient, 'startThread'> &
+export type BotHost = Omit<AgentStormClient, 'startThread' | 'sendToThread'> &
     Readonly<{
         /**
          * Same as `startThread` on {@link AgentStormClient}, with the model and env already
@@ -121,6 +135,17 @@ export type BotHost = Omit<AgentStormClient, 'startThread'> &
                     env: Readonly<Record<string, string>>;
                 }>,
         ): ReturnType<AgentStormClient['startThread']>;
+        /**
+         * Same as `sendToThread` on {@link AgentStormClient}, with the model and env a headless run
+         * outside Agent Storm uses.
+         */
+        sendToThread(
+            params: Parameters<AgentStormClient['sendToThread']>[0] &
+                Readonly<{
+                    ai: BotAi;
+                    env: Readonly<Record<string, string>>;
+                }>,
+        ): ReturnType<AgentStormClient['sendToThread']>;
         /** Logs `line`, and inside Agent Storm adds it to the run's history in the Bots tab. */
         report(line: string): Promise<void>;
         /** Sends `execute` to the AI on `ai` with `env` set, and waits for that AI run to end. */
@@ -280,6 +305,12 @@ export function createConnectedHost({
                 threadId: threadId || undefined,
             };
         },
+        async sendToThread({threadId, text}) {
+            await callAgentStorm('sendToThread', {
+                threadId,
+                text,
+            });
+        },
         async reportDefinition(entry) {
             /**
              * An Agent Storm older than this package rejects the call, and the run works without
@@ -317,6 +348,7 @@ export function createConnectedHost({
                     provider: ai.provider,
                 }),
                 lane: execute.lane,
+                threadKey: execute.threadKey,
                 ai,
                 env: {
                     ...env,
@@ -414,6 +446,34 @@ async function runAiCli({
     return result.exitCode ? BotAiRunStatus.Failed : BotAiRunStatus.Finished;
 }
 
+async function askInTerminal(question: string) {
+    const terminal = createInterface({
+        input: process.stdin,
+        output: process.stdout,
+    });
+    /** Without a listener, Ctrl+C only rejects the question instead of ending the process. */
+    terminal.on('SIGINT', () => {
+        terminal.close();
+        process.kill(process.pid, 'SIGINT');
+    });
+    try {
+        return await terminal.question(question, {
+            signal: AbortSignal.timeout(
+                convertDuration(
+                    {
+                        minutes: 1,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds,
+            ),
+        });
+    } finally {
+        terminal.close();
+    }
+}
+
 /**
  * The host for a run outside Agent Storm: AI runs through its CLI here, and Agent Storm-only calls
  * follow the standalone policy.
@@ -456,7 +516,7 @@ export function createStandaloneHost({
                 return options[0];
             }
             const answer = (
-                await askQuestion(
+                await askInTerminal(
                     [
                         question,
                         ...options.map((option, index) => `  ${index + 1}. ${option}`),
@@ -465,7 +525,7 @@ export function createStandaloneHost({
                 )
             ).trim();
             const optionIndex = Number(answer) - 1;
-            return options[optionIndex] ?? (answer || undefined);
+            return options[optionIndex] || answer || undefined;
         },
         [StandaloneQuestion.Fail]({question}) {
             throw new Error(`A bot asked a question outside Agent Storm: ${question}`);
@@ -480,7 +540,7 @@ export function createStandaloneHost({
         >
     > = {
         [StandaloneThread.Ignore]() {
-            log.faint('Skipped starting a thread outside Agent Storm.');
+            log.faint('Skipped starting or messaging a thread outside Agent Storm.');
             return {
                 threadId: undefined,
             };
@@ -497,7 +557,7 @@ export function createStandaloneHost({
             };
         },
         [StandaloneThread.Fail]() {
-            throw new Error('A bot started a thread outside Agent Storm.');
+            throw new Error('A bot started or messaged a thread outside Agent Storm.');
         },
     };
 
@@ -509,6 +569,13 @@ export function createStandaloneHost({
         async startThread(params) {
             /** A headless run has no thread to title or put in a worktree. */
             return await threadStarters[policy.thread](params);
+        },
+        async sendToThread({text, ai, env}) {
+            await threadStarters[policy.thread]({
+                prompt: text,
+                ai,
+                env,
+            });
         },
         async createWorktree({name}) {
             assert.matches(

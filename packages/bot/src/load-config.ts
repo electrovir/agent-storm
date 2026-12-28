@@ -6,15 +6,19 @@ import {
 import {assert, check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
+    getObjectTypedEntries,
+    getObjectTypedValues,
     removeUndefinedValues,
     type Overwrite,
     type PartialWithUndefined,
 } from '@augment-vir/common';
+import {ArgValueType, FlagRequirement, type ArgDefinitions} from 'cli-vir';
 import {findConfigFile, parseConfigContents} from 'config-vir';
 import {dirname, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {assertValidShape, checkValidShape, defineShape, nullableShape} from 'object-shape-tester';
 import {assertBotDefinition, type AnyBotDefinition} from './bot-definition.js';
+import {type BotArg} from './protocol.js';
 import {standalonePolicyShape, type StandalonePolicy} from './standalone-policy.js';
 
 const objectShape = defineShape({});
@@ -135,6 +139,48 @@ export async function loadBot({
     return bot;
 }
 
+/** A bot's flag args, as the Bots tab shows them. Positional args stay CLI-only. */
+function toBotArgs(args: Readonly<ArgDefinitions>) {
+    return getObjectTypedEntries(args).flatMap(
+        ([
+            name,
+            definition,
+        ]): BotArg[] => {
+            if (!definition.flag) {
+                return [];
+            }
+            const valueRequirement = check.isBoolean(definition.flag)
+                ? undefined
+                : definition.flag.valueRequirement;
+            const type = definition.type || ArgValueType.String;
+            /** A boolean flag that must have a value can't be passed as a bare flag. */
+            const choices =
+                type === ArgValueType.Boolean && valueRequirement === FlagRequirement.Required
+                    ? [
+                          'true',
+                          'false',
+                      ]
+                    : check.isString(type)
+                      ? undefined
+                      : (check.isArray(type) ? type : getObjectTypedValues(type)).map(String);
+            return [
+                {
+                    name,
+                    description: definition.description || '',
+                    isRequired: !!definition.required,
+                    type:
+                        valueRequirement === FlagRequirement.Blocked
+                            ? ArgValueType.Boolean
+                            : !choices && check.isEnumValue(type, ArgValueType)
+                              ? type
+                              : ArgValueType.String,
+                    choices,
+                },
+            ];
+        },
+    );
+}
+
 /**
  * A loaded bot's entry in {@link listBots}.
  *
@@ -147,6 +193,7 @@ export function toBotListEntry({name, bot}: Readonly<{name: string; bot: AnyBotD
         interval: bot.interval && removeUndefinedValues(bot.interval),
         ai: bot.ai,
         limits: bot.limits,
+        args: toBotArgs(bot.args || {}),
         error: undefined,
     };
 }
@@ -191,6 +238,7 @@ export async function listBots({
                     interval: undefined,
                     ai: undefined,
                     limits: undefined,
+                    args: undefined,
                     error: extractErrorMessage(error),
                 };
             }

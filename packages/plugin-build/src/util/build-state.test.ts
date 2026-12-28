@@ -8,7 +8,7 @@ import {
 } from '@agent-storm/common';
 import {createFolderData, type AppContext} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
-import {getObjectTypedEntries, removeNullishValues} from '@augment-vir/common';
+import {getObjectTypedEntries, removeNullishValues, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {RuntimeMode, ThreadOrigin, threadShape, type buildApi} from '../build-api.js';
 import {buildMemory, toComposerDraftKey} from './build-memory.js';
@@ -18,6 +18,7 @@ import {
     describeArchiveLoss,
     findActiveThread,
     findBuildRedirect,
+    findListedThread,
     findStateThread,
     findThreadRepos,
     loadThreads,
@@ -86,6 +87,51 @@ async function withThreadListResponse({
         Reflect.deleteProperty(globalThis.document, 'cookie');
     }
 }
+
+describe(findListedThread.name, () => {
+    it('reads later thread IDs only when a lookup reaches them', () => {
+        let laterReads = 0;
+        const matchingThread = {
+            ...baseThread,
+            id: 'match',
+        };
+        const laterThread = {
+            ...baseThread,
+            get id() {
+                laterReads++;
+                return 'later';
+            },
+        };
+        const threads = [
+            {
+                ...baseThread,
+                id: 'first',
+            },
+            matchingThread,
+            {
+                ...matchingThread,
+                title: 'Duplicate',
+            },
+            laterThread,
+        ];
+
+        assert.strictEquals(findListedThread(threads, 'match'), matchingThread);
+        const readsBeforeLaterLookup = laterReads;
+        assert.strictEquals(findListedThread(threads, 'later'), laterThread);
+        assert.strictEquals(findListedThread(threads, 'match'), matchingThread);
+        assert.isUndefined(findListedThread(threads, 'missing'));
+        assert.deepEquals(
+            [
+                readsBeforeLaterLookup,
+                laterReads,
+            ],
+            [
+                0,
+                1,
+            ],
+        );
+    });
+});
 
 describe(findActiveThread.name, () => {
     it('finds the first match in the current thread lists', () => {
@@ -162,6 +208,23 @@ describe(findActiveThread.name, () => {
                 fromBuild: undefined,
             },
         );
+    });
+});
+
+describe(storeThread.name, () => {
+    it('drops a thread that changed after it was archived', () => {
+        const state = createBuildState();
+        const thread = {
+            ...baseThread,
+            id: 'archiving',
+            origin: ThreadOrigin.User,
+        };
+        storeThread(state, thread);
+        storeThread(state, {
+            ...thread,
+            archivedAt: 1,
+        });
+        assert.isUndefined(findStateThread(state, thread.id));
     });
 });
 
@@ -295,7 +358,7 @@ describe(openThreadDraft.name, () => {
                     [buildActivityId]: createBuildState(),
                 },
                 navigate() {},
-            } satisfies unknown as Pick<AppContext, 'activityStates' | 'navigate'>,
+            } satisfies unknown as SelectFrom<AppContext, {activityStates: true; navigate: true}>,
             repoPath,
             text,
             title,

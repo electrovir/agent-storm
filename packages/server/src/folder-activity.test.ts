@@ -5,6 +5,7 @@ import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {
     ActivityKind,
+    addRepoActivity,
     forgetActivity,
     getActivityLookup,
     mergeUnownedActivity,
@@ -118,6 +119,110 @@ describe(recordActivity.name, () => {
 
     it('reports 0 for a folder nobody has typed in', () => {
         assert.strictEquals(readEach(resolve('/tmp/agent-storm-never-typed-in')).server, 0);
+    });
+
+    it('applies unowned visibility to legacy activity with an empty owner', () => {
+        const folder = resolve('/tmp/agent-storm-legacy-empty-owner');
+        recordActivity({
+            kind: ActivityKind.Folder,
+            path: folder,
+            user: {
+                ...admin,
+                id: '' satisfies string as PublicUser['id'],
+            },
+        });
+        const initial = readEach(folder);
+        forgetActivity({
+            kind: ActivityKind.Folder,
+            path: folder,
+            user: member,
+        });
+        const afterMember = readEach(folder);
+        forgetActivity({
+            kind: ActivityKind.Folder,
+            path: folder,
+            user: admin,
+        });
+        assert.isAbove(initial.admin, 0);
+        const visibleToAdmin = {
+            admin: initial.admin,
+            member: 0,
+            server: initial.admin,
+        };
+        assert.deepEquals(
+            {
+                initial,
+                afterMember,
+                afterAdmin: readEach(folder),
+            },
+            {
+                initial: visibleToAdmin,
+                afterMember: visibleToAdmin,
+                afterAdmin: {
+                    admin: 0,
+                    member: 0,
+                    server: 0,
+                },
+            },
+        );
+    });
+});
+
+describe(addRepoActivity.name, () => {
+    it('reuses rows while their values match, with a fresh list for each poll', () => {
+        const repo = {
+            path: '/repo-activity-projection',
+        };
+        const repos = [
+            repo,
+        ];
+        const initial = addRepoActivity({
+            repos,
+            user: member,
+        });
+        try {
+            recordActivity({
+                kind: ActivityKind.Folder,
+                path: repo.path,
+                user: member,
+            });
+            const afterKeystroke = addRepoActivity({
+                repos,
+                user: member,
+            });
+            assert.notStrictEquals(initial, afterKeystroke);
+            assert.strictEquals(initial[0], afterKeystroke[0]);
+
+            recordActivity({
+                kind: ActivityKind.Hidden,
+                path: repo.path,
+                user: member,
+            });
+            const hidden = addRepoActivity({
+                repos,
+                user: member,
+            });
+            assert.isNumber(hidden[0]?.hiddenAtMs);
+            assert.isUndefined(initial[0]?.hiddenAtMs);
+            assert.deepEquals(
+                addRepoActivity({
+                    repos,
+                    user: admin,
+                }),
+                initial,
+            );
+        } finally {
+            forgetActivity({
+                kind: ActivityKind.Folder,
+                path: repo.path,
+                user: undefined,
+            });
+            forgetActivity({
+                kind: ActivityKind.Hidden,
+                path: repo.path,
+                user: undefined,
+            });
+        }
     });
 });
 

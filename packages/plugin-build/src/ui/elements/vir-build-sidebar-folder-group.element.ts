@@ -6,6 +6,7 @@ import {
     sidebarFolderMenuStyles,
 } from '@agent-storm/core/frontend';
 import {extractEventTarget} from '@augment-vir/web';
+import {colorCss} from '@electrovir/color';
 import {css, defineElementEvent, html, listen, nothing, onDomCreated} from 'element-vir';
 import {
     createSizedIcon,
@@ -80,6 +81,7 @@ export const VirBuildSidebarFolderGroup = defineAppElement<{
             }
 
             .group-header {
+                ${colorCss(viraThemeByKeys.grey['behind-fg']['small-body'])}
                 display: flex;
                 box-sizing: border-box;
                 flex-grow: 1;

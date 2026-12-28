@@ -3,8 +3,14 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {basename, join} from 'node:path';
 import {readViewerFile, resolveViewerPath} from './viewer-file.js';
+
+const testHost = {
+    serveSandboxedPage(path: string) {
+        return Promise.resolve(`/served/${basename(path)}`);
+    },
+};
 
 async function withFolder(callback: (folder: string) => Promise<void>) {
     const folder = await mkdtemp(join(tmpdir(), 'viewer-file-'));
@@ -52,6 +58,7 @@ describe(readViewerFile.name, () => {
                 folder,
                 path: 'Page.HTML',
                 knownModifiedAtMs: 0,
+                host: testHost,
             });
             assert.deepEquals(
                 {
@@ -59,12 +66,14 @@ describe(readViewerFile.name, () => {
                     fileType: result.fileType,
                     mimeType: result.mimeType,
                     content: Buffer.from(result.contentBase64, 'base64').toString(),
+                    pageUrl: result.pageUrl,
                 },
                 {
                     status: ViewerFileStatus.Loaded,
                     fileType: ViewerFileType.Html,
                     mimeType: 'text/html',
                     content: '<p>hi</p>',
+                    pageUrl: '/served/Page.HTML',
                 },
             );
         });
@@ -77,11 +86,13 @@ describe(readViewerFile.name, () => {
                 folder,
                 path: 'a.md',
                 knownModifiedAtMs: 0,
+                host: testHost,
             });
             const second = await readViewerFile({
                 folder,
                 path: 'a.md',
                 knownModifiedAtMs: first.modifiedAtMs,
+                host: testHost,
             });
             assert.deepEquals(
                 {
@@ -111,6 +122,7 @@ describe(readViewerFile.name, () => {
                             folder,
                             path,
                             knownModifiedAtMs: 0,
+                            host: testHost,
                         })
                     ).status;
                 }),
@@ -125,11 +137,12 @@ describe(readViewerFile.name, () => {
 
     it('refuses a file over the size cap', async () => {
         await withFolder(async (folder) => {
-            await writeFile(join(folder, 'big.png'), Buffer.alloc(10 * 1024 * 1024 + 1));
+            await writeFile(join(folder, 'big.png'), Buffer.alloc(100 * 1024 * 1024 + 1));
             const result = await readViewerFile({
                 folder,
                 path: 'big.png',
                 knownModifiedAtMs: 0,
+                host: testHost,
             });
             assert.deepEquals(
                 {

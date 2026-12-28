@@ -1,6 +1,6 @@
-import {type NotifyParams, PrStatus} from '@agent-storm/common';
+import {aiChatPaneId, botsPluginId, type NotifyParams, PrStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {selectFrom, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {buildPluginId, ThreadOrigin, ThreadStatus} from '../build-api.js';
 import {BuildNotificationName, buildNotificationTypes} from '../notification-types.js';
@@ -39,11 +39,34 @@ const reviewFolder: NotifierFolder = {
 function findTypeId(params: Readonly<{previous: NotifierThread; thread: NotifierThread}>) {
     return findThreadNotification({
         ...params,
-        threads: [],
+        threads: new Map(),
     })?.type.id;
 }
 
 describe(findThreadNotification.name, () => {
+    it("opens the exact AI Chat thread that asked a bot's question", () => {
+        const botThread = {
+            ...runningThread,
+            origin: ThreadOrigin.Bot,
+        };
+        assert.deepEquals(
+            findThreadNotification({
+                previous: botThread,
+                thread: {
+                    ...botThread,
+                    status: ThreadStatus.NeedsApproval,
+                    isAskingQuestion: true,
+                },
+                threads: new Map(),
+            })?.paths,
+            [
+                botsPluginId,
+                botThread.id,
+                aiChatPaneId,
+            ],
+        );
+    });
+
     it('picks the finish type by priority and skips a thread whose background tasks still work', () => {
         assert.deepEquals(
             [
@@ -90,12 +113,12 @@ describe(findThreadNotification.name, () => {
                 findThreadNotification({
                     previous: reviewThread,
                     thread: questionThread,
-                    threads: [],
+                    threads: new Map(),
                 }),
                 findThreadNotification({
                     previous: questionThread,
                     thread: questionThread,
-                    threads: [],
+                    threads: new Map(),
                 }),
             ],
             [
@@ -119,10 +142,11 @@ describe(findThreadNotification.name, () => {
         );
     });
 
-    it("routes a watch thread to its folder's sidebar thread, or to its PR without one", () => {
+    it("routes an ownerless watch thread to its folder's sidebar thread, or to its PR without one", () => {
         const watchThread: NotifierThread = {
             ...runningThread,
             id: 'watch-thread',
+            title: 'PR 12 rebase',
             origin: ThreadOrigin.Watch,
             prUrl: 'https://github.com/example/app/pull/12',
         };
@@ -136,28 +160,70 @@ describe(findThreadNotification.name, () => {
                 findThreadNotification({
                     previous: watchThread,
                     thread: questionThread,
-                    threads: [
-                        userThread,
-                    ],
-                })?.paths,
+                    threads: new Map([
+                        [
+                            userThread.id,
+                            userThread,
+                        ],
+                    ]),
+                }),
                 findThreadNotification({
                     previous: watchThread,
                     thread: questionThread,
-                    threads: [],
-                })?.paths,
-            ],
+                    threads: new Map([
+                        [
+                            userThread.id,
+                            {
+                                ...userThread,
+                                ownerUserId: 'user-1',
+                            },
+                        ],
+                    ]),
+                }),
+                findThreadNotification({
+                    previous: watchThread,
+                    thread: questionThread,
+                    threads: new Map(),
+                }),
+            ].map((notification) => {
+                return (
+                    notification &&
+                    selectFrom(notification, {
+                        title: true,
+                        reason: true,
+                        paths: true,
+                    })
+                );
+            }),
             [
-                [
-                    buildPluginId,
-                    userThread.id,
-                    watchThread.id,
-                ],
-                [
-                    'review',
-                    'example',
-                    'app',
-                    '12',
-                ],
+                {
+                    title: userThread.title,
+                    reason: 'AI Watch asked you a question',
+                    paths: [
+                        buildPluginId,
+                        userThread.id,
+                        watchThread.id,
+                    ],
+                },
+                {
+                    title: watchThread.title,
+                    reason: 'Asked you a question',
+                    paths: [
+                        buildPluginId,
+                        userThread.id,
+                        watchThread.id,
+                    ],
+                },
+                {
+                    title: watchThread.title,
+                    reason: 'Asked you a question',
+                    paths: [
+                        'review',
+                        'example',
+                        'app',
+                        '12',
+                    ],
+                },
             ],
         );
     });
@@ -190,8 +256,57 @@ describe(findThreadNotification.name, () => {
 });
 
 describe(createThreadNotifier.name, () => {
+    it('names the sidebar chat when its Watch tab asks a question', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
+        const watchThread: NotifierThread = {
+            ...runningThread,
+            id: 'watch-thread',
+            title: 'Refresh PR checks',
+            origin: ThreadOrigin.Watch,
+        };
+        notifier.seed({
+            threads: [
+                userThread,
+                watchThread,
+            ],
+            folders: [],
+        });
+        notifier.observeThread({
+            ...watchThread,
+            status: ThreadStatus.NeedsApproval,
+            isAskingQuestion: true,
+        });
+
+        assert.deepEquals(
+            sent.map((notification) => {
+                return selectFrom(notification, {
+                    paths: true,
+                    reason: true,
+                    title: true,
+                });
+            }),
+            [
+                {
+                    paths: [
+                        buildPluginId,
+                        userThread.id,
+                        watchThread.id,
+                    ],
+                    reason: 'AI Watch asked you a question',
+                    title: userThread.title,
+                },
+            ],
+        );
+    });
+
     it('takes back the attention notification once the question is answered', () => {
-        const rescinded: Pick<NotifyParams, 'type' | 'paths'>[] = [];
+        const rescinded: SelectFrom<NotifyParams, {type: true; paths: true}>[] = [];
         const notifier = createThreadNotifier({
             notify() {},
             rescind(params) {
@@ -510,6 +625,57 @@ describe(createThreadNotifier.name, () => {
         );
     });
 
+    it('tracks holds on idle companions both before and after seeding', () => {
+        const sent: NotifyParams[] = [];
+        const notifier = createThreadNotifier({
+            notify(params) {
+                sent.push(params);
+            },
+            rescind() {},
+        });
+        const watchThread: NotifierThread = {
+            ...userThread,
+            id: 'watch-thread',
+            origin: ThreadOrigin.Watch,
+        };
+        const releaseSeededHold = notifier.holdFinish(watchThread.id);
+        notifier.seed({
+            threads: [
+                runningThread,
+                watchThread,
+            ],
+            folders: [],
+        });
+        notifier.observeThread(userThread);
+        const whileSeededHold = sent.length;
+        releaseSeededHold();
+        const afterSeededHold = sent.length;
+
+        const releaseIdleHold = notifier.holdFinish(watchThread.id);
+        notifier.observeThread(runningThread);
+        notifier.observeThread(userThread);
+        const whileIdleHold = sent.length;
+        notifier.forgetThread(watchThread.id);
+        releaseIdleHold();
+        assert.deepEquals(
+            {
+                whileSeededHold,
+                afterSeededHold,
+                whileIdleHold,
+                types: sent.map(({type}) => type.id),
+            },
+            {
+                whileSeededHold: 0,
+                afterSeededHold: 1,
+                whileIdleHold: 1,
+                types: [
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
+                    buildNotificationTypes[BuildNotificationName.ThreadFinished].id,
+                ],
+            },
+        );
+    });
+
     it('waits for after-turn work before notifying that a worktree is ready for review', () => {
         const sent: NotifyParams[] = [];
         const notifier = createThreadNotifier({
@@ -662,7 +828,7 @@ describe(createThreadNotifier.name, () => {
 
     it('notifies a review once its threads stop working, takes it back when the PR stops being ready, and notifies again once it is', () => {
         const sent: NotifyParams[] = [];
-        const rescinded: Pick<NotifyParams, 'type' | 'paths'>[] = [];
+        const rescinded: SelectFrom<NotifyParams, {type: true; paths: true}>[] = [];
         const notifier = createThreadNotifier({
             notify(params) {
                 sent.push(params);

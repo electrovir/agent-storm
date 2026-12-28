@@ -1,5 +1,7 @@
 import {getEnumValues, type MaybePromise, type PartialWithUndefined} from '@augment-vir/common';
 import {defineShape, recordShape} from 'object-shape-tester';
+import {type UserAccess} from './auth-api.js';
+import {canAccessActivity, canAccessPane} from './member-access.js';
 import {definePluginServerExportsKey} from './plugins.js';
 
 export const buildPluginId = 'build';
@@ -12,6 +14,12 @@ export const botsPluginId = 'bots';
  * server can link to a PR's review without loading Review's UI.
  */
 export const reviewActivityId = 'review';
+
+/**
+ * The Voice activity's id. Lives here so Build's server can check access to it without loading its
+ * UI.
+ */
+export const voiceActivityId = 'voice';
 
 /** The Review activity's route to the PR `owner/repoName#number`. */
 export function toReviewPrPaths({
@@ -54,6 +62,34 @@ export enum ThreadOrigin {
     Bot = 'bot',
 }
 
+export function allowedThreadOrigins(access: Readonly<UserAccess>) {
+    const build = canAccessActivity({
+        access,
+        activityId: buildPluginId,
+    });
+    const chat = canAccessPane({
+        access,
+        paneId: aiChatPaneId,
+    });
+    const review = canAccessActivity({
+        access,
+        activityId: reviewActivityId,
+    });
+    const allowed: Record<ThreadOrigin, boolean> = {
+        [ThreadOrigin.User]: build,
+        [ThreadOrigin.SelfImprove]: build,
+        [ThreadOrigin.SideChat]: chat,
+        [ThreadOrigin.PaneChat]: chat,
+        [ThreadOrigin.Review]: review,
+        [ThreadOrigin.Watch]: review,
+        [ThreadOrigin.Bot]: canAccessActivity({
+            access,
+            activityId: botsPluginId,
+        }),
+    };
+    return getEnumValues(ThreadOrigin).filter((origin) => allowed[origin]);
+}
+
 const isSidebarOrigin: Readonly<Record<ThreadOrigin, boolean>> = {
     [ThreadOrigin.User]: true,
     [ThreadOrigin.Review]: false,
@@ -64,6 +100,20 @@ const isSidebarOrigin: Readonly<Record<ThreadOrigin, boolean>> = {
     [ThreadOrigin.SelfImprove]: true,
     /** Its thread shows in the bot's own tabs in the Bots tab. */
     [ThreadOrigin.Bot]: false,
+};
+
+/** An AI Chat tab's label, and a side chat's title until it gets a generated one. */
+export const aiChatTabLabel = 'AI Chat';
+
+/** A thread tab's name, shown instead of the AI Chat pane's label. */
+export const threadTabNames: Readonly<Record<ThreadOrigin, string>> = {
+    [ThreadOrigin.User]: aiChatTabLabel,
+    [ThreadOrigin.Review]: 'AI Review',
+    [ThreadOrigin.Watch]: 'AI Watch',
+    [ThreadOrigin.SideChat]: aiChatTabLabel,
+    [ThreadOrigin.PaneChat]: aiChatTabLabel,
+    [ThreadOrigin.SelfImprove]: aiChatTabLabel,
+    [ThreadOrigin.Bot]: aiChatTabLabel,
 };
 
 /** The origins of the threads the sidebar lists. Any other thread shows only in a tab. */
@@ -141,12 +191,21 @@ export type PluginThreadTarget = Readonly<{
     origin: ThreadOrigin;
 }>;
 
-/** Same as {@link PluginThreadTarget} for several folders at once. */
-export type PluginThreadsTarget = Readonly<{
-    folders: ReadonlyArray<string>;
-    /** Never `ThreadOrigin.User`: those threads are the user's. */
-    origin: ThreadOrigin;
-}>;
+/** Several folders of one origin or several plugin origins in one folder. */
+export type PluginThreadsTarget = Readonly<
+    | {
+          folders: ReadonlyArray<string>;
+          origin: PluginThreadTarget['origin'];
+          cwd?: undefined;
+          origins?: undefined;
+      }
+    | {
+          cwd: string;
+          origins: ReadonlyArray<PluginThreadTarget['origin']>;
+          folders?: undefined;
+          origin?: undefined;
+      }
+>;
 
 /** The part of a Build thread the plugins that run threads get to see. */
 export type PluginThread = Readonly<{
@@ -196,9 +255,8 @@ export type PluginThreadTools = typeof pluginThreadToolsShape.runtimeType;
 export type BuildServerExports = Readonly<{
     findPluginThread(target: PluginThreadTarget): Promise<PluginThread | undefined>;
     /**
-     * Same as `findPluginThread` for each of `folders`, in their order, with one database query.
-     * Use it for anything polled across many folders: every query waits in one line with the
-     * queries that open a thread.
+     * Same as `findPluginThread` for each requested folder or origin, in request order, with one
+     * database query.
      */
     findPluginThreads(target: PluginThreadsTarget): Promise<(PluginThread | undefined)[]>;
     /**
@@ -292,6 +350,19 @@ export type BuildServerExports = Readonly<{
             }>
         >,
     ): Promise<PluginThread | undefined>;
+    /**
+     * Same as `continuePluginThread` but sends `text` as the `send_to_thread` agent tool does,
+     * leaving the thread's model and settings as they are, which the user may have changed. Throws
+     * for a thread that `pluginId` didn't start for `ownerId`, and for one that never existed.
+     */
+    sendToOwnedPluginThread(
+        params: Readonly<{
+            threadId: string;
+            text: string;
+            pluginId: string;
+            ownerId: string;
+        }>,
+    ): Promise<void>;
     /** Undefined for a thread that is archived or never existed. */
     readPluginThread(threadId: string): Promise<PluginThread | undefined>;
     /** Stops the thread's turn, declining whatever it waits on the user for. */

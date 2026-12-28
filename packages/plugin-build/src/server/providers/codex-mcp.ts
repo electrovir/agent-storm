@@ -1,5 +1,10 @@
 import {check} from '@augment-vir/assert';
-import {arrayToObject, getObjectTypedEntries, getObjectTypedKeys} from '@augment-vir/common';
+import {
+    arrayToObject,
+    getObjectTypedEntries,
+    getObjectTypedKeys,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {
     assertValidShape,
@@ -73,7 +78,7 @@ export function createCodexMcpConfig({
     agentTools,
     mcpServers,
 }: Readonly<{
-    agentTools: Pick<AgentToolConnection, 'url' | 'token' | 'readMcpHubUrls'>;
+    agentTools: SelectFrom<AgentToolConnection, {url: true; token: true; readMcpHubUrls: true}>;
     mcpServers: Readonly<Record<string, unknown>>;
 }>) {
     const authHeaders = {
@@ -155,7 +160,7 @@ export function createCodexMcpControl({
     rpc,
     threadId,
 }: Readonly<{
-    rpc: Readonly<Pick<CodexRpc, 'request'>>;
+    rpc: Readonly<SelectFrom<CodexRpc, {request: true}>>;
     threadId: string;
 }>): McpControl {
     /** Each server's last sign-in page, by server name. */

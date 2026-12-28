@@ -1,11 +1,12 @@
 import {
     aiChatPaneId,
-    createFolderReviewPrompt,
     diffPaneId,
     ManualReviewStatus,
-    ThreadOrigin,
+    ReviewTrustKind,
+    threadTabNames,
     type ManualReviewState,
     type ReviewQueuePr,
+    type ThreadOrigin,
 } from '@agent-storm/common';
 import {
     addTab,
@@ -14,26 +15,21 @@ import {
     type UiLayoutObservable,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, mapObjectValues, pickObjectKeys, wait} from '@augment-vir/common';
+import {
+    extractErrorMessage,
+    mapObjectValues,
+    pickObjectKeys,
+    wait,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {Observable} from 'element-vir';
-import {type ManualReviewTarget} from '../review-api.js';
+import {type ManualReviewAction, type ManualReviewTarget} from '../review-api.js';
 import {createPollResponseOrder} from './poll-response-order.js';
 import {reviewPrKey, type PrReviewsObservable, type ReviewVerdict} from './pr-reviews.js';
 import {reviewClient} from './review-client.js';
 
-/** A thread tab's name, shown instead of the AI Chat pane's label. */
-const threadTabNames: Readonly<Record<ThreadOrigin, string>> = {
-    [ThreadOrigin.User]: 'AI Chat',
-    [ThreadOrigin.Review]: 'AI Review',
-    [ThreadOrigin.Watch]: 'AI Watch',
-    [ThreadOrigin.SideChat]: 'AI Chat',
-    [ThreadOrigin.PaneChat]: 'AI Chat',
-    [ThreadOrigin.SelfImprove]: 'AI Chat',
-    [ThreadOrigin.Bot]: 'AI Chat',
-};
-
-/** A verdict can only be posted while the skill holds a review that hasn't posted yet. */
+/** A verdict can only be posted while the review hasn't posted yet. */
 export const canPostVerdictByStatus: Readonly<Record<ManualReviewStatus, boolean>> = {
     [ManualReviewStatus.Started]: true,
     [ManualReviewStatus.Approved]: false,
@@ -44,37 +40,22 @@ export const canPostVerdictByStatus: Readonly<Record<ManualReviewStatus, boolean
 };
 
 /** The parts of a PR the Review pane reads, which a Build folder's own PR also has. */
-export type ReviewPanePr = Pick<
+export type ReviewPanePr = SelectFrom<
     ReviewQueuePr,
-    | 'owner'
-    | 'repoName'
-    | 'number'
-    | 'title'
-    | 'titleHtml'
-    | 'url'
-    | 'bodyHtml'
-    | 'branchName'
-    | 'baseBranchName'
-    | 'author'
-    | 'authorAvatarUrl'
+    {
+        owner: true;
+        repoName: true;
+        number: true;
+        title: true;
+        titleHtml: true;
+        url: true;
+        bodyHtml: true;
+        branchName: true;
+        baseBranchName: true;
+        author: true;
+        authorAvatarUrl: true;
+    }
 >;
-
-/** A manual review to start in a review folder's review thread. */
-export type ReviewStart = {
-    prompt: string;
-    /**
-     * The review's `lastUpdatedAt` (0 for none) when it was requested, which keeps the review
-     * buttons locked until the skill records something newer.
-     */
-    reviewUpdatedAt: number;
-    /** Runs the Review tab's init command once the started review's checkout exists. */
-    isStart: boolean;
-    /**
-     * Kept by the review stage rather than the pane group so a remount (a tab switch on mobile)
-     * doesn't type the prompt again.
-     */
-    isSent: boolean;
-};
 
 type PaneReviewState = {
     /** The PR the review UI acts on: a review folder's PR, or a Build folder's `buildPr`. */
@@ -102,61 +83,110 @@ type PaneReviewState = {
      * list's PR until `buildPr` loads, so its manual review shows without waiting on GitHub.
      */
     reviewTarget: ManualReviewTarget | undefined;
-    /** Where the manual-review skill says this review stands. Only polled while active. */
+    /** Where the manual review stands. Only polled while active. */
     review: ManualReviewState | undefined;
+    /** Files `review`'s diff shows that the PR doesn't change, so Reset would fix it. */
+    staleReviewFiles: ReadonlyArray<string>;
     reviewPollHandle: ReturnType<typeof setInterval> | undefined;
     /**
      * The review's `lastUpdatedAt` (0 for none) when a manual review was started or reset from
-     * here. Once the skill records a finished start newer than that, the Diff tab opens.
+     * here. Once the review records a finished start newer than that, the Diff tab opens.
      */
     diffJumpAfter: number | undefined;
-    /** Same as `diffJumpAfter`, for running the Review tab's init command. */
-    initCmdAfter: number | undefined;
     /**
      * The review's `lastUpdatedAt` when Approve or Request Changes was clicked, in either the Diff
-     * tab or the Review pane. Both stay disabled until the skill records something newer.
+     * tab or the Review pane. Both stay disabled until the review records something newer.
      */
     verdictSentAt: number | undefined;
     /**
-     * The `/manual-review here` copy of a Build folder's branch. Polled while Diff is displayed in
-     * the active folder.
+     * The manual review copy of a Build folder's branch. Polled while Diff is displayed in the
+     * active folder.
      */
     reviewCopyFolder: string | undefined;
     reviewCopyPollHandle: ReturnType<typeof setInterval> | undefined;
     /** Looks for the folder's review and watch mode threads while the group is active. */
     threadPollHandle: ReturnType<typeof setInterval> | undefined;
-    /** The last `ReviewStart` typed, for the renders between typing it and it being marked sent. */
-    sentReviewStart: Readonly<ReviewStart> | undefined;
+    /** A start, reset, or abort clicked here is still running. */
+    isActionRunning: boolean;
+    /** The server is running an action on the review, whether or not it was clicked here. */
+    isReviewRunning: boolean;
+    /**
+     * A start, reset, or abort clicked while `pullRequest`'s source or author wasn't trusted. The
+     * trust dialog shows while this is set.
+     */
+    actionAwaitingTrust: ManualReviewAction | undefined;
     /** Keeps the Diff tab on the manual review while its copy is still being made. */
     isManualReviewStarting: boolean;
     /** Whether `pullRequest` is a review folder's PR rather than a Build folder's `buildPr`. */
     isReviewFolder: boolean;
 };
 
+/** Whether every review button is disabled because an action or verdict is still running. */
+export function isReviewBusy({
+    review,
+    verdictSentAt,
+    isActionRunning,
+    isReviewRunning,
+}: Readonly<
+    SelectFrom<
+        PaneReviewState,
+        {review: true; verdictSentAt: true; isActionRunning: true; isReviewRunning: true}
+    >
+>) {
+    return (
+        isActionRunning ||
+        isReviewRunning ||
+        !!review?.isPending ||
+        (verdictSentAt != undefined && verdictSentAt === review?.lastUpdatedAt)
+    );
+}
+
 /**
  * Whether Approve and Request Changes can be clicked. A Build folder's review can show before its
  * PR loads, and a verdict needs the PR.
  */
 export function canPostVerdict({
-    review,
-    verdictSentAt,
     pullRequest,
-}: Readonly<Pick<PaneReviewState, 'review' | 'verdictSentAt' | 'pullRequest'>>) {
+    ...state
+}: Parameters<typeof isReviewBusy>[0] &
+    Readonly<SelectFrom<PaneReviewState, {pullRequest: true}>>) {
     return (
         !!pullRequest &&
-        !!review &&
-        canPostVerdictByStatus[review.status] &&
-        !review.isPending &&
-        verdictSentAt !== review.lastUpdatedAt
+        !!state.review &&
+        canPostVerdictByStatus[state.review.status] &&
+        !isReviewBusy(state)
     );
+}
+
+/** What `saveReviewTrust` needs to trust a PR's repo, its owner, or its author. */
+export function createReviewTrustRequest({
+    kind,
+    owner,
+    repoName,
+    author,
+}: Readonly<{
+    kind: ReviewTrustKind;
+    owner: string;
+    repoName: string;
+    author: string;
+}>) {
+    const names: Readonly<Record<ReviewTrustKind, string>> = {
+        [ReviewTrustKind.Repo]: `${owner}/${repoName}`,
+        [ReviewTrustKind.Owner]: owner,
+        [ReviewTrustKind.Author]: author,
+    };
+    return {
+        kind,
+        name: names[kind],
+    };
 }
 
 export type PaneReviewObservable = ReturnType<typeof createPaneReview>;
 
 /**
  * A pane group's PR and the manual review on it: looks up a Build folder's PR, polls the review and
- * the folder's review copy while the group is active, sends review prompts to the review thread,
- * and acts on review updates.
+ * the folder's review copy while the group is active, runs the review's actions, and acts on review
+ * updates.
  */
 export function createPaneReview({
     folder,
@@ -171,7 +201,7 @@ export function createPaneReview({
     /** Keys the pane group's tabs in `uiLayout`. */
     layoutKey: string;
     /** Fetched again once a verdict's status is held, so the rings show it at once. */
-    folderData: Pick<FolderDataObservable, 'refresh'>;
+    folderData: SelectFrom<FolderDataObservable, {refresh: true}>;
     /** Holds the tab layout, to show tabs. */
     uiLayout: UiLayoutObservable;
     /** Shows this review's errors. */
@@ -190,14 +220,16 @@ export function createPaneReview({
             wasReviewPaneOpen: false,
             reviewTarget: undefined,
             review: undefined,
+            staleReviewFiles: [],
             reviewPollHandle: undefined,
             diffJumpAfter: undefined,
-            initCmdAfter: undefined,
             verdictSentAt: undefined,
             reviewCopyFolder: undefined,
             reviewCopyPollHandle: undefined,
             threadPollHandle: undefined,
-            sentReviewStart: undefined,
+            isActionRunning: false,
+            isReviewRunning: false,
+            actionAwaitingTrust: undefined,
             isManualReviewStarting: false,
             isReviewFolder: false,
         },
@@ -293,13 +325,18 @@ export function createPaneReview({
         }
         const requestNumber = reviewPollOrder.startRequest();
         try {
-            const {review} = await reviewClient.call('readManualReviewState', reviewTarget);
+            const {review, isRunning, staleFiles} = await reviewClient.call(
+                'readManualReviewState',
+                reviewTarget,
+            );
             if (
                 observable.value.reviewPollHandle === reviewPollHandle &&
                 reviewPollOrder.acceptResponse(requestNumber)
             ) {
                 update({
-                    review: review ?? undefined,
+                    review: review || undefined,
+                    isReviewRunning: isRunning,
+                    staleReviewFiles: staleFiles,
                 });
             }
         } catch {
@@ -323,7 +360,7 @@ export function createPaneReview({
                 reviewCopyPollOrder.acceptResponse(requestNumber)
             ) {
                 update({
-                    reviewCopyFolder: response.folder ?? undefined,
+                    reviewCopyFolder: response.folder || undefined,
                 });
             }
         } catch {
@@ -400,34 +437,16 @@ export function createPaneReview({
         }
     }
 
-    /**
-     * Sends `prompt` to the folder's review thread, which the server starts when there's none, and
-     * adds the thread's tab. On mobile, shows that tab. Failures are reported, and resolve to
-     * `false`.
-     */
-    async function sendPrompt({
-        prompt,
-        isMobile,
-    }: Readonly<{
-        prompt: string;
-        isMobile: boolean;
-    }>) {
-        try {
-            const {threadId} = await reviewClient.call('sendToReviewThread', {
-                folder,
-                prompt,
-                prUrl: observable.value.pullRequest?.url || '',
-            });
-            addThreadTab({
-                threadId,
-                origin: ThreadOrigin.Review,
-                isShown: isMobile,
-            });
-            return true;
-        } catch (error) {
-            folderSessions.reportError(error);
-            return false;
-        }
+    /** The PR's ref and this pane group's folder, which the server finds the PR's review from. */
+    function toReviewRequest(pullRequest: Readonly<ReviewPanePr>) {
+        return {
+            ...pickObjectKeys(pullRequest, [
+                'owner',
+                'repoName',
+                'number',
+            ]),
+            folder,
+        };
     }
 
     /** Whether the review has recorded a finished change newer than `after`. */
@@ -436,8 +455,50 @@ export function createPaneReview({
         return after != undefined && !!review && !review.isPending && review.lastUpdatedAt > after;
     }
 
+    /**
+     * Runs `action` on the PR's review, or opens the trust dialog when the PR's source or author
+     * isn't trusted yet. Failures are reported.
+     */
+    async function runManualReview(action: ManualReviewAction) {
+        const {pullRequest} = observable.value;
+        if (!pullRequest || isReviewBusy(observable.value)) {
+            return;
+        }
+        update({
+            isActionRunning: true,
+        });
+        try {
+            const trust = await reviewClient.call('readReviewTrust', toReviewRequest(pullRequest));
+            if (trust.isSourceTrusted && trust.isAuthorTrusted) {
+                const {isAlreadyRunning} = await reviewClient.call('runManualReview', {
+                    ...toReviewRequest(pullRequest),
+                    action,
+                });
+                if (isAlreadyRunning) {
+                    /** The click beat the poll that disables the buttons. */
+                    update({
+                        isReviewRunning: true,
+                    });
+                }
+            } else {
+                update({
+                    actionAwaitingTrust: action,
+                });
+            }
+        } catch (error) {
+            update({
+                diffJumpAfter: undefined,
+                isManualReviewStarting: false,
+            });
+            folderSessions.reportError(error);
+        } finally {
+            update({
+                isActionRunning: false,
+            });
+        }
+    }
+
     return Object.assign(observable, {
-        sendPrompt,
         /** Run from each pane group render. */
         sync({
             active,
@@ -523,10 +584,11 @@ export function createPaneReview({
                     ...(hasReviewTargetChanged && observable.value.reviewTarget
                         ? {
                               review: undefined,
+                              isReviewRunning: false,
+                              staleReviewFiles: [],
                               reviewCopyFolder: undefined,
                               verdictSentAt: undefined,
                               diffJumpAfter: undefined,
-                              initCmdAfter: undefined,
                               isManualReviewStarting: false,
                           }
                         : {}),
@@ -547,10 +609,7 @@ export function createPaneReview({
                 update({
                     diffJumpAfter: undefined,
                 });
-                /**
-                 * A verdict prompt also arrives through `reviewStart`, and someone who has moved on
-                 * to another folder or PR stays where they are.
-                 */
+                /** Someone who has moved on to another folder or PR stays where they are. */
                 if (active && observable.value.review?.status === ManualReviewStatus.Started) {
                     void Promise.resolve().then(() => {
                         uiLayout.showPaneTab({
@@ -558,26 +617,6 @@ export function createPaneReview({
                             kind: diffPaneId,
                         });
                     });
-                }
-            }
-            if (hasReviewUpdatedSince(observable.value.initCmdAfter)) {
-                update({
-                    initCmdAfter: undefined,
-                });
-                if (
-                    reviewPullRequest &&
-                    observable.value.review?.status === ManualReviewStatus.Started
-                ) {
-                    void reviewClient
-                        .call(
-                            'runReviewInit',
-                            pickObjectKeys(reviewPullRequest, [
-                                'owner',
-                                'repoName',
-                                'number',
-                            ]),
-                        )
-                        .catch(folderSessions.reportError);
                 }
             }
             if ((!active || hasReviewTargetChanged) && observable.value.reviewPollHandle) {
@@ -662,13 +701,7 @@ export function createPaneReview({
             }
         },
         /** What both the Diff tab's and the Review pane's Approve and Request Changes run. */
-        async requestVerdict({
-            verdict,
-            isMobile,
-        }: Readonly<{
-            verdict: ReviewVerdict;
-            isMobile: boolean;
-        }>) {
+        async requestVerdict(verdict: ReviewVerdict) {
             const {review, pullRequest, isReviewFolder} = observable.value;
             if (!review || !canPostVerdict(observable.value) || !pullRequest) {
                 return;
@@ -686,14 +719,17 @@ export function createPaneReview({
                 pullRequest,
                 verdict,
                 refreshFolders: folderData.refresh,
-                sendVerdictPrompt() {
-                    return sendPrompt({
-                        prompt: createFolderReviewPrompt({
-                            command: verdict,
-                            folder: review.folder || folder,
-                        }),
-                        isMobile,
-                    });
+                async sendVerdict() {
+                    try {
+                        await reviewClient.call('submitManualReview', {
+                            ...toReviewRequest(pullRequest),
+                            verdict,
+                        });
+                        return true;
+                    } catch (error) {
+                        folderSessions.reportError(error);
+                        return false;
+                    }
                 },
             });
             if (!isSent && verdictResponseOrder.acceptResponse(requestNumber)) {
@@ -713,31 +749,28 @@ export function createPaneReview({
                 diffJumpAfter: observable.value.review?.lastUpdatedAt ?? 0,
             });
         },
+        runManualReview,
         /**
-         * Sends `reviewStart`'s prompt, then opens the Diff tab, and for a fresh start runs the
-         * init command, once the review records something newer. Returns whether this call sent it,
-         * which is when the caller should mark it sent.
+         * Closes the trust dialog. Runs the action it was opened for when the PR's source and
+         * author are trusted now.
          */
-        sendReviewStart({
-            reviewStart,
-            isMobile,
-        }: Readonly<{
-            reviewStart: Readonly<ReviewStart>;
-            isMobile: boolean;
-        }>) {
-            if (reviewStart.isSent || observable.value.sentReviewStart === reviewStart) {
-                return false;
+        async closeTrustPrompt(isTrusted: boolean) {
+            const action = observable.value.actionAwaitingTrust;
+            if (!action) {
+                return;
             }
             update({
-                sentReviewStart: reviewStart,
-                diffJumpAfter: reviewStart.reviewUpdatedAt,
-                initCmdAfter: reviewStart.isStart ? reviewStart.reviewUpdatedAt : undefined,
+                actionAwaitingTrust: undefined,
+                ...(isTrusted
+                    ? {}
+                    : {
+                          diffJumpAfter: undefined,
+                          isManualReviewStarting: false,
+                      }),
             });
-            void sendPrompt({
-                prompt: reviewStart.prompt,
-                isMobile,
-            });
-            return true;
+            if (isTrusted) {
+                await runManualReview(action);
+            }
         },
         destroy() {
             clearInterval(observable.value.reviewPollHandle);

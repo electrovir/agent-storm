@@ -9,6 +9,8 @@ import {
     authLogoutEndpoint,
     authSetupEndpoint,
     authStatusEndpoint,
+    canAccessFolder,
+    canAccessPane,
     changePasswordEndpoint,
     checkPathEndpoint,
     clientDebugLogEndpoint,
@@ -23,7 +25,9 @@ import {
     folderSettingsApprovalEndpoint,
     folderSettingsEndpoint,
     folderSettingsOpenEndpoint,
+    FolderTrustDecision,
     folderTrustEndpoint,
+    getMemberAccess,
     githubLoginEndpoint,
     hideRepoEndpoint,
     installUpdateEndpoint,
@@ -31,6 +35,8 @@ import {
     notificationsWebSocket,
     onboardingEndpoint,
     paneInputEndpoint,
+    PaneKind,
+    parsePaneGroupKey,
     pluginCallEndpoint,
     pluginCodeEndpoint,
     pluginDecisionEndpoint,
@@ -64,16 +70,18 @@ import {
     updateUserEndpoint,
     userInputEndpoint,
     usersEndpoint,
-    type PaneKind,
     type PublicUser,
+    type Settings,
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
     convertByteSize,
     extractErrorMessage,
+    getObjectTypedEntries,
     HttpMethod,
     HttpStatus,
     log,
+    typedObjectFromEntries,
 } from '@augment-vir/common';
 import {type WebSocketHostMessageType} from '@rest-vir/api';
 import {
@@ -86,10 +94,16 @@ import {
 import {defaultPorts, PortEnvVar, readEnvPort} from 'agent-storm';
 import {
     createPrivateUserDataDir,
-    findTrustingFolder,
+    findFolderRefusal,
+    findFolderTrust,
     manualReviewSkillDir,
+    manualReviewStatePath,
     normalizePath,
-    readTrustedFolders,
+    parseReviewFolder,
+    readFolderTrustLists,
+    readManualReviewFileSnapshot,
+    readTrustedReviewSources,
+    refuseFolderTrust,
     saveFolderTrust,
 } from 'agent-storm-util';
 import {resolveCsrfHeaderName} from 'auth-vir';
@@ -97,7 +111,7 @@ import {getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import fastify, {type FastifyInstance} from 'fastify';
 import {appendFileSync, renameSync, statSync} from 'node:fs';
 import {appendFile, mkdir, stat} from 'node:fs/promises';
-import {EndpointAccess, findRouteAccess, isRouteAllowed} from './access.js';
+import {EndpointAccess, findRouteAccess, isRequestAllowed, isRouteAllowed} from './access.js';
 import {addSavedRepo, hasSavedRepoPath, loadAppStateSnapshot, updateAppState} from './app-state.js';
 import {initAuth, removeSetupCode, verifySetupCode} from './auth.js';
 import {startConfigBackupLoop} from './config-backup.js';
@@ -136,6 +150,7 @@ import {
     recordActivity,
 } from './folder-activity.js';
 import {
+    findFolderRepoPath,
     findParentRepoPath,
     getCachedFolders,
     refreshFolderInfoNow,
@@ -152,7 +167,7 @@ import {readGitHubLogin, startGitHubLogin} from './github-login.js';
 import {readTlsOptionsOrServeSetup} from './https-setup-server.js';
 import {startLivePaneTracking} from './live-panes.js';
 import {createLoginThrottle, readClientAddress} from './login-throttle.js';
-import {migrateBuildPluginId} from './migrate-build-plugin-id.js';
+import {migratePluginIds} from './migrate-plugin-ids.js';
 import {migrateReviewFolders} from './migrate-review-folders.js';
 import {
     addPushSubscription,
@@ -174,8 +189,13 @@ import {
 import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
-import {readPluginWatchMode} from './plugin-folder-hooks.js';
-import {callPluginServer, startPluginServers} from './plugin-servers.js';
+import {archiveRepoThreads, readPluginWatchMode} from './plugin-folder-hooks.js';
+import {
+    callPluginServer,
+    canUsePlugin,
+    readPluginStartupStatuses,
+    startPluginServers,
+} from './plugin-servers.js';
 import {
     readActivePluginCode,
     readPlugins,
@@ -183,9 +203,10 @@ import {
     savePluginDecision,
 } from './plugins.js';
 import {getLiveFolderSessionIds, invalidatePaneStatuses} from './pty.js';
-import {launcherOriginEnvVar} from './release-build.js';
+import {launcherOriginEnvVar, markReleaseRunning} from './release-build.js';
 import {guardRequests} from './request-guards.js';
 import {runAsUser} from './request-user.js';
+import {serveSandboxedFiles} from './sandboxed-files.js';
 import {serveFrontend} from './serve-frontend.js';
 import {
     createFolderSession,
@@ -225,6 +246,7 @@ await createPrivateUserDataDir();
 await mkdir(userTempDir, {
     recursive: true,
 });
+await markReleaseRunning();
 
 /**
  * Mirror stdout/stderr to `serverLogPath` so the assistant can tail the backend output instead of
@@ -336,7 +358,7 @@ await migrateReviewFolders({
 });
 /** Before anything saves the app state, which drops the repo activity this migrates. */
 await loadFolderActivity();
-await migrateBuildPluginId();
+await migratePluginIds();
 await updateAppState(migrateOnboardingState);
 void pruneFolderStates();
 
@@ -362,6 +384,7 @@ if (startupAdmin) {
 await startPluginServers(({message, audience}) => {
     pluginEventSockets.forEach((user, socket) => {
         if (
+            canUsePlugin(message.pluginId, user) &&
             isInAudience({
                 audience,
                 user,
@@ -610,6 +633,19 @@ const createUserImplementation = implementor.implementEndpoint(createUserEndpoin
 });
 
 const updateUserImplementation = implementor.implementEndpoint(updateUserEndpoint, {
+    async [HttpMethod.Patch]({requestData}) {
+        return await answerUserInputErrors(async () => {
+            const user = await (await getUserStore()).setFolderAccess(requestData);
+            closeUserSockets(user.id);
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        user,
+                    },
+                },
+            };
+        });
+    },
     async [HttpMethod.Post]({requestData}) {
         return await answerUserInputErrors(async () => {
             const user = await (await getUserStore()).updateUser(requestData);
@@ -668,11 +704,43 @@ const deleteUserImplementation = implementor.implementEndpoint(deleteUserEndpoin
     },
 });
 
+function visibleSettings(settings: Readonly<Settings>, user: Readonly<PublicUser>) {
+    const access = getMemberAccess(user);
+    if (!access) {
+        return settings;
+    }
+    function isShared(folder: string) {
+        return canAccessFolder({
+            access,
+            repoPath: findFolderRepoPath(folder) || folder,
+        });
+    }
+    function isSharedEntry({folder}: Readonly<{folder: string}>) {
+        return isShared(folder);
+    }
+    return {
+        ...settings,
+        folderPostWorktreeCmds: settings.folderPostWorktreeCmds.filter(isSharedEntry),
+        folderReviewSkills: settings.folderReviewSkills.filter(isSharedEntry),
+        folderNotifications: settings.folderNotifications?.filter(isSharedEntry),
+        sidebarFolderOrder: settings.sidebarFolderOrder?.filter(isShared),
+        sidebarFolderGroups: settings.sidebarFolderGroups
+            ?.map((group) => {
+                return {
+                    ...group,
+                    folders: group.folders.filter(isShared),
+                };
+            })
+            .filter((group) => group.folders.length),
+    };
+}
+
 const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
     async [HttpMethod.Get]({context}) {
+        const user = requireUser(context);
         return {
             [HttpStatus.Ok]: {
-                responseData: await loadUserSettings(requireUser(context).id),
+                responseData: visibleSettings(await loadUserSettings(user.id), user),
             },
         };
     },
@@ -700,7 +768,7 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
         await refreshFolderInfoNow();
         return {
             [HttpStatus.Ok]: {
-                responseData: settings,
+                responseData: visibleSettings(settings, requireUser(context)),
             },
         };
     },
@@ -711,13 +779,17 @@ const folderSettingsImplementation = implementor.implementEndpoint(folderSetting
         const folder = normalizePath(requestData.folder);
         const [
             files,
-            trustedFolders,
+            {folders: trustedFolders, refusedFolders},
         ] = await Promise.all([
             readFolderSettingsFiles({
                 folder,
             }),
-            readTrustedFolders(),
+            readFolderTrustLists(),
         ]);
+        const trustedFolder = await findFolderTrust({
+            folder,
+            trustedFolders,
+        });
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -730,10 +802,13 @@ const folderSettingsImplementation = implementor.implementEndpoint(folderSetting
                             problem: file.problem,
                         };
                     }),
-                    trustedFolder: findTrustingFolder({
+                    trustedFolder,
+                    refusedFolder: findFolderRefusal({
                         folder,
-                        trustedFolders,
+                        trustedFolder,
+                        refusedFolders,
                     }),
+                    reviewPullRequest: parseReviewFolder(folder),
                 },
             },
         };
@@ -758,9 +833,25 @@ const folderSettingsApprovalImplementation = implementor.implementEndpoint(
     },
 );
 
+const saveDecision: Readonly<Record<FolderTrustDecision, (folder: string) => Promise<void>>> = {
+    async [FolderTrustDecision.Trust](folder) {
+        await saveFolderTrust({
+            folder,
+            isTrusted: true,
+        });
+    },
+    [FolderTrustDecision.Refuse]: refuseFolderTrust,
+    async [FolderTrustDecision.Forget](folder) {
+        await saveFolderTrust({
+            folder,
+            isTrusted: false,
+        });
+    },
+};
+
 const folderTrustImplementation = implementor.implementEndpoint(folderTrustEndpoint, {
     async [HttpMethod.Put]({requestData}) {
-        await saveFolderTrust(requestData);
+        await saveDecision[requestData.decision](requestData.folder);
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -996,9 +1087,32 @@ const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
 
 const uiLayoutImplementation = implementor.implementEndpoint(uiLayoutEndpoint, {
     async [HttpMethod.Get]({context}) {
+        const user = requireUser(context);
+        const layout = await loadUiLayout(user.id);
+        const access = getMemberAccess(user);
+        function visibleTabs<Value>(tabs: Readonly<Record<string, Value>>) {
+            return typedObjectFromEntries(
+                getObjectTypedEntries(tabs).filter(([key]) => {
+                    const {folder} = parsePaneGroupKey(key);
+                    return (
+                        !folder ||
+                        canAccessFolder({
+                            access,
+                            repoPath: findFolderRepoPath(folder) || folder,
+                        })
+                    );
+                }),
+            );
+        }
         return {
             [HttpStatus.Ok]: {
-                responseData: await loadUiLayout(requireUser(context).id),
+                responseData: access
+                    ? {
+                          ...layout,
+                          tabLayouts: visibleTabs(layout.tabLayouts),
+                          tabSelections: visibleTabs(layout.tabSelections),
+                      }
+                    : layout,
             },
         };
     },
@@ -1054,36 +1168,68 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
             {repos},
             pluginsRevision,
             frontendBuildId,
-            trustedFolders,
+            {folders: trustedFolders, refusedFolders},
         ] = await Promise.all([
             runAsUser(context.user, getCachedFolders).then(readFoldersWithSettingsApproval),
             readSettingsRevisions(context.user?.id),
             loadAppStateSnapshot(),
             readPluginsRevision(),
             readFrontendBuildId(),
-            readTrustedFolders(),
+            readFolderTrustLists(),
         ]);
+        const access = getMemberAccess(context.user);
+        let reviewFileRead: ReturnType<typeof readManualReviewFileSnapshot> | undefined;
+        let reviewSourcesRead: ReturnType<typeof readTrustedReviewSources> | undefined;
+        function readReviewFile() {
+            reviewFileRead ||= readManualReviewFileSnapshot(manualReviewStatePath);
+            return reviewFileRead;
+        }
+        function readReviewSources() {
+            reviewSourcesRead ||= readTrustedReviewSources();
+            return reviewSourcesRead;
+        }
         return {
             [HttpStatus.Ok]: {
                 responseData: {
-                    folders: folders.map((folder, index) => {
-                        return {
-                            ...folder,
-                            watchMode: readPluginWatchMode(folder.path) ?? folder.watchMode,
-                            hasUnapprovedSettings: unapprovedSettingsByIndex[index],
-                            trustedFolder: findTrustingFolder({
+                    user: requireUser(context),
+                    folders: await Promise.all(
+                        folders.map(async (folder, index) => {
+                            const trustedFolder = await findFolderTrust({
                                 folder: folder.path,
                                 trustedFolders,
-                            }),
-                        };
-                    }),
+                                readReviewFile,
+                                readReviewSources,
+                            });
+                            return {
+                                ...folder,
+                                watchMode: readPluginWatchMode(folder.path) || folder.watchMode,
+                                hasUnapprovedSettings: unapprovedSettingsByIndex[index],
+                                trustedFolder,
+                                refusedFolder: refusedFolders.length
+                                    ? findFolderRefusal({
+                                          folder: folder.path,
+                                          trustedFolder,
+                                          refusedFolders,
+                                      })
+                                    : undefined,
+                            };
+                        }),
+                    ),
                     ...settingsRevisions,
                     repos: addRepoActivity({
-                        repos,
+                        repos: access
+                            ? repos.filter(({path}) => {
+                                  return canAccessFolder({
+                                      access,
+                                      repoPath: path,
+                                  });
+                              })
+                            : repos,
                         user: context.user,
                     }),
                     uiLayoutRevision: readUiLayoutRevision(),
                     pluginsRevision,
+                    startingPlugins: readPluginStartupStatuses(),
                     frontendBuildId,
                 },
             },
@@ -1190,6 +1336,20 @@ const startAtLoginImplementation = implementor.implementEndpoint(startAtLoginEnd
 const sessionListImplementation = implementor.implementEndpoint(sessionListEndpoint, {
     async [HttpMethod.Post]({requestData, context}) {
         const folder = normalizePath(requestData.folder);
+        if (
+            !canAccessPane({
+                access: getMemberAccess(context.user),
+                paneId: PaneKind.Shell,
+            })
+        ) {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: {
+                        [PaneKind.Shell]: [],
+                    },
+                },
+            };
+        }
         return {
             [HttpStatus.Ok]: {
                 responseData: await runAsUser(context.user, async () => {
@@ -1316,7 +1476,7 @@ const restartPaneImplementation = implementor.implementEndpoint(restartPaneEndpo
                 sessionId: await resolveSessionId({
                     folder,
                     kind: requestData.kind,
-                    sessionId: requestData.sessionId ?? undefined,
+                    sessionId: requestData.sessionId || undefined,
                     requireRequestedSession: true,
                 }),
             });
@@ -1511,10 +1671,12 @@ const hideRepoImplementation = implementor.implementEndpoint(hideRepoEndpoint, {
     async [HttpMethod.Post]({requestData, context}) {
         const repoPath = await findOwningRepo(requestData.folder);
         if (repoPath) {
+            const user = requireUser(context);
+            await runAsUser(user, archiveRepoThreads, repoPath);
             recordActivity({
                 kind: ActivityKind.Hidden,
                 path: repoPath,
-                user: context.user,
+                user,
             });
         }
         return {
@@ -1719,6 +1881,8 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         requestHeaders,
         endpointDefinition,
         webSocketDefinition,
+        requestData,
+        searchParams,
         request,
         response,
     }) {
@@ -1751,6 +1915,11 @@ const implementation = implementApi<HostContext>()(agentStormService, {
             !isRouteAllowed({
                 access,
                 user: session?.user,
+            }) ||
+            !isRequestAllowed({
+                user: session?.user,
+                data: webSocketDefinition ? searchParams : requestData,
+                findFolderRepoPath,
             })
         ) {
             return {
@@ -1871,6 +2040,7 @@ await attachApi(server, implementation, {
     externalOrigin: launcherOrigin || `https://localhost:${port}`,
 });
 await serveFrontend(server);
+serveSandboxedFiles(server);
 /**
  * Bind to `0.0.0.0` so the app is reachable over LAN, from a phone or another laptop. The login
  * check in `createHostContext` is what actually keeps a LAN attacker out — the bind alone is just a

@@ -7,6 +7,8 @@ import {ComposerCommandKind, ComposerCommandSource} from '../../build-api.js';
 import {
     classifyClaudeCommands,
     dispatchClaudeSkillMentions,
+    findHiddenRepoSkills,
+    pointToHiddenRepoSkills,
     readClaudeCommandOrigins,
 } from './claude-commands.js';
 
@@ -103,6 +105,7 @@ describe(classifyClaudeCommands.name, () => {
         repoSkills: [
             'shared',
             'deploy',
+            'shared',
         ],
         repoCommands: [],
         personalSkills: [
@@ -119,7 +122,7 @@ describe(classifyClaudeCommands.name, () => {
         ],
     };
 
-    it("prefers personal over repo and finds built-in, hidden synced, and Agent Storm's own skills", () => {
+    it("prefers personal over repo, adds the hidden repo copy, and finds built-in, hidden synced, and Agent Storm's own skills", () => {
         assert.deepEquals(
             classifyClaudeCommands({
                 commands: [
@@ -137,7 +140,7 @@ describe(classifyClaudeCommands.name, () => {
                     },
                     {
                         name: 'shared',
-                        description: '',
+                        description: 'Personal copy. (user)',
                         argumentHint: '',
                     },
                     {
@@ -157,9 +160,22 @@ describe(classifyClaudeCommands.name, () => {
                         builtin: true,
                     },
                 ],
-                skillNames: [
-                    'code-review',
-                    'shared',
+                skills: [
+                    {
+                        name: 'code-review',
+                        description: '',
+                        argumentHint: '',
+                    },
+                    {
+                        name: 'shared',
+                        description: 'Personal copy. (user)',
+                        argumentHint: '',
+                    },
+                    {
+                        name: 'shared',
+                        description: 'Repo copy. (project)',
+                        argumentHint: '<target>',
+                    },
                 ],
                 origins,
             }).map((command) => {
@@ -167,6 +183,7 @@ describe(classifyClaudeCommands.name, () => {
                     command.name,
                     command.kind,
                     command.source,
+                    command.argumentHint,
                 ];
             }),
             [
@@ -174,28 +191,114 @@ describe(classifyClaudeCommands.name, () => {
                     'compact',
                     ComposerCommandKind.Command,
                     ComposerCommandSource.BuiltIn,
+                    '',
                 ],
                 [
                     'code-review',
                     ComposerCommandKind.Skill,
                     ComposerCommandSource.BuiltIn,
+                    '',
                 ],
                 [
                     'shared',
                     ComposerCommandKind.Skill,
                     ComposerCommandSource.Personal,
+                    '',
                 ],
                 [
                     'anthropic-skills:deploy',
                     ComposerCommandKind.Skill,
                     ComposerCommandSource.Synced,
+                    '',
                 ],
                 [
                     'agent-storm:open-pr',
                     ComposerCommandKind.Skill,
                     ComposerCommandSource.AgentStorm,
+                    '',
+                ],
+                [
+                    'repo:shared',
+                    ComposerCommandKind.Skill,
+                    ComposerCommandSource.Repo,
+                    '<target>',
                 ],
             ],
+        );
+    });
+});
+
+describe(findHiddenRepoSkills.name, () => {
+    it('finds the nearest repo copy of each skill a personal one hides', async () => {
+        const home = await mkdtemp(join(tmpdir(), 'claude-hidden-skills-'));
+        try {
+            await writeFiles(home, [
+                '.claude/skills/review/SKILL.md',
+                'repo/.claude/skills/review/SKILL.md',
+                'repo/.claude/skills/deploy/SKILL.md',
+                'repo/package/.claude/skills/review/SKILL.md',
+            ]);
+
+            assert.deepEquals(
+                await findHiddenRepoSkills({
+                    cwd: join(home, 'repo', 'package'),
+                    configDir: join(home, '.claude'),
+                    home,
+                }),
+                [
+                    {
+                        name: 'review',
+                        path: join(
+                            home,
+                            'repo',
+                            'package',
+                            '.claude',
+                            'skills',
+                            'review',
+                            'SKILL.md',
+                        ),
+                    },
+                ],
+            );
+        } finally {
+            await rm(home, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
+
+describe(pointToHiddenRepoSkills.name, () => {
+    const hiddenRepoSkills = [
+        {
+            name: 'review',
+            path: '/repo/.claude/skills/review/SKILL.md',
+        },
+    ];
+
+    it('points an opening mention and a later one at the skill file', () => {
+        const context = 'Earlier messages.\n\n';
+        assert.strictEquals(
+            pointToHiddenRepoSkills({
+                text: `${context}/repo:review the diff, like $repo:review did`,
+                hiddenRepoSkills,
+                mentionsFrom: context.length,
+            }),
+            `${context}Use the repo's \`review\` skill: read \`/repo/.claude/skills/review/SKILL.md\` and follow it. the diff, like the repo's \`review\` skill (\`/repo/.claude/skills/review/SKILL.md\`) did`,
+        );
+    });
+
+    it('leaves earlier context and unknown names alone', () => {
+        const context = 'Ran $repo:review. ';
+        const text = `${context}then $repo:deploy`;
+        assert.strictEquals(
+            pointToHiddenRepoSkills({
+                text,
+                hiddenRepoSkills,
+                mentionsFrom: context.length,
+            }),
+            text,
         );
     });
 });

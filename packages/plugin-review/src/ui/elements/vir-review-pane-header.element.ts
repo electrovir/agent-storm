@@ -2,7 +2,7 @@
 
 import {type PullRequestBranch, type ReviewQueuePr} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {wait} from '@augment-vir/common';
+import {wait, type SelectFrom} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
 import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {
@@ -32,9 +32,12 @@ export const VirReviewPaneHeader = defineAppElement<{
     author: ReviewQueuePr['author'];
     authorAvatarUrl: ReviewQueuePr['authorAvatarUrl'];
     pullRequest: Readonly<
-        Pick<ReviewQueuePr, 'title' | 'titleHtml' | 'url' | 'branchName' | 'baseBranchName'>
+        SelectFrom<
+            ReviewQueuePr,
+            {title: true; titleHtml: true; url: true; branchName: true; baseBranchName: true}
+        >
     >;
-    repo: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName'>>;
+    repo: Readonly<SelectFrom<ReviewQueuePr, {owner: true; repoName: true}>>;
     isRefreshing: boolean;
 }>()({
     tagName: 'vir-review-pane-header',

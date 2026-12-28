@@ -15,6 +15,7 @@ import {
     PromiseQueue,
     typedObjectFromEntries,
     wrapInTry,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {readFileIfExists} from '@augment-vir/node';
 import {normalizePath, writeFileAtomically} from 'agent-storm-util';
@@ -112,10 +113,11 @@ function parseTimestamps(value: unknown): Timestamps {
 }
 
 function parseActivity(value: unknown): Activity {
+    if (!checkValidShape(value, unknownObjectShape)) {
+        return createEmptyActivity();
+    }
     return mapEnumToObject(ActivityKind, (kind) => {
-        return parseTimestamps(
-            checkValidShape(value, unknownObjectShape) ? value[kind] : undefined,
-        );
+        return parseTimestamps(value[kind]);
     });
 }
 
@@ -276,26 +278,25 @@ function listVisibleActivity(user: Readonly<PublicUser> | undefined) {
             ];
         });
     }
-    return filterMap(
-        [
-            undefined,
-            '',
-            user.id,
-        ],
-        (ownerUserId) => {
-            if (
-                (ownerUserId != undefined && !Object.hasOwn(store.byUser, ownerUserId)) ||
-                !isOwnedByUser({
-                    ownerUserId,
-                    user,
-                })
-            ) {
-                return undefined;
-            }
-            return ownerUserId == undefined ? store.unowned : store.byUser[ownerUserId];
-        },
-        check.isDefined,
-    );
+    /** Runs for every poll's activity lookup, so it pushes instead of spreading temporary arrays. */
+    const visibleActivity: Activity[] = [];
+    if (
+        isOwnedByUser({
+            ownerUserId: undefined,
+            user,
+        })
+    ) {
+        visibleActivity.push(store.unowned);
+        const legacyUnowned = Object.hasOwn(store.byUser, '') && store.byUser[''];
+        if (legacyUnowned) {
+            visibleActivity.push(legacyUnowned);
+        }
+    }
+    const owned = user.id && Object.hasOwn(store.byUser, user.id) && store.byUser[user.id];
+    if (owned) {
+        visibleActivity.push(owned);
+    }
+    return visibleActivity;
 }
 
 /**
@@ -314,7 +315,7 @@ export function recordActivity({
     const activity = user
         ? storeState.store.byUser[user.id] || createEmptyActivity()
         : storeState.store.unowned;
-    const normalizedPath = normalizePath(path);
+    const normalizedPath = Object.hasOwn(activity[kind], path) ? path : normalizePath(path);
     const recordedAt = Date.now();
     if (activity[kind][normalizedPath] !== recordedAt) {
         const updated: Activity = {
@@ -347,13 +348,27 @@ function createActivityTimestampLookup(
     if (check.isLengthExactly(visibleActivity, 1)) {
         const timestamps = visibleActivity[0][kind];
         return (normalizedPath: string) => Math.max(0, timestamps[normalizedPath] || 0);
+    } else if (check.isLengthExactly(visibleActivity, 2)) {
+        const firstTimestamps = visibleActivity[0][kind];
+        const secondTimestamps = visibleActivity[1][kind];
+        return (normalizedPath: string) => {
+            return Math.max(
+                0,
+                firstTimestamps[normalizedPath] || 0,
+                secondTimestamps[normalizedPath] || 0,
+            );
+        };
+    } else {
+        const timestampTables = visibleActivity.map((activity) => activity[kind]);
+        /** Called per folder on each poll, so no `reduce` callback is allocated per call. */
+        return (normalizedPath: string) => {
+            let latest = 0;
+            for (const timestamps of timestampTables) {
+                latest = Math.max(latest, timestamps[normalizedPath] || 0);
+            }
+            return latest;
+        };
     }
-    const timestampTables = visibleActivity.map((activity) => activity[kind]);
-    return (normalizedPath: string) => {
-        return timestampTables.reduce((latest, timestamps) => {
-            return Math.max(latest, timestamps[normalizedPath] || 0);
-        }, 0);
-    };
 }
 
 export function getActivityLookup({
@@ -365,7 +380,7 @@ export function getActivityLookup({
     user: Readonly<PublicUser> | undefined;
     kind: ActivityKind;
     fallbackKind?: ActivityKind | undefined;
-    normalizedPaths?: Pick<ReadonlySet<string>, 'has'> | undefined;
+    normalizedPaths?: SelectFrom<ReadonlySet<string>, {has: true}> | undefined;
 }>) {
     const visibleActivity = listVisibleActivity(user);
     if (!visibleActivity.length) {
@@ -428,21 +443,10 @@ export function forgetActivity({
     persistStore();
 }
 
-type SavedRepoPath = Readonly<Pick<SavedRepo, 'path'>>;
+type SavedRepoPath = Readonly<SelectFrom<SavedRepo, {path: true}>>;
 
 const canonicalActivityPaths = new WeakMap<SavedRepoPath, string>();
-
-function readRepoActivityPath(repo: SavedRepoPath) {
-    if (canonicalActivityPaths.get(repo) === repo.path) {
-        return repo.path;
-    }
-    const resolved = normalizePath(repo.path);
-    /** Relative paths and home aliases can resolve differently if the process environment changes. */
-    if (resolved === repo.path) {
-        canonicalActivityPaths.set(repo, repo.path);
-    }
-    return resolved;
-}
+const repoActivityRows = new WeakMap<SavedRepoPath, Readonly<SavedRepo>>();
 
 /** The saved repos, each with when `user` last opened it or one of its worktrees, and hid it. */
 export function addRepoActivity({
@@ -451,29 +455,46 @@ export function addRepoActivity({
 }: Readonly<{
     repos: ReadonlyArray<SavedRepoPath>;
     user: Readonly<PublicUser> | undefined;
-}>): SavedRepo[] {
-    const visibleActivity = listVisibleActivity(user);
-    if (!visibleActivity.length) {
-        return repos.map(({path}) => {
-            return {
-                path,
-                lastInteractedAtMs: undefined,
-                hiddenAtMs: undefined,
-            };
-        });
+}>) {
+    if (!repos.length) {
+        return [];
     }
-    const readInteractionTimestamp = createActivityTimestampLookup(
-        visibleActivity,
-        ActivityKind.Repo,
-    );
-    const readHiddenTimestamp = createActivityTimestampLookup(visibleActivity, ActivityKind.Hidden);
+    const visibleActivity = listVisibleActivity(user);
+    const readInteractionTimestamp = visibleActivity.length
+        ? createActivityTimestampLookup(visibleActivity, ActivityKind.Repo)
+        : undefined;
+    const readHiddenTimestamp = visibleActivity.length
+        ? createActivityTimestampLookup(visibleActivity, ActivityKind.Hidden)
+        : undefined;
     return repos.map((repo) => {
-        const activityPath = readRepoActivityPath(repo);
-        return {
-            path: repo.path,
-            lastInteractedAtMs: readInteractionTimestamp(activityPath) || undefined,
-            hiddenAtMs: readHiddenTimestamp(activityPath) || undefined,
-        };
+        const path = repo.path;
+        const shouldNormalize =
+            !!readInteractionTimestamp && canonicalActivityPaths.get(repo) !== path;
+        const activityPath = shouldNormalize ? normalizePath(path) : path;
+        /**
+         * Relative paths and home aliases can resolve differently if the process environment
+         * changes.
+         */
+        if (shouldNormalize && activityPath === path) {
+            canonicalActivityPaths.set(repo, path);
+        }
+        const lastInteractedAtMs = readInteractionTimestamp?.(activityPath) || undefined;
+        const hiddenAtMs = readHiddenTimestamp?.(activityPath) || undefined;
+        const previous = repoActivityRows.get(repo);
+        if (
+            previous?.path === path &&
+            previous.lastInteractedAtMs === lastInteractedAtMs &&
+            previous.hiddenAtMs === hiddenAtMs
+        ) {
+            return previous;
+        }
+        const row = Object.freeze({
+            path,
+            lastInteractedAtMs,
+            hiddenAtMs,
+        });
+        repoActivityRows.set(repo, row);
+        return row;
     });
 }
 

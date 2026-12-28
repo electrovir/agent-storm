@@ -4,7 +4,7 @@ import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {createServer, type Server} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {McpServerState} from '../build-api.js';
+import {McpServerState, type McpServer} from '../build-api.js';
 import {startMcpHub, type McpHub} from './mcp-hub.js';
 
 async function listenOnFreePort(server: Server) {
@@ -138,6 +138,74 @@ async function postThroughProxy(proxyUrl: string) {
 }
 
 describe(startMcpHub.name, () => {
+    it('keeps duplicate provider rows and appends only unreported hub servers', async () => {
+        const dataDir = await mkdtemp(join(tmpdir(), 'mcp-hub-list-test-'));
+        const server = {
+            serverUrl: 'https://example.invalid/mcp',
+            authorizationEndpoint: 'https://example.invalid/authorize',
+            tokenEndpoint: 'https://example.invalid/token',
+            clientId: 'fixture',
+            redirectUri: 'http://localhost:1/callback',
+            scope: '',
+            login: {
+                accessToken: 'fixture-access',
+            },
+        };
+        try {
+            await writeFile(
+                join(dataDir, 'mcp-hub.json'),
+                JSON.stringify({
+                    unreported: server,
+                    shared: server,
+                }),
+            );
+            const hub = await startMcpHub({
+                dataDir,
+            });
+            const shared = {
+                name: 'shared',
+                state: McpServerState.Connected,
+                error: '',
+                scope: 'user',
+                toolCount: 2,
+                isSignInSupported: false,
+                isRemovable: false,
+            } satisfies McpServer;
+            const control = hub.wrapMcpControl({
+                ...hub.wrapMcpControl(undefined),
+                listServers() {
+                    return Promise.resolve([
+                        shared,
+                        {
+                            ...shared,
+                            name: 'provider-only',
+                        },
+                        {
+                            ...shared,
+                            toolCount: 3,
+                        },
+                    ]);
+                },
+            });
+            assert.deepEquals(
+                (await control.listServers()).map(({name, scope, toolCount}) => {
+                    return `${name} / ${scope} / ${toolCount}`;
+                }),
+                [
+                    'shared / Agent Storm / 2',
+                    'provider-only / user / 2',
+                    'shared / Agent Storm / 3',
+                    'unreported / Agent Storm / 0',
+                ],
+            );
+        } finally {
+            await rm(dataDir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
     it("sends a request on with the server's login", async () => {
         await withHub(
             {

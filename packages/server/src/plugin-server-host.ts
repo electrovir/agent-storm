@@ -1,3 +1,4 @@
+import {canAccessFolder, getMemberAccess, isInAudience, type PublicUser} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {wait} from '@augment-vir/common';
 import {
@@ -18,7 +19,7 @@ import {
     listHostedProcessIds,
 } from './daemon/daemon-client.js';
 import {monorepoRoot} from './file-paths.js';
-import {ActivityKind, forgetActivity} from './folder-activity.js';
+import {ActivityKind, forgetActivity, getActivityLookup} from './folder-activity.js';
 import {
     findFolderRepoPath,
     findParentRepoPath,
@@ -56,6 +57,7 @@ import {isFolderBusyInPlugins, setPluginWatchMode} from './plugin-folder-hooks.j
 import {getLivePaneSessionIds, getPaneSessionStatusLookup} from './pty.js';
 import {releaseBuild} from './release-build.js';
 import {findRequestUser, runAsUser} from './request-user.js';
+import {serveSandboxedPage} from './sandboxed-files.js';
 import {
     createFolderSession,
     findFolderSession,
@@ -64,10 +66,20 @@ import {
     renameFolderSession,
     scopeFolderSessions,
 } from './sessions.js';
+import {runSettingsFileInWorker} from './settings-file.js';
 import {loadRequestUserSettings, loadSettings} from './settings.js';
 import {deleteFolderState, moveFolderState} from './ui-layout.js';
 import {listenToUserInput, readLastUserInputAt} from './user-input.js';
 import {getUserStore} from './users-database.js';
+
+async function canCreateWorktree(folder: string) {
+    const normalizedFolder = normalizePath(folder);
+    return (
+        !!findParentRepoPath(normalizedFolder) ||
+        (await isWorktreeRoot(normalizedFolder)) ||
+        (await loadSettings()).allowPlainCheckoutWorktrees
+    );
+}
 
 /** What every plugin's server part reaches the app's own state through. */
 export const pluginServerHost: PluginServerHost = {
@@ -76,8 +88,48 @@ export const pluginServerHost: PluginServerHost = {
     },
     loadSettings: loadRequestUserSettings,
     loadFolderSettings,
+    readConfigFileFresh: runSettingsFileInWorker,
     listFolders: getCachedFolders,
-    listFolderPrStatuses,
+    async unhideThreadRepos(threads) {
+        const isHidden = getActivityLookup({
+            kind: ActivityKind.Hidden,
+            user: undefined,
+        });
+        const hidden = threads.filter(({repoPath}) => repoPath && isHidden(repoPath));
+        if (!hidden.length) {
+            return;
+        }
+        const users = await (await getUserStore()).listActiveUsers();
+        users.forEach((user) => {
+            hidden.forEach((audience) => {
+                if (
+                    audience.repoPath &&
+                    isInAudience({
+                        user,
+                        audience,
+                    })
+                ) {
+                    forgetActivity({
+                        kind: ActivityKind.Hidden,
+                        path: audience.repoPath,
+                        user,
+                    });
+                }
+            });
+        });
+    },
+    listFolderPrStatuses() {
+        const access = getMemberAccess(findRequestUser());
+        const rows = listFolderPrStatuses();
+        return access
+            ? rows.filter(({path}) => {
+                  return canAccessFolder({
+                      access,
+                      repoPath: findFolderRepoPath(path) || path,
+                  });
+              })
+            : rows;
+    },
     findFolderRepoPath,
     resolveCheckoutPath,
     listenToNewFolderPrs,
@@ -122,6 +174,11 @@ export const pluginServerHost: PluginServerHost = {
     readLastUserInputAt,
     listenToUserInput,
     findRequestUser,
+    async readAiPrompt(ownerUserId) {
+        return await (
+            await getUserStore()
+        ).readAiPrompt(ownerUserId satisfies string as PublicUser['id']);
+    },
     async runAsOwner(ownerUserId, callback) {
         const userStore = await getUserStore();
         const owner = await userStore.findOwner(ownerUserId);
@@ -131,18 +188,20 @@ export const pluginServerHost: PluginServerHost = {
         return await runAsUser(owner, callback);
     },
     listenToFirstAdmin,
+    serveSandboxedPage,
+    canCreateWorktree,
     async createWorktree({folder, name, scope}) {
         const normalizedFolder = normalizePath(folder);
         /** Checking out the new worktree runs the repo's hooks and filters. */
         await assertFolderTrusted(normalizedFolder);
+        const parentRepoPath = findParentRepoPath(normalizedFolder);
         const isRoot = await isWorktreeRoot(normalizedFolder);
-        const worktreeRootPath = isRoot ? normalizedFolder : findParentRepoPath(normalizedFolder);
-        if (!worktreeRootPath && !(await loadSettings()).allowPlainCheckoutWorktrees) {
+        if (!parentRepoPath && !isRoot && !(await loadSettings()).allowPlainCheckoutWorktrees) {
             throw new Error(
                 `${normalizedFolder} isn't a worktree root or one of its worktrees, and the "Allow worktrees of plain checkouts" setting is off. Work in it directly.`,
             );
         }
-        const repoPath = worktreeRootPath || dirname(normalizedFolder);
+        const repoPath = (isRoot ? normalizedFolder : parentRepoPath) || dirname(normalizedFolder);
         const {worktreePath} = await addWorktree({
             repoPath,
             name,

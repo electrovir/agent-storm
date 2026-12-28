@@ -41,23 +41,18 @@ export function buildFileTreeRows({
     expandedPaths: ReadonlyArray<string>;
 }>) {
     const expandedPathSet = new Set(expandedPaths);
-    const listings = new Map(
-        tree.folders.map((listing) => {
-            return [
-                listing.path,
-                listing,
-            ] as const;
-        }),
-    );
-    const changes = new Map(
-        tree.changes.map(({path, change}) => {
-            return [
-                path,
-                change,
-            ] as const;
-        }),
-    );
-    const changedFolders = new Set(tree.changes.flatMap(({path}) => toAncestorPaths(path)));
+    const listings = new Map<string, Readonly<FolderListing>>();
+    tree.folders.forEach((listing) => {
+        listings.set(listing.path, listing);
+    });
+    const changes = new Map<string, GitFileChange>();
+    const changedFolders = new Set<string>();
+    tree.changes.forEach(({path, change}) => {
+        changes.set(path, change);
+        for (const ancestor of toAncestorPaths(path)) {
+            changedFolders.add(ancestor);
+        }
+    });
 
     const rows: FileTreeRow[] = [];
     function appendRows(listing: Readonly<FolderListing>, depth: number) {

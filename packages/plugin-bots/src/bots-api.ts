@@ -1,10 +1,17 @@
 import {botAiShape} from '@agent-storm/bot/src/bot-ai.js';
 import {botLimitsShape} from '@agent-storm/bot/src/bot-limits.js';
-import {environmentShape} from '@agent-storm/bot/src/protocol.js';
+import {botArgShape, environmentShape} from '@agent-storm/bot/src/protocol.js';
 import {botsPluginId, definePluginApi} from '@agent-storm/common';
 import {RuntimeMode} from '@agent-storm/plugin-build/src/build-api.js';
 import {anyDurationShape} from 'date-vir';
-import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
+import {
+    defineShape,
+    enumShape,
+    nullableShape,
+    optionalShape,
+    recordShape,
+    unionShape,
+} from 'object-shape-tester';
 
 export {botsPluginId} from '@agent-storm/common';
 
@@ -46,13 +53,21 @@ export enum BotRunStatus {
     Interrupted = 'interrupted',
 }
 
-/**
- * Whether the user has allowed Agent Storm to run a repo's config file, with Allow Bots in the
- * repo's folder menu in the Build sidebar.
- */
-export enum BotConfigApproval {
-    Approved = 'approved',
-    Unapproved = 'unapproved',
+/** What a repo's bot checkout update is doing, in the order it happens. */
+export enum BotUpdateStep {
+    /** Waits for a bot listing already in progress. */
+    Waiting = 'waiting',
+    Cloning = 'cloning',
+    Pulling = 'pulling',
+    RunningSetup = 'running-setup',
+    ListingBots = 'listing-bots',
+}
+
+export enum BotInstallAction {
+    Install = 'install',
+    Dismiss = 'dismiss',
+    Uninstall = 'uninstall',
+    Update = 'update',
 }
 
 /** What a bot is doing, as the Bots sidebar shows it. */
@@ -64,6 +79,8 @@ export enum BotState {
     Waiting = 'waiting',
     /** Its last run failed or was interrupted. */
     Failed = 'failed',
+    /** A required arg is unset, so the bot doesn't run. */
+    NeedsSetup = 'needsSetup',
 }
 
 export const botSettingsShape = defineShape({
@@ -84,6 +101,13 @@ export const botSettingsShape = defineShape({
     runtimeMode: enumShape(RuntimeMode),
     /** Each limit set here overrides the bot's own. */
     limits: nullableShape(botLimitsShape),
+    /** The values of the bot's args, by arg name, passed to it on every run. */
+    argValues: nullableShape(
+        recordShape({
+            keys: '',
+            values: unionShape('', 0, false),
+        }),
+    ),
 });
 
 export type BotSettings = typeof botSettingsShape.runtimeType;
@@ -129,6 +153,10 @@ export const botInfoShape = defineShape({
     defaultLimits: nullableShape(botLimitsShape),
     /** Why the bot's definition failed to load. The bot can't run until it's fixed. */
     loadError: nullableShape(''),
+    /** The bot's flag args, whose values `settings.argValues` holds. */
+    args: [
+        botArgShape,
+    ],
     settings: botSettingsShape,
     /** Set on the bot's command and its AI threads, over the folder's own variables. */
     env: environmentShape,
@@ -136,8 +164,10 @@ export const botInfoShape = defineShape({
     /** Epoch milliseconds. Unset while the bot is off or can't run. */
     nextRunAt: nullableShape(0),
     lastRun: nullableShape(botRunShape),
-    /** The Build thread the bot's AI works in, which its AI Chat tab shows. */
-    aiThreadId: nullableShape(''),
+    /** The bot's AI threads, most recently used first. */
+    aiThreadIds: [
+        '',
+    ],
 });
 
 export type BotInfo = typeof botInfoShape.runtimeType;
@@ -148,17 +178,21 @@ export const botRepoShape = defineShape({
     repoPath: '',
     name: '',
     configPath: '',
-    approval: enumShape(BotConfigApproval),
-    /**
-     * The bot names the config file lists, read without running it. Empty for a TS or JS config,
-     * whose bots only show in `bots` once approved.
-     */
-    configBotNames: [
-        '',
+    checkout: '',
+    isInstalled: false,
+    isAutoUpdateEnabled: false,
+    /** Set only while the repo's bot checkout is updating. */
+    updateStep: nullableShape(enumShape(BotUpdateStep)),
+    dismissed: [''],
+    pendingBots: [
+        {
+            name: '',
+            error: nullableShape(''),
+        },
     ],
+    needsInstall: false,
     /** Why the repo's bots couldn't be listed, such as `@agent-storm/bot` not being installed. */
     listError: nullableShape(''),
-    /** Empty until the config is approved. */
     bots: [
         botInfoShape,
     ],
@@ -202,21 +236,30 @@ export const botsApi = definePluginApi({
         /** The repo's config file as it is now. */
         readConfigFile: {
             requestShape: defineShape({
-                repoPath: '',
+                folder: '',
             }),
             responseShape: defineShape({
                 contents: '',
             }),
         },
-        setConfigApproval: {
+        changeInstallation: {
             isAdminOnly: true,
             requestShape: defineShape({
-                repoPath: '',
-                approval: enumShape(BotConfigApproval),
+                folder: '',
+                action: enumShape(BotInstallAction),
+                name: nullableShape(''),
             }),
             responseShape: defineShape({}),
         },
-        /** Looks for config files again and lists every approved repo's bots again. */
+        setAutoUpdate: {
+            isAdminOnly: true,
+            requestShape: defineShape({
+                folder: '',
+                isEnabled: false,
+            }),
+            responseShape: defineShape({}),
+        },
+        /** Looks for config files again and lists every installed repo's bots again. */
         refresh: {
             requestShape: defineShape({}),
             responseShape: defineShape({}),

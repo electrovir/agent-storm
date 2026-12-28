@@ -1,7 +1,37 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {ApprovalDecision} from '../../build-api.js';
-import {createAntigravityPermissionOutcome} from './antigravity-items.js';
+import {
+    createAntigravityPermissionOutcome,
+    describeAntigravityToolCall,
+} from './antigravity-items.js';
+
+describe(describeAntigravityToolCall.name, () => {
+    it('trims shared lines without dropping a repeated suffix added by the edit', () => {
+        assert.strictEquals(
+            describeAntigravityToolCall({
+                toolCallId: 'file-edits',
+                kind: 'edit',
+                status: 'completed',
+                content: [
+                    {
+                        type: 'diff',
+                        path: '/fixture/first.txt',
+                        oldText: 'header\nprevious\nfooter\n',
+                        newText: 'header\nupdated\nfooter\n',
+                    },
+                    {
+                        type: 'diff',
+                        path: '/fixture/second.txt',
+                        oldText: 'start\nend',
+                        newText: 'start\nend\nstart\nend',
+                    },
+                ],
+            }).text,
+            '-previous\n+updated\n+start\n+end',
+        );
+    });
+});
 
 const allOptions = [
     {

@@ -20,6 +20,7 @@ import {
 import {tmpdir} from 'node:os';
 import {basename, join} from 'node:path';
 import {promisify} from 'node:util';
+import {hasCompleteCommittedDiff} from '../util/diff-status.js';
 
 /**
  * Git writes need a trusted folder, and the data folder is read when `agent-storm-util` loads, so
@@ -1685,6 +1686,73 @@ describe(getDiffFileContents.name, () => {
 });
 
 describe(getPullRequestStatus.name, () => {
+    it('reuses a pinned diff with an empty blob and retries one with a missing blob', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            await exec('git', [
+                '-C',
+                folder,
+                'switch',
+                '--create',
+                'feature',
+            ]);
+            await writeFile(filePath, '');
+            await exec('git', [
+                '-C',
+                folder,
+                'commit',
+                '--all',
+                '-m',
+                'empty the file',
+            ]);
+
+            const status = await getPullRequestStatus({
+                folder,
+                baseBranch: 'main',
+            });
+            const [file] = status.pullRequest;
+            assert.isDefined(file);
+            const request = {
+                folder,
+                path: file.path,
+                side: GitDiffSide.PullRequest,
+                baseCommit: status.pullRequestBase,
+                headCommit: status.pullRequestHead,
+                allowLarge: false,
+            };
+            const missingRequest = {
+                ...request,
+                headCommit: '0'.repeat(40),
+            };
+            const [
+                empty,
+                missing,
+            ] = await Promise.all([
+                getDiffFileContents(request),
+                getDiffFileContents(missingRequest),
+            ]);
+            assert.deepEquals(
+                {
+                    emptyText: empty.newContent,
+                    missingText: missing.newContent,
+                    reuseEmpty: hasCompleteCommittedDiff(request, file, empty),
+                    reuseMissing: hasCompleteCommittedDiff(missingRequest, file, missing),
+                },
+                {
+                    emptyText: '',
+                    missingText: '',
+                    reuseEmpty: true,
+                    reuseMissing: false,
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('reads the listed PR diff even after the head changes', async () => {
         const {folder, filePath} = await createRepo();
         try {

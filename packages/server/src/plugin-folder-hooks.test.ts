@@ -4,6 +4,7 @@ import {describe, it} from '@augment-vir/test';
 import {afterEach} from 'node:test';
 import {
     applyPluginPrStatusOverrides,
+    archiveRepoThreads,
     isFolderBusyInPlugins,
     setPluginFolderHooks,
     setPluginWatchMode,
@@ -59,6 +60,22 @@ describe('plugin folder hooks', () => {
             },
         });
         assert.isTrue(await isFolderBusyInPlugins('/folder'));
+    });
+
+    it('prevents hiding when the thread archive fails or is unavailable', async () => {
+        await assert.throws(archiveRepoThreads(branch.folder));
+        setPluginFolderHooks({
+            pluginId: 'first-plugin',
+            hooks: {
+                archiveRepoThreads(repoPath) {
+                    assert.strictEquals(repoPath, branch.folder);
+                    throw new Error('Archive failed.');
+                },
+            },
+        });
+        await assert.throws(archiveRepoThreads(branch.folder), {
+            matchMessage: 'Archive failed.',
+        });
     });
 
     it('rejects when a busy hook throws', async () => {

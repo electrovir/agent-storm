@@ -1,6 +1,6 @@
 import {readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {join, resolve, sep} from 'node:path';
+import {isAbsolute, join, relative, resolve, sep} from 'node:path';
 
 /**
  * Same as `path.resolve`, but expands a leading `~` to the home directory the way a shell would.
@@ -15,6 +15,19 @@ export function normalizePath(path: string): string {
               ? join(homedir(), path.slice(2))
               : path;
     return resolve(expanded);
+}
+
+/**
+ * Whether `path` is `folder` or anything beneath it. Compares the paths as written: resolve
+ * symlinks first (with `realpath`) when a link could lead out of `folder`.
+ *
+ * @category Util
+ */
+export function isPathInside({folder, path}: Readonly<{folder: string; path: string}>) {
+    const relativePath = relative(folder, path);
+    return (
+        relativePath !== '..' && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath)
+    );
 }
 
 /**

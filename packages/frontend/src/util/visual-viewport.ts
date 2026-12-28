@@ -11,7 +11,7 @@ export function trackVisualViewportHeight(host: HTMLElement) {
      * some keyboard transitions. The Visual Viewport API is missing on older browsers; skipping the
      * wiring there is safe (the `100dvh` fallback still applies).
      */
-    const viewport = window.visualViewport ?? undefined;
+    const viewport = window.visualViewport || undefined;
     if (!viewport) {
         return () => {};
     }

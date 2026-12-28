@@ -1,3 +1,4 @@
+// cspell:word freelist randomblob
 import {assert} from '@augment-vir/assert';
 import {awaitedForEach, getObjectTypedEntries} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
@@ -5,7 +6,8 @@ import Database from 'better-sqlite3';
 import {mkdir, mkdtemp, readdir, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {applySqliteMigrations} from './migrate-sqlite.js';
+import {applySqliteMigrations, applySqliteMigrationsInWorker} from './migrate-sqlite.js';
+import {bundleSqliteWorker} from './sqlite-worker.mock.js';
 
 async function createMigrationsFixture(migrations: Readonly<Record<string, string>>) {
     const dir = await mkdtemp(join(tmpdir(), 'migrate-sqlite-'));
@@ -153,6 +155,37 @@ describe(applySqliteMigrations.name, () => {
         }
     });
 
+    it('shrinks the file after redefining a large table', async () => {
+        const fixture = await createMigrationsFixture({
+            '1_init': [
+                'CREATE TABLE "Item" ("id" INTEGER NOT NULL PRIMARY KEY, "data" BLOB NOT NULL);',
+                'WITH RECURSIVE "count"("id") AS (SELECT 1 UNION ALL SELECT "id" + 1 FROM "count" WHERE "id" < 500) INSERT INTO "Item" ("id", "data") SELECT "id", randomblob(4000) FROM "count";',
+            ].join('\n'),
+            '2_redefine': [
+                'CREATE TABLE "new_Item" ("id" INTEGER NOT NULL PRIMARY KEY, "data" BLOB NOT NULL, "label" TEXT);',
+                'INSERT INTO "new_Item" ("id", "data") SELECT "id", "data" FROM "Item";',
+                'DROP TABLE "Item";',
+                'ALTER TABLE "new_Item" RENAME TO "Item";',
+            ].join('\n'),
+        });
+        try {
+            await applySqliteMigrations(fixture);
+            assert.deepEquals(
+                readColumn({
+                    databasePath: fixture.databasePath,
+                    sql: 'PRAGMA freelist_count',
+                }),
+                [
+                    0,
+                ],
+            );
+        } finally {
+            await rm(fixture.dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
     it('rolls back a migration that deletes rows, after backing up the database', async () => {
         const fixture = await createMigrationsFixture({
             '1_init': [
@@ -226,6 +259,59 @@ describe(applySqliteMigrations.name, () => {
                 'test.db.before-4_c.bak',
                 'test.db.before-5_d.bak',
             ]);
+        } finally {
+            await rm(fixture.dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
+
+describe(applySqliteMigrationsInWorker.name, () => {
+    it('applies migrations in the worker, saying so before migrating an existing database', async () => {
+        const fixture = await createMigrationsFixture({
+            '1_init': 'CREATE TABLE "First" ("id" TEXT NOT NULL PRIMARY KEY);',
+        });
+        try {
+            new Database(fixture.databasePath).close();
+            const migrating = Promise.withResolvers<void>();
+            assert.deepEquals(
+                await applySqliteMigrationsInWorker({
+                    ...fixture,
+                    workerPath: await bundleSqliteWorker(fixture.dir),
+                    onMigrating: migrating.resolve,
+                }),
+                [
+                    '1_init',
+                ],
+            );
+            await migrating.promise;
+            assert.deepEquals(readTableNames(fixture.databasePath), [
+                'First',
+                '_applied_migrations',
+            ]);
+        } finally {
+            await rm(fixture.dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+    it("rejects with a failing migration's error", async () => {
+        const fixture = await createMigrationsFixture({
+            '1_broken': 'CREATE TABLE;',
+        });
+        try {
+            await assert.throws(
+                applySqliteMigrationsInWorker({
+                    ...fixture,
+                    workerPath: await bundleSqliteWorker(fixture.dir),
+                }),
+                {
+                    matchMessage: 'syntax error',
+                },
+            );
         } finally {
             await rm(fixture.dir, {
                 recursive: true,

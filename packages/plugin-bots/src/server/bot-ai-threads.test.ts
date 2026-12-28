@@ -1,6 +1,81 @@
+import {ThreadOrigin} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {findLaneThread, pruneAiThreads, splitRunEnv} from './bot-ai-threads.js';
+import {
+    findLaneThread,
+    pruneAiThreads,
+    resolveThreadLocation,
+    splitRunEnv,
+} from './bot-ai-threads.js';
+
+describe(resolveThreadLocation.name, () => {
+    const defaults = {
+        repoPath: '/bots',
+        origin: ThreadOrigin.User,
+        findFolderRepoPath(folder: string) {
+            return folder === '/target' || folder === '/target/feature' ? '/target' : undefined;
+        },
+        assertTrusted(folder: string) {
+            if (folder !== '/target') {
+                throw new Error('Untrusted folder.');
+            }
+            return Promise.resolve();
+        },
+    };
+
+    it('uses a listed folder as the sidebar and worktree base', async () => {
+        assert.deepEquals(
+            await resolveThreadLocation({
+                ...defaults,
+                workingDirectory: '/target',
+            }),
+            {
+                cwd: '/target',
+                workingDirectory: undefined,
+            },
+        );
+    });
+
+    it('checks the selected checkout even when its repo is listed', async () => {
+        await assert.throws(
+            resolveThreadLocation({
+                ...defaults,
+                workingDirectory: '/target/feature',
+            }),
+            {
+                matchMessage: 'Untrusted folder.',
+            },
+        );
+    });
+
+    it('keeps defaults, scratch directories and internal lanes under the bot repo', async () => {
+        await Promise.all(
+            [
+                {
+                    workingDirectory: undefined,
+                },
+                {
+                    workingDirectory: '/target/scratch',
+                },
+                {
+                    workingDirectory: '/target',
+                    origin: ThreadOrigin.Bot,
+                },
+            ].map(async (params) => {
+                assert.deepEquals(
+                    await resolveThreadLocation({
+                        ...defaults,
+                        ...params,
+                    }),
+                    {
+                        cwd: defaults.repoPath,
+                        workingDirectory: params.workingDirectory,
+                    },
+                );
+            }),
+        );
+    });
+});
 
 function createThread({
     threadId,

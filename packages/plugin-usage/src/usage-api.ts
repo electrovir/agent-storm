@@ -245,11 +245,6 @@ export type PlanLimitPoint = typeof planLimitPointShape.runtimeType;
 export const usageApi = definePluginApi({
     pluginId: usagePluginId,
     calls: {
-        /** Reads each provider's plan limits now. */
-        refreshPlanLimits: {
-            requestShape: defineShape({}),
-            responseShape: defineShape({}),
-        },
         /** Everything the Usage page shows. Leaves out the usage of the hidden auth methods. */
         readUsage: {
             requestShape: defineShape({

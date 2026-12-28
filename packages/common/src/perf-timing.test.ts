@@ -1,6 +1,34 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {listSlowestEntries} from './perf-timing.js';
+import {createLogTimestampFormatter, listSlowestEntries} from './perf-timing.js';
+
+describe(createLogTimestampFormatter.name, () => {
+    it('keeps UTC precision across second boundaries and backward clock changes', () => {
+        const format = createLogTimestampFormatter();
+        assert.deepEquals(
+            [
+                -1,
+                -10,
+                0,
+                4,
+                4,
+                999,
+                1000,
+                4,
+            ].map(format),
+            [
+                '1969-12-31T23:59:59.999Z',
+                '1969-12-31T23:59:59.990Z',
+                '1970-01-01T00:00:00.000Z',
+                '1970-01-01T00:00:00.004Z',
+                '1970-01-01T00:00:00.004Z',
+                '1970-01-01T00:00:00.999Z',
+                '1970-01-01T00:00:01.000Z',
+                '1970-01-01T00:00:00.004Z',
+            ],
+        );
+    });
+});
 
 describe(listSlowestEntries.name, () => {
     it('keeps the first entries when equal durations reach the cutoff', () => {

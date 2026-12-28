@@ -1,22 +1,42 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {createFullDate, toLocaleString, toTimestamp, utcTimezone} from 'date-vir';
-import {labelArchiveDay} from './archive-day-label.js';
+import {createArchiveDateFormatter} from './archive-day-label.js';
 
-const now = createFullDate('2026-11-30T15:00:00.000Z', utcTimezone);
+const formatArchiveDate = createArchiveDateFormatter(
+    createFullDate('2026-11-30T15:00:00.000Z', utcTimezone),
+);
 
 function labelAt(isoString: string) {
-    return labelArchiveDay({
-        archivedAt: toTimestamp(createFullDate(isoString, utcTimezone)),
-        now,
-    });
+    return formatArchiveDate(toTimestamp(createFullDate(isoString, utcTimezone))).dayLabel;
 }
 
-describe(labelArchiveDay.name, () => {
+describe(createArchiveDateFormatter.name, () => {
+    it('keeps the archived time and labels its day in the same timezone', () => {
+        const timezone = 'America/Denver';
+        const archivedAt = Date.parse('2026-11-30T06:15:00.000Z');
+        const {date, dayLabel} = createArchiveDateFormatter(
+            createFullDate('2026-11-30T08:00:00.000Z', timezone),
+        )(archivedAt);
+        assert.deepEquals(
+            {
+                archivedAt: toTimestamp(date),
+                timezone: date.timezone,
+                dayLabel,
+            },
+            {
+                archivedAt,
+                timezone,
+                dayLabel: 'Yesterday',
+            },
+        );
+    });
+
     it('splits recent times into the last hour, today, and yesterday', () => {
         assert.deepEquals(
             [
                 labelAt('2026-11-30T14:30:00.000Z'),
+                labelAt('2026-11-30T14:00:00.000Z'),
                 labelAt('2026-11-30T13:59:00.000Z'),
                 labelAt('2026-11-30T00:00:00.000Z'),
                 labelAt('2026-11-29T23:59:00.000Z'),
@@ -24,6 +44,7 @@ describe(labelArchiveDay.name, () => {
             ],
             [
                 'In the last hour',
+                'Today',
                 'Today',
                 'Today',
                 'Yesterday',

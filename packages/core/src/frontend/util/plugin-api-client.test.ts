@@ -105,9 +105,18 @@ describe(createPluginApiClient.name, () => {
                     }
                     return Promise.reject(new Error('Fixture listener rejected.'));
                 }),
-                pluginClient.listen('updated', (data) => {
+                pluginClient.listen('updated', async (data) => {
                     messages.push(`Second ${data}`);
+                    if (data === 'one') {
+                        await removeDuringDelivery();
+                    }
                 }),
+            );
+            const removeDuringDelivery = pluginClient.listen('updated', (data) => {
+                messages.push(`Removed ${data}`);
+            });
+            removers.push(
+                removeDuringDelivery,
                 pluginClient.listen('removed', () => {
                     messages.push('Other event');
                 }),
@@ -130,6 +139,7 @@ describe(createPluginApiClient.name, () => {
             assert.deepEquals(messages, [
                 'First one',
                 'Second one',
+                'Removed one',
                 'First two',
                 'Second two',
                 'Added two',

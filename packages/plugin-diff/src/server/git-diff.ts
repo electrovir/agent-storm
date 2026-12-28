@@ -16,6 +16,8 @@ import {
     extractExtension,
     filterMap,
     retry,
+    type MaybePromise,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
 import {
@@ -134,7 +136,7 @@ const gitFileChangesByStatusLetter: Readonly<Record<string, GitFileChange>> = {
  * describes a single tree comparison, so unlike the two-letter code there is nothing to collapse.
  */
 export function changeFromStatusLetter(letter: string): GitFileChange {
-    return gitFileChangesByStatusLetter[letter] ?? GitFileChange.Modified;
+    return gitFileChangesByStatusLetter[letter] || GitFileChange.Modified;
 }
 
 type StatusEntry = {
@@ -244,7 +246,7 @@ async function readChangedEntries({folder, side}: Readonly<{folder: string; side
 
 type NumstatCountsByPath = Map<
     GitDiffStatus['staged'][number]['path'],
-    Pick<GitDiffStatus['staged'][number], 'insertions' | 'deletions'>
+    SelectFrom<GitDiffStatus['staged'][number], {insertions: true; deletions: true}>
 >;
 
 /** Renames put the old and new paths after an empty path in the numstat record. */
@@ -382,7 +384,7 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
                 path: entry.path,
                 change: entry.stagedChange,
                 oldPath: entry.oldPath,
-                ...(stagedCounts?.get(entry.path) ?? noLineCounts),
+                ...(stagedCounts?.get(entry.path) || noLineCounts),
             });
         }
         if (entry.unstagedChange) {
@@ -390,7 +392,7 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
                 path: entry.path,
                 change: entry.unstagedChange,
                 oldPath: undefined,
-                ...(unstagedCounts?.get(entry.path) ?? noLineCounts),
+                ...(unstagedCounts?.get(entry.path) || noLineCounts),
             });
         }
     });
@@ -440,7 +442,7 @@ const pullRequestStatuses = new Map<
     Readonly<{
         headCommit: string;
         baseCommit: string;
-        comparison: ReturnType<typeof diffCommits>;
+        comparison: MaybePromise<Awaited<ReturnType<typeof diffCommits>>>;
     }>
 >();
 
@@ -495,7 +497,8 @@ export async function getPullRequestStatus({
     const key = `${folder}\0${baseBranch}`;
     const cached = pullRequestStatuses.get(key);
     if (cached?.headCommit === headCommit && cached.baseCommit === baseCommit) {
-        return (await cached.comparison).status;
+        return (check.isPromise(cached.comparison) ? await cached.comparison : cached.comparison)
+            .status;
     }
     const entry = {
         headCommit,
@@ -513,9 +516,14 @@ export async function getPullRequestStatus({
             pullRequestStatuses.delete(key);
         }
     }
-    void entry.comparison.then(({hasLineCounts}) => {
-        if (!hasLineCounts) {
+    void entry.comparison.then((comparison) => {
+        if (!comparison.hasLineCounts) {
             discardEntry();
+        } else if (pullRequestStatuses.get(key) === entry) {
+            pullRequestStatuses.set(key, {
+                ...entry,
+                comparison,
+            });
         }
     }, discardEntry);
     return (await entry.comparison).status;
@@ -760,9 +768,9 @@ const specsForSide: Readonly<
         GitDiffSide,
         (
             params: Readonly<
-                Pick<
+                SelectFrom<
                     PluginCallRequest<typeof diffApi, 'readFile'>,
-                    'path' | 'oldPath' | 'baseCommit' | 'headCommit'
+                    {path: true; oldPath: true; baseCommit: true; headCommit: true}
                 >
             >,
         ) => SidePaths
@@ -1045,6 +1053,13 @@ export async function getDiffFileContents(
             canShowAnyway: false,
         };
     }
+    const pinnedBlobPresence =
+        params.side === GitDiffSide.PullRequest && params.headCommit
+            ? {
+                  hasOldBlob: buffers.oldBuffer != undefined,
+                  hasNewBlob: buffers.newBuffer != undefined,
+              }
+            : {};
     const {oldBuffer = Buffer.alloc(0), newBuffer = Buffer.alloc(0)} = buffers;
     if (
         imageMimeType &&
@@ -1052,6 +1067,7 @@ export async function getDiffFileContents(
         newBuffer.byteLength <= maxDiffImageBytes
     ) {
         return {
+            ...pinnedBlobPresence,
             oldContent: '',
             newContent: '',
             isImage: true,
@@ -1079,6 +1095,7 @@ export async function getDiffFileContents(
                 exceedsLineLimit(newBuffer)));
 
     return {
+        ...pinnedBlobPresence,
         oldContent: withheld ? '' : oldBuffer.toString('utf8'),
         newContent: withheld ? '' : newBuffer.toString('utf8'),
         isImage: false,
@@ -1154,15 +1171,8 @@ const movePathsFromSide: Readonly<
     },
 };
 
-function pathsForChange(entry: Readonly<StatusEntry>, side: IndexSide) {
-    return entry[statusChangeKeys[side]] === GitFileChange.Renamed && entry.oldPath
-        ? [
-              entry.path,
-              entry.oldPath,
-          ]
-        : [
-              entry.path,
-          ];
+function findRenameSourcePath(entry: Readonly<StatusEntry>, side: IndexSide) {
+    return entry[statusChangeKeys[side]] === GitFileChange.Renamed ? entry.oldPath : undefined;
 }
 
 async function readBatchRestorePaths({
@@ -1181,13 +1191,22 @@ async function readBatchRestorePaths({
         if (!remainingPaths.delete(resolvedPath)) {
             continue;
         }
-        restorePathsByPath.set(resolvedPath, pathsForChange(entry, GitDiffSide.Staged));
+        const originalPath = findRenameSourcePath(entry, GitDiffSide.Staged);
+        restorePathsByPath.set(
+            resolvedPath,
+            originalPath
+                ? [
+                      entry.path,
+                      originalPath,
+                  ]
+                : [entry.path],
+        );
         if (!remainingPaths.size) {
             break;
         }
     }
     return resolvedPaths.flatMap((path, index) => {
-        return restorePathsByPath.get(path) ?? [assertWrap.isDefined(paths[index])];
+        return restorePathsByPath.get(path) || [assertWrap.isDefined(paths[index])];
     });
 }
 
@@ -1480,9 +1499,17 @@ export async function setSideStaged({
         folder,
         side,
     });
+    const paths: string[] = [];
+    entries.forEach((entry) => {
+        paths.push(entry.path);
+        const originalPath = findRenameSourcePath(entry, side);
+        if (originalPath) {
+            paths.push(originalPath);
+        }
+    });
     await moveIndexPaths({
         folder,
-        paths: entries.flatMap((entry) => pathsForChange(entry, side)),
+        paths,
         side,
     });
 }

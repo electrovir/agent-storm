@@ -1,7 +1,14 @@
-import {type FolderInfo, folderInfoShape} from '@agent-storm/common';
+import {
+    botsPluginId,
+    defaultSettings,
+    type FolderInfo,
+    folderInfoShape,
+    PrStatus,
+    WatchModeStatus,
+} from '@agent-storm/common';
 import {type PluginCallHandlers} from '@agent-storm/core/server';
 import {assert, assertWrap} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {type PartialWithUndefined, selectFrom, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     AiProvider,
@@ -45,6 +52,16 @@ const baseThread: Thread = {
     updatedAt: 0,
 };
 
+const baseSession = {
+    ...baseThread,
+    effort: ReasoningEffort.High,
+    speedTier: undefined,
+    customProviderId: null,
+    authMethodId: null,
+    providerSessionId: null,
+    pluginLaunch: undefined,
+};
+
 const otherThread: Thread = {
     ...baseThread,
     id: 'other',
@@ -54,7 +71,7 @@ const otherThread: Thread = {
 function createModel({
     id,
     supportsUltracode,
-}: Readonly<Pick<ProviderModel, 'id' | 'supportsUltracode'>>): ProviderModel {
+}: Readonly<SelectFrom<ProviderModel, {id: true; supportsUltracode: true}>>): ProviderModel {
     return {
         id,
         name: id,
@@ -179,6 +196,12 @@ function createTestContext(
         listFolders() {
             return Promise.resolve([]);
         },
+        canCreateWorktree() {
+            return Promise.resolve(true);
+        },
+        findAuthMethodName({authMethodId}) {
+            return Promise.resolve(authMethodId ? 'Work plan' : '');
+        },
         setWatchMode(request) {
             requests.push({
                 call: 'setWatchMode',
@@ -214,11 +237,20 @@ function createTestContext(
             });
             return Promise.resolve(request.path);
         },
-        findFolderSkills() {
-            return Promise.resolve({
-                reviewSkill: '',
-                triageSkill: '',
+        showSideChat(request) {
+            requests.push({
+                call: 'showSideChat',
+                request,
             });
+        },
+        findSessionDetails() {
+            return Promise.resolve(baseSession);
+        },
+        loadSettings() {
+            return Promise.resolve(defaultSettings);
+        },
+        loadFolderSettings() {
+            return Promise.resolve([]);
         },
         readCheckoutState() {
             return Promise.resolve({
@@ -290,6 +322,143 @@ function readUltracodeRequests(requests: ReadonlyArray<{request: unknown}>) {
     });
 }
 
+describe('list_folders', () => {
+    const worktree = {
+        ...folderInfoShape.default,
+        path: '/repos/feature',
+        parentRepoPath: baseThread.repoPath,
+        prUrl: 'https://github.com/example/example/pull/1',
+        prStatus: PrStatus.Approved,
+        watchMode: {
+            ...folderInfoShape.default.watchMode,
+            status: WatchModeStatus.Watching,
+        },
+    };
+
+    async function readInstructions({
+        session = {},
+        settings = defaultSettings,
+    }: Readonly<
+        PartialWithUndefined<{
+            session: Partial<Awaited<ReturnType<AgentToolContext['findSessionDetails']>>>;
+            settings: typeof defaultSettings;
+        }>
+    > = {}) {
+        const result = await runTool({
+            name: 'list_folders',
+            input: {},
+            context: {
+                ...createTestContext().context,
+                findSessionDetails() {
+                    return Promise.resolve({
+                        ...baseSession,
+                        cwd: worktree.path,
+                        ...session,
+                    });
+                },
+                listFolders() {
+                    return Promise.resolve([
+                        worktree,
+                        {
+                            ...worktree,
+                            path: '/repos/other',
+                        },
+                        {
+                            ...worktree,
+                            path: '/repos/merged',
+                            prStatus: PrStatus.Merged,
+                        },
+                    ]);
+                },
+                loadSettings() {
+                    return Promise.resolve(settings);
+                },
+            },
+        });
+        return assertWrap
+            .isArray(assertWrap.hasKey(result, 'folders').folders)
+            .map((folder) => assertWrap.hasKey(folder, 'onWorkComplete').onWorkComplete)
+            .filter(Boolean);
+    }
+
+    it('only prompts for the current worktree, even before edits with watch mode on', async () => {
+        const prompts = await readInstructions();
+        assert.isLengthExactly(prompts, 1);
+        assert.isTrue(assertWrap.isString(prompts[0]).includes('ask_user'));
+    });
+
+    it('omits the prompt when unchecked', async () => {
+        assert.isEmpty(
+            await readInstructions({
+                settings: {
+                    ...defaultSettings,
+                    askToPushPrChanges: false,
+                },
+            }),
+        );
+    });
+
+    it('keeps the configured review before a push even when the question is disabled', async () => {
+        const prompts = await readInstructions({
+            settings: {
+                ...defaultSettings,
+                reviewSkill: '/review-branch local',
+                askToPushPrChanges: false,
+            },
+        });
+        assert.isLengthExactly(prompts, 1);
+        const instructions = assertWrap.isString(prompts[0]);
+        assert.isTrue(instructions.includes('reviewSkill'));
+        assert.isFalse(instructions.includes('ask_user'));
+    });
+
+    it('prompts in a sidebar chat a bot opened for the user', async () => {
+        const prompts = await readInstructions({
+            session: {
+                pluginLaunch: {
+                    pluginId: botsPluginId,
+                    ownerId: 'example',
+                    isUnattended: false,
+                },
+            },
+        });
+        assert.isLengthExactly(prompts, 1);
+        assert.isTrue(assertWrap.isString(prompts[0]).includes('ask_user'));
+    });
+
+    it('skips finished PRs, automation, and unattended chats', async () => {
+        await Promise.all(
+            [
+                {
+                    cwd: '/repos/merged',
+                },
+                {
+                    origin: ThreadOrigin.Watch,
+                },
+                {
+                    origin: ThreadOrigin.Review,
+                },
+                {
+                    origin: ThreadOrigin.Bot,
+                },
+                {
+                    pluginLaunch: {
+                        pluginId: botsPluginId,
+                        ownerId: 'example',
+                        isUnattended: true,
+                    },
+                },
+            ].map(async (session) => {
+                assert.isEmpty(
+                    await readInstructions({
+                        session,
+                    }),
+                );
+            }),
+        );
+    });
+});
+
 describe('create_thread', () => {
     it("defaults to the caller's checkout, model, and runtime mode", async () => {
         const {context, requests} = createTestContext();
@@ -304,7 +473,7 @@ describe('create_thread', () => {
             {
                 call: 'createThread',
                 request: {
-                    repoPath: baseThread.repoPath,
+                    folder: baseThread.repoPath,
                     provider: baseThread.provider,
                     customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
@@ -317,6 +486,7 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
+                    parentThreadId: undefined,
                     isSidebarThread: true,
                 },
             },
@@ -341,7 +511,7 @@ describe('create_thread', () => {
             {
                 call: 'createThread',
                 request: {
-                    repoPath: baseThread.repoPath,
+                    folder: baseThread.repoPath,
                     provider: baseThread.provider,
                     customProviderId: baseThread.customProviderId,
                     model: baseThread.model,
@@ -354,6 +524,166 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
+                    parentThreadId: undefined,
+                    isSidebarThread: true,
+                },
+            },
+        ]);
+    });
+
+    it("starts a side chat in its parent's folder and opens its tab", async () => {
+        const {context, requests} = createTestContext([
+            baseThread,
+            {
+                ...otherThread,
+                cwd: '/repos/example-worktree',
+            },
+        ]);
+        await runTool({
+            name: 'create_thread',
+            input: {
+                text: 'Rebase onto the hotfix.',
+                parentThreadId: otherThread.id,
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'createThread',
+                request: {
+                    folder: '/repos/example-worktree',
+                    provider: baseThread.provider,
+                    customProviderId: baseThread.customProviderId,
+                    model: baseThread.model,
+                    effort: baseThread.effort,
+                    speedTier: null,
+                    isUltracodeEnabled: false,
+                    runtimeMode: baseThread.runtimeMode,
+                    text: 'Rebase onto the hotfix.',
+                    isInWorktree: false,
+                    isOpenWorktreeSkillUsed: false,
+                    branchName: undefined,
+                    isStartAwaited: true,
+                    parentThreadId: otherThread.id,
+                    isSidebarThread: false,
+                },
+            },
+            {
+                call: 'showSideChat',
+                request: {
+                    threadId: 'created',
+                    parentThreadId: otherThread.id,
+                },
+            },
+        ]);
+    });
+
+    it("starts a thread in the caller's own worktree as the caller's side chat", async () => {
+        const worktreeCaller: Thread = {
+            ...baseThread,
+            cwd: '/repos/example-worktree',
+        };
+        const {context, requests} = createTestContext([
+            worktreeCaller,
+            otherThread,
+        ]);
+        await runTool({
+            name: 'create_thread',
+            input: {
+                text: 'Review the translations.',
+                repoPath: worktreeCaller.cwd,
+            },
+            context: {
+                ...context,
+                listFolders() {
+                    return Promise.resolve([
+                        {
+                            ...folderInfoShape.default,
+                            path: worktreeCaller.cwd,
+                            parentRepoPath: worktreeCaller.repoPath,
+                        },
+                    ]);
+                },
+            },
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'createThread',
+                request: {
+                    folder: worktreeCaller.cwd,
+                    provider: baseThread.provider,
+                    customProviderId: baseThread.customProviderId,
+                    model: baseThread.model,
+                    effort: baseThread.effort,
+                    speedTier: null,
+                    isUltracodeEnabled: false,
+                    runtimeMode: baseThread.runtimeMode,
+                    text: 'Review the translations.',
+                    isInWorktree: false,
+                    isOpenWorktreeSkillUsed: false,
+                    branchName: undefined,
+                    isStartAwaited: true,
+                    parentThreadId: worktreeCaller.id,
+                    isSidebarThread: false,
+                },
+            },
+            {
+                call: 'showSideChat',
+                request: {
+                    threadId: 'created',
+                    parentThreadId: worktreeCaller.id,
+                },
+            },
+        ]);
+    });
+
+    it("starts a new worktree from the caller's own worktree as a sidebar thread", async () => {
+        const worktreeCaller: Thread = {
+            ...baseThread,
+            cwd: '/repos/example-worktree',
+        };
+        const {context, requests} = createTestContext([
+            worktreeCaller,
+            otherThread,
+        ]);
+        await runTool({
+            name: 'create_thread',
+            input: {
+                text: 'Review the translations.',
+                repoPath: worktreeCaller.cwd,
+                isInWorktree: true,
+            },
+            context: {
+                ...context,
+                listFolders() {
+                    return Promise.resolve([
+                        {
+                            ...folderInfoShape.default,
+                            path: worktreeCaller.cwd,
+                            parentRepoPath: worktreeCaller.repoPath,
+                        },
+                    ]);
+                },
+            },
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'createThread',
+                request: {
+                    folder: worktreeCaller.cwd,
+                    provider: baseThread.provider,
+                    customProviderId: baseThread.customProviderId,
+                    model: baseThread.model,
+                    effort: baseThread.effort,
+                    speedTier: null,
+                    isUltracodeEnabled: false,
+                    runtimeMode: baseThread.runtimeMode,
+                    text: 'Review the translations.',
+                    isInWorktree: true,
+                    isOpenWorktreeSkillUsed: false,
+                    branchName: undefined,
+                    isStartAwaited: true,
+                    parentThreadId: undefined,
                     isSidebarThread: true,
                 },
             },
@@ -507,7 +837,69 @@ describe('configure_thread', () => {
     });
 });
 
+describe('list_threads', () => {
+    it("names each thread's auth method", async () => {
+        const {context} = createTestContext([
+            baseThread,
+            {
+                ...otherThread,
+                authMethodId: 'work-plan',
+            },
+        ]);
+        const result = await runTool({
+            name: 'list_threads',
+            input: {},
+            context,
+        });
+        assert.deepEquals(
+            assertWrap.isArray(assertWrap.hasKey(result, 'threads').threads).map((thread) => {
+                return assertWrap.hasKey(thread, 'authMethodName').authMethodName;
+            }),
+            [
+                '',
+                'Work plan',
+            ],
+        );
+    });
+});
+
 describe('send_to_thread', () => {
+    it('names this thread and adds data as a JSON block', async () => {
+        const {context, requests} = createTestContext([
+            baseThread,
+            {
+                ...otherThread,
+                runtimeMode: baseThread.runtimeMode,
+            },
+        ]);
+        await runTool({
+            name: 'send_to_thread',
+            input: {
+                threadId: otherThread.id,
+                text: 'Review these files.',
+                data: {
+                    files: [
+                        'login.ts',
+                    ],
+                },
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'sendMessage',
+                request: {
+                    threadId: otherThread.id,
+                    text: [
+                        'From thread caller, "Caller", which send_to_thread reaches.',
+                        'Review these files.',
+                        '```json\n{\n    "files": [\n        "login.ts"\n    ]\n}\n```',
+                    ].join('\n\n'),
+                },
+            },
+        ]);
+    });
+
     it('refuses the calling thread', async () => {
         const {context} = createTestContext();
         await assert.throws(
@@ -752,6 +1144,36 @@ describe('move_to_worktree', () => {
         );
     });
 
+    it('leaves a thread in a plain checkout that worktrees are off for', async () => {
+        const {context, requests, afterTurnActions} = createTestContext();
+        const result = await runTool({
+            name: 'move_to_worktree',
+            input: {
+                isFreshThread: true,
+                isRequestedByUser: true,
+                continuationPrompt: 'Fix the login page.',
+            },
+            context: {
+                ...context,
+                canCreateWorktree() {
+                    return Promise.resolve(false);
+                },
+            },
+        });
+        assert.deepEquals(
+            {
+                outcome: assertWrap.hasKey(result, 'outcome').outcome,
+                requests,
+                afterTurnActionCount: afterTurnActions.length,
+            },
+            {
+                outcome: MoveToWorktreeOutcome.StaysInCheckout,
+                requests: [],
+                afterTurnActionCount: 0,
+            },
+        );
+    });
+
     it('skips asking when the user already asked for a worktree', async () => {
         const {context, requests, afterTurnActions} = createTestContext();
         await runTool({
@@ -800,7 +1222,7 @@ describe('move_to_worktree', () => {
                 call: 'moveToWorktree',
                 request: {
                     threadId: baseThread.id,
-                    baseFolder: '/repos/example-stacked',
+                    folder: '/repos/example-stacked',
                     branchName: 'eng-12-fix-login',
                 },
             },
@@ -892,15 +1314,19 @@ describe('move_to_worktree', () => {
         assert.isEmpty(afterTurnActions);
     });
 
-    it("checks a worktree root's branch names from one of its worktrees", async () => {
-        const {context} = createTestContext();
+    it('checks the branch and moves from a worktree root when isFreshThread is omitted', async () => {
+        const {context, requests, afterTurnActions} = createTestContext([
+            {
+                ...baseThread,
+                userMessageCount: 2,
+            },
+        ]);
         const checkedFolders: string[] = [];
         await runTool({
             name: 'move_to_worktree',
             input: {
-                isFreshThread: true,
-                isRequestedByUser: true,
                 branchName: 'eng-12-fix-login',
+                continuationPrompt: 'Fix the login page.',
             },
             context: {
                 ...context,
@@ -930,6 +1356,15 @@ describe('move_to_worktree', () => {
         assert.deepEquals(checkedFolders, [
             `${baseThread.cwd}/dev`,
         ]);
+        await Promise.all(afterTurnActions.map(async (action) => await action()));
+        assert.deepEquals(
+            requests.map(({call}) => call),
+            [
+                'requestApproval',
+                'moveToWorktree',
+                'sendMessage',
+            ],
+        );
     });
 
     it('switches a worktree on the default branch to a new branch and stays in it', async () => {
@@ -1194,7 +1629,7 @@ describe('move_to_worktree', () => {
                         {
                             call: 'createThread',
                             request: {
-                                repoPath: baseThread.repoPath,
+                                folder: baseThread.repoPath,
                                 provider: skillThread.provider,
                                 customProviderId: skillThread.customProviderId,
                                 model: skillThread.model,
@@ -1256,6 +1691,25 @@ describe('move_to_worktree', () => {
                 MoveToWorktreeOutcome.StaysInWorktree,
                 MoveToWorktreeOutcome.StaysInWorktree,
             ]);
+        });
+
+        it('leaves an existing worktree alone when isFreshThread is omitted', async () => {
+            const {context, requests} = createWorktreeContext();
+            await runTool({
+                name: 'move_to_worktree',
+                input: {
+                    branchName: 'eng-12-fix-login',
+                    continuationPrompt: 'Fix the login page.',
+                },
+                context,
+            });
+            assert.deepEquals(
+                requests.map(({call}) => call),
+                [
+                    'requestApproval',
+                    'createThread',
+                ],
+            );
         });
 
         it('requires a continuation prompt to start a new thread', async () => {

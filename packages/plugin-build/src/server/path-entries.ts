@@ -1,9 +1,9 @@
-import {wrapInTry} from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
 import {hasErrorCode} from 'agent-storm-util';
 import {readdir, stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
+import {type ComposerPathEntry} from '../build-api.js';
 
 /** Errors that mean the typed folder doesn't exist or isn't readable, which the menu shows as empty. */
 const unreadableFolderCodes = [
@@ -51,24 +51,31 @@ export async function readPathEntries({
         const entries = await readdir(folderPath, {
             withFileTypes: true,
         });
-        return await Promise.all(
-            entries.map(async (entry) => {
-                return {
-                    name: entry.name,
-                    isFolder:
-                        entry.isDirectory() ||
-                        (entry.isSymbolicLink() &&
-                            (await wrapInTry(
-                                async () => {
-                                    return (await stat(join(folderPath, entry.name))).isDirectory();
-                                },
-                                {
-                                    fallbackValue: false,
-                                },
-                            ))),
-                };
-            }),
-        );
+        const listed: ComposerPathEntry[] = [];
+        const pendingLinks: Promise<void>[] = [];
+        entries.forEach((entry, index) => {
+            listed.push({
+                name: entry.name,
+                isFolder: entry.isDirectory(),
+            });
+            if (entry.isSymbolicLink()) {
+                pendingLinks.push(
+                    stat(join(folderPath, entry.name)).then(
+                        (target) => {
+                            listed[index] = {
+                                name: entry.name,
+                                isFolder: target.isDirectory(),
+                            };
+                        },
+                        () => undefined,
+                    ),
+                );
+            }
+        });
+        if (pendingLinks.length) {
+            await Promise.all(pendingLinks);
+        }
+        return listed;
     } catch (error) {
         if (unreadableFolderCodes.some((code) => hasErrorCode(error, code))) {
             return [];

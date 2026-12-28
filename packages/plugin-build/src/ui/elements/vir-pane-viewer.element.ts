@@ -33,7 +33,15 @@ function renderFrame(file: ViewerFile, fileType: keyof typeof viewerFrameSandbox
 
 const fileRenderers: Readonly<Record<ViewerFileType, (file: ViewerFile) => HtmlInterpolation>> = {
     [ViewerFileType.Html](file) {
-        return renderFrame(file, ViewerFileType.Html);
+        /** A `srcdoc` frame would resolve the page's relative links against the app's URL. */
+        return html`
+            <iframe
+                class="frame"
+                aria-label=${file.resolvedPath}
+                sandbox=${viewerFrameSandboxes[ViewerFileType.Html]}
+                src=${file.pageUrl}
+            ></iframe>
+        `;
     },
     [ViewerFileType.Markdown](file) {
         return renderFrame(file, ViewerFileType.Markdown);

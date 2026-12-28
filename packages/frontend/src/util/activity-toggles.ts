@@ -4,9 +4,8 @@ import {
     type AppContext,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {filterMap, getOrSetFromMap} from '@augment-vir/common';
+import {filterMap, getOrSetFromMap, type SelectFrom} from '@augment-vir/common';
 
-const emptyPendingActivityIds: ReadonlySet<string> = new Set();
 const pendingActivityIdsByList = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
 
 export function getPendingActivityIdSet(pendingActivityIds: ReadonlyArray<string>) {
@@ -14,7 +13,7 @@ export function getPendingActivityIdSet(pendingActivityIds: ReadonlyArray<string
         ? getOrSetFromMap(pendingActivityIdsByList, pendingActivityIds, () => {
               return new Set(pendingActivityIds);
           })
-        : emptyPendingActivityIds;
+        : undefined;
 }
 
 /** One pass that stops at the second enabled activity, so it skips a `findLastIndex` scan. */
@@ -44,14 +43,14 @@ export function listActivityToggles({
     context,
     activities,
 }: Readonly<{
-    context: Pick<AppContext, 'uiLayout' | 'plugins'>;
+    context: SelectFrom<AppContext, {uiLayout: true; plugins: true}>;
     activities: ReadonlyArray<AnyActivityDefinition>;
 }>) {
     const pendingActivityIds = getPendingActivityIdSet(context.plugins.value.pendingActivityIds);
     const toggles = filterMap(
         activities,
         (activity) => {
-            return pendingActivityIds.has(activity.id)
+            return pendingActivityIds?.has(activity.id)
                 ? undefined
                 : {
                       activity,
@@ -77,8 +76,8 @@ export function setActivityEnabled({
     activity,
     isEnabled,
 }: Readonly<{
-    context: Pick<AppContext, 'uiLayout' | 'plugins'>;
-    activity: Readonly<Pick<AnyActivityDefinition, 'id'>>;
+    context: SelectFrom<AppContext, {uiLayout: true; plugins: true}>;
+    activity: Readonly<SelectFrom<AnyActivityDefinition, {id: true}>>;
     isEnabled: boolean;
 }>) {
     if (!isEnabled) {
@@ -87,7 +86,7 @@ export function setActivityEnabled({
             context.plugins.value.pendingActivityIds,
         );
         const onlyEnabledIndex = findOnlyEnabledIndex(activities, (candidate) => {
-            return !pendingActivityIds.has(candidate.id) && isActivityEnabled(context, candidate);
+            return !pendingActivityIds?.has(candidate.id) && isActivityEnabled(context, candidate);
         });
         if (activities[onlyEnabledIndex]?.id === activity.id) {
             return;

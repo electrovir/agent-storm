@@ -1,5 +1,6 @@
 import {type AppContext} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {linearPluginId, type LinearPriorityIssue} from '../linear-api.js';
 
@@ -12,7 +13,7 @@ if (!('addEventListener' in globalThis)) {
 const {linearPriorityReasons} = await import('./priority-reasons.js');
 
 function createContext(issues: ReadonlyArray<LinearPriorityIssue>) {
-    const context: Pick<AppContext, 'activityStates'> = {
+    const context: SelectFrom<AppContext, {activityStates: true}> = {
         activityStates: {
             [linearPluginId]: {
                 workspace: {

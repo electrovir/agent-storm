@@ -18,7 +18,8 @@ export enum StandaloneQuestion {
 }
 
 /**
- * What `agentStorm.startThread` does when the bot runs outside Agent Storm.
+ * What `agentStorm.startThread` and `agentStorm.sendToThread` do when the bot runs outside Agent
+ * Storm.
  *
  * @category Main
  */

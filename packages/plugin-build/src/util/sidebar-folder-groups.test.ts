@@ -38,7 +38,7 @@ describe(groupSidebarFolders.name, () => {
             summarize(
                 groupSidebarFolders({
                     folders,
-                    allFolderPaths: folders.map(({repo}) => repo.path),
+                    allFolders: folders,
                     grouping: SidebarGrouping.Parent,
                     manualGroups: undefined,
                 }),
@@ -67,12 +67,34 @@ describe(groupSidebarFolders.name, () => {
             ],
         );
     });
+    it('groups alternate spellings of the same parent path', () => {
+        const alternateFolders = [
+            '/repos//work///api///',
+            'repos/work/web',
+        ].map(createFolder);
+        assert.deepEquals(
+            groupSidebarFolders({
+                folders: alternateFolders,
+                allFolders: alternateFolders,
+                grouping: SidebarGrouping.Parent,
+                manualGroups: undefined,
+            }),
+            [
+                {
+                    key: 'group:parent:/repos/work',
+                    name: 'work',
+                    manualGroup: undefined,
+                    folders: alternateFolders,
+                },
+            ],
+        );
+    });
     it('keeps a parent group whose other folder is filtered out', () => {
         assert.deepEquals(
             summarize(
                 groupSidebarFolders({
                     folders: folders.slice(0, 2),
-                    allFolderPaths: folders.map(({repo}) => repo.path),
+                    allFolders: folders,
                     grouping: SidebarGrouping.Parent,
                     manualGroups: undefined,
                 }),
@@ -93,12 +115,69 @@ describe(groupSidebarFolders.name, () => {
             ],
         );
     });
-    it('lists manual groups in their saved order', () => {
+    it('drops a parent group after its hidden sibling leaves the full list', () => {
+        const api = createFolder('/repos/work/api');
+        const visibleFolders = [api];
+        const params = {
+            folders: visibleFolders,
+            grouping: SidebarGrouping.Parent,
+            manualGroups: undefined,
+        };
+        assert.deepEquals(
+            summarize(
+                groupSidebarFolders({
+                    ...params,
+                    allFolders: [
+                        api,
+                        createFolder('/repos/work/web'),
+                    ],
+                }),
+            ),
+            [
+                {
+                    name: 'work',
+                    folders: ['api'],
+                },
+            ],
+        );
+        assert.isUndefined(
+            groupSidebarFolders({
+                ...params,
+                allFolders: visibleFolders,
+            }),
+        );
+    });
+    it('groups a newly shown top-level folder with other top-level folders', () => {
+        assert.deepEquals(
+            summarize(
+                groupSidebarFolders({
+                    folders: [
+                        createFolder('/new'),
+                    ],
+                    allFolders: [
+                        createFolder('/first'),
+                        createFolder('/second'),
+                    ],
+                    grouping: SidebarGrouping.Parent,
+                    manualGroups: undefined,
+                }),
+            ),
+            [
+                {
+                    name: '/',
+                    folders: [
+                        'new',
+                    ],
+                },
+            ],
+        );
+    });
+    it('uses saved group order and puts duplicate memberships in the first group', () => {
         assert.deepEquals(
             summarize(
                 groupSidebarFolders({
                     folders,
-                    allFolderPaths: folders.map(({repo}) => repo.path),
+                    allFolders: folders,
                     grouping: SidebarGrouping.Manual,
                     manualGroups: [
                         {
@@ -111,6 +190,14 @@ describe(groupSidebarFolders.name, () => {
                         },
                         {
                             id: 'a',
+                            name: 'Work',
+                            folders: [
+                                '/repos/home/notes',
+                                '/repos/work/web',
+                            ],
+                        },
+                        {
+                            id: 'c',
                             name: 'Empty',
                             folders: [
                                 '/repos/removed',
@@ -128,13 +215,51 @@ describe(groupSidebarFolders.name, () => {
                     ],
                 },
                 {
+                    name: 'Work',
+                    folders: [
+                        'web',
+                    ],
+                },
+                {
                     name: 'Other',
                     folders: [
                         'api',
                         'site',
-                        'web',
                     ],
                 },
+            ],
+        );
+    });
+    it('uses the new saved order when a folder belongs to both manual groups', () => {
+        const manualGroups = [
+            {
+                id: 'first',
+                name: 'First',
+                folders: ['/repos/work/api'],
+            },
+            {
+                id: 'second',
+                name: 'Second',
+                folders: ['/repos/work/api'],
+            },
+        ];
+        assert.deepEquals(
+            [
+                manualGroups,
+                manualGroups.toReversed(),
+                manualGroups,
+            ].map((savedGroups) => {
+                return groupSidebarFolders({
+                    folders,
+                    allFolders: folders,
+                    grouping: SidebarGrouping.Manual,
+                    manualGroups: savedGroups,
+                })?.[0]?.manualGroup?.id;
+            }),
+            [
+                'first',
+                'second',
+                'first',
             ],
         );
     });
@@ -142,7 +267,7 @@ describe(groupSidebarFolders.name, () => {
         assert.isUndefined(
             groupSidebarFolders({
                 folders,
-                allFolderPaths: folders.map(({repo}) => repo.path),
+                allFolders: folders,
                 grouping: SidebarGrouping.Off,
                 manualGroups: undefined,
             }),

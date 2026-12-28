@@ -1,4 +1,5 @@
 import {type PaneKind} from '@agent-storm/common';
+import {type SelectFrom} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {type FolderDataObservable} from './folder-data.js';
 
@@ -19,7 +20,9 @@ export type PaneRestartsObservable = ReturnType<typeof createPaneRestarts>;
  * Counters for pane restarts that happen outside the pane, such as a sidebar's "Restart panes".
  * Each one also polls the folder list, which carries the restarted panes' new state.
  */
-export function createPaneRestarts(folderData: Readonly<Pick<FolderDataObservable, 'refresh'>>) {
+export function createPaneRestarts(
+    folderData: Readonly<SelectFrom<FolderDataObservable, {refresh: true}>>,
+) {
     const observable = new Observable<{
         /** Keyed by {@link paneRestartKey}. Folded into the pane's terminal mount key. */
         keys: Readonly<Record<string, number | undefined>>;

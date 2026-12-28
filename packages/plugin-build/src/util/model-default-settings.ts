@@ -1,4 +1,5 @@
 import {ThreadOrigin, type Settings} from '@agent-storm/common';
+import {type SelectFrom} from '@augment-vir/common';
 import {
     checkValidShape,
     defineShape,
@@ -66,7 +67,7 @@ export type ModelDefaults = typeof modelDefaultsShape.runtimeType;
 const modelDefaultsKey = `${buildPluginId}:model-defaults`;
 
 export function readModelDefaults(
-    settings: Readonly<Pick<Settings, 'accountPluginSettings'>> | undefined,
+    settings: Readonly<SelectFrom<Settings, {accountPluginSettings: true}>> | undefined,
 ): ModelDefaults {
     const stored: unknown = settings?.accountPluginSettings?.[modelDefaultsKey];
     return checkValidShape(stored, modelDefaultsShape)

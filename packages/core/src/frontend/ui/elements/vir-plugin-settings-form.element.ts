@@ -1,45 +1,19 @@
 import {check} from '@augment-vir/assert';
-import {mapObjectValues} from '@augment-vir/common';
+import {getObjectTypedEntries} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen} from 'element-vir';
-import {
-    ViraForm,
-    ViraFormFieldType,
-    viraThemeByKeys,
-    type ViraFormField,
-    type ViraFormFields,
-} from 'vira';
+import {ViraForm, ViraFormFieldType, type ViraFormField} from 'vira';
 import {
     PluginSettingKind,
     type PluginSettingField,
-    type PluginSettingFields,
     type PluginSettingsDefinition,
 } from '../../util/plugin-settings.js';
 import {defineAppElement} from '../define-app-element.js';
+import {settingsCardCss, VirSettingsRow} from './vir-settings-row.element.js';
 
-/** A form field's label with the setting's description beneath it. */
-function createLabel(field: Readonly<PluginSettingField>) {
-    return html`
-        <span
-            style=${css`
-                display: flex;
-                flex-direction: column;
-            `}
-        >
-            <span>${field.label}</span>
-            <span
-                style=${css`
-                    font-size: 12px;
-                    font-weight: normal;
-                    color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
-                `}
-            >
-                ${field.description}
-            </span>
-        </span>
-    `;
-}
-
-/** How each kind of setting is shown as a form field, given its current value. */
+/**
+ * How each kind of setting is shown as a form field, given its current value. The labels are empty
+ * because each field's `VirSettingsRow` shows the title and description.
+ */
 const formFieldBuilders: {
     [Kind in PluginSettingKind]: (
         params: Readonly<{
@@ -51,21 +25,21 @@ const formFieldBuilders: {
     [PluginSettingKind.Boolean]({field, value}) {
         return {
             type: ViraFormFieldType.Checkbox,
-            label: createLabel(field),
+            label: '',
             value: check.isBoolean(value) ? value : field.default,
         };
     },
     [PluginSettingKind.String]({field, value}) {
         return {
             type: ViraFormFieldType.Text,
-            label: createLabel(field),
+            label: '',
             value: check.isString(value) ? value : field.default,
         };
     },
     [PluginSettingKind.Number]({field, value}) {
         return {
             type: ViraFormFieldType.Number,
-            label: createLabel(field),
+            label: '',
             value: check.isNumber(value) ? value : field.default,
             min: field.min,
             max: field.max,
@@ -74,7 +48,7 @@ const formFieldBuilders: {
     [PluginSettingKind.Select]({field, value}) {
         return {
             type: ViraFormFieldType.Select,
-            label: createLabel(field),
+            label: '',
             value: check.isString(value) ? value : field.default,
             options: field.options,
         };
@@ -82,7 +56,7 @@ const formFieldBuilders: {
     [PluginSettingKind.StringList]({field, value}) {
         return {
             type: ViraFormFieldType.TextArea,
-            label: createLabel(field),
+            label: '',
             value: (check.isArray(value) ? value : field.default).join('\n'),
             placeholder: 'One entry per line',
         };
@@ -145,56 +119,77 @@ export const VirPluginSettingsForm = defineAppElement<{
         >(),
     },
     styles: css`
+        ${settingsCardCss}
         :host {
             display: block;
         }
     `,
     render({inputs, dispatch, events}) {
-        const fields: ViraFormFields = mapObjectValues(inputs.definition.fields, (key, field) => {
-            return (
-                formFieldBuilders[field.kind] satisfies (
-                    params: Readonly<{field: any; value: unknown}>,
-                ) => ViraFormField as (
-                    params: Readonly<{field: PluginSettingField; value: unknown}>,
-                ) => ViraFormField
-            )({
-                field,
-                value: inputs.values[key],
-            });
-        });
-
         return html`
-            <${ViraForm.assign({
-                fields,
-            })}
-                ${listen(ViraForm.events.valueChange, (event) => {
-                    const field: PluginSettingFields[string] | undefined =
-                        inputs.definition.fields[event.detail.key];
-                    if (!field) {
-                        return;
-                    }
-                    dispatch(
-                        new events.valueChange({
-                            detail: {
-                                key: event.detail.key,
-                                value: (
-                                    settingValueReaders[field.kind] satisfies (
-                                        params: Readonly<{field: any; value: unknown}>,
-                                    ) => unknown as (
-                                        params: Readonly<{
-                                            field: PluginSettingField;
-                                            value: unknown;
-                                        }>,
-                                    ) => unknown
-                                )({
-                                    field,
-                                    value: event.detail.value,
+            <div class="card">
+                ${getObjectTypedEntries(inputs.definition.fields).map(
+                    ([
+                        key,
+                        field,
+                    ]) => {
+                        const value = inputs.values[key];
+                        const control = (
+                            formFieldBuilders[field.kind] satisfies (
+                                params: Readonly<{field: any; value: unknown}>,
+                            ) => ViraFormField as (
+                                params: Readonly<{field: PluginSettingField; value: unknown}>,
+                            ) => ViraFormField
+                        )({
+                            field,
+                            value,
+                        });
+                        function changeValue(next: unknown) {
+                            dispatch(
+                                new events.valueChange({
+                                    detail: {
+                                        key,
+                                        value: next,
+                                    },
                                 }),
-                            },
-                        }),
-                    );
-                })}
-            ></${ViraForm}>
+                            );
+                        }
+                        return html`
+                            <${VirSettingsRow.assign({
+                                rowTitle: field.label,
+                                description: field.description,
+                                isModified: !check.deepEquals(value, field.default),
+                            })}
+                                ${listen(VirSettingsRow.events.reset, () => changeValue(undefined))}
+                            >
+                                <${ViraForm.assign({
+                                    fields: {
+                                        [key]: control,
+                                    },
+                                })}
+                                    aria-label=${field.label}
+                                    ${listen(ViraForm.events.valueChange, (event) => {
+                                        changeValue(
+                                            (
+                                                settingValueReaders[field.kind] satisfies (
+                                                    params: Readonly<{field: any; value: unknown}>,
+                                                ) => unknown as (
+                                                    params: Readonly<{
+                                                        field: PluginSettingField;
+                                                        value: unknown;
+                                                    }>,
+                                                ) => unknown
+                                            )({
+                                                field,
+                                                value: event.detail.value,
+                                            }),
+                                        );
+                                    })}
+                                ></${ViraForm}>
+                            </${VirSettingsRow}>
+                        `;
+                    },
+                )}
+            </div>
         `;
     },
 });

@@ -1,13 +1,16 @@
 import {destroyChart, drawChart, readChartTheme} from '@agent-storm/core/charts';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {css, html, nothing, onDomRendered} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {type PlanLimitPoint} from '../../usage-api.js';
 
 /** One percentage over time, from 0 to 100, with a tooltip on the reading nearest the pointer. */
 export const VirUsageLineChart = defineAppElement<{
-    points: ReadonlyArray<Readonly<Pick<PlanLimitPoint, 'recordedAt' | 'usedPercent'>>>;
+    points: ReadonlyArray<
+        Readonly<SelectFrom<PlanLimitPoint, {recordedAt: true; usedPercent: true}>>
+    >;
     /** Epoch milliseconds of the chart's left edge. */
     startAt: number;
     /** Epoch milliseconds of the chart's right edge. */

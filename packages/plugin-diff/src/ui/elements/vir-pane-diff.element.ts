@@ -1,6 +1,16 @@
-import {DiffView, type DiffSelection, type DiffTabState} from '@agent-storm/common';
-import {ScreenSize, defineAppElement} from '@agent-storm/core/frontend';
-import {ReviewVerdict, canPostVerdict, type PaneReviewObservable} from '@agent-storm/plugin-review';
+import {
+    DiffView,
+    ManualReviewVerdict,
+    type DiffSelection,
+    type DiffTabState,
+} from '@agent-storm/common';
+import {defineAppElement, type ScreenSize} from '@agent-storm/core/frontend';
+import {
+    ManualReviewAction,
+    canPostVerdict,
+    isReviewBusy,
+    type PaneReviewObservable,
+} from '@agent-storm/plugin-review';
 import {
     css,
     defineElementEvent,
@@ -83,18 +93,20 @@ export const VirPaneDiff = defineAppElement<{
         const isManualReviewChosen = inputs.isShown && inputs.diffView === DiffView.ManualReview;
         const isReviewCopyShown = isManualReviewChosen && inputs.isReviewCopyReady;
         const isPullRequestShown = inputs.isShown && inputs.diffView === DiffView.PullRequest;
-        const verdictButtons = [
-            {
-                text: 'Approve',
-                color: ViraColorVariant.Positive,
-                verdict: ReviewVerdict.Approve,
-            },
-            {
-                text: 'Request Changes',
-                color: ViraColorVariant.Danger,
-                verdict: ReviewVerdict.RequestChanges,
-            },
-        ].map(({text, color, verdict}) => {
+        const verdictButtons = (
+            [
+                {
+                    text: 'Approve',
+                    color: ViraColorVariant.Positive,
+                    verdict: ManualReviewVerdict.Approve,
+                },
+                {
+                    text: 'Request Changes',
+                    color: ViraColorVariant.Danger,
+                    verdict: ManualReviewVerdict.RequestChanges,
+                },
+            ] as const
+        ).map(({text, color, verdict}) => {
             return html`
                 <${ViraButton.assign({
                     text,
@@ -104,15 +116,34 @@ export const VirPaneDiff = defineAppElement<{
                 })}
                     ${listen('click', async () => {
                         if (isVerdictAllowed) {
-                            await inputs.paneReview.requestVerdict({
-                                verdict,
-                                isMobile: inputs.screenSize === ScreenSize.Mobile,
-                            });
+                            await inputs.paneReview.requestVerdict(verdict);
                         }
                     })}
                 ></${ViraButton}>
             `;
         });
+        const staleFileCount = inputs.paneReview.value.staleReviewFiles.length;
+        const isUpdateDisabled = isReviewBusy(inputs.paneReview.value);
+        const staleBanner = staleFileCount
+            ? html`
+                  <span>
+                      This manual review is stale: it shows ${staleFileCount}
+                      ${staleFileCount === 1 ? 'file' : 'files'} this PR doesn't change. Update
+                      brings it up to date with the PR.
+                  </span>
+                  <${ViraButton.assign({
+                      text: 'Update',
+                      buttonSize: ViraSize.Small,
+                      isDisabled: isUpdateDisabled,
+                  })}
+                      ${listen('click', async () => {
+                          if (!isUpdateDisabled) {
+                              await inputs.paneReview.runManualReview(ManualReviewAction.Start);
+                          }
+                      })}
+                  ></${ViraButton}>
+              `
+            : undefined;
 
         return html`
             <div class="diff-pane" ?data-hidden=${!isSourceShown}>
@@ -122,6 +153,7 @@ export const VirPaneDiff = defineAppElement<{
                     screenSize: inputs.screenSize,
                     renderCodeView: inputs.renderCodeView,
                     sidebarHeader: inputs.isReviewFolder ? verdictButtons : undefined,
+                    banner: inputs.isReviewFolder ? staleBanner : undefined,
                     toolbarTrailing: inputs.sourcePicker,
                     enableComments: inputs.isReviewFolder,
                     savedSelection: inputs.diffSelections[DiffView.Source],
@@ -179,6 +211,7 @@ export const VirPaneDiff = defineAppElement<{
                               screenSize: inputs.screenSize,
                               renderCodeView: inputs.renderCodeView,
                               sidebarHeader: verdictButtons,
+                              banner: staleBanner,
                               toolbarTrailing: inputs.sourcePicker,
                               enableComments: true,
                               savedSelection: inputs.diffSelections[DiffView.ManualReview],

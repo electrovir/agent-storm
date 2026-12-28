@@ -28,14 +28,23 @@ export const settingsCardCss = css`
     }
 
     .card-title {
-        font-size: 12px;
+        font-size: 15px;
         font-weight: 600;
-        color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 4px 10px;
+
+        & small {
+            color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+            font-size: 13px;
+            font-weight: 400;
+        }
     }
 
     .card-hint {
         padding: 12px 16px;
-        font-size: 12px;
+        font-size: 13px;
         color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
     }
 `;
@@ -64,7 +73,7 @@ export const VirSettingsRow = defineAppElement<
             flex-wrap: wrap;
             align-items: center;
             gap: 8px 16px;
-            padding: 12px 16px;
+            padding: 10px 16px;
         }
 
         .text {
@@ -85,12 +94,12 @@ export const VirSettingsRow = defineAppElement<
         }
 
         .description {
-            font-size: 12px;
+            font-size: 13px;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
         }
 
         .error {
-            font-size: 12px;
+            font-size: 13px;
             color: ${viraThemeByKeys.red.foreground.body.foreground.value};
         }
 

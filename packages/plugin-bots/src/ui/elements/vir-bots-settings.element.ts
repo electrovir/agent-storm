@@ -4,11 +4,23 @@ import {check} from '@augment-vir/assert';
 import {extractErrorMessage, PromiseQueue} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {checkValidShape} from 'object-shape-tester';
-import {ViraDropdown, ViraForm, ViraJsonForm, type ViraJsonSchema} from 'vira';
-import {type BotsState} from '../../bots-api.js';
+import {
+    ViraButton,
+    ViraDropdown,
+    ViraEmphasis,
+    ViraForm,
+    ViraFormFieldType,
+    ViraJsonForm,
+    ViraSize,
+    type ViraJsonSchema,
+} from 'vira';
+import {BotInstallAction, type BotSettings, type BotsState} from '../../bots-api.js';
+import {setBotArgValue} from '../../util/bot-args.js';
 import {botsClient} from '../../util/bots-client.js';
+import {createBusyAction} from '../../util/busy-action.js';
 import {
     BotSettingsField,
+    createBotArgFields,
     createBotSettingsFields,
     readBotSettingsFields,
     type BotSettingsFields,
@@ -37,6 +49,9 @@ export const VirBotsSettings = defineAppElement<{
             editedFields: undefined as BotSettingsFields | undefined,
             /** The environment variables as the user changed them. */
             editedEnv: undefined as Readonly<Record<string, string>> | undefined,
+            /** The arg values as the user changed them. */
+            editedArgValues: undefined as BotSettings['argValues'],
+            isBusy: false,
             error: undefined as string | undefined,
             removers: [] as ReadonlyArray<() => void>,
         };
@@ -81,13 +96,13 @@ export const VirBotsSettings = defineAppElement<{
             padding: 12px 16px;
         }
 
-        .env {
+        .field-group {
             display: flex;
             flex-direction: column;
             gap: 4px;
         }
     `,
-    render({inputs, state, updateState, dispatch, events}) {
+    render({inputs, state, updateState, dispatch, events, host}) {
         const bots = (state.botsState?.repos || []).flatMap((repo) => {
             return repo.bots.map((bot) => {
                 return {
@@ -96,21 +111,29 @@ export const VirBotsSettings = defineAppElement<{
                 };
             });
         });
-        const bot = (bots.find((entry) => entry.bot.botId === inputs.botId) || bots[0])?.bot;
+        const {bot, repo} = bots.find((entry) => entry.bot.botId === inputs.botId) || bots[0] || {};
+        const isUpdateDisabled = state.isBusy || !!repo?.updateStep;
+        const act = createBusyAction({
+            host,
+            updateState,
+        });
         const edits =
             bot && state.editedBotId === bot.botId
                 ? {
                       fields: state.editedFields,
                       env: state.editedEnv,
+                      argValues: state.editedArgValues,
                   }
                 : undefined;
         const fields = edits?.fields || (bot ? createBotSettingsFields(bot) : undefined);
+        const argValues = edits?.argValues || bot?.settings.argValues;
 
         /** Saves on every change, like the rest of Settings. */
         async function save(
             change: Readonly<{
                 fields: BotSettingsFields;
                 env: Readonly<Record<string, string>> | undefined;
+                argValues: BotSettings['argValues'];
             }>,
         ) {
             if (!bot) {
@@ -120,16 +143,20 @@ export const VirBotsSettings = defineAppElement<{
                 editedBotId: bot.botId,
                 editedFields: change.fields,
                 editedEnv: change.env,
+                editedArgValues: change.argValues,
                 error: undefined,
             });
             await saveQueue.add(async () => {
                 try {
                     await botsClient.call('updateBotSettings', {
                         botId: bot.botId,
-                        settings: readBotSettingsFields({
-                            fields: change.fields,
-                            bot,
-                        }),
+                        settings: {
+                            ...readBotSettingsFields({
+                                fields: change.fields,
+                                bot,
+                            }),
+                            argValues: change.argValues || bot.settings.argValues,
+                        },
                         env: change.env,
                     });
                 } catch (error) {
@@ -147,7 +174,7 @@ export const VirBotsSettings = defineAppElement<{
                     description: state.botsState
                         ? bots.length
                             ? 'The bot whose settings to change.'
-                            : "No bots yet. A repo lists its bots in its .agent-storm/agent-storm.config file, and they show here once Allow Bots is on in the repo folder's menu in the Build sidebar."
+                            : 'Install a bot in the Bots tab to change its settings.'
                         : 'Loading...',
                 })}>
                     <${ViraDropdown.assign({
@@ -183,9 +210,55 @@ export const VirBotsSettings = defineAppElement<{
                       <div class="error">${state.error}</div>
                   `
                 : nothing}
-            ${bot && fields
+            ${bot && repo && fields
                 ? html`
                       <div class="card">
+                          <div class="view">
+                              <div class="actions">
+                                  <${ViraForm.assign({
+                                      fields: {
+                                          isAutoUpdateEnabled: {
+                                              type: ViraFormFieldType.Checkbox,
+                                              label: 'Update daily for all bots in this repo',
+                                              value: repo.isAutoUpdateEnabled,
+                                          },
+                                      },
+                                      horizontalCheckboxes: true,
+                                      isDisabled: isUpdateDisabled,
+                                  })}
+                                      ${listen(ViraForm.events.valueChange, async (event) => {
+                                          await act(async () => {
+                                              await botsClient.call('setAutoUpdate', {
+                                                  folder: repo.repoPath,
+                                                  isEnabled: event.detail.value === true,
+                                              });
+                                          });
+                                      })}
+                                  ></${ViraForm}>
+                                  <${ViraButton.assign({
+                                      text: repo.updateStep ? 'Updating…' : 'Update now',
+                                      buttonSize: ViraSize.Small,
+                                      buttonEmphasis: ViraEmphasis.Subtle,
+                                      isDisabled: isUpdateDisabled,
+                                  })}
+                                      ${listen('click', async () => {
+                                          if (isUpdateDisabled) {
+                                              return;
+                                          }
+                                          await act(async () => {
+                                              await botsClient.call('changeInstallation', {
+                                                  folder: repo.repoPath,
+                                                  action: BotInstallAction.Update,
+                                              });
+                                          });
+                                      })}
+                                  ></${ViraButton}>
+                              </div>
+                              <div class="faint">
+                                  Updates pull the default branch and rerun worktree setup in
+                                  ${repo.checkout}.
+                              </div>
+                          </div>
                           <div class="view">
                               <${ViraForm.assign({
                                   fields,
@@ -200,10 +273,43 @@ export const VirBotsSettings = defineAppElement<{
                                               [event.detail.key]: event.detail,
                                           },
                                           env: edits?.env,
+                                          argValues: edits?.argValues,
                                       });
                                   })}
                               ></${ViraForm}>
-                              <div class="env">
+                              ${bot.args.length
+                                  ? html`
+                                        <div class="field-group">
+                                            <span>Arguments</span>
+                                            <span class="faint">
+                                                Passed to the bot on every run. A required one left
+                                                unset keeps the bot from running.
+                                            </span>
+                                            <${ViraForm.assign({
+                                                fields: createBotArgFields({
+                                                    bot,
+                                                    argValues,
+                                                }),
+                                            })}
+                                                ${listen(
+                                                    ViraForm.events.valueChange,
+                                                    async (event) => {
+                                                        await save({
+                                                            fields,
+                                                            env: edits?.env,
+                                                            argValues: setBotArgValue({
+                                                                argValues,
+                                                                name: event.detail.key,
+                                                                value: event.detail.value,
+                                                            }),
+                                                        });
+                                                    },
+                                                )}
+                                            ></${ViraForm}>
+                                        </div>
+                                    `
+                                  : nothing}
+                              <div class="field-group">
                                   <span>Environment variables</span>
                                   <span class="faint">
                                       Set on the bot's command and its AI threads. A provider API
@@ -211,7 +317,7 @@ export const VirBotsSettings = defineAppElement<{
                                       provider's own login.
                                   </span>
                                   <${ViraJsonForm.assign({
-                                      value: edits?.env ?? bot.env,
+                                      value: edits?.env || bot.env,
                                       schema: {
                                           type: 'object',
                                           additionalProperties: {
@@ -224,6 +330,7 @@ export const VirBotsSettings = defineAppElement<{
                                               await save({
                                                   fields,
                                                   env: event.detail,
+                                                  argValues: edits?.argValues,
                                               });
                                           }
                                       })}

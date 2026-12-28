@@ -1,4 +1,8 @@
 import {
+    canAccessActivity,
+    canAccessPane,
+    getMemberAccess,
+    isPluginAllowed,
     pluginCodeEndpoint,
     pluginDecisionEndpoint,
     pluginsEndpoint,
@@ -17,6 +21,8 @@ import {
     getObjectTypedValues,
     getOrSetFromMap,
     typedObjectFromEntries,
+    type MaybePromise,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, isObservableBase, listen, Observable} from 'element-vir';
@@ -30,7 +36,9 @@ import {
     ViraSize,
     type ViraIconSvg,
 } from 'vira';
+import * as coreFrontend from '../index.js';
 import {fetchApi} from './api-client.js';
+import {readLoginState} from './auth.js';
 import {reloadOnce} from './backend-watchdog.js';
 import {
     defineActivity,
@@ -39,6 +47,7 @@ import {
     SettingsSection,
     type AnyActivityDefinition,
     type AnyPaneDefinition,
+    type AnySettingsSectionContribution,
     type AppServices,
     type PaneDefinition,
     type PluginDefinition,
@@ -68,11 +77,13 @@ export type PluginContributions = Readonly<{
         | 'folderMenuSources']-?: NonNullable<PluginDefinition[Key]>;
 }>;
 
+const emptyContributions: ReadonlyArray<never> = [];
+
 async function fetchPlugins() {
     return await fetchApi(pluginsEndpoint, HttpMethod.Get);
 }
 
-const sharedModuleImports: Readonly<Record<SharedModuleName, () => Promise<unknown>>> = {
+const sharedModuleImports: Readonly<Record<SharedModuleName, () => MaybePromise<unknown>>> = {
     [SharedModuleName.ElementVir]() {
         return import('element-vir');
     },
@@ -83,7 +94,7 @@ const sharedModuleImports: Readonly<Record<SharedModuleName, () => Promise<unkno
         return import('@agent-storm/common');
     },
     [SharedModuleName.CoreFrontend]() {
-        return import('../index.js');
+        return coreFrontend;
     },
 };
 
@@ -98,7 +109,7 @@ const sharedModulesExposure: {
  * pulls in all of vira, icons included.
  */
 function exposeSharedModules() {
-    sharedModulesExposure.promise ??= Promise.all(
+    sharedModulesExposure.promise ||= Promise.all(
         getObjectTypedValues(SharedModuleName).map(async (name) => {
             return [
                 name,
@@ -122,7 +133,9 @@ function listIds(entries: ReadonlyArray<Readonly<{id: string}>> | undefined) {
 
 /** Takes `isStartedWithApp` so the activities are not first mapped to a copy with that field. */
 function listActivities<
-    const Activity extends Readonly<Pick<PluginActivityContribution, 'id' | 'isEnabledByDefault'>>,
+    const Activity extends Readonly<
+        SelectFrom<PluginActivityContribution, {id: true; isEnabledByDefault: true}>
+    >,
 >(
     activities: ReadonlyArray<Readonly<Activity>> | undefined,
     isStartedWithApp: (activity: Readonly<Activity>) => boolean,
@@ -186,6 +199,9 @@ function readPluginModule({
 }
 
 const pluginCodeCacheName = 'agent-storm-plugin-code';
+const pluginCodeCache: {opening: Promise<Cache | undefined> | undefined} = {
+    opening: undefined,
+};
 
 function createPluginCodeCacheKey({
     pluginId,
@@ -222,10 +238,13 @@ async function storePluginCode({
         pluginId,
         contentHash: '',
     });
-    const staleKeys = (await cache.keys()).filter((request) => {
-        return request.url.includes(pluginPrefix);
+    const deletions: Promise<boolean>[] = [];
+    (await cache.keys()).forEach((request) => {
+        if (request.url.includes(pluginPrefix)) {
+            deletions.push(cache.delete(request));
+        }
     });
-    await Promise.all(staleKeys.map(async (key) => await cache.delete(key)));
+    await Promise.all(deletions);
     await cache.put(
         createPluginCodeCacheKey({
             pluginId,
@@ -241,7 +260,10 @@ async function storePluginCode({
  * every load. The server only lists a hash it serves as approved, so cached code is that code.
  */
 async function readPluginCode(plugin: Readonly<PluginEntry>) {
-    const cache = await openPluginCodeCache();
+    pluginCodeCache.opening ||= openPluginCodeCache().finally(() => {
+        pluginCodeCache.opening = undefined;
+    });
+    const cache = await pluginCodeCache.opening;
     const cachedResponse = await cache
         ?.match(
             createPluginCodeCacheKey({
@@ -442,12 +464,19 @@ export function indexContributionsById<const Entry extends Readonly<{id: string}
     entries: ReadonlyArray<Entry>,
 ) {
     const byId = new Map<Entry['id'], Entry>();
-    entries.forEach((entry) => {
+    addContributionsToIndex(byId, entries);
+    return byId;
+}
+
+function addContributionsToIndex<const Entry extends Readonly<{id: string}>>(
+    byId: Map<Entry['id'], Entry>,
+    entries: ReadonlyArray<Entry> | undefined,
+) {
+    entries?.forEach((entry) => {
         if (!byId.has(entry.id)) {
             byId.set(entry.id, entry);
         }
     });
-    return byId;
 }
 
 function reuseContributionList<Contribution>({
@@ -463,6 +492,19 @@ function reuseContributionList<Contribution>({
         : next;
 }
 
+function collectPluginSettingsSections(plugins: ReadonlyArray<PluginDefinition>) {
+    const sections: AnySettingsSectionContribution[] = [];
+    plugins.forEach((plugin) => {
+        for (const section of plugin.settingsSections || emptyContributions) {
+            sections.push(section);
+        }
+        if (plugin.settings) {
+            sections.push(createPluginSettingsSection(plugin));
+        }
+    });
+    return sections;
+}
+
 const isStatusPending: Readonly<Record<PluginStatus, boolean>> = {
     [PluginStatus.Active]: false,
     [PluginStatus.NeedsApproval]: true,
@@ -475,7 +517,9 @@ const isStatusPending: Readonly<Record<PluginStatus, boolean>> = {
 };
 
 /** Whether a plugin waits on the user's approval, so its panes and activities show disabled. */
-export function isPluginPending(plugin: Readonly<Pick<PluginEntry, 'status' | 'manifest'>>) {
+export function isPluginPending(
+    plugin: Readonly<SelectFrom<PluginEntry, {status: true; manifest: true}>>,
+) {
     return !!plugin.manifest && isStatusPending[plugin.status];
 }
 
@@ -577,9 +621,9 @@ export function createPluginRegistry({
     const destroyObservable = observable.destroy.bind(observable);
     const lazyContributionsByPlugin = new WeakMap<
         Readonly<PluginEntry>,
-        Pick<PluginContributions, 'activities' | 'panes'> &
-            Readonly<{lazy: ReadonlyArray<AnyActivityDefinition | AnyPaneDefinition>}>
+        SelectFrom<PluginContributions, {activities: true; panes: true}>
     >();
+    const pluginLoads = new Map<PluginEntry['id'], PluginLoad>();
     const tracking: {
         lastLoadRequest:
             | Readonly<{
@@ -589,11 +633,11 @@ export function createPluginRegistry({
             | undefined;
         /** The latest response applied, to apply again when a plugin is requested. */
         response: Readonly<PluginsResponse> | undefined;
+        lastRequestedContributionIds: ReadonlySet<string> | undefined;
         /** Drops a response a newer one overtook while its plugins loaded. Undefined after cleanup. */
         applyCount: number | undefined;
-        requestedPluginIds: ReadonlyArray<string>;
+        requestedPluginIds: ReadonlySet<string>;
         isAllRequested: boolean;
-        loads: Readonly<Record<string, PluginLoad>>;
         /** Each running plugin's `startWithApp` removers, by plugin id. */
         stops: Readonly<Record<string, ReadonlyArray<() => void>>>;
         /** Created once per window, so blocking and unblocking a plugin keeps its state. */
@@ -602,10 +646,10 @@ export function createPluginRegistry({
     } = {
         lastLoadRequest: undefined,
         response: undefined,
+        lastRequestedContributionIds: undefined,
         applyCount: 0,
-        requestedPluginIds: [],
+        requestedPluginIds: new Set(),
         isAllRequested: false,
-        loads: {},
         stops: {},
         activityStates: {},
         stateListenerRemovers: [],
@@ -624,7 +668,7 @@ export function createPluginRegistry({
         activePluginsById: ReadonlyMap<PluginEntry['id'], ReadonlyArray<PluginEntry>>;
         dependents: ReadonlyArray<string>;
     }>): PluginLoad {
-        const existing = tracking.loads[plugin.id];
+        const existing = pluginLoads.get(plugin.id);
         /** A failed load is retried with the new code. A loaded one keeps running its old code. */
         const isRetry = existing && existing.contentHash !== plugin.contentHash;
         if (existing && !isRetry) {
@@ -636,32 +680,34 @@ export function createPluginRegistry({
                 if (previous?.definition) {
                     return previous;
                 }
-                const dependencyProblems = await Promise.all(
-                    (plugin.manifest?.dependencies || []).map(async (dependencyId) => {
-                        const dependency = activePluginsById.get(dependencyId)?.[0];
-                        if (dependents.includes(dependencyId)) {
-                            return `It and '${dependencyId}' depend on each other.`;
-                        } else if (!dependency) {
-                            return `The plugin it depends on, '${dependencyId}', isn't running.`;
-                        }
-                        const result = await loadPlugin({
-                            plugin: dependency,
-                            activePluginsById,
-                            dependents: [
-                                ...dependents,
-                                plugin.id,
-                            ],
-                        }).result;
-                        return result.problem
-                            ? `The plugin it depends on, '${dependencyId}', failed to load.`
-                            : '';
-                    }),
-                );
-                const dependencyProblem = dependencyProblems.find(check.isTruthy);
-                if (dependencyProblem) {
-                    return {
-                        problem: dependencyProblem,
-                    };
+                if (plugin.manifest?.dependencies?.length) {
+                    const dependencyProblems = await Promise.all(
+                        plugin.manifest.dependencies.map(async (dependencyId) => {
+                            const dependency = activePluginsById.get(dependencyId)?.[0];
+                            if (dependents.includes(dependencyId)) {
+                                return `It and '${dependencyId}' depend on each other.`;
+                            } else if (!dependency) {
+                                return `The plugin it depends on, '${dependencyId}', isn't running.`;
+                            }
+                            const result = await loadPlugin({
+                                plugin: dependency,
+                                activePluginsById,
+                                dependents: [
+                                    ...dependents,
+                                    plugin.id,
+                                ],
+                            }).result;
+                            return result.problem
+                                ? `The plugin it depends on, '${dependencyId}', failed to load.`
+                                : '';
+                        }),
+                    );
+                    const dependencyProblem = dependencyProblems.find(check.isTruthy);
+                    if (dependencyProblem) {
+                        return {
+                            problem: dependencyProblem,
+                        };
+                    }
                 }
                 try {
                     return {
@@ -675,18 +721,21 @@ export function createPluginRegistry({
                 }
             }),
         };
-        tracking.loads = {
-            ...tracking.loads,
-            [plugin.id]: load,
-        };
+        pluginLoads.set(plugin.id, load);
         return load;
     }
 
-    function ensureActivityStates(activities: ReadonlyArray<AnyActivityDefinition>) {
-        const newActivities = activities.filter(
-            (activity) => !Object.hasOwn(tracking.activityStates, activity.id),
-        );
-        if (!newActivities.length) {
+    function ensureActivityStates(plugins: ReadonlyArray<Readonly<PluginDefinition>>) {
+        let newActivities: AnyActivityDefinition[] | undefined;
+        plugins.forEach(({activities}) => {
+            activities?.forEach((activity) => {
+                if (!Object.hasOwn(tracking.activityStates, activity.id)) {
+                    newActivities ||= [];
+                    newActivities.push(activity);
+                }
+            });
+        });
+        if (!newActivities) {
             return;
         }
         const created = newActivities.map((activity) => {
@@ -775,7 +824,7 @@ export function createPluginRegistry({
         const plugins = candidates.filter((plugin) => {
             const collision = isTaken(plugin)
                 ? plugin.id
-                : (plugin.activities?.find(isTaken) ?? plugin.panes?.find(isTaken))?.id;
+                : (plugin.activities?.find(isTaken) || plugin.panes?.find(isTaken))?.id;
             if (collision) {
                 problems.set(plugin.id, `Another plugin already uses the id '${collision}'.`);
                 return false;
@@ -800,19 +849,41 @@ export function createPluginRegistry({
             return;
         }
         const applyCount = ++tracking.applyCount;
-        tracking.response = response;
+        if (tracking.response !== response) {
+            tracking.response = response;
+            tracking.lastRequestedContributionIds = undefined;
+        }
+        const access = getMemberAccess(readLoginState().user);
+        function canUseActivity({id}: Readonly<{id: string}>) {
+            return canAccessActivity({
+                access,
+                activityId: id,
+            });
+        }
+        function canUsePane({id}: Readonly<{id: string}>) {
+            return canAccessPane({
+                access,
+                paneId: id,
+            });
+        }
         const activePlugins: PluginEntry[] = [];
+        const pendingPlugins: PluginEntry[] = [];
         const requestedIds = new Set(
             tracking.isAllRequested ? undefined : tracking.requestedPluginIds,
         );
         response?.plugins.forEach((plugin) => {
             if (plugin.status !== PluginStatus.Active) {
+                if (isPluginPending(plugin) && !access) {
+                    pendingPlugins.push(plugin);
+                }
                 return;
             }
             activePlugins.push(plugin);
             if (
                 tracking.isAllRequested ||
-                plugin.manifest?.activities.some((activity) => activity.isStartedWithApp)
+                plugin.manifest?.activities.some(
+                    (activity) => activity.isStartedWithApp && canUseActivity(activity),
+                )
             ) {
                 requestedIds.add(plugin.id);
             }
@@ -830,33 +901,34 @@ export function createPluginRegistry({
                 });
             });
         }
+        async function loadRequestedPlugin(plugin: Readonly<PluginEntry>) {
+            const result = await loadPlugin({
+                plugin,
+                activePluginsById,
+                dependents: [],
+            }).result;
+            return {
+                plugin,
+                isOutdated: !!result.definition && result.runningContentHash !== plugin.contentHash,
+                ...result,
+            };
+        }
+
+        const requestedLoads = [];
+        let needsVira = false;
+        for (const plugin of activePlugins) {
+            if (requestedIds.has(plugin.id)) {
+                requestedLoads.push(loadRequestedPlugin(plugin));
+            } else {
+                needsVira ||= !!plugin.manifest?.panes.length;
+            }
+        }
         const [
             loaded,
             viraModule,
         ] = await Promise.all([
-            Promise.all(
-                activePlugins
-                    .filter((plugin) => requestedIds.has(plugin.id))
-                    .map(async (plugin) => {
-                        const result = await loadPlugin({
-                            plugin,
-                            activePluginsById,
-                            dependents: [],
-                        }).result;
-                        return {
-                            plugin,
-                            isOutdated:
-                                !!result.definition &&
-                                result.runningContentHash !== plugin.contentHash,
-                            ...result,
-                        };
-                    }),
-            ),
-            activePlugins.some((plugin) => {
-                return !requestedIds.has(plugin.id) && plugin.manifest?.panes.length;
-            })
-                ? sharedModuleImports[SharedModuleName.Vira]()
-                : undefined,
+            Promise.all(requestedLoads),
+            needsVira ? sharedModuleImports[SharedModuleName.Vira]() : undefined,
         ]);
         if (applyCount !== tracking.applyCount) {
             return;
@@ -868,7 +940,6 @@ export function createPluginRegistry({
             reloadOnce();
             return;
         }
-        const pendingPlugins = (response?.plugins || []).filter(isPluginPending);
         const outdatedPluginIds: string[] = [];
         const {plugins: runningPlugins, problems: collisionProblems} = dropCollisions(
             filterMap(
@@ -877,35 +948,53 @@ export function createPluginRegistry({
                     if (definition && isOutdated) {
                         outdatedPluginIds.push(plugin.id);
                     }
-                    return definition;
+                    if (
+                        !definition ||
+                        !isPluginAllowed({
+                            manifest: plugin.manifest,
+                            access,
+                        })
+                    ) {
+                        return undefined;
+                    }
+                    return access
+                        ? {
+                              ...definition,
+                              activities: definition.activities?.filter(canUseActivity),
+                              panes: definition.panes?.filter(canUsePane),
+                          }
+                        : definition;
                 },
                 check.isDefined,
             ),
         );
         const runningPluginsById = indexContributionsById(runningPlugins);
-        const byPlugin = activePlugins.map((plugin) => {
+        const activitiesById = new Map<AnyActivityDefinition['id'], AnyActivityDefinition>();
+        const panesById = new Map<AnyPaneDefinition['id'], AnyPaneDefinition>();
+        const lazyDefinitions = new Set<AnyActivityDefinition | AnyPaneDefinition>();
+        activePlugins.forEach((plugin) => {
             const lazyManifest = requestedIds.has(plugin.id) ? undefined : plugin.manifest;
             if (!lazyManifest) {
                 const running = runningPluginsById.get(plugin.id);
-                return {
-                    activities: running?.activities || [],
-                    panes: running?.panes || [],
-                    lazy: [],
-                };
+                addContributionsToIndex(activitiesById, running?.activities);
+                addContributionsToIndex(panesById, running?.panes);
+                return;
             }
-            return getOrSetFromMap(lazyContributionsByPlugin, plugin, () => {
+            const lazy = getOrSetFromMap(lazyContributionsByPlugin, plugin, () => {
                 function load() {
                     requestPlugins([
                         plugin.id,
                     ]);
                 }
-                const activities = lazyManifest.activities.map((contribution) => {
-                    return createLazyActivity({
-                        contribution,
-                        load,
+                const activities = lazyManifest.activities
+                    .filter(canUseActivity)
+                    .map((contribution) => {
+                        return createLazyActivity({
+                            contribution,
+                            load,
+                        });
                     });
-                });
-                const panes = lazyManifest.panes.map((contribution) => {
+                const panes = lazyManifest.panes.filter(canUsePane).map((contribution) => {
                     return createLazyPane({
                         contribution,
                         viraModule,
@@ -915,23 +1004,14 @@ export function createPluginRegistry({
                 return {
                     activities,
                     panes,
-                    lazy: [
-                        ...activities,
-                        ...panes,
-                    ],
                 };
             });
+            addContributionsToIndex(activitiesById, lazy.activities);
+            addContributionsToIndex(panesById, lazy.panes);
+            lazy.activities.forEach((activity) => lazyDefinitions.add(activity));
+            lazy.panes.forEach((pane) => lazyDefinitions.add(pane));
         });
-        const lazyDefinitions = new Set<AnyActivityDefinition | AnyPaneDefinition>(
-            byPlugin.flatMap((entry) => entry.lazy),
-        );
-        const activitiesById = indexContributionsById(
-            byPlugin.flatMap((entry) => entry.activities),
-        );
-        const panesById = indexContributionsById([
-            ...byPlugin.flatMap((entry) => entry.panes),
-            ...hostPanes,
-        ]);
+        addContributionsToIndex(panesById, hostPanes);
         const activities = [...activitiesById.values()];
         const pendingActivityIds: string[] = [];
         const pendingPanes: PluginPaneContribution[] = [];
@@ -953,7 +1033,7 @@ export function createPluginRegistry({
                 }
             });
         });
-        ensureActivityStates(runningPlugins.flatMap((plugin) => plugin.activities || []));
+        ensureActivityStates(runningPlugins);
         syncStarted(runningPluginsById);
         const previousContributions = observable.value.contributions;
         const unloadedIds: string[] = [];
@@ -986,24 +1066,25 @@ export function createPluginRegistry({
                 }),
                 paneGroupExtensions: reuseContributionList({
                     previous: previousContributions.paneGroupExtensions,
-                    next: runningPlugins.flatMap((plugin) => plugin.paneGroupExtensions || []),
+                    next: runningPlugins.flatMap(
+                        (plugin) => plugin.paneGroupExtensions || emptyContributions,
+                    ),
                 }),
-                settingsSections: runningPlugins.flatMap((plugin) => {
-                    return [
-                        ...(plugin.settingsSections || []),
-                        ...(plugin.settings ? [createPluginSettingsSection(plugin)] : []),
-                    ];
-                }),
-                onboardingSteps: runningPlugins.flatMap((plugin) => plugin.onboardingSteps || []),
-                shortcutActions: runningPlugins.flatMap((plugin) => plugin.shortcutActions || []),
+                settingsSections: collectPluginSettingsSections(runningPlugins),
+                onboardingSteps: runningPlugins.flatMap(
+                    (plugin) => plugin.onboardingSteps || emptyContributions,
+                ),
+                shortcutActions: runningPlugins.flatMap(
+                    (plugin) => plugin.shortcutActions || emptyContributions,
+                ),
                 notificationTypes: runningPlugins.flatMap(
-                    (plugin) => plugin.notificationTypes || [],
+                    (plugin) => plugin.notificationTypes || emptyContributions,
                 ),
                 priorityReasonSources: runningPlugins.flatMap(
-                    (plugin) => plugin.priorityReasonSources || [],
+                    (plugin) => plugin.priorityReasonSources || emptyContributions,
                 ),
                 folderMenuSources: runningPlugins.flatMap(
-                    (plugin) => plugin.folderMenuSources || [],
+                    (plugin) => plugin.folderMenuSources || emptyContributions,
                 ),
             },
             problems: {
@@ -1035,16 +1116,17 @@ export function createPluginRegistry({
 
     /** Loads each plugin of `pluginIds` that isn't loaded yet, once it's active. */
     function requestPlugins(pluginIds: ReadonlyArray<string>) {
-        const newIds = pluginIds.filter((pluginId) => {
-            return !tracking.requestedPluginIds.includes(pluginId);
+        let nextRequestedPluginIds: Set<string> | undefined;
+        pluginIds.forEach((pluginId) => {
+            if (!tracking.requestedPluginIds.has(pluginId)) {
+                nextRequestedPluginIds ||= new Set(tracking.requestedPluginIds);
+                nextRequestedPluginIds.add(pluginId);
+            }
         });
-        if (!newIds.length) {
+        if (!nextRequestedPluginIds) {
             return;
         }
-        tracking.requestedPluginIds = [
-            ...tracking.requestedPluginIds,
-            ...newIds,
-        ];
+        tracking.requestedPluginIds = nextRequestedPluginIds;
         applyRequests();
     }
 
@@ -1098,7 +1180,12 @@ export function createPluginRegistry({
         requestPlugins,
         /** Loads the plugins adding the activities and panes `contributionIds` name. */
         requestContributions(contributionIds: ReadonlyArray<string>) {
-            if (!contributionIds.length || !tracking.response) {
+            const previousIds = tracking.lastRequestedContributionIds;
+            if (
+                !contributionIds.length ||
+                !tracking.response ||
+                (previousIds && contributionIds.every((id) => previousIds.has(id)))
+            ) {
                 return;
             }
             const requestedIds = new Set(contributionIds);
@@ -1106,18 +1193,18 @@ export function createPluginRegistry({
                 return requestedIds.has(id);
             }
 
-            requestPlugins(
-                filterMap(
-                    tracking.response.plugins,
-                    ({id, manifest}) => {
-                        return manifest?.activities.some(isRequested) ||
-                            manifest?.panes.some(isRequested)
-                            ? id
-                            : undefined;
-                    },
-                    check.isDefined,
-                ),
+            const pluginIds = filterMap(
+                tracking.response.plugins,
+                ({id, manifest}) => {
+                    return manifest?.activities.some(isRequested) ||
+                        manifest?.panes.some(isRequested)
+                        ? id
+                        : undefined;
+                },
+                check.isDefined,
             );
+            tracking.lastRequestedContributionIds = requestedIds;
+            requestPlugins(pluginIds);
         },
         /** Loads every active plugin, now and as more turn active. */
         requestAll() {

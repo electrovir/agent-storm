@@ -74,7 +74,7 @@ export const terminalPluginId = 'terminal';
 export enum DiffView {
     /** The folder's own working tree. */
     Source = 'source',
-    /** The copy of the branch that `/manual-review here` reviews in. */
+    /** The copy of the branch that its manual review runs in. */
     ManualReview = 'manualReview',
     /** Everything the folder's branch committed since it split from its PR's base branch. */
     PullRequest = 'pullRequest',
@@ -328,10 +328,7 @@ export const finishedPrStatuses: Readonly<Record<PrStatus, boolean>> = {
     [PrStatus.Closed]: true,
 };
 
-/**
- * Where a review stands, as the manual-review skill records it in
- * `~/.agent-storm/manual-review/state.json`.
- */
+/** Where a review stands, as Agent Storm records it in `~/.agent-storm/manual-review/state.json`. */
 export enum ManualReviewStatus {
     Started = 'started',
     Approved = 'approved',
@@ -341,11 +338,24 @@ export enum ManualReviewStatus {
     Aborted = 'aborted',
 }
 
-/** A verdict the manual-review skill posts, spelled as its `/manual-review` subcommand. */
+/** A verdict a manual review posts. */
 export enum ManualReviewVerdict {
     Approve = 'approve',
     RequestChanges = 'request-changes',
     Comment = 'comment',
+}
+
+/**
+ * What an admin can trust a PR by, spelled as agent-storm-util's trusted review source keys. A PR's
+ * code only runs once its source (its repo or that repo's owner) and its author are both trusted.
+ */
+export enum ReviewTrustKind {
+    /** A repo, named `<owner>/<repo>`. */
+    Repo = 'repo',
+    /** Every repo of a user or org. */
+    Owner = 'owner',
+    /** A user who opens PRs. */
+    Author = 'author',
 }
 
 /**

@@ -144,7 +144,7 @@ const prismaLanguage = StreamLanguage.define<PrismaState>({
         } else {
             const role = identifierRoles[state.next](text);
             state.next = role.next;
-            return role.token ?? null;
+            return role.token || null;
         }
     },
     languageData: {

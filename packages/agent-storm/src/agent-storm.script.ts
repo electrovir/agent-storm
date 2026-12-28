@@ -14,7 +14,6 @@ import {
     launcherLogPath,
     launcherOriginPath,
     pendingAuthSecretPath,
-    versionsDir,
 } from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {execFile, spawn} from 'node:child_process';
@@ -25,15 +24,16 @@ import {request as httpsRequest} from 'node:https';
 import {connect} from 'node:net';
 import {resolve} from 'node:path';
 import {promisify} from 'node:util';
-import {defaultPorts, PortEnvVar, readEnvPort} from './ports.js';
-import {ReleaseDir} from './release-layout.js';
 import {
     activateVersion,
-    fetchLatestVersion,
+    doesPathExist,
+    fetchLatestPublishedVersion,
     getVersionDir,
-    installRelease,
-    readActiveVersions,
-} from './versions.js';
+    readLocalVersionStatus,
+} from 'update-vir';
+import {defaultPorts, PortEnvVar, readEnvPort} from './ports.js';
+import {ReleaseDir} from './release-layout.js';
+import {agentStormUpdateConfig, getReleaseDir} from './update-config.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -117,18 +117,34 @@ async function readLauncherOrigin() {
 }
 
 async function readOrInstallActiveVersion() {
-    const activeVersions = await readActiveVersions(versionsDir);
-    if (activeVersions) {
-        return activeVersions.active;
-    }
-    const version = await fetchLatestVersion();
-    log.info(`Installing Agent Storm ${version}...`);
-    await installRelease({
-        versionsDir,
-        version,
+    const activeVersions = await readLocalVersionStatus({
+        config: agentStormUpdateConfig,
     });
+    if (activeVersions) {
+        if (await doesPathExist(getReleaseDir(activeVersions.active))) {
+            return activeVersions.active;
+        }
+        /**
+         * An install from before releases unpacked into `app` has the same `active.json` but no
+         * `app` folder, and `activateVersion` leaves an installed version folder as it is.
+         */
+        await rm(
+            getVersionDir({
+                config: agentStormUpdateConfig,
+                version: activeVersions.active,
+            }),
+            {
+                recursive: true,
+                force: true,
+            },
+        );
+    }
+    const version = await fetchLatestPublishedVersion({
+        config: agentStormUpdateConfig,
+    });
+    log.info(`Installing Agent Storm ${version}...`);
     await activateVersion({
-        versionsDir,
+        config: agentStormUpdateConfig,
         version,
     });
     return version;
@@ -215,16 +231,7 @@ if (await isPortTaken(port)) {
     await rm(launcherOriginPath, {
         force: true,
     });
-    await startLauncher(
-        resolve(
-            getVersionDir({
-                versionsDir,
-                version,
-            }),
-            ReleaseDir.Server,
-            'launcher.js',
-        ),
-    );
+    await startLauncher(resolve(getReleaseDir(version), ReleaseDir.Server, 'launcher.js'));
     const logCursor = {
         offset: 0,
     };

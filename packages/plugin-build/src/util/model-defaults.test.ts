@@ -7,10 +7,15 @@ import {
 } from '@agent-storm/common';
 import {type AppContext, createFolderData} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {AiProvider, ReasoningEffort} from '../build-api.js';
 import {type ModelDefault, writeModelDefaults} from './model-default-settings.js';
-import {saveFolderAuthDefault, saveFolderModelDefault} from './model-defaults.js';
+import {
+    resolveModelDefault,
+    saveFolderAuthDefault,
+    saveFolderModelDefault,
+} from './model-defaults.js';
 
 const folder = '/repos/example';
 
@@ -25,7 +30,7 @@ const folderDefault: ModelDefault = {
  * returns the settings requests it made.
  */
 async function recordRequests(
-    save: (context: Readonly<Pick<AppContext, 'folderData'>>) => Promise<void>,
+    save: (context: Readonly<SelectFrom<AppContext, {folderData: true}>>) => Promise<void>,
 ) {
     const folderData = createFolderData();
     const originalFetch = globalThis.fetch;
@@ -159,5 +164,98 @@ describe(saveFolderAuthDefault.name, () => {
                 });
             }),
         );
+    });
+});
+
+describe(resolveModelDefault.name, () => {
+    const globalDefault: ModelDefault = {
+        provider: AiProvider.Claude,
+        model: 'claude-opus-5',
+        effort: ReasoningEffort.High,
+    };
+
+    function createContext(globalModel: ModelDefault | undefined) {
+        const folderData = createFolderData();
+        folderData.setValue({
+            ...folderData.value,
+            snapshot: {
+                folders: [],
+                repos: [],
+                settings: writeModelDefaults({
+                    settings: defaultSettings,
+                    defaults: {
+                        global: globalModel,
+                        folders: {
+                            [folder]: folderDefault,
+                        },
+                        origins: undefined,
+                    },
+                }),
+            },
+        });
+        return folderData;
+    }
+
+    it('is undefined without settings', () => {
+        const folderData = createFolderData();
+        assert.isUndefined(
+            resolveModelDefault({
+                context: {
+                    folderData,
+                },
+                folder,
+            }),
+        );
+        folderData.destroy();
+    });
+
+    it('prefers the folder default over the global one', () => {
+        const folderData = createContext(globalDefault);
+        assert.deepEquals(
+            resolveModelDefault({
+                context: {
+                    folderData,
+                },
+                folder,
+            }),
+            folderDefault,
+        );
+        assert.deepEquals(
+            resolveModelDefault({
+                context: {
+                    folderData,
+                },
+                folder: '/repos/other',
+            }),
+            globalDefault,
+        );
+        folderData.destroy();
+    });
+
+    it('resolves a new settings object to its new default', () => {
+        const folderData = createContext(globalDefault);
+        const context = {
+            folderData,
+        };
+        resolveModelDefault({
+            context,
+            folder: '/repos/other',
+        });
+        const nextGlobal: ModelDefault = {
+            ...globalDefault,
+            model: 'claude-sonnet-5',
+        };
+        folderData.setValue({
+            ...folderData.value,
+            snapshot: createContext(nextGlobal).value.snapshot,
+        });
+        assert.deepEquals(
+            resolveModelDefault({
+                context,
+                folder: '/repos/other',
+            }),
+            nextGlobal,
+        );
+        folderData.destroy();
     });
 });

@@ -5,6 +5,72 @@ import {EditorState, Text} from '@codemirror/state';
 import {diffConfig} from '../../util/vscode-diff.js';
 import {chunkSelectionsAtPointer, stageScopeLabel, toLineRange} from './diff-selection.js';
 
+describe(stageScopeLabel.name, () => {
+    it('counts lines across additions and uses hunks when a replacement is included', () => {
+        const contextLines = [
+            'unchanged one',
+            'unchanged two',
+            'unchanged three',
+        ];
+        const oldText = Text.of([
+            'start',
+            ...contextLines,
+            'prior version',
+            'end',
+        ]);
+        const labels = [
+            [
+                'prior version',
+                'second addition',
+            ],
+            [
+                'replacement',
+            ],
+        ].map((changedLines) => {
+            const newText = Text.of([
+                'start',
+                'first addition',
+                ...contextLines,
+                ...changedLines,
+                'end',
+            ]);
+            return stageScopeLabel(
+                chunkSelectionsAtPointer({
+                    view: {
+                        state: EditorState.create({
+                            doc: newText,
+                            selection: {
+                                anchor: 0,
+                                head: newText.length,
+                            },
+                        }),
+                        posAtCoords() {
+                            return 0;
+                        },
+                    },
+                    chunks: Chunk.build(oldText, newText, diffConfig),
+                    event: {
+                        clientX: 0,
+                        clientY: 0,
+                    },
+                    oldText,
+                }),
+            );
+        });
+
+        assert.deepEquals(labels, [
+            {
+                text: '2 lines',
+                isSingular: false,
+            },
+            {
+                text: '2 hunks',
+                isSingular: false,
+            },
+        ]);
+    });
+});
+
 describe(chunkSelectionsAtPointer.name, () => {
     it('keeps the selected line range in an addition without a final newline', () => {
         const oldText = Text.of(['']);

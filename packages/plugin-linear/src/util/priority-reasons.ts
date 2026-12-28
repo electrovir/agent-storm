@@ -24,7 +24,10 @@ const priorityLookupsByIssueList = new WeakMap<
 /** Spares each pass from rebuilding the reason text of an issue it already described. */
 const priorityReasonsByIssue = new WeakMap<Readonly<LinearPriorityIssue>, string>();
 
-/** Flags each Build thread whose title, folder, or branch names a ticket in a priority view. */
+/**
+ * Flags each Build thread whose title, folder, branch, or PR title names a ticket in a priority
+ * view.
+ */
 export const linearPriorityReasons: PriorityReasonSource = {
     findReasons({names, context}) {
         const linearState = findLinearState(context);

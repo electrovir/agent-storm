@@ -6,6 +6,7 @@ import {
     getObjectTypedValues,
     getOrSetFromMap,
     groupArrayBy,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {
     getHiddenPullRequestKeys,
@@ -204,21 +205,29 @@ export function findNextListedPullRequest({
     queueKind,
     hiddenPullRequests,
 }: Readonly<{
-    pullRequest: Readonly<Pick<ReviewQueuePr, 'owner' | 'repoName' | 'number'>>;
+    pullRequest: Readonly<SelectFrom<ReviewQueuePr, {owner: true; repoName: true; number: true}>>;
     queues: ReviewSidebarQueues;
     queueKind: PrQueueKind;
     hiddenPullRequests: ReadonlyArray<string>;
 }>) {
     const queuedPullRequests = queues[queueKind].queue?.pullRequests || [];
     const hiddenKeys = getHiddenPullRequestKeys(hiddenPullRequests);
-    const listedPullRequests = groupByRepo(
+    const listedGroups = groupByRepo(
         hiddenKeys
             ? groupPullRequestsByHidden(queuedPullRequests, hiddenKeys).get(false) || []
             : queuedPullRequests,
-    ).flatMap((group) => group.pullRequests);
+    );
+    const repoKey = toRepoKey(pullRequest);
+    const groupIndex = listedGroups.findIndex(({repo}) => repo === repoKey);
+    const group = listedGroups[groupIndex];
+    if (!group) {
+        return undefined;
+    }
     const routeKey = pullRequestRouteKey(pullRequest);
-    const index = listedPullRequests.findIndex((listedPullRequest) => {
+    const index = group.pullRequests.findIndex((listedPullRequest) => {
         return pullRequestRouteKey(listedPullRequest) === routeKey;
     });
-    return index === -1 ? undefined : listedPullRequests[index + 1];
+    return index < 0
+        ? undefined
+        : group.pullRequests[index + 1] || listedGroups[groupIndex + 1]?.pullRequests[0];
 }

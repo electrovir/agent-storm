@@ -5,6 +5,7 @@ import {
     sessionCloseEndpoint,
     sessionCreateEndpoint,
     sessionListEndpoint,
+    type SessionMeta,
     sessionRenameEndpoint,
 } from '@agent-storm/common';
 import {extractErrorMessage, mapEnumToObject, PromiseQueue} from '@augment-vir/common';
@@ -16,6 +17,109 @@ import {type FolderData} from './folder-data.js';
 type SessionRequest<Params> = Readonly<Omit<Params, 'folder'>>;
 
 export type FolderSessionsObservable = ReturnType<typeof createFolderSessions>;
+
+/**
+ * The session list returns every scope. Clear the queue entry at dispatch so later callers can see
+ * newer sessions.
+ */
+const queuedSessionReads = new Map<string, Promise<FolderSessions>>();
+const sessionDiscoveryBySnapshot = new WeakMap<
+    Readonly<FolderSessions>,
+    Readonly<{
+        idsByKind: Readonly<Record<PaneKind, ReadonlySet<string>>>;
+        statuses: ReadonlyArray<Readonly<PaneSessionStatus>>;
+        missingIds: ReadonlyArray<string> | undefined;
+    }>
+>();
+/**
+ * Most folders are read by one pane group, so a list first caches only the scope read first. A
+ * second scope replaces that entry with every scope's sessions.
+ */
+const sessionScopesByList = new WeakMap<
+    ReadonlyArray<SessionMeta>,
+    | Readonly<{scope: string; matches: ReadonlyArray<SessionMeta>}>
+    | ReadonlyMap<string, ReadonlyArray<SessionMeta>>
+>();
+
+function readScopedSessions({
+    sessions,
+    scope,
+}: Readonly<{sessions: ReadonlyArray<SessionMeta>; scope: string}>) {
+    const cached = sessionScopesByList.get(sessions);
+    if (!cached) {
+        const matches = sessions.filter((session) => (session.scope || '') === scope);
+        sessionScopesByList.set(sessions, {
+            scope,
+            matches: matches.length === sessions.length ? sessions : matches.slice(),
+        });
+        return matches;
+    } else if (!('scope' in cached)) {
+        return cached.get(scope)?.slice() || [];
+    } else if (cached.scope === scope) {
+        return cached.matches.slice();
+    } else {
+        const byScope = Map.groupBy(sessions, (session) => session.scope || '');
+        sessionScopesByList.set(sessions, byScope);
+        return byScope.get(scope)?.slice() || [];
+    }
+}
+
+function readMissingSessionIds({
+    sessions,
+    statuses,
+}: Readonly<{
+    sessions: Readonly<FolderSessions>;
+    statuses: ReadonlyArray<Readonly<PaneSessionStatus>>;
+}>) {
+    const cached = sessionDiscoveryBySnapshot.get(sessions);
+    if (cached?.statuses === statuses) {
+        return cached.missingIds;
+    }
+    const idsByKind =
+        cached?.idsByKind ||
+        mapEnumToObject(PaneKind, (kind) => {
+            /** Adds straight into the set, without an id array built first. */
+            const ids = new Set<string>();
+            sessions[kind].forEach(({id}) => {
+                ids.add(id);
+            });
+            return ids;
+        });
+    let missingIds: string[] | undefined;
+    statuses.forEach(({kind, sessionId}) => {
+        if (sessionId && !idsByKind[kind].has(sessionId)) {
+            missingIds ||= [];
+            missingIds.push(sessionId);
+        }
+    });
+    sessionDiscoveryBySnapshot.set(sessions, {
+        idsByKind,
+        statuses,
+        missingIds,
+    });
+    return missingIds;
+}
+
+function readFolderSessions(folder: string) {
+    return fetchApi(sessionListEndpoint, HttpMethod.Post, {
+        requestData: {
+            folder,
+        },
+    });
+}
+
+function queueFolderSessionRead(folder: string) {
+    const pending = queuedSessionReads.get(folder);
+    if (pending) {
+        return pending;
+    }
+    const scheduled = Promise.resolve().then(() => {
+        queuedSessionReads.delete(folder);
+        return readFolderSessions(folder);
+    });
+    queuedSessionReads.set(folder, scheduled);
+    return scheduled;
+}
 
 /**
  * One pane group's session tabs, loaded on creation. Each mutation replaces the list with the
@@ -30,6 +134,7 @@ export function createFolderSessions({
     folder: string;
     scope?: string | undefined;
 }>) {
+    const groupScope = scope || '';
     const observable = new Observable<{
         /**
          * Undefined until the first load resolves. The panes render nothing until then so a
@@ -52,8 +157,7 @@ export function createFolderSessions({
         sessions:
             | {
                   all: FolderSessions;
-                  idsByKind: Readonly<Record<PaneKind, ReadonlySet<string>>> | undefined;
-                  lastKnownStatuses: ReadonlyArray<Readonly<PaneSessionStatus>> | undefined;
+                  lastScannedStatuses: ReadonlyArray<Readonly<PaneSessionStatus>> | undefined;
               }
             | undefined;
         updateOrder: number;
@@ -72,12 +176,22 @@ export function createFolderSessions({
 
     function filterToScope(allSessions: Readonly<FolderSessions>) {
         return mapEnumToObject(PaneKind, (kind) => {
-            return allSessions[kind].filter((session) => {
-                return (
-                    (session.scope || '') === (scope || '') ||
-                    (!!folderWide.watchSessionId && session.id === folderWide.watchSessionId)
-                );
-            });
+            const sessions = allSessions[kind];
+            if (!sessions.length) {
+                return [];
+            } else if (folderWide.watchSessionId) {
+                return sessions.filter((session) => {
+                    return (
+                        (session.scope || '') === groupScope ||
+                        session.id === folderWide.watchSessionId
+                    );
+                });
+            } else {
+                return readScopedSessions({
+                    sessions,
+                    scope: groupScope,
+                });
+            }
         });
     }
 
@@ -108,8 +222,7 @@ export function createFolderSessions({
             folderWide.lastAppliedOrder = reloadOrder ?? ++folderWide.updateOrder;
             folderWide.sessions = {
                 all: allSessions,
-                idsByKind: undefined,
-                lastKnownStatuses: undefined,
+                lastScannedStatuses: undefined,
             };
             update({
                 sessions,
@@ -123,6 +236,9 @@ export function createFolderSessions({
                     reloadedSessionIds.delete(sessionId);
                 });
                 folderWide.reloadedSessionIds = reloadedSessionIds;
+                if (folderWide.sessions) {
+                    folderWide.sessions.lastScannedStatuses = undefined;
+                }
             }
             if (reloadOrder == undefined || reloadOrder >= folderWide.lastAppliedOrder) {
                 reportError(error);
@@ -134,17 +250,15 @@ export function createFolderSessions({
     function reload(discoveredSessionIds?: ReadonlyArray<string>) {
         const reloadOrder = ++folderWide.updateOrder;
         return applySessions(
-            fetchApi(sessionListEndpoint, HttpMethod.Post, {
-                requestData: {
-                    folder,
-                },
-            }),
+            discoveredSessionIds?.length
+                ? queueFolderSessionRead(folder)
+                : readFolderSessions(folder),
             reloadOrder,
             discoveredSessionIds,
         );
     }
 
-    void reload();
+    void applySessions(queueFolderSessionRead(folder), ++folderWide.updateOrder);
 
     return Object.assign(observable, {
         reportError,
@@ -161,7 +275,6 @@ export function createFolderSessions({
             folderListing?: NonNullable<FolderData['live']>['listing'] | undefined;
         }>) {
             const sessions = folderWide.sessions;
-            const discoverySnapshot = folderListing ?? sessionStatuses;
             if (watchSessionId !== folderWide.watchSessionId) {
                 folderWide.watchSessionId = watchSessionId;
                 if (sessions) {
@@ -173,46 +286,27 @@ export function createFolderSessions({
             if (
                 !sessions ||
                 !sessionStatuses.length ||
-                discoverySnapshots.has(discoverySnapshot) ||
-                sessions.lastKnownStatuses === sessionStatuses
+                sessions.lastScannedStatuses === sessionStatuses
             ) {
                 return;
             }
-            /** Built once and kept on `sessions`, so later renders reuse the id sets. */
-            const idsByKind = (sessions.idsByKind ??= mapEnumToObject(PaneKind, (kind) => {
-                /** Adds straight into the set, without an id array built first. */
-                const ids = new Set<string>();
-                sessions.all[kind].forEach(({id}) => {
-                    ids.add(id);
-                });
-                return ids;
-            }));
+            const discoverySnapshot = folderListing || sessionStatuses;
+            if (discoverySnapshots.has(discoverySnapshot)) {
+                return;
+            }
             /**
              * A tab the server opened on its own, like watch mode's, appears as a live session
              * first.
              */
-            /**
-             * One pass finds both whether any session is missing and which still need a reload.
-             * This runs on every pane group render, so it avoids an array per question.
-             */
-            let unlistedSessionIds: string[] | undefined;
-            const hasMissingSession = sessionStatuses.reduce(
-                (foundMissingSession, {kind, sessionId}) => {
-                    if (!sessionId || idsByKind[kind].has(sessionId)) {
-                        return foundMissingSession;
-                    }
-                    if (!folderWide.reloadedSessionIds.has(sessionId)) {
-                        unlistedSessionIds ??= [];
-                        unlistedSessionIds.push(sessionId);
-                    }
-                    return true;
-                },
-                false,
-            );
-            if (!hasMissingSession) {
-                sessions.lastKnownStatuses = sessionStatuses;
-                return;
-            } else if (!unlistedSessionIds) {
+            const missingIds = readMissingSessionIds({
+                sessions: sessions.all,
+                statuses: sessionStatuses,
+            });
+            const unlistedSessionIds = folderWide.reloadedSessionIds.size
+                ? missingIds?.filter((id) => !folderWide.reloadedSessionIds.has(id))
+                : missingIds;
+            sessions.lastScannedStatuses = sessionStatuses;
+            if (!unlistedSessionIds?.length) {
                 return;
             }
             discoverySnapshots.add(discoverySnapshot);

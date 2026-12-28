@@ -1,7 +1,7 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {ThreadItemKind, ThreadItemStatus, type ThreadItem} from '../build-api.js';
-import {buildMinimapTurns, getMinimapViewport} from './chat-minimap.js';
+import {buildMinimapTurns, getMinimapViewport, updateLastMinimapReply} from './chat-minimap.js';
 import {applyItemDelta} from './thread-timeline.js';
 
 function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
@@ -21,8 +21,40 @@ function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
     };
 }
 
+describe(updateLastMinimapReply.name, () => {
+    it('keeps the previous preview until the final reply has text', () => {
+        const turns = [
+            {
+                id: 'request',
+                userText: 'Check the build.',
+                replyText: 'Starting the build.',
+            },
+        ];
+        assert.strictEquals(
+            updateLastMinimapReply({
+                turns,
+                text: ' \n ',
+            }),
+            turns,
+        );
+        assert.deepEquals(
+            updateLastMinimapReply({
+                turns,
+                text: '  The build passes.  ',
+            }),
+            [
+                {
+                    id: 'request',
+                    userText: 'Check the build.',
+                    replyText: 'The build passes.',
+                },
+            ],
+        );
+    });
+});
+
 describe(buildMinimapTurns.name, () => {
-    it('pairs each user message with its last reply', () => {
+    it('pairs each user message with its last reply with text', () => {
         assert.deepEquals(
             buildMinimapTurns([
                 createItem({
@@ -41,6 +73,10 @@ describe(buildMinimapTurns.name, () => {
                 createItem({
                     kind: ThreadItemKind.AssistantMessage,
                     text: 'The build passes now.',
+                }),
+                createItem({
+                    kind: ThreadItemKind.AssistantMessage,
+                    text: ' \n ',
                 }),
                 createItem({
                     id: 'second',
@@ -167,6 +203,106 @@ function createTurnEntry(turnId: string, top: number) {
 }
 
 describe(getMinimapViewport.name, () => {
+    it('keeps an empty current turn ID when a later turn has an ID', () => {
+        const viewport = getMinimapViewport({
+            entries: [
+                createTurnEntry('', 0),
+                createTurnEntry('second', 100),
+            ],
+            view: {
+                top: 0,
+                bottom: 160,
+            },
+            contentBottom: 200,
+            jumpOffset: 24,
+        });
+        assert.strictEquals(viewport.currentId, '');
+    });
+
+    it('reuses the visible turn list while the current turn changes', () => {
+        const entries = [
+            createTurnEntry('first', 0),
+            createTurnEntry('second', 100),
+        ];
+        const viewport = {
+            entries,
+            view: {
+                top: 60,
+                bottom: 160,
+            },
+            contentBottom: 200,
+            jumpOffset: 24,
+        };
+        const first = getMinimapViewport(viewport);
+        const next = getMinimapViewport({
+            ...viewport,
+            view: {
+                top: 80,
+                bottom: 180,
+            },
+            previousInViewIds: first.inViewIds,
+        });
+        assert.strictEquals(next.inViewIds, first.inViewIds);
+        assert.deepEquals(
+            [
+                first.currentId,
+                next.currentId,
+            ],
+            [
+                'first',
+                'second',
+            ],
+        );
+        assert.deepEquals(
+            getMinimapViewport({
+                ...viewport,
+                entries: entries.with(1, createTurnEntry('replacement', 100)),
+                previousInViewIds: next.inViewIds,
+            }).inViewIds,
+            [
+                'first',
+                'replacement',
+            ],
+        );
+    });
+
+    it('reuses each turn measurement only within the current update', () => {
+        const positions = [
+            0,
+            100,
+            200,
+            300,
+        ];
+        const readsByTurn = new Map<number, number>();
+        const viewport = {
+            entries: positions.map((_top, index) => {
+                return {
+                    dataset: {
+                        turnId: `turn-${index}`,
+                    },
+                    getBoundingClientRect() {
+                        readsByTurn.set(index, (readsByTurn.get(index) ?? 0) + 1);
+                        return {
+                            top: positions[index] ?? 0,
+                        };
+                    },
+                };
+            }),
+            view: {
+                top: 90,
+                bottom: 210,
+            },
+            contentBottom: 400,
+            jumpOffset: 24,
+        };
+        assert.strictEquals(getMinimapViewport(viewport).currentId, 'turn-1');
+        assert.isLengthExactly([...readsByTurn], 3);
+        assert.isTrue([...readsByTurn.values()].every((reads) => reads === 1));
+
+        positions[1] = 140;
+        assert.strictEquals(getMinimapViewport(viewport).currentId, 'turn-0');
+    });
+
     it('highlights a partly visible turn and picks the turn at the jump offset', () => {
         assert.deepEquals(
             getMinimapViewport({

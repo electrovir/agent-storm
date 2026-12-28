@@ -40,6 +40,8 @@ jobs:
         name: 'Tagged Release'
         needs: build-release-asset
         runs-on: 'ubuntu-latest'
+        # Only this environment, which only `v*` tags can deploy to, holds the signing key.
+        environment: update-vir-release
         permissions:
             contents: write
 
@@ -50,10 +52,19 @@ jobs:
             - uses: actions/setup-node@v4.0.3
               with:
                   node-version-file: '.nvmrc'
+                  cache: 'npm'
+            # Installs the locked update-vir, so signing never runs whatever npx would fetch.
+            - name: install
+              run: npm ci
             - uses: actions/download-artifact@v4
               with:
                   name: release-asset
                   path: dist-release-asset
+            - name: sign release asset
+              working-directory: dist-release-asset
+              env:
+                  UPDATE_VIR_PRIVATE_KEY: ${{ secrets.UPDATE_VIR_PRIVATE_KEY }}
+              run: npx update-vir sign "$GITHUB_REF_NAME" *
             # Immutable releases reject assets once published, so the asset goes on a draft first.
             - name: publish release with its asset
               env:

@@ -25,6 +25,7 @@ import {
     getEnumValues,
     getObjectTypedEntries,
     getObjectTypedKeys,
+    getOrSetFromMap,
     log,
     omitObjectKeys,
     pickObjectKeys,
@@ -34,6 +35,7 @@ import {
     wait,
     type MaybePromise,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {
     createNulRecordReader,
@@ -53,6 +55,7 @@ import {convertDuration, createFullDateInUserTimezone, toLocaleString} from 'dat
 import {createHash} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat, mkdir, open, readFile, readlink, rm, stat, writeFile} from 'node:fs/promises';
+import {availableParallelism} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {
@@ -207,7 +210,7 @@ const watchEntryShape = defineShape({
 
 type WatchEntry = typeof watchEntryShape.runtimeType;
 
-export type WatchModeDeps = Pick<PluginServerHost, 'listFolders' | 'listFolderPrStatuses'>;
+export type WatchModeDeps = SelectFrom<PluginServerHost, {listFolderPrStatuses: true}>;
 
 const watchState: {
     entries: Readonly<Record<string, Readonly<WatchEntry>>>;
@@ -229,6 +232,14 @@ const gitHubPauseReasons: Readonly<Record<GitHubPollingDisableReason, string>> =
 };
 
 const maxPushCount = 10;
+/**
+ * Passes that may run at once across all watched folders, scaled to the CPU's core count. A merge
+ * to a shared base branch can give every watched PR a conflict together, and each pass then rebases
+ * and reinstalls dependencies, which pinned the CPU when they all ran at once.
+ */
+const maxRunningPassCount = Math.max(4, Math.floor(availableParallelism() / 4));
+/** Folders whose pass has passed the running-pass limit check but isn't recorded on its entry yet. */
+const startingPassFolders = new Set<string>();
 const maxPendingPolls = 36;
 
 /**
@@ -365,59 +376,103 @@ async function stopWatching({
     });
 }
 
+const watchFoldersByEntries = new WeakMap<
+    typeof watchState.entries,
+    Readonly<{
+        enabledFolders: ReadonlyArray<string>;
+        stoppedEntriesByFolder: ReadonlyMap<string, Readonly<WatchEntry>>;
+    }>
+>();
+
+function readWatchFolders() {
+    return getOrSetFromMap(watchFoldersByEntries, watchState.entries, () => {
+        const enabledFolders: string[] = [];
+        const stoppedEntriesByFolder = new Map<string, Readonly<WatchEntry>>();
+        getObjectTypedEntries(watchState.entries).forEach(
+            ([
+                folder,
+                entry,
+            ]) => {
+                if (entry.isEnabled) {
+                    enabledFolders.push(folder);
+                } else if (entry.closedPrNumber) {
+                    stoppedEntriesByFolder.set(folder, entry);
+                }
+            },
+        );
+        return {
+            enabledFolders,
+            stoppedEntriesByFolder,
+        };
+    });
+}
+
+/**
+ * Status rows already known to have a normalized path, so repeated passes over the same cached rows
+ * skip `normalizePath`.
+ */
+const canonicalPrStatusRows = new WeakSet<
+    ReturnType<WatchModeDeps['listFolderPrStatuses']>[number]
+>();
+
 /**
  * Turns watch mode back on in each folder it stopped in because the PR closed or merged, once the
  * folder list finds a different open PR on the branch.
  */
 async function resumeFoldersWithNewPr(deps: Readonly<WatchModeDeps>) {
-    const stoppedEntries = getObjectTypedEntries(watchState.entries).filter(
-        ([
-            ,
-            entry,
-        ]) => !entry.isEnabled && !!entry.closedPrNumber,
-    );
-    if (!stoppedEntries.length) {
+    const {stoppedEntriesByFolder} = readWatchFolders();
+    if (!stoppedEntriesByFolder.size) {
         return;
     }
-    const remainingPaths = new Set(stoppedEntries.map(([folder]) => folder));
     const foldersByPath = new Map<
         string,
         ReturnType<WatchModeDeps['listFolderPrStatuses']>[number]
     >();
     /** Stops scanning the folder list as soon as every stopped folder has its status. */
     for (const info of deps.listFolderPrStatuses()) {
-        const path = normalizePath(info.path);
-        if (remainingPaths.delete(path)) {
+        const isCanonical = canonicalPrStatusRows.has(info);
+        const path = isCanonical ? info.path : normalizePath(info.path);
+        if (!isCanonical && path === info.path) {
+            canonicalPrStatusRows.add(info);
+        }
+        if (stoppedEntriesByFolder.has(path) && !foldersByPath.has(path)) {
             foldersByPath.set(path, info);
-            if (!remainingPaths.size) {
+            if (foldersByPath.size === stoppedEntriesByFolder.size) {
                 break;
             }
         }
     }
-    await Promise.all(
-        stoppedEntries.map(
-            async ([
-                folder,
-                entry,
-            ]) => {
-                const info = foldersByPath.get(folder);
-                const prNumber = Number(info?.prUrl?.split('/').at(-1));
-                if (
-                    watchState.entries[folder] === entry &&
-                    info &&
-                    prNumber &&
-                    prNumber !== entry.closedPrNumber &&
-                    !finishedPrStatuses[info.prStatus]
-                ) {
-                    log.info(`Watching ${folder} again for its new PR #${prNumber}.`);
-                    await setWatchMode({
-                        folder,
-                        isEnabled: true,
-                    });
-                }
-            },
-        ),
-    );
+    let resuming: Promise<void>[] | undefined;
+    stoppedEntriesByFolder.forEach((entry, folder) => {
+        const info = foldersByPath.get(folder);
+        const prNumber = Number(info?.prUrl?.split('/').at(-1));
+        if (
+            watchState.entries[folder] === entry &&
+            info &&
+            prNumber &&
+            prNumber !== entry.closedPrNumber &&
+            !finishedPrStatuses[info.prStatus]
+        ) {
+            resuming ||= [];
+            resuming.push(
+                resumeFolderForPr({
+                    folder,
+                    prNumber,
+                }),
+            );
+        }
+    });
+    if (resuming) {
+        await Promise.all(resuming);
+    }
+}
+
+async function resumeFolderForPr({folder, prNumber}: Readonly<{folder: string; prNumber: number}>) {
+    log.info(`Watching ${folder} again for its new PR #${prNumber}.`);
+    await setWatchMode({
+        folder,
+        isEnabled: true,
+    });
 }
 
 export async function setWatchMode({
@@ -597,26 +652,31 @@ async function watchAssignedCheckouts({
         deps,
         branches: pullRequests.filter((pullRequest) => pullRequest.branchName),
     });
-    await Promise.all(
-        removeDuplicates(folders.filter(check.isTruthy).map((folder) => normalizePath(folder)))
-            /**
-             * A stop for being on a review branch says nothing about the user's wishes, and the
-             * checkout is back on the PR's branch by the time it's found here.
-             */
-            .filter((folder) => {
-                return (
-                    !watchState.entries[folder] ||
-                    (!watchState.entries[folder].isEnabled &&
-                        watchState.entries[folder].message === reviewCopyStopMessage)
-                );
-            })
-            .map(async (folder) => {
-                await setWatchMode({
+    const foldersToWatch = new Set<string>();
+    folders.forEach((checkoutPath) => {
+        if (!checkoutPath) {
+            return;
+        }
+        const folder = normalizePath(checkoutPath);
+        const entry = watchState.entries[folder];
+        /**
+         * A stop for being on a review branch says nothing about the user's wishes, and the
+         * checkout is back on the PR's branch by the time it's found here.
+         */
+        if (!entry || (!entry.isEnabled && entry.message === reviewCopyStopMessage)) {
+            foldersToWatch.add(folder);
+        }
+    });
+    if (foldersToWatch.size) {
+        await Promise.all(
+            Array.from(foldersToWatch, (folder) => {
+                return setWatchMode({
                     folder,
                     isEnabled: true,
                 });
             }),
-    );
+        );
+    }
 }
 
 /**
@@ -699,7 +759,7 @@ async function readLocalState({
     }
     const counts = assertWrap
         .isDefined(
-            localCounts ?? (await runGit(folder, compareArgs)),
+            localCounts || (await runGit(folder, compareArgs)),
             `Couldn't compare ${folder} with the PR's head commit.`,
         )
         .split(/\s+/)
@@ -849,16 +909,16 @@ export async function createLocalStateKey(folder: string, signal?: AbortSignal) 
         hasUntrackedFiles ? readUntrackedState(folder, signal) : undefined,
     ]);
     signal?.throwIfAborted();
-    return createHash('sha256')
-        .update(
-            [
-                headSha,
-                status,
-                trackedDiff,
-                ...(untrackedState ? [untrackedState] : []),
-            ].join('\n'),
-        )
-        .digest('hex');
+    const digest = createHash('sha256')
+        .update(headSha || '')
+        .update('\n')
+        .update(status || '')
+        .update('\n')
+        .update(trackedDiff || '');
+    if (untrackedState) {
+        digest.update('\n').update(untrackedState);
+    }
+    return digest.digest('hex');
 }
 
 export async function readDefaultBranch(folder: string) {
@@ -1269,6 +1329,31 @@ async function writePassFile({folder, tasks, prCheck, branch}: WatchPassRequest)
     return passFilePath;
 }
 
+function hasWatchPassCapacity() {
+    let remainingPasses = maxRunningPassCount - startingPassFolders.size;
+    if (remainingPasses <= 0) {
+        return false;
+    }
+    for (const folder in watchState.entries) {
+        if (!Object.hasOwn(watchState.entries, folder)) {
+            continue;
+        }
+        const entry = watchState.entries[folder];
+        if (
+            entry?.isEnabled &&
+            entry.status === WatchModeStatus.Working &&
+            entry.pass &&
+            !entry.pass.result
+        ) {
+            remainingPasses--;
+            if (!remainingPasses) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
     const entry = watchState.entries[folder];
     if (!entry?.isEnabled) {
@@ -1297,6 +1382,14 @@ async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
             });
             return;
         }
+        if (!hasWatchPassCapacity()) {
+            await updateEntry(folder, {
+                status: WatchModeStatus.Watching,
+                message: "Waiting for other folders' watch passes to finish.",
+            });
+            return;
+        }
+        startingPassFolders.add(folder);
         const orderedTasks = watchTaskOrder.filter((task) => tasks.includes(task));
         const passFilePath = await writePassFile({
             folder,
@@ -1333,6 +1426,8 @@ async function startPass({folder, tasks, prCheck, branch}: WatchPassRequest) {
         if (isCurrent()) {
             throw error;
         }
+    } finally {
+        startingPassFolders.delete(folder);
     }
 }
 
@@ -1375,20 +1470,12 @@ const passResults: Readonly<
 };
 
 /** Undefined while the pass is still running. */
-async function readPassResult({
-    folder,
-    entry,
-}: Readonly<{folder: string; entry: Readonly<WatchEntry>}>) {
-    if (!entry.pass) {
-        return undefined;
-    } else if (entry.pass.result) {
-        return entry.pass.result;
-    }
+async function readPassResult({folder, sentAt}: Readonly<{folder: string; sentAt: number}>) {
     const status = await readReviewThreadStatus({
         folder,
         origin: ThreadOrigin.Watch,
     });
-    return passResults[status](entry.pass.sentAt);
+    return passResults[status](sentAt);
 }
 
 /**
@@ -1468,17 +1555,24 @@ function findAnsweredAssignees({
     assignees,
     changesRequestedBy,
     unresolvedThreads,
-}: Readonly<Pick<PrCheck, 'assignees' | 'changesRequestedBy' | 'unresolvedThreads'>>) {
+}: Readonly<
+    SelectFrom<PrCheck, {assignees: true; changesRequestedBy: true; unresolvedThreads: true}>
+>) {
     const requestedAssignees = assignees.filter((login) => changesRequestedBy.includes(login));
     if (!requestedAssignees.length) {
         return requestedAssignees;
     }
-    const openers = new Set(
-        unresolvedThreads
-            .filter(({status}) => status === ThreadStatus.AwaitingHuman)
-            .map(({openedBy}) => openedBy),
-    );
-    return requestedAssignees.filter((login) => openers.has(login));
+    const remainingAssignees = new Set(requestedAssignees);
+    const allAnswered = unresolvedThreads.some((thread) => {
+        return (
+            thread.status === ThreadStatus.AwaitingHuman &&
+            remainingAssignees.delete(thread.openedBy) &&
+            !remainingAssignees.size
+        );
+    });
+    return allAnswered
+        ? requestedAssignees
+        : requestedAssignees.filter((login) => !remainingAssignees.has(login));
 }
 
 /** A manual review in one of these holds back the merge until it's done. */
@@ -1616,7 +1710,6 @@ async function checkFolder({
         prChangeKey &&
         prChangeKey === entry.prChangeKey &&
         !finishedPass &&
-        entry.pendingPolls + 1 < maxPendingPolls &&
         (entry.status === WatchModeStatus.Watching || !!entry.resumeMessage) &&
         Date.now() - entry.fullCheckAt <
             convertDuration(
@@ -2156,10 +2249,13 @@ async function runFolder(
         if (watchState.entries[folder] !== entry) {
             return;
         }
-        const passResult = await readPassResult({
-            folder,
-            entry,
-        }).catch(ensureError);
+        const passResult =
+            entry.pass &&
+            (entry.pass.result ||
+                (await readPassResult({
+                    folder,
+                    sentAt: entry.pass.sentAt,
+                }).catch(ensureError)));
         if (watchState.entries[folder] !== entry) {
             return;
         } else if (passResult instanceof Error) {
@@ -2172,7 +2268,7 @@ async function runFolder(
                   minute: '2-digit',
               })}: ${gitHubPauseReasons[gitHubPause.reason]}.`
             : '';
-        const isNewPassResult = !!passResult && !entry.pass?.result;
+        const isNewPassResult = !!passResult && !entry.pass.result;
         if (entry.pass && !passResult) {
             return;
         } else if (isNewPassResult && passResult.isExited && entry.exitedPassCount) {
@@ -2215,7 +2311,7 @@ async function runFolder(
             return;
         } else if (watchState.entries[folder] !== entry) {
             return;
-        } else if (isNewPassResult && entry.pass) {
+        } else if (isNewPassResult) {
             const entryAfterPass = await updateEntry(folder, {
                 pass: {
                     ...entry.pass,
@@ -2428,16 +2524,9 @@ export async function startWatchMode(deps: Readonly<WatchModeDeps>) {
     ];
     const interval = setInterval(
         () => {
-            getObjectTypedEntries(watchState.entries)
-                .filter(
-                    ([
-                        ,
-                        entry,
-                    ]) => entry.isEnabled,
-                )
-                .forEach(([folder]) => {
-                    void runFolder(folder);
-                });
+            readWatchFolders().enabledFolders.forEach((folder) => {
+                void runFolder(folder);
+            });
             void resumeFoldersWithNewPr(deps).catch((error: unknown) => {
                 log.warning(
                     `Failed to resume watch mode for new PRs: ${extractErrorMessage(error)}`,

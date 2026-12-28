@@ -19,6 +19,8 @@ import {
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
+    chunkArray,
+    createArray,
     filterMap,
     getOrSetFromMap,
     omitObjectKeys,
@@ -569,22 +571,20 @@ function isRunning(statusCheck: Readonly<RawStatusCheck>) {
     );
 }
 
-/**
- * Groups the rollup by workflow, keeping only the latest run of each check (a rerun leaves the
- * superseded run in the rollup) and collecting the workflow's running jobs. Also returns the
- * `isNewerCheck` comparison it used, so callers rank runs the same way.
- */
-function groupChecksByWorkflow(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) {
-    const runIdsByUrl = new Map<string, number | undefined>();
+/** Counts the latest check attempts and uses running jobs to identify stale failures. */
+function summarizeCheckRollup(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) {
+    const runIdsByUrl = new Map<string, number | false>();
     function workflowRunId({detailsUrl}: Readonly<RawStatusCheck>) {
         if (!detailsUrl) {
             return undefined;
-        } else if (runIdsByUrl.has(detailsUrl)) {
-            return runIdsByUrl.get(detailsUrl);
+        }
+        const cached = runIdsByUrl.get(detailsUrl);
+        if (cached != undefined) {
+            return cached === false ? undefined : cached;
         }
         const runIdText = /\/actions\/runs\/(\d+)/.exec(detailsUrl)?.[1];
         const runId = runIdText ? Number(runIdText) : undefined;
-        runIdsByUrl.set(detailsUrl, runId);
+        runIdsByUrl.set(detailsUrl, runId ?? false);
         return runId;
     }
 
@@ -673,23 +673,21 @@ function groupChecksByWorkflow(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) 
         if (!name && !isRunningWorkflowJob) {
             return;
         }
-        const {latestByName, runningChecks} = getOrSetFromMap(
-            checksByWorkflow,
-            workflowName,
-            () => {
-                return {
-                    latestByName: new Map(),
-                    runningChecks: [],
-                };
-            },
-        );
+        let workflow = checksByWorkflow.get(workflowName);
+        if (!workflow) {
+            workflow = {
+                latestByName: new Map(),
+                runningChecks: [],
+            };
+            checksByWorkflow.set(workflowName, workflow);
+        }
         if (isRunningWorkflowJob) {
-            runningChecks.push(statusCheck);
+            workflow.runningChecks.push(statusCheck);
         }
         if (!name) {
             return;
         }
-        const latest = latestByName.get(name);
+        const latest = workflow.latestByName.get(name);
         if (
             !latest ||
             isNewerCheck({
@@ -697,18 +695,54 @@ function groupChecksByWorkflow(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) 
                 than: latest,
             })
         ) {
-            latestByName.set(name, statusCheck);
+            workflow.latestByName.set(name, statusCheck);
         }
     });
+    const failingCheckNames = new Set<string>();
+    let pendingCount = 0;
+    let gatingPendingCount = 0;
+    let hasGatingFailure = false;
+    for (const {latestByName, runningChecks} of checksByWorkflow.values()) {
+        let hasNewerRunningCheck: ReturnType<typeof indexRunningChecks> | undefined;
+        for (const [
+            name,
+            statusCheck,
+        ] of latestByName) {
+            const pending = isRunning(statusCheck) ? 1 : 0;
+            if (gatingCheckNames.includes(name)) {
+                gatingPendingCount += pending;
+                hasGatingFailure ||= isFailed(statusCheck);
+                continue;
+            }
+            pendingCount += pending;
+            /**
+             * A workflow run creates its later jobs only once earlier ones finish, so while a newer
+             * run of the same workflow is still going, an older failure of a job it hasn't created
+             * yet is stale.
+             */
+            if (isFailed(statusCheck)) {
+                if (runningChecks.length) {
+                    hasNewerRunningCheck ||= indexRunningChecks(runningChecks);
+                    if (hasNewerRunningCheck(statusCheck)) {
+                        continue;
+                    }
+                }
+                failingCheckNames.add(name);
+            }
+        }
+    }
     return {
-        workflows: checksByWorkflow,
-        indexRunningChecks,
+        pendingCount,
+        gatingPendingCount,
+        hasGatingFailure,
+        failingChecks: [...failingCheckNames].toSorted(),
     };
 }
 
-const groupedChecksByRollup = new WeakMap<
+const emptyCheckRollup: ReadonlyArray<Readonly<RawStatusCheck>> = [];
+const checkSummariesByRollup = new WeakMap<
     ReadonlyArray<Readonly<RawStatusCheck>>,
-    ReturnType<typeof groupChecksByWorkflow>
+    ReturnType<typeof summarizeCheckRollup>
 >();
 
 export type PrCheck = ReturnType<typeof classifyPrCheck>;
@@ -829,48 +863,13 @@ export function classifyPrCheck({
         }
     }
 
-    /**
-     * One pass over the checks accumulates every count and flag, with no intermediate array per
-     * count.
-     */
-    const failingCheckNames = new Set<string>();
-    let pendingCount = 0;
-    let gatingPendingCount = 0;
-    let hasGatingFailure = false;
-    const rollup = pr.statusCheckRollup || [];
-    const {workflows, indexRunningChecks} = getOrSetFromMap(groupedChecksByRollup, rollup, () => {
-        return groupChecksByWorkflow(rollup);
-    });
-    for (const {latestByName, runningChecks} of workflows.values()) {
-        let hasNewerRunningCheck: ReturnType<typeof indexRunningChecks> | undefined;
-        for (const [
-            name,
-            statusCheck,
-        ] of latestByName) {
-            const pending = isRunning(statusCheck) ? 1 : 0;
-            if (gatingCheckNames.includes(name)) {
-                gatingPendingCount += pending;
-                hasGatingFailure ||= isFailed(statusCheck);
-                continue;
-            }
-            pendingCount += pending;
-            /**
-             * A workflow run creates its later jobs only once earlier ones finish, so while a newer
-             * run of the same workflow is still going, an older failure of a job it hasn't created
-             * yet is stale.
-             */
-            if (isFailed(statusCheck)) {
-                if (runningChecks.length) {
-                    hasNewerRunningCheck ??= indexRunningChecks(runningChecks);
-                    if (hasNewerRunningCheck(statusCheck)) {
-                        continue;
-                    }
-                }
-                failingCheckNames.add(name);
-            }
-        }
+    const rollup = pr.statusCheckRollup?.length ? pr.statusCheckRollup : emptyCheckRollup;
+    const cachedCheckSummary = checkSummariesByRollup.get(rollup);
+    const checkSummary = cachedCheckSummary || summarizeCheckRollup(rollup);
+    if (!cachedCheckSummary) {
+        checkSummariesByRollup.set(rollup, checkSummary);
     }
-    const failingChecks = [...failingCheckNames].toSorted();
+    const {pendingCount, gatingPendingCount, hasGatingFailure, failingChecks} = checkSummary;
 
     const mergeState = pr.mergeStateStatus || RawMergeState.Unknown;
     const mergeable = pr.mergeable || RawMergeable.Unknown;
@@ -886,7 +885,7 @@ export function classifyPrCheck({
         if (requestedReviewers.length <= 1) {
             return requestedReviewers[0] === login;
         }
-        requestedReviewerNames ??= new Set(requestedReviewers);
+        requestedReviewerNames ||= new Set(requestedReviewers);
         return requestedReviewerNames.has(login);
     }
     const collaboratorLogins = new Set<string>();
@@ -1030,7 +1029,11 @@ export function classifyPrCheck({
         actionableHumanReplyIds,
         pendingCount,
         gatingPendingCount,
-        failingChecks,
+        /**
+         * `failingChecks` belongs to the check summary cached per rollup, so each result gets its
+         * own copy.
+         */
+        failingChecks: failingChecks.slice(),
         reReviewLogins,
         /** The `reReviewLogins` who opened no review thread, so left nothing that can be resolved. */
         summaryOnlyReReviewLogins: summaryOnlyReReviewLogins ? [...summaryOnlyReReviewLogins] : [],
@@ -1248,7 +1251,7 @@ const singlePageCheckContexts = new WeakMap<
     ReadonlyArray<RawStatusCheck>
 >();
 
-async function readCheckContexts({
+function readCheckContexts({
     state,
     ...params
 }: Readonly<Parameters<typeof fetchCheckContexts>[0] & {state: RawCheckResult}>) {
@@ -1268,15 +1271,15 @@ async function readCheckContexts({
     ]);
     const pending = pendingCheckContextReads.get(key);
     if (pending) {
-        return await pending;
+        return pending;
     }
     const fetching = fetchCheckContexts(params);
     pendingCheckContextReads.set(key, fetching);
-    try {
-        return await fetching;
-    } finally {
+    function clearPendingRead() {
         pendingCheckContextReads.delete(key);
     }
+    void fetching.then(clearPendingRead, clearPendingRead);
+    return fetching;
 }
 
 /**
@@ -1349,19 +1352,26 @@ const branchChangeResponseShape = defineShape({
     ),
 });
 
+const branchChangeQueriesBySize = new Map<number, string>();
+
 /**
- * One aliased `pullRequests`, `branch<index>`, per branch, so every watched branch of a repo shares
- * one call. `headRef` rather than `commits(last: 1)`, which is a nested list and costs more.
+ * One aliased `pullRequests`, `branch<index>`, per branch, so watched branches of a repo share
+ * calls. `headRef` rather than `commits(last: 1)`, which is a nested list and costs more.
  */
-function buildBranchChangeQuery(branches: ReadonlyArray<string>) {
-    return [
-        `query($owner: String!, $repo: String!, ${branches
-            .map((_branch, index) => `$branch${index}: String!`)
+function readBranchChangeQuery(branchCount: number) {
+    const cached = branchChangeQueriesBySize.get(branchCount);
+    if (cached) {
+        return cached;
+    }
+    const aliases = createArray(branchCount, (index) => `branch${index}`);
+    const query = [
+        `query($owner: String!, $repo: String!, ${aliases
+            .map((alias) => `$${alias}: String!`)
             .join(', ')}) {`,
         '  repository(owner: $owner, name: $repo) {',
-        ...branches.map((_branch, index) => {
+        ...aliases.map((alias) => {
             return [
-                `    branch${index}: pullRequests(headRefName: $branch${index}, states: [OPEN], first: 3, orderBy: {field: CREATED_AT, direction: DESC}) {`,
+                `    ${alias}: pullRequests(headRefName: $${alias}, states: [OPEN], first: 3, orderBy: {field: CREATED_AT, direction: DESC}) {`,
                 '      nodes { number headRepository { nameWithOwner } updatedAt headRefOid mergeStateStatus reviewDecision headRef { target { ... on Commit { statusCheckRollup { state contexts { totalCount } } } } } reviewThreads(first: 100) { nodes { isResolved } } }',
                 '    }',
             ].join('\n');
@@ -1369,6 +1379,8 @@ function buildBranchChangeQuery(branches: ReadonlyArray<string>) {
         '  }',
         '}',
     ].join('\n');
+    branchChangeQueriesBySize.set(branchCount, query);
+    return query;
 }
 
 /**
@@ -1422,29 +1434,40 @@ async function fetchBranchChangeKeys({
     repoName: string;
     branches: ReadonlyArray<string>;
 }>) {
-    return toBranchChangeKeys({
-        branches,
-        fullRepoName: `${owner}/${repoName}`,
-        repository: assertWrapValidShape(
-            await runGraphql(buildBranchChangeQuery(branches), {
-                owner,
-                repo: repoName,
-                ...typedObjectFromEntries(
-                    branches.map((branch, index) => {
-                        return [
-                            `branch${index}`,
-                            branch,
-                        ];
+    /**
+     * GitHub answers HTTP 502 once a query runs past its ten second limit, which one call for
+     * dozens of branches often does, and each failed call sends every branch to a full check.
+     */
+    const keyChunks = await Promise.all(
+        chunkArray(branches, {
+            chunkSize: 10,
+        }).map(async (chunk) => {
+            return toBranchChangeKeys({
+                branches: chunk,
+                fullRepoName: `${owner}/${repoName}`,
+                repository: assertWrapValidShape(
+                    await runGraphql(readBranchChangeQuery(chunk.length), {
+                        owner,
+                        repo: repoName,
+                        ...typedObjectFromEntries(
+                            chunk.map((branch, index) => {
+                                return [
+                                    `branch${index}`,
+                                    branch,
+                                ];
+                            }),
+                        ),
                     }),
-                ),
-            }),
-            branchChangeResponseShape,
-        ).repository,
-    });
+                    branchChangeResponseShape,
+                ).repository,
+            });
+        }),
+    );
+    return keyChunks.flat();
 }
 
 /**
- * The {@link toBranchChangeKeys} key of `branch`, from one call shared with every branch of the same
+ * The {@link toBranchChangeKeys} key of `branch`, from calls shared with every branch of the same
  * repo checked recently. An empty result prompts a full PR check. Rate limits reject so Watch can
  * pause before making another request.
  */
@@ -1489,26 +1512,17 @@ export async function readBranchChangeKey({
                                   milliseconds: true,
                               },
                           ).milliseconds;
-                      const branches = [...requestedAt].flatMap(
-                          ([
-                              requestedBranch,
-                              at,
-                          ]) => {
-                              if (at <= requestedSince) {
-                                  requestedAt.delete(requestedBranch);
-                                  return [];
-                              }
-                              return [requestedBranch];
-                          },
-                      );
-                      batch.branchIndexes = new Map(
-                          branches.map((requestedBranch, index) => {
-                              return [
-                                  requestedBranch,
-                                  index,
-                              ];
-                          }),
-                      );
+                      const branches: string[] = [];
+                      const branchIndexes = new Map<string, number>();
+                      requestedAt.forEach((at, requestedBranch) => {
+                          if (at <= requestedSince) {
+                              requestedAt.delete(requestedBranch);
+                          } else {
+                              branchIndexes.set(requestedBranch, branches.length);
+                              branches.push(requestedBranch);
+                          }
+                      });
+                      batch.branchIndexes = branchIndexes;
                       return await fetchBranchChangeKeys({
                           owner,
                           repoName,
@@ -1516,10 +1530,12 @@ export async function readBranchChangeKey({
                       });
                   }),
               };
-    branchChangeCache.set(repoKey, {
-        requestedAt,
-        batch,
-    });
+    if (batch !== cached?.batch) {
+        branchChangeCache.set(repoKey, {
+            requestedAt,
+            batch,
+        });
+    }
     try {
         return (await batch.fetching)[batch.branchIndexes?.get(branch) ?? -1] || '';
     } catch (error) {
@@ -1601,7 +1617,7 @@ export async function fetchPrCheck({
     const fullRepoName = `${owner}/${repoName}`;
     const branchKey = `${fullRepoName.toLowerCase()}>${branch}`;
     const pending = pendingWatchedPrReads.get(branchKey);
-    const read = pending ?? {
+    const read = pending || {
         checkedAt: toUtcIsoString(getNowInUtcTimezone()),
         response: runGraphql(watchedPrQuery, {
             owner,

@@ -60,7 +60,8 @@ export const prStatusTooltips: Record<PrStatus, string> = {
     [PrStatus.None]: '',
     [PrStatus.AwaitingReview]: 'Your review is requested, but it is not ready to review yet.',
     [PrStatus.ReviewStarted]: 'Ready for your review.',
-    [PrStatus.ReReviewRequested]: 'You requested changes, and the PR awaits your review again.',
+    [PrStatus.ReReviewRequested]:
+        'You requested changes and were asked to review again, but it is not ready to review yet.',
     [PrStatus.UnresolvedComments]: 'PR has unresolved comments.',
     [PrStatus.ChangesRequested]: 'You requested changes on this PR.',
     [PrStatus.OthersRequestedChanges]: 'Someone else requested changes on this PR.',

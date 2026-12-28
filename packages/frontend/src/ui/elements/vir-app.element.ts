@@ -52,32 +52,46 @@ installClientPerfLog();
 startUserInputReports();
 
 const windowRoutesByActivity = new WeakMap<Readonly<AnyActivityDefinition>, ActivityRoute>();
-const shownActivitiesByHost = new WeakMap<
+const mountedActivitiesByHost = new WeakMap<
     HTMLElement,
     Readonly<{
         activities: AppContext['activities'];
+        activityId: string;
         shown: Set<AnyActivityDefinition>;
+        mounted: AppContext['activities'];
     }>
 >();
 
-function readShownActivities(host: HTMLElement, activities: AppContext['activities']) {
-    const cached = shownActivitiesByHost.get(host);
-    if (cached?.activities === activities) {
-        return cached.shown;
+function readMountedActivities({
+    host,
+    activities,
+    activityId,
+}: Readonly<{
+    host: HTMLElement;
+    activities: AppContext['activities'];
+    activityId: string;
+}>) {
+    const cached = mountedActivitiesByHost.get(host);
+    const hasSameCatalog = cached?.activities === activities;
+    if (hasSameCatalog && cached.activityId === activityId) {
+        return cached.mounted;
     }
-    const shown = new Set<AnyActivityDefinition>();
-    if (cached?.shown.size) {
-        activities.forEach((activity) => {
-            if (cached.shown.has(activity)) {
-                shown.add(activity);
-            }
-        });
-    }
-    shownActivitiesByHost.set(host, {
-        activities,
-        shown,
+    const shown = hasSameCatalog ? cached.shown : new Set<AnyActivityDefinition>();
+    const previouslyShown = hasSameCatalog ? undefined : cached?.shown;
+    const mounted = activities.filter((activity) => {
+        const isActive = activity.id === activityId;
+        if (isActive || previouslyShown?.has(activity)) {
+            shown.add(activity);
+        }
+        return isActive || (activity.isKeptMounted && shown.has(activity));
     });
-    return shown;
+    mountedActivitiesByHost.set(host, {
+        activities,
+        activityId,
+        shown,
+        mounted,
+    });
+    return mounted;
 }
 
 function navigateWindow(paths: ReadonlyArray<string>, options?: Readonly<NavigateOptions>) {
@@ -135,19 +149,27 @@ function findShownNotificationIds(
     notifications: ReadonlyArray<AppNotification>,
     route: ReadonlyArray<string>,
 ) {
-    return notifications
-        .filter((notification) => {
-            return isNotificationRouteShown({
-                paths: notification.paths,
+    let ids: string[] | undefined;
+    for (const {id, paths} of notifications) {
+        if (
+            isNotificationRouteShown({
+                paths,
                 route,
-            });
-        })
-        .map((notification) => notification.id);
+            })
+        ) {
+            ids ||= [];
+            ids.push(id);
+        }
+    }
+    return ids;
 }
 
 export const VirApp = defineAppElement()({
     tagName: 'vir-app',
     state() {
+        const openedNotificationPaths = new Observable<ReadonlyArray<string> | undefined>({
+            defaultValue: undefined,
+        });
         const folderData = createFolderData();
         const paneRestarts = createPaneRestarts(folderData);
         const uiLayout = createUiLayout(folderData);
@@ -157,6 +179,11 @@ export const VirApp = defineAppElement()({
         });
         return {
             route: router.readCurrentRoute(),
+            openedNotificationPaths,
+            openNotification(paths: ReadonlyArray<string>) {
+                navigateWindow(paths);
+                openedNotificationPaths.setValue(paths);
+            },
             folderData,
             paneRestarts,
             uiLayout,
@@ -247,17 +274,26 @@ export const VirApp = defineAppElement()({
         globalThis.addEventListener('keydown', openSettingsOnShortcut, true);
         const inAppNotifications = startInAppNotifications({
             async onNotification(notification) {
-                state.notifications.setValue([
-                    ...state.notifications.value
-                        .filter((existing) => {
-                            return !doNotificationRoutesMatch({
-                                paths: existing.paths,
-                                otherPaths: notification.paths,
-                            });
-                        })
-                        .slice(-4),
+                const visibleNotifications = [
                     notification,
-                ]);
+                ];
+                const currentNotifications = state.notifications.value;
+                let index = currentNotifications.length;
+                while (index > 0 && visibleNotifications.length < 5) {
+                    index--;
+                    const existing = currentNotifications[index];
+                    if (
+                        existing &&
+                        !doNotificationRoutesMatch({
+                            paths: existing.paths,
+                            otherPaths: notification.paths,
+                        })
+                    ) {
+                        visibleNotifications.push(existing);
+                    }
+                }
+                visibleNotifications.reverse();
+                state.notifications.setValue(visibleNotifications);
                 if (notification.isPersistent) {
                     return;
                 }
@@ -276,8 +312,10 @@ export const VirApp = defineAppElement()({
             },
             async onRouteSeen(paths) {
                 const seenIds = findShownNotificationIds(state.notifications.value, paths);
-                dismissNotifications(state.notifications, seenIds);
-                inAppNotifications.sendDismissed(seenIds);
+                if (seenIds) {
+                    dismissNotifications(state.notifications, seenIds);
+                    inAppNotifications.sendDismissed(seenIds);
+                }
                 await closePushNotifications({
                     route: paths,
                 });
@@ -287,11 +325,7 @@ export const VirApp = defineAppElement()({
             inAppNotifications,
             disposers: [
                 () => inAppNotifications.stop(),
-                startPushNotifications((paths) => {
-                    router.setRoute({
-                        paths,
-                    });
-                }),
+                startPushNotifications(state.openNotification),
                 state.folderData.listen(true, ({snapshot}, previous) => {
                     if (
                         !previous ||
@@ -307,6 +341,7 @@ export const VirApp = defineAppElement()({
                     }
                 }),
                 router.listen(true, (route) => {
+                    state.openedNotificationPaths.setValue(undefined);
                     updateState({
                         route,
                     });
@@ -324,7 +359,7 @@ export const VirApp = defineAppElement()({
         });
     },
     cleanup({state, host}) {
-        shownActivitiesByHost.delete(host);
+        mountedActivitiesByHost.delete(host);
         state.disposers.forEach((dispose) => dispose());
         state.folderData.destroy();
         state.uiLayout.destroy();
@@ -333,7 +368,7 @@ export const VirApp = defineAppElement()({
     },
     render({state, host}) {
         if (state.route.paths[0] === bookRouteBase) {
-            shownActivitiesByHost.delete(host);
+            mountedActivitiesByHost.delete(host);
             return html`
                 <${VirBook.assign({
                     subPaths: state.route.paths.slice(1),
@@ -350,6 +385,7 @@ export const VirApp = defineAppElement()({
             `;
         }
 
+        const openedNotificationPaths = state.openedNotificationPaths.value;
         const context: AppContext = {
             screenSize: state.screenSize,
             hourCycle: state.hourCycle.value,
@@ -360,6 +396,16 @@ export const VirApp = defineAppElement()({
             activityStates: state.plugins.value.activityStates,
             plugins: state.plugins,
             isInActivityTab: false,
+            consumeNotificationOpen(activityId) {
+                if (
+                    openedNotificationPaths?.[0] !== activityId ||
+                    state.openedNotificationPaths.value !== openedNotificationPaths
+                ) {
+                    return false;
+                }
+                state.openedNotificationPaths.setValue(undefined);
+                return true;
+            },
             renderActivityTab({paths, navigate}) {
                 const tabContext: AppContext = {
                     ...context,
@@ -449,7 +495,11 @@ export const VirApp = defineAppElement()({
         }
         const isMobile = state.screenSize === ScreenSize.Mobile;
         const activityId = resolved.activity?.id || '';
-        const shownActivities = readShownActivities(host, context.activities);
+        const mounted = readMountedActivities({
+            host,
+            activities: context.activities,
+            activityId,
+        });
 
         return html`
             ${isMobile
@@ -461,15 +511,10 @@ export const VirApp = defineAppElement()({
                       })}></${VirMainTabs}>
                   `}
             ${repeat(
-                context.activities,
+                mounted,
                 (activity) => activity,
                 (activity) => {
                     const isShown = activity.id === activityId;
-                    if (isShown) {
-                        shownActivities.add(activity);
-                    } else if (!activity.isKeptMounted || !shownActivities.has(activity)) {
-                        return nothing;
-                    }
                     return html`
                         <${VirActivityPanel.assign({
                             context,
@@ -508,7 +553,7 @@ export const VirApp = defineAppElement()({
                     state.inAppNotifications?.sendDismissed([
                         event.detail.id,
                     ]);
-                    context.navigate(event.detail.paths);
+                    state.openNotification(event.detail.paths);
                 })}
                 ${listen(VirNotificationToasts.events.dismiss, (event) => {
                     dismissNotifications(state.notifications, [

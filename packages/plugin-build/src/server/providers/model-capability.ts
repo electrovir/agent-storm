@@ -25,8 +25,8 @@ export function sortModelsByCapability<Model extends Readonly<{isLegacy: boolean
     return models.toSorted((first, second) => {
         const firstParsed = parseModel(first);
         const secondParsed = parseModel(second);
-        const firstVersion = firstParsed?.version ?? [];
-        const secondVersion = secondParsed?.version ?? [];
+        const firstVersion = firstParsed?.version || [];
+        const secondVersion = secondParsed?.version || [];
         return (
             Number(first.isLegacy) - Number(second.isLegacy) ||
             readVariantRank(firstParsed?.variant) - readVariantRank(secondParsed?.variant) ||

@@ -18,7 +18,8 @@ async function loadPreview({path, name, isImage, isPastedText}: Readonly<Message
         };
     }
     const {dataBase64} = await buildClient.call('readUpload', {
-        path,
+        uploadPath: path,
+        isTextPreview: !isImage,
     });
     const blob = await (await fetch(`data:application/octet-stream;base64,${dataBase64}`)).blob();
 
@@ -44,14 +45,14 @@ async function loadPreview({path, name, isImage, isPastedText}: Readonly<Message
 /**
  * A file attached to a sent message, as the same card the composer showed. Shows only the name when
  * the upload can't be read back, such as after the OS clears its temp folder. Clicking it emits
- * `opened`.
+ * `opened`, which bubbles out of the shadow roots it's placed in.
  */
 export const VirAiChatSentAttachment = defineAppElement<{
     attachment: Readonly<MessageAttachment>;
 }>()({
     tagName: 'vir-ai-chat-sent-attachment',
     events: {
-        opened: defineElementEvent<void>(),
+        opened: defineElementEvent<Readonly<MessageAttachment>>(),
     },
     state() {
         return {
@@ -78,7 +79,7 @@ export const VirAiChatSentAttachment = defineAppElement<{
         function open() {
             dispatch(
                 new events.opened({
-                    detail: undefined,
+                    detail: inputs.attachment,
                 }),
             );
         }

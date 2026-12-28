@@ -61,6 +61,33 @@ describe(`${detectComposerMenuTrigger.name} commands and skills`, () => {
         );
     });
 
+    it('opens the skill menu once the caret is past a supplementary currency sign', () => {
+        const text = '\u{11fdd}review';
+        assert.deepEquals(
+            [
+                detectComposerMenuTrigger({
+                    text,
+                    cursor: 1,
+                }),
+                detectComposerMenuTrigger({
+                    text,
+                    cursor: 2,
+                }),
+            ],
+            [
+                undefined,
+                {
+                    trigger: {
+                        kind: ComposerCommandKind.Skill,
+                        query: '',
+                        rangeStart: 0,
+                        rangeEnd: 2,
+                    },
+                },
+            ],
+        );
+    });
+
     it('ignores paths and amounts', () => {
         assert.deepEquals(
             [
@@ -107,6 +134,38 @@ describe(listComposerMenuCommands.name, () => {
             [
                 'review',
                 'code-review',
+            ],
+        );
+    });
+
+    it('lets an exact description outrank a long name with the same prefix', () => {
+        const nameMatch = createCommand(
+            'review-inactive-branches-from-local-checkouts',
+            ComposerCommandKind.Skill,
+        );
+        const descriptionMatch = {
+            ...createCommand(
+                'review-local-and-remote-branches-and-summarize-all-open-conversations',
+                ComposerCommandKind.Skill,
+            ),
+            description: 'Review',
+        };
+        assert.deepEquals(
+            listComposerMenuCommands({
+                commands: [
+                    nameMatch,
+                    descriptionMatch,
+                ],
+                trigger: {
+                    kind: ComposerCommandKind.Skill,
+                    query: 'review',
+                    rangeStart: 0,
+                    rangeEnd: 7,
+                },
+            }),
+            [
+                descriptionMatch,
+                nameMatch,
             ],
         );
     });

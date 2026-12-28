@@ -1,5 +1,5 @@
 import {type PluginCallHandlers, type PluginServerHost} from '@agent-storm/core/server';
-import {getEnumValues, selectFrom} from '@augment-vir/common';
+import {getEnumValues, selectFrom, type SelectFrom} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {basename} from 'node:path';
 import {assertValidShape} from 'object-shape-tester';
@@ -52,7 +52,7 @@ function defineVoiceTool<const Schema extends VoiceTool['parameters']>({
     run,
     ...tool
 }: Readonly<
-    Pick<VoiceTool, 'name' | 'description'> & {
+    SelectFrom<VoiceTool, {name: true; description: true}> & {
         parameters: Schema;
         run(
             params: Readonly<{
@@ -330,7 +330,7 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
                 };
             const {thread} = await context.calls.createThread({
                 id: undefined,
-                repoPath: folder.path,
+                folder: folder.path,
                 provider: modelDefault.provider,
                 model: modelDefault.model,
                 effort: modelDefault.effort,

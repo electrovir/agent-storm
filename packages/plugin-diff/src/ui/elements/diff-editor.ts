@@ -5,7 +5,13 @@ import {getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
 import {bracketMatching, foldGutter} from '@codemirror/language';
 import {Chunk, MergeView, unifiedMergeView} from '@codemirror/merge';
-import {EditorState, Text, type Extension, type Range} from '@codemirror/state';
+import {
+    EditorState,
+    RangeSetBuilder,
+    Text,
+    type Extension,
+    type StateEffect,
+} from '@codemirror/state';
 import {
     Decoration,
     EditorView,
@@ -16,7 +22,6 @@ import {
     type ViewUpdate,
 } from '@codemirror/view';
 import {colorsFor} from '../../util/diff-colors.js';
-import {foldWhitespaceOnlyChanges} from '../../util/diff-whitespace.js';
 import {diffConfig} from '../../util/vscode-diff.js';
 import {editorSurfaceTheme} from './diff-editor-colors.js';
 import {
@@ -112,6 +117,13 @@ function baseExtensions({isDark, softWrap}: Readonly<{isDark: boolean; softWrap:
  */
 const wholeLineChangedClass = 'agent-storm-whole-line-changed';
 
+type WholeLineExtensionCache = WeakMap<
+    ReadonlyArray<Chunk>,
+    Readonly<{text: Text; extension: Extension}>
+>;
+const oldWholeLineExtensions: WholeLineExtensionCache = new WeakMap();
+const newWholeLineExtensions: WholeLineExtensionCache = new WeakMap();
+
 /**
  * Read off the chunks rather than off the rendered spans, which is the only version of this that
  * holds: CodeMirror rebuilds a line's DOM whenever the highlighter catches up or the viewport
@@ -126,12 +138,17 @@ function wholeLineChangedExtension({
     text: Text;
     isOldSide: boolean;
 }>) {
+    const extensions = isOldSide ? oldWholeLineExtensions : newWholeLineExtensions;
+    const cached = extensions.get(chunks);
+    if (cached?.text === text) {
+        return cached.extension;
+    }
     const from = isOldSide ? 'fromA' : 'fromB';
     const to = isOldSide ? 'toA' : 'toB';
     const lineDecoration = Decoration.line({
         class: wholeLineChangedClass,
     });
-    const ranges: Range<Decoration>[] = [];
+    const ranges = new RangeSetBuilder<Decoration>();
     chunks.forEach((chunk) => {
         const base = chunk[from];
         const end = chunk[to];
@@ -161,14 +178,19 @@ function wholeLineChangedExtension({
             while (change && change[from] <= covered) {
                 covered = Math.max(covered, change[to]);
                 if (covered >= afterLastCharacter) {
-                    ranges.push(lineDecoration.range(line.from));
+                    ranges.add(line.from, line.from, lineDecoration);
                     break;
                 }
                 change = changes.next().value;
             }
         }
     });
-    return EditorView.decorations.of(Decoration.set(ranges, true));
+    const extension = EditorView.decorations.of(ranges.finish());
+    extensions.set(chunks, {
+        text,
+        extension,
+    });
+    return extension;
 }
 
 /**
@@ -177,49 +199,47 @@ function wholeLineChangedExtension({
  * for real lines — a deletion widget's element is built once per chunk and cached, so no redraw
  * drops the class.
  */
-function deletedLineFlattenExtension() {
-    return ViewPlugin.fromClass(
-        class {
-            protected readonly measuredDeletedLines = new WeakSet<Element>();
+const deletedLineFlattenExtension = ViewPlugin.fromClass(
+    class {
+        protected readonly measuredDeletedLines = new WeakSet<Element>();
 
-            constructor(view: EditorView) {
-                this.markLines(view);
+        constructor(view: EditorView) {
+            this.markLines(view);
+        }
+
+        public update(update: ViewUpdate) {
+            if (update.docChanged || update.viewportChanged || update.geometryChanged) {
+                this.markLines(update.view);
             }
+        }
 
-            public update(update: ViewUpdate) {
-                if (update.docChanged || update.viewportChanged || update.geometryChanged) {
-                    this.markLines(update.view);
-                }
-            }
-
-            protected markLines(view: EditorView) {
-                view.requestMeasure({
-                    key: this,
-                    read: () => {
-                        const lines: {line: Element; isWhole: boolean}[] = [];
-                        for (const line of view.contentDOM.querySelectorAll(
-                            '.cm-deletedChunk > .cm-deletedLine',
-                        )) {
-                            if (!this.measuredDeletedLines.has(line)) {
-                                lines.push({
-                                    line,
-                                    isWhole: isFullyDeletedLine(line),
-                                });
-                            }
+        protected markLines(view: EditorView) {
+            view.requestMeasure({
+                key: this,
+                read: () => {
+                    const lines: {line: Element; isWhole: boolean}[] = [];
+                    for (const line of view.contentDOM.querySelectorAll(
+                        '.cm-deletedChunk > .cm-deletedLine',
+                    )) {
+                        if (!this.measuredDeletedLines.has(line)) {
+                            lines.push({
+                                line,
+                                isWhole: isFullyDeletedLine(line),
+                            });
                         }
-                        return lines;
-                    },
-                    write: (lines) => {
-                        lines.forEach(({line, isWhole}) => {
-                            line.classList.toggle(wholeLineChangedClass, isWhole);
-                            this.measuredDeletedLines.add(line);
-                        });
-                    },
-                });
-            }
-        },
-    );
-}
+                    }
+                    return lines;
+                },
+                write: (lines) => {
+                    lines.forEach(({line, isWhole}) => {
+                        line.classList.toggle(wholeLineChangedClass, isWhole);
+                        this.measuredDeletedLines.add(line);
+                    });
+                },
+            });
+        }
+    },
+);
 
 function isFullyDeletedLine(line: Element) {
     let hasDeletion = false;
@@ -373,6 +393,13 @@ function mountDiffEditor({
     onGeometryChange?: DiffGeometryChangeListener | undefined;
 }>) {
     traceEditorPasses();
+    /**
+     * The `Text` objects are split on `\n` only, so a `\r` stays inside its line. CodeMirror also
+     * splits a string document on `\r`, so content with one goes in as a string to keep its line
+     * numbers matching the diff chunks, which are built from the `Text` objects.
+     */
+    const oldDoc = oldContent.includes('\r') ? oldContent : oldText;
+    const newDoc = newContent.includes('\r') ? newContent : newText;
     const sharedExtensions = getOrSetFromMap(
         baseExtensionsBySettings,
         `${isDark}:${softWrap}`,
@@ -403,7 +430,7 @@ function mountDiffEditor({
         const view = new EditorView({
             parent,
             root,
-            doc: newContent,
+            doc: newDoc,
             extensions: [
                 ...sharedExtensions,
                 ...syntaxExtensions,
@@ -415,11 +442,11 @@ function mountDiffEditor({
                     text: newText,
                     isOldSide: false,
                 }),
-                deletedLineFlattenExtension(),
+                deletedLineFlattenExtension,
                 reviewComments,
                 geometryListener,
                 unifiedMergeView({
-                    original: oldContent,
+                    original: oldDoc,
                     /** Read-only pane: there is nothing to revert a chunk into. */
                     mergeControls: false,
                     diffConfig,
@@ -438,7 +465,7 @@ function mountDiffEditor({
         parent,
         root,
         a: {
-            doc: oldContent,
+            doc: oldDoc,
             extensions: [
                 ...sharedExtensions,
                 ...syntaxExtensions,
@@ -454,7 +481,7 @@ function mountDiffEditor({
             ],
         },
         b: {
-            doc: newContent,
+            doc: newDoc,
             extensions: [
                 ...sharedExtensions,
                 ...syntaxExtensions,
@@ -691,22 +718,28 @@ export function syncDiffEditorComments({
     if (!rendered?.enableComments || !view) {
         return undefined;
     }
-    if (view.state.field(commentingLineField, false) !== commentingLine) {
-        view.dispatch({
-            effects: setCommentingLineEffect.of(commentingLine),
-        });
-    }
+    const lineChanged = view.state.field(commentingLineField, false) !== commentingLine;
     const commentsKey = readReviewCommentsKey(comments);
-    if (rendered.shownCommentsKey === commentsKey) {
+    const commentsChanged = rendered.shownCommentsKey !== commentsKey;
+    if (!lineChanged && !commentsChanged) {
         return undefined;
     }
+    const effects: StateEffect<unknown>[] = [];
+    if (lineChanged) {
+        effects.push(setCommentingLineEffect.of(commentingLine));
+    }
+    if (commentsChanged) {
+        effects.push(setReviewCommentsEffect.of(comments));
+    }
     view.dispatch({
-        effects: setReviewCommentsEffect.of(comments),
+        effects,
     });
-    return {
-        ...rendered,
-        shownCommentsKey: commentsKey,
-    };
+    return commentsChanged
+        ? {
+              ...rendered,
+              shownCommentsKey: commentsKey,
+          }
+        : undefined;
 }
 
 /**
@@ -726,7 +759,7 @@ export function blurDiffEditorOnScroll(host: Readonly<HTMLElement>) {
      */
     function blurFocusedEditor() {
         const focused = host.shadowRoot?.activeElement;
-        const editorContent = focused?.shadowRoot?.activeElement ?? focused;
+        const editorContent = focused?.shadowRoot?.activeElement || focused;
         if (
             editorContent instanceof HTMLElement &&
             editorContent.classList.contains('cm-content')
@@ -755,34 +788,4 @@ export function blurDiffEditorOnScroll(host: Readonly<HTMLElement>) {
     host.addEventListener('touchmove', blurFocusedEditor, {
         passive: true,
     });
-}
-
-/**
- * Each loaded diff's whitespace-folded old side. Folding runs a full line diff, and the pane
- * re-renders on every editor geometry change while scrolling, so recomputing it per render stalls
- * the scroll. File reads keep the same contents object while their results match.
- */
-const foldedOldContents = new WeakMap<Readonly<{oldContent: string; newContent: string}>, string>();
-
-/** The old side as the editor should diff it, which is not the file's real old text. */
-export function toDisplayedOldContent({
-    content,
-    hideWhitespace,
-}: Readonly<{
-    content: Readonly<{oldContent: string; newContent: string}>;
-    hideWhitespace: boolean;
-}>) {
-    if (!hideWhitespace) {
-        return content.oldContent;
-    }
-    const cached = foldedOldContents.get(content);
-    if (cached != undefined) {
-        return cached;
-    }
-    const folded = foldWhitespaceOnlyChanges({
-        oldContent: content.oldContent,
-        newContent: content.newContent,
-    });
-    foldedOldContents.set(content, folded);
-    return folded;
 }

@@ -13,6 +13,7 @@ import {
     filterMap,
     getOrSetFromMap,
     log,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {builtInPlugins} from 'agent-storm';
 import {tryGit} from 'agent-storm-util';
@@ -24,6 +25,7 @@ import {parseJsonWithShape} from 'object-shape-tester';
 import {loadAppStateSnapshot, updateAppState} from './app-state.js';
 import {readRunningCoreVersion} from './core-version.js';
 import {findBuiltInPluginDir, pluginsDir} from './file-paths.js';
+import {pluginIdRenames} from './migrate-plugin-ids.js';
 import {isCoreVersionInRange, isValidCoreVersionRange} from './plugin-compat.js';
 
 /** One plugin folder as read from disk. */
@@ -132,6 +134,11 @@ async function readPluginFolderContents({
             throw new Error(
                 `Its ${pluginManifestFileName} id '${manifest.id}' must start with a letter or digit and hold only letters, digits, '.', '_', and '-'.`,
             );
+        } else if (pluginIdRenames.some(({legacyId}) => legacyId === manifest.id)) {
+            /** Every start moves what's saved under a legacy id to the plugin that had it. */
+            throw new Error(
+                `Its ${pluginManifestFileName} id '${manifest.id}' is reserved: a built-in plugin used it before.`,
+            );
         } else if (!isValidCoreVersionRange(manifest.coreVersionRange)) {
             throw new Error(
                 `Its coreVersionRange '${manifest.coreVersionRange}' isn't a valid semver range.`,
@@ -196,7 +203,9 @@ async function readPluginFolderContents({
     }
 }
 
-function isPluginFolderEntry(entry: Readonly<Pick<Dirent, 'isDirectory' | 'isSymbolicLink'>>) {
+function isPluginFolderEntry(
+    entry: Readonly<SelectFrom<Dirent, {isDirectory: true; isSymbolicLink: true}>>,
+) {
     /** A broken symlink still lists, so its problem shows. */
     return entry.isDirectory() || entry.isSymbolicLink();
 }
@@ -463,7 +472,13 @@ function forgetPlugins() {
 
 function createWatcher(dir: string) {
     try {
-        return watch(dir, forgetPlugins).on('error', forgetPlugins);
+        return watch(
+            dir,
+            {
+                persistent: false,
+            },
+            forgetPlugins,
+        ).on('error', forgetPlugins);
     } catch (error) {
         log.warning(`Can't watch ${dir} for plugin changes: ${extractErrorMessage(error)}`);
         return undefined;
@@ -555,14 +570,14 @@ function readPluginsCached() {
 /** Every plugin and every stored decision. */
 export function readPlugins() {
     const read = readPluginsCached();
-    read.response ??= read.result.then(({response}) => response);
+    read.response ||= read.result.then(({response}) => response);
     return read.response;
 }
 
 /** Changes whenever {@link readPlugins} would answer differently. */
 export function readPluginsRevision() {
     const read = readPluginsCached();
-    read.revision ??= read.result.then(({response}) => response.revision);
+    read.revision ||= read.result.then(({response}) => response.revision);
     return read.revision;
 }
 
@@ -622,6 +637,7 @@ export async function readActivePluginServers() {
             }
             return {
                 pluginId: plugin.id,
+                manifest: plugin.manifest,
                 ...server,
                 dependencies: plugin.manifest?.dependencies || [],
                 optionalDependencies: plugin.manifest?.optionalDependencies || [],

@@ -1,17 +1,19 @@
-import {UserRole, type PublicUser, type UserSettings} from '@agent-storm/common';
-import {PrismaClient, type Prisma} from '@agent-storm/common/src/generated/client.js';
+import {userAccessShape, UserRole, type PublicUser, type UserSettings} from '@agent-storm/common';
+import {Prisma, PrismaClient} from '@agent-storm/common/src/generated/client.js';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
+    awaitedForEach,
     omitObjectKeys,
     randomString,
     type MaybePromise,
     type UnknownObject,
 } from '@augment-vir/common';
-import {applySqliteMigrations, createSqliteWorkerAdapter} from 'agent-storm-util';
+import {applySqliteMigrationsInWorker, createSqliteWorkerAdapter} from 'agent-storm-util';
 import {doesPasswordMatchHash, hashPassword} from 'auth-vir';
 import {getNowInUtcTimezone, toJsDate} from 'date-vir';
 import {mkdir} from 'node:fs/promises';
 import {dirname} from 'node:path';
-import {checkValidShape} from 'object-shape-tester';
+import {checkValidShape, parseJsonWithShape} from 'object-shape-tester';
 import {sqliteWorkerPath, usersDatabasePath, usersMigrationsDir} from './file-paths.js';
 import {unknownObjectShape} from './unknown-object-shape.js';
 
@@ -19,7 +21,20 @@ const publicUserSelect = {
     id: true,
     username: true,
     role: true,
+    access: true,
 } as const;
+
+function toPublicUser({
+    access,
+    ...user
+}: Readonly<Prisma.UserGetPayload<{select: typeof publicUserSelect}>>): PublicUser {
+    return access && user.role === UserRole.Restricted
+        ? {
+              ...user,
+              access: parseJsonWithShape(access, userAccessShape),
+          }
+        : user;
+}
 
 const minPasswordLength = 8;
 
@@ -61,9 +76,10 @@ export async function openUsersDatabase({
     await mkdir(dirname(databasePath), {
         recursive: true,
     });
-    await applySqliteMigrations({
+    await applySqliteMigrationsInWorker({
         databasePath,
         migrationsDir,
+        workerPath,
     });
     return new PrismaClient({
         adapter: createSqliteWorkerAdapter({
@@ -142,16 +158,23 @@ export function createUserStore(database: Readonly<PrismaClient>) {
         assertValidPassword(password);
         const normalizedUsername = normalizeUsername(trimmedUsername);
         await assertUsernameIsFree(normalizedUsername);
-        return await database.user.create({
-            data: {
-                username: trimmedUsername,
-                normalizedUsername,
-                password: await hashPassword(password),
-                role: settings.role,
-                settings: accountSettingsJson || '{}',
-            },
-            select: publicUserSelect,
-        });
+        return toPublicUser(
+            await database.user.create({
+                data: {
+                    username: trimmedUsername,
+                    normalizedUsername,
+                    password: await hashPassword(password),
+                    role: settings.role,
+                    aiPrompt: settings.aiPrompt?.trim() || null,
+                    access:
+                        settings.access && settings.role === UserRole.Restricted
+                            ? JSON.stringify(settings.access)
+                            : null,
+                    settings: accountSettingsJson || '{}',
+                },
+                select: publicUserSelect,
+            }),
+        );
     }
 
     async function findPasswordHash(userId: PublicUser['id']) {
@@ -179,31 +202,29 @@ export function createUserStore(database: Readonly<PrismaClient>) {
     }
 
     async function findActiveUser(userId: PublicUser['id']): Promise<PublicUser | undefined> {
-        return (
-            (await database.user.findFirst({
-                where: {
-                    id: userId,
-                    deactivatedAt: null,
-                },
-                select: publicUserSelect,
-            })) || undefined
-        );
+        const user = await database.user.findFirst({
+            where: {
+                id: userId,
+                deactivatedAt: null,
+            },
+            select: publicUserSelect,
+        });
+        return user ? toPublicUser(user) : undefined;
     }
 
     /** The first admin account made that is still active, which inherits ownerless records. */
     async function findOldestActiveAdmin(): Promise<PublicUser | undefined> {
-        return (
-            (await database.user.findFirst({
-                where: {
-                    deactivatedAt: null,
-                    role: UserRole.Admin,
-                },
-                orderBy: {
-                    createdAt: 'asc',
-                },
-                select: publicUserSelect,
-            })) || undefined
-        );
+        const user = await database.user.findFirst({
+            where: {
+                deactivatedAt: null,
+                role: UserRole.Admin,
+            },
+            orderBy: {
+                createdAt: 'asc',
+            },
+            select: publicUserSelect,
+        });
+        return user ? toPublicUser(user) : undefined;
     }
 
     async function setPassword({
@@ -333,19 +354,37 @@ export function createUserStore(database: Readonly<PrismaClient>) {
             ) {
                 return undefined;
             }
-            return omitObjectKeys(user, [
-                'sessionsResetAt',
-            ]);
+            return toPublicUser(
+                omitObjectKeys(user, [
+                    'sessionsResetAt',
+                ]),
+            );
         },
-        async listActiveUsers(): Promise<PublicUser[]> {
-            return await database.user.findMany({
-                where: {
-                    deactivatedAt: null,
-                },
-                orderBy: {
-                    createdAt: 'asc',
-                },
-                select: publicUserSelect,
+        async readAiPrompt(userId: PublicUser['id']) {
+            const user = await readActiveAccount(userId, {
+                aiPrompt: true,
+            });
+            return user.aiPrompt || undefined;
+        },
+        async listActiveUsers() {
+            return (
+                await database.user.findMany({
+                    where: {
+                        deactivatedAt: null,
+                    },
+                    orderBy: {
+                        createdAt: 'asc',
+                    },
+                    select: {
+                        ...publicUserSelect,
+                        aiPrompt: true,
+                    },
+                })
+            ).map(({aiPrompt, ...user}) => {
+                return {
+                    ...toPublicUser(user),
+                    aiPrompt: aiPrompt || '',
+                };
             });
         },
         /** Creates an account that starts with a copy of `settingsSourceUserId`'s own settings. */
@@ -415,9 +454,90 @@ export function createUserStore(database: Readonly<PrismaClient>) {
             if (!user || !isMatch) {
                 return undefined;
             }
-            return omitObjectKeys(user, [
-                'password',
-            ]);
+            return toPublicUser(
+                omitObjectKeys(user, [
+                    'password',
+                ]),
+            );
+        },
+        async setFolderAccess({
+            userId,
+            folder,
+            isAllowed,
+        }: Readonly<{
+            userId: PublicUser['id'];
+            folder: string;
+            isAllowed: boolean;
+        }>) {
+            const current = await readActiveAccount(userId, publicUserSelect);
+            const user = toPublicUser(current);
+            if (user.role === UserRole.Admin) {
+                throw new UserInputError('Admins always have access to every folder.');
+            }
+            const folders = user.access?.folders.filter((path) => path !== folder) || [];
+            return toPublicUser(
+                await database.user.update({
+                    where: {
+                        id: userId,
+                        role: UserRole.Restricted,
+                        deactivatedAt: null,
+                        access: current.access,
+                    },
+                    data: {
+                        access: JSON.stringify({
+                            ...user.access,
+                            folders: isAllowed
+                                ? [
+                                      ...folders,
+                                      folder,
+                                  ]
+                                : folders,
+                        }),
+                    },
+                    select: publicUserSelect,
+                }),
+            );
+        },
+        /**
+         * Renames the activities restricted members are limited to as `renameActivity` returns
+         * them, for a plugin whose id changed.
+         */
+        async renameAccessActivities(renameActivity: (activityId: string) => string) {
+            const users = await database.user.findMany({
+                where: {
+                    access: {
+                        not: null,
+                    },
+                },
+                select: {
+                    id: true,
+                    access: true,
+                },
+            });
+            await awaitedForEach(users, async (user) => {
+                const access = parseJsonWithShape(
+                    assertWrap.isDefined(user.access),
+                    userAccessShape,
+                );
+                const activities = access.activities?.map(renameActivity);
+                if (check.deepEquals(activities, access.activities)) {
+                    return;
+                }
+                await database.user.update({
+                    where: {
+                        id: user.id,
+                    },
+                    data: {
+                        access: JSON.stringify({
+                            ...access,
+                            activities,
+                        }),
+                    },
+                    select: {
+                        id: true,
+                    },
+                });
+            });
         },
         async updateUser({
             userId,
@@ -437,15 +557,27 @@ export function createUserStore(database: Readonly<PrismaClient>) {
             ) {
                 throw new UserInputError('The last admin account must stay an admin.');
             } else {
-                return await database.user.update({
-                    where: {
-                        id: userId,
-                    },
-                    data: {
-                        role: settings.role,
-                    },
-                    select: publicUserSelect,
-                });
+                return toPublicUser(
+                    await database.user.update({
+                        where: {
+                            id: userId,
+                        },
+                        data: {
+                            role: settings.role,
+                            aiPrompt:
+                                settings.aiPrompt == undefined
+                                    ? Prisma.skip
+                                    : settings.aiPrompt.trim() || null,
+                            access:
+                                settings.role === UserRole.Admin
+                                    ? null
+                                    : settings.access
+                                      ? JSON.stringify(settings.access)
+                                      : Prisma.skip,
+                        },
+                        select: publicUserSelect,
+                    }),
+                );
             }
         },
         async changeOwnPassword({
@@ -507,7 +639,7 @@ export function setUserStore(store: Readonly<UserStore>) {
 
 /** The server's own user store, opened on first use. */
 export function getUserStore() {
-    userStoreState.store ??= openUsersDatabase()
+    userStoreState.store ||= openUsersDatabase()
         .then(createUserStore)
         .catch((error: unknown) => {
             /** Lets the next request try again instead of failing forever. */

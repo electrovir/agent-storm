@@ -1,6 +1,6 @@
 import {type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, filterObject} from '@augment-vir/common';
+import {extractErrorMessage, filterObject, type SelectFrom} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {
@@ -50,7 +50,9 @@ export function createLinearState() {
 export type LinearState = ReturnType<typeof createLinearState>;
 
 /** The Linear activity's state. Undefined while the Linear plugin isn't running. */
-export function findLinearState({activityStates}: Readonly<Pick<AppContext, 'activityStates'>>) {
+export function findLinearState({
+    activityStates,
+}: Readonly<SelectFrom<AppContext, {activityStates: true}>>) {
     return activityStates[linearPluginId] satisfies unknown as LinearState | undefined;
 }
 

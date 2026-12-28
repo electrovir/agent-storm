@@ -1,9 +1,10 @@
-import {type PrStatus} from '@agent-storm/common';
+import {PrStatus} from '@agent-storm/common';
 import {type PluginFolderHooks} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
     ensureError,
     getObjectTypedValues,
+    mapEnumToObject,
     mapObjectValuesSync,
     omitObjectKeys,
 } from '@augment-vir/common';
@@ -22,6 +23,7 @@ const pluginFolderHooks: {
         readWatchMode: [],
         setWatchMode: [],
         isFolderBusy: [],
+        archiveRepoThreads: [],
     },
 };
 
@@ -52,6 +54,13 @@ export function setPluginFolderHooks({
     });
 }
 
+/** Each promise sits in an object because `mapEnumToObject` would await a table of bare promises. */
+const initialPrStatuses = mapEnumToObject(PrStatus, (status) => {
+    return {
+        promise: Promise.resolve(status),
+    };
+});
+
 /** The branch's PR status after every running plugin's `overridePrStatus`, in turn. */
 export function applyPluginPrStatusOverrides({
     prStatus,
@@ -71,18 +80,20 @@ export function applyPluginPrStatusOverrides({
         if (!overridePrStatus) {
             return previousStatus;
         }
-        return (previousStatus ?? Promise.resolve(prStatus)).then((status) => {
+        return (previousStatus || initialPrStatuses[prStatus].promise).then((status) => {
             return overridePrStatus.call(hooks, {
                 ...branch,
                 prStatus: status,
             });
         });
     }, undefined);
-    return statusRead ?? prStatus;
+    return statusRead || prStatus;
 }
 
+const idleFolderResult = Promise.resolve(false);
+
 /** Whether any running plugin's `isFolderBusy` is true for the folder. */
-export async function isFolderBusyInPlugins(folder: string) {
+export function isFolderBusyInPlugins(folder: string) {
     let isBusy = false;
     /**
      * Created on the first hook that answers asynchronously or throws, so a sync poll allocates
@@ -95,15 +106,26 @@ export async function isFolderBusyInPlugins(folder: string) {
             if (check.isBoolean(result)) {
                 isBusy ||= result;
             } else if (result != undefined) {
-                pendingChecks ??= [];
+                pendingChecks ||= [];
                 pendingChecks.push(Promise.resolve(result));
             }
         } catch (error) {
-            pendingChecks ??= [];
+            pendingChecks ||= [];
             pendingChecks.push(Promise.reject(ensureError(error)));
         }
     }
-    return pendingChecks ? (await Promise.all(pendingChecks)).some(Boolean) || isBusy : isBusy;
+    if (pendingChecks) {
+        return Promise.all(pendingChecks).then((results) => results.some(Boolean) || isBusy);
+    }
+    return isBusy ? Promise.resolve(true) : idleFolderResult;
+}
+
+export async function archiveRepoThreads(repoPath: string) {
+    const hooks = pluginFolderHooks.byMethod.archiveRepoThreads;
+    if (!hooks.length) {
+        throw new Error('The Build plugin must be running to hide a folder.');
+    }
+    await Promise.all(hooks.map(async (hook) => await hook.archiveRepoThreads?.(repoPath)));
 }
 
 /** Turns the folder's watch mode on or off through the first running plugin that has it. */

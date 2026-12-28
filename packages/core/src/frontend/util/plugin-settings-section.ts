@@ -1,3 +1,4 @@
+import {assertWrap} from '@augment-vir/assert';
 import {getObjectTypedValues} from '@augment-vir/common';
 import {html, listen} from 'element-vir';
 import {VirPluginSettingsForm} from '../ui/elements/vir-plugin-settings-form.element.js';
@@ -17,19 +18,24 @@ import {
 export function createPluginSettingsSection(
     plugin: Readonly<PluginDefinition>,
 ): SettingsSectionContribution {
-    const definition = plugin.settings;
+    const definition = assertWrap.isDefined(plugin.settings);
     return defineSettingsSection({
+        ...(definition.coreSection
+            ? {
+                  coreSection: definition.coreSection,
+              }
+            : {
+                  navigation: definition.navigation,
+              }),
         pluginId: plugin.id,
         name: 'settings',
         label: plugin.name,
-        searchTerms: getObjectTypedValues(definition?.fields || {}).flatMap((field) => {
+        searchTerms: getObjectTypedValues(definition.fields).flatMap((field) => {
             return [
                 field.label,
                 field.description,
             ];
         }),
-        schemaCardTitle: undefined,
-        schemaKeys: [],
         defaults: {
             isModified(settings) {
                 return isPluginSettingsModified({
@@ -47,9 +53,7 @@ export function createPluginSettingsSection(
         render({settings, changeSettings}) {
             return html`
                 <${VirPluginSettingsForm.assign({
-                    definition: definition || {
-                        fields: {},
-                    },
+                    definition,
                     values: resolvePluginSettings({
                         plugin,
                         settings,

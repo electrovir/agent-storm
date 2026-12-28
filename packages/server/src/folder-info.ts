@@ -1,14 +1,19 @@
 import {
+    canAccessFolder,
+    canAccessPane,
     folderInfoShape,
     ForgeType,
+    getMemberAccess,
     GitHubPollingDisableReason,
     PaneKind,
+    PaneStatus,
     PrStatus,
     WatchModeStatus,
     type FolderInfo,
     type SavedRepo,
     type Settings,
 } from '@agent-storm/common';
+import {type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
@@ -22,6 +27,7 @@ import {
     wrapPromiseInTimeout,
     type Primitive,
     type ReadonlyDeep,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {normalizePath, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, type AnyDuration, type Duration, type DurationUnit} from 'date-vir';
@@ -181,8 +187,8 @@ function isAutoDisabled(): boolean {
 
 async function persistAutoDisable(): Promise<void> {
     await updateAppState((state) => {
-        const githubPollingAutoDisable = githubPollingState.autoDisable ?? null;
-        if (check.deepEquals(state.githubPollingAutoDisable ?? null, githubPollingAutoDisable)) {
+        const githubPollingAutoDisable = githubPollingState.autoDisable || null;
+        if (check.deepEquals(state.githubPollingAutoDisable || null, githubPollingAutoDisable)) {
             return undefined;
         }
         return {
@@ -408,7 +414,7 @@ async function refreshDueRepoPrMaps({
                 !repoPrFetchesInFlight.has(key)
             ) {
                 /** The Map is created only for a repo that is due, so an idle sweep allocates none. */
-                return (batch ?? new Map()).set(key, slug);
+                return (batch || new Map()).set(key, slug);
             }
             return batch;
         },
@@ -425,7 +431,7 @@ async function refreshDueRepoPrMaps({
 }
 
 async function getCachedPrInfo(
-    {folder}: Pick<RefreshTarget, 'folder'>,
+    {folder}: SelectFrom<RefreshTarget, {folder: true}>,
     branch: string,
     refreshTtl: RepoPrRefreshTtl | undefined,
 ): Promise<PrInfo | null> {
@@ -450,7 +456,7 @@ async function getCachedPrInfo(
     if (!pr) {
         return null;
     }
-    const status = applyPluginPrStatusOverrides({
+    const statusOverride = applyPluginPrStatusOverrides({
         prStatus: pr.status,
         folder,
         owner: slug.owner,
@@ -458,10 +464,13 @@ async function getCachedPrInfo(
         branchName: branch,
         url: pr.url,
     });
-    return {
-        ...pr,
-        status: check.isPromise(status) ? await status : status,
-    };
+    const status = check.isPromise(statusOverride) ? await statusOverride : statusOverride;
+    return status === pr.status
+        ? pr
+        : {
+              ...pr,
+              status,
+          };
 }
 
 const refreshTargetShape = defineShape({
@@ -483,17 +492,19 @@ function createFolderLayout(targets: ReadonlyArray<RefreshTarget>) {
     /** Created on the first alias, since most folders have none. */
     let normalizedPathsByAlias: Map<string, string> | undefined;
     targets.forEach((target) => {
-        const path = normalizePath(target.folder);
-        getOrSetFromMap(targetsByNormalizedPath, path, () => target);
-        if (path !== target.folder) {
-            normalizedPathsByAlias ??= new Map();
-            normalizedPathsByAlias.set(target.folder, path);
+        const {folder, parentRepoPath} = target;
+        const path = normalizePath(folder);
+        if (!targetsByNormalizedPath.has(path)) {
+            targetsByNormalizedPath.set(path, target);
         }
-        if (target.parentRepoPath) {
-            const repoPath = targetsByNormalizedPath.has(target.parentRepoPath)
-                ? target.parentRepoPath
-                : (normalizedPathsByAlias?.get(target.parentRepoPath) ??
-                  normalizePath(target.parentRepoPath));
+        if (path !== folder) {
+            normalizedPathsByAlias ||= new Map();
+            normalizedPathsByAlias.set(folder, path);
+        }
+        if (parentRepoPath) {
+            const repoPath = targetsByNormalizedPath.has(parentRepoPath)
+                ? parentRepoPath
+                : normalizedPathsByAlias?.get(parentRepoPath) || normalizePath(parentRepoPath);
             const newest = newestWorktreesByRepo.get(repoPath);
             if (!newest || target.createdAtMs > newest.createdAtMs) {
                 newestWorktreesByRepo.set(repoPath, target);
@@ -504,6 +515,9 @@ function createFolderLayout(targets: ReadonlyArray<RefreshTarget>) {
         targets,
         targetsByNormalizedPath,
         newestWorktreesByRepo,
+        hasExpectedTargetKeys: targets.every((target) => {
+            return getObjectTypedKeys(target).length === refreshTargetKeys.length;
+        }),
     };
 }
 
@@ -525,7 +539,7 @@ async function getCreatedAtMs(folder: string): Promise<number> {
 async function enumerateTargets({
     repos,
 }: Readonly<{
-    repos: ReadonlyArray<Readonly<Pick<SavedRepo, 'path'>>>;
+    repos: ReadonlyArray<Readonly<SelectFrom<SavedRepo, {path: true}>>>;
 }>): Promise<RefreshTarget[]> {
     const perRepo = await Promise.all(
         repos.map(async ({path}) => {
@@ -545,34 +559,49 @@ async function enumerateTargets({
             if (!children?.length) {
                 return rootTarget;
             }
-            return [
-                rootTarget,
-                ...(await Promise.all(
-                    children.map(async (child): Promise<RefreshTarget> => {
-                        return {
-                            folder: child,
-                            parentRepoPath: path,
-                            createdAtMs: await getCreatedAtMs(child),
-                            isWorktreeRoot: false,
-                        };
-                    }),
-                )),
-            ];
+            const worktreeTargets = await Promise.all(
+                children.map(async (child): Promise<RefreshTarget> => {
+                    return {
+                        folder: child,
+                        parentRepoPath: path,
+                        createdAtMs: await getCreatedAtMs(child),
+                        isWorktreeRoot: false,
+                    };
+                }),
+            );
+            worktreeTargets.unshift(rootTarget);
+            return worktreeTargets;
         }),
     );
     return perRepo.flat();
 }
 
-function toFolderPrFields(pr: Readonly<PrInfo> | null) {
+function createFolderPrFields(pr: Readonly<PrInfo> | null) {
     return {
         prUrl: pr?.url || null,
+        prTitle: pr?.title || null,
         prBaseBranch: pr?.baseBranch || null,
         prStatus: pr?.status || PrStatus.None,
         prAwaitedReviewerCount: pr?.awaitedReviewerCount,
     };
 }
 
-const folderPrFieldKeys = getObjectTypedKeys(toFolderPrFields(null));
+const emptyFolderPrFields = createFolderPrFields(null);
+const folderPrFieldKeys = getObjectTypedKeys(emptyFolderPrFields);
+const folderPrFieldsByPr = new WeakMap<Readonly<PrInfo>, ReturnType<typeof createFolderPrFields>>();
+
+function toFolderPrFields(pr: Readonly<PrInfo> | null) {
+    if (!pr) {
+        return emptyFolderPrFields;
+    }
+    const cached = folderPrFieldsByPr.get(pr);
+    if (cached) {
+        return cached;
+    }
+    const fields = createFolderPrFields(pr);
+    folderPrFieldsByPr.set(pr, fields);
+    return fields;
+}
 
 async function buildFolderInfo({
     target,
@@ -598,6 +627,8 @@ async function buildFolderInfo({
         info: {
             ...createFolderInfoBase(target, git),
             ...toFolderPrFields(pr),
+            /** Filled by the live overlay in {@link getCachedFolders}. */
+            sessionStatuses: [],
             panes: readPanes(target.folder),
         } satisfies FolderInfo,
     };
@@ -621,6 +652,15 @@ const publishedFolderInfoRequestIdByPath = new Map<string, number>();
  */
 const refreshState: {
     layout: ReturnType<typeof createFolderLayout>;
+    serializedFolderCache:
+        | Readonly<{targets: ReadonlyArray<RefreshTarget>; contents: string}>
+        | undefined;
+    prStatusSnapshot:
+        | Readonly<{
+              targets: ReadonlyArray<RefreshTarget>;
+              rows: ReturnType<PluginServerHost['listFolderPrStatuses']>;
+          }>
+        | undefined;
     prunedCacheTargets: ReadonlyMap<string, RefreshTarget> | undefined;
     cachedPathsByBranch: ReadonlyMap<FolderInfo['branch'], ReadonlyArray<string>> | undefined;
     latestLayoutRequestId: number;
@@ -633,6 +673,8 @@ const refreshState: {
     sweepingFolder: string | undefined;
 } = {
     layout: createFolderLayout([]),
+    serializedFolderCache: undefined,
+    prStatusSnapshot: undefined,
     prunedCacheTargets: undefined,
     cachedPathsByBranch: undefined,
     latestLayoutRequestId: 0,
@@ -649,6 +691,23 @@ const lastRefreshedAtMsByFolder = new Map<string, number>();
 function setCachedFolderInfo(path: string, info: Readonly<FolderInfo>) {
     const previous = cache.get(path);
     cache.set(path, info);
+    refreshState.serializedFolderCache = undefined;
+    /**
+     * These are the fields `listFolderPrStatuses` reads, so adding a field there means adding it
+     * here.
+     */
+    if (
+        refreshState.prStatusSnapshot &&
+        (!previous ||
+            previous.path !== info.path ||
+            previous.branch !== info.branch ||
+            previous.prUrl !== info.prUrl ||
+            previous.prStatus !== info.prStatus ||
+            previous.prBaseBranch !== info.prBaseBranch ||
+            Object.hasOwn(previous, 'prBaseBranch') !== Object.hasOwn(info, 'prBaseBranch'))
+    ) {
+        refreshState.prStatusSnapshot = undefined;
+    }
     if (!previous) {
         refreshState.prunedCacheTargets = undefined;
     }
@@ -683,15 +742,13 @@ function createFolderInfoBase(
         parentRepoPath: target.parentRepoPath,
         createdAtMs: target.createdAtMs,
         isWorktreeRoot: target.isWorktreeRoot,
-        branch: git?.branch ?? null,
+        branch: git?.branch || null,
         git: {
             dirty: git?.dirty ?? false,
             notPushed: git?.notPushed ?? false,
         },
         prUrl: null,
         prStatus: PrStatus.None,
-        /** Filled by the live overlay in {@link getCachedFolders}, not baked into the sweep's cache. */
-        sessionStatuses: [],
         lastActivityAtMs: 0,
         /** Filled by the `/folders` endpoint, not baked into the sweep's cache. */
         watchMode: offWatchMode,
@@ -702,25 +759,33 @@ function findTargetByNormalizedPath(normalizedFolder: string) {
     return refreshState.layout.targetsByNormalizedPath.get(normalizedFolder);
 }
 
+function normalizeLayoutPath(path: string) {
+    return refreshState.layout.targetsByNormalizedPath.has(path) ? path : normalizePath(path);
+}
+
+function findFolderTarget(folder: string) {
+    return findTargetByNormalizedPath(folder) || findTargetByNormalizedPath(normalizePath(folder));
+}
+
 /**
  * The repo `folder` is a worktree of, per the last sweep. Undefined for a repo or an unknown
  * folder.
  */
 export function findParentRepoPath(folder: string) {
-    return findTargetByNormalizedPath(normalizePath(folder))?.parentRepoPath || undefined;
+    return findFolderTarget(folder)?.parentRepoPath || undefined;
 }
 
 export function findFolderRepoPath(folder: string) {
-    const normalizedFolder = normalizePath(folder);
+    const normalizedFolder = normalizeLayoutPath(folder);
     const target = findTargetByNormalizedPath(normalizedFolder);
     if (!target) {
         return undefined;
     }
-    return target.parentRepoPath ? normalizePath(target.parentRepoPath) : normalizedFolder;
+    return target.parentRepoPath ? normalizeLayoutPath(target.parentRepoPath) : normalizedFolder;
 }
 
 export function resolveCheckoutPath(folder: string) {
-    const normalizedFolder = normalizePath(folder);
+    const normalizedFolder = normalizeLayoutPath(folder);
     if (!findTargetByNormalizedPath(normalizedFolder)?.isWorktreeRoot) {
         return normalizedFolder;
     }
@@ -729,28 +794,87 @@ export function resolveCheckoutPath(folder: string) {
     );
 }
 
+const prRowsByFolder = new WeakMap<
+    Readonly<FolderInfo> | RefreshTarget,
+    ReturnType<PluginServerHost['listFolderPrStatuses']>[number]
+>();
+
 export function listFolderPrStatuses() {
-    return refreshState.layout.targets.map(({folder}) => {
-        const info = cache.get(folder);
-        if (!info) {
-            return {
-                path: folder,
-                prUrl: null,
-                prStatus: PrStatus.None,
-            };
+    const {targets} = refreshState.layout;
+    const snapshot = refreshState.prStatusSnapshot;
+    if (snapshot?.targets === targets) {
+        return snapshot.rows;
+    }
+    const rows = targets.map((target) => {
+        const info = cache.get(target.folder);
+        const source = info || target;
+        const cached = prRowsByFolder.get(source);
+        if (cached) {
+            return cached;
         }
-        /** Built by hand because `pickObjectKeys` filters every key, per folder on each poll. */
-        return {
-            path: info.path,
-            prUrl: info.prUrl,
-            ...(Object.hasOwn(info, 'prBaseBranch')
+        /**
+         * Built by hand because `pickObjectKeys` filters every key, per folder on each poll.
+         * `prBaseBranch` is only copied when `info` has it, so a row without one stays without
+         * one.
+         */
+        const row = Object.freeze(
+            info
                 ? {
-                      prBaseBranch: info.prBaseBranch,
+                      path: info.path,
+                      branch: info.branch,
+                      prUrl: info.prUrl,
+                      ...(Object.hasOwn(info, 'prBaseBranch')
+                          ? {
+                                prBaseBranch: info.prBaseBranch,
+                            }
+                          : {}),
+                      prStatus: info.prStatus,
                   }
-                : {}),
-            prStatus: info.prStatus,
-        };
+                : {
+                      path: target.folder,
+                      branch: null,
+                      prUrl: null,
+                      prStatus: PrStatus.None,
+                  },
+        );
+        prRowsByFolder.set(source, row);
+        return row;
     });
+    refreshState.prStatusSnapshot = {
+        targets,
+        rows: Object.freeze(rows),
+    };
+    return refreshState.prStatusSnapshot.rows;
+}
+
+const placeholderBaseByTarget = new WeakMap<
+    RefreshTarget,
+    ReturnType<typeof createFolderInfoBase>
+>();
+
+function readFolderPlaceholder(target: RefreshTarget) {
+    const cached = placeholderBaseByTarget.get(target);
+    if (cached) {
+        return cached;
+    }
+    const placeholder = createFolderInfoBase(target);
+    placeholderBaseByTarget.set(target, placeholder);
+    return placeholder;
+}
+
+/** Exported for tests. */
+export function filterVisibleTargets(
+    targets: ReadonlyArray<RefreshTarget>,
+    access: ReturnType<typeof getMemberAccess>,
+) {
+    return access
+        ? targets.filter((target) => {
+              return canAccessFolder({
+                  access,
+                  repoPath: repoActivityKey(target),
+              });
+          })
+        : targets;
 }
 
 /**
@@ -761,28 +885,51 @@ export function listFolderPrStatuses() {
  * new status into the cache.
  */
 export async function getCachedFolders(): Promise<FolderInfo[]> {
-    if (!refreshState.layout.targets.length) {
+    const listedTargets = refreshState.layout.targets;
+    if (!listedTargets.length) {
         return [];
     }
-    const paneStatusLookup = await getPaneStatusLookup();
+    const user = findRequestUser();
+    const access = getMemberAccess(user);
+    const visibleTargets = filterVisibleTargets(listedTargets, access);
+    if (!visibleTargets.length) {
+        return [];
+    }
+    const paneStatusLookup = canAccessPane({
+        access,
+        paneId: PaneKind.Shell,
+    })
+        ? await getPaneStatusLookup()
+        : undefined;
+    const layout = refreshState.layout;
+    const targets =
+        layout.targets === listedTargets
+            ? visibleTargets
+            : filterVisibleTargets(layout.targets, access);
+    if (!targets.length) {
+        return [];
+    }
     const activityLookup = getActivityLookup({
-        user: findRequestUser(),
+        user,
         kind: ActivityKind.Folder,
         fallbackKind: ActivityKind.Repo,
-        normalizedPaths: refreshState.layout.targetsByNormalizedPath,
+        normalizedPaths: layout.targetsByNormalizedPath,
     });
-    return refreshState.layout.targets.map((target) => {
-        const base = cache.get(target.folder) || createFolderInfoBase(target);
+    return targets.map((target) => {
+        const path = target.folder;
+        const base = cache.get(path) || readFolderPlaceholder(target);
         return {
             ...base,
-            panes: paneStatusLookup.readPanes(target.folder),
-            sessionStatuses: paneStatusLookup.readSessions(target.folder),
+            panes: paneStatusLookup?.readPanes(path) || {
+                [PaneKind.Shell]: PaneStatus.None,
+            },
+            sessionStatuses: paneStatusLookup?.readSessions(path) || [],
             /**
              * Overlaid like `sessionStatuses` rather than baked into the sweep's cache: a keystroke
              * has to move the sidebar's activity sort within a poll, not within a sweep. Each
              * account sees its own.
              */
-            lastActivityAtMs: activityLookup(target.folder),
+            lastActivityAtMs: activityLookup(path),
         };
     });
 }
@@ -822,8 +969,7 @@ const persistedGithubCacheShape = defineShape({
 const persistQueue = new PromiseQueue();
 const lastSavedContentsByPath = new Map<string, string>();
 
-function persistJson(path: string, snapshot: unknown): void {
-    const contents = JSON.stringify(snapshot);
+function persistCacheContents({path, contents}: Readonly<{path: string; contents: string}>) {
     if (!persistQueue.size && lastSavedContentsByPath.get(path) === contents) {
         return;
     }
@@ -845,10 +991,20 @@ function persistJson(path: string, snapshot: unknown): void {
 }
 
 function persistCache(): void {
-    persistJson(folderInfoCachePath, {
-        targets: refreshState.layout.targets,
-        entries: Array.from(cache.entries()),
-    } satisfies ReadonlyDeep<typeof persistedCacheShape.runtimeType>);
+    const {targets} = refreshState.layout;
+    if (refreshState.serializedFolderCache?.targets !== targets) {
+        refreshState.serializedFolderCache = {
+            targets,
+            contents: JSON.stringify({
+                targets,
+                entries: Array.from(cache.entries()),
+            } satisfies ReadonlyDeep<typeof persistedCacheShape.runtimeType>),
+        };
+    }
+    persistCacheContents({
+        path: folderInfoCachePath,
+        contents: refreshState.serializedFolderCache.contents,
+    });
 }
 
 /** Reads a cache file, or undefined when it's missing or no longer matches `shape`. */
@@ -906,7 +1062,7 @@ const savedPrListsByBranchMap = new WeakMap<
 >();
 
 function persistGithubCache(): void {
-    persistJson(githubCachePath, {
+    const snapshot = {
         repos: Array.from(
             repoPrCache.entries(),
             ([
@@ -925,7 +1081,11 @@ function persistGithubCache(): void {
             },
         ),
         everHadPr: Array.from(everHadPrRepoPaths),
-    } satisfies typeof persistedGithubCacheShape.runtimeType);
+    } satisfies typeof persistedGithubCacheShape.runtimeType;
+    persistCacheContents({
+        path: githubCachePath,
+        contents: JSON.stringify(snapshot),
+    });
 }
 
 async function loadPersistedGithubCache(): Promise<void> {
@@ -1125,8 +1285,7 @@ function storeFolderInfo({info, requestId}: Readonly<Awaited<ReturnType<typeof b
 
 /** Rebuilds a known folder from Git, cached PRs, and the pane statuses already shown. */
 async function refreshCachedFolderInfo(folder: string) {
-    const target =
-        findTargetByNormalizedPath(folder) ?? findTargetByNormalizedPath(normalizePath(folder));
+    const target = findFolderTarget(folder);
     const previous = target && cache.get(target.folder);
     if (!target || !previous) {
         return;
@@ -1209,7 +1368,7 @@ export async function recordFoldersBranchPr(
     >,
 ) {
     const pr = applyHeldPrStatus(recordBranchPr(params));
-    refreshState.cachedPathsByBranch ??= indexCachedPathsByBranch();
+    refreshState.cachedPathsByBranch ||= indexCachedPathsByBranch();
     const branchPaths = refreshState.cachedPathsByBranch.get(params.branchName);
     if (!branchPaths) {
         return;
@@ -1229,6 +1388,14 @@ export async function recordFoldersBranchPr(
         return;
     }
     const key = repoCacheKey(params);
+    if (check.isLengthExactly(outdatedFolders, 1)) {
+        const [{path}] = outdatedFolders;
+        const slug = await getRepoSlug(path);
+        if (slug && repoCacheKey(slug) === key) {
+            await refreshCachedFolderInfo(path);
+        }
+        return;
+    }
     const slugs = await Promise.all(outdatedFolders.map(({path}) => getRepoSlug(path)));
     function* refreshMatchingFolders() {
         for (const [
@@ -1256,7 +1423,10 @@ function repoActivityKey(target: RefreshTarget): string {
 
 const sweepRepoGroupsByTargets = new WeakMap<
     ReadonlyArray<RefreshTarget>,
-    ReadonlyMap<string, ReadonlyArray<RefreshTarget>>
+    Readonly<{
+        targetsByRepo: ReadonlyMap<string, ReadonlyArray<RefreshTarget>>;
+        reposWithWorktrees: ReadonlySet<string>;
+    }>
 >();
 
 /**
@@ -1301,9 +1471,24 @@ export function computeRepoPrRefreshTtlByRepo({
     nowMs: number;
 }>) {
     const ttlByRepo = new Map<string, RepoPrRefreshTtl | undefined>();
-    const targetsByRepo = getOrSetFromMap(sweepRepoGroupsByTargets, targets, () => {
-        return Map.groupBy(targets, repoActivityKey);
-    });
+    const {targetsByRepo, reposWithWorktrees} = getOrSetFromMap(
+        sweepRepoGroupsByTargets,
+        targets,
+        () => {
+            const reposWithWorktrees = new Set<string>();
+            const targetsByRepo = Map.groupBy(targets, (target) => {
+                const key = repoActivityKey(target);
+                if (target.isWorktreeRoot || target.parentRepoPath) {
+                    reposWithWorktrees.add(key);
+                }
+                return key;
+            });
+            return {
+                targetsByRepo,
+                reposWithWorktrees,
+            };
+        },
+    );
     function scheduleRepo(groupTargets: ReadonlyArray<RefreshTarget>, key: string) {
         if (groupTargets.some(({folder}) => hasLivePane(folder))) {
             ttlByRepo.set(key, hotRepoPrTtl);
@@ -1315,7 +1500,7 @@ export function computeRepoPrRefreshTtlByRepo({
             !onlyShowRecent || msSinceInteraction < sidebarRecencyWindow.milliseconds;
         const shouldRefresh =
             (isVisibleWithoutWorktrees && (isActive || everHadPrPaths.has(key))) ||
-            groupTargets.some((target) => target.isWorktreeRoot || !!target.parentRepoPath);
+            reposWithWorktrees.has(key);
         if (!shouldRefresh) {
             ttlByRepo.set(key, undefined);
             return;
@@ -1353,15 +1538,14 @@ async function prepareSweep() {
         return undefined;
     }
     refreshState.publishedLayoutRequestId = requestId;
-    const previousTargets = refreshState.layout.targets;
+    const {targets: previousTargets, hasExpectedTargetKeys} = refreshState.layout;
     const haveTargetsChanged =
+        !hasExpectedTargetKeys ||
         previousTargets.length !== targets.length ||
         targets.some((target, index) => {
             const previous = previousTargets[index];
             return (
-                !previous ||
-                getObjectTypedKeys(previous).length !== refreshTargetKeys.length ||
-                refreshTargetKeys.some((key) => !Object.is(previous[key], target[key]))
+                !previous || refreshTargetKeys.some((key) => !Object.is(previous[key], target[key]))
             );
         });
     /**
@@ -1421,28 +1605,41 @@ async function refreshSweepFolders({
         repoActivityByPath.set(repoPath, activity);
         return activity;
     }
-    const prScheduleAtMs = disabledGitHubPolling ? undefined : Date.now();
-    const folderActivityLookup = getActivityLookup({
-        user: undefined,
-        kind: ActivityKind.Folder,
-        normalizedPaths: targetsByNormalizedPath,
-    });
-    const dueTargets = targets.filter((target) => {
-        return isFolderRefreshDue({
-            target,
-            hasLivePane,
-            repoActivityLookup,
-            folderActivityLookup,
-            lastRefreshedAtMs: lastRefreshedAtMsByFolder.get(target.folder),
-            nowMs: Date.now(),
+    /** Built on first use, so a sweep where no target needs it never builds the lookup. */
+    let readFolderActivity: ActivityLookup | undefined;
+    function folderActivityLookup(folder: string) {
+        readFolderActivity ||= getActivityLookup({
+            user: undefined,
+            kind: ActivityKind.Folder,
+            normalizedPaths: targetsByNormalizedPath,
         });
+        return readFolderActivity(folder);
+    }
+    const nowMs = Date.now();
+    let filteredTargets: RefreshTarget[] | undefined;
+    targets.forEach((target, index) => {
+        if (
+            isFolderRefreshDue({
+                target,
+                hasLivePane,
+                repoActivityLookup,
+                folderActivityLookup,
+                lastRefreshedAtMs: lastRefreshedAtMsByFolder.get(target.folder),
+                nowMs,
+            })
+        ) {
+            filteredTargets?.push(target);
+        } else {
+            filteredTargets ||= targets.slice(0, index);
+        }
     });
+    const dueTargets = filteredTargets || targets;
     /**
      * Snapshot each repo's PR refresh interval at sweep start. Whatever is already cached is served
      * regardless; this only decides which repos spend a GraphQL call this time around.
      */
     const prRefreshTtlByRepo =
-        prScheduleAtMs != undefined && dueTargets.length
+        !disabledGitHubPolling && dueTargets.length
             ? computeRepoPrRefreshTtlByRepo({
                   targets,
                   /** Reduces straight into the Set, with no intermediate array of keys. */
@@ -1460,7 +1657,7 @@ async function refreshSweepFolders({
                       .then((userStore) => userStore.doAllActiveUsersOnlyShowRecent())
                       .catch(() => false),
                   everHadPrPaths: everHadPrRepoPaths,
-                  nowMs: prScheduleAtMs,
+                  nowMs,
               })
             : undefined;
     if (prRefreshTtlByRepo) {
@@ -1497,6 +1694,8 @@ function pruneAndPersistFolderCache() {
                 return;
             }
             cache.delete(path);
+            refreshState.serializedFolderCache = undefined;
+            refreshState.prStatusSnapshot = undefined;
             refreshState.cachedPathsByBranch = undefined;
             publishedFolderInfoRequestIdByPath.delete(path);
             lastRefreshedAtMsByFolder.delete(path);

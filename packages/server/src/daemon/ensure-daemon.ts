@@ -3,7 +3,7 @@ import {log} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {spawn} from 'node:child_process';
 import {createConnection} from 'node:net';
-import {daemonScriptPath, daemonSocket} from '../file-paths.js';
+import {daemonScriptPath, daemonSocket, legacyDaemonSocketPath} from '../file-paths.js';
 import {releaseBuild} from '../release-build.js';
 import {fetchDaemonProtocolVersion, shutdownDaemon} from './daemon-client.js';
 import {daemonProtocolVersion} from './protocol.js';
@@ -13,10 +13,10 @@ const pingTimeout: AnyDuration = {
     seconds: 1,
 };
 
-async function pingDaemon(): Promise<boolean> {
+async function pingDaemon(socketPath = daemonSocket.path): Promise<boolean> {
     return await new Promise<boolean>((resolve) => {
         const socket = createConnection({
-            path: daemonSocket.path,
+            path: socketPath,
             timeout: convertDuration(pingTimeout, {
                 milliseconds: true,
             }).milliseconds,
@@ -106,7 +106,28 @@ async function replaceOutdatedDaemon(): Promise<boolean> {
     return true;
 }
 
+/**
+ * Stops a daemon still listening where {@link daemonSocket} used to be. Nothing else reaches it, so
+ * it would otherwise keep every pane and hosted process it holds running unseen. Costs the user
+ * those panes once.
+ */
+async function shutdownLegacyDaemon() {
+    if (
+        legacyDaemonSocketPath === daemonSocket.path ||
+        !(await pingDaemon(legacyDaemonSocketPath))
+    ) {
+        return;
+    }
+    log.warning(
+        'Stopping a PTY daemon left on the previous socket path. Running panes will be terminated.',
+    );
+    await shutdownDaemon(legacyDaemonSocketPath).catch(() => {
+        /* an unresponsive daemon may not honor shutdown; there is nothing more to do about it */
+    });
+}
+
 export async function ensureDaemon(): Promise<void> {
+    await shutdownLegacyDaemon();
     if (await pingDaemon()) {
         const replaced = await replaceOutdatedDaemon();
         if (!replaced) {

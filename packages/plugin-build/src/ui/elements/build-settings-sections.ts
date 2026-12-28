@@ -1,10 +1,19 @@
 import {
-    createSettingsTarget,
     defineSettingsSection,
+    isAdminLoggedIn,
+    SettingsGroup,
     SettingsSection,
 } from '@agent-storm/core/frontend';
 import {getObjectTypedKeys} from '@augment-vir/common';
 import {html, listen, nothing} from 'element-vir';
+import {
+    LucideArrowRightIcon,
+    LucideKeyRoundIcon,
+    ViraButton,
+    ViraColorVariant,
+    ViraEmphasis,
+    ViraSize,
+} from 'vira';
 import {buildPluginId} from '../../build-api.js';
 import {pluginThreadModelLabels} from '../../util/model-default-settings.js';
 import {VirAiChatAuthDefaults} from './vir-ai-chat-auth-defaults.element.js';
@@ -20,111 +29,116 @@ const searchTerms = [
 const authSearchTerms = [
     'auth',
     'login',
+    'credentials',
+    'sign in',
     'api key',
     'token',
 ];
 
-/**
- * The model and effort every new AI chat starts with, unless its folder has its own, and the saved
- * auth methods.
- */
+/** The model and effort every new AI chat starts with, unless its folder has its own. */
 export const aiChatSettingsSection = defineSettingsSection({
     pluginId: buildPluginId,
     name: 'ai-chat',
-    label: 'AI Chat',
-    searchTerms: [
-        ...searchTerms,
-        ...authSearchTerms,
-    ],
+    label: 'New chats',
+    coreSection: SettingsSection.Ai,
+    searchTerms,
     isPerAccount: true,
-    schemaCardTitle: undefined,
-    schemaKeys: [],
     render({context, settings, changeSettings}) {
         return html`
+            <span class="card-title">
+                New chats
+                <small>Just you</small>
+            </span>
             <${VirAiChatModelDefaults.assign({
-                context,
                 settings,
-                folderPicker: undefined,
+                folder: undefined,
                 origin: undefined,
             })}
                 ${listen(VirAiChatModelDefaults.events.settingsChange, (event) => {
                     changeSettings(event.detail);
                 })}
             ></${VirAiChatModelDefaults}>
-            <${VirAiChatAuthMethods}></${VirAiChatAuthMethods}>
-        `;
-    },
-});
-
-/** Each folder's own model, effort, and auth for new AI chats. */
-export const folderSettingsSection = defineSettingsSection<
-    Readonly<{
-        folder: string;
-    }>
->({
-    pluginId: buildPluginId,
-    name: 'folders',
-    label: 'Folders',
-    searchTerms: [
-        ...searchTerms,
-        ...authSearchTerms,
-        'folder',
-    ],
-    schemaCardTitle: undefined,
-    schemaKeys: [],
-    render({context, settings, details, changeSettings}) {
-        return html`
-            <${VirAiChatModelDefaults.assign({
-                context,
-                settings,
-                folderPicker: {
-                    folder: details?.folder,
-                },
-                origin: undefined,
-            })}
-                ${listen(VirAiChatModelDefaults.events.settingsChange, (event) => {
-                    changeSettings(event.detail);
-                })}
-                ${listen(VirAiChatModelDefaults.events.folderSelect, (event) => {
-                    context.openSettings(
-                        createSettingsTarget({
-                            section: folderSettingsSection,
-                            details: {
-                                folder: event.detail,
-                            },
-                        }),
-                    );
-                })}
-            ></${VirAiChatModelDefaults}>
-            ${details?.folder
+            ${isAdminLoggedIn()
                 ? html`
-                      <${VirAiChatAuthDefaults.assign({
-                          settings,
-                          folder: details.folder,
+                      <${ViraButton.assign({
+                          text: 'Folder overrides',
+                          color: ViraColorVariant.Info,
+                          icon: LucideArrowRightIcon,
+                          buttonSize: ViraSize.Small,
+                          buttonEmphasis: ViraEmphasis.Subtle,
                       })}
-                          ${listen(VirAiChatAuthDefaults.events.settingsChange, (event) => {
-                              changeSettings(event.detail);
+                          ${listen('click', () => {
+                              context.openSettings({
+                                  section: SettingsSection.Folders,
+                              });
                           })}
-                      ></${VirAiChatAuthDefaults}>
+                      ></${ViraButton}>
                   `
                 : nothing}
         `;
     },
 });
 
-/** What each provider logs in with by default, beside the other folder defaults. */
+/** Each repo's own model, effort, and auth for new AI chats, shared by its worktrees. */
+export const folderSettingsSection = defineSettingsSection({
+    pluginId: buildPluginId,
+    name: 'folders',
+    label: 'AI chat overrides',
+    coreSection: SettingsSection.Folders,
+    searchTerms: [
+        ...searchTerms,
+        ...authSearchTerms,
+        'folder',
+    ],
+    render({context, settings, folder, changeSettings}) {
+        if (!folder) {
+            return html`
+                <span class="muted">
+                    Choose a folder to override its model and sign-in methods.
+                </span>
+            `;
+        }
+        const repo = context.folderData.value.folderInfo.get(folder)?.parentRepoPath || folder;
+        return html`
+            <span class="card-title">
+                AI chat
+                <small>Just you · This repo and its worktrees</small>
+            </span>
+            <${VirAiChatModelDefaults.assign({
+                settings,
+                folder: repo,
+                origin: undefined,
+            })}
+                ${listen(VirAiChatModelDefaults.events.settingsChange, (event) => {
+                    changeSettings(event.detail);
+                })}
+            ></${VirAiChatModelDefaults}>
+            <${VirAiChatAuthDefaults.assign({
+                settings,
+                folder: repo,
+            })}
+                ${listen(VirAiChatAuthDefaults.events.settingsChange, (event) => {
+                    changeSettings(event.detail);
+                })}
+            ></${VirAiChatAuthDefaults}>
+        `;
+    },
+});
+
+/** Saved methods and the default sign-in for each provider. */
 export const authDefaultsSettingsSection = defineSettingsSection({
     pluginId: buildPluginId,
     name: 'auth-defaults',
-    label: 'Default auth',
-    coreSection: SettingsSection.Folders,
+    label: 'AI sign-in',
+    navigation: {
+        group: SettingsGroup.Automation,
+        icon: LucideKeyRoundIcon,
+    },
     searchTerms: [
         ...authSearchTerms,
         'default',
     ],
     isPerAccount: true,
-    schemaCardTitle: undefined,
-    schemaKeys: [],
     render({settings, changeSettings}) {
         return html`
             <${VirAiChatAuthDefaults.assign({
@@ -135,6 +149,7 @@ export const authDefaultsSettingsSection = defineSettingsSection({
                     changeSettings(event.detail);
                 })}
             ></${VirAiChatAuthDefaults}>
+            <${VirAiChatAuthMethods}></${VirAiChatAuthMethods}>
         `;
     },
 });
@@ -159,7 +174,7 @@ export const messageBoxSettingsSection = defineSettingsSection({
 export const reviewModelSettingsSection = defineSettingsSection({
     pluginId: buildPluginId,
     name: 'review-models',
-    label: 'Background models',
+    label: 'Review & watch models',
     coreSection: SettingsSection.Ai,
     searchTerms: [
         ...searchTerms,
@@ -168,22 +183,25 @@ export const reviewModelSettingsSection = defineSettingsSection({
         'watch mode',
     ],
     isPerAccount: true,
-    schemaCardTitle: undefined,
-    schemaKeys: [],
-    render({context, settings, changeSettings}) {
-        return getObjectTypedKeys(pluginThreadModelLabels).map((origin) => {
-            return html`
-                <${VirAiChatModelDefaults.assign({
-                    context,
-                    settings,
-                    folderPicker: undefined,
-                    origin,
-                })}
-                    ${listen(VirAiChatModelDefaults.events.settingsChange, (event) => {
-                        changeSettings(event.detail);
+    render({settings, changeSettings}) {
+        return html`
+            <span class="card-title">
+                Review &amp; watch mode
+                <small>Just you</small>
+            </span>
+            ${getObjectTypedKeys(pluginThreadModelLabels).map((origin) => {
+                return html`
+                    <${VirAiChatModelDefaults.assign({
+                        settings,
+                        folder: undefined,
+                        origin,
                     })}
-                ></${VirAiChatModelDefaults}>
-            `;
-        });
+                        ${listen(VirAiChatModelDefaults.events.settingsChange, (event) => {
+                            changeSettings(event.detail);
+                        })}
+                    ></${VirAiChatModelDefaults}>
+                `;
+            })}
+        `;
     },
 });

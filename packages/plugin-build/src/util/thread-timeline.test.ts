@@ -15,13 +15,39 @@ import {
 import {
     applyItemDelta,
     buildTimeline,
+    findLastLiveTimelineItem,
+    findPathName,
     findTurnTimings,
     groupThreadsByRepo,
+    readTimelineImagePaths,
     summarizeWork,
     TimelineEntryKind,
     upsertItems,
     upsertThread,
 } from './thread-timeline.js';
+
+describe(findPathName.name, () => {
+    it('keeps roots and extracts the final segment with or without trailing separators', () => {
+        assert.deepEquals(
+            [
+                '',
+                '/',
+                '///',
+                'project',
+                '/repos//project/',
+                '/repos/project.test#draft//',
+            ].map(findPathName),
+            [
+                '',
+                '/',
+                '///',
+                'project',
+                'project',
+                'project.test#draft',
+            ],
+        );
+    });
+});
 
 function createThread(overrides: Readonly<Partial<Thread>>): Thread {
     return {
@@ -130,6 +156,47 @@ describe(groupThreadsByRepo.name, () => {
         );
     });
 
+    it('gives duplicate repo entries independent sorted thread lists', () => {
+        const threads = [
+            createThread({
+                id: 'older',
+                lastUserMessageAt: 1,
+            }),
+            createThread({
+                id: 'newer',
+                lastUserMessageAt: 2,
+            }),
+        ];
+        const groups = groupThreadsByRepo({
+            repos: [
+                {
+                    path: '/repos/app',
+                    name: 'First',
+                },
+                {
+                    path: '/repos/app',
+                    name: 'Second',
+                },
+            ],
+            threads,
+        });
+        assert.isLengthExactly(groups, 2);
+        assert.notStrictEquals(groups[0].threads, groups[1].threads);
+        assert.deepEquals(
+            groups.map(({threads: groupThreads}) => groupThreads.map(({id}) => id)),
+            [
+                [
+                    'newer',
+                    'older',
+                ],
+                [
+                    'newer',
+                    'older',
+                ],
+            ],
+        );
+    });
+
     it('groups threads with a blank repo path once', () => {
         const threads = [
             createThread({
@@ -161,8 +228,14 @@ describe(groupThreadsByRepo.name, () => {
 });
 
 describe(upsertThread.name, () => {
-    it('replaces a known thread and prepends a new one', () => {
+    it('replaces each occurrence of a known thread and prepends a new one', () => {
         const threads = [
+            createThread({
+                id: 'a',
+            }),
+            createThread({
+                id: 'c',
+            }),
             createThread({
                 id: 'a',
             }),
@@ -183,6 +256,8 @@ describe(upsertThread.name, () => {
             ).map((thread) => thread.id + thread.title),
             [
                 'bThread',
+                'aRenamed',
+                'cThread',
                 'aRenamed',
             ],
         );
@@ -223,6 +298,71 @@ describe(upsertItems.name, () => {
                 'seconddone',
             ],
         );
+    });
+
+    it('reuses timeline order after sorting a replacement for an older item', () => {
+        const reads = {
+            firstOrder: 0,
+        };
+        const first = new Proxy(
+            createItem({
+                id: 'first',
+                order: 1,
+            }),
+            {
+                get(target, key, receiver) {
+                    if (key === 'order') {
+                        reads.firstOrder++;
+                    }
+                    return Reflect.get(target, key, receiver);
+                },
+            },
+        );
+        const second = createItem({
+            id: 'second',
+            order: 2,
+        });
+        const third = createItem({
+            id: 'third',
+            order: 3,
+        });
+        const items = upsertItems({
+            items: [],
+            changedItems: [
+                first,
+                second,
+                third,
+            ],
+        });
+        const updated = {
+            ...second,
+            text: 'Updated output.',
+        };
+        const reordered = upsertItems({
+            items,
+            changedItems: [
+                updated,
+            ],
+        });
+        const fourth = createItem({
+            id: 'fourth',
+            order: 4,
+        });
+        const readsBeforeAppend = reads.firstOrder;
+        const appended = upsertItems({
+            items: reordered,
+            changedItems: [
+                fourth,
+            ],
+        });
+
+        assert.strictEquals(reads.firstOrder, readsBeforeAppend);
+        assert.deepEquals(appended, [
+            first,
+            updated,
+            third,
+            fourth,
+        ]);
     });
 });
 
@@ -326,6 +466,36 @@ describe(buildTimeline.name, () => {
         );
     });
 
+    it('reuses a work row with the same gap and rebuilds it when the gap fills or returns', () => {
+        const first = createItem({
+            id: 'first',
+        });
+        const second = createItem({
+            id: 'second',
+        });
+        const reply = createItem({
+            id: 'reply',
+            kind: ThreadItemKind.AssistantMessage,
+        });
+        const items = [
+            first,
+            second,
+        ].concat(new Array<ThreadItem>(1), reply);
+        const initial = assertWrap.isDefined(buildTimeline(items)[0]);
+        assert.strictEquals(buildTimeline(items.slice())[0], initial);
+
+        const replacement = createItem({
+            id: 'replacement',
+        });
+        const filled = assertWrap.isDefined(buildTimeline(items.with(2, replacement))[0]);
+        assert.deepEquals(filled.items, [
+            first,
+            second,
+            replacement,
+        ]);
+        assert.isFalse(2 in assertWrap.isDefined(buildTimeline(items.slice())[0]).items);
+    });
+
     it('reuses row groupings when text streams into older rows', () => {
         const reads = {
             kind: 0,
@@ -388,14 +558,180 @@ describe(buildTimeline.name, () => {
             },
         );
     });
+
+    it('reuses row groupings when two items in one work log stream before rendering', () => {
+        let promptKindReads = 0;
+        const items = [
+            {
+                ...createItem({
+                    id: 'prompt',
+                }),
+                get kind() {
+                    promptKindReads++;
+                    return ThreadItemKind.UserMessage;
+                },
+            },
+            createItem({
+                id: 'thinking',
+                kind: ThreadItemKind.Reasoning,
+            }),
+            createItem({
+                id: 'running',
+            }),
+        ];
+        const previous = buildTimeline(items);
+        const afterThinking = applyItemDelta(items, {
+            itemId: 'thinking',
+            delta: 'Reviewing the change.',
+        }).items;
+        const afterRunning = applyItemDelta(afterThinking, {
+            itemId: 'running',
+            delta: 'Running checks.',
+        }).items;
+        const timeline = buildTimeline(afterRunning);
+        assert.strictEquals(promptKindReads, 1);
+        assert.strictEquals(timeline[0], assertWrap.isDefined(previous[0]));
+        assert.deepEquals(
+            timeline[1]?.items.map(({text}) => text),
+            [
+                'Reviewing the change.',
+                'Running checks.',
+            ],
+        );
+    });
+    it('rebuilds every row when two rows stream before rendering', () => {
+        const items = [
+            createItem({
+                id: 'running',
+            }),
+            createItem({
+                id: 'reply',
+                kind: ThreadItemKind.AssistantMessage,
+            }),
+        ];
+        buildTimeline(items);
+        const afterWork = applyItemDelta(items, {
+            itemId: 'running',
+            delta: 'Running checks.',
+        }).items;
+        const afterReply = applyItemDelta(afterWork, {
+            itemId: 'reply',
+            delta: 'Answer',
+        }).items;
+        assert.deepEquals(
+            buildTimeline(afterReply).map((entry) => entry.items[0]?.text),
+            [
+                'Running checks.',
+                'Answer',
+            ],
+        );
+    });
+});
+
+describe(findLastLiveTimelineItem.name, () => {
+    it('reads the streamed item at the cached position and refreshes after a status change', () => {
+        const running = createItem({
+            id: 'running',
+            status: ThreadItemStatus.InProgress,
+            text: 'Running',
+        });
+        const items = [
+            running,
+            createItem({
+                id: 'completed',
+                order: 1,
+            }),
+        ];
+        const [original] = buildTimeline(items);
+        assert.strictEquals(
+            findLastLiveTimelineItem(assertWrap.isDefined(original).items),
+            running,
+        );
+
+        const streamed = applyItemDelta(items, {
+            itemId: running.id,
+            delta: ' checks',
+        });
+        const [afterDelta] = buildTimeline(streamed.items);
+        assert.deepEquals(findLastLiveTimelineItem(assertWrap.isDefined(afterDelta).items), {
+            ...running,
+            text: 'Running checks',
+        });
+
+        const [afterSave] = buildTimeline(
+            upsertItems({
+                items: streamed.items,
+                changedItems: [
+                    {
+                        ...running,
+                        status: ThreadItemStatus.Completed,
+                    },
+                ],
+            }),
+        );
+        assert.isUndefined(findLastLiveTimelineItem(assertWrap.isDefined(afterSave).items));
+    });
+});
+
+describe(readTimelineImagePaths.name, () => {
+    it('keeps work log images across text deltas and refreshes them after an item save', () => {
+        const command = createItem({
+            id: 'command',
+            imagePaths: [
+                '/work/before.png',
+            ],
+        });
+        const items = [
+            command,
+            createItem({
+                id: 'tool',
+                kind: ThreadItemKind.ToolCall,
+                order: 1,
+                imagePaths: [
+                    '/work/after.png',
+                ],
+            }),
+        ];
+        const original = assertWrap.isDefined(buildTimeline(items)[0]);
+        const originalPaths = readTimelineImagePaths(original.items);
+        const streamed = applyItemDelta(items, {
+            itemId: command.id,
+            delta: 'Done.',
+        });
+        const afterDelta = assertWrap.isDefined(buildTimeline(streamed.items)[0]);
+        assert.strictEquals(readTimelineImagePaths(afterDelta.items), originalPaths);
+
+        const saved = upsertItems({
+            items: streamed.items,
+            changedItems: [
+                {
+                    ...command,
+                    imagePaths: [
+                        '/work/replacement.png',
+                    ],
+                },
+            ],
+        });
+        const afterSave = assertWrap.isDefined(buildTimeline(saved)[0]);
+        assert.deepEquals(readTimelineImagePaths(afterSave.items), [
+            '/work/replacement.png',
+            '/work/after.png',
+        ]);
+    });
 });
 
 describe(summarizeWork.name, () => {
-    it('names two kinds of work and counts the rest', () => {
+    it('names the first two kinds of work and counts the remaining kinds with labels', () => {
         assert.strictEquals(
             summarizeWork([
                 createItem({
+                    kind: ThreadItemKind.Notice,
+                }),
+                createItem({
                     kind: ThreadItemKind.Command,
+                }),
+                createItem({
+                    kind: ThreadItemKind.ShellCommand,
                 }),
                 createItem({
                     kind: ThreadItemKind.FileChange,
@@ -406,8 +742,11 @@ describe(summarizeWork.name, () => {
                 createItem({
                     kind: ThreadItemKind.Reasoning,
                 }),
+                createItem({
+                    kind: ThreadItemKind.ToolCall,
+                }),
             ]),
-            'Ran 2 commands, Changed 1 file +1 more',
+            'Ran 2 commands, Changed 1 file +2 more',
         );
     });
     it('counts repeated reasoning', () => {
@@ -562,6 +901,31 @@ describe(findTurnTimings.name, () => {
                     endedAt: 9000,
                 },
             },
+        );
+    });
+
+    it('times the first turn when it closes without any new items', () => {
+        const firstTurnItems = items.filter(({turnId}) => turnId === 'first');
+        assert.deepEquals(
+            [
+                findTurnTimings({
+                    items: firstTurnItems,
+                    isLatestTurnOpen: true,
+                }),
+                findTurnTimings({
+                    items: firstTurnItems,
+                    isLatestTurnOpen: false,
+                }),
+            ],
+            [
+                {},
+                {
+                    'first-reply': {
+                        startedAt: 1000,
+                        endedAt: 9000,
+                    },
+                },
+            ],
         );
     });
 });

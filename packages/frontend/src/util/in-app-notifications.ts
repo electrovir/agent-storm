@@ -1,12 +1,12 @@
 import {
+    doNotificationRoutesMatch,
     isNotificationRouteShown,
     notificationsWebSocket,
     type AppNotification,
     type notificationWindowStateShape,
 } from '@agent-storm/common';
 import {client, ensureLoggedIn} from '@agent-storm/core/frontend';
-import {check} from '@augment-vir/assert';
-import {extractErrorMessage, log, removeDuplicates, wait} from '@augment-vir/common';
+import {extractErrorMessage, log, wait} from '@augment-vir/common';
 import {type ClientWebSocket} from '@rest-vir/api';
 import {ensureDeviceId} from './push-notifications.js';
 import {router} from './router.js';
@@ -31,34 +31,47 @@ export function startInAppNotifications({
     onDismissed: (dismissedIds: ReadonlyArray<string>) => void;
     onRouteSeen: (paths: ReadonlyArray<string>) => void;
 }>) {
+    const pendingDismissedIds = new Set<string>();
     const connection: {
         socket: ClientWebSocket<typeof notificationsWebSocket> | undefined;
         lastReportedState: Readonly<typeof notificationWindowStateShape.runtimeType> | undefined;
-        pendingDismissedIds: ReadonlyArray<string>;
         isStopped: boolean;
         isReconnecting: boolean;
     } = {
         socket: undefined,
         lastReportedState: undefined,
-        pendingDismissedIds: [],
         isStopped: false,
         isReconnecting: false,
     };
 
     function sendWindowState() {
-        const windowState = {
-            isActive: isWindowActive(),
-            deviceId: ensureDeviceId(),
-            paths: [
-                ...router.readCurrentRoute().paths,
-            ],
-        };
-        if (connection.socket && !check.deepEquals(connection.lastReportedState, windowState)) {
-            connection.socket.send(windowState);
+        const isActive = isWindowActive();
+        const deviceId = ensureDeviceId();
+        const paths = router.readCurrentRoute().paths;
+        const {socket, lastReportedState} = connection;
+        const shouldReport =
+            socket &&
+            (lastReportedState?.isActive !== isActive ||
+                lastReportedState.deviceId !== deviceId ||
+                !doNotificationRoutesMatch({
+                    paths,
+                    otherPaths: lastReportedState.paths,
+                }));
+        if (!shouldReport && !isActive) {
+            return;
+        }
+        const routeSnapshot = [...paths];
+        if (shouldReport) {
+            const windowState = {
+                isActive,
+                deviceId,
+                paths: routeSnapshot,
+            };
+            socket.send(windowState);
             connection.lastReportedState = windowState;
         }
-        if (windowState.isActive) {
-            onRouteSeen(windowState.paths);
+        if (isActive) {
+            onRouteSeen(routeSnapshot);
         }
     }
 
@@ -80,9 +93,9 @@ export function startInAppNotifications({
                             /** Saved toasts can arrive before `connectWebSocket` resolves. */
                             connection.socket = webSocket;
                             connection.lastReportedState = undefined;
-                            if (connection.pendingDismissedIds.length) {
+                            if (pendingDismissedIds.size) {
                                 webSocket.send({
-                                    dismissedIds: [...connection.pendingDismissedIds],
+                                    dismissedIds: [...pendingDismissedIds],
                                 });
                             }
                         }
@@ -91,11 +104,11 @@ export function startInAppNotifications({
                         if (connection.isStopped) {
                             return;
                         } else if ('dismissedIds' in message) {
-                            connection.pendingDismissedIds = connection.pendingDismissedIds.filter(
-                                (id) => !message.dismissedIds.includes(id),
-                            );
+                            for (const id of message.dismissedIds) {
+                                pendingDismissedIds.delete(id);
+                            }
                             onDismissed(message.dismissedIds);
-                        } else if (!connection.pendingDismissedIds.includes(message.id)) {
+                        } else if (!pendingDismissedIds.has(message.id)) {
                             onNotification(message);
                             /**
                              * The server skips a new notification for the route the user is looking
@@ -164,7 +177,7 @@ export function startInAppNotifications({
     return {
         stop() {
             connection.isStopped = true;
-            connection.pendingDismissedIds = [];
+            pendingDismissedIds.clear();
             document.removeEventListener('visibilitychange', sendWindowState);
             globalThis.removeEventListener('focus', sendWindowState);
             globalThis.removeEventListener('blur', sendWindowState);
@@ -174,10 +187,9 @@ export function startInAppNotifications({
         /** Reports these dismissals when connected and keeps them until the server replies. */
         sendDismissed(dismissedIds: ReadonlyArray<string>) {
             if (!connection.isStopped && dismissedIds.length) {
-                connection.pendingDismissedIds = removeDuplicates([
-                    ...connection.pendingDismissedIds,
-                    ...dismissedIds,
-                ]);
+                for (const id of dismissedIds) {
+                    pendingDismissedIds.add(id);
+                }
                 connection.socket?.send({
                     dismissedIds: [...dismissedIds],
                 });

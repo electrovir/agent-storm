@@ -10,7 +10,7 @@ export function createSingleFlight<Result>(read: () => Promise<Result>) {
     return {
         /** Joins the running read, or starts a new one when none is running. */
         run() {
-            const reading = (flight.pending ??= read().finally(() => {
+            const reading = (flight.pending ||= read().finally(() => {
                 /** A discarded read must not clear the read that replaced it. */
                 if (flight.pending === reading) {
                     flight.pending = undefined;

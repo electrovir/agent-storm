@@ -9,7 +9,7 @@ import {frontendIndexPath} from './file-paths.js';
 import {readFrontendBuildId} from './frontend-build-id.js';
 
 describe(readFrontendBuildId.name, () => {
-    it('shares the initial lookup and detects a rebuild during the HTML read', async () => {
+    it('shares lookups, detects rebuilds, and reuses a stable empty build ID', async () => {
         const directory = await mkdtemp(join(tmpdir(), 'agent-storm-build-id-'));
         const indexPath = join(directory, 'index.html');
         const rebuiltPath = join(directory, 'rebuilt.html');
@@ -74,6 +74,23 @@ describe(readFrontendBuildId.name, () => {
                 ],
             );
             assert.strictEquals(first, overlapping);
+
+            await writeFile(indexPath, '<html></html>');
+            const readsBeforePlaceholder = mockedRead.mock.callCount();
+            assert.deepEquals(
+                [
+                    await readFrontendBuildId(),
+                    await readFrontendBuildId(),
+                ],
+                [
+                    '',
+                    '',
+                ],
+            );
+            assert.strictEquals(mockedRead.mock.callCount(), readsBeforePlaceholder + 1);
+
+            await writeFile(indexPath, '<script type="module" src="/ready.js"></script>');
+            assert.strictEquals(await readFrontendBuildId(), '/ready.js');
         } finally {
             releaseFirstRead.resolve();
             mockedRead.mock.restore();

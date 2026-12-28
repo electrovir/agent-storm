@@ -1,13 +1,15 @@
 import {
+    createLogTimestampFormatter,
     listSlowestEntries,
     TimedDebugLogEvent,
     type clientDebugLogRequestShape,
 } from '@agent-storm/common';
-import {createArray, randomString, wrapInTry} from '@augment-vir/common';
-import {convertDuration, createUtcIsoString, type AnyDuration} from 'date-vir';
+import {randomString, wrapInTry} from '@augment-vir/common';
+import {convertDuration, type AnyDuration} from 'date-vir';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 
 const windowId = randomString(8);
+const formatDebugLogTime = createLogTimestampFormatter();
 
 /** Mutated in place: entries collect here between sends. */
 const pending: {
@@ -23,8 +25,6 @@ const pending: {
             respondedAt: number;
         }>
     >;
-    /** Reused by entries logged in the same millisecond, so the ISO string is built once. */
-    lastLogTime: Readonly<{atMs: number; isoString: string}> | undefined;
     isSendScheduled: boolean;
     /** Follows the `enableDebugLogs` setting. */
     isEnabled: boolean;
@@ -35,7 +35,6 @@ const pending: {
 } = {
     entries: [],
     requestTimings: [],
-    lastLogTime: undefined,
     isSendScheduled: false,
     isEnabled: false,
     send: undefined,
@@ -45,7 +44,7 @@ const freezeTrailKeyPrefix = 'agent-storm-freeze-trail:';
 const ownFreezeTrailKey = `${freezeTrailKeyPrefix}${windowId}`;
 /** Newest entries kept in a window's freeze trail. */
 const freezeTrailEntryCount = 80;
-/** A visible window whose trail has gone unrefreshed this long is frozen or was killed. */
+/** A visible window whose timer has not run this long is considered frozen. */
 const freezeTrailStaleness = {
     milliseconds: 10_000,
 } as const satisfies AnyDuration;
@@ -70,10 +69,7 @@ const freezeTrail: {
     hasStarted: boolean;
     trail: typeof freezeTrailShape.runtimeType;
     nextEntryIndex: number;
-    /** Other windows' trails this page already reported. */
-    reportedKeys: Set<string>;
-    /** `Date.now()` of this window's last trail write. */
-    savedAt: number;
+    isSaved: boolean;
 } = {
     hasStarted: false,
     trail: {
@@ -82,37 +78,25 @@ const freezeTrail: {
         entries: [],
     },
     nextEntryIndex: 0,
-    reportedKeys: new Set(),
-    savedAt: 0,
+    isSaved: false,
 };
-
-/**
- * Writing the trail on every entry, which is several times per frame, swamps Safari: each
- * `localStorage.setItem` re-reads the origin's whole store in the shared network process, its
- * write-ahead log never gets merged back (it reached 10GB), and every Agent Storm window's storage
- * and plugin-cache calls then queue behind it, so new windows load blank and panes never load.
- */
-const freezeTrailSaveInterval = {
-    milliseconds: 500,
-} as const satisfies AnyDuration;
 
 /**
  * `localStorage` rather than a request because a frozen WebKit page sends nothing, not even from a
  * worker: a worker's `fetch` waits on the page's main thread. Storage writes from a page stuck in a
  * loop still land where other pages read them, and outlive the page being killed.
  */
-function saveFreezeTrail(savedAt: number) {
-    freezeTrail.savedAt = savedAt;
+function saveFreezeTrail() {
+    freezeTrail.isSaved = true;
     try {
         const {entries} = freezeTrail.trail;
         const snapshot =
             freezeTrail.nextEntryIndex && entries.length === freezeTrailEntryCount
                 ? {
                       ...freezeTrail.trail,
-                      entries: [
-                          ...entries.slice(freezeTrail.nextEntryIndex),
-                          ...entries.slice(0, freezeTrail.nextEntryIndex),
-                      ],
+                      entries: entries.map((_entry, index) => {
+                          return entries[(freezeTrail.nextEntryIndex + index) % entries.length];
+                      }),
                   }
                 : freezeTrail.trail;
         globalThis.localStorage.setItem(ownFreezeTrailKey, JSON.stringify(snapshot));
@@ -122,11 +106,9 @@ function saveFreezeTrail(savedAt: number) {
 }
 
 /**
- * Adds one entry to this window's freeze trail while the `enableDebugLogs` setting is on. If the
- * window freezes or is killed, the next Agent Storm page to run sends the trail's newest entries to
- * the debug log, so the last entries show what the page was doing when it stopped. Entries recorded
- * since the last write are only saved by a later entry or the periodic save, so a freeze can hide
- * its newest few.
+ * A render loop can keep recording events while starving the timer. Save one snapshot for another
+ * window to report once that happens. Persisting healthy windows' trails continuously grows
+ * Safari's localStorage write-ahead log even when the user is idle.
  */
 export function recordFreezeTrail(event: string) {
     if (!pending.isEnabled) {
@@ -138,14 +120,20 @@ export function recordFreezeTrail(event: string) {
         event,
     };
     freezeTrail.nextEntryIndex = (freezeTrail.nextEntryIndex + 1) % freezeTrailEntryCount;
-    if (at - freezeTrail.savedAt >= freezeTrailSaveInterval.milliseconds) {
-        saveFreezeTrail(at);
+    if (
+        freezeTrail.trail.isVisible &&
+        !freezeTrail.isSaved &&
+        at - freezeTrail.trail.aliveAt >= freezeTrailStaleness.milliseconds
+    ) {
+        saveFreezeTrail();
     }
 }
 
 /**
  * Runs `run`, bracketed by `start` and `end` entries in the freeze trail. A freeze inside `run`
- * leaves a `start` with no `end`, which the freeze report lists as unfinished.
+ * leaves a `start` with no `end`, which the freeze report lists as unfinished, but only when the
+ * trail gets saved. Saving happens inside {@link recordFreezeTrail}, so a hang that records nothing
+ * more after `start` (a hard hang inside `run`) is never reported.
  */
 export function traceFreezeSpan<T>(event: string, run: () => T) {
     if (!pending.isEnabled) {
@@ -161,16 +149,19 @@ export function traceFreezeSpan<T>(event: string, run: () => T) {
 
 /** The events of the trail's `start` entries that have no matching `end` entry after them. */
 export function listUnfinishedSpans(entries: ReadonlyArray<Readonly<{event: string}>>) {
-    return entries.reduce<string[]>((open, {event}) => {
+    /** One pass over the trail with a stack mutated in place, so no list is rebuilt per entry. */
+    const open: string[] = [];
+    entries.forEach(({event}) => {
         if (event.startsWith('start ')) {
-            return [
-                ...open,
-                event.slice('start '.length),
-            ];
+            open.push(event.slice('start '.length));
+        } else if (event.startsWith('end ')) {
+            const index = open.lastIndexOf(event.slice('end '.length));
+            if (index >= 0) {
+                open.splice(index, 1);
+            }
         }
-        const index = event.startsWith('end ') ? open.lastIndexOf(event.slice('end '.length)) : -1;
-        return index < 0 ? open : open.toSpliced(index, 1);
-    }, []);
+    });
+    return open;
 }
 
 /** Sends every other visible window's trail that stopped being refreshed, then forgets it. */
@@ -183,11 +174,9 @@ function reportStaleFreezeTrails() {
 }
 
 /**
- * A hidden window whose trail has gone unrefreshed this long is treated as gone, and its trail is
- * dropped unreported. Hidden pages' timers get throttled, so they need far longer than
- * {@link freezeTrailStaleness}. Dropping a live window's trail is harmless: its next save writes it
- * back. Without this, every window killed while hidden leaves its trail behind forever, and each
- * leftover trail slows down every `localStorage` write in Safari.
+ * A window only saves its trail while visible, but a hidden window's leftover trail (from a build
+ * that saved while hidden) can still be in storage. A hidden window's timers are throttled, so wait
+ * this long before discarding such a trail without reporting a freeze.
  */
 const hiddenFreezeTrailStaleness = {
     milliseconds: 10 * 60_000,
@@ -195,61 +184,62 @@ const hiddenFreezeTrailStaleness = {
 
 function readStaleFreezeTrails() {
     const now = Date.now();
-    createArray(globalThis.localStorage.length, (index) => globalThis.localStorage.key(index))
-        .filter((key): key is string => {
-            return (
-                !!key &&
-                key.startsWith(freezeTrailKeyPrefix) &&
-                key !== ownFreezeTrailKey &&
-                !freezeTrail.reportedKeys.has(key)
-            );
-        })
-        .forEach((key) => {
-            const trail: unknown = wrapInTry(
-                () => JSON.parse(globalThis.localStorage.getItem(key) || ''),
-                {
-                    fallbackValue: undefined,
-                },
-            );
-            if (!checkValidShape(trail, freezeTrailShape)) {
-                globalThis.localStorage.removeItem(key);
-                return;
-            }
-            const silentMilliseconds = now - trail.aliveAt;
-            if (!trail.isVisible && silentMilliseconds >= hiddenFreezeTrailStaleness.milliseconds) {
-                globalThis.localStorage.removeItem(key);
-                return;
-            } else if (!trail.isVisible || silentMilliseconds < freezeTrailStaleness.milliseconds) {
-                return;
-            }
-            freezeTrail.reportedKeys.add(key);
+    /** Walks `localStorage` by index so only the trail keys are collected, not every key. */
+    const keys: string[] = [];
+    const storageLength = globalThis.localStorage.length;
+    for (let index = 0; index < storageLength; index++) {
+        const key = globalThis.localStorage.key(index);
+        if (key && key.startsWith(freezeTrailKeyPrefix) && key !== ownFreezeTrailKey) {
+            keys.push(key);
+        }
+    }
+    keys.forEach((key) => {
+        const trail: unknown = wrapInTry(
+            () => JSON.parse(globalThis.localStorage.getItem(key) || ''),
+            {
+                fallbackValue: undefined,
+            },
+        );
+        if (!checkValidShape(trail, freezeTrailShape)) {
             globalThis.localStorage.removeItem(key);
-            const lastAt = trail.entries.at(-1)?.at ?? trail.aliveAt;
-            logDebug('freeze trail', {
-                windowId: key.slice(freezeTrailKeyPrefix.length),
-                silentSeconds: Math.round(
-                    convertDuration(
-                        {
-                            milliseconds: silentMilliseconds,
-                        },
-                        {
-                            seconds: true,
-                        },
-                    ).seconds,
-                ),
-                unfinished: listUnfinishedSpans(trail.entries),
-                entries: trail.entries.map(({at, event}) => `${at - lastAt}ms ${event}`),
-            });
+            return;
+        }
+        const silentMilliseconds = now - trail.aliveAt;
+        if (!trail.isVisible && silentMilliseconds >= hiddenFreezeTrailStaleness.milliseconds) {
+            globalThis.localStorage.removeItem(key);
+            return;
+        } else if (!trail.isVisible || silentMilliseconds < freezeTrailStaleness.milliseconds) {
+            return;
+        }
+        globalThis.localStorage.removeItem(key);
+        const lastAt = trail.entries.at(-1)?.at ?? trail.aliveAt;
+        logDebug('freeze trail', {
+            windowId: key.slice(freezeTrailKeyPrefix.length),
+            silentSeconds: Math.round(
+                convertDuration(
+                    {
+                        milliseconds: silentMilliseconds,
+                    },
+                    {
+                        seconds: true,
+                    },
+                ).seconds,
+            ),
+            unfinished: listUnfinishedSpans(trail.entries),
+            entries: trail.entries.map(({at, event}) => `${at - lastAt}ms ${event}`),
         });
+    });
 }
 
 /** The first few callers in a stack, without the page origin, to say who asked for something. */
 function describeCallers(stack: string) {
-    return stack
-        .split('\n', 4)
-        .slice(1)
-        .map((line) => line.replace(/https?:\/\/[^/]+\//, '').trim())
-        .join(' < ');
+    return stack.split('\n', 4).reduce((callers, line, index) => {
+        if (index === 0) {
+            return callers;
+        }
+        const caller = line.replace(/https?:\/\/[^/]+\//, '').trim();
+        return index === 1 ? caller : `${callers} < ${caller}`;
+    }, '');
 }
 
 /**
@@ -273,11 +263,20 @@ function traceAnimationFrames() {
 }
 
 function removeOwnFreezeTrail() {
+    if (!freezeTrail.isSaved) {
+        return;
+    }
+    freezeTrail.isSaved = false;
     try {
         globalThis.localStorage.removeItem(ownFreezeTrailKey);
     } catch {
         /* nothing to clean up without storage */
     }
+}
+
+function markWindowAlive() {
+    freezeTrail.trail.aliveAt = Date.now();
+    removeOwnFreezeTrail();
 }
 
 function startFreezeTrail() {
@@ -290,8 +289,7 @@ function startFreezeTrail() {
     globalThis.addEventListener('visibilitychange', () => {
         freezeTrail.trail.isVisible = document.visibilityState === 'visible';
         if (pending.isEnabled) {
-            freezeTrail.trail.aliveAt = Date.now();
-            saveFreezeTrail(freezeTrail.trail.aliveAt);
+            markWindowAlive();
         }
     });
     /** A window that closes normally leaves no trail to report. */
@@ -301,8 +299,7 @@ function startFreezeTrail() {
             if (!pending.isEnabled) {
                 return;
             }
-            freezeTrail.trail.aliveAt = Date.now();
-            saveFreezeTrail(freezeTrail.trail.aliveAt);
+            markWindowAlive();
             reportStaleFreezeTrails();
         },
         convertDuration(
@@ -330,9 +327,6 @@ const pageLoadReport = {
  * gets measured.
  */
 function schedulePageLoadReport() {
-    if (pageLoadReport.isScheduled) {
-        return;
-    }
     pageLoadReport.isScheduled = true;
     const debugLogEnabledAtMilliseconds = Math.round(globalThis.performance.now());
     setTimeout(
@@ -343,9 +337,34 @@ function schedulePageLoadReport() {
             const navigation = globalThis.performance
                 .getEntriesByType('navigation')
                 .find((entry) => entry instanceof PerformanceNavigationTiming);
-            const resources = globalThis.performance
-                .getEntriesByType('resource')
-                .filter((entry) => entry instanceof PerformanceResourceTiming);
+            let resourceCount = 0;
+            let cachedResourceCount = 0;
+            let transferBytes = 0;
+            let decodedBytes = 0;
+            let lastResourceEnd = 0;
+            /**
+             * `listSlowestEntries` drains this, so the totals below are gathered in the same single
+             * pass that ranks the slowest resources. They are only complete after it returns.
+             */
+            function* readResources() {
+                for (const entry of globalThis.performance.getEntriesByType('resource')) {
+                    if (!(entry instanceof PerformanceResourceTiming)) {
+                        continue;
+                    }
+                    const {transferSize, decodedBodySize, responseEnd} = entry;
+                    resourceCount++;
+                    cachedResourceCount += Number(transferSize === 0 && decodedBodySize > 0);
+                    transferBytes += transferSize;
+                    decodedBytes += decodedBodySize;
+                    lastResourceEnd = Math.max(lastResourceEnd, responseEnd);
+                    yield entry;
+                }
+            }
+            const slowestResources = listSlowestEntries(
+                readResources(),
+                ({duration}) => duration,
+                15,
+            );
             logDebug('page load', {
                 userAgent: globalThis.navigator.userAgent,
                 isInstalledApp: globalThis.matchMedia('(display-mode: standalone)').matches,
@@ -353,29 +372,19 @@ function schedulePageLoadReport() {
                 domContentLoadedMilliseconds: Math.round(navigation?.domContentLoadedEventEnd ?? 0),
                 loadMilliseconds: Math.round(navigation?.loadEventEnd ?? 0),
                 debugLogEnabledAtMilliseconds,
-                resourceCount: resources.length,
-                cachedResourceCount: resources.reduce((count, entry) => {
-                    return count + Number(entry.transferSize === 0 && entry.decodedBodySize > 0);
-                }, 0),
-                transferKilobytes: Math.round(
-                    resources.reduce((total, entry) => total + entry.transferSize, 0) / 1024,
-                ),
-                decodedKilobytes: Math.round(
-                    resources.reduce((total, entry) => total + entry.decodedBodySize, 0) / 1024,
-                ),
-                lastResourceEndMilliseconds: Math.round(
-                    resources.reduce((latest, entry) => Math.max(latest, entry.responseEnd), 0),
-                ),
-                slowestResources: listSlowestEntries(resources, ({duration}) => duration, 15).map(
-                    (entry) => {
-                        return [
-                            `starts ${Math.round(entry.startTime)}ms`,
-                            `takes ${Math.round(entry.duration)}ms`,
-                            `${Math.round(entry.transferSize / 1024)}KB`,
-                            entry.name.replace(globalThis.location.origin, '').slice(0, 150),
-                        ].join(' ');
-                    },
-                ),
+                resourceCount,
+                cachedResourceCount,
+                transferKilobytes: Math.round(transferBytes / 1024),
+                decodedKilobytes: Math.round(decodedBytes / 1024),
+                lastResourceEndMilliseconds: Math.round(lastResourceEnd),
+                slowestResources: slowestResources.map((entry) => {
+                    return [
+                        `starts ${Math.round(entry.startTime)}ms`,
+                        `takes ${Math.round(entry.duration)}ms`,
+                        `${Math.round(entry.transferSize / 1024)}KB`,
+                        entry.name.replace(globalThis.location.origin, '').slice(0, 150),
+                    ].join(' ');
+                }),
             });
         },
         convertDuration(
@@ -394,13 +403,12 @@ export function setDebugLogEnabled(isEnabled: boolean) {
     if (pending.isEnabled !== isEnabled) {
         pending.isEnabled = isEnabled;
         if (isEnabled) {
-            freezeTrail.trail.aliveAt = Date.now();
-            freezeTrail.savedAt = 0;
+            markWindowAlive();
         } else {
             removeOwnFreezeTrail();
         }
     }
-    if (isEnabled) {
+    if (isEnabled && !pageLoadReport.isScheduled) {
         startFreezeTrail();
         schedulePageLoadReport();
     }
@@ -420,15 +428,17 @@ export function isDebugLogEnabled() {
 export function logRequestTiming({
     name,
     startedAt,
+    respondedAt: recordedResponseAt,
 }: Readonly<{
     name: string;
     /** From `performance.now()`. */
     startedAt: number;
+    respondedAt?: number | undefined;
 }>) {
     if (!pending.isEnabled) {
         return;
     }
-    const respondedAt = globalThis.performance.now();
+    const respondedAt = recordedResponseAt ?? globalThis.performance.now();
     /** A hidden page gets no animation frames until it shows again. */
     if (globalThis.document.hidden) {
         logDebug(TimedDebugLogEvent.ClientRequest, {
@@ -476,15 +486,8 @@ export function logDebug(event: string, details: unknown) {
     if (!pending.isEnabled) {
         return;
     }
-    const loggedAt = Date.now();
-    if (pending.lastLogTime?.atMs !== loggedAt) {
-        pending.lastLogTime = {
-            atMs: loggedAt,
-            isoString: createUtcIsoString(loggedAt),
-        };
-    }
     pending.entries.push({
-        at: pending.lastLogTime.isoString,
+        at: formatDebugLogTime(Date.now()),
         event,
         details,
     });

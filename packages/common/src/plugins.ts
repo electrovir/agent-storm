@@ -1,5 +1,8 @@
 import {agentStormConfigShape} from '@agent-storm/config';
+import {type SelectFrom} from '@augment-vir/common';
 import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
+import {type UserAccess} from './auth-api.js';
+import {canAccessActivity, canAccessPane} from './member-access.js';
 
 /**
  * The file at the top of every plugin's folder, built-in or external. The app reads it to list the
@@ -89,6 +92,41 @@ export const pluginManifestShape = defineShape({
 });
 
 export type PluginManifest = typeof pluginManifestShape.runtimeType;
+
+/**
+ * Whether a member may use a plugin: they can open any one of its activities or panes. A list the
+ * member's access omits allows everything of its kind, and a plugin that contributes neither is
+ * always allowed. The two lists are ORed, so restricting only activities does not hide a plugin
+ * whose pane is still allowed.
+ */
+export function isPluginAllowed({
+    manifest,
+    access,
+}: Readonly<{
+    manifest:
+        | Readonly<SelectFrom<PluginManifest, {panes: true; activities: true}>>
+        | null
+        | undefined;
+    access: Readonly<UserAccess> | undefined;
+}>) {
+    return (
+        !access ||
+        !manifest ||
+        (!manifest.activities.length && !manifest.panes.length) ||
+        manifest.activities.some(({id}) => {
+            return canAccessActivity({
+                access,
+                activityId: id,
+            });
+        }) ||
+        manifest.panes.some(({id}) => {
+            return canAccessPane({
+                access,
+                paneId: id,
+            });
+        })
+    );
+}
 
 /** What the user chose for a plugin. */
 export enum PluginDecision {
@@ -197,6 +235,16 @@ export enum FolderSettingsApproval {
     Approved = 'approved',
     /** The user denied this text, so it stays ignored without waiting on them until it changes. */
     Denied = 'denied',
+}
+
+/** What an admin decides about a folder and every folder beneath it. */
+export enum FolderTrustDecision {
+    /** Lets Agent Storm run the folder's code. */
+    Trust = 'trust',
+    /** Keeps the folder untrusted and stops Agent Storm from asking to trust it. */
+    Refuse = 'refuse',
+    /** Forgets the folder's own trust or refusal, so a parent's decision covers it again. */
+    Forget = 'forget',
 }
 
 /** What the user decides about a folder settings file's text. */

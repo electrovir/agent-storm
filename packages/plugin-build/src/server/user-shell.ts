@@ -1,5 +1,5 @@
 import {assertWrap} from '@augment-vir/assert';
-import {extractErrorMessage, wrapInTry} from '@augment-vir/common';
+import {extractErrorMessage, wrapInTry, type SelectFrom} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {spawn} from 'node:child_process';
 import {stripVTControlCharacters} from 'node:util';
@@ -139,7 +139,9 @@ export function addShellCommandContext({
     commands,
     text,
 }: Readonly<{
-    commands: ReadonlyArray<Readonly<Pick<ThreadItem, 'title' | 'text' | 'status'>>>;
+    commands: ReadonlyArray<
+        Readonly<SelectFrom<ThreadItem, {title: true; text: true; status: true}>>
+    >;
     text: string;
 }>) {
     if (!commands.length) {

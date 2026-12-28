@@ -1,6 +1,6 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {splitFilePath, toAncestorPaths} from './folder-paths.js';
+import {findContainingRepoPath, splitFilePath, toAncestorPaths} from './folder-paths.js';
 
 describe(toAncestorPaths.name, () => {
     it('lists every parent folder, outermost first', () => {
@@ -11,6 +11,13 @@ describe(toAncestorPaths.name, () => {
     });
     it('has none for a top-level entry', () => {
         assert.isLengthExactly(toAncestorPaths('c.ts'), 0);
+    });
+    it('keeps folder punctuation and repeated separators in the prefixes', () => {
+        assert.deepEquals(toAncestorPaths('src/#draft//notes?today.ts'), [
+            'src',
+            'src/#draft',
+            'src/#draft/',
+        ]);
     });
 });
 
@@ -27,5 +34,46 @@ describe(splitFilePath.name, () => {
             name: 'notes#draft.txt',
             folder: '',
         });
+    });
+});
+
+describe(findContainingRepoPath.name, () => {
+    function find(path: string) {
+        return findContainingRepoPath({
+            path,
+            findFolderRepoPath(folder) {
+                return folder === '/repo/worktree'
+                    ? '/repo'
+                    : folder === '/repo'
+                      ? folder
+                      : undefined;
+            },
+        });
+    }
+    it('finds the nearest known folder above a path', () => {
+        assert.deepEquals(
+            [
+                find('/repo/worktree/src/a.ts'),
+                find('/repo/src/a.ts'),
+                find('/repo'),
+            ],
+            [
+                '/repo',
+                '/repo',
+                '/repo',
+            ],
+        );
+    });
+    it('finds nothing when no folder above the path is known', () => {
+        assert.deepEquals(
+            [
+                find('/other/src/a.ts'),
+                find('/'),
+            ],
+            [
+                undefined,
+                undefined,
+            ],
+        );
     });
 });

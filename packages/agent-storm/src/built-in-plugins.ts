@@ -48,7 +48,7 @@ export const builtInPlugins: ReadonlyArray<
         isEnabledByDefault: true,
     },
     {
-        id: 'metrics',
+        id: 'graphs',
         isEnabledByDefault: true,
     },
     {

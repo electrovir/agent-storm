@@ -1,6 +1,8 @@
+import {type BotArg} from '@agent-storm/bot/src/protocol.js';
 import {RuntimeMode} from '@agent-storm/plugin-build/src/build-api.js';
 import {check} from '@augment-vir/assert';
-import {getEnumValues} from '@augment-vir/common';
+import {arrayToObject, getEnumValues} from '@augment-vir/common';
+import {ArgValueType} from 'cli-vir';
 import {convertDuration} from 'date-vir';
 import {ViraFormFieldType, type ViraFormField} from 'vira';
 import {type BotInfo, type BotSettings} from '../../bots-api.js';
@@ -105,4 +107,75 @@ export function readBotSettingsFields({
                   }
                 : undefined,
     } satisfies BotSettings;
+}
+
+const argFieldCreators: Readonly<
+    Record<
+        ArgValueType,
+        (
+            params: Readonly<{
+                arg: Readonly<BotArg>;
+                value: NonNullable<BotSettings['argValues']>[string] | undefined;
+                label: string;
+            }>,
+        ) => ViraFormField
+    >
+> = {
+    [ArgValueType.String]({arg, value, label}) {
+        return arg.choices
+            ? {
+                  type: ViraFormFieldType.Select,
+                  label,
+                  value: check.isString(value) ? value : undefined,
+                  options: arg.choices.map((choice) => {
+                      return {
+                          value: choice,
+                          label: choice,
+                      };
+                  }),
+                  isRequired: arg.isRequired,
+              }
+            : {
+                  type: ViraFormFieldType.Text,
+                  label,
+                  value: check.isString(value) ? value : undefined,
+                  isRequired: arg.isRequired,
+              };
+    },
+    [ArgValueType.Number]({arg, value, label}) {
+        return {
+            type: ViraFormFieldType.Number,
+            label,
+            value: check.isNumber(value) ? value : undefined,
+            isRequired: arg.isRequired,
+        };
+    },
+    [ArgValueType.Boolean]({arg, value, label}) {
+        return {
+            type: ViraFormFieldType.Checkbox,
+            label,
+            value: value === true,
+            isRequired: arg.isRequired,
+        };
+    },
+};
+
+/** A form field for each of the bot's args, keyed by arg name, filled in from `argValues`. */
+export function createBotArgFields({
+    bot,
+    argValues,
+}: Readonly<{
+    bot: Readonly<BotInfo>;
+    argValues: BotSettings['argValues'];
+}>) {
+    return arrayToObject(bot.args, (arg) => {
+        return {
+            key: arg.name,
+            value: argFieldCreators[arg.type]({
+                arg,
+                value: argValues?.[arg.name],
+                label: arg.description ? `${arg.name}: ${arg.description}` : arg.name,
+            }),
+        };
+    });
 }

@@ -1,5 +1,5 @@
 import {type GitHubLogin} from '@agent-storm/common';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, type SelectFrom} from '@augment-vir/common';
 import {hasErrorCode} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {spawn} from 'node:child_process';
@@ -95,7 +95,9 @@ function runGhLogin() {
         ).milliseconds,
     );
 
-    function finish(result: Readonly<Partial<Pick<GitHubLogin, 'isConnected' | 'errorMessage'>>>) {
+    function finish(
+        result: Readonly<Partial<SelectFrom<GitHubLogin, {isConnected: true; errorMessage: true}>>>,
+    ) {
         if (!run.isRunning) {
             return;
         }

@@ -1,3 +1,4 @@
+import {voiceActivityId} from '@agent-storm/common';
 import {defineActivity} from '@agent-storm/core/frontend';
 import {css, html, listen, nothing} from 'element-vir';
 import {
@@ -38,7 +39,7 @@ const speakerLabels: Readonly<Record<VoiceSpeaker, string>> = {
  * own tools. The call keeps going while other activities show.
  */
 export const voiceActivity = defineActivity({
-    id: 'voice',
+    id: voiceActivityId,
     label: 'Voice',
     isEnabledByDefault: true,
     createState: createVoiceCallState,

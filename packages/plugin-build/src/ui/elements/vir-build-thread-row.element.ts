@@ -9,7 +9,7 @@ import {
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {getOrSetFromMap} from '@augment-vir/common';
+import {getOrSetFromMap, type SelectFrom} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {
     css,
@@ -40,6 +40,7 @@ import {
     ViraThemeColorName,
 } from 'vira';
 import {type Thread, ThreadStatus} from '../../build-api.js';
+import {findWorktreeBranch} from '../../util/thread-timeline.js';
 import {
     backgroundTaskSidebarStatusDisplay,
     companionQuestionSidebarStatusDisplay,
@@ -95,7 +96,7 @@ function renderSidebarStatus(status: SidebarStatus) {
 function renderFolderStatus({
     icon,
     tooltip: statusTooltip,
-}: Readonly<Pick<ReturnType<typeof getPrRingDisplay>, 'icon' | 'tooltip'>>) {
+}: Readonly<SelectFrom<ReturnType<typeof getPrRingDisplay>, {icon: true; tooltip: true}>>) {
     if (!icon) {
         return nothing;
     }
@@ -451,14 +452,12 @@ export const VirBuildThreadRow = defineAppElement<{
         const shouldRecede = display.shouldRecede && !inputs.isActive;
         const folderInfo = inputs.folderInfo;
         const hasPrUrl = !!folderInfo?.prUrl;
-        /**
-         * A worktree made outside Agent Storm, such as by a worktree skill, has no
-         * `worktreeBranch`.
-         */
         const worktreeBranch = hasPrUrl
             ? undefined
-            : inputs.thread.worktreeBranch ||
-              (folderInfo?.parentRepoPath ? folderInfo.branch : undefined);
+            : findWorktreeBranch({
+                  thread: inputs.thread,
+                  folderInfo,
+              });
         const folderStatus = hasPrUrl
             ? getOrSetFromMap(prStatusMarkupByFolder, folderInfo, () => {
                   const display = getPrRingDisplay(folderInfo);

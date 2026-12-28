@@ -43,6 +43,14 @@ export type ComposerMenuRow = {
 }>;
 
 const menusWithPendingScroll = new WeakSet<HTMLElement>();
+const rowTemplatesByMenu = new WeakMap<
+    HTMLElement,
+    Readonly<{
+        rows: ReadonlyArray<Readonly<ComposerMenuRow>>;
+        activeIndex: number;
+        templates: ReadonlyArray<ReturnType<typeof html>>;
+    }>
+>();
 
 /**
  * The rows matching the word typed at the composer's caret, such as its commands and skills, shown
@@ -124,78 +132,124 @@ export const VirAiChatCommandMenu = defineAppElement<{
             color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
         }
     `,
-    render({inputs, dispatch, events, host}) {
-        if (!inputs.rows?.length) {
+    render({inputs: {rows, activeIndex, emptyText, loadingText, label}, dispatch, events, host}) {
+        if (!rows?.length) {
+            rowTemplatesByMenu.delete(host);
             return html`
-                <div class="empty">${inputs.rows ? inputs.emptyText : inputs.loadingText}</div>
+                <div class="empty">${rows ? emptyText : loadingText}</div>
             `;
         }
 
-        if (!menusWithPendingScroll.has(host)) {
-            menusWithPendingScroll.add(host);
-            /** This render is what moves `.active`, so the row to scroll to exists only after it. */
-            requestAnimationFrame(() => {
-                menusWithPendingScroll.delete(host);
-                host.shadowRoot.querySelector('.active')?.scrollIntoView({
-                    block: 'nearest',
-                });
-            });
-        }
-
         return html`
-            <div role="listbox" aria-label=${inputs.label}>
-                ${inputs.rows.map((row, index) => {
-                    return html`
-                        <div
-                            class=${classMap({
-                                command: true,
-                                active: index === inputs.activeIndex,
-                            })}
-                            role="option"
-                            aria-selected=${index === inputs.activeIndex}
-                            ${listen('mousemove', () => {
-                                if (index !== inputs.activeIndex) {
-                                    dispatch(
-                                        new events.rowHovered({
-                                            detail: index,
-                                        }),
-                                    );
+            <div role="listbox" aria-label=${label}>
+                ${guard(
+                    [
+                        rows,
+                        activeIndex,
+                    ],
+                    () => {
+                        if (!menusWithPendingScroll.has(host)) {
+                            menusWithPendingScroll.add(host);
+                            /**
+                             * This render is what moves `.active`, so the row to scroll to exists
+                             * only after it.
+                             */
+                            requestAnimationFrame(() => {
+                                menusWithPendingScroll.delete(host);
+                                host.shadowRoot.querySelector('.active')?.scrollIntoView({
+                                    block: 'nearest',
+                                });
+                            });
+                        }
+
+                        const previous = rowTemplatesByMenu.get(host);
+                        const canReuseRows = previous?.rows === rows;
+                        if (canReuseRows && previous.activeIndex === activeIndex) {
+                            return previous.templates;
+                        }
+
+                        function renderRow(row: Readonly<ComposerMenuRow>, index: number) {
+                            return html`
+                                <div
+                                    class=${classMap({
+                                        command: true,
+                                        active: index === activeIndex,
+                                    })}
+                                    role="option"
+                                    aria-selected=${index === activeIndex}
+                                    ${listen('mousemove', () => {
+                                        if (index !== host.instanceInputs.activeIndex) {
+                                            dispatch(
+                                                new events.rowHovered({
+                                                    detail: index,
+                                                }),
+                                            );
+                                        }
+                                    })}
+                                    ${listen('click', () => {
+                                        dispatch(
+                                            new events.rowPicked({
+                                                detail: index,
+                                            }),
+                                        );
+                                    })}
+                                >
+                                    ${guard([row], () => {
+                                        return html`
+                                            ${row.icon
+                                                ? html`
+                                                      <${ViraIcon.assign({
+                                                          icon: row.icon,
+                                                      })}></${ViraIcon}>
+                                                  `
+                                                : nothing}
+                                            <span class="name">${row.label}</span>
+                                            <span class="description">${row.description}</span>
+                                            ${row.tag
+                                                ? html`
+                                                      <${ViraTag.assign({
+                                                          text: row.tag.text,
+                                                          size: ViraSize.Small,
+                                                          color: row.tag.color,
+                                                          emphasis: ViraEmphasis.Subtle,
+                                                      })}></${ViraTag}>
+                                                  `
+                                                : nothing}
+                                        `;
+                                    })}
+                                </div>
+                            `;
+                        }
+
+                        const templates = canReuseRows
+                            ? previous.templates.slice()
+                            : rows.map((row, index) => {
+                                  const cached = previous?.templates[index];
+                                  return cached &&
+                                      previous.rows[index] === row &&
+                                      (previous.activeIndex === index) === (activeIndex === index)
+                                      ? cached
+                                      : renderRow(row, index);
+                              });
+                        if (canReuseRows) {
+                            [
+                                previous.activeIndex,
+                                activeIndex,
+                            ].forEach((index) => {
+                                const row = rows[index];
+                                if (row) {
+                                    templates[index] = renderRow(row, index);
                                 }
-                            })}
-                            ${listen('click', () => {
-                                dispatch(
-                                    new events.rowPicked({
-                                        detail: index,
-                                    }),
-                                );
-                            })}
-                        >
-                            ${guard([row], () => {
-                                return html`
-                                    ${row.icon
-                                        ? html`
-                                              <${ViraIcon.assign({
-                                                  icon: row.icon,
-                                              })}></${ViraIcon}>
-                                          `
-                                        : nothing}
-                                    <span class="name">${row.label}</span>
-                                    <span class="description">${row.description}</span>
-                                    ${row.tag
-                                        ? html`
-                                              <${ViraTag.assign({
-                                                  text: row.tag.text,
-                                                  size: ViraSize.Small,
-                                                  color: row.tag.color,
-                                                  emphasis: ViraEmphasis.Subtle,
-                                              })}></${ViraTag}>
-                                          `
-                                        : nothing}
-                                `;
-                            })}
-                        </div>
-                    `;
-                })}
+                            });
+                        }
+                        rowTemplatesByMenu.set(host, {
+                            rows,
+                            activeIndex,
+                            templates,
+                        });
+                        return templates;
+                    },
+                )}
             </div>
         `;
     },

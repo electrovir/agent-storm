@@ -17,9 +17,12 @@ import {type McpHub} from './mcp-hub.js';
 /** The MCP server name both providers list Agent Storm's tools under. */
 export const agentToolServerName = 'agent-storm';
 
-/** Long enough for a tool that creates a worktree to wait out its post-worktree command. */
+/**
+ * Long enough for a tool that asks the user to approve something to wait until they come back to
+ * it. A timeout cancels the call, which declines the request.
+ */
 export const agentToolTimeout = {
-    minutes: 10,
+    days: 7,
 } as const satisfies AnyDuration;
 
 /** How one thread's provider session reaches the tool server as that thread. */

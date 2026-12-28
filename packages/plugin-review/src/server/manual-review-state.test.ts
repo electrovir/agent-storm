@@ -1,15 +1,30 @@
-// cspell:words fcwd
 import {ManualReviewStatus} from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {assert, waitUntil} from '@augment-vir/assert';
+import {DeferredPromise} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
-import {
-    isInReviewFolder,
-    parseLsofFolders,
+import {dirname, join} from 'node:path';
+
+/** The data folder is read when the modules load, so it's set before they're imported. */
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-manual-review-state-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
+const {manualReviewStatePath} = await import('agent-storm-util');
+const {
+    isReviewRunning,
+    listenToManualReviewState,
     readManualReviewStateLookup,
-} from './manual-review-state.js';
+    ReviewBusyError,
+    trackReviewRun,
+    wasStartInterrupted,
+} = await import('./manual-review-state.js');
 
 describe(readManualReviewStateLookup.name, () => {
     it('ignores reviews of a different PR on the same branch', async () => {
@@ -191,61 +206,82 @@ describe(readManualReviewStateLookup.name, () => {
     });
 });
 
-describe(parseLsofFolders.name, () => {
-    it('pairs each pid with the path listed after it', () => {
-        assert.deepEquals(
-            parseLsofFolders(
-                [
-                    'p101',
-                    'fcwd',
-                    'n/reviews/owner/repo/1',
-                    'p202',
-                    'fcwd',
-                    'n/reviews/owner/repo/2',
-                    '',
-                ].join('\n'),
-            ),
-            {
-                '101': '/reviews/owner/repo/1',
-                '202': '/reviews/owner/repo/2',
-            },
+describe(wasStartInterrupted.name, () => {
+    it('only marks a start that never finished, not a review the reviewer aborted', async () => {
+        const startedUrl = 'https://github.com/owner/repo/pull/1';
+        const abortedUrl = 'https://github.com/owner/repo/pull/2';
+        const pendingEntry = {
+            isPending: true,
+            lastUpdatedAt: 123,
+            headSha: 'head',
+            folder: dataDir,
+        };
+        mkdirSync(dirname(manualReviewStatePath), {
+            recursive: true,
+        });
+        writeFileSync(
+            manualReviewStatePath,
+            JSON.stringify({
+                'owner/repo': {
+                    started: {
+                        ...pendingEntry,
+                        status: ManualReviewStatus.Started,
+                        prNumber: 1,
+                        prUrl: startedUrl,
+                    },
+                    aborted: {
+                        ...pendingEntry,
+                        status: ManualReviewStatus.Aborted,
+                        prNumber: 2,
+                        prUrl: abortedUrl,
+                    },
+                },
+            }),
         );
-    });
-
-    it('skips a path listed before any pid', () => {
-        assert.deepEquals(
-            parseLsofFolders(
+        const stopListening = listenToManualReviewState(() => {});
+        try {
+            await waitUntil.isTrue(() => wasStartInterrupted(startedUrl));
+            assert.deepEquals(
                 [
-                    'n/orphan',
-                    'p101',
-                    'n/reviews/owner/repo/1',
-                ].join('\n'),
-            ),
-            {
-                '101': '/reviews/owner/repo/1',
-            },
-        );
+                    wasStartInterrupted(startedUrl),
+                    wasStartInterrupted(abortedUrl),
+                ],
+                [
+                    true,
+                    false,
+                ],
+            );
+        } finally {
+            stopListening();
+        }
     });
 });
 
-describe(isInReviewFolder.name, () => {
-    it('counts the folder itself and its subfolders, but not a sibling', () => {
-        assert.deepEquals(
-            [
-                '/reviews/owner/repo/1',
-                '/reviews/owner/repo/1/src',
-                '/reviews/owner/repo/12',
-            ].map((cwd) => {
-                return isInReviewFolder({
-                    folder: '/reviews/owner/repo/1',
-                    cwd,
-                });
+describe(trackReviewRun.name, () => {
+    it('refuses a second action until the first one finishes', async () => {
+        const prUrl = 'https://github.com/owner/repo/pull/20';
+        const firstAction = new DeferredPromise();
+        const firstRun = trackReviewRun({
+            prUrl,
+            run() {
+                return firstAction.promise;
+            },
+        });
+        assert.isTrue(isReviewRunning(prUrl));
+        await assert.throws(
+            trackReviewRun({
+                prUrl,
+                run() {
+                    return Promise.resolve();
+                },
             }),
-            [
-                true,
-                true,
-                false,
-            ],
+            {
+                matchConstructor: ReviewBusyError,
+            },
         );
+        assert.isTrue(isReviewRunning(prUrl));
+        firstAction.resolve();
+        await firstRun;
+        assert.isFalse(isReviewRunning(prUrl));
     });
 });

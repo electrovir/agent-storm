@@ -3,17 +3,20 @@
 import {type UpdateStatus} from '@agent-storm/common';
 import {extractErrorMessage, log} from '@augment-vir/common';
 import {
-    fetchLatestVersion,
-    getVersionDir,
-    installRelease,
-    isNewerVersion,
-    isReleaseVersion,
-    readActiveVersions,
+    agentStormUpdateConfig,
+    getReleaseDir,
     readReleaseCoreVersion,
     readReleaseDaemonProtocolVersion,
 } from 'agent-storm';
-import {runCommand, versionsDir} from 'agent-storm-util';
+import {runCommand} from 'agent-storm-util';
 import {type AnyDuration, convertDuration} from 'date-vir';
+import {
+    fetchLatestPublishedVersion,
+    installVersion,
+    isNewerVersion,
+    isReleaseVersion,
+    readLocalVersionStatus,
+} from 'update-vir';
 import {fetchDaemonProtocolVersion} from './daemon/daemon-client.js';
 import {monorepoRoot} from './file-paths.js';
 import {findPluginsTurnedOffByCore} from './plugin-compat.js';
@@ -170,7 +173,9 @@ const getRemoteSha = createCachedLookup(fetchRemoteSha);
 
 const getLatestReleaseVersion = createCachedLookup(async () => {
     try {
-        return await fetchLatestVersion();
+        return await fetchLatestPublishedVersion({
+            config: agentStormUpdateConfig,
+        });
     } catch {
         return undefined;
     }
@@ -257,7 +262,9 @@ async function getReleaseUpdateStatus(release: Readonly<ReleaseBuild>): Promise<
         activeVersions,
     ] = await Promise.all([
         getLatestReleaseVersion(),
-        readActiveVersions(versionsDir).catch(() => undefined),
+        readLocalVersionStatus({
+            config: agentStormUpdateConfig,
+        }).catch(() => undefined),
     ]);
     const status: UpdateStatus = {
         ...unknownUpdateStatus,
@@ -274,14 +281,11 @@ async function getReleaseUpdateStatus(release: Readonly<ReleaseBuild>): Promise<
         version: latestVersion,
         than: release.version,
     });
-    const latestVersionDir = getVersionDir({
-        versionsDir,
-        version: latestVersion,
-    });
+    const latestReleaseDir = getReleaseDir(latestVersion);
     /** Only an installed release has its core version on disk. */
     const preparedCoreVersion = isUpToDate
         ? undefined
-        : await readReleaseCoreVersion(latestVersionDir);
+        : await readReleaseCoreVersion(latestReleaseDir);
     if (!preparedCoreVersion) {
         return {
             ...status,
@@ -293,7 +297,7 @@ async function getReleaseUpdateStatus(release: Readonly<ReleaseBuild>): Promise<
         switchClosesTerminals,
     ] = await Promise.all([
         readPlugins(),
-        doesReleaseRestartDaemon(latestVersionDir),
+        doesReleaseRestartDaemon(latestReleaseDir),
     ]);
     return {
         ...status,
@@ -324,8 +328,8 @@ export async function startUpdateInstall() {
     if (!version || !canSwitchVersions()) {
         throw new Error('This Agent Storm cannot install updates itself.');
     }
-    updateInstallState.inFlight ??= installRelease({
-        versionsDir,
+    updateInstallState.inFlight ||= installVersion({
+        config: agentStormUpdateConfig,
         version,
     })
         .catch((error: unknown) => {
@@ -342,14 +346,7 @@ export async function switchToPreparedUpdate() {
     const version = await getLatestReleaseVersion();
     if (!version || !canSwitchVersions()) {
         throw new Error('This Agent Storm cannot switch versions itself.');
-    } else if (
-        !(await readReleaseCoreVersion(
-            getVersionDir({
-                versionsDir,
-                version,
-            }),
-        ))
-    ) {
+    } else if (!(await readReleaseCoreVersion(getReleaseDir(version)))) {
         throw new Error(`Agent Storm ${version} isn't installed yet.`);
     }
     process.send?.({

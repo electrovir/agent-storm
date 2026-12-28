@@ -1,5 +1,6 @@
 import {UsageSpeed} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
+import {filterMap, type SelectFrom} from '@augment-vir/common';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 import {ApprovalKind, ThreadItemKind, ThreadItemStatus} from '../../build-api.js';
 import {agentToolServerName} from '../agent-tool-server.js';
@@ -7,7 +8,7 @@ import {unpromptedAgentToolNames} from '../agent-tools.js';
 import {type ProviderItem, type ProviderUsage} from './provider-session.js';
 
 /** A Claude tool call as a thread item, before its result arrives. */
-export type ClaudeToolDescription = Pick<ProviderItem, 'kind' | 'title' | 'text'>;
+export type ClaudeToolDescription = SelectFrom<ProviderItem, {kind: true; title: true; text: true}>;
 
 /**
  * Claude's tools that only read, which run without asking, and Agent Storm's own tools that are
@@ -35,25 +36,14 @@ function readString(input: Readonly<Record<string, unknown>>, key: string) {
     return check.isString(value) ? value : '';
 }
 
-function prefixLines({text, prefix}: Readonly<{text: string; prefix: string}>) {
-    return text ? text.split('\n').map((line) => `${prefix}${line}`) : [];
-}
-
 /** The removed lines as `-` lines, then the added lines as `+` lines. */
 export function formatReplacement({
     oldText,
     newText,
 }: Readonly<{oldText: string; newText: string}>) {
-    return [
-        ...prefixLines({
-            text: oldText,
-            prefix: '-',
-        }),
-        ...prefixLines({
-            text: newText,
-            prefix: '+',
-        }),
-    ].join('\n');
+    const removed = oldText ? `-${oldText.replaceAll('\n', '\n-')}` : '';
+    const added = newText ? `+${newText.replaceAll('\n', '\n+')}` : '';
+    return removed && added ? `${removed}\n${added}` : removed || added;
 }
 
 function formatJson(value: unknown) {
@@ -141,7 +131,7 @@ export function describeClaudeToolUse({
     input: Readonly<Record<string, unknown>>;
 }>): ClaudeToolDescription {
     return (
-        claudeToolDescribers[name]?.(input) ?? {
+        claudeToolDescribers[name]?.(input) || {
             kind: ThreadItemKind.ToolCall,
             title: name,
             text: formatJson(input),
@@ -167,12 +157,15 @@ export const claudeApprovalKinds: Readonly<Record<ThreadItemKind, ApprovalKind>>
 export function readClaudeToolResultText(content: unknown) {
     if (check.isString(content)) {
         return content;
+    } else if (check.isArray(content)) {
+        return filterMap(
+            content,
+            (block) => (checkValidShape(block, objectShape) ? readString(block, 'text') : ''),
+            check.isTruthy,
+        ).join('\n');
+    } else {
+        return '';
     }
-    return (check.isArray(content) ? content : [])
-        .filter((value) => checkValidShape(value, objectShape))
-        .map((block) => readString(block, 'text'))
-        .filter(Boolean)
-        .join('\n');
 }
 
 /** A Claude tool call's item once its result arrives. */
@@ -186,7 +179,7 @@ export function completeClaudeToolItem({
     output: string;
     isError: boolean;
     isDeclined: boolean;
-}>): ClaudeToolDescription & Pick<ProviderItem, 'status'> {
+}>): ClaudeToolDescription & SelectFrom<ProviderItem, {status: true}> {
     const status = isDeclined
         ? ThreadItemStatus.Declined
         : isError

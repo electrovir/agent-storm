@@ -1,4 +1,5 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
+import {check} from '@augment-vir/assert';
 import {extractErrorMessage, type PartialWithUndefined} from '@augment-vir/common';
 import {css, defineElementEvent, html, listen, nothing} from 'element-vir';
 import {ViraButton, ViraColorVariant, ViraEmphasis, ViraSize, ViraTextArea} from 'vira';
@@ -49,7 +50,7 @@ export const VirLinearMarkdownEditor = defineAppElement<
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
-        const text = state.text ?? inputs.initialText ?? '';
+        const text = check.isDefined(state.text) ? state.text : inputs.initialText || '';
         const canSave = !state.isSaving && (!!inputs.allowsEmpty || !!text.trim());
 
         async function save() {

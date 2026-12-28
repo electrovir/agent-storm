@@ -1,6 +1,6 @@
 import {type AppContext, type AppServices} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, type SelectFrom} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {botsPluginId, type BotsState} from '../bots-api.js';
 import {addBotThreadTab} from './bot-tabs.js';
@@ -28,7 +28,9 @@ export function createBotsState() {
 export type BotsActivityState = ReturnType<typeof createBotsState>;
 
 /** The Bots activity's state, which the activity creates for the window's whole life. */
-export function findBotsState({activityStates}: Readonly<Pick<AppContext, 'activityStates'>>) {
+export function findBotsState({
+    activityStates,
+}: Readonly<SelectFrom<AppContext, {activityStates: true}>>) {
     return assertWrap.isDefined(
         activityStates[botsPluginId],
     ) satisfies unknown as BotsActivityState;
@@ -43,7 +45,7 @@ export function startBotsState({
     services,
 }: Readonly<{
     state: BotsActivityState;
-    services: Pick<AppServices, 'uiLayout'>;
+    services: SelectFrom<AppServices, {uiLayout: true}>;
 }>) {
     const refreshes = {
         started: 0,
@@ -91,13 +93,13 @@ export function startBotsState({
             return;
         }
         const botThreads = repos.flatMap((repo) => {
-            return repo.bots.flatMap((bot) => {
-                return bot.aiThreadId
+            return repo.bots.flatMap(({botId, aiThreadIds: [threadId]}) => {
+                return threadId
                     ? [
                           {
                               repoPath: repo.repoPath,
-                              botId: bot.botId,
-                              threadId: bot.aiThreadId,
+                              botId,
+                              threadId,
                           },
                       ]
                     : [];

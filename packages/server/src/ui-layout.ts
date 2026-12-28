@@ -9,6 +9,7 @@ import {
 } from '@agent-storm/common';
 import {type PaneGroupState} from '@agent-storm/core/server';
 import {
+    awaitedFilter,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
@@ -46,8 +47,13 @@ const appLayoutShape = defineShape({
 });
 
 const folderStateShape = defineShape({
-    /** The directory name is only a readable, collision-free key, so the path is kept here. */
-    folder: '',
+    /**
+     * The directory name is only a readable, collision-free key, so the path is kept here. Missing
+     * for a page's pane group, which has only a scope.
+     */
+    folder: optionalShape('', {
+        alsoUndefined: true,
+    }),
     /** Missing for the folder's own pane group. See {@link toPaneGroupKey}. */
     scope: optionalShape('', {
         alsoUndefined: true,
@@ -81,7 +87,7 @@ function toFolderStateDir({
 }: Readonly<{
     /** The account's `folderStatesDir` from {@link getUiLayoutPaths}. */
     statesDir: string;
-    folder: string;
+    folder?: string | undefined;
     scope?: string | undefined;
 }>) {
     const hash = createHash('sha256')
@@ -93,7 +99,7 @@ function toFolderStateDir({
         )
         .digest('hex')
         .slice(0, 12);
-    return join(statesDir, `${basename(folder)}-${hash}`);
+    return join(statesDir, `${basename(folder || scope || '')}-${hash}`);
 }
 
 async function doesPathExist(path: string) {
@@ -137,16 +143,18 @@ async function readFolderStates(statesDir: string) {
     return states.filter((state) => state != undefined);
 }
 
-/**
- * Every account's directory of folder states, and the one kept from before accounts existed, for
- * changes that follow a folder rather than an account.
- */
-async function listFolderStatesDirs() {
+/** Every account with a layout, and undefined for the one kept from before accounts existed. */
+export async function listUiLayoutOwners() {
     const userIds = await readdir(uiLayoutsDir).catch((): string[] => []);
     return [
         undefined,
-        ...userIds,
-    ].map((userId) => getUiLayoutPaths(userId).folderStatesDir);
+        ...userIds.map((userId) => userId satisfies string as PublicUser['id']),
+    ];
+}
+
+/** For changes that follow a folder rather than an account. */
+async function listFolderStatesDirs() {
+    return (await listUiLayoutOwners()).map((userId) => getUiLayoutPaths(userId).folderStatesDir);
 }
 
 /** Undefined `userId` reads the layout kept from before accounts existed. */
@@ -201,7 +209,10 @@ async function readUiLayout(userId: PublicUser['id']) {
         tabLayouts: typedObjectFromEntries(
             folderStates.map((state) => {
                 return [
-                    toPaneGroupKey(state),
+                    toPaneGroupKey({
+                        folder: state.folder,
+                        scope: state.scope,
+                    }),
                     state.tabLayout,
                 ];
             }),
@@ -211,7 +222,10 @@ async function readUiLayout(userId: PublicUser['id']) {
                 return state.tabSelection
                     ? [
                           [
-                              toPaneGroupKey(state),
+                              toPaneGroupKey({
+                                  folder: state.folder,
+                                  scope: state.scope,
+                              }),
                               state.tabSelection,
                           ],
                       ]
@@ -222,11 +236,16 @@ async function readUiLayout(userId: PublicUser['id']) {
     };
 }
 
-async function changeUiLayout(change: () => Promise<void>) {
+/**
+ * Runs `change` after the queued writes before it. Returning `false` from `change` means it wrote
+ * nothing, so the layout revision is not bumped.
+ */
+async function changeUiLayout(change: () => Promise<void | false>) {
     await uiLayoutWriteQueue.add(async () => {
         pendingUiLayoutReads.clear();
-        await change();
-        revision.value++;
+        if ((await change()) !== false) {
+            revision.value++;
+        }
     });
 }
 
@@ -239,17 +258,17 @@ export async function saveTabLayout({
     selection,
 }: Readonly<
     PartialWithUndefined<{
+        folder: string;
         scope: string;
         layout: Readonly<SharedTabLayout>;
         selection: Readonly<TabSelection>;
     }> & {
         userId: PublicUser['id'];
-        folder: string;
     }
 >) {
     await changeUiLayout(async () => {
         /** A window that hasn't seen the folder's deletion yet mustn't bring its state back. */
-        if (!(await doesPathExist(folder))) {
+        if (folder ? !(await doesPathExist(folder)) : !scope) {
             return;
         }
         const statesDir = getUiLayoutPaths(userId).folderStatesDir;
@@ -363,26 +382,16 @@ export async function deleteFolderState(folder: string) {
     await changeUiLayout(async () => {
         await Promise.all(
             (await listFolderStatesDirs()).map(async (statesDir) => {
-                const scopedStates = (await readFolderStates(statesDir)).filter((state) => {
-                    return state.folder === folder;
-                });
                 await Promise.all(
-                    [
-                        {
-                            folder,
-                        },
-                        ...scopedStates,
-                    ].map(async (state) => {
-                        await rm(
-                            toFolderStateDir({
-                                ...state,
-                                statesDir,
-                            }),
-                            {
-                                recursive: true,
-                                force: true,
-                            },
-                        );
+                    listFolderStateDirsToRemove({
+                        statesDir,
+                        states: await readFolderStates(statesDir),
+                        folders: new Set([folder]),
+                    }).map(async (dir) => {
+                        await rm(dir, {
+                            recursive: true,
+                            force: true,
+                        });
                     }),
                 );
             }),
@@ -390,20 +399,84 @@ export async function deleteFolderState(folder: string) {
     });
 }
 
+/** The folders' own state directories in `statesDir`, plus those of every scoped group in them. */
+function listFolderStateDirsToRemove({
+    statesDir,
+    states,
+    folders,
+}: Readonly<{
+    statesDir: string;
+    states: ReadonlyArray<Readonly<PartialWithUndefined<{folder: string; scope: string}>>>;
+    folders: ReadonlySet<string>;
+}>) {
+    return removeDuplicates([
+        ...Array.from(folders, (folder) => {
+            return toFolderStateDir({
+                statesDir,
+                folder,
+            });
+        }),
+        ...states.flatMap(({folder, scope}) => {
+            return folder && scope && folders.has(folder)
+                ? [
+                      toFolderStateDir({
+                          statesDir,
+                          folder,
+                          scope,
+                      }),
+                  ]
+                : [];
+        }),
+    ]);
+}
+
 /** Deletes the state of folders that are gone, such as ones deleted while the server was down. */
 export async function pruneFolderStates() {
-    const statesDirs = await listFolderStatesDirs();
-    const states = removeDuplicates(
-        (await Promise.all(statesDirs.map(readFolderStates))).flat(),
-        ({folder}) => folder,
-    );
-    await Promise.all(
-        states.map(async ({folder}) => {
-            if (!(await doesPathExist(folder))) {
-                await deleteFolderState(folder);
+    const failures: unknown[] = [];
+    await changeUiLayout(async () => {
+        const snapshots = await Promise.all(
+            (await listFolderStatesDirs()).map(async (statesDir) => {
+                return {
+                    statesDir,
+                    states: await readFolderStates(statesDir),
+                };
+            }),
+        );
+        const folders = removeDuplicates(
+            snapshots.flatMap(({states}) => states.map(({folder}) => folder)),
+        ).filter((folder) => folder != undefined);
+        const missingFolders = new Set(
+            await awaitedFilter(folders, async (folder) => !(await doesPathExist(folder))),
+        );
+        if (!missingFolders.size) {
+            return false;
+        }
+
+        const dirsToRemove = snapshots.flatMap(({statesDir, states}) => {
+            return listFolderStateDirsToRemove({
+                statesDir,
+                states,
+                folders: missingFolders,
+            });
+        });
+        const results = await Promise.allSettled(
+            dirsToRemove.map((dir) => {
+                return rm(dir, {
+                    recursive: true,
+                    force: true,
+                });
+            }),
+        );
+        results.forEach((result) => {
+            if (result.status === 'rejected') {
+                failures.push(result.reason);
             }
-        }),
-    );
+        });
+        return results.length === failures.length ? false : undefined;
+    });
+    if (failures.length) {
+        throw new AggregateError(failures, 'Could not prune every missing folder’s layout.');
+    }
 }
 
 /**
