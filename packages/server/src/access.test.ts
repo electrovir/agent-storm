@@ -4,8 +4,13 @@ import {getObjectTypedKeys, getObjectTypedValues} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {HttpMethod} from '@rest-vir/api';
 import {homedir} from 'node:os';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 import {findRouteAccess, isRequestAllowed, isRouteAllowed} from './access.js';
+
+/** A fixture path as this OS spells it: `/repo` on macOS and Linux, `D:\repo` on Windows. */
+function osPath(path: string) {
+    return resolve(path);
+}
 
 const member = {
     role: UserRole.Restricted,
@@ -41,14 +46,14 @@ describe(isRequestAllowed.name, () => {
     const shared = {
         ...member,
         access: {
-            folders: ['/repo'],
+            folders: [osPath('/repo')],
             panes: [],
         },
     };
     const knownFolders: Readonly<Record<string, string>> = {
-        '/repo': '/repo',
-        '/repo/worktree': '/repo',
-        '/repo-other': '/repo-other',
+        [osPath('/repo')]: osPath('/repo'),
+        [osPath('/repo/worktree')]: osPath('/repo'),
+        [osPath('/repo-other')]: osPath('/repo-other'),
     };
     function allowed(user: Parameters<typeof isRequestAllowed>[0]['user'], data: unknown) {
         return isRequestAllowed({
@@ -62,31 +67,31 @@ describe(isRequestAllowed.name, () => {
 
     it('checks direct folder and terminal requests against the owning repo and pane', () => {
         const shell = {
-            folder: '/repo',
+            folder: osPath('/repo'),
             kind: PaneKind.Shell,
         };
         assert.deepEquals(
             {
                 byDefault: allowed(member, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                 }),
                 worktree: allowed(shared, {
-                    folder: '/repo/worktree',
+                    folder: osPath('/repo/worktree'),
                 }),
                 sibling: allowed(shared, {
-                    folder: '/repo-other',
+                    folder: osPath('/repo-other'),
                 }),
                 unknown: allowed(shared, {
                     folder: '/unknown',
                 }),
                 target: allowed(shared, {
                     target: {
-                        folder: '/repo-other',
+                        folder: osPath('/repo-other'),
                     },
                 }),
                 allowedTarget: allowed(shared, {
                     target: {
-                        folder: '/repo',
+                        folder: osPath('/repo'),
                     },
                 }),
                 shell: allowed(shared, shell),
@@ -94,7 +99,7 @@ describe(isRequestAllowed.name, () => {
                     {
                         ...member,
                         access: {
-                            folders: ['/repo'],
+                            folders: [osPath('/repo')],
                         },
                     },
                     shell,
@@ -118,53 +123,53 @@ describe(isRequestAllowed.name, () => {
         assert.deepEquals(
             {
                 relative: allowed(shared, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                     path: 'src/a.ts',
                 }),
                 relativeInWorktree: allowed(shared, {
-                    folder: '/repo/worktree',
+                    folder: osPath('/repo/worktree'),
                     path: 'src/a.ts',
                 }),
                 absolute: allowed(shared, {
-                    folder: '/repo',
-                    path: '/repo/src/a.ts',
+                    folder: osPath('/repo'),
+                    path: osPath('/repo/src/a.ts'),
                 }),
                 absoluteWithoutFolder: allowed(shared, {
-                    path: '/repo/src/a.ts',
+                    path: osPath('/repo/src/a.ts'),
                 }),
                 absoluteElsewhere: allowed(shared, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                     path: '/etc/passwd',
                 }),
                 absoluteInOtherRepo: allowed(shared, {
-                    folder: '/repo',
-                    path: '/repo-other/a.ts',
+                    folder: osPath('/repo'),
+                    path: osPath('/repo-other/a.ts'),
                 }),
                 home: allowed(shared, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                     path: '~/notes.txt',
                 }),
                 homeFolder: allowed(shared, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                     path: '~',
                 }),
                 escape: allowed(shared, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                     path: '../repo-other/a.ts',
                 }),
                 absoluteEscape: allowed(shared, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                     path: '/repo/../repo-other/a.ts',
                 }),
                 padded: allowed(shared, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                     path: ' ../repo-other/a.ts',
                 }),
                 relativeWithoutFolder: allowed(shared, {
                     path: 'src/a.ts',
                 }),
                 unknownLocation: allowed(shared, {
-                    folder: '/repo',
+                    folder: osPath('/repo'),
                     path: '/nowhere/a.ts',
                 }),
                 admin: allowed(admin, {

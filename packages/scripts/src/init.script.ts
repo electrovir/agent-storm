@@ -5,7 +5,13 @@ import {generateBuiltInPluginPrismaClients, generatePrismaClient} from './prisma
 
 await Promise.all([
     makeSpawnHelpersExecutable(nodePtyPrebuildsDir),
-    generateBuiltInPluginPrismaClients(),
-    /** The users database's client. */
-    generatePrismaClient(resolve(monorepoRoot, 'packages', 'common')),
+    (async () => {
+        /**
+         * The users database's client goes first: on a fresh install, each `prisma generate`
+         * downloads Prisma's engines into the one shared `node_modules/@prisma/engines`, and
+         * Windows fails a download that replaces an engine another one has open (`EPERM`).
+         */
+        await generatePrismaClient(resolve(monorepoRoot, 'packages', 'common'));
+        await generateBuiltInPluginPrismaClients();
+    })(),
 ]);

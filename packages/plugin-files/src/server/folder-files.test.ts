@@ -4,7 +4,7 @@ import {describe, it} from '@augment-vir/test';
 import {execFile} from 'node:child_process';
 import {mkdir, mkdtemp, readFile, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 import {promisify} from 'node:util';
 import {FileContentKind, FileReadStatus, FileWriteStatus} from '../files-api.js';
 import {
@@ -64,10 +64,13 @@ async function createRepo() {
 }
 
 describe(resolveFolderPath.name, () => {
+    /** An absolute path on this OS: Windows puts the current drive on a `/` path. */
+    const testFolder = resolve('/repo');
+
     it('rejects a path that leaves the folder', () => {
         assert.throws(() => {
             return resolveFolderPath({
-                folder: '/repo',
+                folder: testFolder,
                 path: '../secrets',
             });
         });
@@ -75,7 +78,7 @@ describe(resolveFolderPath.name, () => {
     it('rejects an absolute path', () => {
         assert.throws(() => {
             return resolveFolderPath({
-                folder: '/repo',
+                folder: testFolder,
                 path: '/etc/passwd',
             });
         });
@@ -83,7 +86,7 @@ describe(resolveFolderPath.name, () => {
     it('rejects a NUL byte', () => {
         assert.throws(() => {
             return resolveFolderPath({
-                folder: '/repo',
+                folder: testFolder,
                 path: 'a\0b',
             });
         });
@@ -91,7 +94,7 @@ describe(resolveFolderPath.name, () => {
     it('rejects a sibling that shares the folder name prefix', () => {
         assert.throws(() => {
             return resolveFolderPath({
-                folder: '/repo',
+                folder: testFolder,
                 path: '../repo-evil/x',
             });
         });
@@ -99,10 +102,10 @@ describe(resolveFolderPath.name, () => {
     it('resolves the folder itself', () => {
         assert.strictEquals(
             resolveFolderPath({
-                folder: '/repo',
+                folder: testFolder,
                 path: '',
             }),
-            '/repo',
+            testFolder,
         );
     });
 });

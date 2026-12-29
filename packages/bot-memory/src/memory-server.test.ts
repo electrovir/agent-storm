@@ -18,13 +18,38 @@ import {memoryInstructions} from './memory-tools.js';
  * touch those of bots running on this machine.
  */
 async function withTempDir(test: (tempDirPath: string) => Promise<void>) {
-    const originalTempDir = process.env.TMPDIR;
+    /** `os.tmpdir()` reads `TMPDIR` on macOS and Linux, and `TEMP` then `TMP` on Windows. */
+    const tempDirEnvNames = [
+        'TMPDIR',
+        'TEMP',
+        'TMP',
+    ] as const;
+    const originalEnv = tempDirEnvNames.map((name) => {
+        return [
+            name,
+            process.env[name],
+        ] as const;
+    });
     const tempDirPath = await mkdtemp(join(tmpdir(), 'bot-memory-server-test-'));
-    process.env.TMPDIR = tempDirPath;
+    tempDirEnvNames.forEach((name) => {
+        process.env[name] = tempDirPath;
+    });
     try {
         await test(tempDirPath);
     } finally {
-        process.env.TMPDIR = originalTempDir;
+        originalEnv.forEach(
+            ([
+                name,
+                value,
+            ]) => {
+                /** Assigning `undefined` would store the string `"undefined"`. */
+                if (value == undefined) {
+                    delete process.env[name];
+                } else {
+                    process.env[name] = value;
+                }
+            },
+        );
         await rm(tempDirPath, {
             recursive: true,
             force: true,

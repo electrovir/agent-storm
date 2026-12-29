@@ -1,12 +1,115 @@
+// cspell:words taskkill
+
 import {assertWrap} from '@augment-vir/assert';
 import {extractErrorMessage, wrapInTry, type SelectFrom} from '@augment-vir/common';
+import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {convertDuration, type AnyDuration} from 'date-vir';
-import {spawn} from 'node:child_process';
+import {spawn, type ChildProcess} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {delimiter, join} from 'node:path';
 import {stripVTControlCharacters} from 'node:util';
 import {ThreadItemStatus, type ThreadItem} from '../build-api.js';
 
 /** The most output characters a command keeps. Output past it is left out, keeping the start. */
 const maxOutputCharacters = 30_000;
+
+/** How each OS starts a command the user typed and stops it with everything it started. */
+const userShells: Readonly<
+    Record<
+        OperatingSystem,
+        Readonly<{
+            spawnArgs: (params: Readonly<{command: string; env: Readonly<NodeJS.ProcessEnv>}>) => [
+                file: string,
+                args: string[],
+            ];
+            /** Whether the command gets its own process group, so `kill` can stop the group. */
+            isDetached: boolean;
+            kill: (child: Readonly<ChildProcess>) => void;
+        }>
+    >
+> = {
+    [OperatingSystem.Mac]: unixUserShell(),
+    [OperatingSystem.Linux]: unixUserShell(),
+    [OperatingSystem.Windows]: {
+        /**
+         * Windows has no `/bin/sh`, so commands run in PowerShell, as Terminal panes do there:
+         * PowerShell 7 when it's installed, else the Windows PowerShell every Windows ships.
+         * `-EncodedCommand` takes the command as Base64 UTF-16, so no quoting of it can break, and
+         * the command first switches output to UTF-8 without a byte order mark, which this reads it
+         * as.
+         */
+        spawnArgs({command}) {
+            const powerShell = (process.env.PATH || '')
+                .split(delimiter)
+                .some((directory) => directory && existsSync(join(directory, 'pwsh.exe')))
+                ? 'pwsh.exe'
+                : 'powershell.exe';
+            return [
+                powerShell,
+                [
+                    '-NoLogo',
+                    '-NoProfile',
+                    '-NonInteractive',
+                    '-EncodedCommand',
+                    Buffer.from(
+                        `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n${command}`,
+                        'utf16le',
+                    ).toString('base64'),
+                ],
+            ];
+        },
+        /** A detached process on Windows gets a console window of its own. */
+        isDetached: false,
+        kill(child) {
+            if (child.pid) {
+                spawn(
+                    join(
+                        process.env.SystemRoot || String.raw`C:\Windows`,
+                        'System32',
+                        'taskkill.exe',
+                    ),
+                    [
+                        '/pid',
+                        String(child.pid),
+                        '/t',
+                        '/f',
+                    ],
+                    {
+                        stdio: 'ignore',
+                        windowsHide: true,
+                    },
+                ).once('error', () => {});
+            }
+        },
+    },
+};
+
+function unixUserShell(): (typeof userShells)[OperatingSystem.Linux] {
+    return {
+        spawnArgs({command, env}) {
+            return [
+                env.SHELL || '/bin/sh',
+                [
+                    '-c',
+                    command,
+                ],
+            ];
+        },
+        isDetached: true,
+        kill(child) {
+            if (child.pid) {
+                wrapInTry(
+                    () => {
+                        process.kill(-assertWrap.isDefined(child.pid), 'SIGKILL');
+                    },
+                    {
+                        fallbackValue: undefined,
+                    },
+                );
+            }
+        },
+    };
+}
 
 /**
  * Runs a command the user typed after `!` in their shell, like a `!` line in Claude Code: stdout
@@ -48,17 +151,18 @@ export async function runUserShellCommand({
         }
     }
 
+    const userShell = userShells[currentOperatingSystem];
     const child = spawn(
-        env.SHELL || '/bin/sh',
-        [
-            '-c',
+        ...userShell.spawnArgs({
             command,
-        ],
+            env,
+        }),
         {
             cwd,
             env,
             /** Its own process group, so a timeout also kills what the command started. */
-            detached: true,
+            detached: userShell.isDetached,
+            windowsHide: true,
             stdio: [
                 'ignore',
                 'pipe',
@@ -91,16 +195,7 @@ export async function runUserShellCommand({
     });
     const timer = setTimeout(
         () => {
-            if (child.pid) {
-                wrapInTry(
-                    () => {
-                        process.kill(-assertWrap.isDefined(child.pid), 'SIGKILL');
-                    },
-                    {
-                        fallbackValue: undefined,
-                    },
-                );
-            }
+            userShell.kill(child);
             /**
              * A process that left the group can still hold the pipes open, so `close` may never
              * come.

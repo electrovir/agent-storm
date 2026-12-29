@@ -3,7 +3,7 @@ import {hasErrorCode, isPathInside} from 'agent-storm-util';
 import {type FastifyInstance} from 'fastify';
 import {createHmac, randomBytes} from 'node:crypto';
 import {realpath, stat} from 'node:fs/promises';
-import {basename, dirname, join, relative} from 'node:path';
+import {basename, dirname, join, relative, sep} from 'node:path';
 
 /** The URL path every sandboxed folder is served beneath. */
 export const sandboxedFilesPath = '/sandboxed-files/';
@@ -27,8 +27,9 @@ export async function serveSandboxedPage(path: string) {
 }
 
 /**
- * The path, relative to `folder`, of the file `path` leads to, after symlinks. Undefined when that
- * isn't a file in `folder` or beneath it. `folder` must already be a real path.
+ * The path, relative to `folder` and separated with `/`, of the file `path` leads to, after
+ * symlinks. Undefined when that isn't a file in `folder` or beneath it. `folder` must already be a
+ * real path.
  */
 export async function resolveSandboxedFile({
     folder,
@@ -43,7 +44,8 @@ export async function resolveSandboxedFile({
             folder,
             path: realFilePath,
         }) && (await stat(realFilePath)).isFile()
-            ? relative(folder, realFilePath)
+            ? /** `sendFile` forbids a relative path with Windows' `\` separators. */
+              relative(folder, realFilePath).split(sep).join('/')
             : undefined;
     } catch (error) {
         if (hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR')) {

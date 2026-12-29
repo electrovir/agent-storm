@@ -1,4 +1,5 @@
 import {assert, waitUntil} from '@augment-vir/assert';
+import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {describe, it} from '@augment-vir/test';
 import {chmod, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -6,6 +7,18 @@ import {join} from 'node:path';
 import {parseFolderEnv, readFolderEnv} from './folder-env.js';
 
 const marker = '\0agent-storm-folder-env\0';
+
+/**
+ * Windows has no login shell to read a folder's environment from, so `readFolderEnv` never reads
+ * one there.
+ */
+const itWithLoginShell = (
+    {
+        [OperatingSystem.Mac]: it,
+        [OperatingSystem.Linux]: it,
+        [OperatingSystem.Windows]: it.skip,
+    } satisfies Record<OperatingSystem, typeof it.skip>
+)[currentOperatingSystem];
 
 describe(parseFolderEnv.name, () => {
     it('ignores output before the marker and keeps "=" inside values', () => {
@@ -42,7 +55,7 @@ describe(parseFolderEnv.name, () => {
 });
 
 describe(readFolderEnv.name, () => {
-    it('answers from the last read while it reads again', async () => {
+    itWithLoginShell('answers from the last read while it reads again', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'folder-env-test-'));
         const shellPath = join(dir, 'shell.sh');
         /** Stands in for the login shell, counting how many times it was started. */
@@ -89,7 +102,11 @@ describe(readFolderEnv.name, () => {
                 ],
             );
         } finally {
-            process.env.SHELL = originalShell;
+            if (originalShell == undefined) {
+                delete process.env.SHELL;
+            } else {
+                process.env.SHELL = originalShell;
+            }
             await rm(dir, {
                 recursive: true,
                 force: true,

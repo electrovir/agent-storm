@@ -45,10 +45,11 @@ function createUnixPaneShell(): PaneShell {
         },
         /**
          * Node-pty's `process` names the pty's foreground process, which is the shell itself only
-         * while it sits at its prompt.
+         * while it sits at its prompt. Linux gives its full `argv[0]`, such as `/bin/bash`, and
+         * macOS its bare name.
          */
         isRunningCommand(pty) {
-            return pty.process !== basename(path);
+            return basename(pty.process) !== basename(path);
         },
     };
 }

@@ -3,7 +3,7 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {basename, join} from 'node:path';
+import {basename, join, resolve} from 'node:path';
 import {readViewerFile, resolveViewerPath} from './viewer-file.js';
 
 const testHost = {
@@ -41,10 +41,11 @@ describe(resolveViewerPath.name, () => {
                     path: '  notes.md ',
                 }),
             ],
+            /** An absolute path on this OS: Windows puts the current drive on a `/` path. */
             [
-                '/repos/app/out/page.html',
-                '/tmp/page.html',
-                '/repos/app/notes.md',
+                resolve('/repos/app/out/page.html'),
+                resolve('/tmp/page.html'),
+                resolve('/repos/app/notes.md'),
             ],
         );
     });

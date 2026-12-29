@@ -1,9 +1,22 @@
 import {assert} from '@augment-vir/assert';
+import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {describe, it} from '@augment-vir/test';
 import {mkdir, mkdtemp, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {agentStormUpdateConfig} from './update-config.js';
+
+/**
+ * Windows files have no execute bits, and node-pty only uses its spawn helper on macOS and Linux;
+ * the `stat` still proves the helper was installed.
+ */
+const expectedExecuteBits = (
+    {
+        [OperatingSystem.Mac]: 0o111,
+        [OperatingSystem.Linux]: 0o111,
+        [OperatingSystem.Windows]: 0,
+    } satisfies Record<OperatingSystem, number>
+)[currentOperatingSystem];
 
 describe('agentStormUpdateConfig.afterUnpack', () => {
     it('installs production dependencies and makes node-pty spawn helpers executable', async () => {
@@ -77,7 +90,7 @@ describe('agentStormUpdateConfig.afterUnpack', () => {
                         ),
                     )
                 ).mode & 0o111,
-                0o111,
+                expectedExecuteBits,
             );
         } finally {
             await rm(releaseDir, {

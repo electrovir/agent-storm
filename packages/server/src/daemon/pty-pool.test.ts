@@ -17,6 +17,12 @@ import {
     writeToPane,
 } from './pty-pool.js';
 
+/**
+ * What a terminal sends for Enter. PowerShell on Windows runs a typed line only on `\r`; a Unix pty
+ * turns it into the `\n` its shell reads.
+ */
+const enterKey = '\r';
+
 type PaneTestCommands = {
     printLine: (text: string) => string;
     waitForever: string;
@@ -66,6 +72,31 @@ const itWithForegroundProcess = (
 )[currentOperatingSystem];
 
 /**
+ * ConPTY, which node-pty runs Windows panes on, answers terminal queries itself and redraws the
+ * output, so a query a command prints never reaches the pane's output there.
+ */
+const itWithPassedThroughQueries = (
+    {
+        [OperatingSystem.Mac]: it,
+        [OperatingSystem.Linux]: it,
+        [OperatingSystem.Windows]: it.skip,
+    } satisfies Record<OperatingSystem, typeof it.skip>
+)[currentOperatingSystem];
+
+/**
+ * Removes a test's pane folder. Killing a pane doesn't wait for its shell to exit, and Windows
+ * refuses to delete a folder a running shell is in (`EBUSY`), so the removal retries a while.
+ */
+async function removePaneFolder(folder: string) {
+    await rm(folder, {
+        recursive: true,
+        force: true,
+        maxRetries: 20,
+        retryDelay: 250,
+    });
+}
+
+/**
  * Each pane starts the user's interactive login shell, which can take seconds while the other
  * packages' tests load every core.
  */
@@ -80,9 +111,25 @@ function persistentCommand(label: string): string {
     ].join('; ');
 }
 
-/** The typed command is echoed back, so only a line made of the label alone is the command's output. */
+/**
+ * Terminal escape sequences: OSC (`ESC ]` up to BEL or `ESC \`) and CSI (`ESC [` up to its final
+ * byte).
+ */
+// eslint-disable-next-line no-control-regex, sonarjs/no-control-regex
+const escapeSequencePattern = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g;
+
+/**
+ * The typed command is echoed back, so only a line made of the label alone is the command's output.
+ * A login shell can print escape sequences and carriage returns right before that output, as
+ * systemd 258+'s `/etc/profile.d/80-systemd-osc-context.sh` does, so those are dropped and a
+ * carriage return starts a line.
+ */
 function hasOutputLine(output: ReadonlyArray<string>, label: string): boolean {
-    return output.join('').split(/\r?\n/).includes(label);
+    return output
+        .join('')
+        .replaceAll(escapeSequencePattern, '')
+        .split(/[\r\n]+/)
+        .includes(label);
 }
 
 describe(restartPane.name, () => {
@@ -104,7 +151,7 @@ describe(restartPane.name, () => {
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
-                data: `${persistentCommand('before-restart')}\n`,
+                data: `${persistentCommand('before-restart')}${enterKey}`,
             });
 
             try {
@@ -123,7 +170,7 @@ describe(restartPane.name, () => {
                 writeToPane({
                     folder,
                     kind: PaneKind.Shell,
-                    data: `${persistentCommand('after-restart')}\n`,
+                    data: `${persistentCommand('after-restart')}${enterKey}`,
                 });
 
                 await waitUntil(() => hasOutputLine(output, 'after-restart'), {
@@ -144,10 +191,7 @@ describe(restartPane.name, () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 
@@ -169,7 +213,7 @@ describe(restartPane.name, () => {
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
-                data: `${paneTestCommands.printLine('before-exit')}; exit 0\n`,
+                data: `${paneTestCommands.printLine('before-exit')}; exit 0${enterKey}`,
             });
 
             try {
@@ -194,7 +238,7 @@ describe(restartPane.name, () => {
                 writeToPane({
                     folder,
                     kind: PaneKind.Shell,
-                    data: `${persistentCommand('after-exit-restart')}\n`,
+                    data: `${persistentCommand('after-exit-restart')}${enterKey}`,
                 });
 
                 await waitUntil(() => hasOutputLine(output, 'after-exit-restart'), {
@@ -210,10 +254,7 @@ describe(restartPane.name, () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 });
@@ -247,13 +288,13 @@ describe('pane sessions', () => {
                 folder,
                 kind: PaneKind.Shell,
                 sessionId: 'session-one',
-                data: `${persistentCommand('from-session-one')}\n`,
+                data: `${persistentCommand('from-session-one')}${enterKey}`,
             });
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
                 sessionId: 'session-two',
-                data: `${persistentCommand('from-session-two')}\n`,
+                data: `${persistentCommand('from-session-two')}${enterKey}`,
             });
 
             try {
@@ -277,10 +318,12 @@ describe('pane sessions', () => {
                 /**
                  * The point of the test: each session's output must stay in its own pty. A
                  * regression that collapses the session segment out of the pane key shows up here
-                 * as both buffers containing both labels.
+                 * as both buffers containing both labels. Only output lines count: on the typed
+                 * line, PowerShell's PSReadLine can draw the rest of the other session's command
+                 * from the shared history as a prediction.
                  */
-                assert.isFalse(firstOutput.join('').includes('from-session-two'));
-                assert.isFalse(secondOutput.join('').includes('from-session-one'));
+                assert.isFalse(hasOutputLine(firstOutput, 'from-session-two'));
+                assert.isFalse(hasOutputLine(secondOutput, 'from-session-one'));
             } finally {
                 first.detach();
                 second.detach();
@@ -289,10 +332,7 @@ describe('pane sessions', () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 
@@ -353,10 +393,7 @@ describe('pane sessions', () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 
@@ -405,10 +442,7 @@ describe('pane sessions', () => {
                 });
             }
         } finally {
-            await rm(parent, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(parent);
         }
     });
 });
@@ -434,7 +468,7 @@ describe(attachPane.name, () => {
                     String.raw`printf '04l\033[?1049h'`,
                     'seq 1 50',
                     paneTestCommands.printLine('modes-done'),
-                    `${paneTestCommands.waitForever}\n`,
+                    `${paneTestCommands.waitForever}${enterKey}`,
                 ].join('; '),
             });
             try {
@@ -466,65 +500,66 @@ describe(attachPane.name, () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 
-    it('drops device attributes and mode queries from the replayed scrollback', async () => {
-        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pty-pool-'));
-        try {
-            const output: string[] = [];
-            const first = attachPane({
-                folder,
-                kind: PaneKind.Shell,
-                onData(data) {
-                    output.push(data);
-                },
-                onExit() {},
-            });
-            writeToPane({
-                folder,
-                kind: PaneKind.Shell,
-                data: `${paneTestCommands.printLine('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end')}\n`,
-            });
+    itWithPassedThroughQueries(
+        'drops device attributes and mode queries from the replayed scrollback',
+        async () => {
+            const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pty-pool-'));
             try {
-                await waitUntil(
-                    () => output.join('').includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end'),
-                    {
-                        interval: {
-                            milliseconds: 20,
-                        },
-                        timeout: paneOutputTimeout,
-                    },
-                );
-                const second = attachPane({
+                const output: string[] = [];
+                const first = attachPane({
                     folder,
                     kind: PaneKind.Shell,
-                    onData() {},
+                    onData(data) {
+                        output.push(data);
+                    },
                     onExit() {},
                 });
-                second.detach();
-
-                assert.isTrue(
-                    output.join('').includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end'),
-                );
-                assert.isTrue(second.scrollback.includes('start end'));
-            } finally {
-                first.detach();
-                killFolderPanes({
+                writeToPane({
                     folder,
+                    kind: PaneKind.Shell,
+                    data: `${paneTestCommands.printLine('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end')}${enterKey}`,
                 });
+                try {
+                    await waitUntil(
+                        () => {
+                            return output
+                                .join('')
+                                .includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end');
+                        },
+                        {
+                            interval: {
+                                milliseconds: 20,
+                            },
+                            timeout: paneOutputTimeout,
+                        },
+                    );
+                    const second = attachPane({
+                        folder,
+                        kind: PaneKind.Shell,
+                        onData() {},
+                        onExit() {},
+                    });
+                    second.detach();
+
+                    assert.isTrue(
+                        output.join('').includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end'),
+                    );
+                    assert.isTrue(second.scrollback.includes('start end'));
+                } finally {
+                    first.detach();
+                    killFolderPanes({
+                        folder,
+                    });
+                }
+            } finally {
+                await removePaneFolder(folder);
             }
-        } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
-        }
-    });
+        },
+    );
 });
 
 describe(livePtyCount.name, () => {
@@ -544,7 +579,7 @@ describe(livePtyCount.name, () => {
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
-                data: `${persistentCommand('counted')}\n`,
+                data: `${persistentCommand('counted')}${enterKey}`,
             });
 
             try {
@@ -563,7 +598,7 @@ describe(livePtyCount.name, () => {
                 writeToPane({
                     folder,
                     kind: PaneKind.Shell,
-                    data: `${persistentCommand('counted-again')}\n`,
+                    data: `${persistentCommand('counted-again')}${enterKey}`,
                 });
                 await waitUntil(() => hasOutputLine(output, 'counted-again'), {
                     interval: {
@@ -583,10 +618,7 @@ describe(livePtyCount.name, () => {
 
             assert.strictEquals(livePtyCount(), before);
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 });
@@ -628,7 +660,7 @@ describe(listAllPaneStatuses.name, () => {
                         folder,
                         kind: PaneKind.Shell,
                         sessionId,
-                        data: `${paneTestCommands.printLine('ready')}\n`,
+                        data: `${paneTestCommands.printLine('ready')}${enterKey}`,
                     });
                 });
                 await waitUntil.isTrue(
@@ -644,7 +676,7 @@ describe(listAllPaneStatuses.name, () => {
                     folder,
                     kind: PaneKind.Shell,
                     sessionId: 'busy',
-                    data: 'sleep 30\n',
+                    data: `sleep 30${enterKey}`,
                 });
                 const expectedStates = [
                     {
@@ -690,10 +722,7 @@ describe(listAllPaneStatuses.name, () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 });

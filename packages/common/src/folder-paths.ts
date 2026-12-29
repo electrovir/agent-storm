@@ -31,12 +31,16 @@ export function findContainingRepoPath({
     findFolderRepoPath: (folder: string) => string | undefined;
 }>): string | undefined {
     const repoPath = findFolderRepoPath(path);
-    const lastSlash = path.lastIndexOf('/');
+    /** Windows paths separate with `\`. */
+    const lastSeparator = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+    const parent = path.slice(0, lastSeparator);
+    /** A root keeps its separator: `/`, or a Windows drive's `C:\`. */
+    const parentPath = /^(?:[A-Za-z]:)?$/.test(parent) ? path.slice(0, lastSeparator + 1) : parent;
     /** Recursion is why the return type is annotated. */
-    return repoPath || path === '/' || lastSlash === -1
+    return repoPath || lastSeparator === -1 || parentPath === path
         ? repoPath
         : findContainingRepoPath({
-              path: path.slice(0, lastSlash) || '/',
+              path: parentPath,
               findFolderRepoPath,
           });
 }

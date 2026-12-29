@@ -1,6 +1,7 @@
 import {build} from 'esbuild';
 import {createRequire} from 'node:module';
 import {join, resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
 
 /**
  * Bundles the SQLite worker into `dir` the way the plugin build does, for tests that open a real
@@ -33,8 +34,9 @@ export async function bundleSqliteWorker(dir: string) {
                             filter: /^better-sqlite3$/,
                         },
                         () => {
+                            /** A URL, since ESM reads a Windows path's drive letter as a scheme. */
                             return {
-                                path: betterSqlitePath,
+                                path: pathToFileURL(betterSqlitePath).href,
                                 external: true,
                             };
                         },

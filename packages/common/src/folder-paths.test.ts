@@ -64,6 +64,28 @@ describe(findContainingRepoPath.name, () => {
             ],
         );
     });
+    it('walks up a Windows path to its drive root', () => {
+        function findWindows(path: string) {
+            return findContainingRepoPath({
+                path,
+                findFolderRepoPath(folder) {
+                    return folder === 'C:\\repo' ? folder : undefined;
+                },
+            });
+        }
+        assert.deepEquals(
+            [
+                findWindows('C:\\repo\\src\\a.ts'),
+                findWindows('C:\\other\\a.ts'),
+                findWindows('C:\\'),
+            ],
+            [
+                'C:\\repo',
+                undefined,
+                undefined,
+            ],
+        );
+    });
     it('finds nothing when no folder above the path is known', () => {
         assert.deepEquals(
             [
