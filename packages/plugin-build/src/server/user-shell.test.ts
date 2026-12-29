@@ -1,14 +1,21 @@
 import {assert} from '@augment-vir/assert';
 import {shellQuote} from '@augment-vir/common';
+import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {describe, it} from '@augment-vir/test';
+import {EOL} from 'node:os';
 import {ThreadItemStatus} from '../build-api.js';
 import {addShellCommandContext, runUserShellCommand} from './user-shell.js';
+
+/** Windows runs commands in PowerShell, so each test's command is written for its shell. */
+const isPowerShell = currentOperatingSystem === OperatingSystem.Windows;
 
 describe(runUserShellCommand.name, () => {
     it('streams interleaved output and reports a failing exit code', async () => {
         const deltas: string[] = [];
         const result = await runUserShellCommand({
-            command: 'echo out; sleep 0.1; echo err 1>&2; exit 3',
+            command: isPowerShell
+                ? "[Console]::Out.WriteLine('out'); Start-Sleep -Milliseconds 100; [Console]::Error.WriteLine('err'); exit 3"
+                : 'echo out; sleep 0.1; echo err 1>&2; exit 3',
             cwd: process.cwd(),
             env: process.env,
             timeout: {
@@ -20,18 +27,21 @@ describe(runUserShellCommand.name, () => {
         });
         assert.deepEquals(result, {
             isSuccess: false,
-            output: 'out\nerr\n\nExit code 3.',
+            output: `out${EOL}err\n\nExit code 3.`,
         });
-        assert.strictEquals(deltas.join(''), 'out\nerr\n');
+        assert.strictEquals(deltas.join(''), `out${EOL}err${EOL}`);
     });
 
     it('kills a command that runs past its timeout', async () => {
         const result = await runUserShellCommand({
-            command: 'echo started; sleep 30',
+            command: isPowerShell
+                ? "[Console]::Out.WriteLine('started'); Start-Sleep -Seconds 30"
+                : 'echo started; sleep 30',
             cwd: process.cwd(),
             env: process.env,
+            /** PowerShell can take seconds to start. */
             timeout: {
-                milliseconds: 500,
+                milliseconds: isPowerShell ? 10_000 : 500,
             },
             onOutput() {},
         });
@@ -45,9 +55,11 @@ describe(runUserShellCommand.name, () => {
         const prefix = 'a'.repeat(29_999);
         const deltas: string[] = [];
         const result = await runUserShellCommand({
-            command: `${shellQuote(process.execPath)} -e ${shellQuote(
-                `process.stdout.write('a'.repeat(${prefix.length}) + '😀end')`,
-            )}`,
+            command: isPowerShell
+                ? `[Console]::Out.Write(('a' * ${prefix.length}) + [char]::ConvertFromUtf32(0x1F600) + 'end')`
+                : `${shellQuote(process.execPath)} -e ${shellQuote(
+                      `process.stdout.write('a'.repeat(${prefix.length}) + '😀end')`,
+                  )}`,
             cwd: process.cwd(),
             env: process.env,
             timeout: {
