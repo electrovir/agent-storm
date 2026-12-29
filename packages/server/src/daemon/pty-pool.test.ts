@@ -72,6 +72,31 @@ const itWithForegroundProcess = (
 )[currentOperatingSystem];
 
 /**
+ * ConPTY, which node-pty runs Windows panes on, answers terminal queries itself and redraws the
+ * output, so a query a command prints never reaches the pane's output there.
+ */
+const itWithPassedThroughQueries = (
+    {
+        [OperatingSystem.Mac]: it,
+        [OperatingSystem.Linux]: it,
+        [OperatingSystem.Windows]: it.skip,
+    } satisfies Record<OperatingSystem, typeof it.skip>
+)[currentOperatingSystem];
+
+/**
+ * Removes a test's pane folder. Killing a pane doesn't wait for its shell to exit, and Windows
+ * refuses to delete a folder a running shell is in (`EBUSY`), so the removal retries a while.
+ */
+async function removePaneFolder(folder: string) {
+    await rm(folder, {
+        recursive: true,
+        force: true,
+        maxRetries: 20,
+        retryDelay: 250,
+    });
+}
+
+/**
  * Each pane starts the user's interactive login shell, which can take seconds while the other
  * packages' tests load every core.
  */
@@ -166,10 +191,7 @@ describe(restartPane.name, () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 
@@ -232,10 +254,7 @@ describe(restartPane.name, () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 });
@@ -311,10 +330,7 @@ describe('pane sessions', () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 
@@ -375,10 +391,7 @@ describe('pane sessions', () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 
@@ -427,10 +440,7 @@ describe('pane sessions', () => {
                 });
             }
         } finally {
-            await rm(parent, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(parent);
         }
     });
 });
@@ -488,65 +498,66 @@ describe(attachPane.name, () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 
-    it('drops device attributes and mode queries from the replayed scrollback', async () => {
-        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pty-pool-'));
-        try {
-            const output: string[] = [];
-            const first = attachPane({
-                folder,
-                kind: PaneKind.Shell,
-                onData(data) {
-                    output.push(data);
-                },
-                onExit() {},
-            });
-            writeToPane({
-                folder,
-                kind: PaneKind.Shell,
-                data: `${paneTestCommands.printLine('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end')}${enterKey}`,
-            });
+    itWithPassedThroughQueries(
+        'drops device attributes and mode queries from the replayed scrollback',
+        async () => {
+            const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pty-pool-'));
             try {
-                await waitUntil(
-                    () => output.join('').includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end'),
-                    {
-                        interval: {
-                            milliseconds: 20,
-                        },
-                        timeout: paneOutputTimeout,
-                    },
-                );
-                const second = attachPane({
+                const output: string[] = [];
+                const first = attachPane({
                     folder,
                     kind: PaneKind.Shell,
-                    onData() {},
+                    onData(data) {
+                        output.push(data);
+                    },
                     onExit() {},
                 });
-                second.detach();
-
-                assert.isTrue(
-                    output.join('').includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end'),
-                );
-                assert.isTrue(second.scrollback.includes('start end'));
-            } finally {
-                first.detach();
-                killFolderPanes({
+                writeToPane({
                     folder,
+                    kind: PaneKind.Shell,
+                    data: `${paneTestCommands.printLine('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end')}${enterKey}`,
                 });
+                try {
+                    await waitUntil(
+                        () => {
+                            return output
+                                .join('')
+                                .includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end');
+                        },
+                        {
+                            interval: {
+                                milliseconds: 20,
+                            },
+                            timeout: paneOutputTimeout,
+                        },
+                    );
+                    const second = attachPane({
+                        folder,
+                        kind: PaneKind.Shell,
+                        onData() {},
+                        onExit() {},
+                    });
+                    second.detach();
+
+                    assert.isTrue(
+                        output.join('').includes('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end'),
+                    );
+                    assert.isTrue(second.scrollback.includes('start end'));
+                } finally {
+                    first.detach();
+                    killFolderPanes({
+                        folder,
+                    });
+                }
+            } finally {
+                await removePaneFolder(folder);
             }
-        } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
-        }
-    });
+        },
+    );
 });
 
 describe(livePtyCount.name, () => {
@@ -605,10 +616,7 @@ describe(livePtyCount.name, () => {
 
             assert.strictEquals(livePtyCount(), before);
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 });
@@ -712,10 +720,7 @@ describe(listAllPaneStatuses.name, () => {
                 });
             }
         } finally {
-            await rm(folder, {
-                recursive: true,
-                force: true,
-            });
+            await removePaneFolder(folder);
         }
     });
 });
