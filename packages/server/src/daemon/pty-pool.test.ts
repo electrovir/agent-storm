@@ -2,13 +2,14 @@ import {PaneKind} from '@agent-storm/common';
 import {assert, waitUntil} from '@augment-vir/assert';
 import {wait} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
-import {describe, it} from '@augment-vir/test';
+import {describe, it, itCases} from '@augment-vir/test';
 import {type AnyDuration} from 'date-vir';
 import {mkdir, mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {
     attachPane,
+    isShellProcessName,
     killFolderPanes,
     killPaneSession,
     listAllPaneStatuses,
@@ -84,6 +85,59 @@ function persistentCommand(label: string): string {
 function hasOutputLine(output: ReadonlyArray<string>, label: string): boolean {
     return output.join('').split(/\r?\n/).includes(label);
 }
+
+describe(isShellProcessName.name, () => {
+    itCases(isShellProcessName, [
+        {
+            it: 'matches a full path, as Linux reports it',
+            input: {
+                processName: '/bin/bash',
+                shellPath: '/bin/bash',
+            },
+            expect: true,
+        },
+        {
+            it: 'matches a bare name, as macOS reports it',
+            input: {
+                processName: 'bash',
+                shellPath: '/bin/bash',
+            },
+            expect: true,
+        },
+        {
+            it: 'matches a login shell name',
+            input: {
+                processName: '-bash',
+                shellPath: '/bin/bash',
+            },
+            expect: true,
+        },
+        {
+            it: 'rejects a different shell',
+            input: {
+                processName: '/usr/bin/zsh',
+                shellPath: '/bin/bash',
+            },
+            expect: false,
+        },
+        {
+            it: 'rejects a command',
+            input: {
+                processName: 'vim',
+                shellPath: '/bin/bash',
+            },
+            expect: false,
+        },
+        {
+            it: 'rejects a process node-pty could not name',
+            input: {
+                processName: undefined,
+                shellPath: '/bin/bash',
+            },
+            expect: false,
+        },
+    ]);
+});
 
 describe(restartPane.name, () => {
     it('keeps existing subscribers attached to the restarted pane', async () => {
