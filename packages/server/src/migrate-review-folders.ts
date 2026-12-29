@@ -227,6 +227,20 @@ async function moveFolder({from, to, stopAt}: Readonly<FolderMove>) {
             recursive: true,
         });
         if ((await stat(join(from, '.git')).catch(() => undefined))?.isFile()) {
+            const {stdout: gitCommonDir} = await runCommand(
+                'git',
+                [
+                    'rev-parse',
+                    '--path-format=absolute',
+                    '--git-common-dir',
+                ],
+                {
+                    cwd: from,
+                    timeout: {
+                        seconds: 30,
+                    },
+                },
+            );
             await runCommand(
                 'git',
                 [
@@ -236,7 +250,8 @@ async function moveFolder({from, to, stopAt}: Readonly<FolderMove>) {
                     to,
                 ],
                 {
-                    cwd: from,
+                    /** Run from outside `from`: Windows can't move a folder a process is working in. */
+                    cwd: gitCommonDir.trim(),
                     timeout: {
                         seconds: 30,
                     },

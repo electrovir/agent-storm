@@ -17,6 +17,12 @@ import {
     writeToPane,
 } from './pty-pool.js';
 
+/**
+ * What a terminal sends for Enter. PowerShell on Windows runs a typed line only on `\r`; a Unix pty
+ * turns it into the `\n` its shell reads.
+ */
+const enterKey = '\r';
+
 type PaneTestCommands = {
     printLine: (text: string) => string;
     waitForever: string;
@@ -120,7 +126,7 @@ describe(restartPane.name, () => {
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
-                data: `${persistentCommand('before-restart')}\n`,
+                data: `${persistentCommand('before-restart')}${enterKey}`,
             });
 
             try {
@@ -139,7 +145,7 @@ describe(restartPane.name, () => {
                 writeToPane({
                     folder,
                     kind: PaneKind.Shell,
-                    data: `${persistentCommand('after-restart')}\n`,
+                    data: `${persistentCommand('after-restart')}${enterKey}`,
                 });
 
                 await waitUntil(() => hasOutputLine(output, 'after-restart'), {
@@ -185,7 +191,7 @@ describe(restartPane.name, () => {
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
-                data: `${paneTestCommands.printLine('before-exit')}; exit 0\n`,
+                data: `${paneTestCommands.printLine('before-exit')}; exit 0${enterKey}`,
             });
 
             try {
@@ -210,7 +216,7 @@ describe(restartPane.name, () => {
                 writeToPane({
                     folder,
                     kind: PaneKind.Shell,
-                    data: `${persistentCommand('after-exit-restart')}\n`,
+                    data: `${persistentCommand('after-exit-restart')}${enterKey}`,
                 });
 
                 await waitUntil(() => hasOutputLine(output, 'after-exit-restart'), {
@@ -263,13 +269,13 @@ describe('pane sessions', () => {
                 folder,
                 kind: PaneKind.Shell,
                 sessionId: 'session-one',
-                data: `${persistentCommand('from-session-one')}\n`,
+                data: `${persistentCommand('from-session-one')}${enterKey}`,
             });
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
                 sessionId: 'session-two',
-                data: `${persistentCommand('from-session-two')}\n`,
+                data: `${persistentCommand('from-session-two')}${enterKey}`,
             });
 
             try {
@@ -450,7 +456,7 @@ describe(attachPane.name, () => {
                     String.raw`printf '04l\033[?1049h'`,
                     'seq 1 50',
                     paneTestCommands.printLine('modes-done'),
-                    `${paneTestCommands.waitForever}\n`,
+                    `${paneTestCommands.waitForever}${enterKey}`,
                 ].join('; '),
             });
             try {
@@ -504,7 +510,7 @@ describe(attachPane.name, () => {
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
-                data: `${paneTestCommands.printLine('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end')}\n`,
+                data: `${paneTestCommands.printLine('start\x1b[c\x1b[>0c\x1b[?2026$p\x1b[4$p end')}${enterKey}`,
             });
             try {
                 await waitUntil(
@@ -560,7 +566,7 @@ describe(livePtyCount.name, () => {
             writeToPane({
                 folder,
                 kind: PaneKind.Shell,
-                data: `${persistentCommand('counted')}\n`,
+                data: `${persistentCommand('counted')}${enterKey}`,
             });
 
             try {
@@ -579,7 +585,7 @@ describe(livePtyCount.name, () => {
                 writeToPane({
                     folder,
                     kind: PaneKind.Shell,
-                    data: `${persistentCommand('counted-again')}\n`,
+                    data: `${persistentCommand('counted-again')}${enterKey}`,
                 });
                 await waitUntil(() => hasOutputLine(output, 'counted-again'), {
                     interval: {
@@ -644,7 +650,7 @@ describe(listAllPaneStatuses.name, () => {
                         folder,
                         kind: PaneKind.Shell,
                         sessionId,
-                        data: `${paneTestCommands.printLine('ready')}\n`,
+                        data: `${paneTestCommands.printLine('ready')}${enterKey}`,
                     });
                 });
                 await waitUntil.isTrue(
@@ -660,7 +666,7 @@ describe(listAllPaneStatuses.name, () => {
                     folder,
                     kind: PaneKind.Shell,
                     sessionId: 'busy',
-                    data: 'sleep 30\n',
+                    data: `sleep 30${enterKey}`,
                 });
                 const expectedStates = [
                     {
