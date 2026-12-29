@@ -1,4 +1,5 @@
 import {assert} from '@augment-vir/assert';
+import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
 import {assertWrapTestContext, describe, it, TestEnv} from '@augment-vir/test';
 import {convertDuration} from 'date-vir';
 import {mkdtemp, rm, stat, writeFile} from 'node:fs/promises';
@@ -7,6 +8,13 @@ import {join} from 'node:path';
 import {AuthMethodKind, AuthScope} from '../build-api.js';
 import {findLoginAuthMethod} from '../util/auth-default-settings.js';
 import {openAuthMethodStore} from './auth-method-store.js';
+
+/** Windows files have no POSIX permission bits: Node reports every writable file as `0o666`. */
+const expectedOwnerOnlyMode = {
+    [OperatingSystem.Mac]: 0o600,
+    [OperatingSystem.Linux]: 0o600,
+    [OperatingSystem.Windows]: 0o666,
+}[currentOperatingSystem];
 
 describe(openAuthMethodStore.name, () => {
     it('keeps secrets out of list and in a file only the owner can read', async () => {
@@ -60,7 +68,10 @@ describe(openAuthMethodStore.name, () => {
                     isLoginRefused: undefined,
                 },
             ]);
-            assert.strictEquals((await stat(join(dir, 'auth-methods.json'))).mode & 0o777, 0o600);
+            assert.strictEquals(
+                (await stat(join(dir, 'auth-methods.json'))).mode & 0o777,
+                expectedOwnerOnlyMode,
+            );
         } finally {
             await rm(dir, {
                 recursive: true,

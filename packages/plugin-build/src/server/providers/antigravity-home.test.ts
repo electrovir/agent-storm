@@ -36,8 +36,20 @@ describe(prepareAntigravityHome.name, () => {
         }) => Promise<void>,
     ) {
         await withTempDir(async (dir) => {
-            const originalHome = process.env.HOME;
-            process.env.HOME = join(dir, 'user-home');
+            /** `homedir()` reads `HOME`, or `USERPROFILE` on Windows. */
+            const homeEnvNames = [
+                'HOME',
+                'USERPROFILE',
+            ] as const;
+            const originalEnv = homeEnvNames.map((name) => {
+                return [
+                    name,
+                    process.env[name],
+                ] as const;
+            });
+            homeEnvNames.forEach((name) => {
+                process.env[name] = join(dir, 'user-home');
+            });
             try {
                 const login = {
                     kind: AntigravityLoginKind.Plan,
@@ -52,11 +64,18 @@ describe(prepareAntigravityHome.name, () => {
                     },
                 });
             } finally {
-                if (originalHome == undefined) {
-                    delete process.env.HOME;
-                } else {
-                    process.env.HOME = originalHome;
-                }
+                originalEnv.forEach(
+                    ([
+                        name,
+                        value,
+                    ]) => {
+                        if (value == undefined) {
+                            delete process.env[name];
+                        } else {
+                            process.env[name] = value;
+                        }
+                    },
+                );
             }
         });
     }

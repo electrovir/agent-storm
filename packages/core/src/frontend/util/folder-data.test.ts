@@ -7,7 +7,7 @@ import {
     settingsShape,
     updateCheckEndpoint,
 } from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {assert, waitUntil} from '@augment-vir/assert';
 import {DeferredPromise, HttpStatus, wait, type MaybePromise} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {HttpMethod} from '@rest-vir/api';
@@ -514,10 +514,18 @@ describe(createFolderData.name, () => {
                     currentVersion: 'current',
                 }),
             );
-            await wait({
-                milliseconds: 1,
-            });
-            assert.strictEquals(folderData.value.live?.updateStatus?.currentVersion, 'current');
+            await waitUntil.strictEquals(
+                'current',
+                () => folderData.value.live?.updateStatus?.currentVersion,
+                {
+                    interval: {
+                        milliseconds: 1,
+                    },
+                    timeout: {
+                        seconds: 10,
+                    },
+                },
+            );
 
             replies.initial.resolve(
                 Response.json({
@@ -534,7 +542,7 @@ describe(createFolderData.name, () => {
             await wait({
                 milliseconds: 1,
             });
-            assert.strictEquals(folderData.value.live.updateStatus.currentVersion, 'current');
+            assert.strictEquals(folderData.value.live?.updateStatus?.currentVersion, 'current');
         } finally {
             folderData.destroy();
             Date.now = originalNow;
