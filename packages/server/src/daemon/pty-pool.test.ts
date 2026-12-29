@@ -318,10 +318,12 @@ describe('pane sessions', () => {
                 /**
                  * The point of the test: each session's output must stay in its own pty. A
                  * regression that collapses the session segment out of the pane key shows up here
-                 * as both buffers containing both labels.
+                 * as both buffers containing both labels. Only output lines count: on the typed
+                 * line, PowerShell's PSReadLine can draw the rest of the other session's command
+                 * from the shared history as a prediction.
                  */
-                assert.isFalse(firstOutput.join('').includes('from-session-two'));
-                assert.isFalse(secondOutput.join('').includes('from-session-one'));
+                assert.isFalse(hasOutputLine(firstOutput, 'from-session-two'));
+                assert.isFalse(hasOutputLine(secondOutput, 'from-session-one'));
             } finally {
                 first.detach();
                 second.detach();
