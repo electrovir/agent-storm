@@ -32,6 +32,21 @@ type PaneShell = {
     isRunningCommand: (pty: Readonly<IPty>) => boolean;
 };
 
+/**
+ * Whether node-pty's foreground process name is the shell at `shellPath`. Linux reports argv[0] as
+ * given (`/bin/bash`), macOS the bare name (`bash`), and login shells can show `-bash`. On macOS
+ * node-pty returns `undefined`, despite its typings, when the foreground process is already gone.
+ */
+export function isShellProcessName({
+    processName,
+    shellPath,
+}: Readonly<{
+    processName: string | undefined;
+    shellPath: string;
+}>): boolean {
+    return !!processName && basename(processName).replace(/^-/, '') === basename(shellPath);
+}
+
 function createUnixPaneShell(): PaneShell {
     const path = process.env.SHELL || '/bin/bash';
     return {
@@ -48,7 +63,10 @@ function createUnixPaneShell(): PaneShell {
          * while it sits at its prompt.
          */
         isRunningCommand(pty) {
-            return pty.process !== basename(path);
+            return !isShellProcessName({
+                processName: pty.process,
+                shellPath: path,
+            });
         },
     };
 }
