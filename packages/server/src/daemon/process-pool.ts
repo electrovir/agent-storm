@@ -60,17 +60,17 @@ const rpcLineShape = defineShape({
     id: unknownShape(),
 });
 
-/** Parses a JSON-RPC line into its id and whether it carries a method, or nothing when it isn't one. */
-function readRpcLine(line: string): {idKey: string; hasMethod: boolean} | undefined {
+function readRpcIdKey({line, hasMethod}: Readonly<{line: string; hasMethod: boolean}>) {
     try {
         const parsed: unknown = JSON.parse(line);
-        if (!checkValidShape(parsed, rpcLineShape) || parsed.id == undefined) {
+        if (
+            !checkValidShape(parsed, rpcLineShape) ||
+            parsed.id == undefined ||
+            'method' in parsed !== hasMethod
+        ) {
             return undefined;
         }
-        return {
-            idKey: JSON.stringify(parsed.id),
-            hasMethod: 'method' in parsed,
-        };
+        return JSON.stringify(parsed.id);
     } catch {
         return undefined;
     }
@@ -129,9 +129,12 @@ function handleStdout(processId: string, entry: HostedProcess, chunk: Buffer): v
     });
     entry.partialStdoutLine = partial;
     lines.forEach((line) => {
-        const rpcLine = readRpcLine(line);
-        if (rpcLine?.hasMethod) {
-            entry.openRequests.set(rpcLine.idKey, {
+        const requestIdKey = readRpcIdKey({
+            line,
+            hasMethod: true,
+        });
+        if (requestIdKey != undefined) {
+            entry.openRequests.set(requestIdKey, {
                 line,
                 isDelivered: !!entry.client,
             });
@@ -278,12 +281,18 @@ export function attachHostedProcess({
                 data: entry.stdinDecoder.write(data),
             });
             entry.partialStdinLine = partial;
-            lines.forEach((line) => {
-                const rpcLine = readRpcLine(line);
-                if (rpcLine && !rpcLine.hasMethod) {
-                    entry.openRequests.delete(rpcLine.idKey);
+            for (const line of lines) {
+                if (!entry.openRequests.size) {
+                    break;
                 }
-            });
+                const responseIdKey = readRpcIdKey({
+                    line,
+                    hasMethod: false,
+                });
+                if (responseIdKey != undefined) {
+                    entry.openRequests.delete(responseIdKey);
+                }
+            }
         },
         detach() {
             if (entry.client !== client) {

@@ -53,6 +53,33 @@ if (daemonSocket.isFile && existsSync(daemonSocket.path)) {
     }
 }
 
+/** Node can reject writes after the peer ends the stream, before the socket emits `close`. */
+function detachOnSocketDisconnect({
+    socket,
+    detach,
+    operation,
+}: Readonly<{
+    socket: Socket;
+    detach: () => void;
+    operation: string;
+}>) {
+    function cleanup() {
+        socket.off('end', cleanup);
+        socket.off('close', cleanup);
+        socket.off('error', handleError);
+        detach();
+    }
+
+    function handleError(error: Error) {
+        log(`socket error on ${operation}: ${error.message}`);
+        cleanup();
+    }
+
+    socket.on('end', cleanup);
+    socket.on('close', cleanup);
+    socket.on('error', handleError);
+}
+
 function handleAttach({
     socket,
     decoder,
@@ -81,6 +108,11 @@ function handleAttach({
         onData,
         onExit,
     });
+    detachOnSocketDisconnect({
+        socket,
+        detach,
+        operation: 'attach',
+    });
     const response: AttachResponse = {
         ok: true,
         isNew,
@@ -108,14 +140,6 @@ function handleAttach({
                 setSize(parsed.cols, parsed.rows);
             }
         });
-    });
-    function cleanup() {
-        detach();
-    }
-    socket.on('close', cleanup);
-    socket.on('error', (error) => {
-        log(`socket error on attach: ${error.message}`);
-        cleanup();
     });
 }
 
@@ -166,6 +190,11 @@ function handleProcessAttach({
         });
         return;
     }
+    detachOnSocketDisconnect({
+        socket,
+        detach: attached.detach.bind(attached),
+        operation: 'process attach',
+    });
     const response: ProcessAttachResponse = {
         ok: true,
         isNew: attached.isNew,
@@ -179,11 +208,6 @@ function handleProcessAttach({
                 attached.write(frame.payload);
             }
         });
-    });
-    socket.on('close', () => attached.detach());
-    socket.on('error', (error) => {
-        log(`socket error on process attach: ${error.message}`);
-        attached.detach();
     });
 }
 

@@ -1,12 +1,12 @@
 import {assert} from '@augment-vir/assert';
 import {wrapPromiseInTimeout} from '@augment-vir/common';
 import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
-import {describe, it} from '@augment-vir/test';
+import {assertWrapTestContext, describe, it, TestEnv} from '@augment-vir/test';
 import {mkdtemp, rm} from 'node:fs/promises';
-import {createConnection, createServer, type Socket} from 'node:net';
+import {createConnection, createServer, Socket} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {requestDaemonReply} from './daemon-client.js';
+import {listHostedProcessIds, requestDaemonReply} from './daemon-client.js';
 import {DaemonAction, encodeControlFrame, type StatusResponse} from './protocol.js';
 
 /**
@@ -49,6 +49,39 @@ async function withFakeDaemon(
         });
     }
 }
+
+describe(listHostedProcessIds.name, () => {
+    it('times out and destroys a socket that never connects', async (context) => {
+        const {mock} = assertWrapTestContext(context, TestEnv.Node);
+        mock.timers.enable({
+            apis: [
+                'setTimeout',
+            ],
+        });
+        const connect = mock.method(Socket.prototype, 'connect', function (this: Socket) {
+            return this;
+        });
+        const rejection = assert.throws(listHostedProcessIds(), {
+            matchMessage: 'Timed out connecting to the PTY daemon',
+        });
+
+        mock.timers.runAll();
+
+        await rejection;
+        assert.isTrue(connect.mock.calls[0]?.result?.destroyed);
+    });
+
+    it('rejects if the socket closes before connecting', async (context) => {
+        const {mock} = assertWrapTestContext(context, TestEnv.Node);
+        mock.method(Socket.prototype, 'connect', function (this: Socket) {
+            return this.destroy();
+        });
+
+        await assert.throws(listHostedProcessIds(), {
+            matchMessage: 'PTY daemon closed the socket before connecting.',
+        });
+    });
+});
 
 describe(requestDaemonReply.name, () => {
     it('resolves with the first control frame', async () => {

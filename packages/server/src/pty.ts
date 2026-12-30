@@ -17,6 +17,8 @@ const panesByStatus = mapEnumToObject(PaneStatus, (status) => {
     } satisfies FolderInfo['panes']);
 });
 
+export const emptyPaneStatuses = panesByStatus[PaneStatus.None];
+
 /**
  * Precedence used to collapse a folder+kind's sessions into the single status the sidebar renders.
  * A folder with any busy session reads as busy; failing that, a stalled one reads as stalled, and
@@ -44,12 +46,14 @@ export function collectPaneStatuses(entries: ReadonlyArray<Readonly<StatusEntry>
     const sessionStatuses: Record<StatusEntry['folder'], PaneSessionStatus[]> = {};
     const livePaneFolders = new Set<StatusEntry['folder']>();
     entries.forEach(({folder, kind, status, sessionId}) => {
-        const panes = paneStatusesByFolder.get(folder) || panesByStatus[PaneStatus.None];
-        const previousStatus = panes[kind];
-        if (statusPriority[status] < statusPriority[previousStatus]) {
-            paneStatusesByFolder.set(folder, panesByStatus[status]);
-            if (isPaneStatusLive[status] && !isPaneStatusLive[previousStatus]) {
-                livePaneFolders.add(folder);
+        if (status !== PaneStatus.None) {
+            const panes = paneStatusesByFolder.get(folder) || emptyPaneStatuses;
+            const previousStatus = panes[kind];
+            if (statusPriority[status] < statusPriority[previousStatus]) {
+                paneStatusesByFolder.set(folder, panesByStatus[status]);
+                if (isPaneStatusLive[status] && !isPaneStatusLive[previousStatus]) {
+                    livePaneFolders.add(folder);
+                }
             }
         }
         /** Version-1 daemons report pane status without a session id. */
@@ -80,7 +84,7 @@ export function collectPaneStatuses(entries: ReadonlyArray<Readonly<StatusEntry>
 
 const cacheState: {
     snapshot: ReturnType<typeof collectPaneStatuses>;
-    lastFetchAt: number;
+    lastFetchAt: number | undefined;
     /** Shared by every caller while the daemon answers, so they don't each ask it. */
     inFlightRefresh:
         | {
@@ -92,7 +96,7 @@ const cacheState: {
     generation: number;
 } = {
     snapshot: collectPaneStatuses([]),
-    lastFetchAt: 0,
+    lastFetchAt: undefined,
     inFlightRefresh: undefined,
     generation: 0,
 };
@@ -105,7 +109,7 @@ async function refreshStatuses(): Promise<void> {
         return refreshStatuses();
     }
     cacheState.snapshot = collectPaneStatuses(entries);
-    cacheState.lastFetchAt = Date.now();
+    cacheState.lastFetchAt = performance.now();
 }
 
 function startRefresh() {
@@ -121,7 +125,7 @@ function startRefresh() {
 async function waitForPaneStatusSnapshot(refresh: Promise<void>) {
     /** The cache can be invalidated after a refresh fills it and before this read resumes. */
     await refresh;
-    while (!cacheState.lastFetchAt) {
+    while (cacheState.lastFetchAt == undefined) {
         await startRefresh().result;
     }
 }
@@ -132,14 +136,14 @@ async function waitForPaneStatusSnapshot(refresh: Promise<void>) {
  * to answer while it streams every pane's output, and every sidebar poll would wait on it.
  */
 function ensureFresh() {
-    if (!cacheState.lastFetchAt) {
+    if (cacheState.lastFetchAt == undefined) {
         const refresh = startRefresh();
         refresh.snapshotReady ||= waitForPaneStatusSnapshot(refresh.result);
         return refresh.snapshotReady;
     }
     if (
         !cacheState.inFlightRefresh &&
-        Date.now() - cacheState.lastFetchAt > cacheTtl.milliseconds
+        performance.now() - cacheState.lastFetchAt > cacheTtl.milliseconds
     ) {
         /** A failed refresh keeps the last snapshot, and the next read tries again. */
         startRefresh().result.catch(() => undefined);
@@ -152,7 +156,7 @@ function ensureFresh() {
  * the kill still lists it as live, and the session-list reconcile would re-add its tab.
  */
 export function invalidatePaneStatuses(): void {
-    cacheState.lastFetchAt = 0;
+    cacheState.lastFetchAt = undefined;
     cacheState.generation++;
 }
 
@@ -189,9 +193,7 @@ export const getPaneStatusLookup = definePaneStatusLookup({
         return cacheState.snapshot.livePaneFolders.has(folder);
     },
     readPanes(this: void, folder: string) {
-        return (
-            cacheState.snapshot.paneStatusesByFolder.get(folder) || panesByStatus[PaneStatus.None]
-        );
+        return cacheState.snapshot.paneStatusesByFolder.get(folder) || emptyPaneStatuses;
     },
     readSessions(folder: string) {
         return cacheState.snapshot.sessionStatuses[folder]?.slice() || [];

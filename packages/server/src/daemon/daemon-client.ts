@@ -28,12 +28,30 @@ import {
     type TerminalColors,
 } from './protocol.js';
 
-function connect(socketPath = daemonSocket.path): Promise<Socket> {
-    return new Promise((resolve, reject) => {
-        const socket = createConnection(socketPath);
-        socket.once('connect', () => resolve(socket));
-        socket.once('error', reject);
-    });
+export async function connectToDaemon(socketPath = daemonSocket.path) {
+    const socket = createConnection(socketPath);
+    try {
+        return await wrapPromiseInTimeout(
+            {
+                seconds: 1,
+            },
+            new Promise<Socket>((resolve, reject) => {
+                function rejectOnClose() {
+                    reject(new Error('PTY daemon closed the socket before connecting.'));
+                }
+                socket.once('connect', () => {
+                    socket.off('close', rejectOnClose);
+                    resolve(socket);
+                });
+                socket.once('error', reject);
+                socket.once('close', rejectOnClose);
+            }),
+            'Timed out connecting to the PTY daemon',
+        );
+    } catch (error) {
+        socket.destroy();
+        throw error;
+    }
 }
 
 /**
@@ -110,7 +128,7 @@ async function singleShot<Response extends {ok: true}>(
     socketPath?: string,
 ) {
     return await requestDaemonReply<Response>({
-        socket: await connect(socketPath),
+        socket: await connectToDaemon(socketPath),
         handshake,
         timeout: daemonReplyTimeout,
     });
@@ -123,16 +141,14 @@ function isSupportedPane({kind}: Readonly<StatusEntry>) {
 }
 
 export async function fetchPaneStatuses(): Promise<StatusEntry[]> {
-    const response = await singleShot<StatusResponse>({
+    const {panes} = await singleShot<StatusResponse>({
         action: DaemonAction.Status,
     });
     /**
      * A daemon started by a release that still had AI terminal tabs reports their panes until
      * {@link killLegacyPanes} kills them.
      */
-    return response.panes.every(isSupportedPane)
-        ? response.panes
-        : response.panes.filter(isSupportedPane);
+    return panes.every(isSupportedPane) ? panes : panes.filter(isSupportedPane);
 }
 
 /**
@@ -248,7 +264,7 @@ export async function attachHostedProcess({
     onStdout: (data: Buffer) => void;
     onExit: (exit: Readonly<Omit<ProcessExitNotification, 'type'>>) => void;
 }>) {
-    const socket = await connect();
+    const socket = await connectToDaemon();
     const decoder = new FrameDecoder();
     const state = {
         isResponded: false,
@@ -374,7 +390,7 @@ export async function attachPane({
         kind,
         sessionId,
     });
-    const socket = await connect();
+    const socket = await connectToDaemon();
     const decoder = new FrameDecoder();
 
     socket.write(

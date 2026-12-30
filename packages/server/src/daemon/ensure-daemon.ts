@@ -2,38 +2,18 @@ import {waitUntil} from '@augment-vir/assert';
 import {log} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {spawn} from 'node:child_process';
-import {createConnection} from 'node:net';
 import {daemonScriptPath, daemonSocket, legacyDaemonSocketPath} from '../file-paths.js';
 import {releaseBuild} from '../release-build.js';
-import {fetchDaemonProtocolVersion, shutdownDaemon} from './daemon-client.js';
+import {connectToDaemon, fetchDaemonProtocolVersion, shutdownDaemon} from './daemon-client.js';
 import {daemonProtocolVersion} from './protocol.js';
 
-/** A wedged daemon can accept nothing, and a connect that never settles would hang every poll. */
-const pingTimeout: AnyDuration = {
-    seconds: 1,
-};
-
 async function pingDaemon(socketPath = daemonSocket.path): Promise<boolean> {
-    return await new Promise<boolean>((resolve) => {
-        const socket = createConnection({
-            path: socketPath,
-            timeout: convertDuration(pingTimeout, {
-                milliseconds: true,
-            }).milliseconds,
-        });
-        socket.once('connect', () => {
-            socket.end();
-            resolve(true);
-        });
-        socket.once('timeout', () => {
-            socket.destroy();
-            resolve(false);
-        });
-        socket.once('error', () => {
-            socket.destroy();
-            resolve(false);
-        });
-    });
+    try {
+        (await connectToDaemon(socketPath)).end();
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 /**

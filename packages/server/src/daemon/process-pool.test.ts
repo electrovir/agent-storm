@@ -91,24 +91,26 @@ describe(attachHostedProcess.name, () => {
     it('sends unanswered JSON-RPC requests again to the next attach', async () => {
         const processId = 'test:open-requests';
         const first = createRecordingClient();
+        const unansweredRequest = '{"id":2,"method":"ask"}\n';
+        const providerMessages = [
+            '{"id":1,"method":"ask"}\n',
+            unansweredRequest,
+            '{"id":2,"result":{}}\n',
+        ].join('');
         const firstAttach = attachHostedProcess({
             processId,
             spawnOptions: spawnNode(
-                [
-                    'process.stdout.write(\'{"id":1,"method":"ask"}\\n{"id":2,"method":"ask"}\\n\');',
-                    'process.stdin.resume();',
-                ].join(''),
+                `process.stdout.write(${JSON.stringify(providerMessages)}); process.stdin.resume();`,
             ),
             isJsonRpc: true,
             client: first.client,
         });
         assert.isDefined(firstAttach);
-        await waitUntil.isTruthy(() => first.output.text.split('\n').length === 3);
-        firstAttach.write(Buffer.from('{"id":1,"result":{}}\n'));
-        firstAttach.detach();
-
         const second = createRecordingClient();
         try {
+            await waitUntil.isTruthy(() => first.output.text === providerMessages);
+            firstAttach.write(Buffer.from('{"id":1,"result":{}}\n{"id":2,"method":"read"}\n'));
+            firstAttach.detach();
             assert.isDefined(
                 attachHostedProcess({
                     processId,
@@ -117,7 +119,7 @@ describe(attachHostedProcess.name, () => {
                     client: second.client,
                 }),
             );
-            assert.strictEquals(second.output.text, '{"id":2,"method":"ask"}\n');
+            assert.strictEquals(second.output.text, unansweredRequest);
         } finally {
             killHostedProcess(processId);
         }

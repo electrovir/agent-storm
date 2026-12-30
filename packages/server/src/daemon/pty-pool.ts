@@ -34,6 +34,7 @@ type PaneShell = {
 
 function createUnixPaneShell(): PaneShell {
     const path = process.env.SHELL || '/bin/bash';
+    const shellName = basename(path);
     return {
         path,
         buildArgs: {
@@ -48,7 +49,7 @@ function createUnixPaneShell(): PaneShell {
          * while it sits at its prompt.
          */
         isRunningCommand(pty) {
-            return pty.process !== basename(path);
+            return pty.process !== shellName;
         },
     };
 }
@@ -104,6 +105,7 @@ type Subscriber = {
 };
 
 type PaneEntry = {
+    readonly key: string;
     /**
      * Identity duplicated out of the map key so kills and status listings can filter on fields
      * instead of parsing the key. Parsing was already fragile with two segments; with a third it
@@ -147,8 +149,29 @@ const maxScrollbackBytes = 10_000_000;
  */
 const maxTotalScrollbackBytes = 200_000_000;
 
-function totalScrollbackBytes(): number {
-    return Array.from(panes.values()).reduce((total, entry) => total + entry.scrollbackBytes, 0);
+const scrollbackBudget = {
+    totalBytes: 0,
+};
+
+function trimScrollback({
+    entry,
+    bytesToDrop,
+    keepNewestChunk,
+}: Readonly<{entry: PaneEntry; bytesToDrop: number; keepNewestChunk?: boolean | undefined}>) {
+    const maxChunksToDrop = entry.scrollbackChunks.length - (keepNewestChunk ? 1 : 0);
+    let droppedChunks = 0;
+    let droppedBytes = 0;
+    while (droppedChunks < maxChunksToDrop && droppedBytes < bytesToDrop) {
+        droppedBytes += entry.scrollbackChunks[droppedChunks]?.length ?? 0;
+        droppedChunks++;
+    }
+    if (droppedChunks === 1) {
+        entry.scrollbackChunks.shift();
+    } else if (droppedChunks) {
+        entry.scrollbackChunks = entry.scrollbackChunks.slice(droppedChunks);
+    }
+    entry.scrollbackBytes -= droppedBytes;
+    return droppedBytes;
 }
 
 /**
@@ -157,33 +180,36 @@ function totalScrollbackBytes(): number {
  * most likely watching, so it is only touched if nothing else remains to give.
  */
 function enforceTotalScrollbackBudget(protectedEntry: PaneEntry): void {
-    let excessBytes = totalScrollbackBytes() - maxTotalScrollbackBytes;
-    if (excessBytes <= 0) {
+    if (scrollbackBudget.totalBytes <= maxTotalScrollbackBytes) {
         return;
     }
     const trimOrder = Array.from(panes.values())
         .filter((entry) => entry !== protectedEntry && entry.scrollbackBytes > 0)
         .sort((first, second) => first.lastOutputAt - second.lastOutputAt);
     for (const entry of trimOrder) {
-        while (entry.scrollbackChunks.length > 0) {
-            const droppedBytes = entry.scrollbackChunks.shift()?.length ?? 0;
-            entry.scrollbackBytes -= droppedBytes;
-            excessBytes -= droppedBytes;
-            if (excessBytes <= 0) {
-                return;
-            }
+        scrollbackBudget.totalBytes -= trimScrollback({
+            entry,
+            bytesToDrop: scrollbackBudget.totalBytes - maxTotalScrollbackBytes,
+        });
+        if (scrollbackBudget.totalBytes <= maxTotalScrollbackBytes) {
+            return;
         }
     }
 }
 
 function appendScrollback(entry: PaneEntry, data: string): void {
+    const previousBytes = entry.scrollbackBytes;
     entry.scrollbackChunks.push(data);
     entry.scrollbackBytes += data.length;
-    while (entry.scrollbackBytes > maxScrollbackBytes && entry.scrollbackChunks.length > 1) {
-        const dropped = entry.scrollbackChunks.shift();
-        if (dropped) {
-            entry.scrollbackBytes -= dropped.length;
-        }
+    if (entry.scrollbackBytes > maxScrollbackBytes) {
+        trimScrollback({
+            entry,
+            bytesToDrop: entry.scrollbackBytes - maxScrollbackBytes,
+            keepNewestChunk: true,
+        });
+    }
+    if (panes.get(entry.key) === entry) {
+        scrollbackBudget.totalBytes += entry.scrollbackBytes - previousBytes;
     }
     enforceTotalScrollbackBudget(entry);
 }
@@ -214,21 +240,22 @@ const privateModeRegExp = /\x1b\[\?([\d;]+)([hl])/g;
 const partialPrivateModeRegExp = /\x1b(?:\[(?:\?[\d;]*)?)?$/;
 
 function trackPrivateModes(entry: PaneEntry, data: string): void {
+    if (!entry.privateModeScanTail && !data.includes('\x1b')) {
+        return;
+    }
     const scanned = entry.privateModeScanTail + data;
-    Array.from(scanned.matchAll(privateModeRegExp)).forEach(
-        ([
-            ,
-            params,
-            setOrReset,
-        ]) => {
-            params?.split(';').forEach((param) => {
-                const mode = Number(param);
-                if (replayedPrivateModes.has(mode)) {
-                    entry.privateModes.set(mode, setOrReset === 'h');
-                }
-            });
-        },
-    );
+    for (const [
+        ,
+        params,
+        setOrReset,
+    ] of scanned.matchAll(privateModeRegExp)) {
+        params?.split(';').forEach((param) => {
+            const mode = Number(param);
+            if (replayedPrivateModes.has(mode)) {
+                entry.privateModes.set(mode, setOrReset === 'h');
+            }
+        });
+    }
     entry.privateModeScanTail = partialPrivateModeRegExp.exec(scanned)?.[0] || '';
 }
 
@@ -243,6 +270,9 @@ function privateModesReplay(entry: PaneEntry): string {
 }
 
 function clearScrollback(entry: PaneEntry): void {
+    if (panes.get(entry.key) === entry) {
+        scrollbackBudget.totalBytes -= entry.scrollbackBytes;
+    }
     entry.scrollbackChunks = [];
     entry.scrollbackBytes = 0;
 }
@@ -299,6 +329,7 @@ function ensureEntry(folder: string, kind: PaneKind, sessionId: string | undefin
         return existing;
     }
     const entry: PaneEntry = {
+        key,
         folder,
         kind,
         sessionId: resolveSessionId(sessionId),
@@ -316,6 +347,13 @@ function ensureEntry(folder: string, kind: PaneKind, sessionId: string | undefin
     };
     panes.set(key, entry);
     return entry;
+}
+
+function removePane(entry: Readonly<PaneEntry>) {
+    if (panes.get(entry.key) === entry) {
+        panes.delete(entry.key);
+        scrollbackBudget.totalBytes -= entry.scrollbackBytes;
+    }
 }
 
 /**
@@ -853,8 +891,8 @@ export function killPaneSession({
     const entry = panes.get(key);
     if (entry) {
         teardownPaneProcess(entry);
+        removePane(entry);
     }
-    panes.delete(key);
 }
 
 /**
@@ -863,27 +901,17 @@ export function killPaneSession({
  * characters. One `ps` snapshot is shared across the batch — see {@link snapshotProcessTable}.
  */
 export function killFolderPanes({folder}: Readonly<{folder: string}>): void {
-    const doomed = Array.from(panes.entries()).filter(
-        ([
-            ,
-            entry,
-        ]) => entry.folder === folder,
-    );
+    const doomed = Array.from(panes.values()).filter((entry) => entry.folder === folder);
     if (doomed.length === 0) {
         return;
     }
     const processTable = snapshotProcessTable();
-    doomed.forEach(
-        ([
-            key,
-            entry,
-        ]) => {
-            teardownPaneProcess(entry, {
-                processTable,
-            });
-            panes.delete(key);
-        },
-    );
+    doomed.forEach((entry) => {
+        teardownPaneProcess(entry, {
+            processTable,
+        });
+        removePane(entry);
+    });
 }
 
 /**
@@ -905,6 +933,7 @@ export function killAllPanes(): void {
         });
     });
     panes.clear();
+    scrollbackBudget.totalBytes = 0;
 }
 
 /** Whether a pid still names a running process. */
@@ -985,8 +1014,11 @@ function sweepOrphanedPtys(): void {
 }
 
 export function listAllPaneStatuses(): StatusEntry[] {
+    let snapshotTime: number | undefined;
     return Array.from(panes.values(), ({folder, kind, sessionId, pty, lastOutputAt, exitCode}) => {
-        const hasRecentOutput = !!pty && Date.now() - lastOutputAt < idleThreshold.milliseconds;
+        snapshotTime ??= pty && Date.now();
+        const hasRecentOutput =
+            snapshotTime != undefined && snapshotTime - lastOutputAt < idleThreshold.milliseconds;
         const isRunningCommand = !!pty && paneShell.isRunningCommand(pty);
         /**
          * A quiet command prints nothing for a while, so output alone would call its pane idle.

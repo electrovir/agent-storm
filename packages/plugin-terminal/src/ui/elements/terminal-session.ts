@@ -308,28 +308,22 @@ export async function connectTerminalSession({
      * already in the buffer. Queueing until the size is settled is the only way the replay is ever
      * laid out at the width it will be read at.
      */
-    const writeGate = {
-        ready: false,
-        pending: [] as string[],
+    const writeGate: {pending: string[] | undefined} = {
+        pending: [],
     };
     function writeToTerminal(data: string) {
-        if (writeGate.ready) {
-            terminal.write(data);
+        if (writeGate.pending) {
+            writeGate.pending.push(data);
         } else {
-            writeGate.pending = [
-                ...writeGate.pending,
-                data,
-            ];
+            terminal.write(data);
         }
     }
     function openWriteGate() {
-        if (writeGate.ready) {
-            return;
-        }
-        writeGate.ready = true;
         const queued = writeGate.pending;
-        writeGate.pending = [];
-        queued.forEach((data) => terminal.write(data));
+        if (queued) {
+            writeGate.pending = undefined;
+            queued.forEach((data) => terminal.write(data));
+        }
     }
 
     const socket = await client
