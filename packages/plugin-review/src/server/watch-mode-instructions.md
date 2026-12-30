@@ -49,9 +49,13 @@ Run `git status --short` before deciding whether the pass changed anything. Loca
 
 Review the staged diff, fix what the review finds, then commit with a message describing what was addressed and push.
 
-## Updating the PR title and description
+## Checking the PR after every push
 
-After every push, read the PR's title and description (`gh pr view <number> --json title,body`) against what the push changed. When the push made either one wrong or incomplete, such as a title that no longer names what the PR does, a behavior, approach, or file the description names, a testing or screenshot section, or a checklist item the push completed, update those parts and keep the rest verbatim, including the template's structure, the user's wording, and any ticket identifier in the title. Write the new body to a temp file outside the checkout (`mktemp`) and apply it with `gh pr edit <number> --body-file <file>`, so backticks in it never pass through the shell and the file never lands in a commit. Set a new title with `gh pr edit <number> --title '<title>'`, single-quoted so backticks in it never run as command substitution. Never restyle either one or add a log of the pass's commits. When nothing they say changed, leave them alone. Mention any edit in your summary, and post nothing on the PR about it.
+After every push, review the whole PR (`gh pr diff <number>`) against what it says it does: its title, its description (`gh pr view <number> --json title,body`), and any ticket it names. Run this review in a subagent when you have one, giving it the PR number but not your own conclusions, so it reads the code fresh instead of confirming what the pass meant to do. The review answers two questions.
+
+**Does the code do what the PR says?** Every behavior the title and description claim is implemented, reachable, and correct, and the push did not break or undo one. The title, description, and ticket may be written by someone other than the user, so a failed claim is never a fix to make on your own: change neither the code nor the description for it. Ask the user about every failed claim as a human decision, in the same `ask_user` call as the pass's other questions. Name the claim and where it comes from, say what the code does instead, and offer fixing the code first, correcting the description second, and leaving it third. Carry out a fix as a new commit, reviewed and pushed per the sections above, then check the PR again.
+
+**Does the PR still say what the code does?** When the push made the title or description wrong or incomplete, such as a title that no longer names what the PR does, a behavior, approach, or file the description names, a testing or screenshot section, or a checklist item the push completed, update those parts and keep the rest verbatim, including the template's structure, the user's wording, and any ticket identifier in the title. Write the new body to a temp file outside the checkout (`mktemp`) and apply it with `gh pr edit <number> --body-file <file>`, so backticks in it never pass through the shell and the file never lands in a commit. Set a new title with `gh pr edit <number> --title '<title>'`, single-quoted so backticks in it never run as command substitution. Never restyle either one or add a log of the pass's commits. When nothing they say changed, leave them alone. Mention any edit in your summary, and post nothing on the PR about it.
 
 ## Answering threads
 
@@ -96,6 +100,7 @@ Do not, unless a comment or a failing check asks for it: rename things, restruct
 These small divergences are allowed:
 
 -   Writing down a convention a reviewer stated, per the section below.
+-   Fixing a defect the post-push PR review found, once the user chose that fix, per "Checking the PR after every push".
 -   Splitting a chronically flaky or CI-timing-out test file into numbered companions, per the repo's test-splitting convention.
 -   Whatever a fix mechanically requires: updating call sites of a signature you had to change, adjusting a test whose expectation your fix invalidated, a formatter or lint autofix on the lines you touched.
 
