@@ -234,6 +234,20 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
         return true;
     },
     render: renderAiChat,
+    /**
+     * Nothing shows a side chat once its tab closes, so closing the tab archives the chat instead
+     * of leaving it running and asking questions no one can see.
+     */
+    confirmClose({tabState}) {
+        if (tabState.parentThreadId && tabState.threadId) {
+            void buildClient
+                .call('archiveThread', {
+                    threadId: tabState.threadId,
+                })
+                .catch((error: unknown) => window.alert(extractErrorMessage(error)));
+        }
+        return true;
+    },
     menuEntries({tabState}) {
         return tabState.threadId
             ? [
