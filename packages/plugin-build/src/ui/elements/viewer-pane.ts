@@ -23,6 +23,7 @@ function renderViewer(params: PaneRenderParams<typeof viewerTabStateShape>) {
             folder: params.folder,
             path: params.tabState.path,
             isShown: params.isDisplayed && params.isActive,
+            context: params.context,
         })}
             ${listen(VirPaneViewer.events.pathChange, (event) => {
                 params.writeLayout((current) => {

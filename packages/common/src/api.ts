@@ -931,6 +931,8 @@ const foldersResponseShape = defineShape({
      * reloads. Empty while a build is being written.
      */
     frontendBuildId: '',
+    /** What the server machine's file manager is called, such as Finder. */
+    fileManagerName: '',
 });
 
 /**
@@ -2690,6 +2692,21 @@ export const removeRepoEndpoint = defineEndpoint({
     },
 });
 
+/** Shows a folder in the file manager on the machine running the server. */
+export const revealRepoEndpoint = defineEndpoint({
+    path: '/repos/reveal',
+    requests: {
+        [HttpMethod.Post]: {
+            requestData: repoTouchRequestShape,
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: okResponseShape,
+                },
+            },
+        },
+    },
+});
+
 /**
  * A comment the reviewer wrote on a diff line, stored in the manual review state file so its
  * verdict posts it alongside the comments typed into the code.
@@ -2811,6 +2828,7 @@ export const agentStormService = defineApi({
         hideRepoEndpoint,
         unhideRepoEndpoint,
         removeRepoEndpoint,
+        revealRepoEndpoint,
         checkPathEndpoint,
         createPathEndpoint,
         pushKeyEndpoint,

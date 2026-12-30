@@ -85,6 +85,7 @@ export const routeAccess: Readonly<
     '/repos/hide': EndpointAccess.AnyUser,
     '/repos/unhide': EndpointAccess.AnyUser,
     '/repos/remove': EndpointAccess.Admin,
+    '/repos/reveal': EndpointAccess.AnyUser,
     '/paths/check': EndpointAccess.Admin,
     '/paths/create': EndpointAccess.Admin,
     '/pty': EndpointAccess.AnyUser,

@@ -92,7 +92,6 @@ export async function loadViewerFile({
     });
     const result = {
         status: response.status,
-        fileManagerName: response.fileManagerName,
     };
     if (response.status !== ViewerFileStatus.Loaded || !response.fileType) {
         return {

@@ -55,6 +55,7 @@ import {
     resetUserPasswordEndpoint,
     restartDaemonEndpoint,
     restartPaneEndpoint,
+    revealRepoEndpoint,
     sessionCloseEndpoint,
     sessionCreateEndpoint,
     sessionListEndpoint,
@@ -95,6 +96,7 @@ import {
 import {defaultPorts, PortEnvVar, readEnvPort} from 'agent-storm';
 import {
     createPrivateUserDataDir,
+    currentFileManagerName,
     findFolderRefusal,
     findFolderTrust,
     manualReviewSkillDir,
@@ -105,6 +107,7 @@ import {
     readManualReviewFileSnapshot,
     readTrustedReviewSources,
     refuseFolderTrust,
+    revealInFileManager,
     saveFolderTrust,
 } from 'agent-storm-util';
 import {resolveCsrfHeaderName} from 'auth-vir';
@@ -1271,6 +1274,7 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                     pluginsRevision,
                     startingPlugins: readPluginStartupStatuses(),
                     frontendBuildId,
+                    fileManagerName: currentFileManagerName,
                 },
             },
         };
@@ -1790,6 +1794,19 @@ const removeRepoImplementation = implementor.implementEndpoint(removeRepoEndpoin
     },
 });
 
+const revealRepoImplementation = implementor.implementEndpoint(revealRepoEndpoint, {
+    async [HttpMethod.Post]({requestData}) {
+        await revealInFileManager(normalizePath(requestData.folder));
+        return {
+            [HttpStatus.Ok]: {
+                responseData: {
+                    ok: true,
+                },
+            },
+        };
+    },
+});
+
 const checkPathImplementation = implementor.implementEndpoint(checkPathEndpoint, {
     async [HttpMethod.Post]({requestData}) {
         const resolvedPath = normalizePath(requestData.path);
@@ -2034,6 +2051,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         hideRepoImplementation,
         unhideRepoImplementation,
         removeRepoImplementation,
+        revealRepoImplementation,
         checkPathImplementation,
         createPathImplementation,
         pushKeyImplementation,

@@ -1,5 +1,5 @@
 import {ViewerFileStatus, ViewerFileType} from '@agent-storm/common';
-import {defineAppElement} from '@agent-storm/core/frontend';
+import {defineAppElement, type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
@@ -84,7 +84,12 @@ const viewerReadOrder = new WeakMap<
  * Shows one file, picked by typing its path. While shown, the file is polled for changes, so a page
  * an AI rewrites updates in place.
  */
-export const VirPaneViewer = defineAppElement<ViewerTarget & {isShown: boolean}>()({
+export const VirPaneViewer = defineAppElement<
+    ViewerTarget & {
+        isShown: boolean;
+        context: AppContext;
+    }
+>()({
     tagName: 'vir-pane-viewer',
     events: {
         pathChange: defineElementEvent<string>(),
@@ -95,8 +100,6 @@ export const VirPaneViewer = defineAppElement<ViewerTarget & {isShown: boolean}>
             loadedTarget: undefined as ViewerTarget | undefined,
             file: undefined as ViewerFile | undefined,
             problem: undefined as string | undefined,
-            /** Replaced by the server's answer to the first read. */
-            fileManagerName: 'file manager',
             draftPath: '',
             pollHandle: undefined as ReturnType<typeof setInterval> | undefined,
             lifecycle: new AbortController(),
@@ -305,6 +308,8 @@ export const VirPaneViewer = defineAppElement<ViewerTarget & {isShown: boolean}>
             })
                 ? state.file.shareFile
                 : undefined;
+        const fileManagerName =
+            inputs.context.folderData.value.live?.listing.fileManagerName || 'file manager';
 
         return html`
             <div class="viewer">
@@ -345,8 +350,8 @@ export const VirPaneViewer = defineAppElement<ViewerTarget & {isShown: boolean}>
                         buttonEmphasis: ViraEmphasis.Subtle,
                         color: ViraColorVariant.Neutral,
                     })}
-                        ${tooltip(`Reveal in ${state.fileManagerName}`)}
-                        aria-label=${`Reveal in ${state.fileManagerName}`}
+                        ${tooltip(`Reveal in ${fileManagerName}`)}
+                        aria-label=${`Reveal in ${fileManagerName}`}
                         ${listen('click', async () => {
                             await buildClient.call('revealViewerFile', {
                                 folder: inputs.folder,
@@ -454,7 +459,6 @@ async function refresh({
         updateState({
             file: result.file,
             problem: viewerStatusMessages[result.status],
-            fileManagerName: result.fileManagerName,
         });
     } else if (host.instanceState.problem != undefined) {
         updateState({

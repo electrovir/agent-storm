@@ -1,15 +1,11 @@
 import {ViewerFileStatus, ViewerFileType} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
 import {convertByteSize, type AnyByteSize, type SelectFrom} from '@augment-vir/common';
-import {currentOperatingSystem, OperatingSystem} from '@augment-vir/node';
-import {hasErrorCode, normalizePath, runCommand} from 'agent-storm-util';
-import {type AnyDuration} from 'date-vir';
+import {hasErrorCode, normalizePath, revealInFileManager} from 'agent-storm-util';
 import {createReadStream} from 'node:fs';
 import {stat} from 'node:fs/promises';
-import {basename, dirname, extname, isAbsolute, join} from 'node:path';
+import {basename, extname, isAbsolute, join} from 'node:path';
 import {buffer as readStreamBuffer} from 'node:stream/consumers';
-import {pathToFileURL} from 'node:url';
-import {checkValidShape, defineShape, unknownShape} from 'object-shape-tester';
 
 /**
  * The only files the Viewer reads, by lowercase extension. SVG is an image here: the browser shows
@@ -81,12 +77,6 @@ const maxViewerFileSize: AnyByteSize = {
     megabytes: 100,
 };
 
-const fileManagerNames: Readonly<Record<OperatingSystem, string>> = {
-    [OperatingSystem.Mac]: 'Finder',
-    [OperatingSystem.Linux]: 'file manager',
-    [OperatingSystem.Windows]: 'File Explorer',
-};
-
 /**
  * Where a Viewer tab's path points. A relative path is relative to the tab's folder, because that
  * is where an AI working in the folder writes its files. Absolute paths and `~/` are accepted
@@ -125,7 +115,6 @@ export async function readViewerFile({
         modifiedAtMs: 0,
         contentBase64: '',
         pageUrl: '',
-        fileManagerName: fileManagerNames[currentOperatingSystem],
     };
 
     try {
@@ -206,90 +195,9 @@ export async function readViewerFile({
     }
 }
 
-// cspell:word dbus freedesktop
-
-const revealTimeout = {
-    seconds: 10,
-} as const satisfies AnyDuration;
-
-const revealFunctions: Readonly<Record<OperatingSystem, (path: string) => Promise<void>>> = {
-    async [OperatingSystem.Mac](path) {
-        await runCommand(
-            'open',
-            [
-                '-R',
-                path,
-            ],
-            {
-                timeout: revealTimeout,
-            },
-        );
-    },
-    async [OperatingSystem.Linux](path) {
-        try {
-            /** The freedesktop.org file manager interface, which selects the file in its folder. */
-            await runCommand(
-                'dbus-send',
-                [
-                    '--session',
-                    '--print-reply',
-                    '--dest=org.freedesktop.FileManager1',
-                    '--type=method_call',
-                    '/org/freedesktop/FileManager1',
-                    'org.freedesktop.FileManager1.ShowItems',
-                    /** `dbus-send` splits array items on commas. */
-                    `array:string:${pathToFileURL(path).href.replaceAll(',', '%2C')}`,
-                    'string:',
-                ],
-                {
-                    timeout: revealTimeout,
-                },
-            );
-        } catch {
-            /** `xdg-open` can't select a file, so this falls back to opening its folder. */
-            await runCommand(
-                'xdg-open',
-                [
-                    dirname(path),
-                ],
-                {
-                    timeout: revealTimeout,
-                },
-            );
-        }
-    },
-    async [OperatingSystem.Windows](path) {
-        try {
-            await runCommand(
-                'explorer.exe',
-                [
-                    `/select,"${path}"`,
-                ],
-                {
-                    timeout: revealTimeout,
-                    /**
-                     * Node would escape the quotes for the C runtime's parser, which Explorer doesn't
-                     * use.
-                     */
-                    windowsVerbatimArguments: true,
-                },
-            );
-        } catch (error) {
-            /** Explorer exits with code 1 even after it opens the window. */
-            if (!checkValidShape(error, spawnErrorShape) || error.code !== 1) {
-                throw error;
-            }
-        }
-    },
-};
-
-const spawnErrorShape = defineShape({
-    code: unknownShape(),
-});
-
 /** Shows a Viewer tab's file in the file manager of the machine running the server. */
 export async function revealViewerFile({folder, path}: Readonly<{folder: string; path: string}>) {
-    await revealFunctions[currentOperatingSystem](
+    await revealInFileManager(
         resolveViewerPath({
             folder,
             path,

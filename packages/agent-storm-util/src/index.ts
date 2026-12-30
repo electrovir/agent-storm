@@ -6,6 +6,7 @@ export * from './manual-review-file.js';
 export * from './migrate-sqlite.js';
 export * from './paths.js';
 export * from './perf-trace.js';
+export * from './reveal-in-file-manager.js';
 export * from './run-command.js';
 export * from './single-flight.js';
 export * from './sqlite-worker-adapter.js';

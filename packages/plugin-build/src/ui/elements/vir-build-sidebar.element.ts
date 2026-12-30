@@ -3,6 +3,7 @@ import {
     buildPluginId,
     hideRepoEndpoint,
     removeRepoEndpoint,
+    revealRepoEndpoint,
     settingsEndpoint,
     SidebarGrouping,
     SidebarSorting,
@@ -702,6 +703,7 @@ export const VirBuildSidebar = defineAppElement<{
             });
         });
         const {folderInfo: folderInfoByPath, snapshot, live} = inputs.context.folderData.value;
+        const fileManagerName = live?.listing.fileManagerName || 'file manager';
         const repos = snapshot?.repos || emptySavedRepos;
         const showHidden = inputs.buildState.showHiddenRepos.value;
         function arrangeGroups(searchQuery: string) {
@@ -1242,6 +1244,18 @@ export const VirBuildSidebar = defineAppElement<{
                           content: 'New thread',
                           async onClick() {
                               await startDraft(group.repo.path);
+                          },
+                      },
+                      {
+                          content: `Reveal in ${fileManagerName}`,
+                          async onClick() {
+                              await runAction(async () => {
+                                  await fetchApi(revealRepoEndpoint, HttpMethod.Post, {
+                                      requestData: {
+                                          folder: group.repo.path,
+                                      },
+                                  });
+                              });
                           },
                       },
                       ...(isAdmin

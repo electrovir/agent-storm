@@ -1602,8 +1602,6 @@ export const buildApi = definePluginApi({
                  * reach the files in its folder and beneath it. Empty otherwise.
                  */
                 pageUrl: '',
-                /** What the server machine's file manager is called, such as Finder. */
-                fileManagerName: '',
             }),
         },
         /** Shows a Viewer tab's file in the server machine's file manager. */
