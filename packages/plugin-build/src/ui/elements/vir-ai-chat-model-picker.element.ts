@@ -460,6 +460,12 @@ export const VirAiChatModelPicker = defineAppElement<
             /** Undefined until the list loads. */
             customProviders: undefined as ReadonlyArray<ListedCustomProvider> | undefined,
             highlightedIndex: 0,
+            /**
+             * What this picker last reported while open, shown in place of the inputs until it
+             * closes. A thread's inputs only change once the server has stopped its AI process, and
+             * an effort picked before then would otherwise switch back to the old model.
+             */
+            pickedSelection: undefined as ModelSelection | undefined,
             showsOlderModels: false,
             /** Row keys of the models the user starred, loaded each time the picker opens. */
             favoriteModels: [] as ReadonlyArray<string>,
@@ -953,6 +959,7 @@ export const VirAiChatModelPicker = defineAppElement<
         `;
     },
     render({inputs, state, updateState, dispatch, events, host}) {
+        const selection = state.pickedSelection || inputs;
         const authMethods = state.authMethods;
         const {sources, sourcesByKey, providersById} = readModelSources(
             state.customProviders || emptyCustomProviders,
@@ -990,7 +997,7 @@ export const VirAiChatModelPicker = defineAppElement<
             state.modelRead.update({
                 reads: (state.hasOpened
                     ? sources
-                    : sourcesByKey.get(toSourceKey(inputs)) || []
+                    : sourcesByKey.get(toSourceKey(selection)) || []
                 ).flatMap((source) => toModelRead(source) || []),
                 readCount: state.modelReadCount,
             });
@@ -1026,7 +1033,7 @@ export const VirAiChatModelPicker = defineAppElement<
             }
             return readMatchingRows(list.models, source, searchQuery);
         }
-        const activeSource: ModelSource = state.railSource || inputs;
+        const activeSource: ModelSource = state.railSource || selection;
         const query = state.query.trim().toLowerCase();
         const showsModelRows = state.isOpen && !state.customProviderForm;
         const activeList = showsModelRows && !query ? findModelList(activeSource) : undefined;
@@ -1051,14 +1058,14 @@ export const VirAiChatModelPicker = defineAppElement<
         /** The older-models toggle trails the rows, so it takes the index after the last row. */
         const highlightCount = rows.length + (hasOlderToggle ? 1 : 0);
         function findSelectedRow() {
-            const matchingSources = sourcesByKey.get(toSourceKey(inputs));
+            const matchingSources = sourcesByKey.get(toSourceKey(selection));
             if (!matchingSources) {
                 return undefined;
             }
             for (const source of matchingSources) {
                 const list = findModelList(source);
                 const model =
-                    list && 'models' in list && findListedModel(list.models, inputs.model);
+                    list && 'models' in list && findListedModel(list.models, selection.model);
                 if (model) {
                     return toPickerRow(source, model);
                 }
@@ -1070,12 +1077,12 @@ export const VirAiChatModelPicker = defineAppElement<
         const efforts = selectedRow?.model.supportedEfforts || [];
         const selectedEffort = readEffectiveEffort({
             model: selectedRow?.model,
-            effort: inputs.effort,
+            effort: selection.effort,
         });
         const speedTiers = selectedRow?.model.speedTiers || [];
         const supportsUltracode = !!selectedRow?.model.supportsUltracode;
-        const selectedSpeedTier = speedTiers.find((tier) => tier.id === inputs.speedTier);
-        const checkedAuthMethodId = toModelRead(inputs)?.authMethodId;
+        const selectedSpeedTier = speedTiers.find((tier) => tier.id === selection.speedTier);
+        const checkedAuthMethodId = toModelRead(selection)?.authMethodId;
         const isSpeedTierCheckPending = inputs.checksSpeedTier && !authMethods;
         const authMethodProblems =
             speedTiers.length && checkedAuthMethodId != undefined && state.speedTierProblems.length
@@ -1087,7 +1094,7 @@ export const VirAiChatModelPicker = defineAppElement<
             const problem =
                 authMethodProblems?.find((saved) => {
                     return (
-                        saved.provider === inputs.provider &&
+                        saved.provider === selection.provider &&
                         saved.speedTier === tier.id &&
                         saved.expiresAt > Date.now()
                     );
@@ -1112,11 +1119,11 @@ export const VirAiChatModelPicker = defineAppElement<
                   ? activeList.errorMessage
                   : 'No models found'
               : 'Loading…';
-        const modelName = selectedRow?.model.name || inputs.model || 'Default model';
+        const modelName = selectedRow?.model.name || selection.model || 'Default model';
         const cliUpdate = query
             ? undefined
             : state.cliUpdates.find((update) => update.provider === activeSource.provider);
-        const selectedLogoDataUrl = findCustomProvider(inputs.customProviderId)?.logoDataUrl;
+        const selectedLogoDataUrl = findCustomProvider(selection.customProviderId)?.logoDataUrl;
         const activeCustomProvider = query
             ? undefined
             : findCustomProvider(activeSource.customProviderId);
@@ -1155,25 +1162,26 @@ export const VirAiChatModelPicker = defineAppElement<
             speedTier: string | undefined;
             isUltracodeEnabled: boolean;
         }>) {
+            const pickedSelection: ModelSelection = {
+                provider: row.provider,
+                customProviderId: row.customProviderId,
+                model: readPickedModelId({
+                    model: row.model,
+                    selectedModel: selectedRow?.model,
+                    currentModelId: selection.model,
+                }),
+                effort: effort && row.model.supportedEfforts.includes(effort) ? effort : undefined,
+                speedTier: row.model.speedTiers.some((tier) => tier.id === speedTier)
+                    ? speedTier
+                    : undefined,
+                isUltracodeEnabled: row.model.supportsUltracode && isUltracodeEnabled,
+            };
+            updateState({
+                pickedSelection,
+            });
             dispatch(
                 new events.modelChange({
-                    detail: {
-                        provider: row.provider,
-                        customProviderId: row.customProviderId,
-                        model: readPickedModelId({
-                            model: row.model,
-                            selectedModel: selectedRow?.model,
-                            currentModelId: inputs.model,
-                        }),
-                        effort:
-                            effort && row.model.supportedEfforts.includes(effort)
-                                ? effort
-                                : undefined,
-                        speedTier: row.model.speedTiers.some((tier) => tier.id === speedTier)
-                            ? speedTier
-                            : undefined,
-                        isUltracodeEnabled: row.model.supportsUltracode && isUltracodeEnabled,
-                    },
+                    detail: pickedSelection,
                 }),
             );
         }
@@ -1198,9 +1206,9 @@ export const VirAiChatModelPicker = defineAppElement<
             } else if (!speedTier || !inputs.checksSpeedTier || isCheckSkipped) {
                 emitModelChange({
                     row,
-                    effort: inputs.effort,
+                    effort: selection.effort,
                     speedTier,
-                    isUltracodeEnabled: inputs.isUltracodeEnabled,
+                    isUltracodeEnabled: selection.isUltracodeEnabled,
                 });
                 return;
             } else if (!checkedAuthMethodId) {
@@ -1217,7 +1225,7 @@ export const VirAiChatModelPicker = defineAppElement<
                     model: readPickedModelId({
                         model: row.model,
                         selectedModel: selectedRow?.model,
-                        currentModelId: inputs.model,
+                        currentModelId: selection.model,
                     }),
                     speedTier,
                     threadId: inputs.threadId,
@@ -1232,9 +1240,9 @@ export const VirAiChatModelPicker = defineAppElement<
                 } else {
                     emitModelChange({
                         row,
-                        effort: inputs.effort,
+                        effort: selection.effort,
                         speedTier,
-                        isUltracodeEnabled: inputs.isUltracodeEnabled,
+                        isUltracodeEnabled: selection.isUltracodeEnabled,
                     });
                 }
             } catch (error) {
@@ -1255,13 +1263,14 @@ export const VirAiChatModelPicker = defineAppElement<
             row,
             effort,
         }: Readonly<{row: PickerRow; effort: ReasoningEffort | undefined}>) {
-            state.menuControls?.hide();
             emitModelChange({
                 row,
                 effort,
-                speedTier: inputs.speedTier,
-                isUltracodeEnabled: inputs.isUltracodeEnabled,
+                speedTier: selection.speedTier,
+                isUltracodeEnabled: selection.isUltracodeEnabled,
             });
+            /** Closing clears the picked selection, so it comes after the pick. */
+            state.menuControls?.hide();
         }
 
         /**
@@ -1290,8 +1299,8 @@ export const VirAiChatModelPicker = defineAppElement<
                 row,
                 /** Keeps the effort the previous model ran at, when the new one supports it. */
                 effort: selectedEffort,
-                speedTier: inputs.speedTier,
-                isUltracodeEnabled: inputs.isUltracodeEnabled,
+                speedTier: selection.speedTier,
+                isUltracodeEnabled: selection.isUltracodeEnabled,
             });
             focusSearch();
         }
@@ -1622,8 +1631,8 @@ export const VirAiChatModelPicker = defineAppElement<
                         railSource: undefined,
                         customProviderForm: undefined,
                         highlightedIndex: 0,
-                        showsOlderModels:
-                            !!selectedRow && isHiddenOlderRow(selectedRow, state.favoriteModels),
+                        pickedSelection: undefined,
+                        showsOlderModels: false,
                         effortIndex: undefined,
                         checkProblem: undefined,
                     });
@@ -1654,7 +1663,7 @@ export const VirAiChatModelPicker = defineAppElement<
                           `
                         : html`
                               <${ViraIcon.assign({
-                                  icon: providerIcons[inputs.provider],
+                                  icon: providerIcons[selection.provider],
                               })}></${ViraIcon}>
                           `}
                     <span class="model-label" part="label">
@@ -1711,14 +1720,7 @@ export const VirAiChatModelPicker = defineAppElement<
                                                           railSource: source,
                                                           customProviderForm: undefined,
                                                           highlightedIndex: 0,
-                                                          showsOlderModels:
-                                                              !!selectedRow &&
-                                                              toSourceKey(selectedRow) ===
-                                                                  toSourceKey(source) &&
-                                                              isHiddenOlderRow(
-                                                                  selectedRow,
-                                                                  state.favoriteModels,
-                                                              ),
+                                                          showsOlderModels: false,
                                                           effortIndex: undefined,
                                                       });
                                                       focusSearch();
@@ -1838,15 +1840,15 @@ export const VirAiChatModelPicker = defineAppElement<
                                                                   type="button"
                                                                   class="segment"
                                                                   role="switch"
-                                                                  aria-checked=${inputs.isUltracodeEnabled}
+                                                                  aria-checked=${selection.isUltracodeEnabled}
                                                                   ${listen('click', () => {
                                                                       emitModelChange({
                                                                           row: selectedRow,
-                                                                          effort: inputs.effort,
+                                                                          effort: selection.effort,
                                                                           speedTier:
-                                                                              inputs.speedTier,
+                                                                              selection.speedTier,
                                                                           isUltracodeEnabled:
-                                                                              !inputs.isUltracodeEnabled,
+                                                                              !selection.isUltracodeEnabled,
                                                                       });
                                                                   })}
                                                               >
