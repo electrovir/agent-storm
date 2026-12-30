@@ -22,6 +22,24 @@ const searchMatchesByList = new WeakMap<
     Readonly<{needle: string; matches: ReadonlyArray<ReviewQueuePr>}>
 >();
 
+const searchFieldsByPr = new WeakMap<Readonly<ReviewQueuePr>, ReadonlyArray<string>>();
+
+function readSearchFields(pr: Readonly<ReviewQueuePr>) {
+    const cached = searchFieldsByPr.get(pr);
+    if (cached) {
+        return cached;
+    }
+    const fields = [
+        pr.title.toLowerCase(),
+        toRepoKey(pr).toLowerCase(),
+        `#${pr.number}`.toLowerCase(),
+        pr.author.toLowerCase(),
+        pr.branchName.toLowerCase(),
+    ];
+    searchFieldsByPr.set(pr, fields);
+    return fields;
+}
+
 /** Matches a PR whose title, repo, number, author, or branch contains the query, ignoring case. */
 export function filterPullRequestsBySearch(
     pullRequests: ReadonlyArray<ReviewQueuePr>,
@@ -36,15 +54,10 @@ export function filterPullRequestsBySearch(
         return cached.matches;
     }
     const candidates = cached && needle.includes(cached.needle) ? cached.matches : pullRequests;
-    const matches = candidates.filter((pr) => {
-        return (
-            pr.title.toLowerCase().includes(needle) ||
-            toRepoKey(pr).toLowerCase().includes(needle) ||
-            `#${pr.number}`.toLowerCase().includes(needle) ||
-            pr.author.toLowerCase().includes(needle) ||
-            pr.branchName.toLowerCase().includes(needle)
-        );
+    const filtered = candidates.filter((pr) => {
+        return readSearchFields(pr).some((field) => field.includes(needle));
     });
+    const matches = filtered.length === candidates.length ? candidates : filtered;
     searchMatchesByList.set(pullRequests, {
         needle,
         matches,

@@ -248,6 +248,167 @@ describe(getShownPrQueues.name, () => {
         assert.strictEquals(shown[PrQueueKind.Review].queue, queue);
     });
 
+    it('reuses verdict rows before and after each queue’s verdict window closes', () => {
+        const reviewedPr = createPr({});
+        let unrelatedUrlReads = 0;
+        const waitingPr = new Proxy(
+            createPr({
+                number: 2,
+                url: 'https://example.com/acme/widgets/pull/2',
+            }),
+            {
+                get(target, key, receiver) {
+                    if (key === 'url') {
+                        unrelatedUrlReads++;
+                    }
+                    return Reflect.get(target, key, receiver);
+                },
+            },
+        );
+        const queue = createQueue({
+            pullRequests: [
+                reviewedPr,
+                waitingPr,
+            ],
+        });
+        const originalNow = Date.now;
+        const requestedAt = Date.now();
+        let now = requestedAt;
+        const inputs = {
+            prQueues: createQueueValues({
+                review: queue,
+                local: queue,
+            }),
+            prReviews: {
+                reviewPrs: {},
+                verdicts: {
+                    [reviewedPr.url]: {
+                        verdict: ManualReviewVerdict.Approve,
+                        prStatus: PrStatus.Approved,
+                        requestedAt,
+                    },
+                },
+            } satisfies PrReviews,
+        };
+        try {
+            Date.now = () => now;
+            getShownPrQueues(inputs);
+            unrelatedUrlReads = 0;
+            const withVerdict = getShownPrQueues(inputs);
+            assert.strictEquals(
+                withVerdict[PrQueueKind.Local].queue?.pullRequests[0]?.prStatus,
+                PrStatus.Approved,
+            );
+            assert.strictEquals(unrelatedUrlReads, 0);
+
+            now =
+                requestedAt +
+                convertDuration(
+                    {
+                        minutes: 2,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds;
+            unrelatedUrlReads = 0;
+            const afterLocalExpiry = getShownPrQueues(inputs);
+            assert.strictEquals(afterLocalExpiry[PrQueueKind.Local].queue, queue);
+            assert.strictEquals(
+                afterLocalExpiry[PrQueueKind.Review].queue?.reviewedPullRequests?.[0],
+                reviewedPr,
+            );
+            assert.strictEquals(unrelatedUrlReads, 0);
+
+            now =
+                requestedAt +
+                convertDuration(
+                    {
+                        minutes: 15,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds;
+            unrelatedUrlReads = 0;
+            assert.strictEquals(getShownPrQueues(inputs)[PrQueueKind.Review].queue, queue);
+            assert.strictEquals(unrelatedUrlReads, 0);
+        } finally {
+            Date.now = originalNow;
+        }
+    });
+
+    it('checks every verdict in a draw against the same time', () => {
+        const first = createPr({});
+        const second = createPr({
+            number: 2,
+            url: 'https://example.com/acme/widgets/pull/2',
+        });
+        const requestedAt = Date.now();
+        const expiresAt =
+            requestedAt +
+            convertDuration(
+                {
+                    minutes: 15,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds;
+        const verdict = {
+            verdict: ManualReviewVerdict.Approve,
+            prStatus: PrStatus.Approved,
+            requestedAt,
+        } satisfies NonNullable<PrReviews['verdicts'][string]>;
+        const inputs = {
+            prQueues: createQueueValues({
+                review: createQueue({
+                    pullRequests: [
+                        first,
+                        second,
+                    ],
+                }),
+                local: undefined,
+            }),
+            prReviews: {
+                reviewPrs: {},
+                verdicts: {
+                    [first.url]: verdict,
+                    [second.url]: verdict,
+                },
+            } satisfies PrReviews,
+            hiddenPullRequests: [],
+        };
+        const originalNow = Date.now;
+        let now = expiresAt - 1;
+        try {
+            Date.now = () => now++;
+            assert.deepEquals(
+                getShownPrQueues(inputs)[PrQueueKind.Review].queue?.reviewedPullRequests,
+                [
+                    first,
+                    second,
+                ],
+            );
+
+            now = expiresAt - 1;
+            const pendingBeforeExpiry = countPendingReviewPrs(inputs);
+            const pendingAfterExpiry = countPendingReviewPrs(inputs);
+            assert.deepEquals(
+                [
+                    pendingBeforeExpiry,
+                    pendingAfterExpiry,
+                ],
+                [
+                    0,
+                    2,
+                ],
+            );
+        } finally {
+            Date.now = originalNow;
+        }
+    });
+
     it('moves a verdict-sent Reviewer PR to the reviewed list and overlays the status', () => {
         const sentPr = createPr({
             number: 1,

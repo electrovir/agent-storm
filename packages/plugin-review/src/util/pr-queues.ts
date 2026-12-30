@@ -25,6 +25,7 @@ import {
     getVerdictPrStatus,
     hasRecentVerdict,
     toRepoKey,
+    verdictOverrideDuration,
     type PrReviews,
     type ReviewedRepo,
 } from './pr-reviews.js';
@@ -108,8 +109,8 @@ export type PrQueues = Record<
     PrQueueKind,
     {
         /**
-         * The server's queue from this page load. Undefined until it first answers. Unlike the
-         * cached copy, this is current enough to decide which pull requests can be selected.
+         * The server's queue from this page load. Undefined until it first answers. Unlike the cached
+         * copy, this is current enough to decide which pull requests can be selected.
          */
         queue: ReviewQueue | undefined;
         /** The last page load's queue, shown until `queue` loads. */
@@ -130,25 +131,41 @@ const reviewQueueVerdictWindow = {
     minutes: 15,
 } as const satisfies AnyDuration;
 
-/** Spares each count from refiltering the queue for PRs that have a verdict. */
-const queuedVerdictUrlsByVerdicts = new WeakMap<
+/** Spares each redraw from scanning the queue for PRs that have a verdict. */
+const queuedVerdictRowsByVerdicts = new WeakMap<
     PrReviews['verdicts'],
-    WeakMap<Readonly<ReviewQueue['pullRequests']>, ReadonlyArray<ReviewQueuePr['url']>> | undefined
+    | WeakMap<
+          Readonly<ReviewQueue['pullRequests']>,
+          ReadonlyArray<
+              Readonly<{
+                  index: number;
+                  url: ReviewQueuePr['url'];
+              }>
+          >
+      >
+    | undefined
 >();
 
-function getQueuedVerdictUrls(
+function getQueuedVerdictRows(
     pullRequests: Readonly<ReviewQueue['pullRequests']>,
     verdicts: PrReviews['verdicts'],
 ) {
-    const verdictUrlsByQueue = getOrSetFromMap(queuedVerdictUrlsByVerdicts, verdicts, () => {
+    const verdictRowsByQueue = getOrSetFromMap(queuedVerdictRowsByVerdicts, verdicts, () => {
         return getObjectTypedKeys(verdicts).length ? new WeakMap() : undefined;
     });
     return (
-        verdictUrlsByQueue &&
-        getOrSetFromMap(verdictUrlsByQueue, pullRequests, () => {
+        verdictRowsByQueue &&
+        getOrSetFromMap(verdictRowsByQueue, pullRequests, () => {
             return filterMap(
                 pullRequests,
-                ({url}) => (verdicts[url] ? url : undefined),
+                ({url}, index) => {
+                    return verdicts[url]
+                        ? {
+                              index,
+                              url,
+                          }
+                        : undefined;
+                },
                 check.isDefined,
             );
         })
@@ -170,7 +187,7 @@ export function countPendingReviewPrs({
         return undefined;
     }
     const hiddenKeys = getHiddenPullRequestKeys(hiddenPullRequests);
-    /** Keeps the queue's own array when nothing is hidden, so its cached verdict URLs stay valid. */
+    /** Keeps the queue's own array when nothing is hidden, so its cached verdict rows stay valid. */
     const pullRequests = hiddenKeys
         ? groupPullRequestsByHidden(queuedPullRequests, hiddenKeys).get(false)
         : queuedPullRequests;
@@ -178,12 +195,15 @@ export function countPendingReviewPrs({
     if (!pullRequests) {
         return 0;
     }
+    let now: number | undefined;
     return (
-        getQueuedVerdictUrls(pullRequests, prReviews.verdicts)?.reduce((count, url) => {
+        getQueuedVerdictRows(pullRequests, prReviews.verdicts)?.reduce((count, {url}) => {
+            now ??= Date.now();
             return hasRecentVerdict({
                 prReviews,
                 url,
                 within: reviewQueueVerdictWindow,
+                now,
             })
                 ? count - 1
                 : count;
@@ -203,37 +223,66 @@ export function getShownPrQueues({
     prQueues: Readonly<PrQueues>;
     prReviews: Readonly<PrReviews>;
 }>) {
+    let now: number | undefined;
     return mapObjectValues(prQueues, (kind, queueState) => {
         const shownQueue = findDisplayQueue(queueState);
+        const verdictRows =
+            shownQueue && getQueuedVerdictRows(shownQueue.pullRequests, prReviews.verdicts);
+        const verdictWindow =
+            kind === PrQueueKind.Review ? reviewQueueVerdictWindow : verdictOverrideDuration;
         if (
             !shownQueue ||
-            !getQueuedVerdictUrls(shownQueue.pullRequests, prReviews.verdicts)?.length
+            !verdictRows?.some(({url}) => {
+                now ??= Date.now();
+                return hasRecentVerdict({
+                    prReviews,
+                    url,
+                    within: verdictWindow,
+                    now,
+                });
+            })
         ) {
             return {
                 queue: shownQueue,
                 loadError: queueState.loadError,
             };
         }
+        const queuedPullRequests = shownQueue.pullRequests;
         const verdictSentPrs: ReviewQueuePr[] = [];
         let pullRequests: ReviewQueuePr[] | undefined;
-        shownQueue.pullRequests.forEach((pr, index) => {
-            if (!prReviews.verdicts[pr.url]) {
-                pullRequests?.push(pr);
+        let nextUnchangedIndex = 0;
+        function appendUnchangedRows(endIndex: number) {
+            if (!pullRequests) {
+                return;
+            }
+            for (let index = nextUnchangedIndex; index < endIndex; index++) {
+                const pr = queuedPullRequests[index];
+                if (pr) {
+                    pullRequests.push(pr);
+                }
+            }
+        }
+
+        verdictRows.forEach(({index, url}) => {
+            const pr = queuedPullRequests[index];
+            if (!pr) {
                 return;
             }
             const shouldMoveToReviewed =
                 kind === PrQueueKind.Review &&
                 hasRecentVerdict({
                     prReviews,
-                    url: pr.url,
+                    url,
                     within: reviewQueueVerdictWindow,
+                    now,
                 });
             const prStatus = shouldMoveToReviewed
                 ? undefined
                 : getVerdictPrStatus({
                       prReviews,
-                      url: pr.url,
+                      url,
                       prStatus: pr.prStatus,
+                      now,
                   });
             const shownPr = shouldMoveToReviewed
                 ? undefined
@@ -243,15 +292,19 @@ export function getShownPrQueues({
                         prStatus,
                     }
                   : pr;
-            if (shownPr !== pr) {
-                pullRequests ||= shownQueue.pullRequests.slice(0, index);
+            if (shownPr === pr) {
+                return;
             }
+            appendUnchangedRows(index);
+            pullRequests ||= queuedPullRequests.slice(0, index);
+            nextUnchangedIndex = index + 1;
             if (shownPr) {
-                pullRequests?.push(shownPr);
+                pullRequests.push(shownPr);
             } else {
                 verdictSentPrs.push(pr);
             }
         });
+        appendUnchangedRows(queuedPullRequests.length);
         return {
             queue: pullRequests
                 ? {

@@ -63,7 +63,7 @@ export const VirPaneReview = defineAppElement<{
                 ? html`
                       <${ViraModal.assign({
                           open: true,
-                          modalTitle: 'Trust this repo?',
+                          modalTitle: 'Allow this PR to run code?',
                           modalSubtitle: `Review of ${pullRequest.owner}/${pullRequest.repoName} #${pullRequest.number}`,
                       })}
                           ${listen(ViraModal.events.modalClose, async () => {

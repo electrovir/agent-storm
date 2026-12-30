@@ -34,9 +34,9 @@ export const reviewVerdicts: Record<
 };
 
 /** How long a sent verdict's status is shown in place of GitHub's, which lags behind it. */
-const verdictOverrideDuration: AnyDuration = {
+export const verdictOverrideDuration = {
     minutes: 2,
-};
+} as const satisfies AnyDuration;
 
 export type ReviewedRepo = SelectFrom<ReviewQueuePr, {owner: true; repoName: true}>;
 
@@ -96,15 +96,17 @@ export function hasRecentVerdict({
     prReviews,
     url,
     within,
+    now,
 }: Readonly<{
     prReviews: Readonly<PrReviews>;
     url: string;
     within: AnyDuration;
+    now?: number | undefined;
 }>) {
     const verdict = prReviews.verdicts[url];
     return (
         !!verdict &&
-        Date.now() - verdict.requestedAt <
+        (now ?? Date.now()) - verdict.requestedAt <
             convertDuration(within, {
                 milliseconds: true,
             }).milliseconds
@@ -120,10 +122,12 @@ export function getVerdictPrStatus({
     prReviews,
     url,
     prStatus,
+    now,
 }: Readonly<{
     prReviews: Readonly<PrReviews>;
     url: string;
     prStatus: PrStatus;
+    now?: number | undefined;
 }>) {
     const verdict = prReviews.verdicts[url];
     return verdict &&
@@ -133,6 +137,7 @@ export function getVerdictPrStatus({
             prReviews,
             url,
             within: verdictOverrideDuration,
+            now,
         })
         ? verdict.prStatus
         : undefined;

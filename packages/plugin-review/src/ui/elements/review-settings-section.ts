@@ -1,4 +1,5 @@
 import {defineSettingsSection, SettingsGroup, SettingsSection} from '@agent-storm/core/frontend';
+import {getOrSetFromMap} from '@augment-vir/common';
 import {html, listen, nothing} from 'element-vir';
 import {
     LucideArrowRightIcon,
@@ -9,10 +10,12 @@ import {
     ViraSize,
 } from 'vira';
 import {reviewActivityId} from '../../review-api.js';
-import {listQueueRepos} from '../../util/pr-queues.js';
+import {listQueueRepos, type PrQueues} from '../../util/pr-queues.js';
 import {type ReviewedRepo} from '../../util/pr-reviews.js';
 import {findReviewState} from '../../util/review-state.js';
 import {VirSettingsReview} from './vir-settings-review.element.js';
+
+const queueReposBySnapshot = new WeakMap<Readonly<PrQueues>, ReviewedRepo[]>();
 
 /** The init command run in each new review checkout, and the automation around reviews. */
 export const reviewSettingsSection = defineSettingsSection<ReviewedRepo>({
@@ -35,6 +38,7 @@ export const reviewSettingsSection = defineSettingsSection<ReviewedRepo>({
         'disableAutoManualReview',
     ],
     render({context, settings, details, schemaRows, changeSettings}) {
+        const prQueues = findReviewState(context).prQueues.value;
         return html`
             ${schemaRows}
             ${context.settingsSections.some((section) => section.coreSection === SettingsSection.Ai)
@@ -57,7 +61,9 @@ export const reviewSettingsSection = defineSettingsSection<ReviewedRepo>({
             <${VirSettingsReview.assign({
                 settings,
                 reviewRepo: details,
-                queueRepos: listQueueRepos(findReviewState(context).prQueues.value),
+                queueRepos: getOrSetFromMap(queueReposBySnapshot, prQueues, () => {
+                    return listQueueRepos(prQueues);
+                }),
             })}
                 ${listen(VirSettingsReview.events.settingsChange, (event) => {
                     changeSettings(event.detail);

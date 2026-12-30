@@ -27,7 +27,8 @@ import {Observable} from 'element-vir';
 import {type ManualReviewAction, type ManualReviewTarget} from '../review-api.js';
 import {createPollResponseOrder} from './poll-response-order.js';
 import {reviewPrKey, type PrReviewsObservable, type ReviewVerdict} from './pr-reviews.js';
-import {reviewClient} from './review-client.js';
+import {queueReviewThreadRead, reviewClient} from './review-client.js';
+import {startVisiblePoll} from './visible-poll.js';
 
 /** A verdict can only be posted while the review hasn't posted yet. */
 export const canPostVerdictByStatus: Readonly<Record<ManualReviewStatus, boolean>> = {
@@ -87,7 +88,12 @@ type PaneReviewState = {
     review: ManualReviewState | undefined;
     /** Files `review`'s diff shows that the PR doesn't change, so Reset would fix it. */
     staleReviewFiles: ReadonlyArray<string>;
-    reviewPollHandle: ReturnType<typeof setInterval> | undefined;
+    reviewPoll:
+        | {
+              stop: () => void;
+              statusOnly: boolean;
+          }
+        | undefined;
     /**
      * The review's `lastUpdatedAt` (0 for none) when a manual review was started or reset from
      * here. Once the review records a finished start newer than that, the Diff tab opens.
@@ -103,9 +109,9 @@ type PaneReviewState = {
      * active folder.
      */
     reviewCopyFolder: string | undefined;
-    reviewCopyPollHandle: ReturnType<typeof setInterval> | undefined;
+    stopReviewCopyPoll: (() => void) | undefined;
     /** Looks for the folder's review and watch mode threads while the group is active. */
-    threadPollHandle: ReturnType<typeof setInterval> | undefined;
+    stopThreadPoll: (() => void) | undefined;
     /** A start, reset, or abort clicked here is still running. */
     isActionRunning: boolean;
     /** The server is running an action on the review, whether or not it was clicked here. */
@@ -221,12 +227,12 @@ export function createPaneReview({
             reviewTarget: undefined,
             review: undefined,
             staleReviewFiles: [],
-            reviewPollHandle: undefined,
+            reviewPoll: undefined,
             diffJumpAfter: undefined,
             verdictSentAt: undefined,
             reviewCopyFolder: undefined,
-            reviewCopyPollHandle: undefined,
-            threadPollHandle: undefined,
+            stopReviewCopyPoll: undefined,
+            stopThreadPoll: undefined,
             isActionRunning: false,
             isReviewRunning: false,
             actionAwaitingTrust: undefined,
@@ -318,21 +324,21 @@ export function createPaneReview({
         }
     }
 
-    async function loadReview() {
-        const {reviewTarget, reviewPollHandle} = observable.value;
-        if (!reviewTarget || !reviewPollHandle) {
+    async function loadReview(statusOnly: boolean) {
+        const reviewTarget = observable.value.reviewTarget;
+        if (!reviewTarget) {
             return;
         }
         const requestNumber = reviewPollOrder.startRequest();
         try {
             const {review, isRunning, staleFiles} = await reviewClient.call(
                 'readManualReviewState',
-                reviewTarget,
+                {
+                    ...reviewTarget,
+                    statusOnly,
+                },
             );
-            if (
-                observable.value.reviewPollHandle === reviewPollHandle &&
-                reviewPollOrder.acceptResponse(requestNumber)
-            ) {
+            if (reviewPollOrder.acceptResponse(requestNumber)) {
                 update({
                     review: review || undefined,
                     isReviewRunning: isRunning,
@@ -345,8 +351,8 @@ export function createPaneReview({
     }
 
     async function loadReviewCopy() {
-        const {reviewTarget, reviewCopyPollHandle} = observable.value;
-        if (!reviewTarget || !reviewCopyPollHandle) {
+        const reviewTarget = observable.value.reviewTarget;
+        if (!reviewTarget) {
             return;
         }
         const requestNumber = reviewCopyPollOrder.startRequest();
@@ -355,10 +361,7 @@ export function createPaneReview({
                 folder,
                 number: reviewTarget.number,
             });
-            if (
-                observable.value.reviewCopyPollHandle === reviewCopyPollHandle &&
-                reviewCopyPollOrder.acceptResponse(requestNumber)
-            ) {
+            if (reviewCopyPollOrder.acceptResponse(requestNumber)) {
                 update({
                     reviewCopyFolder: response.folder || undefined,
                 });
@@ -368,22 +371,23 @@ export function createPaneReview({
         }
     }
 
-    /** Adds a tab showing a review or watch mode thread, in the background unless `isShown`. */
+    /** Adds a background tab for a newly found Review or Watch thread. */
     function addThreadTab({
         threadId,
         origin,
-        isShown,
     }: Readonly<{
         threadId: string;
         origin: ThreadOrigin;
-        isShown: boolean;
     }>) {
         const tabId = `${aiChatPaneId}:${threadId}`;
+        if (addedThreadTabIds.has(tabId)) {
+            return;
+        }
         addedThreadTabIds.add(tabId);
         uiLayout.updateTabLayout({
             folder: layoutKey,
             update(current) {
-                if (!current || (!isShown && current.tabs[tabId])) {
+                if (!current || current.tabs[tabId]) {
                     return current;
                 }
                 const added = addTab(current, {
@@ -396,19 +400,16 @@ export function createPaneReview({
                         },
                     },
                 });
-                return isShown
-                    ? added
-                    : {
-                          ...added,
-                          groups: mapObjectValues(added.groups, (groupId, group) => {
-                              return {
-                                  ...group,
-                                  activeTabId:
-                                      current.groups[groupId]?.activeTabId || group.activeTabId,
-                              };
-                          }),
-                          activeGroupId: current.activeGroupId,
-                      };
+                return {
+                    ...added,
+                    groups: mapObjectValues(added.groups, (groupId, group) => {
+                        return {
+                            ...group,
+                            activeTabId: current.groups[groupId]?.activeTabId || group.activeTabId,
+                        };
+                    }),
+                    activeGroupId: current.activeGroupId,
+                };
             },
         });
     }
@@ -416,22 +417,11 @@ export function createPaneReview({
     async function loadReviewThreads() {
         const requestNumber = threadPollOrder.startRequest();
         try {
-            const {threads} = await reviewClient.call('readReviewThreads', {
-                folder,
-            });
+            const {threads} = await queueReviewThreadRead(folder);
             if (!threadPollOrder.acceptResponse(requestNumber)) {
                 return;
             }
-            threads
-                .filter((thread) => {
-                    return !addedThreadTabIds.has(`${aiChatPaneId}:${thread.threadId}`);
-                })
-                .forEach((thread) => {
-                    addThreadTab({
-                        ...thread,
-                        isShown: false,
-                    });
-                });
+            threads.forEach(addThreadTab);
         } catch {
             /** The next poll tries again. */
         }
@@ -619,54 +609,51 @@ export function createPaneReview({
                     });
                 }
             }
-            if ((!active || hasReviewTargetChanged) && observable.value.reviewPollHandle) {
-                clearInterval(observable.value.reviewPollHandle);
+            const statusOnly = !isDiffDisplayed;
+            if (
+                observable.value.reviewPoll &&
+                (!active ||
+                    hasReviewTargetChanged ||
+                    observable.value.reviewPoll.statusOnly !== statusOnly)
+            ) {
+                observable.value.reviewPoll.stop();
+                reviewPollOrder.discardPendingResponses();
                 update({
-                    reviewPollHandle: undefined,
+                    reviewPoll: undefined,
+                    staleReviewFiles: [],
                 });
             }
-            if (reviewTarget && active && !observable.value.reviewPollHandle) {
+            if (reviewTarget && active && !observable.value.reviewPoll) {
                 update({
-                    reviewPollHandle: setInterval(
-                        () => {
-                            void loadReview();
-                        },
-                        convertDuration(
-                            {
+                    reviewPoll: {
+                        statusOnly,
+                        stop: startVisiblePoll({
+                            interval: {
                                 seconds: 2,
                             },
-                            {
-                                milliseconds: true,
+                            poll() {
+                                return loadReview(statusOnly);
                             },
-                        ).milliseconds,
-                    ),
+                        }),
+                    },
                 });
-                void loadReview();
             }
 
-            if (!active && observable.value.threadPollHandle) {
-                clearInterval(observable.value.threadPollHandle);
+            if (!active && observable.value.stopThreadPoll) {
+                observable.value.stopThreadPoll();
                 threadPollOrder.discardPendingResponses();
                 update({
-                    threadPollHandle: undefined,
+                    stopThreadPoll: undefined,
                 });
             }
-            if (active && !observable.value.threadPollHandle) {
-                void loadReviewThreads();
+            if (active && !observable.value.stopThreadPoll) {
                 update({
-                    threadPollHandle: setInterval(
-                        () => {
-                            void loadReviewThreads();
+                    stopThreadPoll: startVisiblePoll({
+                        interval: {
+                            seconds: 5,
                         },
-                        convertDuration(
-                            {
-                                seconds: 5,
-                            },
-                            {
-                                milliseconds: true,
-                            },
-                        ).milliseconds,
-                    ),
+                        poll: loadReviewThreads,
+                    }),
                 });
             }
 
@@ -674,30 +661,23 @@ export function createPaneReview({
                 isDiffDisplayed && !reviewPullRequest && active && !!reviewTarget;
             if (
                 (!shouldPollReviewCopy || hasReviewTargetChanged) &&
-                observable.value.reviewCopyPollHandle
+                observable.value.stopReviewCopyPoll
             ) {
-                clearInterval(observable.value.reviewCopyPollHandle);
+                observable.value.stopReviewCopyPoll();
+                reviewCopyPollOrder.discardPendingResponses();
                 update({
-                    reviewCopyPollHandle: undefined,
+                    stopReviewCopyPoll: undefined,
                 });
             }
-            if (shouldPollReviewCopy && !observable.value.reviewCopyPollHandle) {
+            if (shouldPollReviewCopy && !observable.value.stopReviewCopyPoll) {
                 update({
-                    reviewCopyPollHandle: setInterval(
-                        () => {
-                            void loadReviewCopy();
+                    stopReviewCopyPoll: startVisiblePoll({
+                        interval: {
+                            seconds: 5,
                         },
-                        convertDuration(
-                            {
-                                seconds: 5,
-                            },
-                            {
-                                milliseconds: true,
-                            },
-                        ).milliseconds,
-                    ),
+                        poll: loadReviewCopy,
+                    }),
                 });
-                void loadReviewCopy();
             }
         },
         /** What both the Diff tab's and the Review pane's Approve and Request Changes run. */
@@ -773,9 +753,11 @@ export function createPaneReview({
             }
         },
         destroy() {
-            clearInterval(observable.value.reviewPollHandle);
-            clearInterval(observable.value.reviewCopyPollHandle);
-            clearInterval(observable.value.threadPollHandle);
+            observable.value.reviewPoll?.stop();
+            reviewPollOrder.discardPendingResponses();
+            observable.value.stopReviewCopyPoll?.();
+            reviewCopyPollOrder.discardPendingResponses();
+            observable.value.stopThreadPoll?.();
             threadPollOrder.discardPendingResponses();
             verdictResponseOrder.discardPendingResponses();
             destroyObservable();
