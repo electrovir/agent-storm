@@ -2,7 +2,7 @@ import {UserRole} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdtempSync, rmSync} from 'node:fs';
-import {mkdir} from 'node:fs/promises';
+import {mkdir, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -24,6 +24,7 @@ const {ActivityKind, recordActivity, getActivityLookup, forgetActivity} = await 
     './folder-activity.js'
 );
 const {findRequestUser} = await import('./request-user.js');
+const {loadFolderSettings} = await import('./folder-settings.js');
 const {loadSettings, saveSettings} = await import('./settings.js');
 const {withTestUserStore} = await import('./users-database.mock.js');
 
@@ -167,7 +168,7 @@ describe('createWorktree', () => {
         );
     });
 
-    it('trusts the new worktree of a trusted folder', async () => {
+    it('trusts the new worktree of a trusted folder and reads its settings file', async () => {
         const repoParent = join(dataDir, 'trusted-repos');
         const folder = join(repoParent, 'repo');
         await mkdir(folder, {
@@ -183,6 +184,26 @@ describe('createWorktree', () => {
                 seconds: 30,
             },
         });
+        await mkdir(join(folder, '.agent-storm'));
+        await writeFile(
+            join(folder, '.agent-storm', 'agent-storm.config.json'),
+            JSON.stringify({
+                reviewSkill: '/review-branch local',
+            }),
+        );
+        await runCommand(
+            'git',
+            [
+                'add',
+                '.',
+            ],
+            {
+                cwd: folder,
+                timeout: {
+                    seconds: 30,
+                },
+            },
+        );
         await runCommand(
             'git',
             [
@@ -191,7 +212,6 @@ describe('createWorktree', () => {
                 '-c',
                 'user.email=test@example.com',
                 'commit',
-                '--allow-empty',
                 '-m',
                 'init',
             ],
@@ -206,11 +226,18 @@ describe('createWorktree', () => {
             folder,
             isTrusted: true,
         });
+        /** Caches the empty answer a folder poll during the checkout would get. */
+        assert.isEmpty(await loadFolderSettings(join(repoParent, 'new-worktree')));
         const {worktreePath} = await pluginServerHost.createWorktree({
             folder,
             name: 'new-worktree',
         });
         assert.isTrue(await isFolderTrusted(worktreePath));
+        assert.deepEquals(await loadFolderSettings(worktreePath), [
+            {
+                reviewSkill: '/review-branch local',
+            },
+        ]);
     });
 
     it('refuses a folder nobody trusted before running any of its code', async () => {
