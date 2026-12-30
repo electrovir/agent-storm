@@ -6,7 +6,6 @@ import {
     getMemberAccess,
     GitHubPollingDisableReason,
     PaneKind,
-    PaneStatus,
     PrStatus,
     WatchModeStatus,
     type FolderInfo,
@@ -23,6 +22,7 @@ import {
     log,
     mapEnumToObject,
     PromiseQueue,
+    removeDuplicates,
     wait,
     wrapPromiseInTimeout,
     type Primitive,
@@ -68,7 +68,7 @@ import {
     type RepoSlug,
 } from './git.js';
 import {applyPluginPrStatusOverrides} from './plugin-folder-hooks.js';
-import {getPaneStatusLookup} from './pty.js';
+import {emptyPaneStatuses, getPaneStatusLookup} from './pty.js';
 import {findRequestUser} from './request-user.js';
 import {loadSettingsSnapshot} from './settings.js';
 import {getUserStore} from './users-database.js';
@@ -397,10 +397,7 @@ function refreshRepoPrMaps(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
     return fetching;
 }
 
-/**
- * Refreshes, before the sweep walks its folders, every repo the walk would refresh one folder at a
- * time, so they share GitHub calls instead of spending one each.
- */
+/** Refreshes the due repos together and returns the folders whose PR maps were fetched. */
 async function refreshDueRepoPrMaps({
     targets,
     prRefreshTtlByRepo,
@@ -409,7 +406,11 @@ async function refreshDueRepoPrMaps({
     prRefreshTtlByRepo: ReadonlyMap<string, RepoPrRefreshTtl | undefined>;
 }>) {
     /** Skipped targets add nothing, instead of an object each that is filtered out afterward. */
-    const lookups: {slug: Readonly<RepoSlug>; refreshTtl: RepoPrRefreshTtl}[] = [];
+    const lookups: {
+        folder: string;
+        slug: Readonly<RepoSlug>;
+        refreshTtl: RepoPrRefreshTtl;
+    }[] = [];
     for (const target of targets) {
         if (target.isWorktreeRoot) {
             continue;
@@ -422,58 +423,54 @@ async function refreshDueRepoPrMaps({
         const slug = check.isPromise(slugRead) ? await slugRead : slugRead;
         if (slug) {
             lookups.push({
+                folder: target.folder,
                 slug,
                 refreshTtl,
             });
         }
     }
     /** Another sweep can fetch an earlier repo while we resolve the remaining remotes. */
-    const dueSlugsByRepo = lookups.reduce<Map<string, Readonly<RepoSlug>> | undefined>(
-        (batch, {slug, refreshTtl}) => {
-            const key = repoCacheKey(slug);
-            if (
-                !batch?.has(key) &&
-                isRepoPrMapDue(key, refreshTtl) &&
-                !repoPrFetchesInFlight.has(key)
-            ) {
-                /** The Map is created only for a repo that is due, so an idle sweep allocates none. */
-                return (batch || new Map()).set(key, slug);
-            }
-            return batch;
-        },
-        undefined,
+    const due = new Map<string, Readonly<RepoSlug>>();
+    const fetches = new Set<ReturnType<typeof refreshRepoPrMaps>>();
+    lookups.forEach(({slug, refreshTtl}) => {
+        const key = repoCacheKey(slug);
+        if (due.has(key) || !isRepoPrMapDue(key, refreshTtl)) {
+            return;
+        }
+        const pending = repoPrFetchesInFlight.get(key);
+        if (pending) {
+            fetches.add(pending);
+        } else {
+            due.set(key, slug);
+        }
+    });
+    if (due.size) {
+        fetches.add(refreshRepoPrMaps([...due.values()]));
+    }
+    if (!fetches.size) {
+        return [];
+    }
+    const refreshedKeys = new Set<string>();
+    (await Promise.all(fetches)).forEach((keys) => {
+        keys?.forEach((key) => refreshedKeys.add(key));
+    });
+    return filterMap(
+        lookups,
+        ({folder, slug}) => (refreshedKeys.has(repoCacheKey(slug)) ? folder : undefined),
+        check.isDefined,
     );
-    if (!dueSlugsByRepo) {
-        return;
-    }
-    try {
-        await refreshRepoPrMaps([...dueSlugsByRepo.values()]);
-    } catch (error) {
-        log.warning(`Failed to look up PRs: ${extractErrorMessage(error)}`);
-    }
 }
 
-async function getCachedPrInfo(
-    {folder}: SelectFrom<RefreshTarget, {folder: true}>,
-    branch: string,
-    refreshTtl: RepoPrRefreshTtl | undefined,
-): Promise<PrInfo | null> {
-    const slugRead = readRepoSlug(folder);
-    const slug = check.isPromise(slugRead) ? await slugRead : slugRead;
-    if (!slug) {
-        return null;
-    }
+async function getCachedPrInfo({
+    folder,
+    branch,
+    slug,
+}: Readonly<{
+    folder: string;
+    branch: string;
+    slug: Readonly<RepoSlug>;
+}>) {
     const key = repoCacheKey(slug);
-    if (isRepoPrMapDue(key, refreshTtl)) {
-        /**
-         * Folder sweeps can overlap (see {@link refreshFolderInfoNow}), and both would fetch the
-         * repo.
-         */
-        await (repoPrFetchesInFlight.get(key) ||
-            refreshRepoPrMaps([
-                slug,
-            ]));
-    }
     const cachedPr = repoPrCache.get(key)?.prsByBranch.get(branch);
     const pr = cachedPr && applyHeldPrStatus(cachedPr);
     if (!pr) {
@@ -509,7 +506,10 @@ const refreshTargetKeys = getObjectTypedKeys(
     refreshTargetShape.default satisfies Readonly<Record<string, Primitive>>,
 );
 
-function createFolderLayout(targets: ReadonlyArray<RefreshTarget>) {
+function createFolderLayout(
+    targets: ReadonlyArray<RefreshTarget>,
+    hasUnexpectedTargetKeys = false,
+) {
     const targetsByNormalizedPath = new Map<string, RefreshTarget>();
     const newestWorktreesByRepo = new Map<string, RefreshTarget>();
     /** Created on the first alias, since most folders have none. */
@@ -538,9 +538,7 @@ function createFolderLayout(targets: ReadonlyArray<RefreshTarget>) {
         targets,
         targetsByNormalizedPath,
         newestWorktreesByRepo,
-        hasExpectedTargetKeys: targets.every((target) => {
-            return getObjectTypedKeys(target).length === refreshTargetKeys.length;
-        }),
+        hasUnexpectedTargetKeys,
     };
 }
 
@@ -629,24 +627,32 @@ function toFolderPrFields(pr: Readonly<PrInfo> | null) {
 async function buildFolderInfo({
     target,
     readPanes,
-    prRefreshTtl,
 }: Readonly<{
     target: RefreshTarget;
     readPanes: PaneStatusLookup['readPanes'];
-    prRefreshTtl: RepoPrRefreshTtl | undefined;
 }>) {
     const requestId = ++refreshState.latestFolderInfoRequestId;
     const gitRead = getGitInfo(target.folder);
-    const git = check.isPromise(gitRead) ? await gitRead : gitRead;
+    const waitedForStatus = check.isPromise(gitRead);
+    const git = waitedForStatus ? await gitRead : gitRead;
+    const prBranch = target.isWorktreeRoot ? null : git.branch;
+    const slugRead = prBranch ? readRepoSlug(target.folder) : null;
+    const waitedForOrigin = check.isPromise(slugRead);
+    const slug = waitedForOrigin ? await slugRead : slugRead;
     const pr =
-        target.isWorktreeRoot || !git.branch
-            ? null
-            : await getCachedPrInfo(target, git.branch, prRefreshTtl);
+        prBranch && slug
+            ? await getCachedPrInfo({
+                  folder: target.folder,
+                  branch: prBranch,
+                  slug,
+              })
+            : null;
     if (pr) {
         markRepoHadPr(repoActivityKey(target));
     }
     return {
         requestId,
+        waitedForGit: waitedForStatus || waitedForOrigin,
         info: {
             ...createFolderInfoBase(target, git),
             ...toFolderPrFields(pr),
@@ -799,8 +805,10 @@ export function findParentRepoPath(folder: string) {
 }
 
 export function findFolderRepoPath(folder: string) {
-    const normalizedFolder = normalizeLayoutPath(folder);
-    const target = findTargetByNormalizedPath(normalizedFolder);
+    const indexedTarget = findTargetByNormalizedPath(folder);
+    const normalizedFolder = indexedTarget ? folder : normalizePath(folder);
+    const target =
+        normalizedFolder === folder ? indexedTarget : findTargetByNormalizedPath(normalizedFolder);
     if (!target) {
         return undefined;
     }
@@ -890,14 +898,13 @@ export function filterVisibleTargets(
     targets: ReadonlyArray<RefreshTarget>,
     access: ReturnType<typeof getMemberAccess>,
 ) {
-    return access
-        ? targets.filter((target) => {
-              return canAccessFolder({
-                  access,
-                  repoPath: repoActivityKey(target),
-              });
-          })
-        : targets;
+    const visibleTargets = targets.filter((target) => {
+        return canAccessFolder({
+            access,
+            repoPath: repoActivityKey(target),
+        });
+    });
+    return visibleTargets.length === targets.length ? targets : visibleTargets;
 }
 
 /**
@@ -943,9 +950,7 @@ export async function getCachedFolders(): Promise<FolderInfo[]> {
         const base = cache.get(path) || readFolderPlaceholder(target);
         return {
             ...base,
-            panes: paneStatusLookup?.readPanes(path) || {
-                [PaneKind.Shell]: PaneStatus.None,
-            },
+            panes: paneStatusLookup?.readPanes(path) || emptyPaneStatuses,
             sessionStatuses: paneStatusLookup?.readSessions(path) || [],
             /**
              * Overlaid like `sessionStatuses` rather than baked into the sweep's cache: a keystroke
@@ -1050,10 +1055,12 @@ async function loadPersistedCache(): Promise<void> {
     if (!persisted) {
         return;
     }
+    const targets = persisted.targets.filter((target) => {
+        return checkValidShape(target, refreshTargetShape);
+    });
     refreshState.layout = createFolderLayout(
-        persisted.targets.filter((target) => {
-            return checkValidShape(target, refreshTargetShape);
-        }),
+        targets,
+        targets.some((target) => getObjectTypedKeys(target).length !== refreshTargetKeys.length),
     );
     persisted.entries.forEach(
         ([
@@ -1065,9 +1072,9 @@ async function loadPersistedCache(): Promise<void> {
             }
             setCachedFolderInfo(path, info);
             /**
-             * Seed the eligibility set from last session's markers. Without this, upgrading into
-             * the eligibility rule would make every repo whose PRs are already known ineligible
-             * until something made it active again.
+             * Seed the eligibility set from last session's markers. Without this, upgrading into the
+             * eligibility rule would make every repo whose PRs are already known ineligible until
+             * something made it active again.
              */
             if (info.prUrl) {
                 everHadPrRepoPaths.add(info.parentRepoPath || info.path);
@@ -1140,9 +1147,9 @@ async function loadPersistedGithubCache(): Promise<void> {
                 },
             );
             /**
-             * Age is deliberately not checked. `fetchedAt` is carried through as-is so the TTL
-             * tiers schedule a refresh, and until that refresh lands the sidebar shows last
-             * session's PR markers instead of nothing.
+             * Age is deliberately not checked. `fetchedAt` is carried through as-is so the TTL tiers
+             * schedule a refresh, and until that refresh lands the sidebar shows last session's PR
+             * markers instead of nothing.
              */
             repoPrCache.set(key, {
                 fetchedAt: entry.fetchedAt,
@@ -1155,14 +1162,6 @@ async function loadPersistedGithubCache(): Promise<void> {
     });
 }
 
-/**
- * Pause between consecutive folder refreshes within a sweep. Each folder costs a `git status`, plus
- * a `rev-list` when the branch has no upstream; spreading them out keeps the backend from pegging a
- * core when the user has many configured repos.
- */
-const perFolderDelay: AnyDuration = {
-    milliseconds: 100,
-};
 /**
  * Idle pause after each complete sweep. Short enough that the sidebar's `*` / `+` markers reflect
  * dirty / not pushed state soon after git activity in a folder being worked in. PR fetches
@@ -1247,34 +1246,31 @@ export function listenToFolderPrChanges(listener: (info: Readonly<FolderInfo>) =
 async function refreshOnce({
     target,
     readPanes,
-    prRefreshTtl,
 }: Readonly<{
     target: RefreshTarget;
     readPanes: PaneStatusLookup['readPanes'];
-    prRefreshTtl: RepoPrRefreshTtl | undefined;
-}>): Promise<void> {
+}>) {
     /** Stamped up front so a failing folder waits like any other instead of retrying every sweep. */
     lastRefreshedAtMsByFolder.set(target.folder, Date.now());
     refreshState.sweepingFolder = target.folder;
     try {
-        storeFolderInfo(
-            /**
-             * A hung filesystem leaves git stuck in the kernel, where even a kill can't end it, and
-             * waiting on it would stall the refresh of every folder after this one.
-             */
-            await wrapPromiseInTimeout(
-                {
-                    seconds: 20,
-                },
-                buildFolderInfo({
-                    target,
-                    readPanes,
-                    prRefreshTtl,
-                }),
-                `Reading ${target.folder} took too long.`,
-            ),
+        /**
+         * A hung filesystem leaves git stuck in the kernel, where even a kill can't end it, and
+         * waiting on it would stall the refresh of every folder after this one.
+         */
+        const result = await wrapPromiseInTimeout(
+            {
+                seconds: 20,
+            },
+            buildFolderInfo({
+                target,
+                readPanes,
+            }),
+            `Reading ${target.folder} took too long.`,
         );
+        storeFolderInfo(result);
         loggedRefreshErrors.delete(target.folder);
+        return result.waitedForGit;
     } catch (error) {
         /** Swallowed so one bad repo doesn't stop the sweep. */
         const message = extractErrorMessage(error);
@@ -1282,8 +1278,34 @@ async function refreshOnce({
             loggedRefreshErrors.set(target.folder, message);
             log.warning(`Failed to refresh ${target.folder}: ${message}`);
         }
+        return true;
     } finally {
         refreshState.sweepingFolder = undefined;
+    }
+}
+
+async function refreshFolders({
+    targets,
+    readPanes,
+}: Readonly<{
+    targets: ReadonlyArray<RefreshTarget>;
+    readPanes: PaneStatusLookup['readPanes'];
+}>) {
+    /** Parallel Git reads across all configured folders can saturate the server. */
+    for (const [
+        index,
+        target,
+    ] of targets.entries()) {
+        const needsDelay = await refreshOnce({
+            target,
+            readPanes,
+        });
+        if (needsDelay && index < targets.length - 1) {
+            /** Space out Git subprocesses across large sweeps. */
+            await wait({
+                milliseconds: 100,
+            });
+        }
     }
 }
 
@@ -1320,7 +1342,6 @@ async function refreshCachedFolderInfo(folder: string) {
                 readPanes() {
                     return mapEnumToObject(PaneKind, (kind) => previous.panes[kind]);
                 },
-                prRefreshTtl: undefined,
             }),
         );
     } catch (error) {
@@ -1561,9 +1582,9 @@ async function prepareSweep() {
         return undefined;
     }
     refreshState.publishedLayoutRequestId = requestId;
-    const {targets: previousTargets, hasExpectedTargetKeys} = refreshState.layout;
+    const {targets: previousTargets, hasUnexpectedTargetKeys} = refreshState.layout;
     const haveTargetsChanged =
-        !hasExpectedTargetKeys ||
+        hasUnexpectedTargetKeys ||
         previousTargets.length !== targets.length ||
         targets.some((target, index) => {
             const previous = previousTargets[index];
@@ -1580,12 +1601,6 @@ async function prepareSweep() {
     }
     return {
         settings,
-        /** Every account's activity, since the sweep refreshes what any of them shows. */
-        readRepoActivity: getActivityLookup({
-            user: undefined,
-            kind: ActivityKind.Repo,
-            normalizedPaths: refreshState.layout.targetsByNormalizedPath,
-        }),
         layout: refreshState.layout,
         haveTargetsChanged,
     };
@@ -1604,9 +1619,11 @@ async function runSweep() {
 
 async function refreshSweepFolders({
     settings,
-    readRepoActivity,
     layout: {targets, targetsByNormalizedPath},
-}: Readonly<NonNullable<Awaited<ReturnType<typeof prepareSweep>>>>) {
+}: Readonly<{
+    settings: Readonly<Settings>;
+    layout: ReturnType<typeof createFolderLayout>;
+}>) {
     if (githubPollingState.autoDisable && !isAutoDisabled()) {
         githubPollingState.autoDisable = undefined;
         await persistAutoDisable();
@@ -1615,6 +1632,12 @@ async function refreshSweepFolders({
         pruneAndPersistFolderCache();
         return;
     }
+    /** Every account's activity, since the sweep refreshes what any of them shows. */
+    const readRepoActivity = getActivityLookup({
+        user: undefined,
+        kind: ActivityKind.Repo,
+        normalizedPaths: targetsByNormalizedPath,
+    });
     const {readPanes, hasLivePane} = await getPaneStatusLookup();
     const disabledGitHubPolling = isGitHubPollingDisabled(settings);
     const repoActivityByPath = new Map<string, number>();
@@ -1683,28 +1706,49 @@ async function refreshSweepFolders({
                   nowMs,
               })
             : undefined;
-    if (prRefreshTtlByRepo) {
-        await refreshDueRepoPrMaps({
-            targets: dueTargets,
-            prRefreshTtlByRepo,
-        });
-    }
-    /** Sequential on purpose: parallel refresh is what created the original 100% CPU problem. */
-    for (const [
-        index,
-        target,
-    ] of dueTargets.entries()) {
-        await refreshOnce({
-            target,
-            readPanes,
-            /** Disabled polling still serves the cached PRs. It only skips fetching new ones. */
-            prRefreshTtl: prRefreshTtlByRepo?.get(repoActivityKey(target)),
-        });
-        if (index < dueTargets.length - 1) {
-            await wait(perFolderDelay);
-        }
-    }
+    const refreshedPrFolders = prRefreshTtlByRepo
+        ? refreshDueRepoPrMaps({
+              targets: dueTargets,
+              prRefreshTtlByRepo,
+          }).catch((error: unknown) => {
+              log.warning(`Failed to look up PRs: ${extractErrorMessage(error)}`);
+              return [];
+          })
+        : undefined;
+    /** The first snapshot includes its PR so Watch treats an existing PR as part of discovery. */
+    const initialPaths: string[] = [];
+    await refreshFolders({
+        targets: refreshedPrFolders
+            ? dueTargets.filter((target) => {
+                  if (
+                      cache.has(target.folder) ||
+                      target.isWorktreeRoot ||
+                      !prRefreshTtlByRepo?.get(repoActivityKey(target))
+                  ) {
+                      return true;
+                  }
+                  initialPaths.push(target.folder);
+                  return false;
+              })
+            : dueTargets,
+        readPanes,
+    });
     pruneAndPersistFolderCache();
+    const updatedPrFolders = await refreshedPrFolders;
+    if (initialPaths.length || updatedPrFolders?.length) {
+        await refreshFolders({
+            targets: filterMap(
+                removeDuplicates([
+                    ...initialPaths,
+                    ...(updatedPrFolders || []),
+                ]),
+                findFolderTarget,
+                check.isDefined,
+            ),
+            readPanes,
+        });
+        pruneAndPersistFolderCache();
+    }
 }
 
 function pruneAndPersistFolderCache() {
@@ -1750,6 +1794,17 @@ export async function refreshFolderInfoNow(): Promise<void> {
     }
     persistCache();
     void refreshSweepFolders(sweep).catch(logSweepFailure);
+}
+
+/** Applies current settings to Git and PR refreshes for the published checkout layout. */
+export async function refreshFolderMetadata() {
+    const settings = await loadSettingsSnapshot().catch(() => undefined);
+    if (settings) {
+        await refreshSweepFolders({
+            settings,
+            layout: refreshState.layout,
+        }).catch(logSweepFailure);
+    }
 }
 
 /** Never let a sweep failure crash the process or end the loop; the next sweep tries again. */

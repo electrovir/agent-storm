@@ -1,4 +1,11 @@
-import {isOwnedByUser, savedRepoShape, type PublicUser, type SavedRepo} from '@agent-storm/common';
+import {
+    canAccessFolder,
+    getMemberAccess,
+    isOwnedByUser,
+    savedRepoShape,
+    type PublicUser,
+    type SavedRepo,
+} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
@@ -448,7 +455,7 @@ type SavedRepoPath = Readonly<SelectFrom<SavedRepo, {path: true}>>;
 const canonicalActivityPaths = new WeakMap<SavedRepoPath, string>();
 const repoActivityRows = new WeakMap<SavedRepoPath, Readonly<SavedRepo>>();
 
-/** The saved repos, each with when `user` last opened it or one of its worktrees, and hid it. */
+/** The saved repos visible to `user`, with their hide and repo or worktree activity timestamps. */
 export function addRepoActivity({
     repos,
     user,
@@ -456,7 +463,8 @@ export function addRepoActivity({
     repos: ReadonlyArray<SavedRepoPath>;
     user: Readonly<PublicUser> | undefined;
 }>) {
-    if (!repos.length) {
+    const access = getMemberAccess(user);
+    if (!repos.length || (access && !access.folders.length)) {
         return [];
     }
     const visibleActivity = listVisibleActivity(user);
@@ -466,8 +474,7 @@ export function addRepoActivity({
     const readHiddenTimestamp = visibleActivity.length
         ? createActivityTimestampLookup(visibleActivity, ActivityKind.Hidden)
         : undefined;
-    return repos.map((repo) => {
-        const path = repo.path;
+    function readActivityRow(repo: SavedRepoPath, path: string) {
         const shouldNormalize =
             !!readInteractionTimestamp && canonicalActivityPaths.get(repo) !== path;
         const activityPath = shouldNormalize ? normalizePath(path) : path;
@@ -495,7 +502,16 @@ export function addRepoActivity({
         });
         repoActivityRows.set(repo, row);
         return row;
-    });
+    }
+
+    return repos
+        .filter((repo) => {
+            return canAccessFolder({
+                access,
+                repoPath: repo.path,
+            });
+        })
+        .map((repo) => readActivityRow(repo, repo.path));
 }
 
 /**

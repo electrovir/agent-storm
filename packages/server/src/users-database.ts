@@ -5,6 +5,7 @@ import {
     awaitedForEach,
     omitObjectKeys,
     randomString,
+    selectFrom,
     type MaybePromise,
     type UnknownObject,
 } from '@augment-vir/common';
@@ -285,12 +286,6 @@ export function createUserStore(database: Readonly<PrismaClient>) {
             });
             return parseSavedSettings(user.settings);
         },
-        async readAccountSettingsRevision(userId: PublicUser['id']) {
-            const user = await readActiveAccount(userId, {
-                updatedAt: true,
-            });
-            return user.updatedAt.getTime();
-        },
         async writeAccountSettings({
             userId,
             savedSettings,
@@ -336,7 +331,7 @@ export function createUserStore(database: Readonly<PrismaClient>) {
              * reset.
              */
             readSessionStartedAt: () => MaybePromise<number | undefined>;
-        }>): Promise<PublicUser | undefined> {
+        }>) {
             const user = await database.user.findFirst({
                 where: {
                     id: userId,
@@ -345,6 +340,7 @@ export function createUserStore(database: Readonly<PrismaClient>) {
                 select: {
                     ...publicUserSelect,
                     sessionsResetAt: true,
+                    updatedAt: true,
                 },
             });
             if (
@@ -354,11 +350,10 @@ export function createUserStore(database: Readonly<PrismaClient>) {
             ) {
                 return undefined;
             }
-            return toPublicUser(
-                omitObjectKeys(user, [
-                    'sessionsResetAt',
-                ]),
-            );
+            return {
+                user: toPublicUser(selectFrom(user, publicUserSelect)),
+                accountSettingsRevision: user.updatedAt.getTime(),
+            };
         },
         async readAiPrompt(userId: PublicUser['id']) {
             const user = await readActiveAccount(userId, {

@@ -2164,6 +2164,12 @@ export function buildPluginOnboardingStepId({
     return `${pluginId}:${name}`;
 }
 
+const startAtLoginStatusShape = defineShape({
+    /** Only a release started by `npx agent-storm`, on macOS or Linux, can start at login. */
+    canStartAtLogin: false,
+    isStartAtLoginEnabled: false,
+});
+
 /** The first-run setup's steps that are still to do, and what the steps check. */
 const onboardingStatusShape = defineShape({
     /**
@@ -2176,9 +2182,7 @@ const onboardingStatusShape = defineShape({
     ],
     /** `gh auth status` succeeds. */
     isGitHubConnected: false,
-    /** Only a release started by `npx agent-storm`, on macOS or Linux, can start at login. */
-    canStartAtLogin: false,
-    isStartAtLoginEnabled: false,
+    ...startAtLoginStatusShape.default,
 });
 
 export const onboardingEndpoint = defineEndpoint({
@@ -2200,24 +2204,31 @@ export const onboardingEndpoint = defineEndpoint({
             }),
             responses: {
                 [HttpStatus.Ok]: {
-                    responseData: onboardingStatusShape,
+                    responseData: okResponseShape,
                 },
             },
         },
     },
 });
 
-/** Adds or removes the login item. It takes effect at the next login and doesn't start anything now. */
 export const startAtLoginEndpoint = defineEndpoint({
     path: '/start-at-login',
     requests: {
+        [HttpMethod.Get]: {
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: startAtLoginStatusShape,
+                },
+            },
+        },
+        /** Adds or removes the login item. The change takes effect at the next login. */
         [HttpMethod.Post]: {
             requestData: defineShape({
                 isEnabled: false,
             }),
             responses: {
                 [HttpStatus.Ok]: {
-                    responseData: onboardingStatusShape,
+                    responseData: startAtLoginStatusShape,
                 },
             },
         },

@@ -154,6 +154,7 @@ import {
     findParentRepoPath,
     getCachedFolders,
     refreshFolderInfoNow,
+    refreshFolderMetadata,
     startFolderInfoRefreshLoop,
 } from './folder-info.js';
 import {
@@ -183,6 +184,7 @@ import {
     finishEditedNotificationsStep,
     finishOnboardingSteps,
     migrateOnboardingState,
+    readStartAtLoginStatus,
     refreshOnboardingStatus,
     setStartAtLogin,
 } from './onboarding.js';
@@ -223,7 +225,7 @@ import {migrateLegacyConfigFiles} from './settings-migration.js';
 import {
     loadUserSettings,
     patchUserSettings,
-    readSettingsRevisions,
+    readSettingsRevision,
     saveUserSettings,
 } from './settings.js';
 import {
@@ -384,7 +386,7 @@ if (startupAdmin) {
 await startPluginServers(({message, audience}) => {
     pluginEventSockets.forEach((user, socket) => {
         if (
-            canUsePlugin(message.pluginId, user) &&
+            canUsePlugin(message.pluginId, getMemberAccess(user)) &&
             isInAudience({
                 audience,
                 user,
@@ -408,6 +410,7 @@ setInterval(() => {
 type HostContext = {
     /** Undefined only on public routes, for a request with no login. */
     user: PublicUser | undefined;
+    accountSettingsRevision: number;
 };
 
 /** For routes that aren't public, where {@link isRouteAllowed} has already rejected a missing login. */
@@ -752,8 +755,7 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
         });
         const settings = await loadUserSettings(userId);
         await finishEditedNotificationsStep(settings);
-        /** A changed setting has to reach `/folders` before the frontend's next poll. */
-        await refreshFolderInfoNow();
+        void refreshFolderMetadata();
         return {
             [HttpStatus.Ok]: {
                 responseData: settings,
@@ -765,7 +767,7 @@ const settingsImplementation = implementor.implementEndpoint(settingsEndpoint, {
             userId: requireUser(context).id,
             patch: requestData,
         });
-        await refreshFolderInfoNow();
+        void refreshFolderMetadata();
         return {
             [HttpStatus.Ok]: {
                 responseData: visibleSettings(settings, requireUser(context)),
@@ -820,8 +822,6 @@ const folderSettingsApprovalImplementation = implementor.implementEndpoint(
     {
         async [HttpMethod.Put]({requestData}) {
             await saveFolderSettingsApproval(requestData);
-            /** Approved commands and AIs have to reach `/folders` before the frontend's next poll. */
-            await refreshFolderInfoNow();
             return {
                 [HttpStatus.Ok]: {
                     responseData: {
@@ -1162,69 +1162,91 @@ const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
 
 const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
     async [HttpMethod.Get]({context}) {
+        const foldersRead = runAsUser(context.user, getCachedFolders);
+        const trustListsRead = foldersRead.then((folders) => {
+            return folders.length
+                ? readFolderTrustLists()
+                : {
+                      folders: [],
+                      refusedFolders: [],
+                  };
+        });
+
+        async function readFolderTrust() {
+            const [
+                folders,
+                {folders: trustedFolders, refusedFolders},
+            ] = await Promise.all([
+                foldersRead,
+                trustListsRead,
+            ]);
+            let reviewFileRead: ReturnType<typeof readManualReviewFileSnapshot> | undefined;
+            let reviewSourcesRead: ReturnType<typeof readTrustedReviewSources> | undefined;
+            function readReviewFile() {
+                reviewFileRead ||= readManualReviewFileSnapshot(manualReviewStatePath);
+                return reviewFileRead;
+            }
+            function readReviewSources() {
+                reviewSourcesRead ||= readTrustedReviewSources();
+                return reviewSourcesRead;
+            }
+            const trustedFoldersByIndex = await Promise.all(
+                folders.map(({path: folder}) => {
+                    return findFolderTrust({
+                        folder,
+                        trustedFolders,
+                        readReviewFile,
+                        readReviewSources,
+                    });
+                }),
+            );
+            return {
+                refusedFolders,
+                trustedFoldersByIndex,
+            };
+        }
+
         const [
             {folders, unapprovedSettingsByIndex},
-            settingsRevisions,
+            settingsRevision,
             {repos},
             pluginsRevision,
             frontendBuildId,
-            {folders: trustedFolders, refusedFolders},
+            {trustedFoldersByIndex, refusedFolders},
         ] = await Promise.all([
-            runAsUser(context.user, getCachedFolders).then(readFoldersWithSettingsApproval),
-            readSettingsRevisions(context.user?.id),
+            foldersRead.then((folders) => {
+                return readFoldersWithSettingsApproval(folders, () => trustListsRead);
+            }),
+            readSettingsRevision(),
             loadAppStateSnapshot(),
             readPluginsRevision(),
             readFrontendBuildId(),
-            readFolderTrustLists(),
+            readFolderTrust(),
         ]);
-        const access = getMemberAccess(context.user);
-        let reviewFileRead: ReturnType<typeof readManualReviewFileSnapshot> | undefined;
-        let reviewSourcesRead: ReturnType<typeof readTrustedReviewSources> | undefined;
-        function readReviewFile() {
-            reviewFileRead ||= readManualReviewFileSnapshot(manualReviewStatePath);
-            return reviewFileRead;
-        }
-        function readReviewSources() {
-            reviewSourcesRead ||= readTrustedReviewSources();
-            return reviewSourcesRead;
-        }
         return {
             [HttpStatus.Ok]: {
                 responseData: {
                     user: requireUser(context),
-                    folders: await Promise.all(
-                        folders.map(async (folder, index) => {
-                            const trustedFolder = await findFolderTrust({
-                                folder: folder.path,
-                                trustedFolders,
-                                readReviewFile,
-                                readReviewSources,
-                            });
-                            return {
-                                ...folder,
-                                watchMode: readPluginWatchMode(folder.path) || folder.watchMode,
-                                hasUnapprovedSettings: unapprovedSettingsByIndex[index],
-                                trustedFolder,
-                                refusedFolder: refusedFolders.length
-                                    ? findFolderRefusal({
-                                          folder: folder.path,
-                                          trustedFolder,
-                                          refusedFolders,
-                                      })
-                                    : undefined,
-                            };
-                        }),
-                    ),
-                    ...settingsRevisions,
+                    folders: folders.map((folder, index) => {
+                        const trustedFolder = trustedFoldersByIndex[index];
+                        return {
+                            ...folder,
+                            watchMode: readPluginWatchMode(folder.path) || folder.watchMode,
+                            hasUnapprovedSettings: unapprovedSettingsByIndex[index],
+                            trustedFolder,
+                            refusedFolder: refusedFolders.length
+                                ? findFolderRefusal({
+                                      folder: folder.path,
+                                      trustedFolder,
+                                      refusedFolders,
+                                  })
+                                : undefined,
+                        };
+                    }),
+                    settingsRevision,
+                    accountSettingsRevision: context.accountSettingsRevision,
                     repos: addRepoActivity({
-                        repos: access
-                            ? repos.filter(({path}) => {
-                                  return canAccessFolder({
-                                      access,
-                                      repoPath: path,
-                                  });
-                              })
-                            : repos,
+                        repos,
                         user: context.user,
                     }),
                     uiLayoutRevision: readUiLayoutRevision(),
@@ -1294,7 +1316,9 @@ const onboardingImplementation = implementor.implementEndpoint(onboardingEndpoin
         });
         return {
             [HttpStatus.Ok]: {
-                responseData: await refreshOnboardingStatus(),
+                responseData: {
+                    ok: true,
+                },
             },
         };
     },
@@ -1318,11 +1342,17 @@ const githubLoginImplementation = implementor.implementEndpoint(githubLoginEndpo
 });
 
 const startAtLoginImplementation = implementor.implementEndpoint(startAtLoginEndpoint, {
-    async [HttpMethod.Post]({requestData}) {
-        await setStartAtLogin(requestData.isEnabled);
+    async [HttpMethod.Get]() {
         return {
             [HttpStatus.Ok]: {
-                responseData: await refreshOnboardingStatus(),
+                responseData: await readStartAtLoginStatus(),
+            },
+        };
+    },
+    async [HttpMethod.Post]({requestData}) {
+        return {
+            [HttpStatus.Ok]: {
+                responseData: await setStartAtLogin(requestData.isEnabled),
             },
         };
     },
@@ -1917,7 +1947,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
                 user: session?.user,
             }) ||
             !isRequestAllowed({
-                user: session?.user,
+                access: getMemberAccess(session?.user),
                 data: webSocketDefinition ? searchParams : requestData,
                 findFolderRepoPath,
             })
@@ -1932,6 +1962,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         return {
             context: {
                 user: session?.user,
+                accountSettingsRevision: session?.accountSettingsRevision ?? 0,
             },
         };
     },

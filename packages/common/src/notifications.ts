@@ -107,6 +107,17 @@ export function isNotificationRouteShown({
     );
 }
 
+/** Whether the user changed any notification setting from its default. */
+export function hasNotificationEdits({
+    muteNotifications,
+    notifications,
+    folderNotifications,
+}: Readonly<
+    SelectFrom<Settings, {muteNotifications: true; notifications: true; folderNotifications: true}>
+>) {
+    return !!muteNotifications || !!notifications?.length || !!folderNotifications?.length;
+}
+
 const defaultChoices: Readonly<
     Record<
         NotificationDelivery,

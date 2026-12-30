@@ -11,8 +11,8 @@ export function hashText(text: string) {
 
 /**
  * Each TS or JS settings file is run once per text, so a change to a file it imports isn't seen
- * until its own text changes. A failed run is cached too, so it sticks until the file's text
- * changes.
+ * until its own text changes. A failed run isn't kept, so the next read retries it, such as once a
+ * new worktree's dependencies are installed.
  */
 const executableSettingsCache = new Map<
     string,
@@ -33,7 +33,12 @@ export function parseExecutableSettingsFile({
     if (cached?.contentHash === contentHash) {
         return cached.parsed;
     }
-    const parsed = runSettingsFileInWorker(path);
+    const parsed = runSettingsFileInWorker(path).catch((error: unknown) => {
+        if (executableSettingsCache.get(path)?.parsed === parsed) {
+            executableSettingsCache.delete(path);
+        }
+        throw error;
+    });
     executableSettingsCache.set(path, {
         contentHash,
         parsed,

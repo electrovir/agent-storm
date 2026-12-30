@@ -1,14 +1,13 @@
 // cspell:words ctype
 
-import {OnboardingStep, type OnboardingStatus, type Settings} from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
 import {
-    ensureError,
-    getEnumValues,
-    getOrSetFromMap,
-    omitObjectKeys,
-    type SelectFrom,
-} from '@augment-vir/common';
+    hasNotificationEdits,
+    OnboardingStep,
+    type OnboardingStatus,
+    type Settings,
+} from '@agent-storm/common';
+import {check} from '@augment-vir/assert';
+import {ensureError, getEnumValues, getOrSetFromMap, omitObjectKeys} from '@augment-vir/common';
 import {PortEnvVar} from 'agent-storm';
 import {InstanceEnvVar, instanceName, launcherLogPath} from 'agent-storm-util';
 import {delimiter, dirname} from 'node:path';
@@ -38,6 +37,14 @@ function canStartAtLogin() {
         !instanceName &&
         canInstallLoginItem()
     );
+}
+
+export async function readStartAtLoginStatus() {
+    const canEnable = canStartAtLogin();
+    return {
+        canStartAtLogin: canEnable,
+        isStartAtLoginEnabled: canEnable && (await isLoginItemInstalled()),
+    };
 }
 
 /**
@@ -131,22 +138,6 @@ type OnboardingFacts = {
     /** Settings for a pending notifications step, when readable. */
     settings: Readonly<Settings> | undefined;
 };
-
-/** Whether the user changed any notification setting from its default. */
-export function hasNotificationEdits(
-    settings: Readonly<
-        SelectFrom<
-            Settings,
-            {muteNotifications: true; notifications: true; folderNotifications: true}
-        >
-    >,
-) {
-    return (
-        !!settings.muteNotifications ||
-        !!settings.notifications?.length ||
-        !!settings.folderNotifications?.length
-    );
-}
 
 /**
  * Finishes the notifications step whenever saved settings hold a notification edit, so reverting it
@@ -246,7 +237,6 @@ function checkPluginOnboardingSteps(
  */
 export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
     const pluginStepsRead = readPluginOnboardingSteps();
-    const isStartAtLoginAvailable = canStartAtLogin();
     const {progressRead, settingsRead} = readOnboardingProgress();
     const checkedPluginStepsRead = check.isArray(pluginStepsRead)
         ? pluginStepsRead.length
@@ -264,20 +254,19 @@ export async function refreshOnboardingStatus(): Promise<OnboardingStatus> {
     const [
         {appState, coreStepsToCheck},
         isGitHubConnected,
-        isStartAtLoginEnabled,
+        startAtLoginStatus,
         settings,
         checkedPluginSteps,
     ] = await Promise.all([
         progressRead,
         isGhAvailable(),
-        isStartAtLoginAvailable && isLoginItemInstalled(),
+        readStartAtLoginStatus(),
         settingsRead,
         checkedPluginStepsRead,
     ]);
     const status: OnboardingStatus = {
         isGitHubConnected,
-        canStartAtLogin: isStartAtLoginAvailable,
-        isStartAtLoginEnabled,
+        ...startAtLoginStatus,
         pendingSteps: [],
     };
     if (!coreStepsToCheck.length && !checkedPluginSteps) {
@@ -387,4 +376,11 @@ export async function setStartAtLogin(isEnabled: boolean) {
     } else {
         await removeLoginItem();
     }
+    const status = await readStartAtLoginStatus();
+    if (status.isStartAtLoginEnabled) {
+        await finishOnboardingSteps([
+            OnboardingStep.StartAtLogin,
+        ]);
+    }
+    return status;
 }

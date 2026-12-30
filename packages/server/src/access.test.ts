@@ -1,4 +1,4 @@
-import {agentStormService, PaneKind, UserRole} from '@agent-storm/common';
+import {agentStormService, getMemberAccess, PaneKind, UserRole} from '@agent-storm/common';
 import {assert, assertWrap} from '@augment-vir/assert';
 import {getObjectTypedKeys, getObjectTypedValues} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
@@ -50,9 +50,9 @@ describe(isRequestAllowed.name, () => {
         '/repo/worktree': '/repo',
         '/repo-other': '/repo-other',
     };
-    function allowed(user: Parameters<typeof isRequestAllowed>[0]['user'], data: unknown) {
+    function allowed(user: Parameters<typeof getMemberAccess>[0], data: unknown) {
         return isRequestAllowed({
-            user,
+            access: getMemberAccess(user),
             data,
             findFolderRepoPath(folder) {
                 return Object.hasOwn(knownFolders, folder) ? knownFolders[folder] : undefined;
@@ -193,12 +193,12 @@ describe(isRequestAllowed.name, () => {
         const homeRepo = join(homedir(), 'repo');
         assert.isTrue(
             isRequestAllowed({
-                user: {
+                access: getMemberAccess({
                     ...member,
                     access: {
                         folders: [homeRepo],
                     },
-                },
+                }),
                 data: {
                     folder: homeRepo,
                     path: '~/repo/a.ts',

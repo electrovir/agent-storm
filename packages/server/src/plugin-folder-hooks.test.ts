@@ -1,4 +1,4 @@
-import {PrStatus} from '@agent-storm/common';
+import {PrStatus, WatchModeStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {afterEach} from 'node:test';
@@ -6,6 +6,7 @@ import {
     applyPluginPrStatusOverrides,
     archiveRepoThreads,
     isFolderBusyInPlugins,
+    readPluginWatchMode,
     setPluginFolderHooks,
     setPluginWatchMode,
 } from './plugin-folder-hooks.js';
@@ -165,5 +166,46 @@ describe('plugin folder hooks', () => {
                 matchMessage: 'No running plugin has watch mode',
             },
         );
+    });
+
+    it('reads Watch status in plugin order with each hook as its receiver', () => {
+        assert.isUndefined(readPluginWatchMode(branch.folder));
+        const watching = {
+            status: WatchModeStatus.Watching,
+            message: '',
+            sessionId: '',
+        };
+        const paused = {
+            ...watching,
+            status: WatchModeStatus.Paused,
+        };
+        const firstHooks = {
+            readWatchMode(folder: string) {
+                assert.strictEquals(this, firstHooks);
+                assert.strictEquals(folder, branch.folder);
+                return watching;
+            },
+        };
+        setPluginFolderHooks({
+            pluginId: 'first-plugin',
+            hooks: firstHooks,
+        });
+        assert.deepEquals(readPluginWatchMode(branch.folder), watching);
+        const secondHooks = {
+            readWatchMode() {
+                assert.strictEquals(this, secondHooks);
+                return paused;
+            },
+        };
+        setPluginFolderHooks({
+            pluginId: 'second-plugin',
+            hooks: secondHooks,
+        });
+        assert.deepEquals(readPluginWatchMode(branch.folder), watching);
+        setPluginFolderHooks({
+            pluginId: 'first-plugin',
+            hooks: undefined,
+        });
+        assert.deepEquals(readPluginWatchMode(branch.folder), paused);
     });
 });

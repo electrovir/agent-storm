@@ -7,6 +7,7 @@ import {
     type OwnerAudience,
     type pluginEventsWebSocket,
     type PublicUser,
+    type UserAccess,
 } from '@agent-storm/common';
 import {
     type AnyPluginServerDefinition,
@@ -557,11 +558,14 @@ function readPluginStartup(pluginId: string) {
     return reading;
 }
 
-export function canUsePlugin(pluginId: string, user: Readonly<PublicUser> | undefined) {
-    return isPluginAllowed({
-        manifest: pluginServers.starts[pluginId]?.manifest,
-        access: getMemberAccess(user),
-    });
+export function canUsePlugin(pluginId: string, access: Readonly<UserAccess> | undefined) {
+    return (
+        !access ||
+        isPluginAllowed({
+            manifest: pluginServers.starts[pluginId]?.manifest,
+            access,
+        })
+    );
 }
 
 /** Answers one call of a plugin's API, checking the request and the response against its shapes. */
@@ -604,10 +608,11 @@ export async function callPluginServer({
         throw new Error('Only an admin can do that.');
     }
     assertValidShape(request, callDefinition.requestShape);
+    const access = getMemberAccess(user);
     if (
-        !canUsePlugin(pluginId, user) ||
+        !canUsePlugin(pluginId, access) ||
         !isRequestAllowed({
-            user,
+            access,
             data: request,
             findFolderRepoPath: pluginServerHost.findFolderRepoPath,
         })

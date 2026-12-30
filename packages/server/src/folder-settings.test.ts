@@ -2,6 +2,7 @@ import {FolderSettingsApproval, FolderSettingsDecision, ForgeType} from '@agent-
 import {assert} from '@augment-vir/assert';
 import {awaitedBlockingMap, type PartialWithUndefined} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {type AnyDuration} from 'date-vir';
 import {createHash} from 'node:crypto';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
@@ -26,17 +27,23 @@ const {
     gitTimeout,
     manualReviewSkillDir,
     manualReviewStatePath,
+    readFolderTrustLists,
     runCommand,
     saveFolderTrust,
     saveReviewTrust,
+    startPerfTrace,
 } = await import('agent-storm-util');
 await saveFolderTrust({
     folder: dataDir,
     isTrusted: true,
 });
-const {loadAppState} = await import('./app-state.js');
-const {readFolderSettingsFiles, readFoldersWithSettingsApproval, saveFolderSettingsApproval} =
-    await import('./folder-settings.js');
+const {loadAppState, writeAppState} = await import('./app-state.js');
+const {
+    loadFolderSettings,
+    readFolderSettingsFiles,
+    readFoldersWithSettingsApproval,
+    saveFolderSettingsApproval,
+} = await import('./folder-settings.js');
 
 async function readSettingsFile({
     fileName,
@@ -533,6 +540,200 @@ describe(readFolderSettingsFiles.name, () => {
 });
 
 describe(readFoldersWithSettingsApproval.name, () => {
+    it('uses one origin lookup when saving approved settings for a repo without an origin', async () => {
+        const folder = await mkdtemp(join(dataDir, 'settings-no-origin-'));
+        const state = await loadAppState();
+        const settingsDir = join(folder, '.agent-storm');
+        const path = join(settingsDir, 'agent-storm.config.json');
+        const contents = JSON.stringify(commandFields);
+        const contentHash = createHash('sha256').update(contents).digest('hex');
+        try {
+            await runCommand(
+                'git',
+                [
+                    'init',
+                    '--quiet',
+                ],
+                {
+                    cwd: folder,
+                    timeout: gitTimeout,
+                },
+            );
+            await mkdir(settingsDir);
+            await writeFile(path, contents);
+            await writeAppState({
+                ...state,
+                approvedFolderSettings: [
+                    {
+                        path,
+                        contentHash,
+                    },
+                    {
+                        path: otherCopyPath,
+                        contentHash,
+                        remoteUrl: 'github.com/example/project',
+                        folderSettings: commandFields,
+                    },
+                ],
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                const loaded = await readFoldersWithSettingsApproval([
+                    {
+                        path: folder,
+                    },
+                ]);
+                assert.deepEquals(loaded.unapprovedSettingsByIndex, [false]);
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name === 'git remote get-url'),
+                    1,
+                );
+            });
+            assert.deepEquals(
+                (await loadAppState()).approvedFolderSettings?.find(
+                    (approval) => approval.path === path,
+                ),
+                {
+                    path,
+                    contentHash,
+                    folderSettings: commandFields,
+                },
+            );
+        } finally {
+            await writeAppState(state);
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('uses the same origin read to check and save approval for a second checkout', async () => {
+        const folder = await mkdtemp(join(dataDir, 'settings-clone-'));
+        const state = await loadAppState();
+        const contents = JSON.stringify(commandFields);
+        const approval = {
+            path: otherCopyPath,
+            contentHash: createHash('sha256').update(contents).digest('hex'),
+            remoteUrl: 'github.com/example/project',
+            folderSettings: commandFields,
+        };
+        try {
+            await runCommand(
+                'git',
+                [
+                    'init',
+                    '--quiet',
+                ],
+                {
+                    cwd: folder,
+                    timeout: gitTimeout,
+                },
+            );
+            await runCommand(
+                'git',
+                [
+                    'config',
+                    'remote.origin.url',
+                    `https://${approval.remoteUrl}.git`,
+                ],
+                {
+                    cwd: folder,
+                    timeout: gitTimeout,
+                },
+            );
+            const settingsDir = join(folder, '.agent-storm');
+            await mkdir(settingsDir);
+            await writeFile(join(settingsDir, 'agent-storm.config.json'), contents);
+            await writeAppState({
+                ...state,
+                approvedFolderSettings: [
+                    approval,
+                ],
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                const {unapprovedSettingsByIndex} = await readFoldersWithSettingsApproval([
+                    {
+                        path: folder,
+                    },
+                ]);
+                assert.deepEquals(
+                    {
+                        unapprovedSettingsByIndex,
+                        settings: await loadFolderSettings(folder),
+                    },
+                    {
+                        unapprovedSettingsByIndex: [false],
+                        settings: [commandFields],
+                    },
+                );
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name === 'git remote get-url'),
+                    1,
+                );
+            });
+            assert.deepEquals((await loadAppState()).approvedFolderSettings, [approval]);
+        } finally {
+            await writeAppState(state);
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('expires cached approval flags by elapsed time across a wall clock rollback', async () => {
+        const folder = await mkdtemp(join(dataDir, 'settings-expiry-'));
+        const settingsDir = join(folder, '.agent-storm');
+        const cacheLifetime = {
+            milliseconds: 30_000,
+        } as const satisfies AnyDuration;
+        const folders = [
+            {
+                path: folder,
+            },
+        ];
+        let elapsed = performance.now();
+        let wallTime = Date.now();
+        const monotonicClock = mock.method(performance, 'now', () => elapsed);
+        const wallClock = mock.method(Date, 'now', () => wallTime);
+        try {
+            const initial = await readFoldersWithSettingsApproval(folders);
+            await mkdir(settingsDir);
+            await writeFile(
+                join(settingsDir, 'agent-storm.config.json'),
+                JSON.stringify(commandFields),
+            );
+
+            wallTime -= cacheLifetime.milliseconds;
+            elapsed += cacheLifetime.milliseconds - 1;
+            const beforeExpiry = await readFoldersWithSettingsApproval(folders);
+            elapsed++;
+            const atExpiry = await readFoldersWithSettingsApproval(folders);
+
+            assert.deepEquals(
+                [
+                    initial.unapprovedSettingsByIndex,
+                    beforeExpiry.unapprovedSettingsByIndex,
+                    atExpiry.unapprovedSettingsByIndex,
+                ],
+                [
+                    [false],
+                    [false],
+                    [true],
+                ],
+            );
+        } finally {
+            monotonicClock.mock.restore();
+            wallClock.mock.restore();
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
     it('finds checkout settings when the home directory contains conflicting settings files', async () => {
         const home = await mkdtemp(join(dataDir, 'settings-home-'));
         const mockedHome = mock.method(os, 'homedir', () => home);
@@ -632,8 +833,11 @@ describe(readFoldersWithSettingsApproval.name, () => {
                         path: unrelated,
                     },
                 ]);
-                const pending = await readFoldersWithSettingsApproval(folders);
-                const cached = await readFoldersWithSettingsApproval(folders);
+                const trustLists = await readFolderTrustLists();
+                const readPollTrust = mock.fn(() => Promise.resolve(trustLists));
+                const pending = await readFoldersWithSettingsApproval(folders, readPollTrust);
+                const cached = await readFoldersWithSettingsApproval(folders, readPollTrust);
+                assert.strictEquals(readPollTrust.mock.callCount(), 1);
                 assert.strictEquals(pending.folders, folders);
                 assert.strictEquals(cached.folders, folders);
                 assert.deepEquals(pending.unapprovedSettingsByIndex, [

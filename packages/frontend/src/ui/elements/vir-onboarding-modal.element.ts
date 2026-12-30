@@ -4,6 +4,7 @@ import {
     coreEventsApi,
     type GitHubLogin,
     githubLoginEndpoint,
+    hasNotificationEdits,
     onboardingEndpoint,
     type OnboardingStatus,
     OnboardingStep,
@@ -137,7 +138,7 @@ export const VirOnboardingModal = defineAppElement<{
             }
         }
     `,
-    init({inputs, state, updateState}) {
+    init({inputs, state, updateState, host}) {
         const finishedSteps = new Set<string>();
 
         function applyFinishedSteps(status: Readonly<OnboardingStatus>) {
@@ -172,16 +173,27 @@ export const VirOnboardingModal = defineAppElement<{
                 read() {
                     return fetchApi(settingsEndpoint, HttpMethod.Get);
                 },
-                write(requestData) {
-                    return fetchApi(settingsEndpoint, HttpMethod.Put, {
+                async write(requestData) {
+                    const saved = await fetchApi(settingsEndpoint, HttpMethod.Put, {
                         requestData,
                     });
+                    /** The settings endpoint records this step before returning. */
+                    if (hasNotificationEdits(saved)) {
+                        finishedSteps.add(OnboardingStep.Notifications);
+                    }
+                    return saved;
                 },
                 async onSaved({saved, pending}) {
+                    const currentStatus = host.instanceState.status;
+                    const status =
+                        !finishedSteps.has(OnboardingStep.Notifications) &&
+                        (!currentStatus ||
+                            currentStatus.pendingSteps.includes(OnboardingStep.Notifications))
+                            ? await fetchApi(onboardingEndpoint, HttpMethod.Get)
+                            : currentStatus;
                     updateState({
                         settings: pending.reduce((value: Settings, update) => update(value), saved),
-                        /** Saving a notification change finishes the step, turning Skip into Next. */
-                        status: await fetchApi(onboardingEndpoint, HttpMethod.Get),
+                        status: status && applyFinishedSteps(status),
                     });
                     await inputs.context.folderData.refresh();
                 },
@@ -225,7 +237,7 @@ export const VirOnboardingModal = defineAppElement<{
     cleanup({state}) {
         void state.removeFinishedListener?.();
     },
-    render({inputs, state, updateState}) {
+    render({inputs, state, updateState, host}) {
         const status = state.status;
         if (!status) {
             return nothing;
@@ -298,30 +310,44 @@ export const VirOnboardingModal = defineAppElement<{
          * retried.
          */
         async function waitForGitHubLogin() {
-            await wait({
-                seconds: 2,
-            });
-            const githubLogin = await fetchApi(githubLoginEndpoint, HttpMethod.Get).catch(
-                () => undefined,
-            );
-            if (!githubLogin || (!githubLogin.isConnected && !githubLogin.errorMessage)) {
-                if (state.isOpen) {
-                    await waitForGitHubLogin();
+            function isSetupOpen() {
+                return host.isConnected && host.instanceState.isOpen;
+            }
+
+            while (isSetupOpen()) {
+                await wait({
+                    seconds: 2,
+                });
+                if (!isSetupOpen()) {
+                    return;
+                }
+                const githubLogin = await fetchApi(githubLoginEndpoint, HttpMethod.Get).catch(
+                    () => undefined,
+                );
+                if (!isSetupOpen()) {
+                    return;
+                } else if (
+                    !githubLogin ||
+                    (!githubLogin.isConnected && !githubLogin.errorMessage)
+                ) {
+                    continue;
+                }
+                const updatedStatus = await fetchApi(onboardingEndpoint, HttpMethod.Get).catch(
+                    () => undefined,
+                );
+                if (isSetupOpen()) {
+                    updateState({
+                        githubLogin: undefined,
+                        ...(updatedStatus
+                            ? {
+                                  status: updatedStatus,
+                              }
+                            : {}),
+                        error: updatedStatus?.isGitHubConnected ? '' : githubLogin.errorMessage,
+                    });
                 }
                 return;
             }
-            const updatedStatus = await fetchApi(onboardingEndpoint, HttpMethod.Get).catch(
-                () => undefined,
-            );
-            updateState({
-                githubLogin: undefined,
-                ...(updatedStatus
-                    ? {
-                          status: updatedStatus,
-                      }
-                    : {}),
-                error: updatedStatus?.isGitHubConnected ? '' : githubLogin.errorMessage,
-            });
         }
 
         function renderActionButton({
@@ -470,11 +496,25 @@ export const VirOnboardingModal = defineAppElement<{
                             text: 'Turn on',
                             doneText: 'Agent Storm starts at login.',
                             async action() {
-                                return await fetchApi(startAtLoginEndpoint, HttpMethod.Post, {
-                                    requestData: {
-                                        isEnabled: true,
+                                const loginStatus = await fetchApi(
+                                    startAtLoginEndpoint,
+                                    HttpMethod.Post,
+                                    {
+                                        requestData: {
+                                            isEnabled: true,
+                                        },
                                     },
-                                });
+                                );
+                                const currentStatus = host.instanceState.status || status;
+                                return {
+                                    ...currentStatus,
+                                    ...loginStatus,
+                                    pendingSteps: loginStatus.isStartAtLoginEnabled
+                                        ? currentStatus.pendingSteps.filter(
+                                              (step) => step !== OnboardingStep.StartAtLogin,
+                                          )
+                                        : currentStatus.pendingSteps,
+                                };
                             },
                         })}
                     `;
@@ -567,7 +607,7 @@ export const VirOnboardingModal = defineAppElement<{
         async function finish() {
             await runAction(async () => {
                 await state.settingsWriter?.flush();
-                const updatedStatus = await fetchApi(onboardingEndpoint, HttpMethod.Post, {
+                await fetchApi(onboardingEndpoint, HttpMethod.Post, {
                     requestData: {
                         steps: steps.map((shownStep) => shownStep.id),
                     },
@@ -575,7 +615,7 @@ export const VirOnboardingModal = defineAppElement<{
                 updateState({
                     isOpen: false,
                 });
-                return updatedStatus;
+                return undefined;
             });
         }
 
@@ -587,9 +627,8 @@ export const VirOnboardingModal = defineAppElement<{
             })}
                 ${listen(ViraModal.events.modalClose, () => {
                     /**
-                     * Vira also closes on its close button, Escape, browser Back, and a page
-                     * restore. Only Skip and Done finish setup, so any other close opens it again
-                     * on the next load.
+                     * Vira also closes on its close button, Escape, browser Back, and a page restore. Only
+                     * Skip and Done finish setup, so any other close opens it again on the next load.
                      */
                     updateState({
                         isOpen: false,

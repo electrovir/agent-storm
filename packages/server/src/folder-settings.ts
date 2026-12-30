@@ -25,7 +25,7 @@ import {
     findFolderTrust,
     isReviewFolder,
     normalizePath,
-    readTrustedFolders,
+    readFolderTrustLists,
     runCommand,
     tryGit,
 } from 'agent-storm-util';
@@ -59,6 +59,8 @@ type FolderSettingsFile = {
     text: string;
     contentHash: string;
     approval: FolderSettingsApproval;
+    /** Empty when the approval check looked up the origin and found no URL. */
+    approvalRemoteUrl?: string | undefined;
     /** Undefined when the file is skipped or invalid, which `problem` explains. */
     folderSettings: AgentStormConfig | undefined;
     /** Also set when the file is read but some of its fields are held back. */
@@ -159,10 +161,10 @@ async function readFolderSettingsFile({
     FolderSettingsDecisions): Promise<FolderSettingsFile> {
     const fileType = deduceFileType(path);
     const isExecutable = !fileType || executableFileTypes.includes(fileType);
-    async function readApprovalRemoteUrl() {
+    function readApprovalRemoteUrl() {
         const needsRemoteUrl =
             approvals.some(({remoteUrl}) => remoteUrl) || denials.some(({remoteUrl}) => remoteUrl);
-        return needsRemoteUrl ? await readRemoteUrl(dirname(dirname(path))) : '';
+        return needsRemoteUrl ? readRemoteUrl(dirname(dirname(path))) : undefined;
     }
     const executableRemoteUrl = isExecutable ? await readApprovalRemoteUrl() : undefined;
     const {text, contentHash} = await readFolderSettingsText(path);
@@ -202,8 +204,7 @@ async function readFolderSettingsFile({
                 : FolderSettingsApproval.NeedsApproval;
         }
     }
-    const executableApproval =
-        executableRemoteUrl == undefined ? undefined : findApproval(executableRemoteUrl);
+    const executableApproval = isExecutable ? findApproval(executableRemoteUrl || '') : undefined;
     const base = {
         path,
         text,
@@ -235,10 +236,15 @@ async function readFolderSettingsFile({
         /** These fields run commands, so they're held back until the user approves the file. */
         const postWorktreeCommandField = parsed.postWorktreeCmd ? 'postWorktreeCmd' : '';
         const reviewCommandField = parsed.review?.initCmd ? 'review.initCmd' : '';
+        const needsCommandApproval =
+            !executableApproval && !!(postWorktreeCommandField || reviewCommandField);
+        const approvalRemoteUrl = needsCommandApproval
+            ? await readApprovalRemoteUrl()
+            : executableRemoteUrl;
         const approval =
             executableApproval ||
-            (postWorktreeCommandField || reviewCommandField
-                ? findApproval(await readApprovalRemoteUrl())
+            (needsCommandApproval
+                ? findApproval(approvalRemoteUrl || '')
                 : FolderSettingsApproval.NotNeeded);
         const isHeldBack =
             approval !== FolderSettingsApproval.NotNeeded &&
@@ -254,6 +260,7 @@ async function readFolderSettingsFile({
         return {
             ...base,
             approval,
+            approvalRemoteUrl,
             folderSettings: isHeldBack
                 ? omitObjectKeys(parsed, [
                       'postWorktreeCmd',
@@ -375,18 +382,18 @@ export async function readFolderSettingsFiles({
     decisions,
     findPaths = findFolderSettingsPaths,
     readDecisions = loadFolderSettingsDecisions,
-    readTrustedPaths = readTrustedFolders,
+    readTrustLists = readFolderTrustLists,
 }: Readonly<{
     folder: string;
     decisions?: FolderSettingsDecisions | undefined;
     findPaths?: typeof findFolderSettingsPaths | undefined;
     readDecisions?: typeof loadFolderSettingsDecisions | undefined;
-    readTrustedPaths?: typeof readTrustedFolders | undefined;
+    readTrustLists?: typeof readFolderTrustLists | undefined;
 }>): Promise<FolderSettingsFile[]> {
     if (
         !(await findFolderTrust({
             folder,
-            trustedFolders: await readTrustedPaths(),
+            trustedFolders: (await readTrustLists()).folders,
         }))
     ) {
         return [];
@@ -498,7 +505,9 @@ async function saveApprovedSettings(files: ReadonlyArray<Readonly<FolderSettings
                     });
                 })
                 .map(async (file) => {
-                    const remoteUrl = await readRemoteUrl(dirname(dirname(file.path)));
+                    const remoteUrl = check.isDefined(file.approvalRemoteUrl)
+                        ? file.approvalRemoteUrl
+                        : await readRemoteUrl(dirname(dirname(file.path)));
                     const isSaved = approvals.some((approval) => {
                         return (
                             approval.contentHash === file.contentHash &&
@@ -554,7 +563,7 @@ function loadFolderSettingsSnapshot(
         Omit<Parameters<typeof readFolderSettingsFiles>[0], 'folder' | 'decisions'>
     >,
 ) {
-    const now = Date.now();
+    const now = performance.now();
     const cached = readCachedFolderSettings(folderSettingsCache.get(normalizedFolder), now);
     if (cached) {
         return cached;
@@ -615,15 +624,15 @@ export async function loadFolderSettings(folder: string): Promise<AgentStormConf
     return (check.isPromise(read) ? await read : read).settings.slice();
 }
 
-function createFolderSettingsBatchReaders() {
+function createFolderSettingsBatchReaders(readTrustLists: typeof readFolderTrustLists) {
     const reads: {
         pathsByDirectory: FolderSettingsPathReads | undefined;
         decisions: ReturnType<typeof loadFolderSettingsDecisions> | undefined;
-        trustedPaths: ReturnType<typeof readTrustedFolders> | undefined;
+        trustLists: ReturnType<typeof readFolderTrustLists> | undefined;
     } = {
         pathsByDirectory: undefined,
         decisions: undefined,
-        trustedPaths: undefined,
+        trustLists: undefined,
     };
 
     return {
@@ -635,9 +644,9 @@ function createFolderSettingsBatchReaders() {
             reads.decisions ||= loadFolderSettingsDecisions();
             return reads.decisions;
         },
-        readTrustedPaths() {
-            reads.trustedPaths ||= readTrustedFolders();
-            return reads.trustedPaths;
+        readTrustLists() {
+            reads.trustLists ||= readTrustLists();
+            return reads.trustLists;
         },
     };
 }
@@ -648,8 +657,8 @@ function createFolderSettingsBatchReaders() {
  */
 export async function readFoldersWithSettingsApproval<
     Folder extends SelectFrom<FolderInfo, {path: true}>,
->(folders: ReadonlyArray<Readonly<Folder>>) {
-    const now = Date.now();
+>(folders: ReadonlyArray<Readonly<Folder>>, readTrustLists = readFolderTrustLists) {
+    const now = performance.now();
     let readOptions: ReturnType<typeof createFolderSettingsBatchReaders> | undefined;
     let pending: {indexes: number[]; reads: Promise<boolean>[]} | undefined;
     const unapprovedSettingsByIndex = folders.map(({path}, index) => {
@@ -665,7 +674,7 @@ export async function readFoldersWithSettingsApproval<
         }
         if (!cached) {
             /** Created on the first cache miss, so an all-cached poll allocates none. */
-            readOptions ||= createFolderSettingsBatchReaders();
+            readOptions ||= createFolderSettingsBatchReaders(readTrustLists);
         }
         const snapshot = cached || loadFolderSettingsSnapshot(normalizedFolder, readOptions);
         if (!check.isPromise(snapshot)) {

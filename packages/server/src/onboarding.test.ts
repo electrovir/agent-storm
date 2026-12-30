@@ -1,4 +1,4 @@
-import {NotificationDelivery, OnboardingStep} from '@agent-storm/common';
+import {OnboardingStep} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdtempSync, rmSync} from 'node:fs';
@@ -16,9 +16,7 @@ process.once('exit', () => {
 });
 
 const {loadAppState, writeAppState} = await import('./app-state.js');
-const {finishOnboardingSteps, hasNotificationEdits, migrateOnboardingState} = await import(
-    './onboarding.js'
-);
+const {finishOnboardingSteps, migrateOnboardingState} = await import('./onboarding.js');
 
 const flagOnboardingSteps = [
     OnboardingStep.Folders,
@@ -71,32 +69,6 @@ describe(migrateOnboardingState.name, () => {
                     finishedOnboardingSteps: [],
                 }),
             ),
-        );
-    });
-});
-
-describe(hasNotificationEdits.name, () => {
-    it('is false for the defaults', () => {
-        assert.isFalse(
-            hasNotificationEdits({
-                muteNotifications: false,
-                notifications: [],
-                folderNotifications: [],
-            }),
-        );
-    });
-    it('is true for a folder override', () => {
-        assert.isTrue(
-            hasNotificationEdits({
-                folderNotifications: [
-                    {
-                        folder: '/repos/example',
-                        typeId: 'example-type',
-                        delivery: NotificationDelivery.Push,
-                        isEnabled: true,
-                    },
-                ],
-            }),
         );
     });
 });

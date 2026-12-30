@@ -1,4 +1,5 @@
 import {type PublicUser} from '@agent-storm/common';
+import {ensureError} from '@augment-vir/common';
 import {adoptUnownedActivity} from './folder-activity.js';
 import {adoptOwnerlessSessions} from './sessions.js';
 import {adoptOwnerlessSettings} from './settings.js';
@@ -39,9 +40,16 @@ export function listenToFirstAdmin(listener: (adminUserId: PublicUser['id']) => 
  */
 export async function adoptOwnerlessRecords(adminUserId: PublicUser['id']) {
     adoptUnownedActivity(adminUserId);
-    await adoptOwnerlessSessions(adminUserId);
-    await adoptOwnerlessUiLayout(adminUserId);
-    await adoptOwnerlessSettings(adminUserId);
+    const failure = (
+        await Promise.allSettled([
+            adoptOwnerlessSessions(adminUserId),
+            adoptOwnerlessUiLayout(adminUserId),
+            adoptOwnerlessSettings(adminUserId),
+        ])
+    ).find((result) => result.status === 'rejected');
+    if (failure) {
+        throw ensureError(failure.reason);
+    }
     firstAdmin.userId = adminUserId;
     const listeners = firstAdmin.listeners;
     firstAdmin.listeners = [];

@@ -9,7 +9,7 @@ import {
     readReleaseDaemonProtocolVersion,
 } from 'agent-storm';
 import {runCommand} from 'agent-storm-util';
-import {type AnyDuration, convertDuration} from 'date-vir';
+import {type AnyDuration} from 'date-vir';
 import {
     fetchLatestPublishedVersion,
     installVersion,
@@ -37,45 +37,43 @@ const upstreamBranch = 'dev';
  * branch missing) honor the same TTL so a sustained outage doesn't have us re-running the lookup
  * every sidebar poll.
  */
-const remoteLookupCacheTtl: AnyDuration = {
-    minutes: 10,
-};
+const remoteLookupCacheTtl = {
+    milliseconds: 10 * 60 * 1000,
+} as const satisfies AnyDuration;
 
 const fullShaPattern = /^[0-9a-f]{40}$/i;
 
 /** Wraps `lookup` so its result, `undefined` included, is reused for {@link remoteLookupCacheTtl}. */
 function createCachedLookup<T>(lookup: () => Promise<T | undefined>) {
     const cache: {
-        value: T | undefined;
-        fetchedAt: number;
-        inFlight: Promise<T | undefined> | undefined;
+        result: Promise<T | undefined> | undefined;
+        fetchedAt: number | undefined;
     } = {
-        value: undefined,
-        fetchedAt: 0,
-        inFlight: undefined,
+        result: undefined,
+        fetchedAt: undefined,
     };
-    return async function getCachedValue(): Promise<T | undefined> {
-        if (
-            cache.fetchedAt > 0 &&
-            Date.now() - cache.fetchedAt <
-                convertDuration(remoteLookupCacheTtl, {
-                    milliseconds: true,
-                }).milliseconds
-        ) {
-            return cache.value;
-        } else if (cache.inFlight) {
-            return cache.inFlight;
+    return function getCachedValue() {
+        if (cache.result) {
+            if (cache.fetchedAt == undefined) {
+                return cache.result;
+            }
+            const ageMilliseconds = Date.now() - cache.fetchedAt;
+            if (ageMilliseconds >= 0 && ageMilliseconds < remoteLookupCacheTtl.milliseconds) {
+                return cache.result;
+            }
         }
-        cache.inFlight = lookup()
-            .then((value) => {
-                cache.value = value;
+        cache.result = lookup().then(
+            (value) => {
                 cache.fetchedAt = Date.now();
                 return value;
-            })
-            .finally(() => {
-                cache.inFlight = undefined;
-            });
-        return cache.inFlight;
+            },
+            (error: unknown) => {
+                cache.result = undefined;
+                throw error;
+            },
+        );
+        cache.fetchedAt = undefined;
+        return cache.result;
     };
 }
 

@@ -73,20 +73,22 @@ export function applyPluginPrStatusOverrides({
     branchName: string;
     url?: string | undefined;
 }>) {
-    const statusRead = pluginFolderHooks.byMethod.overridePrStatus.reduce<
-        Promise<PrStatus> | undefined
-    >((previousStatus, hooks) => {
+    const overrides = pluginFolderHooks.byMethod.overridePrStatus;
+    if (!overrides.length) {
+        return prStatus;
+    }
+    let statusRead: Promise<PrStatus> | undefined;
+    for (const hooks of overrides) {
         const {overridePrStatus} = hooks;
-        if (!overridePrStatus) {
-            return previousStatus;
-        }
-        return (previousStatus || initialPrStatuses[prStatus].promise).then((status) => {
-            return overridePrStatus.call(hooks, {
-                ...branch,
-                prStatus: status,
+        if (overridePrStatus) {
+            statusRead = (statusRead || initialPrStatuses[prStatus].promise).then((status) => {
+                return overridePrStatus.call(hooks, {
+                    ...branch,
+                    prStatus: status,
+                });
             });
-        });
-    }, undefined);
+        }
+    }
     return statusRead || prStatus;
 }
 
@@ -140,7 +142,7 @@ export async function setPluginWatchMode(params: Readonly<{folder: string; isEna
     throw new Error('No running plugin has watch mode. Turn on the Review plugin.');
 }
 
-/** The first running plugin's answer for the folder's watch mode, if any. */
+/** Each folder uses the first running plugin that has an answer for its Watch mode. */
 export function readPluginWatchMode(folder: string) {
     for (const hooks of pluginFolderHooks.byMethod.readWatchMode) {
         const watchMode = hooks.readWatchMode?.(folder);

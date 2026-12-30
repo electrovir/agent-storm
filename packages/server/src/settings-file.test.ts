@@ -50,4 +50,24 @@ describe(readSettingsFile.name, () => {
             });
         }
     });
+    it('retries a TS file whose import is missing once the import exists', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'settings-file-'));
+        const settingsPath = join(folder, 'settings.ts');
+        try {
+            await writeFile(
+                settingsPath,
+                "import {theme} from './theme.js'; export default {theme};",
+            );
+            await assert.throws(readSettingsFile(settingsPath));
+            await writeFile(join(folder, 'theme.js'), "export const theme = 'installed';");
+            assert.deepEquals(await readSettingsFile(settingsPath), {
+                theme: 'installed',
+            });
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
 });

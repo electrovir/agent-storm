@@ -207,7 +207,7 @@ describe(createUserStore.name, () => {
                 userId: member.id,
                 readSessionStartedAt: Date.now,
             });
-            assert.deepEquals(session?.access, {
+            assert.deepEquals(session?.user.access, {
                 ...access,
                 folders: ['/second'],
             });
@@ -248,7 +248,7 @@ describe(createUserStore.name, () => {
             });
             assert.deepEquals(
                 {
-                    beforeChange,
+                    beforeChange: beforeChange?.user,
                     oldLogin: await store.findSessionUser({
                         userId: admin.id,
                         readSessionStartedAt() {
@@ -261,10 +261,12 @@ describe(createUserStore.name, () => {
                             return undefined;
                         },
                     }),
-                    newLogin: await store.findSessionUser({
-                        userId: admin.id,
-                        readSessionStartedAt: Date.now,
-                    }),
+                    newLogin: (
+                        await store.findSessionUser({
+                            userId: admin.id,
+                            readSessionStartedAt: Date.now,
+                        })
+                    )?.user,
                 },
                 {
                     beforeChange: admin,
@@ -301,7 +303,7 @@ describe(createUserStore.name, () => {
         });
     });
 
-    it('batches settings revision reads for an active account with malformed settings JSON', async () => {
+    it('reads the session and settings revision together even with malformed settings JSON', async () => {
         await withUserStore(async (store, database) => {
             const admin = await store.createFirstAdmin(adminLogin);
             const member = await store.createUser({
@@ -323,14 +325,14 @@ describe(createUserStore.name, () => {
             });
             await startPerfTrace(async (trace) => {
                 assert.deepEquals(
-                    await Promise.all([
-                        store.readAccountSettingsRevision(member.id),
-                        store.readAccountSettingsRevision(member.id),
-                    ]),
-                    [
-                        updatedAt.getTime(),
-                        updatedAt.getTime(),
-                    ],
+                    await store.findSessionUser({
+                        userId: member.id,
+                        readSessionStartedAt: Date.now,
+                    }),
+                    {
+                        user: member,
+                        accountSettingsRevision: updatedAt.getTime(),
+                    },
                 );
                 assert.deepEquals(
                     trace.spans.map(({name}) => name),
@@ -341,10 +343,12 @@ describe(createUserStore.name, () => {
                 matchConstructor: SyntaxError,
             });
             await store.deactivateUser(member.id);
-            await assert.throws(store.readAccountSettingsRevision(member.id), {
-                matchConstructor: UserInputError,
-                matchMessage: 'That account no longer exists.',
-            });
+            assert.isUndefined(
+                await store.findSessionUser({
+                    userId: member.id,
+                    readSessionStartedAt: Date.now,
+                }),
+            );
         });
     });
 
@@ -361,10 +365,12 @@ describe(createUserStore.name, () => {
                             return sessionStartedAt;
                         },
                     }),
-                    newLogin: await store.findSessionUser({
-                        userId: admin.id,
-                        readSessionStartedAt: Date.now,
-                    }),
+                    newLogin: (
+                        await store.findSessionUser({
+                            userId: admin.id,
+                            readSessionStartedAt: Date.now,
+                        })
+                    )?.user,
                 },
                 {
                     oldLogin: undefined,

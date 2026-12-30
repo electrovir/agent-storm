@@ -5,7 +5,6 @@ import {
     checkPathEndpoint,
     defaultSettings,
     ForgeType,
-    onboardingEndpoint,
     restartDaemonEndpoint,
     settingsEndpoint,
     settingsJsonSchema,
@@ -101,19 +100,23 @@ const searchIndexesByPages = new WeakMap<
     ReadonlyArray<SettingsPage>,
     ReturnType<typeof createSettingsSearchIndex>
 >();
+const navigationGroupsByPages = new WeakMap<
+    ReadonlyArray<SettingsPage>,
+    ReadonlyMap<SettingsGroup | undefined, ReadonlyArray<SettingsPage>>
+>();
 
 function createSettingsSearchIndex(pages: ReadonlyArray<SettingsPage>) {
     const sections: SettingsPageSection[] = [];
-    const pageBySectionId = new Map<string, SettingsPage>();
+    const pagesBySectionId = new Map<string, Set<SettingsPage>>();
     pages.forEach((page) => {
         page.sections.forEach((section) => {
             sections.push(section);
-            pageBySectionId.set(section.id, page);
+            getOrSetFromMap(pagesBySectionId, section.id, () => new Set()).add(page);
         });
     });
     return {
         sections,
-        pageBySectionId,
+        pagesBySectionId,
     };
 }
 
@@ -310,10 +313,10 @@ export const VirSettingsModal = defineAppElement<{
             scrollbackDraft: undefined as string | undefined,
             isRestartingDaemon: false,
             daemonRestartError: '',
-            onboardingStatus: asyncProp({
+            startAtLoginStatus: asyncProp({
                 defaultParams: undefined,
                 async updateCallback() {
-                    return await fetchApi(onboardingEndpoint, HttpMethod.Get).catch(
+                    return await fetchApi(startAtLoginEndpoint, HttpMethod.Get).catch(
                         () => undefined,
                     );
                 },
@@ -509,7 +512,9 @@ export const VirSettingsModal = defineAppElement<{
             });
             if (isOpen) {
                 void loadSettings();
-                state.onboardingStatus.forceUpdate();
+                if (isAdmin) {
+                    state.startAtLoginStatus.forceUpdate();
+                }
                 if (target === state.closedTarget) {
                     requestAnimationFrame(() => {
                         if (host.instanceState.contentElement) {
@@ -673,7 +678,7 @@ export const VirSettingsModal = defineAppElement<{
                 startAtLoginError: '',
             });
             try {
-                state.onboardingStatus.setValue(
+                state.startAtLoginStatus.setValue(
                     await fetchApi(startAtLoginEndpoint, HttpMethod.Post, {
                         requestData: {
                             isEnabled,
@@ -736,11 +741,11 @@ export const VirSettingsModal = defineAppElement<{
             settings: Readonly<Settings>,
             sections: ReadonlyArray<SettingsPageSection>,
         ): ReadonlyArray<SettingsEntry> {
-            const onboardingStatus = state.onboardingStatus.lastResolvedValue;
-            const isScrollbackDraftValid =
-                state.scrollbackDraft == undefined ||
-                Number(state.scrollbackDraft) === state.scrollbackLimit;
-            const scrollbackDescription = `Lines each terminal keeps, from ${scrollbackLimit.min.toLocaleString()} to ${scrollbackLimit.max.toLocaleString()}.`;
+            const sectionIds = new Set(sections.map(({id}) => id));
+            const showMaintenance = isAdmin && sectionIds.has(SettingsSection.Maintenance);
+            const startAtLoginStatus = showMaintenance
+                ? state.startAtLoginStatus.lastResolvedValue
+                : undefined;
             const hourCycleDescription =
                 'Browser default follows its language, even if your OS uses a different clock.';
             const restartDescription =
@@ -748,71 +753,12 @@ export const VirSettingsModal = defineAppElement<{
             const startAtLoginDescription =
                 'Starts Agent Storm in the background when you log in. Takes effect at your next login.';
 
-            return [
-                {
-                    sectionId: SettingsSection.General,
-                    cardTitle: thisBrowserCardTitle,
-                    searchText: [
-                        'Theme',
-                        'light dark auto',
-                    ],
-                    template: html`
-                        <${VirSettingsRow.assign({
-                            rowTitle: 'Theme',
-                        })}>
-                            <${ViraThemeSwitcher.assign({
-                                themeClient: inputs.context.themeClient,
-                            })}></${ViraThemeSwitcher}>
-                        </${VirSettingsRow}>
-                    `,
-                },
-                {
-                    sectionId: SettingsSection.General,
-                    cardTitle: thisBrowserCardTitle,
-                    searchText: [
-                        'Clock',
-                        hourCycleDescription,
-                        '12-hour 24-hour time',
-                    ],
-                    template: html`
-                        <${VirSettingsRow.assign({
-                            rowTitle: 'Clock',
-                            description: hourCycleDescription,
-                            isModified: inputs.context.hourCycle != undefined,
-                        })}
-                            ${listen(VirSettingsRow.events.reset, () => {
-                                localStorageClient.hourCycle.clear();
-                            })}
-                        >
-                            <${ViraDropdown.assign({
-                                options: [
-                                    {
-                                        value: '',
-                                        label: 'Browser default',
-                                    },
-                                    {
-                                        value: HourCycle.H12,
-                                        label: '12-hour',
-                                    },
-                                    {
-                                        value: HourCycle.H23,
-                                        label: '24-hour',
-                                    },
-                                ],
-                                selected: [
-                                    inputs.context.hourCycle || '',
-                                ],
-                            })}
-                                ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
-                                    localStorageClient.hourCycle.write(
-                                        checkWrap.isEnumValue(event.detail[0], HourCycle),
-                                    );
-                                })}
-                            ></${ViraDropdown}>
-                        </${VirSettingsRow}>
-                    `,
-                },
-                {
+            function buildScrollbackEntry(): SettingsEntry {
+                const scrollbackDescription = `Lines each terminal keeps, from ${scrollbackLimit.min.toLocaleString()} to ${scrollbackLimit.max.toLocaleString()}.`;
+                const isScrollbackDraftValid =
+                    state.scrollbackDraft == undefined ||
+                    Number(state.scrollbackDraft) === state.scrollbackLimit;
+                return {
                     sectionId: SettingsSection.Terminal,
                     cardTitle: thisBrowserCardTitle,
                     searchText: [
@@ -842,8 +788,85 @@ export const VirSettingsModal = defineAppElement<{
                             ></${ViraInput}>
                         </${VirSettingsRow}>
                     `,
-                },
-                ...(sections.some(({id}) => id === SettingsSection.Activities)
+                };
+            }
+
+            return [
+                ...(sectionIds.has(SettingsSection.General)
+                    ? [
+                          {
+                              sectionId: SettingsSection.General,
+                              cardTitle: thisBrowserCardTitle,
+                              searchText: [
+                                  'Theme',
+                                  'light dark auto',
+                              ],
+                              template: html`
+                                  <${VirSettingsRow.assign({
+                                      rowTitle: 'Theme',
+                                  })}>
+                                      <${ViraThemeSwitcher.assign({
+                                          themeClient: inputs.context.themeClient,
+                                      })}></${ViraThemeSwitcher}>
+                                  </${VirSettingsRow}>
+                              `,
+                          },
+                          {
+                              sectionId: SettingsSection.General,
+                              cardTitle: thisBrowserCardTitle,
+                              searchText: [
+                                  'Clock',
+                                  hourCycleDescription,
+                                  '12-hour 24-hour time',
+                              ],
+                              template: html`
+                                  <${VirSettingsRow.assign({
+                                      rowTitle: 'Clock',
+                                      description: hourCycleDescription,
+                                      isModified: inputs.context.hourCycle != undefined,
+                                  })}
+                                      ${listen(VirSettingsRow.events.reset, () => {
+                                          localStorageClient.hourCycle.clear();
+                                      })}
+                                  >
+                                      <${ViraDropdown.assign({
+                                          options: [
+                                              {
+                                                  value: '',
+                                                  label: 'Browser default',
+                                              },
+                                              {
+                                                  value: HourCycle.H12,
+                                                  label: '12-hour',
+                                              },
+                                              {
+                                                  value: HourCycle.H23,
+                                                  label: '24-hour',
+                                              },
+                                          ],
+                                          selected: [
+                                              inputs.context.hourCycle || '',
+                                          ],
+                                      })}
+                                          ${listen(
+                                              ViraDropdown.events.selectedValuesChange,
+                                              (event) => {
+                                                  localStorageClient.hourCycle.write(
+                                                      checkWrap.isEnumValue(
+                                                          event.detail[0],
+                                                          HourCycle,
+                                                      ),
+                                                  );
+                                              },
+                                          )}
+                                      ></${ViraDropdown}>
+                                  </${VirSettingsRow}>
+                              `,
+                          },
+                      ]
+                    : []),
+                ...(sectionIds.has(SettingsSection.Terminal) ? [buildScrollbackEntry()] : []),
+                ...(sectionIds.has(SettingsSection.Activities)
                     ? listActivityToggles({
                           context: inputs.context,
                           activities: inputs.context.activities,
@@ -925,46 +948,52 @@ export const VirSettingsModal = defineAppElement<{
                             };
                         });
                 }),
-                ...forgeCards.flatMap((card) => {
-                    return card.properties.map(
-                        ([
-                            key,
-                            schema,
-                        ]): SettingsEntry => {
-                            return {
-                                sectionId: SettingsSection.Forges,
-                                cardTitle: forgeCards.length > 1 ? card.title : undefined,
-                                searchText: [
-                                    schema.title,
-                                    schema.description,
-                                ],
-                                template: html`
-                                    <${VirSettingsSchemaRow.assign({
-                                        schema,
-                                        value: readForgeSetting(settings, card.forgeType, key),
-                                        defaultValue: schema.default,
-                                    })}
-                                        ${listen(
-                                            VirSettingsSchemaRow.events.valueChange,
-                                            (event) => {
-                                                changeSettings((current) => {
-                                                    return setForgeSettings(
-                                                        current,
-                                                        card.forgeType,
-                                                        {
-                                                            [key]: event.detail,
-                                                        },
-                                                    );
-                                                });
-                                            },
-                                        )}
-                                    ></${VirSettingsSchemaRow}>
-                                `,
-                            };
-                        },
-                    );
-                }),
-                ...(isAdmin && onboardingStatus?.canStartAtLogin
+                ...(sectionIds.has(SettingsSection.Forges)
+                    ? forgeCards.flatMap((card) => {
+                          return card.properties.map(
+                              ([
+                                  key,
+                                  schema,
+                              ]): SettingsEntry => {
+                                  return {
+                                      sectionId: SettingsSection.Forges,
+                                      cardTitle: forgeCards.length > 1 ? card.title : undefined,
+                                      searchText: [
+                                          schema.title,
+                                          schema.description,
+                                      ],
+                                      template: html`
+                                          <${VirSettingsSchemaRow.assign({
+                                              schema,
+                                              value: readForgeSetting(
+                                                  settings,
+                                                  card.forgeType,
+                                                  key,
+                                              ),
+                                              defaultValue: schema.default,
+                                          })}
+                                              ${listen(
+                                                  VirSettingsSchemaRow.events.valueChange,
+                                                  (event) => {
+                                                      changeSettings((current) => {
+                                                          return setForgeSettings(
+                                                              current,
+                                                              card.forgeType,
+                                                              {
+                                                                  [key]: event.detail,
+                                                              },
+                                                          );
+                                                      });
+                                                  },
+                                              )}
+                                          ></${VirSettingsSchemaRow}>
+                                      `,
+                                  };
+                              },
+                          );
+                      })
+                    : []),
+                ...(startAtLoginStatus?.canStartAtLogin
                     ? [
                           {
                               sectionId: SettingsSection.Maintenance,
@@ -980,7 +1009,7 @@ export const VirSettingsModal = defineAppElement<{
                                       errorMessage: state.startAtLoginError,
                                   })}>
                                       <${ViraCheckbox.assign({
-                                          value: onboardingStatus.isStartAtLoginEnabled,
+                                          value: startAtLoginStatus.isStartAtLoginEnabled,
                                           isDisabled: state.isSavingStartAtLogin,
                                       })}
                                           ${listen(
@@ -995,7 +1024,7 @@ export const VirSettingsModal = defineAppElement<{
                           } satisfies SettingsEntry,
                       ]
                     : []),
-                ...(isAdmin
+                ...(showMaintenance
                     ? [
                           {
                               sectionId: SettingsSection.Maintenance,
@@ -1030,28 +1059,23 @@ export const VirSettingsModal = defineAppElement<{
 
         /** Puts consecutive entries that share a card title into one card. */
         function renderEntries(entries: ReadonlyArray<SettingsEntry>) {
-            const cardStarts = filterMap(
-                entries,
-                (_entry, index) => index,
-                (index, entry) => {
-                    return index === 0 || entries[index - 1]?.cardTitle !== entry.cardTitle;
-                },
-            );
-            return cardStarts.map((start, index) => {
-                const title = entries[start]?.cardTitle;
-                return html`
-                    ${title
-                        ? html`
-                              <span class="card-title">${title}</span>
-                          `
-                        : nothing}
-                    <div class="card">
-                        ${entries
-                            .slice(start, cardStarts[index + 1])
-                            .map((entry) => entry.template)}
-                    </div>
-                `;
+            const cards: HtmlInterpolation[] = [];
+            let templates: HtmlInterpolation[] | undefined;
+            entries.forEach(({cardTitle, template}, index) => {
+                if (!templates || entries[index - 1]?.cardTitle !== cardTitle) {
+                    templates = [];
+                    cards.push(html`
+                        ${cardTitle
+                            ? html`
+                                  <span class="card-title">${cardTitle}</span>
+                              `
+                            : nothing}
+                        <div class="card">${templates}</div>
+                    `);
+                }
+                templates.push(template);
             });
+            return cards;
         }
 
         const sectionContent: Readonly<
@@ -1149,80 +1173,87 @@ export const VirSettingsModal = defineAppElement<{
             },
         };
 
+        function findMatchingPageLabel({label, searchTerms, sections}: Readonly<SettingsPage>) {
+            if (
+                matchesSearch([
+                    label,
+                    ...searchTerms,
+                ])
+            ) {
+                return label;
+            }
+            /**
+             * Plugin controls can live inside custom elements. Their section terms provide a way to
+             * open the page even when none of the schema rows match.
+             */
+            const matchingSections = sections.filter((section) => {
+                return matchesSearch([
+                    section.label,
+                    ...section.searchTerms,
+                ]);
+            });
+            if (!matchingSections.length) {
+                return undefined;
+            }
+            return check.isLengthExactly(matchingSections, 1) &&
+                matchesSearch([matchingSections[0].label])
+                ? `${label} · ${matchingSections[0].label}`
+                : label;
+        }
+
         function renderSearchResults(
             entries: ReadonlyArray<SettingsEntry>,
-            pageBySectionId: ReadonlyMap<string, SettingsPage>,
+            pagesBySectionId: ReadonlyMap<string, ReadonlySet<SettingsPage>>,
         ) {
             const matchingEntriesByPage = new Map<SettingsPage, SettingsEntry[]>();
             entries.forEach((entry) => {
-                const page = pageBySectionId.get(entry.sectionId);
+                const rowPages = pagesBySectionId.get(entry.sectionId);
                 if (
-                    page &&
+                    rowPages &&
                     matchesSearch([
                         entry.cardTitle,
                         ...entry.searchText,
                     ])
                 ) {
-                    getOrSetFromMap(matchingEntriesByPage, page, () => []).push(entry);
+                    rowPages.forEach((page) => {
+                        getOrSetFromMap(matchingEntriesByPage, page, () => []).push(entry);
+                    });
                 }
             });
-            const results = pages
-                .map((page) => {
-                    /**
-                     * Plugin controls can live inside custom elements. Their section terms provide
-                     * a way to open the page even when none of the schema rows match.
-                     */
-                    const matchingSections = page.sections.filter((section) => {
-                        return matchesSearch([
-                            section.label,
-                            ...section.searchTerms,
-                        ]);
-                    });
-                    const isPageMatch = matchesSearch([
-                        page.label,
-                        ...page.searchTerms,
-                    ]);
-                    const label =
-                        !isPageMatch &&
-                        check.isLengthExactly(matchingSections, 1) &&
-                        matchesSearch([matchingSections[0].label])
-                            ? `${page.label} · ${matchingSections[0].label}`
-                            : page.label;
-                    return {
-                        page,
-                        label,
-                        isShown: isPageMatch || !!matchingSections.length,
-                        matches: matchingEntriesByPage.get(page) || [],
-                    };
-                })
-                .filter(({isShown, matches}) => isShown || matches.length);
-
-            if (!results.length) {
-                return html`
-                    <span class="muted">No settings match "${state.search}".</span>
-                `;
-            }
-
-            return results.map(({page, label, matches}) => {
-                return html`
-                    <div class="result-section">
-                        <div class="result-header">
-                            <h3>${label}</h3>
-                            <${ViraButton.assign({
-                                text: 'Open',
-                                buttonSize: ViraSize.Small,
-                                buttonEmphasis: ViraEmphasis.Subtle,
-                                color: ViraColorVariant.Neutral,
-                            })}
-                                ${listen('click', () => {
-                                    openPage(page.id);
+            const results = filterMap(
+                pages,
+                (page) => {
+                    const label = findMatchingPageLabel(page);
+                    const matches = matchingEntriesByPage.get(page);
+                    if (label == undefined && !matches) {
+                        return undefined;
+                    }
+                    return html`
+                        <div class="result-section">
+                            <div class="result-header">
+                                <h3>${label || page.label}</h3>
+                                <${ViraButton.assign({
+                                    text: 'Open',
+                                    buttonSize: ViraSize.Small,
+                                    buttonEmphasis: ViraEmphasis.Subtle,
+                                    color: ViraColorVariant.Neutral,
                                 })}
-                            ></${ViraButton}>
+                                    ${listen('click', () => {
+                                        openPage(page.id);
+                                    })}
+                                ></${ViraButton}>
+                            </div>
+                            ${matches ? renderEntries(matches) : nothing}
                         </div>
-                        ${renderEntries(matches)}
-                    </div>
-                `;
-            });
+                    `;
+                },
+                check.isDefined,
+            );
+            return results.length
+                ? results
+                : html`
+                      <span class="muted">No settings match "${state.search}".</span>
+                  `;
         }
 
         function renderSection(
@@ -1307,9 +1338,12 @@ export const VirSettingsModal = defineAppElement<{
                 : undefined;
             const entries = buildEntries(settings, searchIndex?.sections || shownSections);
             if (searchIndex) {
-                return renderSearchResults(entries, searchIndex.pageBySectionId);
+                return renderSearchResults(entries, searchIndex.pagesBySectionId);
             }
-            const entriesBySectionId = Map.groupBy(entries, ({sectionId}) => sectionId);
+            const entriesBySectionId =
+                shownSections.length > 1
+                    ? Map.groupBy(entries, ({sectionId}) => sectionId)
+                    : undefined;
             const folder =
                 isAdmin && shownPage.id === SettingsSection.Folders ? selectedFolder : undefined;
             return html`
@@ -1330,7 +1364,9 @@ export const VirSettingsModal = defineAppElement<{
                     return renderSection(
                         section,
                         settings,
-                        entriesBySectionId.get(section.id) || [],
+                        entriesBySectionId
+                            ? entriesBySectionId.get(section.id) || []
+                            : entries.filter(({sectionId}) => sectionId === section.id),
                     );
                 })}
                 ${folder
@@ -1350,11 +1386,14 @@ export const VirSettingsModal = defineAppElement<{
         }
 
         function renderNavigation() {
+            const groups = getOrSetFromMap(navigationGroupsByPages, pages, () => {
+                return Map.groupBy(pages, ({navigation}) => navigation?.group);
+            });
             return html`
                 <nav class="nav" aria-label="Settings">
                     ${getEnumValues(SettingsGroup).map((group) => {
-                        const items = pages.filter((page) => page.navigation?.group === group);
-                        return items.length
+                        const items = groups.get(group);
+                        return items
                             ? html`
                                   <section>
                                       <h3>${group}</h3>
@@ -1558,7 +1597,19 @@ export const VirSettingsModal = defineAppElement<{
                         })}
                     ></${ViraInput}>
                 </div>
-                ${isOpen || state.closedTarget ? renderBody() : nothing}
+                ${isOpen
+                    ? renderBody()
+                    : state.closedTarget
+                      ? guard(
+                            [
+                                pages,
+                                target,
+                                state.settings,
+                                isMobile,
+                            ],
+                            renderBody,
+                        )
+                      : nothing}
             </${ViraModal}>
         `;
     },

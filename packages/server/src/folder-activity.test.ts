@@ -169,6 +169,54 @@ describe(recordActivity.name, () => {
 });
 
 describe(addRepoActivity.name, () => {
+    it('projects only saved repos the account can access, in their saved order', () => {
+        const repos = [
+            {
+                path: '/repo-listed-first',
+            },
+            {
+                path: '/repo-outside-access',
+            },
+            {
+                path: '/repo-listed-last',
+            },
+        ];
+        const restrictedUser = {
+            ...member,
+            access: {
+                folders: [
+                    '/repo-listed-last',
+                    '/repo-listed-first',
+                ],
+            },
+        };
+
+        assert.deepEquals(
+            {
+                restricted: addRepoActivity({
+                    repos,
+                    user: restrictedUser,
+                }).map(({path}) => path),
+                noFolders: addRepoActivity({
+                    repos,
+                    user: member,
+                }),
+                admin: addRepoActivity({
+                    repos,
+                    user: admin,
+                }).map(({path}) => path),
+            },
+            {
+                restricted: [
+                    '/repo-listed-first',
+                    '/repo-listed-last',
+                ],
+                noFolders: [],
+                admin: repos.map(({path}) => path),
+            },
+        );
+    });
+
     it('reuses rows while their values match, with a fresh list for each poll', () => {
         const repo = {
             path: '/repo-activity-projection',
@@ -176,9 +224,17 @@ describe(addRepoActivity.name, () => {
         const repos = [
             repo,
         ];
+        const repoUser = {
+            ...member,
+            access: {
+                folders: [
+                    repo.path,
+                ],
+            },
+        };
         const initial = addRepoActivity({
             repos,
-            user: member,
+            user: repoUser,
         });
         try {
             recordActivity({
@@ -188,7 +244,7 @@ describe(addRepoActivity.name, () => {
             });
             const afterKeystroke = addRepoActivity({
                 repos,
-                user: member,
+                user: repoUser,
             });
             assert.notStrictEquals(initial, afterKeystroke);
             assert.strictEquals(initial[0], afterKeystroke[0]);
@@ -200,7 +256,7 @@ describe(addRepoActivity.name, () => {
             });
             const hidden = addRepoActivity({
                 repos,
-                user: member,
+                user: repoUser,
             });
             assert.isNumber(hidden[0]?.hiddenAtMs);
             assert.isUndefined(initial[0]?.hiddenAtMs);

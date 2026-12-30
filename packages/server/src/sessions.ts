@@ -542,7 +542,10 @@ export async function reconcileFolderSessions({
         const stored = getOrCreateFolderSessions(folder);
         const merged = getEnumValues(PaneKind).reduce((current, kind) => {
             const liveIds = liveSessionIds[kind];
-            if (!liveIds.length) {
+            if (
+                !liveIds.length ||
+                (check.isLengthExactly(liveIds, 1) && liveIds[0] === stored[kind][0]?.id)
+            ) {
                 return current;
             }
             const storedSessions = readStoredSessionIndex(stored[kind]);

@@ -231,4 +231,16 @@ describe(filterVisibleTargets.name, () => {
             ],
         );
     });
+
+    it('reuses the folder list when a restricted member can see every repo', () => {
+        assert.strictEquals(
+            filterVisibleTargets(targets, {
+                folders: [
+                    repoPath,
+                    rootPath,
+                ],
+            }),
+            targets,
+        );
+    });
 });

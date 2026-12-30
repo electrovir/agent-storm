@@ -3,9 +3,9 @@ import {
     canAccessFolder,
     canAccessPane,
     findContainingRepoPath,
-    getMemberAccess,
     PaneKind,
     type PublicUser,
+    type UserAccess,
     UserRole,
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
@@ -126,15 +126,14 @@ export function findRouteAccess({
  * one of their folders).
  */
 export function isRequestAllowed({
-    user,
+    access,
     data,
     findFolderRepoPath,
 }: Readonly<{
-    user: Readonly<SelectFrom<PublicUser, {role: true; access: true}>> | undefined;
+    access: Readonly<UserAccess> | undefined;
     data: unknown;
     findFolderRepoPath: (folder: string) => string | undefined;
 }>) {
-    const access = getMemberAccess(user);
     if (!access || !check.isPlainObject(data)) {
         return true;
     } else if (

@@ -1,7 +1,11 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {NotificationDelivery} from './enums.js';
-import {isNotificationEnabled, isNotificationRouteShown} from './notifications.js';
+import {
+    hasNotificationEdits,
+    isNotificationEnabled,
+    isNotificationRouteShown,
+} from './notifications.js';
 
 const type = {
     id: 'build:thread-finished',
@@ -12,6 +16,32 @@ const folders = [
     '/repo/worktree',
     '/repo',
 ];
+
+describe(hasNotificationEdits.name, () => {
+    it('is false for the defaults', () => {
+        assert.isFalse(
+            hasNotificationEdits({
+                muteNotifications: false,
+                notifications: [],
+                folderNotifications: [],
+            }),
+        );
+    });
+    it('is true for a folder override', () => {
+        assert.isTrue(
+            hasNotificationEdits({
+                folderNotifications: [
+                    {
+                        folder: '/repos/example',
+                        typeId: 'example-type',
+                        delivery: NotificationDelivery.Push,
+                        isEnabled: true,
+                    },
+                ],
+            }),
+        );
+    });
+});
 
 describe(isNotificationEnabled.name, () => {
     it("uses the type's default when the user hasn't chosen", () => {

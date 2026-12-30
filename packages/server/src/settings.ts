@@ -490,23 +490,6 @@ export async function saveUserSettings({
     });
 }
 
-/** Either revision can change while the other stays the same, even when the other is newer. */
-export async function readSettingsRevisions(userId: PublicUser['id'] | undefined) {
-    const [
-        settingsRevision,
-        accountSettingsRevision,
-    ] = await Promise.all([
-        readSettingsRevision(),
-        userId
-            ? getUserStore().then((userStore) => userStore.readAccountSettingsRevision(userId))
-            : 0,
-    ]);
-    return {
-        settingsRevision,
-        accountSettingsRevision,
-    };
-}
-
 /** Changes only the account's own settings. */
 export async function patchUserSettings({
     userId,

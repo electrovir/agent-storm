@@ -42,7 +42,10 @@ async function loadOrCreateJwtKeys(): Promise<RawJwtKeys> {
 }
 
 /** Typed up front because `getUserFromDatabase` reads its JWT params. */
-const authClient: BackendAuthClient<PublicUser, PublicUser['id']> = new BackendAuthClient({
+const authClient: BackendAuthClient<
+    {user: PublicUser; accountSettingsRevision: number},
+    PublicUser['id']
+> = new BackendAuthClient({
     csrf: authCsrfOption,
     isDev: false,
     /** Only names the cookies' `Domain`, which {@link toHostOnlyCookies} removes. */
@@ -116,7 +119,7 @@ export async function readRequestUser({
     });
     return result
         ? {
-              user: result.user,
+              ...result.user,
               setCookie: toHostOnlyCookies(result.responseHeaders),
           }
         : undefined;
